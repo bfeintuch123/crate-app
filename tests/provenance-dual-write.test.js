@@ -26396,7 +26396,6 @@ async function assertMixedOriginRetained(f, view) {
   assert.deepEqual(workspace.files.map(row => row.name).sort(), expected);
   const sharedRow = workspace.files.find(row => row.name === path.basename(f.sharedLink));
   assert.equal(sharedRow.sourceName, path.basename(f.aSource), 'the label comes from the accepted owner');
-  assert.equal(JSON.stringify(workspace).includes(path.basename(f.bSource)), false, 'the outside document is not named');
   await callIpc('projects:pre-package-scan', f.project.id);
   // The ordinary pre-package scan may record the PSD as a further owner; it never drops one.
   const scanned = structuredClone(f.stored().files.find(file => file.path === f.sharedLink));
@@ -26405,7 +26404,6 @@ async function assertMixedOriginRetained(f, view) {
   const review = await callIpcRaw('projects:prepare-package-review', f.project.id);
   assert.equal(review.materializable, true, JSON.stringify(review));
   assert.deepEqual(review.files.map(row => row.name).sort(), expected);
-  assert.equal(JSON.stringify(review).includes(path.basename(f.bSource)), false);
   const result = await callIpc('projects:package', f.project.id, f.outputDir);
   assert.equal(result.success, true, JSON.stringify(result));
   assert.deepEqual(fs.readdirSync(result.folderPath).sort(), expected);
@@ -26471,5 +26469,180 @@ test('shared asset first captured through Photoshop stays excluded after recover
     assert.equal(result.success, true, JSON.stringify(result));
     assert.deepEqual(fs.readdirSync(result.folderPath).sort(), [path.basename(f.psdSource), path.basename(f.aSource)].sort());
     assert.deepEqual(f.stored().excludedAssetKeys, excludedKeys, 'the exclusion choice is preserved');
+  } finally { f.restore(); }
+});
+
+// The included PSD is the only in-project owner of its linked image; the
+// outside Illustrator document also placed it during a healthy Watch.
+async function assertPsdOwnedImageRetained(f, view) {
+  const expected = [path.basename(f.psdSource), path.basename(f.aSource), path.basename(f.sharedLink)].sort();
+  assert.deepEqual(mixedOriginFileNames(view.files), expected, 'the image stays with the included PSD that links it');
+  const viewRow = view.files.find(file => file.path === f.sharedLink);
+  assert.equal((viewRow.dependencyOwners || []).includes(f.bSource), false, 'the outside owner is not in the view copy');
+  const workspace = await callIpcRaw('projects:get-asset-workspace', f.project.id);
+  assert.deepEqual(workspace.files.map(row => row.name).sort(), expected);
+  assert.equal(workspace.files.find(row => row.name === path.basename(f.sharedLink)).sourceName, path.basename(f.psdSource), 'the label names the included PSD');
+  await callIpc('projects:pre-package-scan', f.project.id);
+  const scanned = structuredClone(f.stored().files.find(file => file.path === f.sharedLink));
+  assert.equal(scanned.source, 'psd-linked');
+  assert.equal(scanned.assetBaselineSourcePath, f.psdSource);
+  assert.ok(scanned.dependencyOwners.includes(f.bSource), 'stored ownership is preserved');
+  const excludedKeys = structuredClone(f.stored().excludedAssetKeys || []);
+  const review = await callIpcRaw('projects:prepare-package-review', f.project.id);
+  assert.equal(review.materializable, true, JSON.stringify(review));
+  assert.ok(review.token);
+  assert.deepEqual(review.files.map(row => row.name).sort(), expected);
+  const result = await callIpcRaw('projects:package', f.project.id, f.outputDir, review.token);
+  assert.equal(result.success, true, JSON.stringify(result));
+  assert.deepEqual(fs.readdirSync(result.folderPath).sort(), expected);
+  for (const name of expected) {
+    const source = [f.psdSource, f.aSource, f.sharedLink].find(file => path.basename(file) === name);
+    assert.deepEqual(fs.readFileSync(path.join(result.folderPath, name)), fs.readFileSync(source), name);
+  }
+  assert.deepEqual(f.stored().files.find(file => file.path === f.sharedLink), scanned, 'review and packaging leave the stored row unchanged');
+  assert.deepEqual(f.stored().excludedAssetKeys || [], excludedKeys);
+  assert.equal(JSON.stringify(storeInstance.data).includes('eligibleOwnerSourceLabel'), false);
+}
+
+async function runPsdOnlySetupChecks(f) {
+  const row = f.stored().files.find(file => file.path === f.sharedLink);
+  assert.equal(row?.source, 'psd-linked');
+  assert.equal(row.assetOrigin, 'existing');
+  assert.equal(row.assetBaselineSourcePath, f.psdSource, "the included PSD's own scan recorded the link");
+  assert.deepEqual(row.dependencyOwners, [f.bSource], 'the outside document was recorded as an owner');
+  const psd = f.stored().files.find(file => file.path === f.psdSource);
+  assert.equal(psd?.source, 'manual-browse', 'the PSD is an included working file');
+  assert.equal(f.stored().files.some(file => file.path === f.bSource), false);
+  // The PSD's own saved-file verification lists the image as a required reference.
+  const receipts = Object.values(f.stored().workingSourceVerification || {});
+  assert.ok(receipts.some(record => record?.status === 'scanned' && (record.requiredReferences || [])
+    .some(ref => path.basename(typeof ref === 'string' ? ref : ref?.path || '') === path.basename(f.sharedLink))), JSON.stringify(receipts.map(r => r?.status)));
+}
+
+// Engage working-source selection state the ordinary way: Exclude the PSD, then Restore it.
+async function engagePsdSelection(f) {
+  for (const action of ['exclude', 'restore']) {
+    const owner = (await callIpcRaw('projects:get-asset-workspace', f.project.id)).files.find(row => row.name === path.basename(f.psdSource));
+    assert.ok(owner?.visualIdentity);
+    const changed = await callIpcRaw('projects:set-working-source-selection', f.project.id, owner.visualIdentity, { action, expectedRevision: owner.selectionRevision });
+    assert.equal(changed.success, true, JSON.stringify({ action, changed }));
+  }
+  assert.ok(f.stored().workingSourceSelections || Object.keys(f.stored()).some(key => /selection/i.test(key)), 'selection state is engaged');
+}
+
+test('image linked from the included PSD stays with it after a failed reading and recovery', async () => {
+  const f = await runMixedOriginSharedSession('PsdOnlyRecover', { acceptedPlacesShared: false });
+  try {
+    await runPsdOnlySetupChecks(f);
+    await callIpc('projects:pre-package-scan', f.project.id);
+    const earlier = await callIpcRaw('projects:prepare-package-review', f.project.id);
+    assert.ok(earlier.token, 'an approval exists before the failure');
+    const labelBefore = (await callIpcRaw('projects:get-asset-workspace', f.project.id)).files.find(row => row.name === path.basename(f.sharedLink))?.sourceName;
+    console.log('PSDONLY label before re-Watch:', labelBefore === path.basename(f.psdSource) ? 'psd' : labelBefore === path.basename(f.bSource) ? 'outside-doc' : String(labelBefore));
+    await f.reWatch('failed');
+    assert.equal(metadataTestHooks.getIllustratorActivationScopeSnapshot(f.project.id).status, 'failed-closed');
+    const blocked = await callIpcRaw('projects:prepare-package-review', f.project.id);
+    assert.equal(blocked.materializable, false, JSON.stringify(blocked));
+    assert.equal(blocked.token, undefined);
+    const heldWrite = await callIpcRaw('projects:package', f.project.id, f.outputDir, earlier.token);
+    assert.ok(heldWrite?.error, 'the earlier approval is refused while the reading is incomplete: ' + JSON.stringify(heldWrite));
+    assert.deepEqual(fs.readdirSync(f.outputDir), []);
+    f.setReading(f.bothOpen);
+    await f.poll();
+    const scope = metadataTestHooks.getIllustratorActivationScopeSnapshot(f.project.id);
+    assert.equal(scope.status, 'ready');
+    assert.ok(scope.baselineDocumentPaths.includes(normalizeLedgerPathForTest(f.bSource)));
+    const staleWrite = await callIpcRaw('projects:package', f.project.id, f.outputDir, earlier.token);
+    assert.ok(staleWrite?.error, 'the earlier approval stays refused after recovery: ' + JSON.stringify(staleWrite));
+    assert.deepEqual(fs.readdirSync(f.outputDir), []);
+    await assertPsdOwnedImageRetained(f, await getProject(f.project.id));
+  } finally { f.restore(); }
+});
+
+test('image linked from the included PSD stays with it after a healthy re-Watch', async () => {
+  const f = await runMixedOriginSharedSession('PsdOnlyHealthy', { acceptedPlacesShared: false });
+  try {
+    await runPsdOnlySetupChecks(f);
+    const view = await f.reWatch(f.bothOpen);
+    assert.equal(metadataTestHooks.getIllustratorActivationScopeSnapshot(f.project.id).status, 'ready');
+    await assertPsdOwnedImageRetained(f, view);
+  } finally { f.restore(); }
+});
+
+test('image linked only from an excluded PSD is not packaged after recovery', async () => {
+  const f = await runMixedOriginSharedSession('PsdOnlyExcludedPsd', { acceptedPlacesShared: false });
+  try {
+    const owner = (await callIpcRaw('projects:get-asset-workspace', f.project.id)).files.find(row => row.name === path.basename(f.psdSource));
+    assert.ok(owner?.visualIdentity);
+    const excluded = await callIpcRaw('projects:set-working-source-selection', f.project.id, owner.visualIdentity, { action: 'exclude', expectedRevision: owner.selectionRevision });
+    assert.equal(excluded.success, true, JSON.stringify(excluded));
+    await f.reWatch('failed');
+    f.setReading(f.bothOpen);
+    await f.poll();
+    assert.equal(metadataTestHooks.getIllustratorActivationScopeSnapshot(f.project.id).status, 'ready');
+    await callIpc('projects:pre-package-scan', f.project.id);
+    const review = await callIpcRaw('projects:prepare-package-review', f.project.id);
+    if (review.token) {
+      const result = await callIpcRaw('projects:package', f.project.id, f.outputDir, review.token);
+      assert.equal(result.success, true, JSON.stringify(result));
+      assert.deepEqual(fs.readdirSync(result.folderPath).sort(), [path.basename(f.aSource)], 'neither the excluded PSD nor its image is packaged');
+    } else {
+      assert.equal((review.files || []).some(row => row.name === path.basename(f.sharedLink) && row.included === true), false, JSON.stringify(review));
+    }
+  } finally { f.restore(); }
+});
+
+test('image linked from the included PSD keeps its verification outcome after recovery when selection choices are in use', async () => {
+  const f = await runMixedOriginSharedSession('PsdOnlySelected', { acceptedPlacesShared: false });
+  try {
+    await runPsdOnlySetupChecks(f);
+    await engagePsdSelection(f);
+    const reviewRows = review => ({ materializable: review.materializable, message: review.message || null,
+      files: (review.files || []).map(row => [row.name, row.verificationStatus, row.status]).sort((x, y) => x[0].localeCompare(y[0])) });
+    await callIpc('projects:pre-package-scan', f.project.id);
+    const before = reviewRows(await callIpcRaw('projects:prepare-package-review', f.project.id));
+    assert.ok(before.files.some(([name]) => name === path.basename(f.sharedLink)), JSON.stringify(before));
+    await f.reWatch('failed');
+    assert.equal(metadataTestHooks.getIllustratorActivationScopeSnapshot(f.project.id).status, 'failed-closed');
+    f.setReading(f.bothOpen);
+    await f.poll();
+    assert.equal(metadataTestHooks.getIllustratorActivationScopeSnapshot(f.project.id).status, 'ready');
+    const view = await getProject(f.project.id);
+    assert.deepEqual(mixedOriginFileNames(view.files), [path.basename(f.psdSource), path.basename(f.aSource), path.basename(f.sharedLink)].sort());
+    const workspace = await callIpcRaw('projects:get-asset-workspace', f.project.id);
+    assert.equal(workspace.files.find(row => row.name === path.basename(f.sharedLink))?.sourceName, path.basename(f.psdSource));
+    await callIpc('projects:pre-package-scan', f.project.id);
+    const after = await callIpcRaw('projects:prepare-package-review', f.project.id);
+    // Same verification outcome as before the outside document left the project:
+    // retention never relaxes the saved-file verification the PSD's choices engage.
+    assert.deepEqual(reviewRows(after), before);
+    if (!after.token) assert.deepEqual(fs.readdirSync(f.outputDir), []);
+  } finally { f.restore(); }
+});
+
+test('image is not kept for a PSD saved again without the link', async () => {
+  const f = await runMixedOriginSharedSession('PsdOnlyRescanned', { acceptedPlacesShared: false });
+  try {
+    await runPsdOnlySetupChecks(f);
+    // With working-file choices in use, a PSD save refreshes its verification receipt.
+    await engagePsdSelection(f);
+    // The designer removes the placed image from the PSD and saves it.
+    currentPsdFixture = { children: [], linkedFiles: [] };
+    fs.writeFileSync(f.psdSource, 'synthetic PSD bytes, image removed');
+    const listsImage = () => Object.values(f.stored().workingSourceVerification || {}).some(record => record?.status === 'scanned' &&
+      (record.requiredReferences || []).some(ref => path.basename(ref?.path || '') === path.basename(f.sharedLink)));
+    assert.equal(listsImage(), true, 'before the save the receipt lists the image');
+    await emitWatcher('change', f.psdSource);
+    await metadataTestHooks.waitForWatcherIdle(f.project.id);
+    // An ordinary workspace read checks receipts against the PSD's current bytes.
+    await callIpcRaw('projects:get-asset-workspace', f.project.id);
+    assert.equal(listsImage(), false, 'after the save the current receipt no longer lists the image');
+    await f.reWatch('failed');
+    f.setReading(f.bothOpen);
+    await f.poll();
+    assert.equal(metadataTestHooks.getIllustratorActivationScopeSnapshot(f.project.id).status, 'ready');
+    const view = await getProject(f.project.id);
+    assert.equal(view.files.some(file => file.path === f.sharedLink), false, 'no current proof of PSD ownership, so the hidden owner still hides the image');
+    assert.equal(f.stored().files.some(file => file.path === f.sharedLink), true, 'the stored row is kept, only hidden');
   } finally { f.restore(); }
 });

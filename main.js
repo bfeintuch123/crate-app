@@ -14775,10 +14775,13 @@ function isShownWhileReadingsFail(failedReadingView, scope, file) {
 }
 // A retained shared Illustrator row: a stored project row (whatever app first
 // captured it, e.g. Photoshop) whose recorded owners include a document this
-// view hides and at least one eligible visible owner (an accepted, allowed
-// Illustrator project document). Only that hidden owner entry is excused from
-// hiding the row. The row's displayed source label comes only from its
-// eligible visible owners.
+// view hides and at least one eligible visible owner. Eligible owners are
+// accepted, allowed Illustrator project documents named in the owner list,
+// then an included Photoshop document (.psd) that the row itself names (as its
+// recorded baseline source or an owner) and whose current scanned verification
+// receipt lists the row as a required reference. Only the hidden owner entry
+// is excused from hiding the row. The row's displayed source label comes only
+// from its eligible visible owners.
 const ILLUSTRATOR_SOURCE_NAME_FIELDS = ['sourceName', 'sourceDocumentName'];
 function createRetainedSharedIllustratorOwnerLookup(project, scope, hiddenPaths) {
   const files = Array.isArray(project.files) ? project.files : [], rows = new Set(files), eligible = new Map();
@@ -14790,6 +14793,23 @@ function createRetainedSharedIllustratorOwnerLookup(project, scope, hiddenPaths)
     eligible.set(ownerPath, owners);
     return owners;
   };
+  // Stored data only: the receipt and selection accessors read the project record.
+  const psdReferences = new Map();
+  const scannedPsdReferences = file => {
+    if (psdReferences.has(file)) return psdReferences.get(file);
+    const record = getWorkingSourceVerification(project, file);
+    const references = record?.status === 'scanned'
+      ? new Set(record.requiredReferences.map(ref => normalizeTrackedFilePath(ref.path)).filter(Boolean))
+      : null;
+    psdReferences.set(file, references);
+    return references;
+  };
+  const eligiblePsdOwners = (ownerPath, rowPath) => {
+    if (!filesByPath) eligibleOwners(ownerPath);
+    return (filesByPath.get(ownerPath) || []).filter(file => path.extname(file?.path || '').toLowerCase() === '.psd' &&
+      isProjectAssetBaselineSource(file) && getWorkingSourceSelection(project, file).state === 'selected' &&
+      isIllustratorScopedFileAllowed(project, file) && !!scannedPsdReferences(file)?.has(rowPath));
+  };
   return row => {
     if ((scope && scope.status !== 'ready') || !Array.isArray(row?.dependencyOwners) || row.dependencyOwnersOverflow === true ||
         !rows.has(row) || row.virtual === true || row.embedded === true || isScanOnSaveEmbeddedPsdFile(row)) return [];
@@ -14800,6 +14820,11 @@ function createRetainedSharedIllustratorOwnerLookup(project, scope, hiddenPaths)
     for (const ownerPath of ownerPaths) {
       if (!ownerPath || ownerPath === rowPath || hiddenPaths.has(ownerPath)) continue;
       for (const file of eligibleOwners(ownerPath)) if (file !== row && !owners.includes(file)) owners.push(file);
+    }
+    const baselinePath = typeof row.assetBaselineSourcePath === 'string' ? normalizeTrackedFilePath(row.assetBaselineSourcePath) : null;
+    for (const ownerPath of [baselinePath, ...ownerPaths]) {
+      if (!ownerPath || ownerPath === rowPath || hiddenPaths.has(ownerPath)) continue;
+      for (const file of eligiblePsdOwners(ownerPath, rowPath)) if (file !== row && !owners.includes(file)) owners.push(file);
     }
     return owners;
   };
