@@ -27798,15 +27798,13 @@ test('legacy PSD freshness: pre-package parse preserves valid external-link proo
 });
 
 test('legacy PSD freshness: normal PSD save during canonical review retries with fresh proof and refuses persistently changing input without minting a token', async () => {
-  // Part A: normal PSD save keeping link lands mid-review (during refreshWorkingSourceVerification inside
-  // buildCanonicalPackageReviewManifest, AFTER any pre-review refresh). Bounded re-evaluation must refresh
-  // proof inside the retry loop and mint a token WITH Shared.png (never a reduced token).
+  // Part A: normal PSD save keeping link lands mid-review (during canonical review, with pre-scan skipped).
+  // Bounded re-evaluation must refresh proof inside the retry loop and mint a token WITH Shared.png (never a reduced token).
   const fKept = await runMixedOriginSharedSession('PsdMidRevKept', { acceptedPlacesShared: false });
   const origPromisesOpen = fs.promises.open;
   try {
     await runPsdOnlySetupChecks(fKept);
     await fKept.reWatch(fKept.bothOpen);
-    await callIpc('projects:pre-package-scan', fKept.project.id);
     await callIpc('projects:pause', fKept.project.id);
 
     let injected = false;
@@ -27845,7 +27843,6 @@ test('legacy PSD freshness: normal PSD save during canonical review retries with
   try {
     await runPsdOnlySetupChecks(fRem);
     await fRem.reWatch(fRem.bothOpen);
-    await callIpc('projects:pre-package-scan', fRem.project.id);
     await callIpc('projects:pause', fRem.project.id);
 
     let injected = false;
@@ -27879,7 +27876,6 @@ test('legacy PSD freshness: normal PSD save during canonical review retries with
   try {
     await runPsdOnlySetupChecks(fUnstable);
     await fUnstable.reWatch(fUnstable.bothOpen);
-    await callIpc('projects:pre-package-scan', fUnstable.project.id);
     await callIpc('projects:pause', fUnstable.project.id);
 
     let saves = 0;
@@ -28365,6 +28361,179 @@ test('legacy PSD freshness: bounded PSD proof reader enforces size cap during re
     assert.equal(overLimitReview.materializable, true, 'stable over-limit PSD preserves baseline fail-closed treatment (no new hold): ' + JSON.stringify(overLimitReview));
     assert.ok(overLimitReview.token);
     assert.deepEqual(overLimitReview.files.map(row => row.name).sort(), [path.basename(f.psdSource), path.basename(f.aSource)].sort());
+  } finally {
+    fs.promises.open = origPromisesOpen;
+    fs.promises.readFile = origPromisesReadFile;
+    f.restore();
+  }
+});
+
+test('legacy PSD freshness: engaged UI listing with incomplete receipt initiates zero proof-only content reads while preserving baseline hash parity', async () => {
+  const f = await runMixedOriginSharedSession('PsdEngListNoRead', { acceptedPlacesShared: false });
+  const origPromisesOpen = fs.promises.open;
+  const origPromisesReadFile = fs.promises.readFile;
+  try {
+    await runPsdOnlySetupChecks(f);
+    await engagePsdSelection(f);
+    const [psdKey] = Object.entries(f.stored().workingSourceVerification || {})
+      .find(([, r]) => typeof r?.provider === 'string' && r.provider.startsWith('psd-')) || [];
+    assert.ok(psdKey);
+
+    // Part A: baseline hash parity — when selection is engaged with a 'scanned' receipt matching proof identity/fingerprint,
+    // get-asset-workspace performs EXACTLY 1 baseline content check (reused for proof, never 2).
+    let contentReadsMatching = 0;
+    fs.promises.open = async function (p, ...rest) {
+      if (typeof p === 'string' && path.resolve(p) === path.resolve(f.psdSource)) contentReadsMatching++;
+      return origPromisesOpen.call(this, p, ...rest);
+    };
+    fs.promises.readFile = async function (p, ...rest) {
+      if (typeof p === 'string' && path.resolve(p) === path.resolve(f.psdSource)) contentReadsMatching++;
+      return origPromisesReadFile.call(this, p, ...rest);
+    };
+    await callIpcRaw('projects:get-asset-workspace', f.project.id);
+    fs.promises.open = origPromisesOpen;
+    fs.promises.readFile = origPromisesReadFile;
+    assert.equal(contentReadsMatching, 1,
+      'engaged listing with scanned receipt runs exactly 1 baseline hash check reused for proof: ' + contentReadsMatching);
+
+    // Part B: engaged listing with INCOMPLETE receipt (e.g. embedded-output-receipt-stale) while psdExternalLinkProof is 'current'
+    // MUST initiate ZERO proof-only content reads during UI listing or startup!
+    const projects = storeInstance.get('projects', []);
+    const proj = projects.find(p => p.id === f.project.id);
+    proj.workingSourceVerification[psdKey] = {
+      ...proj.workingSourceVerification[psdKey],
+      status: 'incomplete',
+      reason: 'embedded-output-receipt-stale',
+      requiredEmbeddedOutputs: [],
+      unresolved: [{ reason: 'embedded-output-receipt-stale' }],
+    };
+    storeInstance.set('projects', projects);
+    assert.equal(f.stored().psdExternalLinkProof?.[psdKey]?.status, 'current');
+
+    let proofOnlyReads = 0;
+    fs.promises.open = async function (p, ...rest) {
+      if (typeof p === 'string' && path.resolve(p) === path.resolve(f.psdSource)) proofOnlyReads++;
+      return origPromisesOpen.call(this, p, ...rest);
+    };
+    fs.promises.readFile = async function (p, ...rest) {
+      if (typeof p === 'string' && path.resolve(p) === path.resolve(f.psdSource)) proofOnlyReads++;
+      return origPromisesReadFile.call(this, p, ...rest);
+    };
+    await callIpcRaw('projects:get-asset-workspace', f.project.id);
+    fs.promises.open = origPromisesOpen;
+    fs.promises.readFile = origPromisesReadFile;
+    assert.equal(proofOnlyReads, 0,
+      'engaged UI listing with incomplete receipt must NEVER initiate a proof-only content read: ' + proofOnlyReads);
+
+    // Metadata mismatch on disk still invalidates provisional proof to 'stale' without a content read.
+    fs.writeFileSync(f.psdSource, 'engaged incomplete receipt metadata mismatch edit');
+    let mismatchContentReads = 0;
+    fs.promises.open = async function (p, ...rest) {
+      if (typeof p === 'string' && path.resolve(p) === path.resolve(f.psdSource)) mismatchContentReads++;
+      return origPromisesOpen.call(this, p, ...rest);
+    };
+    await callIpcRaw('projects:get-asset-workspace', f.project.id);
+    fs.promises.open = origPromisesOpen;
+    assert.equal(mismatchContentReads, 0, 'metadata mismatch invalidates without content read');
+    assert.equal(f.stored().psdExternalLinkProof?.[psdKey]?.status, 'stale', 'metadata mismatch stales provisional proof');
+  } finally {
+    fs.promises.open = origPromisesOpen;
+    fs.promises.readFile = origPromisesReadFile;
+    f.restore();
+  }
+});
+
+test('legacy PSD freshness: default Package pre-scan uses bounded I/O and hands off verified proof to review without a second proof read, falling back on skip or change', async () => {
+  const f = await runMixedOriginSharedSession('PsdPreScanHandoff', { acceptedPlacesShared: false });
+  const origPromisesOpen = fs.promises.open;
+  const origPromisesReadFile = fs.promises.readFile;
+  try {
+    await runPsdOnlySetupChecks(f);
+    await f.reWatch(f.bothOpen);
+    await callIpc('projects:pause', f.project.id);
+
+    // Part A: normal Package click (pre-package-scan -> prepare-package-review -> package) after paused PSD save keeping link.
+    currentPsdFixture = { children: [{ linkedFile: { fullPath: f.sharedLink } }], linkedFiles: [] };
+    fs.writeFileSync(f.psdSource, 'normal package click paused PSD v2 keeping link');
+
+    let preScanUnboundedReads = 0;
+    let preScanBoundedOpens = 0;
+    fs.promises.readFile = async function (p, ...rest) {
+      if (typeof p === 'string' && path.resolve(p) === path.resolve(f.psdSource)) preScanUnboundedReads++;
+      return origPromisesReadFile.call(this, p, ...rest);
+    };
+    fs.promises.open = async function (p, ...rest) {
+      if (typeof p === 'string' && path.resolve(p) === path.resolve(f.psdSource)) preScanBoundedOpens++;
+      return origPromisesOpen.call(this, p, ...rest);
+    };
+    await callIpc('projects:pre-package-scan', f.project.id);
+    fs.promises.readFile = origPromisesReadFile;
+    fs.promises.open = origPromisesOpen;
+    assert.equal(preScanUnboundedReads, 0, 'pre-package-scan proof read must enforce during-I/O bound (no unbounded readFile)');
+    assert.equal(preScanBoundedOpens, 1, 'pre-package-scan performs 1 bounded PSD read: ' + preScanBoundedOpens);
+
+    // Prepare Package Review immediately after pre-package-scan MUST reuse the verified same-operation handoff with ZERO second proof read!
+    let reviewProofReads = 0;
+    fs.promises.readFile = async function (p, ...rest) {
+      if (typeof p === 'string' && path.resolve(p) === path.resolve(f.psdSource)) reviewProofReads++;
+      return origPromisesReadFile.call(this, p, ...rest);
+    };
+    fs.promises.open = async function (p, ...rest) {
+      if (typeof p === 'string' && path.resolve(p) === path.resolve(f.psdSource)) reviewProofReads++;
+      return origPromisesOpen.call(this, p, ...rest);
+    };
+    const review = await callIpcRaw('projects:prepare-package-review', f.project.id);
+    fs.promises.readFile = origPromisesReadFile;
+    fs.promises.open = origPromisesOpen;
+    assert.equal(reviewProofReads, 0,
+      'normal Package click prepare-package-review must reuse verified pre-scan handoff with zero second proof read: ' + reviewProofReads);
+    assert.equal(review.materializable, true, JSON.stringify(review));
+    assert.ok(review.token);
+    const expectedKept = [path.basename(f.psdSource), path.basename(f.aSource), path.basename(f.sharedLink)].sort();
+    assert.deepEqual(review.files.map(row => row.name).sort(), expectedKept);
+
+    // Packaging uses 1 open to copy Cover.psd into output (0 redundant proof reads in manifest1/finalManifest).
+    let packagePsdOpens = 0;
+    fs.promises.open = async function (p, ...rest) {
+      if (typeof p === 'string' && path.resolve(p) === path.resolve(f.psdSource)) packagePsdOpens++;
+      return origPromisesOpen.call(this, p, ...rest);
+    };
+    const outDir1 = path.join(f.outputDir, 'handoff-kept');
+    fs.mkdirSync(outDir1, { recursive: true });
+    const pkg1 = await callIpcRaw('projects:package', f.project.id, outDir1, review.token);
+    fs.promises.open = origPromisesOpen;
+    assert.equal(pkg1.success, true, JSON.stringify(pkg1));
+    assert.equal(packagePsdOpens, 1, 'projects:package opens Cover.psd once for copy only (zero redundant proof reads): ' + packagePsdOpens);
+    assert.deepEqual(fs.readdirSync(pkg1.folderPath).sort(), expectedKept);
+    for (const name of expectedKept) {
+      const source = [f.psdSource, f.aSource, f.sharedLink].find(file => path.basename(file) === name);
+      assert.deepEqual(fs.readFileSync(path.join(pkg1.folderPath, name)), fs.readFileSync(source), name);
+    }
+
+    // Part B: file changes AFTER pre-package-scan (removing Shared.png) -> handoff invalidated, review falls back to 1 bounded proof read.
+    currentPsdFixture = { children: [], linkedFiles: [] };
+    fs.writeFileSync(f.psdSource, `changed after pre-scan removing link raw=${f.sharedLink}`);
+    let fallbackReads = 0;
+    fs.promises.open = async function (p, ...rest) {
+      if (typeof p === 'string' && path.resolve(p) === path.resolve(f.psdSource)) fallbackReads++;
+      return origPromisesOpen.call(this, p, ...rest);
+    };
+    const review2 = await callIpcRaw('projects:prepare-package-review', f.project.id);
+    fs.promises.open = origPromisesOpen;
+    assert.equal(fallbackReads, 1, 'changed file after pre-scan falls back to exactly 1 bounded proof read: ' + fallbackReads);
+    assert.equal(review2.materializable, true, JSON.stringify(review2));
+    assert.ok(review2.token);
+    const expectedRem = [path.basename(f.psdSource), path.basename(f.aSource)].sort();
+    assert.deepEqual(review2.files.map(row => row.name).sort(), expectedRem);
+    const outDir2 = path.join(f.outputDir, 'fallback-removed');
+    fs.mkdirSync(outDir2, { recursive: true });
+    const pkg2 = await callIpcRaw('projects:package', f.project.id, outDir2, review2.token);
+    assert.equal(pkg2.success, true, JSON.stringify(pkg2));
+    assert.deepEqual(fs.readdirSync(pkg2.folderPath).sort(), expectedRem);
+    for (const name of expectedRem) {
+      const source = [f.psdSource, f.aSource].find(file => path.basename(file) === name);
+      assert.deepEqual(fs.readFileSync(path.join(pkg2.folderPath, name)), fs.readFileSync(source), name);
+    }
   } finally {
     fs.promises.open = origPromisesOpen;
     fs.promises.readFile = origPromisesReadFile;
