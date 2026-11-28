@@ -27,7 +27,7 @@ replaceOnce("  isLsofPollInProgress(projectId) {", `  scopeFlag(projectId) { ret
 // Deterministic test-only pause immediately before finalManifest inside projects:package.
 replaceOnce(
   "  return module._compile(`${source}",
-  "  const finalManifestAnchor = '    const finalManifest = await buildCanonicalPackageReviewManifest(id);';\n" +
+  "  const finalManifestAnchor = '    const finalManifest = await buildCanonicalPackageReviewManifest(id';\n" +
   "  assert.equal(source.split(finalManifestAnchor).length - 1, 1, 'final package manifest anchor');\n" +
   "  source = source.replace(finalManifestAnchor, '    if (global.__crateBeforeFinalPackageManifest) await global.__crateBeforeFinalPackageManifest(id);\\n' + finalManifestAnchor);\n" +
   "  return module._compile(`${source}"

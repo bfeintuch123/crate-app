@@ -1025,9 +1025,9 @@ setStub('child_process', () => ({
 
 let currentPsdFixture = { children: [], linkedFiles: [] };
 setStub('ag-psd', () => ({
-  readPsd: () => {
+  readPsd: (...args) => {
     if (currentPsdFixture instanceof Error) throw currentPsdFixture;
-    if (typeof currentPsdFixture === 'function') return currentPsdFixture();
+    if (typeof currentPsdFixture === 'function') return currentPsdFixture(...args);
     return currentPsdFixture;
   },
 }));
@@ -28845,6 +28845,461 @@ test('legacy PSD freshness: pre-scan temporary I/O failure or absent parse verdi
     fs.promises.open = origPromisesOpen;
     fs.promises.stat = origPromisesStat;
     fs.statSync = origStatSync;
+    f.restore();
+  }
+});
+
+test('legacy PSD freshness: multi-source canonical retry reuses unchanged PSD proof while re-verifying changed PSD and failing closed if unsettled', async () => {
+  resetTestHomeWorkspace();
+  storeInstance.set('settings.packageOutputLayoutMode', PACKAGE_OUTPUT_LAYOUT_MODES.FLAT);
+  const origPromisesOpen = fs.promises.open;
+  const origPromisesReadFile = fs.promises.readFile;
+  const origLstatSync = fs.lstatSync;
+  const previousPsdFixture = currentPsdFixture;
+  const loadRealPreloadBridge = () => {
+    const preloadPath = path.resolve(__dirname, '..', 'preload.js');
+    const savedLoad = Module._load;
+    const exposed = new Map();
+    Module._load = function (request, parent, isMain) {
+      if (request === 'electron') {
+        return {
+          contextBridge: { exposeInMainWorld(name, api) { exposed.set(name, api); } },
+          ipcRenderer: {
+            send() {},
+            async invoke(channel, ...args) { return structuredClone(await callIpcRaw(channel, ...args)); },
+            on() {},
+          },
+          webUtils: { getPathForFile: () => '' },
+        };
+      }
+      return savedLoad.call(this, request, parent, isMain);
+    };
+    delete require.cache[preloadPath];
+    try {
+      require(preloadPath);
+    } finally {
+      Module._load = savedLoad;
+      delete require.cache[preloadPath];
+    }
+    return exposed.get('crate');
+  };
+  let project = null;
+  try {
+    const dir = path.join(TEST_HOME, 'Desktop', 'PsdMultiRetry-work');
+    const oldPackage = path.join(dir, 'Earlier Job_2026-11-01');
+    fs.mkdirSync(oldPackage, { recursive: true });
+    const alphaPsd = path.join(dir, 'PsdMultiRetry_Alpha.psd');
+    const betaPsd = path.join(dir, 'PsdMultiRetry_Beta.psd');
+    const aSource = path.join(dir, 'PsdMultiRetry_Accepted.ai');
+    const bSource = path.join(oldPackage, 'PsdMultiRetry_Other.ai');
+    const alphaLink = path.join(dir, 'PsdMultiRetry_AlphaShared.png');
+    const betaLink = path.join(dir, 'PsdMultiRetry_BetaShared.png');
+    const psdBytes = tag => Buffer.concat([
+      Buffer.from('8BPS\0\x01\0\0\0\0\0\0\0\x03\0\0\0\x01\0\0\0\x01\0\x08\0\x03\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0'),
+      Buffer.from(tag, 'utf8'),
+    ]);
+    for (const filePath of [alphaLink, betaLink]) fs.writeFileSync(filePath, `${path.basename(filePath)} bytes`);
+    fs.writeFileSync(alphaPsd, psdBytes('ALPHA_KEEP_V1'));
+    fs.writeFileSync(betaPsd, psdBytes('BETA_KEEP_V1'));
+    writeSyntheticAiFile(aSource, 'accepted document');
+    writeSyntheticAiFile(bSource, 'other document');
+
+    let rows = [];
+    setChildProcessHandler(({ kind, command, args }) => {
+      if (isIllustratorPgrepCheck({ kind, command, args })) return { stdout: '654\n' };
+      if (isOsascriptInvocation({ kind, command, args }, 'crate-ai-active-session.applescript')) {
+        const docs = rows.filter(row => row.startsWith('DOC\t')).length;
+        const links = rows.filter(row => row.startsWith('LINK\t')).length;
+        return { stdout: [...(docs ? [] : ['STATUS\tno-documents']), ...rows, `COMPLETE\t${docs}\t${links}`].join('\n') + '\n' };
+      }
+      return { stdout: '' };
+    });
+    const doc = (source, modified) => `DOC\t${source}\t${path.basename(source)}\t${modified}\ttrue`;
+    const link = (source, linked, modified) => `LINK\t${source}\t${path.basename(source)}\t${linked}\t${modified}\ttrue`;
+    const aRows = [doc(aSource, false)];
+    const bRows = [doc(bSource, false), link(bSource, alphaLink, false), link(bSource, betaLink, false)];
+
+    // Admit Alpha.psd, Beta.psd, and Accepted.ai in one initial legacy batch (valid 8BPS headers -> clean scanned receipts, zero unresolved).
+    currentPsdFixture = { readActualSavedPsd: true };
+    project = await createProject('PsdMultiRetry mixed origin');
+    const poll = async () => { await runTrackedIntervalCallbacks(); await metadataTestHooks.waitForWatcherIdle(project.id); };
+    manualDialogFor([alphaPsd, betaPsd, aSource]);
+    await callIpc('projects:add-files', project.id);
+    await waitForProject(project.id, item =>
+      (item.files || []).some(file => file.path === alphaPsd) &&
+      (item.files || []).some(file => file.path === betaPsd)
+    );
+    if ((await getProject(project.id)).assetBaseline?.status === 'decision-required') {
+      assert.equal((await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include')).success, true);
+    }
+    const resolveAllWorkingFileChoices = async () => {
+      for (let guard = 0; guard < 6; guard++) {
+        const card = ((await callIpcRaw('projects:get-asset-workspace', project.id)).workingFileChoices?.choices || [])[0];
+        if (!card) break;
+        const choice = card.ready ? 'keep-both' : 'retry';
+        const res = await callIpcRaw('projects:resolve-working-file-choice', project.id,
+          { id: card.id, revision: card.revision, choice, predecessorIdentity: null });
+        assert.equal(res.success, true, JSON.stringify({ card, res }));
+      }
+      assert.deepEqual((await callIpcRaw('projects:get-asset-workspace', project.id)).workingFileChoices?.choices || [], []);
+    };
+    await resolveAllWorkingFileChoices();
+    // Discover AlphaShared.png (owned by Alpha.psd) and BetaShared.png (owned by Beta.psd) into project.files FIRST,
+    // then let Illustrator poll bSource so both rows gain hidden owner bSource.
+    currentPsdFixture = buf => {
+      const text = Buffer.isBuffer(buf) ? buf.toString('utf8') : '';
+      if (text.includes('BETA_KEEP')) return { children: [{ linkedFile: { fullPath: betaLink } }], linkedFiles: [] };
+      if (text.includes('BETA_DROP')) return { children: [], linkedFiles: [] };
+      if (text.includes('ALPHA_KEEP')) return { children: [{ linkedFile: { fullPath: alphaLink } }], linkedFiles: [] };
+      return { children: [], linkedFiles: [] };
+    };
+    await callIpcRaw('projects:pre-package-scan', project.id);
+    rows = aRows;
+    await poll();
+    rows = [...aRows, ...bRows];
+    await poll();
+    await resolveAllWorkingFileChoices();
+    // Re-watch with both Illustrator docs open so bSource becomes hidden baseline owner of both shared links.
+    await callIpc('projects:pause', project.id);
+    await callIpc('projects:start-watching', project.id);
+    await poll();
+    await callIpc('projects:pause', project.id);
+
+    // Wire real renderer/app.js showPackageModal -> preload.js -> main.js.
+    const { vm, scope } = needsSaveRendererFixture;
+    const { document } = scope.createInteractiveRendererDom();
+    const realBridge = loadRealPreloadBridge();
+    let lastPreparedReview = null;
+    let inPrepareReview = false;
+    const crate = {
+      ...realBridge,
+      getProjects: async () => structuredClone(await callIpc('projects:get-all')),
+      getAssetWorkspace: async projectId => structuredClone(await callIpc('projects:get-asset-workspace', projectId)),
+      getFileVisual: async () => null,
+      getUsage: async () => ({ packagesThisMonth: 0, packageLimit: 25 }),
+      preparePackageReview: async (...args) => {
+        inPrepareReview = true;
+        try {
+          lastPreparedReview = await realBridge.preparePackageReview(...args);
+          return lastPreparedReview;
+        } finally {
+          inPrepareReview = false;
+        }
+      },
+    };
+    const renderer = scope.loadRendererHelpers(document, { crate });
+    renderer.testProjects = structuredClone(await callIpc('projects:get-all'));
+    renderer.testProjectId = project.id;
+    vm.runInContext(`
+      state.projects = testProjects;
+      state.selectedProjectId = testProjectId;
+      state.settings = { namingTemplate: '{Project}_{Date}', showPackageDetails: false };
+    `, renderer);
+
+    // Part A: Same-click showPackageModal() (pre-scan + canonical retry).
+    // Pre-scan verifies Alpha.psd (1 open) and Beta.psd (1 open).
+    // During prepare-package-review attempt 0, Beta.psd changes (dropping BetaShared.png) while Alpha.psd is unchanged.
+    // Retry attempt 1 MUST reuse Alpha.psd (0 extra opens) and re-read ONLY Beta.psd (1 open).
+    fs.writeFileSync(alphaPsd, 'ALPHA_KEEP_V2');
+    fs.writeFileSync(betaPsd, 'BETA_KEEP_V2');
+
+    let alphaTotalOpens = 0;
+    let betaTotalOpens = 0;
+    let unboundedReads = 0;
+    let betaMutatedMidReview = false;
+    let betaLstatCount = 0;
+    fs.promises.readFile = async function (p, ...rest) {
+      if (typeof p === 'string' && [path.resolve(alphaPsd), path.resolve(betaPsd)].includes(path.resolve(p))) unboundedReads++;
+      return origPromisesReadFile.call(this, p, ...rest);
+    };
+    fs.promises.open = async function (p, ...rest) {
+      if (typeof p === 'string') {
+        const resolved = path.resolve(p);
+        if (resolved === path.resolve(alphaPsd)) alphaTotalOpens++;
+        if (resolved === path.resolve(betaPsd)) betaTotalOpens++;
+      }
+      return origPromisesOpen.call(this, p, ...rest);
+    };
+    fs.lstatSync = function (p, ...rest) {
+      const res = origLstatSync.call(this, p, ...rest);
+      // Inside prepare-package-review attempt 0: lstat #1 validates Beta.psd's pre-scan handoff;
+      // mutating on lstat #2 (entries/proofSources capture) forces attempt 0 -> attempt 1 canonical retry.
+      if (inPrepareReview && typeof p === 'string' && path.resolve(p) === path.resolve(betaPsd) && !betaMutatedMidReview) {
+        if (++betaLstatCount === 2) {
+          betaMutatedMidReview = true;
+          fs.writeFileSync(betaPsd, 'BETA_DROP_V3');
+        }
+      }
+      return res;
+    };
+    const openedA = await renderer.showPackageModal();
+    fs.lstatSync = origLstatSync;
+    fs.promises.open = origPromisesOpen;
+    fs.promises.readFile = origPromisesReadFile;
+    assert.equal(openedA, true, 'multi-source retry showPackageModal succeeded: ' + JSON.stringify(lastPreparedReview));
+    assert.equal(betaMutatedMidReview, true, 'Beta.psd mutated mid-review to force canonical retry');
+    assert.equal(unboundedReads, 0, 'bounded reader used throughout (zero unbounded readFile)');
+    assert.equal(alphaTotalOpens, 1, 'unchanged Alpha.psd opened once in pre-scan and reused across canonical retry (0 re-reads): ' + alphaTotalOpens);
+    assert.equal(betaTotalOpens, 2, 'changed Beta.psd opened once in pre-scan and re-verified once on canonical retry: ' + betaTotalOpens);
+    assert.equal(lastPreparedReview?.materializable, true, JSON.stringify(lastPreparedReview));
+    assert.deepEqual(
+      lastPreparedReview.files.map(row => row.name).sort(),
+      [path.basename(aSource), path.basename(alphaPsd), path.basename(alphaLink), path.basename(betaPsd)].sort(),
+      'AlphaShared.png kept via reused unchanged Alpha.psd proof; BetaShared.png dropped via re-verified Beta.psd'
+    );
+
+    // Part B: No-pre-scan canonical retry (showPackageModal({ runPreScan: false })).
+    // Attempt 0 verifies Alpha.psd (1 open) and Beta.psd (1 open). Mid-review Beta.psd changes to restore BetaShared.png.
+    // Attempt 1 reuses Alpha.psd (still 1 open total!) and re-verifies ONLY Beta.psd (2 opens total).
+    renderer.hidePackageReviewDialog();
+    let alphaNoPreScanOpens = 0;
+    let betaNoPreScanOpens = 0;
+    let betaRestoredMidReview = false;
+    let betaLstatCountB = 0;
+    fs.promises.open = async function (p, ...rest) {
+      if (typeof p === 'string') {
+        const resolved = path.resolve(p);
+        if (resolved === path.resolve(alphaPsd)) alphaNoPreScanOpens++;
+        if (resolved === path.resolve(betaPsd)) betaNoPreScanOpens++;
+      }
+      return origPromisesOpen.call(this, p, ...rest);
+    };
+    fs.lstatSync = function (p, ...rest) {
+      const res = origLstatSync.call(this, p, ...rest);
+      // Inside attempt 0 after Beta.psd's canonical open completed (betaNoPreScanOpens === 1):
+      // lstat #1 is afterParseReviewFingerprint; mutating on lstat #2 (entries capture) forces attempt 0 -> attempt 1 retry.
+      if (inPrepareReview && typeof p === 'string' && path.resolve(p) === path.resolve(betaPsd) && betaNoPreScanOpens === 1 && !betaRestoredMidReview) {
+        if (++betaLstatCountB === 2) {
+          betaRestoredMidReview = true;
+          fs.writeFileSync(betaPsd, 'BETA_KEEP_V4');
+        }
+      }
+      return res;
+    };
+    const openedB = await renderer.showPackageModal({ runPreScan: false });
+    fs.lstatSync = origLstatSync;
+    fs.promises.open = origPromisesOpen;
+    assert.equal(openedB, true, 'no-pre-scan multi-source retry succeeded: ' + JSON.stringify(lastPreparedReview));
+    assert.equal(betaRestoredMidReview, true, 'Beta.psd changed mid-review on no-pre-scan path');
+    assert.equal(alphaNoPreScanOpens, 1, 'no-pre-scan retry retains verified Alpha.psd across attempt 0 -> 1 without re-reading: ' + alphaNoPreScanOpens);
+    assert.equal(betaNoPreScanOpens, 2, 'no-pre-scan retry re-reads ONLY changed Beta.psd: ' + betaNoPreScanOpens);
+    assert.deepEqual(
+      lastPreparedReview.files.map(row => row.name).sort(),
+      [path.basename(aSource), path.basename(alphaPsd), path.basename(alphaLink), path.basename(betaPsd), path.basename(betaLink)].sort(),
+      'restored BetaShared.png included alongside AlphaShared.png'
+    );
+
+    // Part C: Unsettled changed Beta.psd across retries fails closed without spuriously re-reading unchanged Alpha.psd.
+    fs.writeFileSync(betaPsd, 'BETA_KEEP_V5_UNSETTLED');
+    let alphaUnsettledOpens = 0;
+    let betaUnsettledAttempts = 0;
+    fs.promises.open = async function (p, ...rest) {
+      if (typeof p === 'string') {
+        const resolved = path.resolve(p);
+        if (resolved === path.resolve(alphaPsd)) alphaUnsettledOpens++;
+        if (resolved === path.resolve(betaPsd)) {
+          betaUnsettledAttempts++;
+          const err = new Error('temporary busy Beta.psd');
+          err.code = 'EBUSY';
+          throw err;
+        }
+      }
+      return origPromisesOpen.call(this, p, ...rest);
+    };
+    const unsettled = await callIpcRaw('projects:prepare-package-review', project.id);
+    fs.promises.open = origPromisesOpen;
+    assert.equal(unsettled.token, undefined, 'unsettled Beta.psd MUST fail closed without minting a token: ' + JSON.stringify(unsettled));
+    assert.equal(unsettled.error, 'package_review_unstable', JSON.stringify(unsettled));
+    assert.equal(alphaUnsettledOpens, 1, 'unchanged Alpha.psd verified once and reused across retries even while Beta.psd remains unsettled: ' + alphaUnsettledOpens);
+    assert.equal(betaUnsettledAttempts, 4, 'unsettled Beta.psd retried across all 4 bounded canonical attempts: ' + betaUnsettledAttempts);
+  } finally {
+    fs.lstatSync = origLstatSync;
+    fs.promises.open = origPromisesOpen;
+    fs.promises.readFile = origPromisesReadFile;
+    setUtilityProcessHandler(null);
+    setChildProcessHandler(null);
+    currentPsdFixture = previousPsdFixture;
+    if (project) await callIpc('projects:pause', project.id).catch(() => {});
+  }
+});
+
+test('legacy PSD freshness: destination-only replacement during Package confirm reuses verified PSD proof without redundant reads while re-verifying changed PSD', async () => {
+  const f = await runMixedOriginSharedSession('PsdDestReplacement', { acceptedPlacesShared: false });
+  const origPromisesOpen = fs.promises.open;
+  const origPromisesReadFile = fs.promises.readFile;
+  const loadRealPreloadBridge = () => {
+    const preloadPath = path.resolve(__dirname, '..', 'preload.js');
+    const savedLoad = Module._load;
+    const exposed = new Map();
+    Module._load = function (request, parent, isMain) {
+      if (request === 'electron') {
+        return {
+          contextBridge: { exposeInMainWorld(name, api) { exposed.set(name, api); } },
+          ipcRenderer: {
+            send() {},
+            async invoke(channel, ...args) { return structuredClone(await callIpcRaw(channel, ...args)); },
+            on() {},
+          },
+          webUtils: { getPathForFile: () => '' },
+        };
+      }
+      return savedLoad.call(this, request, parent, isMain);
+    };
+    delete require.cache[preloadPath];
+    try {
+      require(preloadPath);
+    } finally {
+      Module._load = savedLoad;
+      delete require.cache[preloadPath];
+    }
+    return exposed.get('crate');
+  };
+  const expectedKept = [path.basename(f.psdSource), path.basename(f.aSource), path.basename(f.sharedLink)].sort();
+  const expectedRem = [path.basename(f.psdSource), path.basename(f.aSource)].sort();
+  try {
+    await runPsdOnlySetupChecks(f);
+    await f.reWatch(f.bothOpen);
+    await callIpc('projects:pause', f.project.id);
+
+    const { vm, scope } = needsSaveRendererFixture;
+    const { document, elements } = scope.createInteractiveRendererDom();
+    const realBridge = loadRealPreloadBridge();
+    let prepareCalls = 0;
+    const crate = {
+      ...realBridge,
+      getProjects: async () => structuredClone(await callIpc('projects:get-all')),
+      getAssetWorkspace: async projectId => structuredClone(await callIpc('projects:get-asset-workspace', projectId)),
+      getFileVisual: async () => null,
+      getUsage: async () => ({ packagesThisMonth: 0, packageLimit: 25 }),
+      preparePackageReview: async (...args) => {
+        prepareCalls++;
+        return realBridge.preparePackageReview(...args);
+      },
+    };
+    const renderer = scope.loadRendererHelpers(document, { crate });
+    const outDir1 = path.join(f.outputDir, 'dest-collision-pre');
+    fs.mkdirSync(outDir1, { recursive: true });
+    renderer.testProjects = structuredClone(await callIpc('projects:get-all'));
+    renderer.testProjectId = f.project.id;
+    renderer.testOutDir1 = outDir1;
+    vm.runInContext(`
+      state.projects = testProjects;
+      state.selectedProjectId = testProjectId;
+      state.settings = { namingTemplate: '{Project}_{Date}', showPackageDetails: false };
+      state.packageOutputPath = testOutDir1;
+    `, renderer);
+
+    // Part A: Pre-staging destination-only collision through real UI (showPackageModal -> confirmPackage).
+    currentPsdFixture = { children: [{ linkedFile: { fullPath: f.sharedLink } }], linkedFiles: [] };
+    fs.writeFileSync(f.psdSource, 'dest-replacement v1 keeping link');
+    assert.equal(await renderer.showPackageModal(), true);
+    const initialFolderName = elements['modal-folder-name'].textContent;
+    assert.ok(initialFolderName, 'initial Package Review folderName populated');
+    // Occupy the initial destination folder before clicking Confirm Package.
+    fs.mkdirSync(path.join(outDir1, initialFolderName), { recursive: true });
+
+    const prepareBeforeConfirm = prepareCalls;
+    let confirmCollisionOpens = 0;
+    let confirmCollisionUnbounded = 0;
+    fs.promises.readFile = async function (p, ...rest) {
+      if (typeof p === 'string' && path.resolve(p) === path.resolve(f.psdSource)) confirmCollisionUnbounded++;
+      return origPromisesReadFile.call(this, p, ...rest);
+    };
+    fs.promises.open = async function (p, ...rest) {
+      if (typeof p === 'string' && path.resolve(p) === path.resolve(f.psdSource)) confirmCollisionOpens++;
+      return origPromisesOpen.call(this, p, ...rest);
+    };
+    await renderer.confirmPackage();
+    fs.promises.readFile = origPromisesReadFile;
+    fs.promises.open = origPromisesOpen;
+
+    assert.equal(confirmCollisionUnbounded, 0, 'destination collision confirm uses bounded I/O only');
+    assert.equal(confirmCollisionOpens, 1, 'destination-only replacement reuses pre-scan proof (1 pre-scan open, 0 redundant review/package opens): ' + confirmCollisionOpens);
+    assert.equal(prepareCalls, prepareBeforeConfirm, 'renderer renders supplied destination-bound review directly without extra preparePackageReview');
+    const replacementFolderName = elements['modal-folder-name'].textContent;
+    assert.equal(replacementFolderName, `${initialFolderName}_1`, 'destination-only replacement increments folder suffix');
+    assert.equal(elements['btn-confirm-package'].disabled, false);
+
+    // Confirming the destination-bound replacement packages cleanly into <folderName>_1.
+    await renderer.confirmPackage();
+    const published1 = vm.runInContext('state.lastPackagedPath', renderer);
+    assert.equal(path.basename(published1), replacementFolderName);
+    assert.deepEqual(fs.readdirSync(published1).sort(), expectedKept);
+    assert.deepEqual(fs.readFileSync(path.join(published1, path.basename(f.sharedLink))), fs.readFileSync(f.sharedLink));
+
+    // Part B: Publish-time PackageDestinationOccupiedError -> refreshedPackageDestinationReviewChangedResult
+    // reuses unchanged Cover.psd proof (1 copy open only, 0 redundant proof reads across manifest1/finalManifest/replacement).
+    const outDir2 = path.join(f.outputDir, 'dest-collision-publish');
+    fs.mkdirSync(outDir2, { recursive: true });
+    const revScan2 = await callIpcRaw('projects:pre-package-scan', f.project.id);
+    const review2 = await callIpcRaw('projects:prepare-package-review', f.project.id, outDir2, revScan2.proofHandoffToken);
+    assert.equal(review2.materializable, true, JSON.stringify(review2));
+    const confirmScan2 = await callIpcRaw('projects:pre-package-scan', f.project.id);
+    assert.equal(typeof confirmScan2.proofHandoffToken, 'string');
+
+    let publishCollisionCreated = false;
+    let publishCollisionPkgOpens = 0;
+    fs.promises.open = async function (p, ...rest) {
+      const handle = await origPromisesOpen.call(this, p, ...rest);
+      if (typeof p === 'string' && path.resolve(p) === path.resolve(f.psdSource)) {
+        publishCollisionPkgOpens++;
+        if (!publishCollisionCreated) {
+          publishCollisionCreated = true;
+          // Occupy the exact destination folder after openReviewedPackageSources so publishPrivatePackageDestination throws PackageDestinationOccupiedError.
+          fs.mkdirSync(path.join(outDir2, review2.folderName), { recursive: true });
+        }
+      }
+      return handle;
+    };
+    const occupiedRes = await callIpcRaw('projects:package', f.project.id, outDir2, review2.token, confirmScan2.proofHandoffToken);
+    fs.promises.open = origPromisesOpen;
+    assert.equal(publishCollisionCreated, true, 'destination folder occupied mid-staging');
+    assert.equal(occupiedRes.error, 'package_review_changed', JSON.stringify(occupiedRes));
+    assert.equal(occupiedRes.reason, 'package_destination_changed', JSON.stringify(occupiedRes));
+    assert.equal(occupiedRes.review?.materializable, true, JSON.stringify(occupiedRes));
+    assert.equal(occupiedRes.review?.folderName, `${review2.folderName}_1`);
+    assert.deepEqual(occupiedRes.review.files.map(row => row.name).sort(), expectedKept);
+    assert.equal(publishCollisionPkgOpens, 1,
+      'publish-time destination-only replacement opens Cover.psd once for copy only (0 redundant proof reads): ' + publishCollisionPkgOpens);
+    assert.deepEqual(fs.readdirSync(path.join(outDir2, review2.folderName)), [], 'occupied destination remains untouched');
+
+    // Part C: Publish-time destination collision when Cover.psd ALSO changed mid-staging ->
+    // re-verifies changed Cover.psd via bounded read and reflects updated link state (Shared.png removed).
+    const outDir3 = path.join(f.outputDir, 'dest-collision-plus-psd-change');
+    fs.mkdirSync(outDir3, { recursive: true });
+    const revScan3 = await callIpcRaw('projects:pre-package-scan', f.project.id);
+    const review3 = await callIpcRaw('projects:prepare-package-review', f.project.id, outDir3, revScan3.proofHandoffToken);
+    assert.equal(review3.materializable, true, JSON.stringify(review3));
+    const confirmScan3 = await callIpcRaw('projects:pre-package-scan', f.project.id);
+    assert.equal(typeof confirmScan3.proofHandoffToken, 'string');
+
+    let mutatedWithCollision = false;
+    let collisionPlusChangeOpens = 0;
+    fs.promises.open = async function (p, ...rest) {
+      const handle = await origPromisesOpen.call(this, p, ...rest);
+      if (typeof p === 'string' && path.resolve(p) === path.resolve(f.psdSource)) {
+        collisionPlusChangeOpens++;
+        if (!mutatedWithCollision) {
+          mutatedWithCollision = true;
+          fs.mkdirSync(path.join(outDir3, review3.folderName), { recursive: true });
+          currentPsdFixture = { children: [], linkedFiles: [] };
+          fs.writeFileSync(f.psdSource, `dest-replacement v2 removed mid-staging raw=${f.sharedLink}`);
+        }
+      }
+      return handle;
+    };
+    const bothChangedRes = await callIpcRaw('projects:package', f.project.id, outDir3, review3.token, confirmScan3.proofHandoffToken);
+    fs.promises.open = origPromisesOpen;
+    assert.equal(mutatedWithCollision, true);
+    assert.equal(bothChangedRes.error, 'package_review_changed', JSON.stringify(bothChangedRes));
+    assert.equal(bothChangedRes.review?.materializable, true, JSON.stringify(bothChangedRes));
+    assert.deepEqual(bothChangedRes.review.files.map(row => row.name).sort(), expectedRem,
+      'destination collision combined with master PSD change re-verifies Cover.psd and drops Shared.png');
+    assert.equal(collisionPlusChangeOpens, 2, 'copy open + 1 canonical re-verification open for changed Cover.psd: ' + collisionPlusChangeOpens);
+    assert.deepEqual(fs.readdirSync(path.join(outDir3, review3.folderName)), [], 'occupied destination remains untouched');
+  } finally {
+    fs.promises.open = origPromisesOpen;
+    fs.promises.readFile = origPromisesReadFile;
     f.restore();
   }
 });

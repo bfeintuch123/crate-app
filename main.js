@@ -5245,35 +5245,51 @@ function consumeVerifiedPsdProofActionHandoff(projectId, token) {
   return stored.entries;
 }
 
-function getValidActionPsdProofHandoff(actionProofHandoff, project, psdFile) {
+function getValidActionPsdProofHandoff(actionProofHandoff, project, psdFile, {
+  operation = null,
+  accountAuthorization = null,
+} = {}) {
   if (!(actionProofHandoff instanceof Map) || !project || !psdFile || hasWorkingSourceSelectionState(project)) return null;
+  if (operation && !operation.current()) return null;
+  if (accountAuthorization && !isPackageReviewAuthorizationCurrent(accountAuthorization)) return null;
   const key = getAssetBaselineSourceRecoveryRouteKey(project, psdFile);
   if (!key) return null;
   const handoff = actionProofHandoff.get(key);
   if (!handoff || handoff.projectId !== project.id || handoff.routeKey !== key) return null;
   if (!isPackageReviewAuthorizationCurrent(handoff.accountAuthorization) ||
-      Date.now() - handoff.verifiedAt > PACKAGE_REVIEW_TOKEN_TTL_MS) {
+      Date.now() - handoff.verifiedAt > PACKAGE_REVIEW_TOKEN_TTL_MS ||
+      !isEligibleLegacyIncludedPsdProofTarget(project, psdFile) ||
+      handoff.normalizedPath !== normalizeTrackedFilePath(psdFile.path) ||
+      handoff.selectionRevision !== getWorkingSourceSelection(project, psdFile).revision) {
     actionProofHandoff.delete(key);
     return null;
   }
-  if (handoff.normalizedPath !== normalizeTrackedFilePath(psdFile.path)) return null;
-  if (handoff.selectionRevision !== getWorkingSourceSelection(project, psdFile).revision) return null;
   const currentDisk = getWorkingSourceDiskIdentity({ path: psdFile.path });
-  if (!currentDisk || !isWorkingSourceDiskIdentityEqual(handoff.sourceIdentity, currentDisk)) return null;
-  if (!packageReviewFingerprintsMatch(handoff.reviewSourceFingerprint, getPackageReviewSourceFingerprint(psdFile.path))) return null;
+  const currentReviewFingerprint = getPackageReviewSourceFingerprint(psdFile.path);
+  if (!currentDisk || currentReviewFingerprint?.state !== 'present' ||
+      !isWorkingSourceDiskIdentityEqual(handoff.sourceIdentity, currentDisk) ||
+      !packageReviewFingerprintsMatch(handoff.reviewSourceFingerprint, currentReviewFingerprint)) {
+    actionProofHandoff.delete(key);
+    return null;
+  }
   const proof = getPsdExternalLinkProof(project, psdFile);
   if (handoff.outcome === 'current') {
     if (proof?.status !== 'current' || proof.attempt !== handoff.proofAttempt ||
         proof.sourceFingerprint !== handoff.sourceFingerprint ||
         !isWorkingSourceDiskIdentityEqual(proof.sourceIdentity, currentDisk)) {
+      actionProofHandoff.delete(key);
       return null;
     }
     return handoff;
   }
   if (handoff.outcome === 'deterministic-unavailable') {
-    if (proof && proof.status !== 'stale') return null;
+    if (proof && proof.status !== 'stale') {
+      actionProofHandoff.delete(key);
+      return null;
+    }
     return handoff;
   }
+  actionProofHandoff.delete(key);
   return null;
 }
 
@@ -5551,7 +5567,10 @@ async function refreshProofDependentLegacyPsdsForReview(
   for (const file of targets) {
     if (!operation.current()) return { transient: true };
     const key = getAssetBaselineSourceRecoveryRouteKey(project, file);
-    const handoff = getValidActionPsdProofHandoff(actionProofHandoff, project, file);
+    const handoff = getValidActionPsdProofHandoff(actionProofHandoff, project, file, {
+      operation,
+      accountAuthorization,
+    });
     if (handoff) {
       if (handoff.outcome === 'current' && key && verifiedCurrentProofs) {
         verifiedCurrentProofs.set(key, {
@@ -5566,14 +5585,18 @@ async function refreshProofDependentLegacyPsdsForReview(
     }
     const selectionRevision = getWorkingSourceSelection(project, file).revision;
     const res = await refreshLegacyPsdExternalLinkProofForPath(projectId, file.path, operation.current, { verifyContent: true });
-    if (res?.outcome === 'transient') return { transient: true };
+    if (res?.outcome === 'transient') {
+      if (key && invocationProofEntries instanceof Map) invocationProofEntries.delete(key);
+      return { transient: true };
+    }
     if (res?.outcome === 'current' && key) {
       verifiedCurrentProofs?.set(key, {
         identity: res.identity,
         proofAttempt: res.proofAttempt,
         sourceFingerprint: res.sourceFingerprint,
       });
-      if (invocationProofEntries instanceof Map && accountAuthorization && isPackageReviewAuthorizationCurrent(accountAuthorization)) {
+      if (invocationProofEntries instanceof Map && operation.current() &&
+          accountAuthorization && isPackageReviewAuthorizationCurrent(accountAuthorization)) {
         invocationProofEntries.set(key, {
           projectId,
           routeKey: key,
@@ -5590,7 +5613,8 @@ async function refreshProofDependentLegacyPsdsForReview(
       }
     } else if (res?.outcome === 'deterministic-unavailable' && key) {
       verifiedDeterministicUnavailable?.set(key, res.identity);
-      if (invocationProofEntries instanceof Map && accountAuthorization && isPackageReviewAuthorizationCurrent(accountAuthorization)) {
+      if (invocationProofEntries instanceof Map && operation.current() &&
+          accountAuthorization && isPackageReviewAuthorizationCurrent(accountAuthorization)) {
         invocationProofEntries.set(key, {
           projectId,
           routeKey: key,
@@ -5605,6 +5629,8 @@ async function refreshProofDependentLegacyPsdsForReview(
           outcome: 'deterministic-unavailable',
         });
       }
+    } else if (key && invocationProofEntries instanceof Map) {
+      invocationProofEntries.delete(key);
     }
     await new Promise(resolve => setImmediate(resolve));
   }
@@ -26591,6 +26617,14 @@ async function buildCanonicalPackageReviewManifest(projectId, {
   const accountAuthorization = capturePackageReviewAuthorization();
   await refreshWorkingSourceLocators(projectId);
   const reviewOperation = captureProjectOperation(projectId);
+  const retainedProofEntries = invocationProofEntries instanceof Map
+    ? invocationProofEntries
+    : new Map(actionProofHandoff instanceof Map ? actionProofHandoff : []);
+  if (invocationProofEntries instanceof Map && actionProofHandoff instanceof Map && actionProofHandoff !== invocationProofEntries) {
+    for (const [key, entry] of actionProofHandoff) {
+      if (!retainedProofEntries.has(key)) retainedProofEntries.set(key, entry);
+    }
+  }
   try {
   for (let attempt = 0; attempt < 4; attempt++) {
     let project = getProjects().find(item => item && item.id === projectId);
@@ -26610,8 +26644,8 @@ async function buildCanonicalPackageReviewManifest(projectId, {
         verifiedDeterministicUnavailable,
         verifiedCurrentProofs,
         accountAuthorization,
-        attempt === 0 ? actionProofHandoff : null,
-        invocationProofEntries
+        retainedProofEntries,
+        retainedProofEntries
       );
       if (proofRefresh?.transient) continue;
       project = getProjects().find(item => item && item.id === projectId);
@@ -27509,8 +27543,8 @@ async function createPackageDestinationReviewChangedResult(projectId, manifest, 
   };
 }
 
-async function refreshedPackageDestinationReviewChangedResult(projectId, outputPath, isCurrent = null) {
-  const manifest = await buildCanonicalPackageReviewManifest(projectId);
+async function refreshedPackageDestinationReviewChangedResult(projectId, outputPath, isCurrent = null, options = {}) {
+  const manifest = await buildCanonicalPackageReviewManifest(projectId, options);
   if (isCurrent && !isCurrent()) return { error: 'stale_activation' };
   if (manifest.error) return { error: manifest.error };
   if (!manifest.materializable) {
@@ -28874,7 +28908,10 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
   } catch (error) {
     if (error instanceof PackageReviewChangedError) {
       if (!isPackageActivationCurrent()) return { error: 'stale_activation' };
-      return await refreshedPackageReviewChangedResult(id, isPackageActivationCurrent);
+      return await refreshedPackageReviewChangedResult(id, isPackageActivationCurrent, {
+        actionProofHandoff: invocationProofEntries,
+        invocationProofEntries,
+      });
     }
     throw error;
   }
@@ -29260,13 +29297,19 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
     if (err instanceof PackageDestinationOccupiedError) {
       if (!await cleanupStaging()) return { error: 'package_cleanup_failed' };
       if (!isPackageActivationCurrent()) return { error: 'stale_activation' };
-      return await refreshedPackageDestinationReviewChangedResult(id, outputPath, isPackageActivationCurrent);
+      return await refreshedPackageDestinationReviewChangedResult(id, outputPath, isPackageActivationCurrent, {
+        actionProofHandoff: invocationProofEntries,
+        invocationProofEntries,
+      });
     }
     if (err instanceof PackageReviewChangedError) {
       embeddedPsdReviewCache.clear();
       if (!await cleanupStaging()) return { error: 'package_cleanup_failed' };
       if (!isPackageActivationCurrent()) return { error: 'stale_activation' };
-      return await refreshedPackageReviewChangedResult(id, isPackageActivationCurrent);
+      return await refreshedPackageReviewChangedResult(id, isPackageActivationCurrent, {
+        actionProofHandoff: invocationProofEntries,
+        invocationProofEntries,
+      });
     }
     if (!packagePublished) return await failPackage(err);
     clearPackageAutoForegroundSuppression();
