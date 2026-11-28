@@ -26715,12 +26715,16 @@ test('legacy PSD freshness: watched legacy save removing link drops stale proof 
     assert.ok(earlier.files.some(row => row.name === path.basename(f.sharedLink)));
 
     // Designer removes the placed image from the PSD and saves on the ordinary legacy save route.
+    const beforeReceiptSnapshot = JSON.stringify(f.stored().workingSourceVerification);
     currentPsdFixture = { children: [], linkedFiles: [] };
     fs.writeFileSync(f.psdSource, 'synthetic PSD bytes, legacy save with link removed');
+    const v2Digest = crypto.createHash('sha256').update(fs.readFileSync(f.psdSource)).digest('hex');
     await emitWatcher('change', f.psdSource);
-    await waitForProject(f.project.id, item => Object.values(item.workingSourceVerification || {})
-      .some(r => r?.provider === 'psd-ordinary' && r.status === 'scanned' && (r.requiredReferences || []).length === 0), 4000);
+    await waitForProject(f.project.id, item => Object.values(item.psdExternalLinkProof || {})
+      .some(p => p?.status === 'current' && p.sourceFingerprint === v2Digest && (p.requiredReferences || []).length === 0), 4000);
     await metadataTestHooks.waitForWatcherIdle(f.project.id);
+    assert.equal(JSON.stringify(f.stored().workingSourceVerification), beforeReceiptSnapshot,
+      'legacy PSD save writes external refs solely to psdExternalLinkProof without mutating generic workingSourceVerification');
 
     // Earlier review approval must be refused after the legacy PSD save.
     const refusedDir = path.join(f.outputDir, 'refused');
@@ -26758,18 +26762,22 @@ test('legacy PSD freshness: watched legacy save keeping link preserves verified 
     assert.ok(earlier.token);
 
     // Designer edits the PSD and saves while keeping Shared.png linked.
+    const beforeReceiptSnapshot = JSON.stringify(f.stored().workingSourceVerification);
     currentPsdFixture = { children: [{ linkedFile: { fullPath: f.sharedLink } }], linkedFiles: [] };
     fs.writeFileSync(f.psdSource, 'synthetic PSD bytes, legacy edit keeping shared link');
+    const v2Digest = crypto.createHash('sha256').update(fs.readFileSync(f.psdSource)).digest('hex');
     await emitWatcher('change', f.psdSource);
-    await waitForProject(f.project.id, item => Object.values(item.workingSourceVerification || {})
-      .some(r => r?.provider === 'psd-ordinary' && r.status === 'scanned'), 4000);
+    await waitForProject(f.project.id, item => Object.values(item.psdExternalLinkProof || {})
+      .some(p => p?.status === 'current' && p.sourceFingerprint === v2Digest), 4000);
     await metadataTestHooks.waitForWatcherIdle(f.project.id);
 
-    // Receipt must be refreshed as psd-ordinary (never worker declaration proof), and earlier token refused.
-    const receipts = Object.values(f.stored().workingSourceVerification || {});
-    assert.ok(receipts.some(r => r?.status === 'scanned' && r.provider === 'psd-ordinary' &&
-      (r.requiredReferences || []).some(ref => path.basename(ref?.path || '') === path.basename(f.sharedLink))),
-      'legacy save refreshes ordinary PSD receipt: ' + JSON.stringify(receipts));
+    // Proof must be refreshed solely in psdExternalLinkProof (never mutating generic workingSourceVerification), and earlier token refused.
+    assert.equal(JSON.stringify(f.stored().workingSourceVerification), beforeReceiptSnapshot,
+      'legacy save must not mutate generic workingSourceVerification receipt');
+    const proofs = Object.values(f.stored().psdExternalLinkProof || {});
+    assert.ok(proofs.some(p => p?.status === 'current' && p.sourceFingerprint === v2Digest &&
+      (p.requiredReferences || []).some(ref => path.basename(ref?.path || '') === path.basename(f.sharedLink))),
+      'legacy save refreshes separate PSD external link proof: ' + JSON.stringify(proofs));
     const refusedDir = path.join(f.outputDir, 'refused');
     fs.mkdirSync(refusedDir, { recursive: true });
     const refused = await callIpcRaw('projects:package', f.project.id, refusedDir, earlier.token);
@@ -26814,6 +26822,7 @@ test('legacy PSD freshness: watched legacy save that fails to parse invalidates 
     assert.ok(earlier.token);
 
     // Corrupt/unreadable PSD save on watched legacy route.
+    const beforeReceiptSnapshot = JSON.stringify(f.stored().workingSourceVerification);
     currentPsdFixture = new Error('synthetic corrupt PSD on legacy save');
     fs.writeFileSync(f.psdSource, 'corrupt PSD bytes on legacy save');
     await emitWatcher('change', f.psdSource);
@@ -26821,12 +26830,10 @@ test('legacy PSD freshness: watched legacy save that fails to parse invalidates 
     await new Promise(resolve => originalSetTimeout(resolve, 2300));
     await metadataTestHooks.waitForWatcherIdle(f.project.id);
 
-    const psdReceipts = Object.values(f.stored().workingSourceVerification || {})
-      .filter(r => typeof r?.provider === 'string' && r.provider.startsWith('psd-'));
-    assert.ok(psdReceipts.length > 0 && psdReceipts.every(r => r?.status === 'stale'),
-      'failed legacy save marks PSD receipt stale: ' + JSON.stringify(psdReceipts));
+    assert.equal(JSON.stringify(f.stored().workingSourceVerification), beforeReceiptSnapshot,
+      'failed legacy save leaves generic workingSourceVerification untouched');
     const psdProofs = Object.values(f.stored().psdExternalLinkProof || {});
-    assert.ok(psdProofs.every(p => p?.status === 'stale'),
+    assert.ok(psdProofs.length > 0 && psdProofs.every(p => p?.status === 'stale'),
       'failed legacy save leaves no current external link proof: ' + JSON.stringify(psdProofs));
     const refusedDir = path.join(f.outputDir, 'refused');
     fs.mkdirSync(refusedDir, { recursive: true });
@@ -26861,7 +26868,7 @@ test('legacy PSD freshness: paused offline edits invalidate immediately and reop
     assert.ok(refused?.error, 'earlier token refused after paused offline edit: ' + JSON.stringify(refused));
     assert.deepEqual(fs.readdirSync(refusedDir), []);
     const pausedWs = await callIpcRaw('projects:get-asset-workspace', fRemoved.project.id);
-    assert.ok(Object.values(fRemoved.stored().workingSourceVerification || {}).some(r => r?.status === 'stale'));
+    assert.ok(Object.values(fRemoved.stored().psdExternalLinkProof || {}).some(p => p?.status === 'stale'));
     assert.equal(pausedWs.files.some(row => row.name === path.basename(fRemoved.bOnlyLink)), false);
 
     // After re-Watch: removed link remains dropped across view, workspace, manifest, and package.
@@ -26878,10 +26885,10 @@ test('legacy PSD freshness: paused offline edits invalidate immediately and reop
     currentPsdFixture = { children: [{ linkedFile: { fullPath: fKept.sharedLink } }], linkedFiles: [] };
     fs.writeFileSync(fKept.psdSource, 'offline paused PSD edit keeping link');
 
-    // Before re-Watch: workspace marks old receipt stale (fail-closed until verified).
+    // Before re-Watch: workspace marks old external link proof stale (fail-closed until verified).
     await callIpcRaw('projects:get-asset-workspace', fKept.project.id);
-    assert.ok(Object.values(fKept.stored().workingSourceVerification || {}).some(r => r?.status === 'stale'),
-      'paused offline edit marks prior receipt stale before re-Watch');
+    assert.ok(Object.values(fKept.stored().psdExternalLinkProof || {}).some(p => p?.status === 'stale'),
+      'paused offline edit marks prior external link proof stale before re-Watch');
 
     // On reopen / re-Watch: bounded Watch-readiness refresh re-verifies the kept link from current bytes.
     const view = await fKept.reWatch(fKept.bothOpen);
@@ -27202,24 +27209,24 @@ test('legacy PSD freshness: actual embedded output plus retained external link p
     assert.ok(earlier.token);
 
     // Designer edits Cover.psd (updating embedded smart object while keeping Shared.png) and saves on legacy route.
+    const beforeReceiptSnapshot = JSON.stringify(stored().workingSourceVerification?.[psdKey]);
     currentPsdFixture = {
       children: [{ linkedFile: { fullPath: sharedLink } }],
       linkedFiles: [{ id: embId, name: 'EmbeddedLogo.png', data: Buffer.from('embedded logo v2 bytes') }],
     };
     fs.writeFileSync(psdSource, 'synthetic PSD v2 with changed embedded object and kept shared link');
+    const v2Digest = crypto.createHash('sha256').update(fs.readFileSync(psdSource)).digest('hex');
     await emitWatcher('change', psdSource);
-    await waitForProject(project.id, item => item.workingSourceVerification?.[psdKey]?.status === 'incomplete', 4000);
+    await waitForProject(project.id, item => item.psdExternalLinkProof?.[psdKey]?.sourceFingerprint === v2Digest, 4000);
     await metadataTestHooks.waitForWatcherIdle(project.id);
 
-    // Overall / embedded verification remains incomplete (stale embedded output NEVER blessed),
+    // Generic workingSourceVerification stays on baseline v1 receipt (stale embedded output NEVER blessed, no legacy mutation),
     // while independent fingerprint-bound external link proof is current for the v2 bytes.
-    const updatedRec = stored().workingSourceVerification?.[psdKey];
-    assert.equal(updatedRec?.status, 'incomplete', JSON.stringify(updatedRec));
-    assert.equal(updatedRec?.reason, 'embedded-output-receipt-stale', JSON.stringify(updatedRec));
-    assert.deepEqual(updatedRec?.requiredEmbeddedOutputs, []);
+    assert.equal(JSON.stringify(stored().workingSourceVerification?.[psdKey]), beforeReceiptSnapshot,
+      'legacy save never mutates generic workingSourceVerification or blesses v2 embedded output');
     const linkProof = stored().psdExternalLinkProof?.[psdKey];
     assert.equal(linkProof?.status, 'current', JSON.stringify(linkProof));
-    assert.equal(linkProof?.sourceFingerprint, crypto.createHash('sha256').update(fs.readFileSync(psdSource)).digest('hex'));
+    assert.equal(linkProof?.sourceFingerprint, v2Digest);
     assert.ok((linkProof?.requiredReferences || []).some(ref => ref.path === sharedLink));
 
     // Earlier token is refused.
@@ -27233,9 +27240,9 @@ test('legacy PSD freshness: actual embedded output plus retained external link p
     await callIpc('projects:pause', project.id);
     await callIpc('projects:start-watching', project.id);
     await poll();
-    assert.equal(stored().workingSourceVerification?.[psdKey]?.status, 'incomplete', 're-Watch never blesses stale embedded output');
+    assert.equal(JSON.stringify(stored().workingSourceVerification?.[psdKey]), beforeReceiptSnapshot, 're-Watch without open PSD never blesses v2 embedded output');
     await callIpc('projects:pre-package-scan', project.id);
-    assert.equal(stored().workingSourceVerification?.[psdKey]?.status, 'incomplete', 'pre-package-scan never blesses stale embedded output');
+    assert.equal(JSON.stringify(stored().workingSourceVerification?.[psdKey]), beforeReceiptSnapshot, 'pre-package-scan never blesses v2 embedded output');
 
     const view = await getProject(project.id);
     assert.ok(view.files.some(file => file.path === sharedLink), 'kept external link stays visible via current link proof');
@@ -27427,20 +27434,29 @@ test('legacy PSD freshness: non-debounced open PSD re-Watch preserves embedded-o
       .find(([, r]) => typeof r?.provider === 'string' && r.provider.startsWith('psd-')) || [];
     assert.ok(psdKey);
 
-    // Save Cover.psd v2 on legacy route -> records embedded-output-receipt-stale + current external link proof.
+    // Save Cover.psd v2 on legacy route -> refreshes external link proof without mutating workingSourceVerification.
     currentPsdFixture = {
       children: [{ linkedFile: { fullPath: sharedLink } }],
       linkedFiles: [{ id: embId, name: 'EmbeddedCard.png', data: Buffer.from('embedded card v2') }],
     };
     fs.writeFileSync(psdSource, 'synthetic PSD v2 with changed embedded object and kept external link');
+    const v2Digest = crypto.createHash('sha256').update(fs.readFileSync(psdSource)).digest('hex');
     await emitWatcher('change', psdSource);
-    await waitForProject(project.id, item => item.workingSourceVerification?.[psdKey]?.reason === 'embedded-output-receipt-stale', 4000);
+    await waitForProject(project.id, item => item.psdExternalLinkProof?.[psdKey]?.sourceFingerprint === v2Digest, 4000);
     await metadataTestHooks.waitForWatcherIdle(project.id);
 
-    // Pause, advance beyond 5s debounce, and re-Watch with Cover.psd STILL OPEN in Photoshop (triggers non-worker runScanOnOpen).
+    // 1) First non-debounced open PSD re-Watch transitions v1 embedded output receipt to embedded-output-receipt-stale.
     await callIpc('projects:pause', project.id);
     psOpen = true;
     Date.now = () => originalDateNow() + 10000;
+    await callIpc('projects:start-watching', project.id);
+    Date.now = originalDateNow;
+    await poll();
+    assert.equal(stored().workingSourceVerification?.[psdKey]?.reason, 'embedded-output-receipt-stale');
+
+    // 2) Second non-debounced open PSD re-Watch on same v2 bytes MUST NOT erase embedded-output-receipt-stale!
+    await callIpc('projects:pause', project.id);
+    Date.now = () => originalDateNow() + 20000;
     await callIpc('projects:start-watching', project.id);
     Date.now = originalDateNow;
     await poll();
@@ -27616,17 +27632,18 @@ test('legacy PSD freshness: debounced open PSD re-Watch preserves embedded-outpu
       .find(([, r]) => typeof r?.provider === 'string' && r.provider.startsWith('psd-')) || [];
     assert.ok(psdKey);
 
-    // Legacy watched save v2 -> records embedded-output-receipt-stale + current external link proof.
+    // Legacy watched save v2 -> updates external link proof (leaving v1 embedded receipt untouched until open-PSD scan).
     currentPsdFixture = {
       children: [{ linkedFile: { fullPath: sharedLink } }],
       linkedFiles: [{ id: embId, name: 'EmbeddedDeb.png', data: Buffer.from('embedded deb v2') }],
     };
     fs.writeFileSync(psdSource, 'synthetic PSD v2 with changed embedded object and kept external link');
+    const v2Digest = crypto.createHash('sha256').update(fs.readFileSync(psdSource)).digest('hex');
     await emitWatcher('change', psdSource);
-    await waitForProject(project.id, item => item.workingSourceVerification?.[psdKey]?.reason === 'embedded-output-receipt-stale', 4000);
+    await waitForProject(project.id, item => item.psdExternalLinkProof?.[psdKey]?.sourceFingerprint === v2Digest, 4000);
     await metadataTestHooks.waitForWatcherIdle(project.id);
 
-    // 1) Re-Watch WITHIN 5s debounce window with Cover.psd open in Photoshop.
+    // 1) Re-Watch WITHIN 5s debounce window with Cover.psd open in Photoshop (records embedded-output-receipt-stale).
     await callIpc('projects:pause', project.id);
     psOpen = true;
     await callIpc('projects:start-watching', project.id);
@@ -27634,11 +27651,21 @@ test('legacy PSD freshness: debounced open PSD re-Watch preserves embedded-outpu
     const afterDebRec = stored().workingSourceVerification?.[psdKey];
     assert.equal(afterDebRec?.status, 'incomplete', JSON.stringify(afterDebRec));
     assert.equal(afterDebRec?.reason, 'embedded-output-receipt-stale',
-      'debounced open PSD re-Watch must NOT overwrite embedded-output-receipt-stale: ' + JSON.stringify(afterDebRec));
+      'debounced open PSD re-Watch must record/preserve embedded-output-receipt-stale: ' + JSON.stringify(afterDebRec));
     assert.ok((afterDebRec?.unresolved || []).some(item => item?.reason === 'embedded-output-receipt-stale'), JSON.stringify(afterDebRec));
     assert.equal(stored().psdExternalLinkProof?.[psdKey]?.status, 'current');
 
-    // 2) Subsequent non-debounced open PSD re-Watch MUST STILL preserve embedded-output-receipt-stale.
+    // 2) Second debounced open PSD re-Watch MUST STILL preserve embedded-output-receipt-stale (not overwrite to ordinary-scan-debounced).
+    await callIpc('projects:pause', project.id);
+    await callIpc('projects:start-watching', project.id);
+    await poll();
+    const afterDeb2Rec = stored().workingSourceVerification?.[psdKey];
+    assert.equal(afterDeb2Rec?.status, 'incomplete', JSON.stringify(afterDeb2Rec));
+    assert.equal(afterDeb2Rec?.reason, 'embedded-output-receipt-stale', JSON.stringify(afterDeb2Rec));
+    assert.ok((afterDeb2Rec?.unresolved || []).some(item => item?.reason === 'embedded-output-receipt-stale'), JSON.stringify(afterDeb2Rec));
+    assert.equal(stored().psdExternalLinkProof?.[psdKey]?.status, 'current');
+
+    // 3) Subsequent non-debounced open PSD re-Watch MUST STILL preserve embedded-output-receipt-stale.
     await callIpc('projects:pause', project.id);
     Date.now = () => originalDateNow() + 10000;
     await callIpc('projects:start-watching', project.id);
@@ -27738,4 +27765,306 @@ test('legacy PSD freshness: pre-package parse preserves valid external-link proo
     currentPsdFixture = previousPsdFixture;
     setChildProcessHandler(null);
   }
+});
+
+test('legacy PSD freshness: normal PSD save during canonical review retries with fresh proof and refuses persistently changing input without minting a token', async () => {
+  // Part A: normal PSD save keeping link lands mid-review (during refreshWorkingSourceVerification inside
+  // buildCanonicalPackageReviewManifest, AFTER any pre-review refresh). Bounded re-evaluation must refresh
+  // proof inside the retry loop and mint a token WITH Shared.png (never a reduced token).
+  const fKept = await runMixedOriginSharedSession('PsdMidRevKept', { acceptedPlacesShared: false });
+  const origPromisesOpen = fs.promises.open;
+  try {
+    await runPsdOnlySetupChecks(fKept);
+    await fKept.reWatch(fKept.bothOpen);
+    await callIpc('projects:pre-package-scan', fKept.project.id);
+    await callIpc('projects:pause', fKept.project.id);
+
+    let injected = false;
+    fs.promises.open = async function (p, ...rest) {
+      if (!injected && typeof p === 'string' && path.resolve(p) === path.resolve(fKept.psdSource)) {
+        injected = true;
+        currentPsdFixture = { children: [{ linkedFile: { fullPath: fKept.sharedLink } }], linkedFiles: [] };
+        fs.writeFileSync(fKept.psdSource, 'mid-review normal PSD save keeping shared link v2');
+      }
+      return origPromisesOpen.call(this, p, ...rest);
+    };
+    const review = await callIpcRaw('projects:prepare-package-review', fKept.project.id);
+    fs.promises.open = origPromisesOpen;
+    assert.equal(injected, true, 'mid-review PSD save ran during canonical review');
+    assert.equal(review.materializable, true, JSON.stringify(review));
+    assert.ok(review.token, 'settled mid-review save mints valid token');
+    const expected = [path.basename(fKept.psdSource), path.basename(fKept.aSource), path.basename(fKept.sharedLink)].sort();
+    assert.deepEqual(review.files.map(row => row.name).sort(), expected,
+      'mid-review PSD save keeping link must NEVER mint a reduced token dropping Shared.png');
+    const outDir = path.join(fKept.outputDir, 'mid-kept');
+    fs.mkdirSync(outDir, { recursive: true });
+    const pkg = await callIpcRaw('projects:package', fKept.project.id, outDir, review.token);
+    assert.equal(pkg.success, true, JSON.stringify(pkg));
+    assert.deepEqual(fs.readdirSync(pkg.folderPath).sort(), expected);
+    for (const name of expected) {
+      const source = [fKept.psdSource, fKept.aSource, fKept.sharedLink].find(file => path.basename(file) === name);
+      assert.deepEqual(fs.readFileSync(path.join(pkg.folderPath, name)), fs.readFileSync(source), name);
+    }
+  } finally {
+    fs.promises.open = origPromisesOpen;
+    fKept.restore();
+  }
+
+  // Part B: normal PSD save removing link lands mid-review -> bounded re-evaluation drops Shared.png and packages exact 2 files.
+  const fRem = await runMixedOriginSharedSession('PsdMidRevRem', { acceptedPlacesShared: false });
+  try {
+    await runPsdOnlySetupChecks(fRem);
+    await fRem.reWatch(fRem.bothOpen);
+    await callIpc('projects:pre-package-scan', fRem.project.id);
+    await callIpc('projects:pause', fRem.project.id);
+
+    let injected = false;
+    fs.promises.open = async function (p, ...rest) {
+      if (!injected && typeof p === 'string' && path.resolve(p) === path.resolve(fRem.psdSource)) {
+        injected = true;
+        currentPsdFixture = { children: [], linkedFiles: [] };
+        fs.writeFileSync(fRem.psdSource, `mid-review normal PSD save removing link raw=${fRem.sharedLink}`);
+      }
+      return origPromisesOpen.call(this, p, ...rest);
+    };
+    const review = await callIpcRaw('projects:prepare-package-review', fRem.project.id);
+    fs.promises.open = origPromisesOpen;
+    assert.equal(injected, true);
+    assert.equal(review.materializable, true, JSON.stringify(review));
+    assert.ok(review.token);
+    const expected = [path.basename(fRem.psdSource), path.basename(fRem.aSource)].sort();
+    assert.deepEqual(review.files.map(row => row.name).sort(), expected);
+    const outDir = path.join(fRem.outputDir, 'mid-rem');
+    fs.mkdirSync(outDir, { recursive: true });
+    const pkg = await callIpcRaw('projects:package', fRem.project.id, outDir, review.token);
+    assert.equal(pkg.success, true, JSON.stringify(pkg));
+    assert.deepEqual(fs.readdirSync(pkg.folderPath).sort(), expected);
+  } finally {
+    fs.promises.open = origPromisesOpen;
+    fRem.restore();
+  }
+
+  // Part C: persistent ordinary changing PSD across all bounded attempts refuses with no token minted (no new generic hold).
+  const fUnstable = await runMixedOriginSharedSession('PsdMidRevUnstable', { acceptedPlacesShared: false });
+  try {
+    await runPsdOnlySetupChecks(fUnstable);
+    await fUnstable.reWatch(fUnstable.bothOpen);
+    await callIpc('projects:pre-package-scan', fUnstable.project.id);
+    await callIpc('projects:pause', fUnstable.project.id);
+
+    let saves = 0;
+    fs.promises.open = async function (p, ...rest) {
+      if (typeof p === 'string' && path.resolve(p) === path.resolve(fUnstable.psdSource)) {
+        saves++;
+        currentPsdFixture = { children: [{ linkedFile: { fullPath: fUnstable.sharedLink } }], linkedFiles: [] };
+        fs.writeFileSync(fUnstable.psdSource, `persistent changing PSD save #${saves} ${'x'.repeat(saves)}`);
+      }
+      return origPromisesOpen.call(this, p, ...rest);
+    };
+    const unstable = await callIpcRaw('projects:prepare-package-review', fUnstable.project.id);
+    fs.promises.open = origPromisesOpen;
+    assert.ok(saves >= 2, 'multiple saves occurred across bounded retry loop: ' + saves);
+    assert.equal(unstable.token, undefined, 'persistently changing PSD must NEVER mint a review token: ' + JSON.stringify(unstable));
+    assert.ok(['package_review_unstable', 'package_review_changed'].includes(unstable.error),
+      'returns existing changed/unstable error without inventing a generic hold: ' + JSON.stringify(unstable));
+  } finally {
+    fs.promises.open = origPromisesOpen;
+    fUnstable.restore();
+  }
+});
+
+test('legacy PSD freshness: legacy save writes external refs solely to psdExternalLinkProof and preserves dormant generic exclusion parity', async () => {
+  resetTestHomeWorkspace();
+  storeInstance.set('settings.packageOutputLayoutMode', PACKAGE_OUTPUT_LAYOUT_MODES.FLAT);
+  const prefix = 'PsdDormantExcl';
+  const dir = path.join(TEST_HOME, 'Desktop', `${prefix}-work`);
+  fs.mkdirSync(dir, { recursive: true });
+  const psdSource = path.join(dir, `${prefix}_Cover.psd`);
+  const placedAi = path.join(dir, `${prefix}_Placed.ai`);
+  const withheldImg = path.join(dir, `${prefix}_Withheld.png`);
+  const outputDir = path.join(TEST_HOME, 'Desktop', `${prefix}-package`);
+  fs.mkdirSync(outputDir, { recursive: true });
+  fs.writeFileSync(psdSource, 'legacy PSD v1 without withheld image');
+  writeSyntheticAiFile(placedAi, 'placed asset-role ai');
+  fs.writeFileSync(withheldImg, 'withheld image bytes');
+
+  const previousPsdFixture = currentPsdFixture;
+  currentPsdFixture = { children: [], linkedFiles: [] };
+  setChildProcessHandler(() => ({ stdout: '' }));
+  try {
+    const project = await createProject(`${prefix} dormant exclusion parity`);
+    manualDialogFor([psdSource]);
+    await callIpc('projects:add-files', project.id);
+    await waitForProject(project.id, item =>
+      Object.values(item.workingSourceVerification || {}).some(r => r?.status === 'scanned'));
+    const stored = () => storeInstance.get('projects', []).find(item => item.id === project.id);
+    assert.equal(Object.prototype.hasOwnProperty.call(stored(), 'workingSourceSelections'), false, 'dormant legacy project');
+    const [psdKey, beforeReceipt] = Object.entries(stored().workingSourceVerification || {})
+      .find(([, r]) => typeof r?.provider === 'string' && r.provider.startsWith('psd-')) || [];
+    assert.ok(psdKey && beforeReceipt?.status === 'scanned');
+    const beforeReceiptSnapshot = JSON.stringify(beforeReceipt);
+
+    // Add Placed.ai as an asset-role document that owns Withheld.png, and individually exclude Placed.ai.
+    const projects = storeInstance.get('projects', []);
+    const p = projects.find(item => item.id === project.id);
+    const placedId = '55555555-5555-4555-8555-555555555555';
+    p.files.push(
+      { path: placedAi, name: path.basename(placedAi), ext: '.ai', addedAt: Date.now(), source: 'linked-asset', projectRole: 'asset', fileId: placedId, captureEvidence: { relationshipSourcePath: psdSource } },
+      { path: withheldImg, name: path.basename(withheldImg), ext: '.png', addedAt: Date.now(), source: 'linked-asset', projectRole: 'asset', dependencyOwners: [placedAi], captureEvidence: { relationshipSourcePath: placedAi } },
+    );
+    p.excludedAssetKeys = [placedId];
+    storeInstance.set('projects', projects);
+
+    // Baseline check: Withheld.png is withheld by the exclusion rule when Placed.ai is individually excluded.
+    const reviewBefore = await callIpcRaw('projects:prepare-package-review', project.id);
+    assert.equal(reviewBefore.materializable, true, JSON.stringify(reviewBefore));
+    assert.equal(reviewBefore.files.some(row => row.name === path.basename(withheldImg)), false,
+      'baseline exclusion withholds Withheld.png: ' + JSON.stringify(reviewBefore.files));
+
+    // Legacy PSD save declares Withheld.png in PSD layers (without admitting a new row, since row already exists).
+    // Legacy save MUST write external refs solely to psdExternalLinkProof, NEVER mutate workingSourceVerification,
+    // and NEVER re-admit Withheld.png through generic workingSourceVerification ownershipEdges!
+    currentPsdFixture = { children: [{ linkedFile: { fullPath: withheldImg } }], linkedFiles: [] };
+    fs.writeFileSync(psdSource, 'legacy PSD v2 declaring withheld image');
+    await emitWatcher('change', psdSource);
+    await waitForProject(project.id, item =>
+      (item.psdExternalLinkProof?.[psdKey]?.requiredReferences || []).some(ref => ref.path === withheldImg), 4000);
+    await metadataTestHooks.waitForWatcherIdle(project.id);
+
+    assert.equal(JSON.stringify(stored().workingSourceVerification?.[psdKey]), beforeReceiptSnapshot,
+      'legacy PSD save must NOT mutate generic workingSourceVerification receipt');
+    assert.equal(stored().psdExternalLinkProof?.[psdKey]?.status, 'current');
+
+    const reviewAfter = await callIpcRaw('projects:prepare-package-review', project.id);
+    assert.equal(reviewAfter.materializable, true, JSON.stringify(reviewAfter));
+    assert.equal(reviewAfter.files.some(row => row.name === path.basename(withheldImg)), false,
+      'legacy PSD save must NOT re-admit an item withheld by dormant generic exclusion: ' + JSON.stringify(reviewAfter.files));
+  } finally {
+    currentPsdFixture = previousPsdFixture;
+    setChildProcessHandler(null);
+  }
+});
+
+test('legacy PSD freshness: cold persisted legacy project never trusts missing-proof scanned receipt in view and reacquires scoped proof before review', async () => {
+  // Part A: cold persisted project (workingSourceVerification exists, psdExternalLinkProof absent) with link REMOVED on disk.
+  const fColdRem = await runMixedOriginSharedSession('PsdColdRem', { acceptedPlacesShared: false });
+  try {
+    await runPsdOnlySetupChecks(fColdRem);
+    await fColdRem.reWatch(fColdRem.bothOpen);
+    await callIpc('projects:pause', fColdRem.project.id);
+    const beforeReceiptSnapshot = JSON.stringify(fColdRem.stored().workingSourceVerification);
+
+    // Strip psdExternalLinkProof to simulate a cold persisted legacy project from before separate link proof existed,
+    // and save Cover.psd without the link.
+    const projects = storeInstance.get('projects', []);
+    const proj = projects.find(p => p.id === fColdRem.project.id);
+    delete proj.psdExternalLinkProof;
+    storeInstance.set('projects', projects);
+    currentPsdFixture = { children: [], linkedFiles: [] };
+    fs.writeFileSync(fColdRem.psdSource, `cold legacy PSD save removing link raw=${fColdRem.sharedLink}`);
+
+    // View must NOT fall back to trusting the cold scanned receipt and must perform zero disk I/O on the PSD.
+    const origStatSync = fs.statSync;
+    const origReadFileSync = fs.readFileSync;
+    let psdSyncIo = 0;
+    fs.statSync = function (p, ...rest) {
+      if (typeof p === 'string' && path.resolve(p) === path.resolve(fColdRem.psdSource)) psdSyncIo++;
+      return origStatSync.call(this, p, ...rest);
+    };
+    fs.readFileSync = function (p, ...rest) {
+      if (typeof p === 'string' && path.resolve(p) === path.resolve(fColdRem.psdSource)) psdSyncIo++;
+      return origReadFileSync.call(this, p, ...rest);
+    };
+    let coldView;
+    try {
+      coldView = await getProject(fColdRem.project.id);
+    } finally {
+      fs.statSync = origStatSync;
+      fs.readFileSync = origReadFileSync;
+    }
+    assert.equal(psdSyncIo, 0, 'view performs zero disk I/O on cold legacy PSD');
+    assert.equal(coldView.files.some(file => file.path === fColdRem.sharedLink), false,
+      'missing proof must NOT fall back to trusting cold scanned workingSourceVerification receipt in view');
+
+    // Canonical review reacquires scoped proof from exact saved bytes, drops removed link, and leaves workingSourceVerification untouched.
+    const review = await callIpcRaw('projects:prepare-package-review', fColdRem.project.id);
+    assert.equal(review.materializable, true, JSON.stringify(review));
+    assert.ok(review.token);
+    const expected = [path.basename(fColdRem.psdSource), path.basename(fColdRem.aSource)].sort();
+    assert.deepEqual(review.files.map(row => row.name).sort(), expected);
+    assert.equal(JSON.stringify(fColdRem.stored().workingSourceVerification), beforeReceiptSnapshot,
+      'cold legacy review proof refresh must not mutate generic workingSourceVerification');
+  } finally { fColdRem.restore(); }
+
+  // Part B: cold persisted project with link KEPT on disk -> review reacquires scoped proof and keeps Shared.png.
+  const fColdKept = await runMixedOriginSharedSession('PsdColdKept', { acceptedPlacesShared: false });
+  try {
+    await runPsdOnlySetupChecks(fColdKept);
+    await fColdKept.reWatch(fColdKept.bothOpen);
+    await callIpc('projects:pause', fColdKept.project.id);
+    const projects = storeInstance.get('projects', []);
+    const proj = projects.find(p => p.id === fColdKept.project.id);
+    delete proj.psdExternalLinkProof;
+    storeInstance.set('projects', projects);
+
+    currentPsdFixture = { children: [{ linkedFile: { fullPath: fColdKept.sharedLink } }], linkedFiles: [] };
+    const review = await callIpcRaw('projects:prepare-package-review', fColdKept.project.id);
+    assert.equal(review.materializable, true, JSON.stringify(review));
+    assert.ok(review.token);
+    const expected = [path.basename(fColdKept.psdSource), path.basename(fColdKept.aSource), path.basename(fColdKept.sharedLink)].sort();
+    assert.deepEqual(review.files.map(row => row.name).sort(), expected,
+      'canonical review reacquires missing scoped proof for cold legacy project and keeps Shared.png');
+    const outDir = path.join(fColdKept.outputDir, 'cold-kept');
+    fs.mkdirSync(outDir, { recursive: true });
+    const pkg = await callIpcRaw('projects:package', fColdKept.project.id, outDir, review.token);
+    assert.equal(pkg.success, true, JSON.stringify(pkg));
+    assert.deepEqual(fs.readdirSync(pkg.folderPath).sort(), expected);
+  } finally { fColdKept.restore(); }
+});
+
+test('legacy PSD freshness: distinguishes deterministic stable parse failure from transient read instability during review', async () => {
+  // Part A: transient readFile error during canonical review must NOT be treated as authoritative absence (no reduced token minted).
+  const fTrans = await runMixedOriginSharedSession('PsdRevTransErr', { acceptedPlacesShared: false });
+  const origPromisesReadFile = fs.promises.readFile;
+  try {
+    await runPsdOnlySetupChecks(fTrans);
+    await fTrans.reWatch(fTrans.bothOpen);
+    await callIpc('projects:pause', fTrans.project.id);
+    currentPsdFixture = { children: [{ linkedFile: { fullPath: fTrans.sharedLink } }], linkedFiles: [] };
+    fs.writeFileSync(fTrans.psdSource, 'paused PSD v2 keeping link before transient read failure');
+
+    fs.promises.readFile = async function (p, ...rest) {
+      if (typeof p === 'string' && path.resolve(p) === path.resolve(fTrans.psdSource)) {
+        const err = new Error('transient EBUSY during PSD read');
+        err.code = 'EBUSY';
+        throw err;
+      }
+      return origPromisesReadFile.call(this, p, ...rest);
+    };
+    const review = await callIpcRaw('projects:prepare-package-review', fTrans.project.id);
+    fs.promises.readFile = origPromisesReadFile;
+    assert.equal(review.token, undefined,
+      'transient PSD read failure must NEVER mint a reduced token treating transient failure as authoritative absence: ' + JSON.stringify(review));
+    assert.ok(['package_review_unstable', 'package_review_changed'].includes(review.error), JSON.stringify(review));
+  } finally {
+    fs.promises.readFile = origPromisesReadFile;
+    fTrans.restore();
+  }
+
+  // Part B: deterministic stable corrupt PSD (readPsd throws on exact unchanged bytes) maintains existing fail-closed
+  // treatment without inventing a new generic hold.
+  const fDet = await runMixedOriginSharedSession('PsdRevDetErr', { acceptedPlacesShared: false });
+  try {
+    await runPsdOnlySetupChecks(fDet);
+    await fDet.reWatch(fDet.bothOpen);
+    await callIpc('projects:pause', fDet.project.id);
+    currentPsdFixture = new Error('deterministic corrupt PSD bytes');
+    fs.writeFileSync(fDet.psdSource, 'deterministic stable corrupt PSD bytes');
+
+    const review = await callIpcRaw('projects:prepare-package-review', fDet.project.id);
+    assert.equal(review.materializable, true, 'deterministic stable parse error maintains existing treatment (no new hold): ' + JSON.stringify(review));
+    assert.ok(review.token);
+    const expected = [path.basename(fDet.psdSource), path.basename(fDet.aSource)].sort();
+    assert.deepEqual(review.files.map(row => row.name).sort(), expected);
+  } finally { fDet.restore(); }
 });
