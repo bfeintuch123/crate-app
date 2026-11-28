@@ -4940,13 +4940,19 @@ function publishWorkingSourceScan(scan, result) {
     if (!row || isWorkingSourceReceiptWriteBlocked(project, row)) return false;
     const previous = project.workingSourceVerification[scan.key];
     let published = result;
+    const hadEmbeddedStaleRefusal = previous.reason === 'embedded-output-receipt-stale' ||
+      previous.pendingReviewFacts?.reason === 'embedded-output-receipt-stale' ||
+      (previous.unresolved || []).some(item => item?.reason === 'embedded-output-receipt-stale');
     if (['scanned', 'no-extractor'].includes(result.status) && result.sourceFingerprint &&
-        result.sourceFingerprint !== previous.sourceFingerprint && result.requiredEmbeddedOutputs === undefined &&
-        previous.requiredEmbeddedOutputs?.length) {
-      // A different source cannot inherit another byte version's receipts.
-      // Keep a concrete refusal until a validated worker supplies new ones.
+        result.requiredEmbeddedOutputs === undefined &&
+        (hadEmbeddedStaleRefusal || (result.sourceFingerprint !== previous.sourceFingerprint && previous.requiredEmbeddedOutputs?.length))) {
+      // A different source cannot inherit another byte version's receipts, and
+      // an existing embedded-output refusal cannot be cleared until a validated
+      // worker supplies new byte-validated embedded outputs.
       const unresolved = [...(result.unresolved || [])];
-      if (unresolved.length < 128) unresolved.push({ reason: 'embedded-output-receipt-stale' });
+      if (!unresolved.some(item => item?.reason === 'embedded-output-receipt-stale') && unresolved.length < 128) {
+        unresolved.push({ reason: 'embedded-output-receipt-stale' });
+      }
       published = { ...result, requiredEmbeddedOutputs: [], status: 'incomplete',
         reason: 'embedded-output-receipt-stale', unresolved };
     }
@@ -5169,10 +5175,12 @@ function publishPsdExternalLinkProof(projectId, filePath, {
     const existingRaw = latest.psdExternalLinkProof?.[key];
     if (existingRaw !== undefined) {
       if (!isStructurallyValidPsdExternalLinkProof(existingRaw)) return false;
-      if (expectedProofAttempt !== undefined && existingRaw.selectionRevision === selection.revision &&
-          existingRaw.attempt !== expectedProofAttempt) return false;
-    } else if (!allowEngagedWorker && !getWorkingSourceVerification(latest, row)) {
-      return false;
+      if (existingRaw.selectionRevision === selection.revision) {
+        if (typeof expectedProofAttempt !== 'string' || existingRaw.attempt !== expectedProofAttempt) return false;
+      }
+    } else {
+      if (typeof expectedProofAttempt === 'string') return false;
+      if (!allowEngagedWorker && !getWorkingSourceVerification(latest, row)) return false;
     }
     if (!isWorkingSourceDiskIdentityEqual(beforeIdentity, getWorkingSourceDiskIdentity({ path: filePath }))) return false;
     const nextStatus = scanEvidence.limited ? 'stale' : 'current';
@@ -5298,7 +5306,7 @@ async function refreshStaleLegacyPsdLinkProofOnReopen(projectId, filePath, isCur
       : (record?.status === 'stale' || (record?.status === 'incomplete' && record.reason === 'ordinary-scan-debounced'));
     if (!needsRefresh) return false;
     const selectionRevision = getWorkingSourceSelection(project, row).revision;
-    const expectedProofAttempt = proof && !proof.invalid && !proof.revisionMismatch ? proof.attempt : undefined;
+    const expectedProofAttempt = proof && !proof.invalid && !proof.revisionMismatch ? proof.attempt : null;
     const beforeIdentity = getWorkingSourceDiskIdentity({ path: filePath });
     if (!beforeIdentity || beforeIdentity.size > MAX_PARSE_FILE_SIZE) return false;
     const buf = await fs.promises.readFile(filePath);
@@ -5320,7 +5328,33 @@ async function refreshStaleLegacyPsdLinkProofOnReopen(projectId, filePath, isCur
   }
 }
 
-async function refreshWorkingSourceVerification(projectId, { statOnly = false } = {}) {
+async function refreshStaleLegacyPsdLinkProofsForReview(projectId, operation) {
+  if (!operation?.current()) return;
+  const project = getProjects().find(item => item.id === projectId);
+  if (!project || hasWorkingSourceSelectionState(project)) return;
+  const stalePaths = [];
+  for (const file of project.files || []) {
+    if (!isEligibleLegacyIncludedPsdProofTarget(project, file)) continue;
+    const proof = getPsdExternalLinkProof(project, file);
+    const record = getWorkingSourceVerification(project, file);
+    if (proof?.status === 'current' && isWorkingSourceDiskIdentityCurrent(file, proof)) continue;
+    if (!proof && record?.status === 'scanned' && isWorkingSourceDiskIdentityCurrent(file, record)) continue;
+    if (record?.status === 'scanned' && !isWorkingSourceDiskIdentityCurrent(file, record)) {
+      invalidateLegacyPsdReceipt(projectId, file.path, record.attempt, operation.current);
+    }
+    if (proof?.status === 'current' && !isWorkingSourceDiskIdentityCurrent(file, proof)) {
+      invalidatePsdExternalLinkProof(projectId, file.path, proof.attempt, proof.selectionRevision, operation.current);
+    }
+    stalePaths.push(file.path);
+  }
+  for (const psdPath of stalePaths) {
+    if (!operation.current()) break;
+    await refreshStaleLegacyPsdLinkProofOnReopen(projectId, psdPath, operation.current).catch(() => null);
+    await new Promise(resolve => setImmediate(resolve));
+  }
+}
+
+async function refreshWorkingSourceVerification(projectId, { statOnly = false, legacyStatOnly = false } = {}) {
   const operation = captureProjectOperation(projectId);
   try {
     const project = getProjects().find(item => item.id === projectId);
@@ -5336,27 +5370,29 @@ async function refreshWorkingSourceVerification(projectId, { statOnly = false } 
       const fact = membership.facts.get(getTrackedFileDedupKey(file));
       const record = getWorkingSourceVerification(project, file);
       const proof = path.extname(file?.path || '').toLowerCase() === '.psd' ? getPsdExternalLinkProof(project, file) : null;
-      const checkReceipt = (fact?.verificationRequired && ['scanned', 'no-extractor'].includes(record?.status)) ||
-        isEligibleLegacyIncludedPsdReceipt(project, file, fact, record);
+      const engagedReceiptCheck = !!(fact?.verificationRequired && ['scanned', 'no-extractor'].includes(record?.status));
+      const checkReceipt = engagedReceiptCheck || isEligibleLegacyIncludedPsdReceipt(project, file, fact, record);
       const checkProof = proof?.status === 'current' && !isWorkingSourceReceiptWriteBlocked(project, file);
       if (!checkReceipt && !checkProof) continue;
       let receiptFresh = !checkReceipt;
       let proofFresh = !checkProof;
-      const checkOne = async target => {
+      const checkOne = async (target, useStatOnly) => {
         try {
-          return isWorkingSourceDiskIdentityCurrent(file, target) && (statOnly ||
+          return isWorkingSourceDiskIdentityCurrent(file, target) && (useStatOnly ||
             await getAddFilesCurrentSourceDigest(file.path, operation, target.sourceIdentity) === target.sourceFingerprint);
         } catch (_) { return false; }
       };
-      if (checkReceipt && checkProof &&
+      const receiptStatOnly = statOnly || (legacyStatOnly && !engagedReceiptCheck);
+      const proofStatOnly = statOnly || (legacyStatOnly && !fact?.verificationRequired);
+      if (checkReceipt && checkProof && receiptStatOnly === proofStatOnly &&
           isWorkingSourceDiskIdentityEqual(record.sourceIdentity, proof.sourceIdentity) &&
           record.sourceFingerprint === proof.sourceFingerprint) {
-        const fresh = await checkOne(record);
+        const fresh = await checkOne(record, receiptStatOnly);
         receiptFresh = fresh;
         proofFresh = fresh;
       } else {
-        if (checkReceipt) receiptFresh = await checkOne(record);
-        if (checkProof && operation?.current()) proofFresh = await checkOne(proof);
+        if (checkReceipt) receiptFresh = await checkOne(record, receiptStatOnly);
+        if (checkProof && operation?.current()) proofFresh = await checkOne(proof, proofStatOnly);
       }
       if (!operation?.current()) return;
       if (receiptFresh && proofFresh) continue;
@@ -7248,7 +7284,7 @@ async function getProjectAssetWorkspace(projectId, retryCount = 0) {
   if (typeof projectId !== 'string' || !projectId || projectId.length > 128) return null;
   const workspaceAccountGeneration = accountSession?.generation;
   await refreshWorkingSourceLocators(projectId);
-  await refreshWorkingSourceVerification(projectId);
+  await refreshWorkingSourceVerification(projectId, { legacyStatOnly: true });
   const project = getProjectByIdFast(projectId);
   const scopedProject = project && getIllustratorScopedProjectView(project);
   if (!project || !scopedProject) return null;
@@ -19424,7 +19460,7 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
   const previousVerification = sourceRow && getWorkingSourceVerification(currentProject, sourceRow);
   const previousPsdProof = ext === '.psd' && sourceRow ? getPsdExternalLinkProof(currentProject, sourceRow) : null;
   const previousPsdProofAttempt = previousPsdProof && !previousPsdProof.invalid && !previousPsdProof.revisionMismatch
-    ? previousPsdProof.attempt : undefined;
+    ? previousPsdProof.attempt : null;
   const sourceMembership = sourceRow && getWorkingSourceMembership(currentProject);
   const sourceFact = sourceMembership && sourceMembership.facts.get(getTrackedFileDedupKey(sourceRow));
   const excludedPreparation = typeof options.excludedWorkingSourcePreparation === 'function' ? options.excludedWorkingSourcePreparation : null;
@@ -20064,7 +20100,7 @@ async function runScanOnSave(projectId, psdFilePath, activationToken = null, ope
   const ownedOperation = operation || captureProjectOperation(projectId);
   const isCurrent = () => isBoundWatchingActivationCurrent(projectId, activationToken) && !!ownedOperation?.current();
   let priorAttempt = null;
-  let priorProofAttempt = undefined;
+  let priorProofAttempt = null;
   let priorSelectionRevision = null;
   try {
     if (!isCurrent()) return;
@@ -20084,7 +20120,7 @@ async function runScanOnSave(projectId, psdFilePath, activationToken = null, ope
     const hasPriorProofTarget = isEligibleLegacyIncludedPsdProofTarget(currentProject, psdRow);
     const priorProof = psdRow ? getPsdExternalLinkProof(currentProject, psdRow) : null;
     priorAttempt = hasPriorEligibleReceipt ? priorRecord.attempt : null;
-    priorProofAttempt = priorProof && !priorProof.invalid && !priorProof.revisionMismatch ? priorProof.attempt : undefined;
+    priorProofAttempt = priorProof && !priorProof.invalid && !priorProof.revisionMismatch ? priorProof.attempt : null;
     priorSelectionRevision = (hasPriorEligibleReceipt || hasPriorProofTarget) ? getWorkingSourceSelection(currentProject, psdRow).revision : null;
     const beforeIdentity = getWorkingSourceDiskIdentity({ path: psdFilePath });
     if (hasPriorEligibleReceipt && priorRecord.status === 'scanned' &&
@@ -21626,6 +21662,7 @@ async function startWatching(projectId, { preserveWatchStartedAt = false } = {})
         // Keep initial scan-on-open work inside the coordinated snapshot so
         // package preparation cannot observe an idle watcher prematurely.
         // Initialize scannedDesignFiles for this project and mark these as scanned.
+        const debouncedSnapshotPsds = new Set();
         if (
           snapshotDesignFiles.length > 0 &&
           isActiveWatchingProject(projectId, activationToken) &&
@@ -21636,10 +21673,17 @@ async function startWatching(projectId, { preserveWatchStartedAt = false } = {})
           for (const fp of snapshotDesignFiles) {
             scanned.add(fp);
             initialSnapshotParserScans.push(
-              runScanOnOpen(projectId, fp, activationToken, initialWatcherOperation).catch(() => null)
+              runScanOnOpen(projectId, fp, activationToken, initialWatcherOperation)
+                .then(res => {
+                  if (res?.skipped === 'ordinary-scan-debounced') {
+                    debouncedSnapshotPsds.add(normalizeTrackedFilePath(fp));
+                  }
+                })
+                .catch(() => null)
             );
           }
         }
+        snapshotDesignFiles._debouncedPsds = debouncedSnapshotPsds;
       }
     }
     } catch (e) {
@@ -21651,8 +21695,12 @@ async function startWatching(projectId, { preserveWatchStartedAt = false } = {})
     }
     const reopenProject = getFreshActiveWatchingProject(projectId, activationToken);
     if (reopenProject && !hasWorkingSourceSelectionState(reopenProject) && initialWatcherOperation.current()) {
+      const scannedInSnapshot = new Set(snapshotDesignFiles.map(normalizeTrackedFilePath));
+      const debouncedInSnapshot = snapshotDesignFiles._debouncedPsds || new Set();
       const staleLegacyPsdPaths = [];
       for (const file of reopenProject.files || []) {
+        const normalizedPath = normalizeTrackedFilePath(file.path);
+        if (scannedInSnapshot.has(normalizedPath) && !debouncedInSnapshot.has(normalizedPath)) continue;
         if (!isEligibleLegacyIncludedPsdProofTarget(reopenProject, file)) continue;
         const proof = getPsdExternalLinkProof(reopenProject, file);
         const record = getWorkingSourceVerification(reopenProject, file);
@@ -23298,7 +23346,7 @@ registerTrustedIpcHandler('projects:pre-package-scan', async (event, projectId) 
       const freshForProof = getProjects().find(p => p.id === projectId);
       const proofTarget = !!freshForProof && isEligibleLegacyIncludedPsdProofTarget(freshForProof, psdFile);
       const priorProof = proofTarget ? getPsdExternalLinkProof(freshForProof, psdFile) : null;
-      const priorProofAttempt = priorProof && !priorProof.invalid && !priorProof.revisionMismatch ? priorProof.attempt : undefined;
+      const priorProofAttempt = priorProof && !priorProof.invalid && !priorProof.revisionMismatch ? priorProof.attempt : null;
       const priorReceipt = proofTarget ? getWorkingSourceVerification(freshForProof, psdFile) : null;
       const priorReceiptAttempt = priorReceipt?.status === 'scanned' ? priorReceipt.attempt : null;
       const priorSelectionRevision = proofTarget ? getWorkingSourceSelection(freshForProof, psdFile).revision : null;
@@ -26576,7 +26624,10 @@ registerTrustedIpcHandler('projects:prepare-package-review', async (event, proje
   // review names held rows (never media without a row).
   const captureOperation = captureProjectOperation(projectId);
   if (captureOperation) {
-    try { await captureChoiceChangedPresentations(projectId, captureOperation); } finally { captureOperation.close(); }
+    try {
+      await captureChoiceChangedPresentations(projectId, captureOperation);
+      await refreshStaleLegacyPsdLinkProofsForReview(projectId, captureOperation);
+    } finally { captureOperation.close(); }
   }
   if (packageInFlight) return { error: 'package_in_flight' };
   const manifest = await buildCanonicalPackageReviewManifest(projectId);
