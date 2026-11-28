@@ -14773,11 +14773,12 @@ function isShownWhileReadingsFail(failedReadingView, scope, file) {
   if (!((owners.length > 0 && file.dependencyOwnersOverflow !== true) || sourceDocument)) return false;
   return [...owners, ...(sourceDocument ? [sourceDocument] : [])].some(owner => failedReadingView.acceptedDocuments.has(normalizeTrackedFilePath(owner)));
 }
-// A retained shared Illustrator row: an accepted Illustrator row whose
-// recorded owners include a document this view hides and at least one
-// eligible visible owner (an accepted, allowed Illustrator project document).
-// Only that hidden owner entry is excused from hiding the row. The row's
-// displayed source label comes only from its eligible visible owners.
+// A retained shared Illustrator row: a stored project row (whatever app first
+// captured it, e.g. Photoshop) whose recorded owners include a document this
+// view hides and at least one eligible visible owner (an accepted, allowed
+// Illustrator project document). Only that hidden owner entry is excused from
+// hiding the row. The row's displayed source label comes only from its
+// eligible visible owners.
 const ILLUSTRATOR_SOURCE_NAME_FIELDS = ['sourceName', 'sourceDocumentName'];
 function createRetainedSharedIllustratorOwnerLookup(project, scope, hiddenPaths) {
   const files = Array.isArray(project.files) ? project.files : [], rows = new Set(files), eligible = new Map();
@@ -14791,7 +14792,7 @@ function createRetainedSharedIllustratorOwnerLookup(project, scope, hiddenPaths)
   };
   return row => {
     if ((scope && scope.status !== 'ready') || !Array.isArray(row?.dependencyOwners) || row.dependencyOwnersOverflow === true ||
-        !rows.has(row) || getScopedFileAppFamily(project, row) !== 'illustrator') return [];
+        !rows.has(row) || row.virtual === true || row.embedded === true || isScanOnSaveEmbeddedPsdFile(row)) return [];
     const rowPath = normalizeTrackedFilePath(row.path), ownerPaths = row.dependencyOwners
       .map(owner => typeof owner === 'string' && path.isAbsolute(owner) ? normalizeTrackedFilePath(owner) : null);
     if (!ownerPaths.some(ownerPath => ownerPath && hiddenPaths.has(ownerPath))) return [];

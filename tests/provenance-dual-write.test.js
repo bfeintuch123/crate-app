@@ -26296,3 +26296,180 @@ test('shared Illustrator link label comes from the accepted owner file, not a re
   const review = await callIpcRaw('projects:prepare-package-review', f.project.id);
   assert.equal(review.files.find(row => row.name === path.basename(f.sharedLink))?.sourceName, path.basename(f.aSource));
 });
+
+// A shared asset first captured through Photoshop (row source 'psd-linked')
+// that an accepted Illustrator document also places. A second Illustrator
+// document opened from an earlier Crate package folder (so never captured)
+// places it too and is recorded as an owner during a healthy Watch. After the
+// next Watch that document is outside the project.
+async function runMixedOriginSharedSession(prefix, { acceptedPlacesShared = true } = {}) {
+  resetTestHomeWorkspace();
+  storeInstance.set('settings.packageOutputLayoutMode', PACKAGE_OUTPUT_LAYOUT_MODES.FLAT);
+  const dir = path.join(TEST_HOME, 'Desktop', `${prefix}-work`);
+  const oldPackage = path.join(dir, 'Earlier Job_2026-11-01');
+  fs.mkdirSync(oldPackage, { recursive: true });
+  const psdSource = path.join(dir, `${prefix}_Cover.psd`);
+  const aSource = path.join(dir, `${prefix}_Accepted.ai`);
+  const bSource = path.join(oldPackage, `${prefix}_Other.ai`);
+  const sharedLink = path.join(dir, `${prefix}_Shared.png`);
+  const bOnlyLink = path.join(dir, `${prefix}_OtherOnly.png`);
+  const outputDir = path.join(TEST_HOME, 'Desktop', `${prefix}-package`);
+  for (const filePath of [sharedLink, bOnlyLink]) fs.writeFileSync(filePath, `${path.basename(filePath)} bytes`);
+  fs.writeFileSync(psdSource, 'synthetic PSD bytes for stubbed parser');
+  writeSyntheticAiFile(aSource, 'accepted document');
+  writeSyntheticAiFile(bSource, 'other document');
+  fs.mkdirSync(outputDir, { recursive: true });
+  const previousPsdFixture = currentPsdFixture;
+  currentPsdFixture = { children: [{ linkedFile: { fullPath: sharedLink } }], linkedFiles: [] };
+  let mode = 'rows', rows = [];
+  setChildProcessHandler(({ kind, command, args }) => {
+    if (isIllustratorPgrepCheck({ kind, command, args })) return { stdout: '654\n' };
+    if (isOsascriptInvocation({ kind, command, args }, 'crate-ai-active-session.applescript')) {
+      if (mode === 'failed') return { stdout: 'ERROR\tillustrator-query-failed\nCOMPLETE\t0\t0\n' };
+      const docs = rows.filter(row => row.startsWith('DOC\t')).length, links = rows.filter(row => row.startsWith('LINK\t')).length;
+      return { stdout: [...(docs ? [] : ['STATUS\tno-documents']), ...rows, `COMPLETE\t${docs}\t${links}`].join('\n') + '\n' };
+    }
+    return { stdout: '' };
+  });
+  const doc = (source, modified) => `DOC\t${source}\t${path.basename(source)}\t${modified}\ttrue`;
+  const link = (source, linked, modified) => `LINK\t${source}\t${path.basename(source)}\t${linked}\t${modified}\ttrue`;
+  const aRows = [doc(aSource, false), ...(acceptedPlacesShared ? [link(aSource, sharedLink, false)] : [])];
+  const bRows = [doc(bSource, false), link(bSource, sharedLink, false), link(bSource, bOnlyLink, false)];
+
+  const project = await createProject(`${prefix} mixed origin`);
+  const poll = async () => { await runTrackedIntervalCallbacks(); await metadataTestHooks.waitForWatcherIdle(project.id); };
+  manualDialogFor([psdSource, aSource]);
+  await callIpc('projects:add-files', project.id);
+  await waitForProject(project.id, item => (item.files || []).some(file => file.path === sharedLink));
+  if ((await getProject(project.id)).assetBaseline?.status === 'decision-required') {
+    assert.equal((await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include')).success, true);
+  }
+  rows = aRows;
+  await poll();
+  rows = [...aRows, ...bRows];
+  await poll();
+  // Answer the ordinary "Keep both?" working-file cards for the two added documents.
+  for (let guard = 0; guard < 4; guard++) {
+    const card = ((await callIpcRaw('projects:get-asset-workspace', project.id)).workingFileChoices?.choices || [])[0];
+    if (!card) break;
+    if (!card.ready) {
+      const retry = await callIpcRaw('projects:resolve-working-file-choice', project.id,
+        { id: card.id, revision: card.revision, choice: 'retry', predecessorIdentity: null });
+      assert.equal(retry.success, true, JSON.stringify(retry));
+      continue;
+    }
+    const decision = await callIpcRaw('projects:resolve-working-file-choice', project.id,
+      { id: card.id, revision: card.revision, choice: 'keep-both', predecessorIdentity: null });
+    assert.equal(decision.success, true, JSON.stringify(decision));
+  }
+  assert.deepEqual((await callIpcRaw('projects:get-asset-workspace', project.id)).workingFileChoices?.choices || [], []);
+  const stored = () => storeInstance.get('projects', []).find(item => item.id === project.id);
+  return {
+    project, psdSource, aSource, bSource, sharedLink, bOnlyLink, outputDir, stored, poll,
+    setReading(next) { if (next === 'failed') mode = 'failed'; else { mode = 'rows'; rows = next; } },
+    async reWatch(next) {
+      this.setReading(next);
+      await callIpc('projects:pause', project.id);
+      await callIpc('projects:start-watching', project.id);
+      await poll();
+      return getProject(project.id);
+    },
+    bothOpen: [...aRows, ...bRows],
+    restore() { currentPsdFixture = previousPsdFixture; setChildProcessHandler(null); },
+  };
+}
+
+const mixedOriginFileNames = files => files.map(file => path.basename(file.path)).sort();
+
+async function assertMixedOriginRetained(f, view) {
+  const expected = [path.basename(f.psdSource), path.basename(f.aSource), path.basename(f.sharedLink)].sort();
+  assert.deepEqual(mixedOriginFileNames(view.files), expected, 'the shared asset stays with its accepted owner');
+  const viewRow = view.files.find(file => file.path === f.sharedLink);
+  assert.deepEqual(viewRow.dependencyOwners, [f.aSource], 'the outside owner is not in the view copy');
+  const storedBefore = structuredClone(f.stored().files);
+  const storedRow = storedBefore.find(file => file.path === f.sharedLink);
+  assert.equal(storedRow.source, 'psd-linked', 'capture origin is preserved');
+  assert.equal(storedRow.assetOrigin, 'existing');
+  assert.equal(storedRow.assetBaselineSourcePath, f.psdSource);
+  assert.deepEqual(storedRow.dependencyOwners, [f.aSource, f.bSource], 'stored ownership is preserved');
+  const workspace = await callIpcRaw('projects:get-asset-workspace', f.project.id);
+  assert.deepEqual(workspace.files.map(row => row.name).sort(), expected);
+  const sharedRow = workspace.files.find(row => row.name === path.basename(f.sharedLink));
+  assert.equal(sharedRow.sourceName, path.basename(f.aSource), 'the label comes from the accepted owner');
+  assert.equal(JSON.stringify(workspace).includes(path.basename(f.bSource)), false, 'the outside document is not named');
+  await callIpc('projects:pre-package-scan', f.project.id);
+  // The ordinary pre-package scan may record the PSD as a further owner; it never drops one.
+  const scanned = structuredClone(f.stored().files.find(file => file.path === f.sharedLink));
+  assert.equal(scanned.source, 'psd-linked');
+  assert.ok([f.aSource, f.bSource].every(owner => scanned.dependencyOwners.includes(owner)));
+  const review = await callIpcRaw('projects:prepare-package-review', f.project.id);
+  assert.equal(review.materializable, true, JSON.stringify(review));
+  assert.deepEqual(review.files.map(row => row.name).sort(), expected);
+  assert.equal(JSON.stringify(review).includes(path.basename(f.bSource)), false);
+  const result = await callIpc('projects:package', f.project.id, f.outputDir);
+  assert.equal(result.success, true, JSON.stringify(result));
+  assert.deepEqual(fs.readdirSync(result.folderPath).sort(), expected);
+  assert.deepEqual(fs.readFileSync(path.join(result.folderPath, path.basename(f.sharedLink))), fs.readFileSync(f.sharedLink));
+  assert.deepEqual(f.stored().files.find(file => file.path === f.sharedLink), scanned, 'review and packaging leave the stored row unchanged');
+  assert.deepEqual(f.stored().files.map(file => file.path).sort(), storedBefore.map(file => file.path).sort());
+  assert.equal(JSON.stringify(storeInstance.data).includes('eligibleOwnerSourceLabel'), false, 'the view-only label never reaches stored data');
+}
+
+async function runMixedOriginSetupChecks(f) {
+  const row = f.stored().files.find(file => file.path === f.sharedLink);
+  assert.equal(row?.source, 'psd-linked');
+  assert.deepEqual(row.dependencyOwners, [f.aSource, f.bSource], 'the healthy session records both Illustrator owners');
+  assert.equal(f.stored().files.some(file => file.path === f.bSource), false, 'the outside document is never captured');
+  assert.equal((f.stored().pendingFiles || []).some(file => file.path === f.bSource), false);
+}
+
+test('shared asset first captured through Photoshop keeps its accepted Illustrator owner after a failed reading and recovery', async () => {
+  const f = await runMixedOriginSharedSession('MixRecover');
+  try {
+    await runMixedOriginSetupChecks(f);
+    await f.reWatch('failed');
+    assert.equal(metadataTestHooks.getIllustratorActivationScopeSnapshot(f.project.id).status, 'failed-closed');
+    const blocked = await callIpcRaw('projects:prepare-package-review', f.project.id);
+    assert.equal(blocked.materializable, false, 'packaging is held while the reading is incomplete: ' + JSON.stringify(blocked));
+    assert.equal(blocked.token, undefined);
+    const refused = await callIpcRaw('projects:package', f.project.id, f.outputDir);
+    assert.ok(refused?.error, JSON.stringify(refused));
+    assert.deepEqual(fs.readdirSync(f.outputDir), [], 'nothing is written while the reading is incomplete');
+    f.setReading(f.bothOpen);
+    await f.poll();
+    const scope = metadataTestHooks.getIllustratorActivationScopeSnapshot(f.project.id);
+    assert.equal(scope.status, 'ready');
+    assert.ok(scope.baselineDocumentPaths.includes(normalizeLedgerPathForTest(f.bSource)), 'the outside document is outside the project');
+    await assertMixedOriginRetained(f, await getProject(f.project.id));
+  } finally { f.restore(); }
+});
+
+test('shared asset first captured through Photoshop keeps its accepted Illustrator owner after a healthy re-Watch', async () => {
+  const f = await runMixedOriginSharedSession('MixHealthy');
+  try {
+    await runMixedOriginSetupChecks(f);
+    const view = await f.reWatch(f.bothOpen);
+    assert.equal(metadataTestHooks.getIllustratorActivationScopeSnapshot(f.project.id).status, 'ready');
+    await assertMixedOriginRetained(f, view);
+  } finally { f.restore(); }
+});
+
+test('shared asset first captured through Photoshop stays excluded after recovery when the designer excluded it', async () => {
+  const f = await runMixedOriginSharedSession('MixExcluded');
+  try {
+    await callIpc('projects:remove-file', f.project.id, f.sharedLink);
+    const excludedKeys = [...(f.stored().excludedAssetKeys || [])];
+    assert.equal(excludedKeys.length, 1);
+    await f.reWatch('failed');
+    f.setReading(f.bothOpen);
+    await f.poll();
+    assert.equal(metadataTestHooks.getIllustratorActivationScopeSnapshot(f.project.id).status, 'ready');
+    const workspace = await callIpcRaw('projects:get-asset-workspace', f.project.id);
+    assert.equal(workspace.files.find(row => row.name === path.basename(f.sharedLink))?.excluded, true);
+    await callIpc('projects:pre-package-scan', f.project.id);
+    const result = await callIpc('projects:package', f.project.id, f.outputDir);
+    assert.equal(result.success, true, JSON.stringify(result));
+    assert.deepEqual(fs.readdirSync(result.folderPath).sort(), [path.basename(f.psdSource), path.basename(f.aSource)].sort());
+    assert.deepEqual(f.stored().excludedAssetKeys, excludedKeys, 'the exclusion choice is preserved');
+  } finally { f.restore(); }
+});
