@@ -1031,6 +1031,20 @@ setStub('ag-psd', () => ({
     return currentPsdFixture;
   },
 }));
+let currentPsdReadInterceptor = null;
+const baseAgPsdStubFactory = STUBS.get('ag-psd');
+setStub('ag-psd', () => {
+  const baseAgPsd = baseAgPsdStubFactory();
+  return {
+    ...baseAgPsd,
+    readPsd(buffer, options) {
+      if (typeof currentPsdReadInterceptor === 'function') {
+        return currentPsdReadInterceptor(buffer, options);
+      }
+      return baseAgPsd.readPsd(buffer, options);
+    },
+  };
+});
 setStub('crypto', () => ({
   ...crypto,
   randomUUID: () => `00000000-0000-4000-8000-${String(++testUuidCounter).padStart(12, '0')}`,
@@ -28849,11 +28863,79 @@ test('legacy PSD freshness: pre-scan temporary I/O failure or absent parse verdi
   }
 });
 
+function assertParsedPsdBufferLog(receivedCalls, expectedCalls, label = 'parsed PSD buffer log') {
+  assert.equal(Array.isArray(receivedCalls), true, `${label}: receivedCalls must be an array`);
+  assert.equal(receivedCalls.length, expectedCalls.length,
+    `${label}: expected ${expectedCalls.length} parser calls, got ${receivedCalls.length} (${receivedCalls.map(c => `${c.source}:${c.bytes?.toString('utf8')}`).join(', ')})`);
+  for (let i = 0; i < expectedCalls.length; i++) {
+    const actual = receivedCalls[i];
+    const expected = expectedCalls[i];
+    assert.equal(Buffer.isBuffer(actual?.bytes), true, `${label}[${i}]: parser must receive a Buffer`);
+    assert.equal(actual.source, expected.source,
+      `${label}[${i}]: expected source ${expected.source}, got ${actual.source}`);
+    assert.equal(Buffer.compare(actual.bytes, expected.expectedBytes), 0,
+      `${label}[${i}] (${expected.source}): received bytes mismatch (got ${JSON.stringify(actual.bytes.toString('utf8'))}, expected ${JSON.stringify(expected.expectedBytes.toString('utf8'))})`);
+  }
+}
+
+test('legacy PSD freshness: parser-byte assertion helper distinguishes pre-edit, post-edit, and wrong-source synthetic PSD buffers', () => {
+  const alphaBytes = Buffer.from('ALPHA_KEEP_V2_EXACT_BYTES');
+  const betaPreEdit = Buffer.from('BETA_KEEP_V2_PRE_EDIT_BYTES');
+  const betaPostEdit = Buffer.from('BETA_DROP_V3_POST_EDIT_BYTES');
+  const expected = [
+    { source: 'Alpha.psd', expectedBytes: alphaBytes },
+    { source: 'Beta.psd', expectedBytes: betaPreEdit },
+    { source: 'Beta.psd', expectedBytes: betaPostEdit },
+  ];
+
+  // Exact match passes.
+  assertParsedPsdBufferLog([
+    { source: 'Alpha.psd', bytes: Buffer.from(alphaBytes) },
+    { source: 'Beta.psd', bytes: Buffer.from(betaPreEdit) },
+    { source: 'Beta.psd', bytes: Buffer.from(betaPostEdit) },
+  ], expected, 'exact sequence');
+
+  // Stale pre-edit bytes where post-edit bytes are expected must fail.
+  assert.throws(() => assertParsedPsdBufferLog([
+    { source: 'Alpha.psd', bytes: Buffer.from(alphaBytes) },
+    { source: 'Beta.psd', bytes: Buffer.from(betaPreEdit) },
+    { source: 'Beta.psd', bytes: Buffer.from(betaPreEdit) },
+  ], expected, 'stale pre-edit bytes'), /received bytes mismatch/);
+
+  // Wrong-source bytes (Alpha bytes passed where Beta post-edit bytes are expected) must fail.
+  assert.throws(() => assertParsedPsdBufferLog([
+    { source: 'Alpha.psd', bytes: Buffer.from(alphaBytes) },
+    { source: 'Beta.psd', bytes: Buffer.from(betaPreEdit) },
+    { source: 'Beta.psd', bytes: Buffer.from(alphaBytes) },
+  ], expected, 'wrong-source bytes'), /received bytes mismatch/);
+
+  // Wrong source correlation label must fail.
+  assert.throws(() => assertParsedPsdBufferLog([
+    { source: 'Alpha.psd', bytes: Buffer.from(alphaBytes) },
+    { source: 'Beta.psd', bytes: Buffer.from(betaPreEdit) },
+    { source: 'Alpha.psd', bytes: Buffer.from(betaPostEdit) },
+  ], expected, 'wrong-source correlation'), /expected source Beta\.psd, got Alpha\.psd/);
+
+  // Redundant extra re-parse of unchanged Alpha.psd must fail.
+  assert.throws(() => assertParsedPsdBufferLog([
+    { source: 'Alpha.psd', bytes: Buffer.from(alphaBytes) },
+    { source: 'Beta.psd', bytes: Buffer.from(betaPreEdit) },
+    { source: 'Alpha.psd', bytes: Buffer.from(alphaBytes) },
+    { source: 'Beta.psd', bytes: Buffer.from(betaPostEdit) },
+  ], expected, 'extra redundant parse'), /expected 3 parser calls, got 4/);
+
+  // Non-Buffer payload must fail.
+  assert.throws(() => assertParsedPsdBufferLog([
+    { source: 'Alpha.psd', bytes: alphaBytes.toString('utf8') },
+  ], [{ source: 'Alpha.psd', expectedBytes: alphaBytes }], 'non-buffer'), /parser must receive a Buffer/);
+});
+
 test('legacy PSD freshness: multi-source canonical retry reuses unchanged PSD proof while re-verifying changed PSD and failing closed if unsettled', async () => {
   resetTestHomeWorkspace();
   storeInstance.set('settings.packageOutputLayoutMode', PACKAGE_OUTPUT_LAYOUT_MODES.FLAT);
   const origPromisesOpen = fs.promises.open;
   const origPromisesReadFile = fs.promises.readFile;
+  const origReadFileSync = fs.readFileSync;
   const origLstatSync = fs.lstatSync;
   const previousPsdFixture = currentPsdFixture;
   const loadRealPreloadBridge = () => {
@@ -28898,9 +28980,16 @@ test('legacy PSD freshness: multi-source canonical retry reuses unchanged PSD pr
       Buffer.from('8BPS\0\x01\0\0\0\0\0\0\0\x03\0\0\0\x01\0\0\0\x01\0\x08\0\x03\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0'),
       Buffer.from(tag, 'utf8'),
     ]);
+    const alphaV1Bytes = psdBytes('ALPHA_KEEP_V1');
+    const betaV1Bytes = psdBytes('BETA_KEEP_V1');
+    const alphaV2Bytes = Buffer.from('ALPHA_KEEP_V2_EXACT_BYTES');
+    const betaV2Bytes = Buffer.from('BETA_KEEP_V2_PRE_EDIT_BYTES');
+    const betaV3DropBytes = Buffer.from('BETA_DROP_V3_POST_EDIT_BYTES');
+    const betaV4KeepBytes = Buffer.from('BETA_KEEP_V4_RESTORED_BYTES');
+    const betaV5UnsettledBytes = Buffer.from('BETA_KEEP_V5_UNSETTLED_BYTES');
     for (const filePath of [alphaLink, betaLink]) fs.writeFileSync(filePath, `${path.basename(filePath)} bytes`);
-    fs.writeFileSync(alphaPsd, psdBytes('ALPHA_KEEP_V1'));
-    fs.writeFileSync(betaPsd, psdBytes('BETA_KEEP_V1'));
+    fs.writeFileSync(alphaPsd, alphaV1Bytes);
+    fs.writeFileSync(betaPsd, betaV1Bytes);
     writeSyntheticAiFile(aSource, 'accepted document');
     writeSyntheticAiFile(bSource, 'other document');
 
@@ -28944,29 +29033,36 @@ test('legacy PSD freshness: multi-source canonical retry reuses unchanged PSD pr
       assert.deepEqual((await callIpcRaw('projects:get-asset-workspace', project.id)).workingFileChoices?.choices || [], []);
     };
     await resolveAllWorkingFileChoices();
+
+    // Intercept the exact Buffer passed into production readPsd(buffer, options) without any second disk read.
+    // Every recognized byte payload maps deterministically to its source and link outcome; unknown bytes fail loudly.
+    const parsedCalls = [];
+    const expectedBufferMap = [
+      { source: 'Alpha.psd', bytes: alphaV1Bytes, result: () => ({ children: [{ linkedFile: { fullPath: alphaLink } }], linkedFiles: [] }) },
+      { source: 'Beta.psd', bytes: betaV1Bytes, result: () => ({ children: [{ linkedFile: { fullPath: betaLink } }], linkedFiles: [] }) },
+      { source: 'Alpha.psd', bytes: alphaV2Bytes, result: () => ({ children: [{ linkedFile: { fullPath: alphaLink } }], linkedFiles: [] }) },
+      { source: 'Beta.psd', bytes: betaV2Bytes, result: () => ({ children: [{ linkedFile: { fullPath: betaLink } }], linkedFiles: [] }) },
+      { source: 'Beta.psd', bytes: betaV3DropBytes, result: () => ({ children: [], linkedFiles: [] }) },
+      { source: 'Beta.psd', bytes: betaV4KeepBytes, result: () => ({ children: [{ linkedFile: { fullPath: betaLink } }], linkedFiles: [] }) },
+    ];
+    currentPsdReadInterceptor = (buffer, options) => {
+      assert.equal(Buffer.isBuffer(buffer), true, 'production readPsd must pass a Buffer');
+      assert.equal(options?.skipLayerImageData, true);
+      assert.equal(options?.skipCompositeImageData, true);
+      assert.equal(options?.totalMemoryLimit, -Infinity);
+      const matched = expectedBufferMap.find(entry => Buffer.compare(buffer, entry.bytes) === 0);
+      assert.ok(matched, `unexpected raw PSD buffer received by readPsd: ${JSON.stringify(buffer.toString('utf8'))}`);
+      parsedCalls.push({ source: matched.source, bytes: Buffer.from(buffer) });
+      return matched.result();
+    };
+
     // Discover AlphaShared.png (owned by Alpha.psd) and BetaShared.png (owned by Beta.psd) into project.files FIRST,
     // then let Illustrator poll bSource so both rows gain hidden owner bSource.
-    let lastReadPsdPath = null;
-    const trackPsdRead = p => {
-      if (typeof p !== 'string') return;
-      const resolved = path.resolve(p);
-      if (resolved === path.resolve(alphaPsd) || resolved === path.resolve(betaPsd)) {
-        lastReadPsdPath = resolved;
-      }
-    };
-    currentPsdFixture = () => {
-      const text = lastReadPsdPath ? fs.readFileSync(lastReadPsdPath, 'utf8') : '';
-      if (text.includes('BETA_KEEP')) return { children: [{ linkedFile: { fullPath: betaLink } }], linkedFiles: [] };
-      if (text.includes('BETA_DROP')) return { children: [], linkedFiles: [] };
-      if (text.includes('ALPHA_KEEP')) return { children: [{ linkedFile: { fullPath: alphaLink } }], linkedFiles: [] };
-      return { children: [], linkedFiles: [] };
-    };
-    fs.promises.open = async function (p, ...rest) {
-      trackPsdRead(p);
-      return origPromisesOpen.call(this, p, ...rest);
-    };
     await callIpcRaw('projects:pre-package-scan', project.id);
-    fs.promises.open = origPromisesOpen;
+    assertParsedPsdBufferLog(parsedCalls, [
+      { source: 'Alpha.psd', expectedBytes: alphaV1Bytes },
+      { source: 'Beta.psd', expectedBytes: betaV1Bytes },
+    ], 'setup pre-package-scan');
     rows = aRows;
     await poll();
     rows = [...aRows, ...bRows];
@@ -29010,23 +29106,28 @@ test('legacy PSD freshness: multi-source canonical retry reuses unchanged PSD pr
     `, renderer);
 
     // Part A: Same-click showPackageModal() (pre-scan + canonical retry).
-    // Pre-scan verifies Alpha.psd (1 open) and Beta.psd (1 open).
-    // During prepare-package-review attempt 0, Beta.psd changes (dropping BetaShared.png) while Alpha.psd is unchanged.
-    // Retry attempt 1 MUST reuse Alpha.psd (0 extra opens) and re-read ONLY Beta.psd (1 open).
-    fs.writeFileSync(alphaPsd, 'ALPHA_KEEP_V2');
-    fs.writeFileSync(betaPsd, 'BETA_KEEP_V2');
+    // Pre-scan verifies Alpha.psd (alphaV2Bytes) and Beta.psd (betaV2Bytes).
+    // During prepare-package-review attempt 0, Beta.psd changes to betaV3DropBytes (dropping BetaShared.png) while Alpha.psd is unchanged.
+    // Retry attempt 1 MUST reuse Alpha.psd (0 extra opens/parses) and pass exact betaV3DropBytes to readPsd for Beta.psd.
+    fs.writeFileSync(alphaPsd, alphaV2Bytes);
+    fs.writeFileSync(betaPsd, betaV2Bytes);
 
+    parsedCalls.length = 0;
     let alphaTotalOpens = 0;
     let betaTotalOpens = 0;
     let unboundedReads = 0;
+    let syncPsdReads = 0;
     let betaMutatedMidReview = false;
     let betaLstatCount = 0;
+    fs.readFileSync = function (p, ...rest) {
+      if (typeof p === 'string' && [path.resolve(alphaPsd), path.resolve(betaPsd)].includes(path.resolve(p))) syncPsdReads++;
+      return origReadFileSync.call(this, p, ...rest);
+    };
     fs.promises.readFile = async function (p, ...rest) {
       if (typeof p === 'string' && [path.resolve(alphaPsd), path.resolve(betaPsd)].includes(path.resolve(p))) unboundedReads++;
       return origPromisesReadFile.call(this, p, ...rest);
     };
     fs.promises.open = async function (p, ...rest) {
-      trackPsdRead(p);
       if (typeof p === 'string') {
         const resolved = path.resolve(p);
         if (resolved === path.resolve(alphaPsd)) alphaTotalOpens++;
@@ -29041,7 +29142,7 @@ test('legacy PSD freshness: multi-source canonical retry reuses unchanged PSD pr
       if (inPrepareReview && typeof p === 'string' && path.resolve(p) === path.resolve(betaPsd) && !betaMutatedMidReview) {
         if (++betaLstatCount === 2) {
           betaMutatedMidReview = true;
-          fs.writeFileSync(betaPsd, 'BETA_DROP_V3');
+          fs.writeFileSync(betaPsd, betaV3DropBytes);
         }
       }
       return res;
@@ -29050,11 +29151,18 @@ test('legacy PSD freshness: multi-source canonical retry reuses unchanged PSD pr
     fs.lstatSync = origLstatSync;
     fs.promises.open = origPromisesOpen;
     fs.promises.readFile = origPromisesReadFile;
+    fs.readFileSync = origReadFileSync;
     assert.equal(openedA, true, 'multi-source retry showPackageModal succeeded: ' + JSON.stringify(lastPreparedReview));
     assert.equal(betaMutatedMidReview, true, 'Beta.psd mutated mid-review to force canonical retry');
     assert.equal(unboundedReads, 0, 'bounded reader used throughout (zero unbounded readFile)');
+    assert.equal(syncPsdReads, 0, 'zero redundant synchronous PSD reads during Part A');
     assert.equal(alphaTotalOpens, 1, 'unchanged Alpha.psd opened once in pre-scan and reused across canonical retry (0 re-reads): ' + alphaTotalOpens);
     assert.equal(betaTotalOpens, 2, 'changed Beta.psd opened once in pre-scan and re-verified once on canonical retry: ' + betaTotalOpens);
+    assertParsedPsdBufferLog(parsedCalls, [
+      { source: 'Alpha.psd', expectedBytes: alphaV2Bytes },
+      { source: 'Beta.psd', expectedBytes: betaV2Bytes },
+      { source: 'Beta.psd', expectedBytes: betaV3DropBytes },
+    ], 'Part A pre-scan + canonical retry');
     assert.equal(lastPreparedReview?.materializable, true, JSON.stringify(lastPreparedReview));
     assert.deepEqual(
       lastPreparedReview.files.map(row => row.name).sort(),
@@ -29063,15 +29171,20 @@ test('legacy PSD freshness: multi-source canonical retry reuses unchanged PSD pr
     );
 
     // Part B: No-pre-scan canonical retry (showPackageModal({ runPreScan: false })).
-    // Attempt 0 verifies Alpha.psd (1 open) and Beta.psd (1 open). Mid-review Beta.psd changes to restore BetaShared.png.
-    // Attempt 1 reuses Alpha.psd (still 1 open total!) and re-verifies ONLY Beta.psd (2 opens total).
+    // Attempt 0 verifies Alpha.psd (alphaV2Bytes) and Beta.psd (betaV3DropBytes). Mid-review Beta.psd changes to betaV4KeepBytes.
+    // Attempt 1 reuses Alpha.psd (still 1 open/parse total!) and re-verifies ONLY Beta.psd with exact betaV4KeepBytes.
     renderer.hidePackageReviewDialog();
+    parsedCalls.length = 0;
     let alphaNoPreScanOpens = 0;
     let betaNoPreScanOpens = 0;
+    let syncPsdReadsB = 0;
     let betaRestoredMidReview = false;
     let betaLstatCountB = 0;
+    fs.readFileSync = function (p, ...rest) {
+      if (typeof p === 'string' && [path.resolve(alphaPsd), path.resolve(betaPsd)].includes(path.resolve(p))) syncPsdReadsB++;
+      return origReadFileSync.call(this, p, ...rest);
+    };
     fs.promises.open = async function (p, ...rest) {
-      trackPsdRead(p);
       if (typeof p === 'string') {
         const resolved = path.resolve(p);
         if (resolved === path.resolve(alphaPsd)) alphaNoPreScanOpens++;
@@ -29086,7 +29199,7 @@ test('legacy PSD freshness: multi-source canonical retry reuses unchanged PSD pr
       if (inPrepareReview && typeof p === 'string' && path.resolve(p) === path.resolve(betaPsd) && betaNoPreScanOpens === 1 && !betaRestoredMidReview) {
         if (++betaLstatCountB === 2) {
           betaRestoredMidReview = true;
-          fs.writeFileSync(betaPsd, 'BETA_KEEP_V4');
+          fs.writeFileSync(betaPsd, betaV4KeepBytes);
         }
       }
       return res;
@@ -29094,10 +29207,17 @@ test('legacy PSD freshness: multi-source canonical retry reuses unchanged PSD pr
     const openedB = await renderer.showPackageModal({ runPreScan: false });
     fs.lstatSync = origLstatSync;
     fs.promises.open = origPromisesOpen;
+    fs.readFileSync = origReadFileSync;
     assert.equal(openedB, true, 'no-pre-scan multi-source retry succeeded: ' + JSON.stringify(lastPreparedReview));
     assert.equal(betaRestoredMidReview, true, 'Beta.psd changed mid-review on no-pre-scan path');
+    assert.equal(syncPsdReadsB, 0, 'zero redundant synchronous PSD reads during Part B');
     assert.equal(alphaNoPreScanOpens, 1, 'no-pre-scan retry retains verified Alpha.psd across attempt 0 -> 1 without re-reading: ' + alphaNoPreScanOpens);
     assert.equal(betaNoPreScanOpens, 2, 'no-pre-scan retry re-reads ONLY changed Beta.psd: ' + betaNoPreScanOpens);
+    assertParsedPsdBufferLog(parsedCalls, [
+      { source: 'Alpha.psd', expectedBytes: alphaV2Bytes },
+      { source: 'Beta.psd', expectedBytes: betaV3DropBytes },
+      { source: 'Beta.psd', expectedBytes: betaV4KeepBytes },
+    ], 'Part B no-pre-scan canonical retry');
     assert.deepEqual(
       lastPreparedReview.files.map(row => row.name).sort(),
       [path.basename(aSource), path.basename(alphaPsd), path.basename(alphaLink), path.basename(betaPsd), path.basename(betaLink)].sort(),
@@ -29105,11 +29225,16 @@ test('legacy PSD freshness: multi-source canonical retry reuses unchanged PSD pr
     );
 
     // Part C: Unsettled changed Beta.psd across retries fails closed without spuriously re-reading unchanged Alpha.psd.
-    fs.writeFileSync(betaPsd, 'BETA_KEEP_V5_UNSETTLED');
+    fs.writeFileSync(betaPsd, betaV5UnsettledBytes);
+    parsedCalls.length = 0;
     let alphaUnsettledOpens = 0;
     let betaUnsettledAttempts = 0;
+    let syncPsdReadsC = 0;
+    fs.readFileSync = function (p, ...rest) {
+      if (typeof p === 'string' && [path.resolve(alphaPsd), path.resolve(betaPsd)].includes(path.resolve(p))) syncPsdReadsC++;
+      return origReadFileSync.call(this, p, ...rest);
+    };
     fs.promises.open = async function (p, ...rest) {
-      trackPsdRead(p);
       if (typeof p === 'string') {
         const resolved = path.resolve(p);
         if (resolved === path.resolve(alphaPsd)) alphaUnsettledOpens++;
@@ -29124,14 +29249,21 @@ test('legacy PSD freshness: multi-source canonical retry reuses unchanged PSD pr
     };
     const unsettled = await callIpcRaw('projects:prepare-package-review', project.id);
     fs.promises.open = origPromisesOpen;
+    fs.readFileSync = origReadFileSync;
+    assert.equal(syncPsdReadsC, 0, 'zero redundant synchronous PSD reads during Part C');
     assert.equal(unsettled.token, undefined, 'unsettled Beta.psd MUST fail closed without minting a token: ' + JSON.stringify(unsettled));
     assert.equal(unsettled.error, 'package_review_unstable', JSON.stringify(unsettled));
     assert.equal(alphaUnsettledOpens, 1, 'unchanged Alpha.psd verified once and reused across retries even while Beta.psd remains unsettled: ' + alphaUnsettledOpens);
     assert.equal(betaUnsettledAttempts, 4, 'unsettled Beta.psd retried across all 4 bounded canonical attempts: ' + betaUnsettledAttempts);
+    assertParsedPsdBufferLog(parsedCalls, [
+      { source: 'Alpha.psd', expectedBytes: alphaV2Bytes },
+    ], 'Part C unsettled Beta.psd refuses while parsing unchanged Alpha.psd exactly once');
   } finally {
+    currentPsdReadInterceptor = null;
     fs.lstatSync = origLstatSync;
     fs.promises.open = origPromisesOpen;
     fs.promises.readFile = origPromisesReadFile;
+    fs.readFileSync = origReadFileSync;
     setUtilityProcessHandler(null);
     setChildProcessHandler(null);
     currentPsdFixture = previousPsdFixture;
