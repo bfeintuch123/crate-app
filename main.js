@@ -5175,39 +5175,85 @@ function collectLegacyPsdDeclaredLinkedPaths(psd) {
   return paths;
 }
 
-const verifiedPsdProofHandoffs = new Map(); // projectId -> Map<routeKey, handoff>
+const verifiedPsdProofHandoffs = new Map(); // projectId -> { token, projectId, accountAuthorization, createdAt, published, clearedAll, entries: Map<routeKey, handoff> }
 
 function clearVerifiedPsdProofHandoffsForProject(projectId, routeKey = null) {
   if (!projectId) return;
+  const actionHandoff = verifiedPsdProofHandoffs.get(projectId);
+  if (!actionHandoff) return;
   if (routeKey === null) {
+    actionHandoff.clearedAll = true;
     verifiedPsdProofHandoffs.delete(projectId);
     return;
   }
-  const projectHandoffs = verifiedPsdProofHandoffs.get(projectId);
-  if (!projectHandoffs) return;
-  projectHandoffs.delete(routeKey);
-  if (projectHandoffs.size === 0) verifiedPsdProofHandoffs.delete(projectId);
-}
-
-function recordVerifiedPsdProofHandoff(projectId, routeKey, handoff) {
-  if (!projectId || !routeKey || !handoff) return;
-  let projectHandoffs = verifiedPsdProofHandoffs.get(projectId);
-  if (!projectHandoffs) {
-    projectHandoffs = new Map();
-    verifiedPsdProofHandoffs.set(projectId, projectHandoffs);
+  actionHandoff.entries.delete(routeKey);
+  if (actionHandoff.published && actionHandoff.entries.size === 0) {
+    verifiedPsdProofHandoffs.delete(projectId);
   }
-  projectHandoffs.set(routeKey, { ...handoff, projectId, routeKey, verifiedAt: Date.now() });
 }
 
-function getValidVerifiedPsdProofHandoff(project, psdFile) {
-  if (!project || !psdFile || hasWorkingSourceSelectionState(project)) return null;
+function beginPendingPreScanProofHandoff(projectId, accountAuthorization) {
+  clearVerifiedPsdProofHandoffsForProject(projectId);
+  const pending = {
+    token: null,
+    projectId,
+    accountAuthorization,
+    createdAt: Date.now(),
+    published: false,
+    clearedAll: false,
+    entries: new Map(),
+  };
+  verifiedPsdProofHandoffs.set(projectId, pending);
+  return pending;
+}
+
+function recordPendingPreScanProofHandoffEntry(pending, routeKey, handoff) {
+  if (!pending || pending.clearedAll || pending.published || !routeKey || !handoff) return;
+  if (verifiedPsdProofHandoffs.get(pending.projectId) !== pending) return;
+  pending.entries.set(routeKey, { ...handoff, projectId: pending.projectId, routeKey, verifiedAt: Date.now() });
+}
+
+function publishPendingPreScanProofHandoff(pending) {
+  if (!pending || pending.clearedAll || pending.published || pending.entries.size === 0) return null;
+  if (verifiedPsdProofHandoffs.get(pending.projectId) !== pending) return null;
+  if (!isPackageReviewAuthorizationCurrent(pending.accountAuthorization)) {
+    verifiedPsdProofHandoffs.delete(pending.projectId);
+    return null;
+  }
+  pending.token = createWorkingSourceAttemptId();
+  pending.createdAt = Date.now();
+  pending.published = true;
+  return pending.token;
+}
+
+function consumeVerifiedPsdProofActionHandoff(projectId, token) {
+  if (!projectId) return null;
+  const stored = verifiedPsdProofHandoffs.get(projectId);
+  if (!stored || !stored.published) return null;
+  // Single-action boundary: any new review or package action retires an
+  // earlier published pre-scan handoff for this project. Only an exact,
+  // unexpired, authorization-current token from this action receives it.
+  verifiedPsdProofHandoffs.delete(projectId);
+  if (typeof token !== 'string' || token.length === 0 || token.length > 64 || !PACKAGE_REVIEW_TOKEN_PATTERN.test(token)) {
+    return null;
+  }
+  if (stored.clearedAll || stored.projectId !== projectId || stored.token !== token) return null;
+  if (!isPackageReviewAuthorizationCurrent(stored.accountAuthorization) ||
+      Date.now() - stored.createdAt > PACKAGE_REVIEW_TOKEN_TTL_MS) {
+    return null;
+  }
+  return stored.entries;
+}
+
+function getValidActionPsdProofHandoff(actionProofHandoff, project, psdFile) {
+  if (!(actionProofHandoff instanceof Map) || !project || !psdFile || hasWorkingSourceSelectionState(project)) return null;
   const key = getAssetBaselineSourceRecoveryRouteKey(project, psdFile);
   if (!key) return null;
-  const handoff = verifiedPsdProofHandoffs.get(project.id)?.get(key);
+  const handoff = actionProofHandoff.get(key);
   if (!handoff || handoff.projectId !== project.id || handoff.routeKey !== key) return null;
   if (!isPackageReviewAuthorizationCurrent(handoff.accountAuthorization) ||
       Date.now() - handoff.verifiedAt > PACKAGE_REVIEW_TOKEN_TTL_MS) {
-    clearVerifiedPsdProofHandoffsForProject(project.id, key);
+    actionProofHandoff.delete(key);
     return null;
   }
   if (handoff.normalizedPath !== normalizeTrackedFilePath(psdFile.path)) return null;
@@ -5394,7 +5440,9 @@ async function refreshLegacyPsdExternalLinkProofForPath(projectId, filePath, isC
       if (proof?.status === 'current' && expectedProofAttempt) {
         invalidatePsdExternalLinkProof(projectId, filePath, expectedProofAttempt, selectionRevision, isCurrent);
       }
-      return { outcome: 'missing-on-disk' };
+      return beforeReviewFingerprint?.state === 'missing'
+        ? { outcome: 'missing-on-disk' }
+        : { outcome: 'transient' };
     }
     if (!verifyContent && proof?.status === 'current' && isWorkingSourceDiskIdentityEqual(proof.sourceIdentity, beforeIdentity)) {
       return { outcome: 'current', identity: beforeIdentity, proofAttempt: proof.attempt, sourceFingerprint: proof.sourceFingerprint, reviewSourceFingerprint: beforeReviewFingerprint };
@@ -5492,7 +5540,9 @@ async function refreshProofDependentLegacyPsdsForReview(
   operation,
   verifiedDeterministicUnavailable,
   verifiedCurrentProofs,
-  accountAuthorization
+  accountAuthorization,
+  actionProofHandoff = null,
+  invocationProofEntries = null
 ) {
   if (!operation?.current()) return { transient: true };
   const project = getProjects().find(item => item.id === projectId);
@@ -5501,7 +5551,7 @@ async function refreshProofDependentLegacyPsdsForReview(
   for (const file of targets) {
     if (!operation.current()) return { transient: true };
     const key = getAssetBaselineSourceRecoveryRouteKey(project, file);
-    const handoff = getValidVerifiedPsdProofHandoff(project, file);
+    const handoff = getValidActionPsdProofHandoff(actionProofHandoff, project, file);
     if (handoff) {
       if (handoff.outcome === 'current' && key && verifiedCurrentProofs) {
         verifiedCurrentProofs.set(key, {
@@ -5523,8 +5573,11 @@ async function refreshProofDependentLegacyPsdsForReview(
         proofAttempt: res.proofAttempt,
         sourceFingerprint: res.sourceFingerprint,
       });
-      if (accountAuthorization && isPackageReviewAuthorizationCurrent(accountAuthorization)) {
-        recordVerifiedPsdProofHandoff(projectId, key, {
+      if (invocationProofEntries instanceof Map && accountAuthorization && isPackageReviewAuthorizationCurrent(accountAuthorization)) {
+        invocationProofEntries.set(key, {
+          projectId,
+          routeKey: key,
+          verifiedAt: Date.now(),
           normalizedPath: normalizeTrackedFilePath(file.path),
           accountAuthorization,
           selectionRevision,
@@ -5537,8 +5590,11 @@ async function refreshProofDependentLegacyPsdsForReview(
       }
     } else if (res?.outcome === 'deterministic-unavailable' && key) {
       verifiedDeterministicUnavailable?.set(key, res.identity);
-      if (accountAuthorization && isPackageReviewAuthorizationCurrent(accountAuthorization)) {
-        recordVerifiedPsdProofHandoff(projectId, key, {
+      if (invocationProofEntries instanceof Map && accountAuthorization && isPackageReviewAuthorizationCurrent(accountAuthorization)) {
+        invocationProofEntries.set(key, {
+          projectId,
+          routeKey: key,
+          verifiedAt: Date.now(),
           normalizedPath: normalizeTrackedFilePath(file.path),
           accountAuthorization,
           selectionRevision,
@@ -5565,10 +5621,11 @@ function areProofDependentLegacyPsdsConsistentForReview(project, proofSources, v
     const proofSource = sourceByPath.get(normalizedPath);
     if (!proofSource) return false;
     const proof = getPsdExternalLinkProof(project, psdFile);
-    if (proofSource.sourceFingerprint?.state !== 'present') {
+    if (proofSource.sourceFingerprint?.state === 'missing') {
       if (proof?.status === 'current') return false;
       continue;
     }
+    if (proofSource.sourceFingerprint?.state !== 'present') return false;
     const currentDisk = getWorkingSourceDiskIdentity({ path: psdFile.path });
     if (!currentDisk) return false;
     const key = getAssetBaselineSourceRecoveryRouteKey(project, psdFile);
@@ -18003,7 +18060,12 @@ async function extractPsdAssets(psdFilePath, projectId, isCurrent = () => true, 
     } else {
       const buf = options.sourceBuffer || await fs.promises.readFile(psdFilePath);
       if (!isCurrent()) return [];
-      psd = readPsd(buf, { skipLayerImageData: true, skipCompositeImageData: true, totalMemoryLimit: -Infinity });
+      try {
+        psd = readPsd(buf, { skipLayerImageData: true, skipCompositeImageData: true, totalMemoryLimit: -Infinity });
+      } catch (parseError) {
+        options.onPsdParseError?.(parseError);
+        throw parseError;
+      }
       sourceDigest = crypto.createHash('sha256').update(buf).digest('hex');
       options.onParsedPsd?.({ psd, sourceDigest, byteLength: buf.length });
     }
@@ -23111,7 +23173,7 @@ registerTrustedIpcHandler('projects:pre-package-scan', async (event, projectId) 
   const preScanAuthorization = capturePackageReviewAuthorization();
   scanInFlight.add(projectId);
   incompletePackageScans.delete(projectId);
-  clearVerifiedPsdProofHandoffsForProject(projectId);
+  const pendingPreScanHandoff = beginPendingPreScanProofHandoff(projectId, preScanAuthorization);
   packageScanDiagnosticState.delete(projectId);
   const previousFigmaPackageBlock = figmaPackageTransferBlocks.get(projectId);
   try {
@@ -23569,10 +23631,11 @@ registerTrustedIpcHandler('projects:pre-package-scan', async (event, projectId) 
           const afterLimitIdentity = getWorkingSourceDiskIdentity({ path: psdFile.path });
           const afterLimitFingerprint = getPackageReviewSourceFingerprint(psdFile.path);
           if (routeKey && boundedRead.identity &&
+              beforeReviewFingerprint?.state === 'present' &&
               isWorkingSourceDiskIdentityEqual(boundedRead.identity, afterLimitIdentity) &&
               packageReviewFingerprintsMatch(beforeReviewFingerprint, afterLimitFingerprint) &&
               isPackageReviewAuthorizationCurrent(preScanAuthorization)) {
-            recordVerifiedPsdProofHandoff(projectId, routeKey, {
+            recordPendingPreScanProofHandoffEntry(pendingPreScanHandoff, routeKey, {
               normalizedPath: normalizeTrackedFilePath(psdFile.path),
               accountAuthorization: preScanAuthorization,
               selectionRevision: priorSelectionRevision,
@@ -23612,12 +23675,12 @@ registerTrustedIpcHandler('projects:pre-package-scan', async (event, projectId) 
         if (cachedFile?.buf) sourceBufferForExtract = cachedFile.buf;
       }
       let parsedPsdInfo = null;
-      let psdParseFailed = false;
+      let psdMetadataParseFailed = false;
       let psdParseLimited = false;
       const psdAssets = await extractPsdAssets(psdFile.path, projectId, operationCurrent, {
         ...(sourceBufferForExtract ? { sourceBuffer: sourceBufferForExtract } : {}),
         onParsedPsd: info => { parsedPsdInfo = info; },
-        onOrdinaryScanFailure: () => { psdParseFailed = true; },
+        onPsdParseError: () => { psdMetadataParseFailed = true; },
         onOrdinaryScanLimit: () => { psdParseLimited = true; },
         onOrdinaryPsdOutputs: outputs => ordinaryPsdOutputBatches.push(outputs),
         scanOwnsNewWorkingOutputs: true,
@@ -23627,7 +23690,8 @@ registerTrustedIpcHandler('projects:pre-package-scan', async (event, projectId) 
       if (proofTarget && verifiedReadIdentity) {
         const afterIdentity = getWorkingSourceDiskIdentity({ path: psdFile.path });
         const afterReviewFingerprint = getPackageReviewSourceFingerprint(psdFile.path);
-        const sameStableBytes = isWorkingSourceDiskIdentityEqual(verifiedReadIdentity, afterIdentity) &&
+        const sameStableBytes = beforeReviewFingerprint?.state === 'present' &&
+          isWorkingSourceDiskIdentityEqual(verifiedReadIdentity, afterIdentity) &&
           packageReviewFingerprintsMatch(beforeReviewFingerprint, afterReviewFingerprint);
         const stableProofBytes = !psdParseLimited && !!parsedPsdInfo &&
           parsedPsdInfo.byteLength === verifiedReadIdentity.size && sameStableBytes;
@@ -23645,8 +23709,9 @@ registerTrustedIpcHandler('projects:pre-package-scan', async (event, projectId) 
           });
           if (scanEvidence.limited) {
             if (routeKey && isWorkingSourceDiskIdentityEqual(verifiedReadIdentity, getWorkingSourceDiskIdentity({ path: psdFile.path })) &&
+                packageReviewFingerprintsMatch(beforeReviewFingerprint, getPackageReviewSourceFingerprint(psdFile.path)) &&
                 isPackageReviewAuthorizationCurrent(preScanAuthorization)) {
-              recordVerifiedPsdProofHandoff(projectId, routeKey, {
+              recordPendingPreScanProofHandoffEntry(pendingPreScanHandoff, routeKey, {
                 normalizedPath: normalizeTrackedFilePath(psdFile.path),
                 accountAuthorization: preScanAuthorization,
                 selectionRevision: priorSelectionRevision,
@@ -23665,8 +23730,9 @@ registerTrustedIpcHandler('projects:pre-package-scan', async (event, projectId) 
             if (latestProof?.status === 'current' &&
                 latestProof.sourceFingerprint === parsedPsdInfo.sourceDigest &&
                 isWorkingSourceDiskIdentityEqual(latestProof.sourceIdentity, verifiedReadIdentity) &&
-                isWorkingSourceDiskIdentityEqual(verifiedReadIdentity, getWorkingSourceDiskIdentity({ path: psdFile.path }))) {
-              recordVerifiedPsdProofHandoff(projectId, routeKey, {
+                isWorkingSourceDiskIdentityEqual(verifiedReadIdentity, getWorkingSourceDiskIdentity({ path: psdFile.path })) &&
+                packageReviewFingerprintsMatch(beforeReviewFingerprint, getPackageReviewSourceFingerprint(psdFile.path))) {
+              recordPendingPreScanProofHandoffEntry(pendingPreScanHandoff, routeKey, {
                 normalizedPath: normalizeTrackedFilePath(psdFile.path),
                 accountAuthorization: preScanAuthorization,
                 selectionRevision: priorSelectionRevision,
@@ -23682,9 +23748,12 @@ registerTrustedIpcHandler('projects:pre-package-scan', async (event, projectId) 
           if (priorProofAttempt) {
             invalidatePsdExternalLinkProof(projectId, psdFile.path, priorProofAttempt, priorSelectionRevision, operationCurrent);
           }
-          if (routeKey && sameStableBytes && (psdParseLimited || !parsedPsdInfo) &&
+          // Only an explicit metadata parse failure on these exact stable bytes
+          // establishes deterministic unavailability. Temporary I/O errors or an
+          // absent parse verdict leave no handoff so canonical review falls back.
+          if (routeKey && sameStableBytes && psdMetadataParseFailed && !parsedPsdInfo &&
               isPackageReviewAuthorizationCurrent(preScanAuthorization)) {
-            recordVerifiedPsdProofHandoff(projectId, routeKey, {
+            recordPendingPreScanProofHandoffEntry(pendingPreScanHandoff, routeKey, {
               normalizedPath: normalizeTrackedFilePath(psdFile.path),
               accountAuthorization: preScanAuthorization,
               selectionRevision: priorSelectionRevision,
@@ -24188,12 +24257,19 @@ end if`;
       `totalMs=${Math.max(0, Date.now() - preScanStartedAt)} files=${project.files.length} new=${newCount}`
     );
   }
+  const proofHandoffToken = !figmaPackageError && operationCurrent()
+    ? publishPendingPreScanProofHandoff(pendingPreScanHandoff)
+    : null;
   return {
     files: getIllustratorScopedProjectView(finalProject).files,
     newCount,
+    ...(proofHandoffToken ? { proofHandoffToken } : {}),
     ...(figmaPackageError ? { error: figmaPackageError } : {}),
   };
   } finally {
+    if (verifiedPsdProofHandoffs.get(projectId) === pendingPreScanHandoff && !pendingPreScanHandoff.published) {
+      verifiedPsdProofHandoffs.delete(projectId);
+    }
     inScanFileCache.clear();
     // A regenerated legacy locator may already be a member without adding a
     // row or running the merge. Retain it only while the same operation owns
@@ -26508,7 +26584,10 @@ function getMismatchedPsdOutputEntries(project, files, entries) {
   return mismatched;
 }
 
-async function buildCanonicalPackageReviewManifest(projectId) {
+async function buildCanonicalPackageReviewManifest(projectId, {
+  actionProofHandoff = null,
+  invocationProofEntries = null,
+} = {}) {
   const accountAuthorization = capturePackageReviewAuthorization();
   await refreshWorkingSourceLocators(projectId);
   const reviewOperation = captureProjectOperation(projectId);
@@ -26530,7 +26609,9 @@ async function buildCanonicalPackageReviewManifest(projectId) {
         reviewOperation,
         verifiedDeterministicUnavailable,
         verifiedCurrentProofs,
-        accountAuthorization
+        accountAuthorization,
+        attempt === 0 ? actionProofHandoff : null,
+        invocationProofEntries
       );
       if (proofRefresh?.transient) continue;
       project = getProjects().find(item => item && item.id === projectId);
@@ -26569,6 +26650,7 @@ async function buildCanonicalPackageReviewManifest(projectId) {
         project: currentProject,
         files,
         entries,
+        proofSources,
         entryStatuses: membership.blocked ? entryStatuses.map(() => 'unavailable') : entryStatuses,
         reviewedInputSignature, reviewedSettingsKey: packageSettingsKey,
         materializable: false,
@@ -26579,6 +26661,7 @@ async function buildCanonicalPackageReviewManifest(projectId) {
         project: currentProject,
         files,
         entries,
+        proofSources,
         entryStatuses: entryStatuses.map(() => 'unavailable'),
         reviewedInputSignature, reviewedSettingsKey: packageSettingsKey,
         materializable: false,
@@ -26589,7 +26672,7 @@ async function buildCanonicalPackageReviewManifest(projectId) {
     if (membership.choiceReviewNames.length > 0) {
       const held = new Set(files.filter(file => file.individualChoiceReview !== undefined).map(getTrackedFileDedupKey));
       return {
-        project: currentProject, files, entries,
+        project: currentProject, files, entries, proofSources,
         entryStatuses: entryStatuses.map((status, index) => held.has(getTrackedFileDedupKey(files[index])) ? 'unavailable' : status),
         reviewedInputSignature, reviewedSettingsKey: packageSettingsKey, materializable: false,
         packageMessage: getIndividualChoiceReviewMessage(membership.choiceReviewNames),
@@ -26598,7 +26681,7 @@ async function buildCanonicalPackageReviewManifest(projectId) {
     const unavailableOutputs = getUnsatisfiedWorkingPsdOutputEntries(currentProject, membership, files, entries);
     for (const index of getMismatchedPsdOutputEntries(currentProject, files, entries)) unavailableOutputs.add(index);
     if (unavailableOutputs.size > 0) return {
-      project: currentProject, files, entries,
+      project: currentProject, files, entries, proofSources,
       entryStatuses: entryStatuses.map((status, index) => unavailableOutputs.has(index) ? 'unavailable' : status),
       reviewedInputSignature, reviewedSettingsKey: packageSettingsKey, materializable: false,
     };
@@ -26606,7 +26689,7 @@ async function buildCanonicalPackageReviewManifest(projectId) {
       isAssetReviewFileExcluded(currentProject, file) &&
       !membership.facts.get(getTrackedFileDedupKey(file))?.includedAsDependency);
     if (excludedRequired.some(Boolean)) return {
-      project: currentProject, files, entries,
+      project: currentProject, files, entries, proofSources,
       entryStatuses: entryStatuses.map((status, index) => excludedRequired[index] ? 'unavailable' : status),
       reviewedInputSignature, reviewedSettingsKey: packageSettingsKey, materializable: false,
       packageMessage: 'A working file requires an excluded asset. Include the asset or exclude that working file.',
@@ -26633,6 +26716,7 @@ async function buildCanonicalPackageReviewManifest(projectId) {
           project: currentProject,
           files,
           entries,
+          proofSources,
           entryStatuses: entries.map(entry => PACKAGE_PRESENTATION_EXTENSIONS.has(entry.ext) ? 'unavailable' : 'ready'),
           reviewedInputSignature, reviewedSettingsKey: packageSettingsKey,
           materializable: false,
@@ -26645,7 +26729,7 @@ async function buildCanonicalPackageReviewManifest(projectId) {
     // not capturing it would write new media nobody chose for: fail closed.
     const unchosenOutputs = getUnchosenChangedPresentationOutputs(currentProject, files, plan, presentationMediaByEntry);
     if (unchosenOutputs.names.length) return {
-      project: currentProject, files, entries,
+      project: currentProject, files, entries, proofSources,
       entryStatuses: entryStatuses.map((status, index) => unchosenOutputs.entryIndexes.has(index) ? 'unavailable' : status),
       reviewedInputSignature, reviewedSettingsKey: packageSettingsKey, materializable: false,
       packageMessage: 'A presentation changed while Crate was not capturing it, and Crate could not list its new media. Open Package Review again; Crate lists them so you can choose Include or Exclude for each.',
@@ -26926,8 +27010,8 @@ function consumePackageReviewSnapshot(projectId, token) {
   return { snapshot };
 }
 
-async function refreshedPackageReviewChangedResult(projectId, isCurrent = null) {
-  const manifest = await buildCanonicalPackageReviewManifest(projectId);
+async function refreshedPackageReviewChangedResult(projectId, isCurrent = null, options = {}) {
+  const manifest = await buildCanonicalPackageReviewManifest(projectId, options);
   if (isCurrent && !isCurrent()) return { error: 'stale_activation' };
   if (manifest.error) return { error: 'package_review_changed' };
   const review = manifest.materializable
@@ -26940,30 +27024,45 @@ async function refreshedPackageReviewChangedResult(projectId, isCurrent = null) 
   };
 }
 
-registerTrustedIpcHandler('projects:prepare-package-review', async (event, projectId, outputPath) => {
+registerTrustedIpcHandler('projects:prepare-package-review', async (event, projectId, outputPath, preScanProofToken) => {
   const accountAuthorization = capturePackageReviewAuthorization();
-  if (packageInFlight) return { error: 'package_in_flight' };
+  if (packageInFlight) {
+    if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(projectId, preScanProofToken);
+    return { error: 'package_in_flight' };
+  }
   const scanWaitStartedAt = Date.now();
   if (!await waitForPackageInputScans(projectId)) {
+    if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(projectId, preScanProofToken);
     return createPackageReviewErrorResult(projectId, 'package_scan_in_flight', {
       failurePhase: 'package-input-scan-wait',
       phaseElapsedMs: Math.max(0, Date.now() - scanWaitStartedAt),
     });
   }
   if (incompletePackageScans.has(projectId)) {
+    clearVerifiedPsdProofHandoffsForProject(projectId);
     return createPackageReviewErrorResult(projectId, 'package_scan_incomplete');
   }
-  if (packageInFlight) return { error: 'package_in_flight' };
+  if (packageInFlight) {
+    if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(projectId, preScanProofToken);
+    return { error: 'package_in_flight' };
+  }
   const reviewStartedAt = Date.now();
-  if (!isPackageReviewAuthorizationCurrent(accountAuthorization)) return { error: 'package_review_changed' };
+  if (!isPackageReviewAuthorizationCurrent(accountAuthorization)) {
+    if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(projectId, preScanProofToken);
+    return { error: 'package_review_changed' };
+  }
   // List media of a changed presentation whose earlier choice it lost, so the
   // review names held rows (never media without a row).
   const captureOperation = captureProjectOperation(projectId);
   if (captureOperation) {
     try { await captureChoiceChangedPresentations(projectId, captureOperation); } finally { captureOperation.close(); }
   }
-  if (packageInFlight) return { error: 'package_in_flight' };
-  const manifest = await buildCanonicalPackageReviewManifest(projectId);
+  if (packageInFlight) {
+    if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(projectId, preScanProofToken);
+    return { error: 'package_in_flight' };
+  }
+  const actionProofHandoff = consumeVerifiedPsdProofActionHandoff(projectId, preScanProofToken);
+  const manifest = await buildCanonicalPackageReviewManifest(projectId, { actionProofHandoff });
   if (manifest.error) {
     if (['working_source_continuation_choice_required', 'working_file_choice_required'].includes(manifest.error)) {
       invalidatePackageReviewForProject(projectId);
@@ -28674,7 +28773,7 @@ function createPackageWriteTransaction(destFolder) {
   };
 }
 
-registerTrustedIpcHandler('projects:package', async (event, id, outputPath, reviewToken) => {
+registerTrustedIpcHandler('projects:package', async (event, id, outputPath, reviewToken, preScanProofToken) => {
   // C1: Prevent double-click / concurrent packaging
   if (packageInFlight) return { error: 'package_in_flight' };
   packageInFlight = true;
@@ -28695,39 +28794,65 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
   });
   try {
   const reviewResult = consumePackageReviewSnapshot(id, reviewToken);
-  if (reviewResult.error) return { error: reviewResult.error };
-  packageActivation = captureProjectOperation(id); if (!packageActivation) return { error: 'not_found' };
+  if (reviewResult.error) {
+    if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(id, preScanProofToken);
+    return { error: reviewResult.error };
+  }
+  packageActivation = captureProjectOperation(id);
+  if (!packageActivation) {
+    if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(id, preScanProofToken);
+    return { error: 'not_found' };
+  }
   const isPackageActivationCurrent = () => packageActivation.current(true);
   // Wait for in-flight pre-package and Figma scans to finish before selecting
   // package files. Large Figma pages can still be downloading when the user
   // clicks Package, and selecting too early yields a zero-file package.
   const scanWaitStartedAt = Date.now();
   if (!await waitForPackageInputScans(id)) {
+    if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(id, preScanProofToken);
     return createPackageReviewErrorResult(id, 'package_scan_in_flight', {
       failurePhase: 'package-input-scan-wait',
       phaseElapsedMs: Math.max(0, Date.now() - scanWaitStartedAt),
     });
   }
   if (incompletePackageScans.has(id)) {
+    clearVerifiedPsdProofHandoffsForProject(id);
     return createPackageReviewErrorResult(id, 'package_scan_incomplete');
   }
-  if (!isPackageActivationCurrent()) return { error: 'stale_activation' };
+  if (!isPackageActivationCurrent()) {
+    if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(id, preScanProofToken);
+    return { error: 'stale_activation' };
+  }
 
   const figmaPackageError = figmaPackageTransferBlocks.get(id);
-  if (figmaPackageError) return { error: figmaPackageError };
+  if (figmaPackageError) {
+    if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(id, preScanProofToken);
+    return { error: figmaPackageError };
+  }
 
   // Check freemium limit
   const limitResult = getPackageLimitResult();
-  if (limitResult) return limitResult;
+  if (limitResult) {
+    if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(id, preScanProofToken);
+    return limitResult;
+  }
 
   const packageStartedAt = Date.now();
+  const actionProofHandoff = consumeVerifiedPsdProofActionHandoff(id, preScanProofToken);
+  const invocationProofEntries = new Map(actionProofHandoff || []);
   const manifest1StartedAt = Date.now();
-  const manifest = await buildCanonicalPackageReviewManifest(id);
+  const manifest = await buildCanonicalPackageReviewManifest(id, {
+    actionProofHandoff: invocationProofEntries,
+    invocationProofEntries,
+  });
   const manifest1ElapsedMs = Math.max(0, Date.now() - manifest1StartedAt);
   if (manifest.error) return { error: manifest.error };
   if (!isPackageActivationCurrent()) return { error: 'stale_activation' };
   if (!manifest.materializable || manifest.manifestKey !== reviewResult.snapshot.manifestKey) {
-    return await refreshedPackageReviewChangedResult(id, isPackageActivationCurrent);
+    return await refreshedPackageReviewChangedResult(id, isPackageActivationCurrent, {
+      actionProofHandoff: invocationProofEntries,
+      invocationProofEntries,
+    });
   }
   let inspectedDestination = inspectPrivatePackageDestination(
     outputPath,
@@ -28749,7 +28874,7 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
   } catch (error) {
     if (error instanceof PackageReviewChangedError) {
       if (!isPackageActivationCurrent()) return { error: 'stale_activation' };
-      return refreshedPackageReviewChangedResult(id, isPackageActivationCurrent);
+      return await refreshedPackageReviewChangedResult(id, isPackageActivationCurrent);
     }
     throw error;
   }
@@ -29060,7 +29185,10 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
     const stagedTreeSnapshot = packageWrites.captureTree();
     const captureTreeElapsedMs = Math.max(0, Date.now() - captureTreeStartedAt);
     const manifest2StartedAt = Date.now();
-    const finalManifest = await buildCanonicalPackageReviewManifest(id);
+    const finalManifest = await buildCanonicalPackageReviewManifest(id, {
+      actionProofHandoff: invocationProofEntries,
+      invocationProofEntries,
+    });
     const manifest2ElapsedMs = Math.max(0, Date.now() - manifest2StartedAt);
     if (
       finalManifest.error ||
@@ -29132,13 +29260,13 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
     if (err instanceof PackageDestinationOccupiedError) {
       if (!await cleanupStaging()) return { error: 'package_cleanup_failed' };
       if (!isPackageActivationCurrent()) return { error: 'stale_activation' };
-      return refreshedPackageDestinationReviewChangedResult(id, outputPath, isPackageActivationCurrent);
+      return await refreshedPackageDestinationReviewChangedResult(id, outputPath, isPackageActivationCurrent);
     }
     if (err instanceof PackageReviewChangedError) {
       embeddedPsdReviewCache.clear();
       if (!await cleanupStaging()) return { error: 'package_cleanup_failed' };
       if (!isPackageActivationCurrent()) return { error: 'stale_activation' };
-      return refreshedPackageReviewChangedResult(id, isPackageActivationCurrent);
+      return await refreshedPackageReviewChangedResult(id, isPackageActivationCurrent);
     }
     if (!packagePublished) return await failPackage(err);
     clearPackageAutoForegroundSuppression();

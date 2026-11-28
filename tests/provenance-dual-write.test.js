@@ -28443,92 +28443,211 @@ test('legacy PSD freshness: engaged UI listing with incomplete receipt initiates
   }
 });
 
-test('legacy PSD freshness: default Package pre-scan uses bounded I/O and hands off verified proof to review without a second proof read, falling back on skip or change', async () => {
+test('legacy PSD freshness: single Package UI action reuses bounded pre-scan proof without redundant reads, while separate actions always re-verify', async () => {
   const f = await runMixedOriginSharedSession('PsdPreScanHandoff', { acceptedPlacesShared: false });
   const origPromisesOpen = fs.promises.open;
   const origPromisesReadFile = fs.promises.readFile;
+  const loadRealPreloadBridge = () => {
+    const preloadPath = path.resolve(__dirname, '..', 'preload.js');
+    const savedLoad = Module._load;
+    const exposed = new Map();
+    Module._load = function (request, parent, isMain) {
+      if (request === 'electron') {
+        return {
+          contextBridge: { exposeInMainWorld(name, api) { exposed.set(name, api); } },
+          ipcRenderer: {
+            send() {},
+            async invoke(channel, ...args) { return structuredClone(await callIpcRaw(channel, ...args)); },
+            on() {},
+          },
+          webUtils: { getPathForFile: () => '' },
+        };
+      }
+      return savedLoad.call(this, request, parent, isMain);
+    };
+    delete require.cache[preloadPath];
+    try {
+      require(preloadPath);
+    } finally {
+      Module._load = savedLoad;
+      delete require.cache[preloadPath];
+    }
+    return exposed.get('crate');
+  };
   try {
     await runPsdOnlySetupChecks(f);
     await f.reWatch(f.bothOpen);
     await callIpc('projects:pause', f.project.id);
 
-    // Part A: normal Package click (pre-package-scan -> prepare-package-review -> package) after paused PSD save keeping link.
+    // Wire the real renderer/app.js Package UI entry points (showPackageModal & confirmPackage)
+    // through the real preload.js bridge directly into real main.js IPC handlers.
+    const { vm, scope } = needsSaveRendererFixture;
+    const { document, elements } = scope.createInteractiveRendererDom();
+    const realBridge = loadRealPreloadBridge();
+    const invokedChannels = [];
+    const crate = {
+      ...realBridge,
+      getProjects: async () => structuredClone(await callIpc('projects:get-all')),
+      getAssetWorkspace: async projectId => structuredClone(await callIpc('projects:get-asset-workspace', projectId)),
+      getFileVisual: async () => null,
+      getUsage: async () => ({ packagesThisMonth: 0, packageLimit: 25 }),
+      preScanSession: async projectId => {
+        invokedChannels.push('preScanSession');
+        return structuredClone(await callIpcRaw('projects:pre-package-scan', projectId));
+      },
+      preparePackageReview: async (...args) => {
+        invokedChannels.push(['preparePackageReview', args.length]);
+        return realBridge.preparePackageReview(...args);
+      },
+      packageProject: async (...args) => {
+        invokedChannels.push(['packageProject', args.length]);
+        return realBridge.packageProject(...args);
+      },
+    };
+    const renderer = scope.loadRendererHelpers(document, { crate });
+    const outDir1 = path.join(f.outputDir, 'ui-handoff-kept');
+    fs.mkdirSync(outDir1, { recursive: true });
+    renderer.testProjects = structuredClone(await callIpc('projects:get-all'));
+    renderer.testProjectId = f.project.id;
+    renderer.testOutDir1 = outDir1;
+    vm.runInContext(`
+      state.projects = testProjects;
+      state.selectedProjectId = testProjectId;
+      state.settings = { namingTemplate: '{Project}_{Date}', showPackageDetails: false };
+      state.packageOutputPath = testOutDir1;
+    `, renderer);
+
+    // Part A (Click 1 — Open Package Review via real showPackageModal):
+    // Paused PSD save keeping Shared.png -> preScanSession does 1 bounded read (0 unbounded readFile),
+    // forwards single-use proofHandoffToken to preparePackageReview -> 0 redundant proof reads.
     currentPsdFixture = { children: [{ linkedFile: { fullPath: f.sharedLink } }], linkedFiles: [] };
     fs.writeFileSync(f.psdSource, 'normal package click paused PSD v2 keeping link');
 
-    let preScanUnboundedReads = 0;
-    let preScanBoundedOpens = 0;
+    let click1UnboundedReads = 0;
+    let click1BoundedOpens = 0;
     fs.promises.readFile = async function (p, ...rest) {
-      if (typeof p === 'string' && path.resolve(p) === path.resolve(f.psdSource)) preScanUnboundedReads++;
+      if (typeof p === 'string' && path.resolve(p) === path.resolve(f.psdSource)) click1UnboundedReads++;
       return origPromisesReadFile.call(this, p, ...rest);
     };
     fs.promises.open = async function (p, ...rest) {
-      if (typeof p === 'string' && path.resolve(p) === path.resolve(f.psdSource)) preScanBoundedOpens++;
+      if (typeof p === 'string' && path.resolve(p) === path.resolve(f.psdSource)) click1BoundedOpens++;
       return origPromisesOpen.call(this, p, ...rest);
     };
-    await callIpc('projects:pre-package-scan', f.project.id);
+    const opened = await renderer.showPackageModal();
     fs.promises.readFile = origPromisesReadFile;
     fs.promises.open = origPromisesOpen;
-    assert.equal(preScanUnboundedReads, 0, 'pre-package-scan proof read must enforce during-I/O bound (no unbounded readFile)');
-    assert.equal(preScanBoundedOpens, 1, 'pre-package-scan performs 1 bounded PSD read: ' + preScanBoundedOpens);
-
-    // Prepare Package Review immediately after pre-package-scan MUST reuse the verified same-operation handoff with ZERO second proof read!
-    let reviewProofReads = 0;
-    fs.promises.readFile = async function (p, ...rest) {
-      if (typeof p === 'string' && path.resolve(p) === path.resolve(f.psdSource)) reviewProofReads++;
-      return origPromisesReadFile.call(this, p, ...rest);
-    };
-    fs.promises.open = async function (p, ...rest) {
-      if (typeof p === 'string' && path.resolve(p) === path.resolve(f.psdSource)) reviewProofReads++;
-      return origPromisesOpen.call(this, p, ...rest);
-    };
-    const review = await callIpcRaw('projects:prepare-package-review', f.project.id);
-    fs.promises.readFile = origPromisesReadFile;
-    fs.promises.open = origPromisesOpen;
-    assert.equal(reviewProofReads, 0,
-      'normal Package click prepare-package-review must reuse verified pre-scan handoff with zero second proof read: ' + reviewProofReads);
-    assert.equal(review.materializable, true, JSON.stringify(review));
-    assert.ok(review.token);
+    assert.equal(opened, true, 'real showPackageModal succeeded');
+    assert.equal(click1UnboundedReads, 0, 'Click 1 must enforce during-I/O bound (no unbounded readFile)');
+    assert.equal(click1BoundedOpens, 1, 'Click 1 (pre-scan + prepare-review) performs exactly 1 bounded PSD read total: ' + click1BoundedOpens);
+    assert.equal(elements['btn-confirm-package'].disabled, false);
     const expectedKept = [path.basename(f.psdSource), path.basename(f.aSource), path.basename(f.sharedLink)].sort();
-    assert.deepEqual(review.files.map(row => row.name).sort(), expectedKept);
+    assert.deepEqual(
+      invokedChannels.slice(-2),
+      ['preScanSession', ['preparePackageReview', 3]],
+      'showPackageModal forwards single-action pre-scan proof token to preparePackageReview'
+    );
 
-    // Packaging uses 1 open to copy Cover.psd into output (0 redundant proof reads in manifest1/finalManifest).
-    let packagePsdOpens = 0;
+    // Part B (Separate normal action WITHOUT pre-scan — user closes/reopens review or refreshes without pre-scan,
+    // with 100% identical path/inode/size/mtime/ctime):
+    // MUST NOT consume Click 1's earlier proof even though Cover.psd has identical path & metadata!
+    renderer.hidePackageReviewDialog();
+    let refreshOpens = 0;
+    let refreshUnbounded = 0;
+    fs.promises.readFile = async function (p, ...rest) {
+      if (typeof p === 'string' && path.resolve(p) === path.resolve(f.psdSource)) refreshUnbounded++;
+      return origPromisesReadFile.call(this, p, ...rest);
+    };
     fs.promises.open = async function (p, ...rest) {
-      if (typeof p === 'string' && path.resolve(p) === path.resolve(f.psdSource)) packagePsdOpens++;
+      if (typeof p === 'string' && path.resolve(p) === path.resolve(f.psdSource)) refreshOpens++;
       return origPromisesOpen.call(this, p, ...rest);
     };
-    const outDir1 = path.join(f.outputDir, 'handoff-kept');
-    fs.mkdirSync(outDir1, { recursive: true });
-    const pkg1 = await callIpcRaw('projects:package', f.project.id, outDir1, review.token);
+    const refreshed = await renderer.showPackageModal({ runPreScan: false });
+    fs.promises.readFile = origPromisesReadFile;
     fs.promises.open = origPromisesOpen;
-    assert.equal(pkg1.success, true, JSON.stringify(pkg1));
-    assert.equal(packagePsdOpens, 1, 'projects:package opens Cover.psd once for copy only (zero redundant proof reads): ' + packagePsdOpens);
-    assert.deepEqual(fs.readdirSync(pkg1.folderPath).sort(), expectedKept);
+    assert.equal(refreshed, true, 'separate runPreScan:false review refresh succeeded');
+    assert.equal(refreshUnbounded, 0, 'separate review refresh uses bounded I/O');
+    assert.equal(refreshOpens, 1, 'separate review action with identical path/metadata MUST re-verify via 1 bounded canonical read: ' + refreshOpens);
+    assert.deepEqual(
+      invokedChannels.slice(-1),
+      [['preparePackageReview', 1]],
+      'runPreScan:false preserves 1-arg preparePackageReview call without handoff token'
+    );
+
+    // Part C (Click 2 — Confirm Package via real confirmPackage):
+    // confirmPackage runs its OWN preScanSession (1 bounded read) -> forwards fresh single-use token to
+    // packageProject -> packageProject opens Cover.psd once for copying only (0 redundant proof reads).
+    let confirmUnboundedReads = 0;
+    let confirmBoundedOpens = 0;
+    fs.promises.readFile = async function (p, ...rest) {
+      if (typeof p === 'string' && path.resolve(p) === path.resolve(f.psdSource)) confirmUnboundedReads++;
+      return origPromisesReadFile.call(this, p, ...rest);
+    };
+    fs.promises.open = async function (p, ...rest) {
+      if (typeof p === 'string' && path.resolve(p) === path.resolve(f.psdSource)) confirmBoundedOpens++;
+      return origPromisesOpen.call(this, p, ...rest);
+    };
+    await renderer.confirmPackage();
+    fs.promises.readFile = origPromisesReadFile;
+    fs.promises.open = origPromisesOpen;
+    assert.equal(confirmUnboundedReads, 0, 'confirmPackage pre-scan + package uses bounded I/O only');
+    assert.equal(confirmBoundedOpens, 2, 'confirmPackage performs exactly 2 opens total (1 pre-scan proof read + 1 package copy open): ' + confirmBoundedOpens);
+    assert.deepEqual(
+      invokedChannels.slice(-2),
+      ['preScanSession', ['packageProject', 4]],
+      'confirmPackage forwards its own single-action pre-scan proof token to packageProject'
+    );
+    const packagedDir1 = vm.runInContext('state.lastPackagedPath', renderer);
+    assert.ok(packagedDir1, 'confirmPackage produced a packaged folder');
+    assert.deepEqual(fs.readdirSync(packagedDir1).sort(), expectedKept);
     for (const name of expectedKept) {
       const source = [f.psdSource, f.aSource, f.sharedLink].find(file => path.basename(file) === name);
-      assert.deepEqual(fs.readFileSync(path.join(pkg1.folderPath, name)), fs.readFileSync(source), name);
+      assert.deepEqual(fs.readFileSync(path.join(packagedDir1, name)), fs.readFileSync(source), name);
     }
 
-    // Part B: file changes AFTER pre-package-scan (removing Shared.png) -> handoff invalidated, review falls back to 1 bounded proof read.
+    // Part D (Separate actions / abandoned token / token replay / direct package without confirm pre-scan):
+    // 1. Pre-scan mints a token, then a separate review WITHOUT that token (identical metadata) MUST re-verify and retire it.
     currentPsdFixture = { children: [], linkedFiles: [] };
-    fs.writeFileSync(f.psdSource, `changed after pre-scan removing link raw=${f.sharedLink}`);
-    let fallbackReads = 0;
+    fs.writeFileSync(f.psdSource, `changed removing link raw=${f.sharedLink}`);
+    const abandonedScan = await callIpcRaw('projects:pre-package-scan', f.project.id);
+    assert.equal(typeof abandonedScan.proofHandoffToken, 'string');
+
+    let separateReviewOpens = 0;
     fs.promises.open = async function (p, ...rest) {
-      if (typeof p === 'string' && path.resolve(p) === path.resolve(f.psdSource)) fallbackReads++;
+      if (typeof p === 'string' && path.resolve(p) === path.resolve(f.psdSource)) separateReviewOpens++;
       return origPromisesOpen.call(this, p, ...rest);
     };
-    const review2 = await callIpcRaw('projects:prepare-package-review', f.project.id);
+    const separateReview = await callIpcRaw('projects:prepare-package-review', f.project.id);
     fs.promises.open = origPromisesOpen;
-    assert.equal(fallbackReads, 1, 'changed file after pre-scan falls back to exactly 1 bounded proof read: ' + fallbackReads);
-    assert.equal(review2.materializable, true, JSON.stringify(review2));
-    assert.ok(review2.token);
+    assert.equal(separateReviewOpens, 1, 'later click without action token MUST NOT consume abandoned pre-scan proof: ' + separateReviewOpens);
+    assert.equal(separateReview.materializable, true, JSON.stringify(separateReview));
     const expectedRem = [path.basename(f.psdSource), path.basename(f.aSource)].sort();
-    assert.deepEqual(review2.files.map(row => row.name).sort(), expectedRem);
-    const outDir2 = path.join(f.outputDir, 'fallback-removed');
+    assert.deepEqual(separateReview.files.map(row => row.name).sort(), expectedRem);
+
+    // 2. Replaying the retired token on a later click also MUST NOT reuse earlier proof.
+    let replayOpens = 0;
+    fs.promises.open = async function (p, ...rest) {
+      if (typeof p === 'string' && path.resolve(p) === path.resolve(f.psdSource)) replayOpens++;
+      return origPromisesOpen.call(this, p, ...rest);
+    };
+    const replayReview = await callIpcRaw('projects:prepare-package-review', f.project.id, undefined, abandonedScan.proofHandoffToken);
+    fs.promises.open = origPromisesOpen;
+    assert.equal(replayOpens, 1, 'replayed pre-scan token MUST NOT skip canonical proof read: ' + replayOpens);
+    assert.equal(replayReview.materializable, true, JSON.stringify(replayReview));
+    assert.ok(replayReview.token);
+
+    // 3. Direct projects:package WITHOUT a confirm pre-scan token (e.g. confirm pre-scan skipped/timed out)
+    // runs its own bounded proof read in manifest1 + 1 copy open (2 opens total, zero cross-action reuse).
+    let directPkgOpens = 0;
+    fs.promises.open = async function (p, ...rest) {
+      if (typeof p === 'string' && path.resolve(p) === path.resolve(f.psdSource)) directPkgOpens++;
+      return origPromisesOpen.call(this, p, ...rest);
+    };
+    const outDir2 = path.join(f.outputDir, 'direct-pkg-removed');
     fs.mkdirSync(outDir2, { recursive: true });
-    const pkg2 = await callIpcRaw('projects:package', f.project.id, outDir2, review2.token);
+    const pkg2 = await callIpcRaw('projects:package', f.project.id, outDir2, replayReview.token);
+    fs.promises.open = origPromisesOpen;
     assert.equal(pkg2.success, true, JSON.stringify(pkg2));
+    assert.equal(directPkgOpens, 2, 'direct projects:package without confirm pre-scan token runs 1 canonical proof read + 1 copy open: ' + directPkgOpens);
     assert.deepEqual(fs.readdirSync(pkg2.folderPath).sort(), expectedRem);
     for (const name of expectedRem) {
       const source = [f.psdSource, f.aSource].find(file => path.basename(file) === name);
@@ -28537,6 +28656,195 @@ test('legacy PSD freshness: default Package pre-scan uses bounded I/O and hands 
   } finally {
     fs.promises.open = origPromisesOpen;
     fs.promises.readFile = origPromisesReadFile;
+    f.restore();
+  }
+});
+
+test('legacy PSD freshness: pre-scan temporary I/O failure or absent parse verdict falls back to bounded canonical verification without treating uncertainty as unlinked', async () => {
+  const f = await runMixedOriginSharedSession('PsdPreScanIoFallback', { acceptedPlacesShared: false });
+  const origPromisesOpen = fs.promises.open;
+  const origPromisesStat = fs.promises.stat;
+  const origStatSync = fs.statSync;
+  const expectedKept = [path.basename(f.psdSource), path.basename(f.aSource), path.basename(f.sharedLink)].sort();
+  const expectedRem = [path.basename(f.psdSource), path.basename(f.aSource)].sort();
+  try {
+    await runPsdOnlySetupChecks(f);
+    await f.reWatch(f.bothOpen);
+    await callIpc('projects:pause', f.project.id);
+
+    // Part A: temporary fs.promises.stat EBUSY inside extractPsdAssets during pre-scan (after boundedRead succeeded).
+    // readPsd never runs (absent parse verdict) -> pre-scan MUST NOT emit deterministic-unavailable.
+    // Canonical review falls back to 1 bounded read and KEEPS still-linked Shared.png.
+    currentPsdFixture = { children: [{ linkedFile: { fullPath: f.sharedLink } }], linkedFiles: [] };
+    fs.writeFileSync(f.psdSource, 'io-fallback v1 keeping shared link');
+    let statFailuresInjected = 0;
+    fs.promises.stat = async function (p, ...rest) {
+      if (typeof p === 'string' && path.resolve(p) === path.resolve(f.psdSource) && statFailuresInjected === 0) {
+        statFailuresInjected++;
+        const err = new Error('temporary busy stat');
+        err.code = 'EBUSY';
+        throw err;
+      }
+      return origPromisesStat.call(this, p, ...rest);
+    };
+    const scanAfterStatErr = await callIpcRaw('projects:pre-package-scan', f.project.id);
+    fs.promises.stat = origPromisesStat;
+    assert.equal(statFailuresInjected, 1, 'temporary stat EBUSY fired during pre-scan');
+    assert.equal(scanAfterStatErr.proofHandoffToken, undefined,
+      'absent parse verdict after temporary stat failure must NOT publish a deterministic-unavailable handoff');
+
+    let fallbackOpensKeep = 0;
+    fs.promises.open = async function (p, ...rest) {
+      if (typeof p === 'string' && path.resolve(p) === path.resolve(f.psdSource)) fallbackOpensKeep++;
+      return origPromisesOpen.call(this, p, ...rest);
+    };
+    const reviewKeep = await callIpcRaw('projects:prepare-package-review', f.project.id);
+    fs.promises.open = origPromisesOpen;
+    assert.equal(fallbackOpensKeep, 1, 'canonical fallback performs 1 bounded proof read after absent pre-scan verdict');
+    assert.equal(reviewKeep.materializable, true, JSON.stringify(reviewKeep));
+    assert.ok(reviewKeep.token);
+    assert.deepEqual(reviewKeep.files.map(row => row.name).sort(), expectedKept,
+      'temporary pre-scan I/O error MUST NOT drop still-linked Shared.png');
+    const outKeep = path.join(f.outputDir, 'io-fallback-kept');
+    fs.mkdirSync(outKeep, { recursive: true });
+    const pkgKeep = await callIpcRaw('projects:package', f.project.id, outKeep, reviewKeep.token);
+    assert.equal(pkgKeep.success, true, JSON.stringify(pkgKeep));
+    assert.deepEqual(fs.readdirSync(pkgKeep.folderPath).sort(), expectedKept);
+    assert.deepEqual(fs.readFileSync(path.join(pkgKeep.folderPath, path.basename(f.sharedLink))), fs.readFileSync(f.sharedLink));
+
+    // Part B: temporary fs.promises.open EBUSY during pre-scan when PSD removed Shared.png.
+    // Canonical review falls back to 1 bounded read and REMOVES no-longer-linked Shared.png.
+    currentPsdFixture = { children: [], linkedFiles: [] };
+    fs.writeFileSync(f.psdSource, `io-fallback v2 removing link raw=${f.sharedLink}`);
+    let openFailuresInjected = 0;
+    fs.promises.open = async function (p, ...rest) {
+      if (typeof p === 'string' && path.resolve(p) === path.resolve(f.psdSource) && openFailuresInjected === 0) {
+        openFailuresInjected++;
+        const err = new Error('temporary busy open');
+        err.code = 'EBUSY';
+        throw err;
+      }
+      return origPromisesOpen.call(this, p, ...rest);
+    };
+    const scanAfterOpenErr = await callIpcRaw('projects:pre-package-scan', f.project.id);
+    fs.promises.open = origPromisesOpen;
+    assert.equal(openFailuresInjected, 1, 'temporary open EBUSY fired during pre-scan');
+    assert.equal(scanAfterOpenErr.proofHandoffToken, undefined, 'unreadable pre-scan publishes no handoff');
+
+    let fallbackOpensRem = 0;
+    fs.promises.open = async function (p, ...rest) {
+      if (typeof p === 'string' && path.resolve(p) === path.resolve(f.psdSource)) fallbackOpensRem++;
+      return origPromisesOpen.call(this, p, ...rest);
+    };
+    const reviewRem = await callIpcRaw('projects:prepare-package-review', f.project.id);
+    fs.promises.open = origPromisesOpen;
+    assert.equal(fallbackOpensRem, 1, 'canonical fallback performs 1 bounded proof read after pre-scan open EBUSY');
+    assert.equal(reviewRem.materializable, true, JSON.stringify(reviewRem));
+    assert.ok(reviewRem.token);
+    assert.deepEqual(reviewRem.files.map(row => row.name).sort(), expectedRem,
+      'canonical fallback removes no-longer-linked Shared.png');
+    const outRem = path.join(f.outputDir, 'io-fallback-removed');
+    fs.mkdirSync(outRem, { recursive: true });
+    const pkgRem = await callIpcRaw('projects:package', f.project.id, outRem, reviewRem.token);
+    assert.equal(pkgRem.success, true, JSON.stringify(pkgRem));
+    assert.deepEqual(fs.readdirSync(pkgRem.folderPath).sort(), expectedRem);
+
+    // Part C: persistent temporary I/O failure across pre-scan and all bounded canonical retries -> refuses without token.
+    currentPsdFixture = { children: [{ linkedFile: { fullPath: f.sharedLink } }], linkedFiles: [] };
+    fs.writeFileSync(f.psdSource, 'io-fallback v3 unsettled keeping link');
+    fs.promises.open = async function (p, ...rest) {
+      if (typeof p === 'string' && path.resolve(p) === path.resolve(f.psdSource)) {
+        const err = new Error('persistent temporary busy open');
+        err.code = 'EBUSY';
+        throw err;
+      }
+      return origPromisesOpen.call(this, p, ...rest);
+    };
+    await callIpcRaw('projects:pre-package-scan', f.project.id);
+    const unsettledReview = await callIpcRaw('projects:prepare-package-review', f.project.id);
+    fs.promises.open = origPromisesOpen;
+    assert.equal(unsettledReview.token, undefined, 'unsettled PSD I/O failure MUST NOT mint an approval token: ' + JSON.stringify(unsettledReview));
+    assert.equal(unsettledReview.error, 'package_review_unstable', JSON.stringify(unsettledReview));
+
+    // Also verify persistent non-ENOENT statSync EBUSY refuses as unstable (never treated as missing-on-disk/unlinked).
+    fs.statSync = function (p, ...rest) {
+      if (typeof p === 'string' && path.resolve(p) === path.resolve(f.psdSource)) {
+        const err = new Error('temporary statSync EBUSY');
+        err.code = 'EBUSY';
+        throw err;
+      }
+      return origStatSync.call(this, p, ...rest);
+    };
+    const unsettledStatReview = await callIpcRaw('projects:prepare-package-review', f.project.id);
+    fs.statSync = origStatSync;
+    assert.equal(unsettledStatReview.token, undefined, 'non-ENOENT statSync EBUSY must NOT mint a token: ' + JSON.stringify(unsettledStatReview));
+    assert.equal(unsettledStatReview.error, 'package_review_unstable', JSON.stringify(unsettledStatReview));
+
+    // Part D: genuine deterministic parse error on verified stable bytes during pre-scan preserves deterministic stable
+    // outcome in the SAME action (0 redundant reads), while a separate later action re-verifies canonically.
+    currentPsdFixture = new Error('synthetic invalid PSD metadata');
+    fs.writeFileSync(f.psdSource, 'io-fallback v4 deterministic parse error');
+    const parseErrScan = await callIpcRaw('projects:pre-package-scan', f.project.id);
+    assert.equal(typeof parseErrScan.proofHandoffToken, 'string',
+      'explicit readPsd parse error on verified stable bytes records same-action deterministic-unavailable handoff');
+    let sameActionParseErrOpens = 0;
+    fs.promises.open = async function (p, ...rest) {
+      if (typeof p === 'string' && path.resolve(p) === path.resolve(f.psdSource)) sameActionParseErrOpens++;
+      return origPromisesOpen.call(this, p, ...rest);
+    };
+    const sameActionParseErrReview = await callIpcRaw('projects:prepare-package-review', f.project.id, undefined, parseErrScan.proofHandoffToken);
+    fs.promises.open = origPromisesOpen;
+    assert.equal(sameActionParseErrOpens, 0, 'same-action deterministic parse error handoff avoids redundant read');
+    assert.equal(sameActionParseErrReview.materializable, true, JSON.stringify(sameActionParseErrReview));
+    assert.deepEqual(sameActionParseErrReview.files.map(row => row.name).sort(), expectedRem);
+
+    let laterActionParseErrOpens = 0;
+    fs.promises.open = async function (p, ...rest) {
+      if (typeof p === 'string' && path.resolve(p) === path.resolve(f.psdSource)) laterActionParseErrOpens++;
+      return origPromisesOpen.call(this, p, ...rest);
+    };
+    const laterActionParseErrReview = await callIpcRaw('projects:prepare-package-review', f.project.id);
+    fs.promises.open = origPromisesOpen;
+    assert.equal(laterActionParseErrOpens, 1, 'separate later action re-verifies instead of reusing earlier deterministic-unavailable proof');
+    assert.equal(laterActionParseErrReview.materializable, true, JSON.stringify(laterActionParseErrReview));
+
+    // Part E: master PSD final freshness — Cover.psd changes mid-staging during projects:package
+    // even when confirm started with a fresh pre-scan handoff token -> rejects with package_review_changed,
+    // publishes zero output, and returns a refreshed replacement review reflecting the new PSD state.
+    currentPsdFixture = { children: [{ linkedFile: { fullPath: f.sharedLink } }], linkedFiles: [] };
+    fs.writeFileSync(f.psdSource, 'final-freshness v5 keeping link');
+    const reviewScan5 = await callIpcRaw('projects:pre-package-scan', f.project.id);
+    const review5 = await callIpcRaw('projects:prepare-package-review', f.project.id, undefined, reviewScan5.proofHandoffToken);
+    assert.equal(review5.materializable, true, JSON.stringify(review5));
+    assert.deepEqual(review5.files.map(row => row.name).sort(), expectedKept);
+    const confirmScan5 = await callIpcRaw('projects:pre-package-scan', f.project.id);
+    assert.equal(typeof confirmScan5.proofHandoffToken, 'string');
+
+    const outMidChange = path.join(f.outputDir, 'master-changed-mid-staging');
+    fs.mkdirSync(outMidChange, { recursive: true });
+    let mutatedMidStaging = false;
+    fs.promises.open = async function (p, ...rest) {
+      const handle = await origPromisesOpen.call(this, p, ...rest);
+      if (typeof p === 'string' && path.resolve(p) === path.resolve(f.psdSource) && !mutatedMidStaging) {
+        mutatedMidStaging = true;
+        currentPsdFixture = { children: [], linkedFiles: [] };
+        fs.writeFileSync(f.psdSource, `final-freshness v6 removed mid-staging raw=${f.sharedLink}`);
+      }
+      return handle;
+    };
+    const stalePkg = await callIpcRaw('projects:package', f.project.id, outMidChange, review5.token, confirmScan5.proofHandoffToken);
+    fs.promises.open = origPromisesOpen;
+    assert.equal(mutatedMidStaging, true, 'master PSD mutated mid-staging');
+    assert.equal(stalePkg.error, 'package_review_changed', JSON.stringify(stalePkg));
+    assert.deepEqual(fs.readdirSync(outMidChange), [], 'mid-staging master change must publish zero output');
+    assert.equal(stalePkg.review?.materializable, true, JSON.stringify(stalePkg));
+    assert.ok(stalePkg.review?.token);
+    assert.deepEqual(stalePkg.review.files.map(row => row.name).sort(), expectedRem,
+      'replacement review after mid-staging master change reflects updated PSD state (Shared.png removed)');
+  } finally {
+    fs.promises.open = origPromisesOpen;
+    fs.promises.stat = origPromisesStat;
+    fs.statSync = origStatSync;
     f.restore();
   }
 });
