@@ -26890,10 +26890,26 @@ test('legacy PSD freshness: paused offline edits invalidate immediately and reop
     assert.ok(Object.values(fKept.stored().psdExternalLinkProof || {}).some(p => p?.status === 'stale'),
       'paused offline edit marks prior external link proof stale before re-Watch');
 
-    // On reopen / re-Watch: bounded Watch-readiness refresh re-verifies the kept link from current bytes.
+    // On reopen / re-Watch: automatic startup recovery performs NO added full PSD parse (stays fail-closed until Package Review),
+    // and scoped Package Review acquires fresh proof from exact saved bytes and retains Shared.png.
     const view = await fKept.reWatch(fKept.bothOpen);
     assert.equal(metadataTestHooks.getIllustratorActivationScopeSnapshot(fKept.project.id).status, 'ready');
-    await assertPsdOwnedImageRetainedIn(fKept, view, path.join(fKept.outputDir, 'reopened'));
+    assert.equal(view.files.some(file => file.path === fKept.sharedLink), false,
+      'automatic Watch recovery does not perform an added full PSD read on a closed PSD');
+    const review = await callIpcRaw('projects:prepare-package-review', fKept.project.id);
+    assert.equal(review.materializable, true, JSON.stringify(review));
+    assert.ok(review.token);
+    const expected = [path.basename(fKept.psdSource), path.basename(fKept.aSource), path.basename(fKept.sharedLink)].sort();
+    assert.deepEqual(review.files.map(row => row.name).sort(), expected, 'scoped Package Review acquires fresh proof and retains Shared.png');
+    const outDir = path.join(fKept.outputDir, 'reopened');
+    fs.mkdirSync(outDir, { recursive: true });
+    const pkg = await callIpcRaw('projects:package', fKept.project.id, outDir, review.token);
+    assert.equal(pkg.success, true, JSON.stringify(pkg));
+    assert.deepEqual(fs.readdirSync(pkg.folderPath).sort(), expected);
+    for (const name of expected) {
+      const source = [fKept.psdSource, fKept.aSource, fKept.sharedLink].find(file => path.basename(file) === name);
+      assert.deepEqual(fs.readFileSync(path.join(pkg.folderPath, name)), fs.readFileSync(source), name);
+    }
   } finally { fKept.restore(); }
 
   // Part C: selection-engaged paused offline edit marks stale at Watch readiness and keeps engaged package hold enforced (no bypass),
@@ -27087,7 +27103,21 @@ test('legacy PSD freshness: re-Watch with PSD open and second Photoshop doc repo
       const view = await getProject(f.project.id);
       assert.equal(metadataTestHooks.getIllustratorActivationScopeSnapshot(f.project.id).status, 'ready');
       if (keepLink) {
-        await assertPsdOwnedImageRetainedIn(f, view, path.join(f.outputDir, 'kept'));
+        if (clearDebounce) {
+          await assertPsdOwnedImageRetainedIn(f, view, path.join(f.outputDir, 'kept'));
+        } else {
+          // Baseline 5s debounce skips open-doc PSD parse during startup; scoped Package Review acquires current proof and keeps Shared.png.
+          const review = await callIpcRaw('projects:prepare-package-review', f.project.id);
+          assert.equal(review.materializable, true, JSON.stringify(review));
+          assert.ok(review.token);
+          const expected = [path.basename(f.psdSource), path.basename(f.aSource), path.basename(f.sharedLink)].sort();
+          assert.deepEqual(review.files.map(row => row.name).sort(), expected);
+          const outDir = path.join(f.outputDir, 'kept');
+          fs.mkdirSync(outDir, { recursive: true });
+          const pkg = await callIpcRaw('projects:package', f.project.id, outDir, review.token);
+          assert.equal(pkg.success, true, JSON.stringify(pkg));
+          assert.deepEqual(fs.readdirSync(pkg.folderPath).sort(), expected);
+        }
       } else {
         await assertPsdOwnedImageDropped(f, view, path.join(f.outputDir, 'removed'));
       }
@@ -28023,9 +28053,9 @@ test('legacy PSD freshness: cold persisted legacy project never trusts missing-p
 });
 
 test('legacy PSD freshness: distinguishes deterministic stable parse failure from transient read instability during review', async () => {
-  // Part A: transient readFile error during canonical review must NOT be treated as authoritative absence (no reduced token minted).
+  // Part A: transient open/read error during canonical review must NOT be treated as authoritative absence (no reduced token minted).
   const fTrans = await runMixedOriginSharedSession('PsdRevTransErr', { acceptedPlacesShared: false });
-  const origPromisesReadFile = fs.promises.readFile;
+  const origPromisesOpen = fs.promises.open;
   try {
     await runPsdOnlySetupChecks(fTrans);
     await fTrans.reWatch(fTrans.bothOpen);
@@ -28033,21 +28063,21 @@ test('legacy PSD freshness: distinguishes deterministic stable parse failure fro
     currentPsdFixture = { children: [{ linkedFile: { fullPath: fTrans.sharedLink } }], linkedFiles: [] };
     fs.writeFileSync(fTrans.psdSource, 'paused PSD v2 keeping link before transient read failure');
 
-    fs.promises.readFile = async function (p, ...rest) {
+    fs.promises.open = async function (p, ...rest) {
       if (typeof p === 'string' && path.resolve(p) === path.resolve(fTrans.psdSource)) {
         const err = new Error('transient EBUSY during PSD read');
         err.code = 'EBUSY';
         throw err;
       }
-      return origPromisesReadFile.call(this, p, ...rest);
+      return origPromisesOpen.call(this, p, ...rest);
     };
     const review = await callIpcRaw('projects:prepare-package-review', fTrans.project.id);
-    fs.promises.readFile = origPromisesReadFile;
+    fs.promises.open = origPromisesOpen;
     assert.equal(review.token, undefined,
       'transient PSD read failure must NEVER mint a reduced token treating transient failure as authoritative absence: ' + JSON.stringify(review));
     assert.ok(['package_review_unstable', 'package_review_changed'].includes(review.error), JSON.stringify(review));
   } finally {
-    fs.promises.readFile = origPromisesReadFile;
+    fs.promises.open = origPromisesOpen;
     fTrans.restore();
   }
 
@@ -28067,4 +28097,277 @@ test('legacy PSD freshness: distinguishes deterministic stable parse failure fro
     const expected = [path.basename(fDet.psdSource), path.basename(fDet.aSource)].sort();
     assert.deepEqual(review.files.map(row => row.name).sort(), expected);
   } finally { fDet.restore(); }
+});
+
+test('legacy PSD freshness: Watch recovery and ordinary listing perform zero added full PSD reads and scoped Package Review acquires missing or stale proof', async () => {
+  // Part A: cold persisted legacy project (missing psdExternalLinkProof) performs zero PSD reads during Watch recovery and listing;
+  // scoped Package Review acquires the missing proof and packages exact kept files.
+  const fCold = await runMixedOriginSharedSession('PsdNoStartReadCold', { acceptedPlacesShared: false });
+  const origPromisesOpen = fs.promises.open;
+  const origPromisesReadFile = fs.promises.readFile;
+  try {
+    await runPsdOnlySetupChecks(fCold);
+    await callIpc('projects:pause', fCold.project.id);
+    const projects = storeInstance.get('projects', []);
+    const proj = projects.find(p => p.id === fCold.project.id);
+    delete proj.psdExternalLinkProof;
+    storeInstance.set('projects', projects);
+
+    let startupPsdReads = 0;
+    fs.promises.open = async function (p, ...rest) {
+      if (typeof p === 'string' && path.resolve(p) === path.resolve(fCold.psdSource)) startupPsdReads++;
+      return origPromisesOpen.call(this, p, ...rest);
+    };
+    fs.promises.readFile = async function (p, ...rest) {
+      if (typeof p === 'string' && path.resolve(p) === path.resolve(fCold.psdSource)) startupPsdReads++;
+      return origPromisesReadFile.call(this, p, ...rest);
+    };
+    await fCold.reWatch(fCold.bothOpen);
+    await getProject(fCold.project.id);
+    await callIpcRaw('projects:get-asset-workspace', fCold.project.id);
+    fs.promises.open = origPromisesOpen;
+    fs.promises.readFile = origPromisesReadFile;
+    assert.equal(startupPsdReads, 0, 'automatic startup/Watch recovery and ordinary listing must NOT add full PSD reads on cold project');
+
+    // Scoped Package Review acquires the missing proof and keeps Shared.png.
+    const review = await callIpcRaw('projects:prepare-package-review', fCold.project.id);
+    assert.equal(review.materializable, true, JSON.stringify(review));
+    assert.ok(review.token);
+    const expected = [path.basename(fCold.psdSource), path.basename(fCold.aSource), path.basename(fCold.sharedLink)].sort();
+    assert.deepEqual(review.files.map(row => row.name).sort(), expected);
+    const outDir = path.join(fCold.outputDir, 'cold-review');
+    fs.mkdirSync(outDir, { recursive: true });
+    const pkg = await callIpcRaw('projects:package', fCold.project.id, outDir, review.token);
+    assert.equal(pkg.success, true, JSON.stringify(pkg));
+    assert.deepEqual(fs.readdirSync(pkg.folderPath).sort(), expected);
+  } finally {
+    fs.promises.open = origPromisesOpen;
+    fs.promises.readFile = origPromisesReadFile;
+    fCold.restore();
+  }
+});
+
+test('legacy PSD freshness: deduplicated-out proof-dependent PSD is carried through review consistency and token confirmation without forcing it into output', async () => {
+  const f = await runMixedOriginSharedSession('PsdDedupProof', { acceptedPlacesShared: false });
+  try {
+    await runPsdOnlySetupChecks(f);
+    // Create a second PSD with the SAME basename in another folder, explicitly added so
+    // deduplicatePackageSourceMastersForOutput keeps the explicit one and omits the auto-captured proof source.
+    const winnerDir = path.join(path.dirname(f.psdSource), 'WinnerFolder');
+    fs.mkdirSync(winnerDir, { recursive: true });
+    const winnerPsd = path.join(winnerDir, path.basename(f.psdSource));
+    fs.writeFileSync(winnerPsd, 'explicitly added newer Cover.psd winner');
+    // Demote f.psdSource to an accepted-pending (non-explicit) source so winnerPsd wins basename dedup,
+    // while keeping f.psdSource as the eligible proof-dependent PSD owning f.sharedLink.
+    const projects = storeInstance.get('projects', []);
+    const proj = projects.find(p => p.id === f.project.id);
+    const origRow = proj.files.find(row => row.path === f.psdSource);
+    assert.ok(origRow);
+    origRow.source = 'lsof';
+    origRow.acceptedPending = true;
+    origRow.projectRole = 'source';
+    proj.files.push({
+      path: winnerPsd,
+      name: path.basename(winnerPsd),
+      ext: '.psd',
+      addedAt: Date.now() + 1000,
+      source: 'manual',
+      projectRole: 'source',
+    });
+    storeInstance.set('projects', projects);
+
+    await f.reWatch(f.bothOpen);
+    await callIpc('projects:pause', f.project.id);
+
+    // 1) Initial review keeps Shared.png via f.psdSource's proof while deduplication omits f.psdSource (winnerPsd is packaged, never f.psdSource).
+    currentPsdFixture = { children: [{ linkedFile: { fullPath: f.sharedLink } }], linkedFiles: [] };
+    const review1 = await callIpcRaw('projects:prepare-package-review', f.project.id);
+    assert.equal(review1.materializable, true, JSON.stringify(review1));
+    assert.ok(review1.token);
+    const expectedKept = [path.basename(winnerPsd), path.basename(f.aSource), path.basename(f.sharedLink)].sort();
+    assert.deepEqual(review1.files.map(row => row.name).sort(), expectedKept);
+    assert.equal(review1.files.filter(row => row.name === path.basename(winnerPsd)).length, 1,
+      'deduplicated-out proof PSD must NOT be forced into package output');
+
+    // 2) Modify ONLY the deduplicated-out proof source f.psdSource (removing Shared.png) while winnerPsd is untouched!
+    // Old token1 MUST be refused with zero output written, replacement review MUST drop Shared.png,
+    // and second confirmation MUST write winnerPsd bytes (never f.psdSource) without Shared.png.
+    currentPsdFixture = { children: [], linkedFiles: [] };
+    fs.writeFileSync(f.psdSource, `deduplicated-out proof PSD v2 removing link raw=${f.sharedLink}`);
+
+    const outDir = path.join(f.outputDir, 'dedup-confirm');
+    fs.mkdirSync(outDir, { recursive: true });
+    const first = await callIpcRaw('projects:package', f.project.id, outDir, review1.token);
+    assert.equal(first?.error, 'package_review_changed',
+      'old token must be refused when deduplicated-out proof-dependent PSD changes on disk: ' + JSON.stringify(first));
+    assert.deepEqual(fs.readdirSync(outDir), [], 'zero files written when old token refused');
+    assert.equal(first.review?.materializable, true, JSON.stringify(first.review));
+    assert.ok(first.review?.token);
+    const expectedRem = [path.basename(winnerPsd), path.basename(f.aSource)].sort();
+    assert.deepEqual(first.review.files.map(row => row.name).sort(), expectedRem,
+      'replacement review drops Shared.png after deduplicated-out proof PSD removed the link');
+
+    const second = await callIpcRaw('projects:package', f.project.id, outDir, first.review.token);
+    assert.equal(second.success, true, JSON.stringify(second));
+    assert.deepEqual(fs.readdirSync(second.folderPath).sort(), expectedRem);
+    assert.deepEqual(fs.readFileSync(path.join(second.folderPath, path.basename(winnerPsd))), fs.readFileSync(winnerPsd),
+      'output contains winnerPsd bytes, never forcing deduplicated-out PSD into output');
+    assert.deepEqual(fs.readFileSync(path.join(second.folderPath, path.basename(f.aSource))), fs.readFileSync(f.aSource));
+
+    // 3) Save deduplicated-out proof PSD v3 re-adding link keeping winnerPsd untouched -> review restores Shared.png and packages exact bytes.
+    currentPsdFixture = { children: [{ linkedFile: { fullPath: f.sharedLink } }], linkedFiles: [] };
+    fs.writeFileSync(f.psdSource, 'deduplicated-out proof PSD v3 keeping link again');
+    const review3 = await callIpcRaw('projects:prepare-package-review', f.project.id);
+    assert.equal(review3.materializable, true, JSON.stringify(review3));
+    assert.ok(review3.token);
+    assert.deepEqual(review3.files.map(row => row.name).sort(), expectedKept);
+    const outDir3 = path.join(f.outputDir, 'dedup-kept-again');
+    fs.mkdirSync(outDir3, { recursive: true });
+    const pkg3 = await callIpcRaw('projects:package', f.project.id, outDir3, review3.token);
+    assert.equal(pkg3.success, true, JSON.stringify(pkg3));
+    assert.deepEqual(fs.readdirSync(pkg3.folderPath).sort(), expectedKept);
+    assert.deepEqual(fs.readFileSync(path.join(pkg3.folderPath, path.basename(winnerPsd))), fs.readFileSync(winnerPsd));
+    assert.deepEqual(fs.readFileSync(path.join(pkg3.folderPath, path.basename(f.sharedLink))), fs.readFileSync(f.sharedLink));
+
+    // 4) Save deduplicated-out proof source f.psdSource (removing Shared.png) AFTER selection/during presentation
+    // while winnerPsd is untouched -> final consistency / token issuance MUST catch the deduplicated-out PSD change
+    // and NEVER issue a stale token still including Shared.png!
+    const origLstatSync = fs.lstatSync;
+    let midReviewDedupChanged = false;
+    let seenWinnerDuringPresentation = 0;
+    fs.lstatSync = function (p, ...rest) {
+      if (!midReviewDedupChanged && typeof p === 'string' && path.resolve(p) === path.resolve(winnerPsd)) {
+        seenWinnerDuringPresentation++;
+        // Trigger after initial entries + buildAuthoritativePackagePlan have run, right before final consistency / token issue.
+        if (seenWinnerDuringPresentation >= 3) {
+          midReviewDedupChanged = true;
+          currentPsdFixture = { children: [], linkedFiles: [] };
+          fs.writeFileSync(f.psdSource, `deduplicated-out proof PSD v4 mid-review removal raw=${f.sharedLink}`);
+        }
+      }
+      return origLstatSync.call(this, p, ...rest);
+    };
+    let review4;
+    try {
+      review4 = await callIpcRaw('projects:prepare-package-review', f.project.id);
+    } finally {
+      fs.lstatSync = origLstatSync;
+    }
+    assert.equal(midReviewDedupChanged, true, 'deduplicated-out proof PSD save fired mid-review');
+    if (review4.token) {
+      assert.deepEqual(review4.files.map(row => row.name).sort(), expectedRem,
+        'deduplicated-out proof PSD save mid-review must NEVER issue a stale token still including removed Shared.png');
+    } else {
+      assert.ok(['package_review_changed', 'package_review_unstable'].includes(review4.error), JSON.stringify(review4));
+    }
+  } finally { f.restore(); }
+});
+
+test('legacy PSD freshness: bounded PSD proof reader enforces size cap during read and refuses sustained mid-read growth without approval', async () => {
+  const f = await runMixedOriginSharedSession('PsdBoundedRead', { acceptedPlacesShared: false });
+  const origPromisesOpen = fs.promises.open;
+  const origPromisesReadFile = fs.promises.readFile;
+  try {
+    await runPsdOnlySetupChecks(f);
+    await f.reWatch(f.bothOpen);
+    await callIpc('projects:pause', f.project.id);
+
+    // Part A: normal review proof refresh uses bounded handle I/O (fs.promises.open + handle.read), never unbounded fs.promises.readFile.
+    currentPsdFixture = { children: [{ linkedFile: { fullPath: f.sharedLink } }], linkedFiles: [] };
+    fs.writeFileSync(f.psdSource, 'bounded reader normal v2 keeping link');
+    let unboundedReadFileCalls = 0;
+    let boundedHandleReads = 0;
+    fs.promises.readFile = async function (p, ...rest) {
+      if (typeof p === 'string' && path.resolve(p) === path.resolve(f.psdSource)) unboundedReadFileCalls++;
+      return origPromisesReadFile.call(this, p, ...rest);
+    };
+    fs.promises.open = async function (p, ...rest) {
+      const handle = await origPromisesOpen.call(this, p, ...rest);
+      if (typeof p === 'string' && path.resolve(p) === path.resolve(f.psdSource)) {
+        const origRead = handle.read.bind(handle);
+        handle.read = async (...args) => { boundedHandleReads++; return origRead(...args); };
+      }
+      return handle;
+    };
+    const okReview = await callIpcRaw('projects:prepare-package-review', f.project.id);
+    fs.promises.open = origPromisesOpen;
+    fs.promises.readFile = origPromisesReadFile;
+    assert.equal(okReview.materializable, true, JSON.stringify(okReview));
+    assert.ok(okReview.token);
+    assert.equal(unboundedReadFileCalls, 0, 'proof refresh must NOT use unbounded fs.promises.readFile');
+    assert.ok(boundedHandleReads >= 2, 'bounded reader performs chunk read plus EOF probe: ' + boundedHandleReads);
+
+    // Part B: file grows mid-read past stated EOF (extra byte at EOF probe across all bounded attempts) -> refuses without minting a token.
+    fs.writeFileSync(f.psdSource, 'bounded reader sustained growth v3');
+    fs.promises.open = async function (p, ...rest) {
+      const handle = await origPromisesOpen.call(this, p, ...rest);
+      if (typeof p === 'string' && path.resolve(p) === path.resolve(f.psdSource)) {
+        const origRead = handle.read.bind(handle);
+        handle.read = async (buf, offset, length, position) => {
+          // Simulate 1 extra byte appearing at the 1-byte EOF probe.
+          if (length === 1 && position > 0) return { bytesRead: 1, buffer: buf };
+          return origRead(buf, offset, length, position);
+        };
+      }
+      return handle;
+    };
+    const grownReview = await callIpcRaw('projects:prepare-package-review', f.project.id);
+    fs.promises.open = origPromisesOpen;
+    assert.equal(grownReview.token, undefined, 'sustained mid-read growth must NEVER mint an approval token: ' + JSON.stringify(grownReview));
+    assert.ok(['package_review_unstable', 'package_review_changed'].includes(grownReview.error), JSON.stringify(grownReview));
+
+    // Part C: stable over-limit PSD (> 300 MiB reported by handle.stat and consistent disk stat) reads 0 content bytes
+    // and preserves baseline fail-closed treatment without inventing a new hold.
+    fs.writeFileSync(f.psdSource, 'bounded reader stable over-limit v4');
+    const origStatSync = fs.statSync;
+    const overLimitBytes = 301 * 1024 * 1024;
+    let contentReadsOnOverLimit = 0;
+    fs.statSync = function (p, ...rest) {
+      const st = origStatSync.call(this, p, ...rest);
+      if (typeof p === 'string' && path.resolve(p) === path.resolve(f.psdSource)) {
+        return new Proxy(st, {
+          get(target, prop) {
+            if (prop === 'size') return typeof target.size === 'bigint' ? BigInt(overLimitBytes) : overLimitBytes;
+            const v = Reflect.get(target, prop, target);
+            return typeof v === 'function' ? v.bind(target) : v;
+          },
+        });
+      }
+      return st;
+    };
+    fs.promises.open = async function (p, ...rest) {
+      const handle = await origPromisesOpen.call(this, p, ...rest);
+      if (typeof p === 'string' && path.resolve(p) === path.resolve(f.psdSource)) {
+        const origHandleStat = handle.stat.bind(handle);
+        handle.stat = async (...args) => {
+          const st = await origHandleStat(...args);
+          return new Proxy(st, {
+            get(target, prop) {
+              if (prop === 'size') return typeof target.size === 'bigint' ? BigInt(overLimitBytes) : overLimitBytes;
+              const v = Reflect.get(target, prop, target);
+              return typeof v === 'function' ? v.bind(target) : v;
+            },
+          });
+        };
+        const origRead = handle.read.bind(handle);
+        handle.read = async (...args) => { contentReadsOnOverLimit++; return origRead(...args); };
+      }
+      return handle;
+    };
+    let overLimitReview;
+    try {
+      overLimitReview = await callIpcRaw('projects:prepare-package-review', f.project.id);
+    } finally {
+      fs.statSync = origStatSync;
+      fs.promises.open = origPromisesOpen;
+    }
+    assert.equal(contentReadsOnOverLimit, 0, 'stable over-limit PSD reads zero content bytes');
+    assert.equal(overLimitReview.materializable, true, 'stable over-limit PSD preserves baseline fail-closed treatment (no new hold): ' + JSON.stringify(overLimitReview));
+    assert.ok(overLimitReview.token);
+    assert.deepEqual(overLimitReview.files.map(row => row.name).sort(), [path.basename(f.psdSource), path.basename(f.aSource)].sort());
+  } finally {
+    fs.promises.open = origPromisesOpen;
+    fs.promises.readFile = origPromisesReadFile;
+    f.restore();
+  }
 });
