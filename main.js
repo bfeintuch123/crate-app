@@ -20217,17 +20217,26 @@ async function runScanOnSave(projectId, psdFilePath, activationToken = null, ope
       invalidatePsdExternalLinkProof(projectId, psdFilePath, priorProof.attempt, priorProof.selectionRevision, isCurrent);
     }
 
-    const readRes = await readFileBytesWithinBudget(psdFilePath, MAX_PARSE_FILE_SIZE, null, isCurrent);
-    if (!isCurrent()) return;
-    if (readRes.status !== 'ok') {
-      if (readRes.status !== 'cancelled' && priorProofAttempt) {
-        invalidatePsdExternalLinkProof(projectId, psdFilePath, priorProofAttempt, priorSelectionRevision, isCurrent);
+    let buf;
+    let readIdentity = beforeIdentity;
+    if (hasPriorProofTarget) {
+      const readRes = await readFileBytesWithinBudget(psdFilePath, MAX_PARSE_FILE_SIZE, null, isCurrent);
+      if (!isCurrent()) return;
+      if (readRes.status !== 'ok') {
+        if (readRes.status !== 'cancelled' && priorProofAttempt) {
+          invalidatePsdExternalLinkProof(projectId, psdFilePath, priorProofAttempt, priorSelectionRevision, isCurrent);
+        }
+        return;
       }
-      return;
+      buf = readRes.buffer;
+      readIdentity = readRes.identity;
+    } else {
+      const stat = await fs.promises.stat(psdFilePath);
+      if (!isCurrent()) return;
+      if (stat.size > MAX_PARSE_FILE_SIZE) return;
+      buf = await fs.promises.readFile(psdFilePath);
+      if (!isCurrent()) return;
     }
-
-    const buf = readRes.buffer;
-    const readIdentity = readRes.identity;
     const psd = readPsd(buf, { skipLayerImageData: true, skipCompositeImageData: true, totalMemoryLimit: -Infinity });
 
     const newEntries = [];
