@@ -4943,9 +4943,10 @@ function publishWorkingSourceScan(scan, result) {
     const hadEmbeddedStaleRefusal = previous.reason === 'embedded-output-receipt-stale' ||
       previous.pendingReviewFacts?.reason === 'embedded-output-receipt-stale' ||
       (previous.unresolved || []).some(item => item?.reason === 'embedded-output-receipt-stale');
-    if (['scanned', 'no-extractor'].includes(result.status) && result.sourceFingerprint &&
-        result.requiredEmbeddedOutputs === undefined &&
-        (hadEmbeddedStaleRefusal || (result.sourceFingerprint !== previous.sourceFingerprint && previous.requiredEmbeddedOutputs?.length))) {
+    const sourceChangedWithEmbeddedOutputs = !!result.sourceFingerprint &&
+      result.sourceFingerprint !== previous.sourceFingerprint &&
+      !!previous.requiredEmbeddedOutputs?.length;
+    if (result.requiredEmbeddedOutputs === undefined && (hadEmbeddedStaleRefusal || sourceChangedWithEmbeddedOutputs)) {
       // A different source cannot inherit another byte version's receipts, and
       // an existing embedded-output refusal cannot be cleared until a validated
       // worker supplies new byte-validated embedded outputs.
@@ -4953,8 +4954,13 @@ function publishWorkingSourceScan(scan, result) {
       if (!unresolved.some(item => item?.reason === 'embedded-output-receipt-stale') && unresolved.length < 128) {
         unresolved.push({ reason: 'embedded-output-receipt-stale' });
       }
-      published = { ...result, requiredEmbeddedOutputs: [], status: 'incomplete',
-        reason: 'embedded-output-receipt-stale', unresolved };
+      if (['scanned', 'no-extractor'].includes(result.status) ||
+          (result.status === 'incomplete' && result.reason === 'ordinary-scan-debounced')) {
+        published = { ...result, requiredEmbeddedOutputs: [], status: 'incomplete',
+          reason: 'embedded-output-receipt-stale', unresolved };
+      } else {
+        published = { ...result, requiredEmbeddedOutputs: [], unresolved };
+      }
     }
     project.workingSourceVerification[scan.key] = { ...previous, ...published,
       attempt: scan.attempt, selectionRevision: scan.selectionRevision };
@@ -5125,7 +5131,7 @@ function collectLegacyPsdDeclaredLinkedPaths(psd) {
 }
 
 function invalidatePsdExternalLinkProof(projectId, filePath, expectedAttempt, expectedSelectionRevision, isCurrent) {
-  if (isCurrent && !isCurrent()) return false;
+  if (typeof expectedAttempt !== 'string' || !expectedAttempt || (isCurrent && !isCurrent())) return false;
   const targetPath = normalizeTrackedFilePath(filePath);
   const changed = mutateProject(projectId, latest => {
     if (isCurrent && !isCurrent()) return false;
@@ -5134,7 +5140,7 @@ function invalidatePsdExternalLinkProof(projectId, filePath, expectedAttempt, ex
     const key = getAssetBaselineSourceRecoveryRouteKey(latest, row);
     const proof = getPsdExternalLinkProof(latest, row);
     if (!key || !proof || proof.invalid || proof.revisionMismatch || proof.status !== 'current') return false;
-    if (expectedAttempt && proof.attempt !== expectedAttempt) return false;
+    if (proof.attempt !== expectedAttempt) return false;
     if (Number.isSafeInteger(expectedSelectionRevision) && proof.selectionRevision !== expectedSelectionRevision) return false;
     latest.psdExternalLinkProof = {
       ...(latest.psdExternalLinkProof || {}),
@@ -19729,6 +19735,8 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
       if (!await recheckValidatedSource()) throw new Error('asset_baseline_source_changed');
       const sameSavedBytes = !sideLedgerFailure && !sideLedgerLimit && previousVerification?.status === 'scanned' && sourceFingerprint &&
         previousVerification.sourceFingerprint === sourceFingerprint;
+      const sameProofBytes = !sideLedgerFailure && !sideLedgerLimit && previousPsdProof?.status === 'current' && sourceFingerprint &&
+        previousPsdProof.sourceFingerprint === sourceFingerprint;
       if (sideLedgerFailure || sideLedgerLimit) {
         const known = collectWorkingSourceScanEvidence([
           ...(previousVerification?.requiredReferences || []).map(ref => ref.path),
@@ -19741,7 +19749,7 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
         { ...scanEvidence, status: sourceChangedDuringScan ? 'stale' : sideLedgerLimit ? 'limited' : sideLedgerFailure ? 'failed' : 'incomplete',
           reason: sourceChangedDuringScan ? 'source-bytes-changed' : sideLedgerLimit ? 'ordinary-extractor-source-too-large' : sideLedgerFailure ? 'source-verification-unavailable' : 'ordinary-scan-debounced',
           sourceIdentity, sourceFingerprint, notes: [...scanEvidence.notes, 'ordinary-scan-debounced'] });
-      if (!sameSavedBytes && workingScan) {
+      if (!sameSavedBytes && !sameProofBytes && workingScan) {
         invalidatePsdExternalLinkProof(projectId, filePath, previousPsdProofAttempt, workingScan.selectionRevision, () => workingScan.current());
       }
       dependableScanCompleted = true;
@@ -19955,7 +19963,7 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
           allowEngagedWorker: true,
           isCurrent: () => workingScan.current(),
         });
-      } else if (publishedStatus === 'scanned' && !psdTransaction && parsedPsdInfo &&
+      } else if (!psdTransaction && !sourceChangedDuringScan && !sideLedgerLimit && parsedPsdInfo &&
           sourceIdentity && sourceFingerprint && parsedPsdInfo.sourceDigest === sourceFingerprint &&
           parsedPsdInfo.byteLength === sourceIdentity.size) {
         publishPsdExternalLinkProof(projectId, filePath, {
@@ -23376,7 +23384,7 @@ registerTrustedIpcHandler('projects:pre-package-scan', async (event, projectId) 
       });
       if (!operationCurrent()) return;
       if (proofTarget) {
-        const stableProofBytes = !psdParseFailed && !psdParseLimited && !!parsedPsdInfo && !!beforeIdentity &&
+        const stableProofBytes = !psdParseLimited && !!parsedPsdInfo && !!beforeIdentity &&
           parsedPsdInfo.byteLength === beforeIdentity.size &&
           isWorkingSourceDiskIdentityEqual(beforeIdentity, getWorkingSourceDiskIdentity({ path: psdFile.path }));
         if (stableProofBytes) {
@@ -26596,11 +26604,25 @@ function consumePackageReviewSnapshot(projectId, token) {
   return { snapshot };
 }
 
-async function refreshedPackageReviewChangedResult(projectId) {
-  const manifest = await buildCanonicalPackageReviewManifest(projectId);
+async function buildRefreshedCanonicalPackageReviewManifest(projectId) {
+  const captureOperation = captureProjectOperation(projectId);
+  if (captureOperation) {
+    try {
+      await refreshStaleLegacyPsdLinkProofsForReview(projectId, captureOperation);
+    } finally { captureOperation.close(); }
+  }
+  return await buildCanonicalPackageReviewManifest(projectId);
+}
+
+async function refreshedPackageReviewChangedResult(projectId, isCurrent = null) {
+  const manifest = await buildRefreshedCanonicalPackageReviewManifest(projectId);
+  if (isCurrent && !isCurrent()) return { error: 'stale_activation' };
+  if (manifest.error) return { error: 'package_review_changed' };
   return {
     error: 'package_review_changed',
-    ...(manifest.error ? {} : { review: await createPackageReviewResponse(projectId, manifest) }),
+    review: manifest.materializable
+      ? await createPackageReviewResponse(projectId, manifest)
+      : await createUnavailablePackageReview(projectId, manifest),
   };
 }
 
@@ -27077,9 +27099,13 @@ async function createPackageDestinationReviewChangedResult(projectId, manifest, 
   };
 }
 
-async function refreshedPackageDestinationReviewChangedResult(projectId, outputPath) {
-  const manifest = await buildCanonicalPackageReviewManifest(projectId);
+async function refreshedPackageDestinationReviewChangedResult(projectId, outputPath, isCurrent = null) {
+  const manifest = await buildRefreshedCanonicalPackageReviewManifest(projectId);
+  if (isCurrent && !isCurrent()) return { error: 'stale_activation' };
   if (manifest.error) return { error: manifest.error };
+  if (!manifest.materializable) {
+    return { error: 'package_review_changed', review: await createUnavailablePackageReview(projectId, manifest) };
+  }
   try {
     const destination = inspectPrivatePackageDestination(outputPath, manifest.plan.destinationFolderName);
     return await createPackageDestinationReviewChangedResult(projectId, manifest, destination);
@@ -28386,15 +28412,9 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
   const manifest = await buildCanonicalPackageReviewManifest(id);
   const manifest1ElapsedMs = Math.max(0, Date.now() - manifest1StartedAt);
   if (manifest.error) return { error: manifest.error };
-  if (!manifest.materializable) {
-    return { error: 'package_review_changed', review: await createUnavailablePackageReview(id, manifest) };
-  }
   if (!isPackageActivationCurrent()) return { error: 'stale_activation' };
-  if (manifest.manifestKey !== reviewResult.snapshot.manifestKey) {
-    return {
-      error: 'package_review_changed',
-      review: await createPackageReviewResponse(id, manifest),
-    };
+  if (!manifest.materializable || manifest.manifestKey !== reviewResult.snapshot.manifestKey) {
+    return await refreshedPackageReviewChangedResult(id, isPackageActivationCurrent);
   }
   let inspectedDestination = inspectPrivatePackageDestination(
     outputPath,
@@ -28416,7 +28436,7 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
   } catch (error) {
     if (error instanceof PackageReviewChangedError) {
       if (!isPackageActivationCurrent()) return { error: 'stale_activation' };
-      return refreshedPackageReviewChangedResult(id);
+      return refreshedPackageReviewChangedResult(id, isPackageActivationCurrent);
     }
     throw error;
   }
@@ -28795,13 +28815,13 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
     if (err instanceof PackageDestinationOccupiedError) {
       if (!await cleanupStaging()) return { error: 'package_cleanup_failed' };
       if (!isPackageActivationCurrent()) return { error: 'stale_activation' };
-      return refreshedPackageDestinationReviewChangedResult(id, outputPath);
+      return refreshedPackageDestinationReviewChangedResult(id, outputPath, isPackageActivationCurrent);
     }
     if (err instanceof PackageReviewChangedError) {
       embeddedPsdReviewCache.clear();
       if (!await cleanupStaging()) return { error: 'package_cleanup_failed' };
       if (!isPackageActivationCurrent()) return { error: 'stale_activation' };
-      return refreshedPackageReviewChangedResult(id);
+      return refreshedPackageReviewChangedResult(id, isPackageActivationCurrent);
     }
     if (!packagePublished) return await failPackage(err);
     clearPackageAutoForegroundSuppression();

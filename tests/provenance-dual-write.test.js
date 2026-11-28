@@ -27473,3 +27473,269 @@ test('legacy PSD freshness: non-debounced open PSD re-Watch preserves embedded-o
     setChildProcessHandler(null);
   }
 });
+
+test('legacy PSD freshness: Package confirmation replacement review refreshes stale PSD proof before minting replacement token for kept and removed links', async () => {
+  // Part A: paused save KEEPING link -> first projects:package refuses earlier token with no output,
+  // returns replacement review WITH Shared.png, and second confirmation packages exact v2 bytes.
+  const fKept = await runMixedOriginSharedSession('PsdPkgRepKept', { acceptedPlacesShared: false });
+  try {
+    await runPsdOnlySetupChecks(fKept);
+    await fKept.reWatch(fKept.bothOpen);
+    await callIpc('projects:pre-package-scan', fKept.project.id);
+    const earlier = await callIpcRaw('projects:prepare-package-review', fKept.project.id);
+    assert.equal(earlier.materializable, true, JSON.stringify(earlier));
+    assert.ok(earlier.token);
+
+    await callIpc('projects:pause', fKept.project.id);
+    currentPsdFixture = { children: [{ linkedFile: { fullPath: fKept.sharedLink } }], linkedFiles: [] };
+    fs.writeFileSync(fKept.psdSource, 'paused save v2 keeping link before package confirmation');
+
+    const outDir = path.join(fKept.outputDir, 'confirm-kept');
+    fs.mkdirSync(outDir, { recursive: true });
+    const first = await callIpcRaw('projects:package', fKept.project.id, outDir, earlier.token);
+    assert.equal(first?.error, 'package_review_changed', 'original token refused on first confirmation: ' + JSON.stringify(first));
+    assert.deepEqual(fs.readdirSync(outDir), [], 'no output written on first stale confirmation');
+    assert.equal(first.review?.materializable, true, JSON.stringify(first.review));
+    assert.ok(first.review?.token, 'replacement token returned');
+    const expected = [path.basename(fKept.psdSource), path.basename(fKept.aSource), path.basename(fKept.sharedLink)].sort();
+    assert.deepEqual(first.review.files.map(row => row.name).sort(), expected,
+      'replacement review offered by Package confirmation must keep verified PSD link');
+    assert.equal(JSON.stringify(first.review.files).includes(path.basename(fKept.bSource)), false);
+
+    // Ordinary second confirmation using returned replacement token writes exact v2 files and bytes.
+    const second = await callIpcRaw('projects:package', fKept.project.id, outDir, first.review.token);
+    assert.equal(second.success, true, JSON.stringify(second));
+    assert.deepEqual(fs.readdirSync(second.folderPath).sort(), expected);
+    for (const name of expected) {
+      const source = [fKept.psdSource, fKept.aSource, fKept.sharedLink].find(file => path.basename(file) === name);
+      assert.deepEqual(fs.readFileSync(path.join(second.folderPath, name)), fs.readFileSync(source), name);
+    }
+  } finally { fKept.restore(); }
+
+  // Part B: paused save REMOVING link -> first confirmation refuses earlier token (no output),
+  // returns replacement review WITHOUT Shared.png, and second confirmation packages exact 2 files.
+  const fRem = await runMixedOriginSharedSession('PsdPkgRepRem', { acceptedPlacesShared: false });
+  try {
+    await runPsdOnlySetupChecks(fRem);
+    await fRem.reWatch(fRem.bothOpen);
+    await callIpc('projects:pre-package-scan', fRem.project.id);
+    const earlier = await callIpcRaw('projects:prepare-package-review', fRem.project.id);
+    assert.ok(earlier.token);
+
+    await callIpc('projects:pause', fRem.project.id);
+    currentPsdFixture = { children: [], linkedFiles: [] };
+    fs.writeFileSync(fRem.psdSource, `paused save v2 removing link raw=${fRem.sharedLink}`);
+
+    const outDir = path.join(fRem.outputDir, 'confirm-removed');
+    fs.mkdirSync(outDir, { recursive: true });
+    const first = await callIpcRaw('projects:package', fRem.project.id, outDir, earlier.token);
+    assert.equal(first?.error, 'package_review_changed', JSON.stringify(first));
+    assert.deepEqual(fs.readdirSync(outDir), []);
+    assert.equal(first.review?.materializable, true, JSON.stringify(first.review));
+    assert.ok(first.review?.token);
+    const expected = [path.basename(fRem.psdSource), path.basename(fRem.aSource)].sort();
+    assert.deepEqual(first.review.files.map(row => row.name).sort(), expected);
+
+    const second = await callIpcRaw('projects:package', fRem.project.id, outDir, first.review.token);
+    assert.equal(second.success, true, JSON.stringify(second));
+    assert.deepEqual(fs.readdirSync(second.folderPath).sort(), expected);
+    for (const name of expected) {
+      const source = [fRem.psdSource, fRem.aSource].find(file => path.basename(file) === name);
+      assert.deepEqual(fs.readFileSync(path.join(second.folderPath, name)), fs.readFileSync(source), name);
+    }
+  } finally { fRem.restore(); }
+});
+
+test('legacy PSD freshness: debounced open PSD re-Watch preserves embedded-output-receipt-stale across debounce and subsequent non-debounced rescan', async () => {
+  resetTestHomeWorkspace();
+  storeInstance.set('settings.packageOutputLayoutMode', PACKAGE_OUTPUT_LAYOUT_MODES.FLAT);
+  const prefix = 'PsdEmbDebPres';
+  const dir = path.join(TEST_HOME, 'Desktop', `${prefix}-work`);
+  const oldPackage = path.join(dir, 'Earlier Job_2026-11-01');
+  fs.mkdirSync(oldPackage, { recursive: true });
+  const psdSource = path.join(dir, `${prefix}_Cover.psd`);
+  const aSource = path.join(dir, `${prefix}_Accepted.ai`);
+  const bSource = path.join(oldPackage, `${prefix}_Other.ai`);
+  const sharedLink = path.join(dir, `${prefix}_Shared.png`);
+  const bOnlyLink = path.join(dir, `${prefix}_OtherOnly.png`);
+  for (const filePath of [sharedLink, bOnlyLink]) fs.writeFileSync(filePath, `${path.basename(filePath)} bytes`);
+  fs.writeFileSync(psdSource, 'synthetic PSD v1 with embedded object and external link');
+  writeSyntheticAiFile(aSource, 'accepted document');
+  writeSyntheticAiFile(bSource, 'other document');
+
+  const previousPsdFixture = currentPsdFixture;
+  const embId = '33333333-3333-4333-8333-333333333333';
+  currentPsdFixture = {
+    children: [{ linkedFile: { fullPath: sharedLink } }],
+    linkedFiles: [{ id: embId, name: 'EmbeddedDeb.png', data: Buffer.from('embedded deb v1') }],
+  };
+  const doc = (source, modified) => `DOC\t${source}\t${path.basename(source)}\t${modified}\ttrue`;
+  const link = (source, linked, modified) => `LINK\t${source}\t${path.basename(source)}\t${linked}\t${modified}\ttrue`;
+  const aRows = [doc(aSource, false)];
+  const bRows = [doc(bSource, false), link(bSource, sharedLink, false), link(bSource, bOnlyLink, false)];
+  let rows = [];
+  let psOpen = false;
+  setChildProcessHandler(({ kind, command, args }) => {
+    if (isIllustratorPgrepCheck({ kind, command, args })) return { stdout: '654\n' };
+    if (isOsascriptInvocation({ kind, command, args }, 'crate-ai-active-session.applescript')) {
+      const docs = rows.filter(r => r.startsWith('DOC\t')).length, links = rows.filter(r => r.startsWith('LINK\t')).length;
+      return { stdout: [...(docs ? [] : ['STATUS\tno-documents']), ...rows, `COMPLETE\t${docs}\t${links}`].join('\n') + '\n' };
+    }
+    if (psOpen && (command === '/bin/ps' || (kind === 'exec' && typeof command === 'string' && command.includes('Adobe Photoshop')))) {
+      return { stdout: '780 /Applications/Adobe Photoshop 2025/Adobe Photoshop 2025.app/Contents/MacOS/Adobe Photoshop 2025\n' };
+    }
+    if (psOpen && command === '/usr/sbin/lsof') {
+      return { stdout: `p780\nf10\ntREG\nn${psdSource}\n` };
+    }
+    return { stdout: '' };
+  });
+
+  const originalDateNow = Date.now;
+  try {
+    const project = await createProject(`${prefix} embedded debounce preserve`);
+    const poll = async () => { await runTrackedIntervalCallbacks(); await metadataTestHooks.waitForWatcherIdle(project.id); };
+    manualDialogFor([psdSource, aSource]);
+    await callIpc('projects:add-files', project.id);
+    await waitForProject(project.id, item =>
+      (item.files || []).some(file => file.path === sharedLink) &&
+      (item.files || []).some(file => file.source === 'psd-embedded'));
+    if ((await getProject(project.id)).assetBaseline?.status === 'decision-required') {
+      assert.equal((await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include')).success, true);
+    }
+    rows = aRows; await poll();
+    rows = [...aRows, ...bRows]; await poll();
+    for (let guard = 0; guard < 4; guard++) {
+      const card = ((await callIpcRaw('projects:get-asset-workspace', project.id)).workingFileChoices?.choices || [])[0];
+      if (!card) break;
+      const choice = card.ready ? 'keep-both' : 'retry';
+      assert.equal((await callIpcRaw('projects:resolve-working-file-choice', project.id,
+        { id: card.id, revision: card.revision, choice, predecessorIdentity: null })).success, true);
+    }
+    const stored = () => storeInstance.get('projects', []).find(item => item.id === project.id);
+    const [psdKey] = Object.entries(stored().workingSourceVerification || {})
+      .find(([, r]) => typeof r?.provider === 'string' && r.provider.startsWith('psd-')) || [];
+    assert.ok(psdKey);
+
+    // Legacy watched save v2 -> records embedded-output-receipt-stale + current external link proof.
+    currentPsdFixture = {
+      children: [{ linkedFile: { fullPath: sharedLink } }],
+      linkedFiles: [{ id: embId, name: 'EmbeddedDeb.png', data: Buffer.from('embedded deb v2') }],
+    };
+    fs.writeFileSync(psdSource, 'synthetic PSD v2 with changed embedded object and kept external link');
+    await emitWatcher('change', psdSource);
+    await waitForProject(project.id, item => item.workingSourceVerification?.[psdKey]?.reason === 'embedded-output-receipt-stale', 4000);
+    await metadataTestHooks.waitForWatcherIdle(project.id);
+
+    // 1) Re-Watch WITHIN 5s debounce window with Cover.psd open in Photoshop.
+    await callIpc('projects:pause', project.id);
+    psOpen = true;
+    await callIpc('projects:start-watching', project.id);
+    await poll();
+    const afterDebRec = stored().workingSourceVerification?.[psdKey];
+    assert.equal(afterDebRec?.status, 'incomplete', JSON.stringify(afterDebRec));
+    assert.equal(afterDebRec?.reason, 'embedded-output-receipt-stale',
+      'debounced open PSD re-Watch must NOT overwrite embedded-output-receipt-stale: ' + JSON.stringify(afterDebRec));
+    assert.ok((afterDebRec?.unresolved || []).some(item => item?.reason === 'embedded-output-receipt-stale'), JSON.stringify(afterDebRec));
+    assert.equal(stored().psdExternalLinkProof?.[psdKey]?.status, 'current');
+
+    // 2) Subsequent non-debounced open PSD re-Watch MUST STILL preserve embedded-output-receipt-stale.
+    await callIpc('projects:pause', project.id);
+    Date.now = () => originalDateNow() + 10000;
+    await callIpc('projects:start-watching', project.id);
+    Date.now = originalDateNow;
+    await poll();
+    const afterFullRec = stored().workingSourceVerification?.[psdKey];
+    assert.equal(afterFullRec?.status, 'incomplete', JSON.stringify(afterFullRec));
+    assert.equal(afterFullRec?.reason, 'embedded-output-receipt-stale', JSON.stringify(afterFullRec));
+    assert.ok((afterFullRec?.unresolved || []).some(item => item?.reason === 'embedded-output-receipt-stale'), JSON.stringify(afterFullRec));
+    assert.equal(stored().psdExternalLinkProof?.[psdKey]?.status, 'current');
+  } finally {
+    Date.now = originalDateNow;
+    currentPsdFixture = previousPsdFixture;
+    setChildProcessHandler(null);
+  }
+});
+
+test('legacy PSD freshness: pre-package parse preserves valid external-link proof when only downstream embedded output cache is outdated', async () => {
+  resetTestHomeWorkspace();
+  storeInstance.set('settings.packageOutputLayoutMode', PACKAGE_OUTPUT_LAYOUT_MODES.FLAT);
+  const prefix = 'PsdEmbCacheOutdated';
+  const dir = path.join(TEST_HOME, 'Desktop', `${prefix}-work`);
+  const oldPackage = path.join(dir, 'Earlier Job_2026-11-01');
+  fs.mkdirSync(oldPackage, { recursive: true });
+  const psdSource = path.join(dir, `${prefix}_Cover.psd`);
+  const aSource = path.join(dir, `${prefix}_Accepted.ai`);
+  const bSource = path.join(oldPackage, `${prefix}_Other.ai`);
+  const sharedLink = path.join(dir, `${prefix}_Shared.png`);
+  for (const filePath of [sharedLink]) fs.writeFileSync(filePath, `${path.basename(filePath)} bytes`);
+  fs.writeFileSync(psdSource, 'synthetic PSD with embedded output and kept external link');
+  writeSyntheticAiFile(aSource, 'accepted document');
+  writeSyntheticAiFile(bSource, 'other document');
+
+  const previousPsdFixture = currentPsdFixture;
+  const embId = '44444444-4444-4444-8444-444444444444';
+  currentPsdFixture = {
+    children: [{ linkedFile: { fullPath: sharedLink } }],
+    linkedFiles: [{ id: embId, name: 'CachedObj.png', data: Buffer.from('expected cached obj bytes') }],
+  };
+  const doc = (source, modified) => `DOC\t${source}\t${path.basename(source)}\t${modified}\ttrue`;
+  const link = (source, linked, modified) => `LINK\t${source}\t${path.basename(source)}\t${linked}\t${modified}\ttrue`;
+  const aRows = [doc(aSource, false)];
+  const bRows = [doc(bSource, false), link(bSource, sharedLink, false)];
+  let rows = [];
+  setChildProcessHandler(({ kind, command, args }) => {
+    if (isIllustratorPgrepCheck({ kind, command, args })) return { stdout: '654\n' };
+    if (isOsascriptInvocation({ kind, command, args }, 'crate-ai-active-session.applescript')) {
+      const docs = rows.filter(r => r.startsWith('DOC\t')).length, links = rows.filter(r => r.startsWith('LINK\t')).length;
+      return { stdout: [...(docs ? [] : ['STATUS\tno-documents']), ...rows, `COMPLETE\t${docs}\t${links}`].join('\n') + '\n' };
+    }
+    return { stdout: '' };
+  });
+
+  try {
+    const project = await createProject(`${prefix} embedded cache outdated`);
+    const poll = async () => { await runTrackedIntervalCallbacks(); await metadataTestHooks.waitForWatcherIdle(project.id); };
+    manualDialogFor([psdSource, aSource]);
+    await callIpc('projects:add-files', project.id);
+    await waitForProject(project.id, item =>
+      (item.files || []).some(file => file.path === sharedLink) &&
+      (item.files || []).some(file => file.source === 'psd-embedded'));
+    if ((await getProject(project.id)).assetBaseline?.status === 'decision-required') {
+      assert.equal((await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include')).success, true);
+    }
+    rows = aRows; await poll();
+    rows = [...aRows, ...bRows]; await poll();
+    for (let guard = 0; guard < 4; guard++) {
+      const card = ((await callIpcRaw('projects:get-asset-workspace', project.id)).workingFileChoices?.choices || [])[0];
+      if (!card) break;
+      const choice = card.ready ? 'keep-both' : 'retry';
+      assert.equal((await callIpcRaw('projects:resolve-working-file-choice', project.id,
+        { id: card.id, revision: card.revision, choice, predecessorIdentity: null })).success, true);
+    }
+    await callIpc('projects:pause', project.id);
+    await callIpc('projects:start-watching', project.id);
+    await poll();
+    const stored = () => storeInstance.get('projects', []).find(item => item.id === project.id);
+    const [psdKey] = Object.entries(stored().workingSourceVerification || {})
+      .find(([, r]) => typeof r?.provider === 'string' && r.provider.startsWith('psd-')) || [];
+    const embeddedRow = stored().files.find(file => file.source === 'psd-embedded');
+    assert.ok(psdKey && embeddedRow?.path);
+
+    // Replace the cached extracted output with outdated ordinary bytes (PSD itself is valid and unchanged).
+    fs.writeFileSync(embeddedRow.path, 'outdated cached embedded output bytes');
+
+    // Run pre-package-scan: embedded output cache check fails and records its hold,
+    // while the already-succeeded file-scoped PSD parse must keep psdExternalLinkProof current!
+    await callIpc('projects:pre-package-scan', project.id);
+    const proof = stored().psdExternalLinkProof?.[psdKey];
+    assert.equal(proof?.status, 'current',
+      'pre-package parse must NOT discard valid external-link proof when only embedded output cache is outdated: ' + JSON.stringify(proof));
+    assert.ok((proof?.requiredReferences || []).some(ref => ref.path === sharedLink));
+    // Embedded output hold is preserved!
+    assert.ok((stored().workingSourceRelationshipHolds || []).some(h => h?.reason === 'psd-extraction-receipt-unverified'),
+      'embedded output cache mismatch still records its existing hold: ' + JSON.stringify(stored().workingSourceRelationshipHolds));
+  } finally {
+    currentPsdFixture = previousPsdFixture;
+    setChildProcessHandler(null);
+  }
+});
