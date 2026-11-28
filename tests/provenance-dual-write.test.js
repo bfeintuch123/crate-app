@@ -1025,9 +1025,9 @@ setStub('child_process', () => ({
 
 let currentPsdFixture = { children: [], linkedFiles: [] };
 setStub('ag-psd', () => ({
-  readPsd: (...args) => {
+  readPsd: () => {
     if (currentPsdFixture instanceof Error) throw currentPsdFixture;
-    if (typeof currentPsdFixture === 'function') return currentPsdFixture(...args);
+    if (typeof currentPsdFixture === 'function') return currentPsdFixture();
     return currentPsdFixture;
   },
 }));
@@ -28946,14 +28946,27 @@ test('legacy PSD freshness: multi-source canonical retry reuses unchanged PSD pr
     await resolveAllWorkingFileChoices();
     // Discover AlphaShared.png (owned by Alpha.psd) and BetaShared.png (owned by Beta.psd) into project.files FIRST,
     // then let Illustrator poll bSource so both rows gain hidden owner bSource.
-    currentPsdFixture = buf => {
-      const text = Buffer.isBuffer(buf) ? buf.toString('utf8') : '';
+    let lastReadPsdPath = null;
+    const trackPsdRead = p => {
+      if (typeof p !== 'string') return;
+      const resolved = path.resolve(p);
+      if (resolved === path.resolve(alphaPsd) || resolved === path.resolve(betaPsd)) {
+        lastReadPsdPath = resolved;
+      }
+    };
+    currentPsdFixture = () => {
+      const text = lastReadPsdPath ? fs.readFileSync(lastReadPsdPath, 'utf8') : '';
       if (text.includes('BETA_KEEP')) return { children: [{ linkedFile: { fullPath: betaLink } }], linkedFiles: [] };
       if (text.includes('BETA_DROP')) return { children: [], linkedFiles: [] };
       if (text.includes('ALPHA_KEEP')) return { children: [{ linkedFile: { fullPath: alphaLink } }], linkedFiles: [] };
       return { children: [], linkedFiles: [] };
     };
+    fs.promises.open = async function (p, ...rest) {
+      trackPsdRead(p);
+      return origPromisesOpen.call(this, p, ...rest);
+    };
     await callIpcRaw('projects:pre-package-scan', project.id);
+    fs.promises.open = origPromisesOpen;
     rows = aRows;
     await poll();
     rows = [...aRows, ...bRows];
@@ -29013,6 +29026,7 @@ test('legacy PSD freshness: multi-source canonical retry reuses unchanged PSD pr
       return origPromisesReadFile.call(this, p, ...rest);
     };
     fs.promises.open = async function (p, ...rest) {
+      trackPsdRead(p);
       if (typeof p === 'string') {
         const resolved = path.resolve(p);
         if (resolved === path.resolve(alphaPsd)) alphaTotalOpens++;
@@ -29057,6 +29071,7 @@ test('legacy PSD freshness: multi-source canonical retry reuses unchanged PSD pr
     let betaRestoredMidReview = false;
     let betaLstatCountB = 0;
     fs.promises.open = async function (p, ...rest) {
+      trackPsdRead(p);
       if (typeof p === 'string') {
         const resolved = path.resolve(p);
         if (resolved === path.resolve(alphaPsd)) alphaNoPreScanOpens++;
@@ -29094,6 +29109,7 @@ test('legacy PSD freshness: multi-source canonical retry reuses unchanged PSD pr
     let alphaUnsettledOpens = 0;
     let betaUnsettledAttempts = 0;
     fs.promises.open = async function (p, ...rest) {
+      trackPsdRead(p);
       if (typeof p === 'string') {
         const resolved = path.resolve(p);
         if (resolved === path.resolve(alphaPsd)) alphaUnsettledOpens++;
