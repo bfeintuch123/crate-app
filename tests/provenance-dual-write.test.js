@@ -28863,14 +28863,44 @@ test('legacy PSD freshness: pre-scan temporary I/O failure or absent parse verdi
   }
 });
 
+function createObservedPsdReadInterceptor(expectedBufferMap, parsedCalls) {
+  return (buffer, options) => {
+    const isBuf = Buffer.isBuffer(buffer);
+    const snapshotBytes = isBuf ? Buffer.from(buffer) : buffer;
+    const snapshotOptions = options && typeof options === 'object'
+      ? {
+          skipLayerImageData: options.skipLayerImageData,
+          skipCompositeImageData: options.skipCompositeImageData,
+          totalMemoryLimit: options.totalMemoryLimit,
+        }
+      : null;
+    // Record every callback unconditionally BEFORE any classification or throw so
+    // production try/catch blocks can never hide malformed, bad-options, or unexpected calls.
+    const record = { source: '<unexpected>', bytes: snapshotBytes, options: snapshotOptions };
+    parsedCalls.push(record);
+    if (!isBuf) throw new Error('unexpected non-Buffer PSD input');
+    if (!snapshotOptions || snapshotOptions.skipLayerImageData !== true ||
+        snapshotOptions.skipCompositeImageData !== true || snapshotOptions.totalMemoryLimit !== -Infinity) {
+      throw new Error('unexpected non-metadata-only readPsd options');
+    }
+    const matched = expectedBufferMap.find(entry => Buffer.compare(snapshotBytes, entry.bytes) === 0) || null;
+    if (!matched) throw new Error(`unexpected raw PSD buffer: ${JSON.stringify(snapshotBytes.toString('utf8'))}`);
+    record.source = matched.source;
+    return matched.result();
+  };
+}
+
 function assertParsedPsdBufferLog(receivedCalls, expectedCalls, label = 'parsed PSD buffer log') {
   assert.equal(Array.isArray(receivedCalls), true, `${label}: receivedCalls must be an array`);
   assert.equal(receivedCalls.length, expectedCalls.length,
-    `${label}: expected ${expectedCalls.length} parser calls, got ${receivedCalls.length} (${receivedCalls.map(c => `${c.source}:${c.bytes?.toString('utf8')}`).join(', ')})`);
+    `${label}: expected ${expectedCalls.length} parser calls, got ${receivedCalls.length} (${receivedCalls.map(c => `${c.source}:${Buffer.isBuffer(c.bytes) ? c.bytes.toString('utf8') : typeof c.bytes}`).join(', ')})`);
   for (let i = 0; i < expectedCalls.length; i++) {
     const actual = receivedCalls[i];
     const expected = expectedCalls[i];
     assert.equal(Buffer.isBuffer(actual?.bytes), true, `${label}[${i}]: parser must receive a Buffer`);
+    assert.equal(actual?.options?.skipLayerImageData, true, `${label}[${i}]: skipLayerImageData must be true`);
+    assert.equal(actual?.options?.skipCompositeImageData, true, `${label}[${i}]: skipCompositeImageData must be true`);
+    assert.equal(actual?.options?.totalMemoryLimit, -Infinity, `${label}[${i}]: totalMemoryLimit must be -Infinity`);
     assert.equal(actual.source, expected.source,
       `${label}[${i}]: expected source ${expected.source}, got ${actual.source}`);
     assert.equal(Buffer.compare(actual.bytes, expected.expectedBytes), 0,
@@ -28878,10 +28908,11 @@ function assertParsedPsdBufferLog(receivedCalls, expectedCalls, label = 'parsed 
   }
 }
 
-test('legacy PSD freshness: parser-byte assertion helper distinguishes pre-edit, post-edit, and wrong-source synthetic PSD buffers', () => {
+test('legacy PSD freshness: parser-byte assertion helper distinguishes pre-edit, post-edit, wrong-source, and rejected synthetic PSD invocations', () => {
   const alphaBytes = Buffer.from('ALPHA_KEEP_V2_EXACT_BYTES');
   const betaPreEdit = Buffer.from('BETA_KEEP_V2_PRE_EDIT_BYTES');
   const betaPostEdit = Buffer.from('BETA_DROP_V3_POST_EDIT_BYTES');
+  const validOptions = { skipLayerImageData: true, skipCompositeImageData: true, totalMemoryLimit: -Infinity };
   const expected = [
     { source: 'Alpha.psd', expectedBytes: alphaBytes },
     { source: 'Beta.psd', expectedBytes: betaPreEdit },
@@ -28890,44 +28921,87 @@ test('legacy PSD freshness: parser-byte assertion helper distinguishes pre-edit,
 
   // Exact match passes.
   assertParsedPsdBufferLog([
-    { source: 'Alpha.psd', bytes: Buffer.from(alphaBytes) },
-    { source: 'Beta.psd', bytes: Buffer.from(betaPreEdit) },
-    { source: 'Beta.psd', bytes: Buffer.from(betaPostEdit) },
+    { source: 'Alpha.psd', bytes: Buffer.from(alphaBytes), options: { ...validOptions } },
+    { source: 'Beta.psd', bytes: Buffer.from(betaPreEdit), options: { ...validOptions } },
+    { source: 'Beta.psd', bytes: Buffer.from(betaPostEdit), options: { ...validOptions } },
   ], expected, 'exact sequence');
 
   // Stale pre-edit bytes where post-edit bytes are expected must fail.
   assert.throws(() => assertParsedPsdBufferLog([
-    { source: 'Alpha.psd', bytes: Buffer.from(alphaBytes) },
-    { source: 'Beta.psd', bytes: Buffer.from(betaPreEdit) },
-    { source: 'Beta.psd', bytes: Buffer.from(betaPreEdit) },
+    { source: 'Alpha.psd', bytes: Buffer.from(alphaBytes), options: { ...validOptions } },
+    { source: 'Beta.psd', bytes: Buffer.from(betaPreEdit), options: { ...validOptions } },
+    { source: 'Beta.psd', bytes: Buffer.from(betaPreEdit), options: { ...validOptions } },
   ], expected, 'stale pre-edit bytes'), /received bytes mismatch/);
 
   // Wrong-source bytes (Alpha bytes passed where Beta post-edit bytes are expected) must fail.
   assert.throws(() => assertParsedPsdBufferLog([
-    { source: 'Alpha.psd', bytes: Buffer.from(alphaBytes) },
-    { source: 'Beta.psd', bytes: Buffer.from(betaPreEdit) },
-    { source: 'Beta.psd', bytes: Buffer.from(alphaBytes) },
+    { source: 'Alpha.psd', bytes: Buffer.from(alphaBytes), options: { ...validOptions } },
+    { source: 'Beta.psd', bytes: Buffer.from(betaPreEdit), options: { ...validOptions } },
+    { source: 'Beta.psd', bytes: Buffer.from(alphaBytes), options: { ...validOptions } },
   ], expected, 'wrong-source bytes'), /received bytes mismatch/);
 
   // Wrong source correlation label must fail.
   assert.throws(() => assertParsedPsdBufferLog([
-    { source: 'Alpha.psd', bytes: Buffer.from(alphaBytes) },
-    { source: 'Beta.psd', bytes: Buffer.from(betaPreEdit) },
-    { source: 'Alpha.psd', bytes: Buffer.from(betaPostEdit) },
+    { source: 'Alpha.psd', bytes: Buffer.from(alphaBytes), options: { ...validOptions } },
+    { source: 'Beta.psd', bytes: Buffer.from(betaPreEdit), options: { ...validOptions } },
+    { source: 'Alpha.psd', bytes: Buffer.from(betaPostEdit), options: { ...validOptions } },
   ], expected, 'wrong-source correlation'), /expected source Beta\.psd, got Alpha\.psd/);
 
   // Redundant extra re-parse of unchanged Alpha.psd must fail.
   assert.throws(() => assertParsedPsdBufferLog([
-    { source: 'Alpha.psd', bytes: Buffer.from(alphaBytes) },
-    { source: 'Beta.psd', bytes: Buffer.from(betaPreEdit) },
-    { source: 'Alpha.psd', bytes: Buffer.from(alphaBytes) },
-    { source: 'Beta.psd', bytes: Buffer.from(betaPostEdit) },
+    { source: 'Alpha.psd', bytes: Buffer.from(alphaBytes), options: { ...validOptions } },
+    { source: 'Beta.psd', bytes: Buffer.from(betaPreEdit), options: { ...validOptions } },
+    { source: 'Alpha.psd', bytes: Buffer.from(alphaBytes), options: { ...validOptions } },
+    { source: 'Beta.psd', bytes: Buffer.from(betaPostEdit), options: { ...validOptions } },
   ], expected, 'extra redundant parse'), /expected 3 parser calls, got 4/);
 
-  // Non-Buffer payload must fail.
-  assert.throws(() => assertParsedPsdBufferLog([
-    { source: 'Alpha.psd', bytes: alphaBytes.toString('utf8') },
-  ], [{ source: 'Alpha.psd', expectedBytes: alphaBytes }], 'non-buffer'), /parser must receive a Buffer/);
+  // Rejected invocations caught by production-style try/catch must remain recorded and fail the outer check.
+  const bufferMap = [
+    { source: 'Alpha.psd', bytes: alphaBytes, result: () => ({ children: [], linkedFiles: [] }) },
+    { source: 'Beta.psd', bytes: betaPreEdit, result: () => ({ children: [], linkedFiles: [] }) },
+    { source: 'Beta.psd', bytes: betaPostEdit, result: () => ({ children: [], linkedFiles: [] }) },
+  ];
+  const invokeCatching = (fn, buf, opts) => {
+    let threw = false;
+    try { fn(buf, opts); } catch (_) { threw = true; }
+    assert.equal(threw, true, 'invalid invocation rejected by interceptor');
+  };
+
+  // 1. Non-Buffer input caught by caller still records and fails outer assertion.
+  const nonBufCalls = [];
+  const nonBufInterceptor = createObservedPsdReadInterceptor(bufferMap, nonBufCalls);
+  invokeCatching(nonBufInterceptor, alphaBytes.toString('utf8'), validOptions);
+  assert.equal(nonBufCalls.length, 1);
+  assert.throws(() => assertParsedPsdBufferLog(nonBufCalls, [{ source: 'Alpha.psd', expectedBytes: alphaBytes }], 'caught non-buffer'),
+    /parser must receive a Buffer/);
+
+  // 2. Missing options caught by caller still records and fails outer assertion.
+  const missingOptsCalls = [];
+  const missingOptsInterceptor = createObservedPsdReadInterceptor(bufferMap, missingOptsCalls);
+  invokeCatching(missingOptsInterceptor, Buffer.from(alphaBytes), undefined);
+  assert.equal(missingOptsCalls.length, 1);
+  assert.throws(() => assertParsedPsdBufferLog(missingOptsCalls, [{ source: 'Alpha.psd', expectedBytes: alphaBytes }], 'caught missing options'),
+    /skipLayerImageData must be true/);
+
+  // 3. Wrong options (finite memory limit / disabled skip flag) caught by caller still records and fails outer assertion.
+  const badOptsCalls = [];
+  const badOptsInterceptor = createObservedPsdReadInterceptor(bufferMap, badOptsCalls);
+  invokeCatching(badOptsInterceptor, Buffer.from(alphaBytes), { skipLayerImageData: true, skipCompositeImageData: true, totalMemoryLimit: 1024 });
+  assert.equal(badOptsCalls.length, 1);
+  assert.throws(() => assertParsedPsdBufferLog(badOptsCalls, [{ source: 'Alpha.psd', expectedBytes: alphaBytes }], 'caught bad options'),
+    /totalMemoryLimit must be -Infinity/);
+
+  // 4. Unexpected extra bytes caught by caller alongside valid calls remain observable and fail outer count check.
+  const extraUnexpectedCalls = [];
+  const extraInterceptor = createObservedPsdReadInterceptor(bufferMap, extraUnexpectedCalls);
+  extraInterceptor(Buffer.from(alphaBytes), validOptions);
+  extraInterceptor(Buffer.from(betaPreEdit), validOptions);
+  invokeCatching(extraInterceptor, Buffer.from('UNEXPECTED_STALE_EXTRA_BYTES'), validOptions);
+  extraInterceptor(Buffer.from(betaPostEdit), validOptions);
+  assert.equal(extraUnexpectedCalls.length, 4);
+  assert.equal(extraUnexpectedCalls[2].source, '<unexpected>');
+  assert.throws(() => assertParsedPsdBufferLog(extraUnexpectedCalls, expected, 'caught unexpected extra call'),
+    /expected 3 parser calls, got 4/);
 });
 
 test('legacy PSD freshness: multi-source canonical retry reuses unchanged PSD proof while re-verifying changed PSD and failing closed if unsettled', async () => {
@@ -29045,16 +29119,7 @@ test('legacy PSD freshness: multi-source canonical retry reuses unchanged PSD pr
       { source: 'Beta.psd', bytes: betaV3DropBytes, result: () => ({ children: [], linkedFiles: [] }) },
       { source: 'Beta.psd', bytes: betaV4KeepBytes, result: () => ({ children: [{ linkedFile: { fullPath: betaLink } }], linkedFiles: [] }) },
     ];
-    currentPsdReadInterceptor = (buffer, options) => {
-      assert.equal(Buffer.isBuffer(buffer), true, 'production readPsd must pass a Buffer');
-      assert.equal(options?.skipLayerImageData, true);
-      assert.equal(options?.skipCompositeImageData, true);
-      assert.equal(options?.totalMemoryLimit, -Infinity);
-      const matched = expectedBufferMap.find(entry => Buffer.compare(buffer, entry.bytes) === 0);
-      assert.ok(matched, `unexpected raw PSD buffer received by readPsd: ${JSON.stringify(buffer.toString('utf8'))}`);
-      parsedCalls.push({ source: matched.source, bytes: Buffer.from(buffer) });
-      return matched.result();
-    };
+    currentPsdReadInterceptor = createObservedPsdReadInterceptor(expectedBufferMap, parsedCalls);
 
     // Discover AlphaShared.png (owned by Alpha.psd) and BetaShared.png (owned by Beta.psd) into project.files FIRST,
     // then let Illustrator poll bSource so both rows gain hidden owner bSource.
