@@ -6370,18 +6370,24 @@ async function showPackageModal({
   let project = state.projects.find(item => item.id === projectId) || null;
 
   try {
+    let preScanProofToken = null;
     if (runPreScan) {
-      await Promise.race([
+      const scanResult = await Promise.race([
         window.crate.preScanSession(projectId),
         new Promise(resolve => setTimeout(() => resolve(null), 12000))
       ]);
       if (!isCurrentRequest()) return false;
+      if (typeof scanResult?.proofHandoffToken === 'string' && scanResult.proofHandoffToken) {
+        preScanProofToken = scanResult.proofHandoffToken;
+      }
     }
 
   const review = suppliedReview || await (
-      reviewedOutputPath === undefined
-        ? window.crate.preparePackageReview(projectId)
-        : window.crate.preparePackageReview(projectId, reviewedOutputPath)
+      preScanProofToken
+        ? window.crate.preparePackageReview(projectId, reviewedOutputPath, preScanProofToken)
+        : (reviewedOutputPath === undefined
+          ? window.crate.preparePackageReview(projectId)
+          : window.crate.preparePackageReview(projectId, reviewedOutputPath))
   );
   if (!isCurrentRequest()) return false;
   if (review?.projectId && review.projectId !== projectId) return false;
@@ -6578,6 +6584,9 @@ async function confirmPackage() {
       new Promise(resolve => setTimeout(() => resolve(null), 12000))
     ]);
     if (!isCurrentConfirmation()) return;
+    const preScanProofToken = typeof scanResult?.proofHandoffToken === 'string' && scanResult.proofHandoffToken
+      ? scanResult.proofHandoffToken
+      : null;
     if (scanResult) {
       state.projects = await getAccountCurrentProjects();
       if (!isCurrentConfirmation()) return;
@@ -6585,7 +6594,9 @@ async function confirmPackage() {
     }
 
     state.packageReviewToken = null;
-    const result = await window.crate.packageProject(project.id, outputPath, reviewToken);
+    const result = preScanProofToken
+      ? await window.crate.packageProject(project.id, outputPath, reviewToken, preScanProofToken)
+      : await window.crate.packageProject(project.id, outputPath, reviewToken);
     if (!isCurrentConfirmation()) return;
     if (!result || result.error) {
       const typedError = result?.error || 'package_failed';

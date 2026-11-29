@@ -127,6 +127,24 @@ test('preload forwards Existing Assets decisions and authoritative Package Revie
   ]);
 });
 
+test('preload forwards optional single-action pre-scan proof handoff token only when supplied', async () => {
+  const { bridge, invocations } = loadPreload({ getPathForFile: () => '' });
+  const projectId = 'project-review';
+  const outputPath = '/private/tmp/crate-synthetic-output';
+  const reviewToken = '00000000-0000-4000-8000-000000000123';
+  const preScanProofToken = '00000000-0000-4000-8000-000000000456';
+
+  await bridge.preparePackageReview(projectId, undefined, preScanProofToken);
+  await bridge.preparePackageReview(projectId, outputPath, preScanProofToken);
+  await bridge.packageProject(projectId, outputPath, reviewToken, preScanProofToken);
+
+  assert.deepEqual(invocations, [
+    { channel: 'projects:prepare-package-review', args: [projectId, undefined, preScanProofToken] },
+    { channel: 'projects:prepare-package-review', args: [projectId, outputPath, preScanProofToken] },
+    { channel: 'projects:package', args: [projectId, outputPath, reviewToken, preScanProofToken] },
+  ]);
+});
+
 test('preload rejects a dropped file without an operating-system path', async () => {
   const { bridge, invocations } = loadPreload({
     getPathForFile() { return ''; },
