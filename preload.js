@@ -48,10 +48,14 @@ contextBridge.exposeInMainWorld('crate', {
   removeFile: (projectId, filePath) => ipcRenderer.invoke('projects:remove-file', projectId, filePath),
   addFiles: (projectId, operationId) => ipcRenderer.invoke('projects:add-files', projectId, operationId),
   cancelAddFiles: (projectId, operationId) => ipcRenderer.invoke('projects:cancel-add-files', projectId, operationId),
-  preparePackageReview: (id, outputPath) => outputPath === undefined
-    ? ipcRenderer.invoke('projects:prepare-package-review', id)
-    : ipcRenderer.invoke('projects:prepare-package-review', id, outputPath),
-  packageProject: (id, outputPath, reviewToken) => ipcRenderer.invoke('projects:package', id, outputPath, reviewToken),
+  preparePackageReview: (id, outputPath, preScanProofToken) => preScanProofToken !== undefined
+    ? ipcRenderer.invoke('projects:prepare-package-review', id, outputPath, preScanProofToken)
+    : (outputPath === undefined
+      ? ipcRenderer.invoke('projects:prepare-package-review', id)
+      : ipcRenderer.invoke('projects:prepare-package-review', id, outputPath)),
+  packageProject: (id, outputPath, reviewToken, preScanProofToken) => preScanProofToken !== undefined
+    ? ipcRenderer.invoke('projects:package', id, outputPath, reviewToken, preScanProofToken)
+    : ipcRenderer.invoke('projects:package', id, outputPath, reviewToken),
   listInstalledFonts: (projectId) => ipcRenderer.invoke('fonts:list-installed', projectId),
   addInstalledFonts: (projectId, families) => ipcRenderer.invoke('fonts:add-installed', projectId, { families }),
   chooseInstalledFontCopy: (projectId, offerId) => ipcRenderer.invoke('fonts:choose-installed-copy', projectId, offerId),
