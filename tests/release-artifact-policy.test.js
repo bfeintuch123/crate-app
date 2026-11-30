@@ -4680,7 +4680,7 @@ test('CI source gate is least privilege, pinned, serial, and release inert', () 
   }
   assert.deepEqual(
     runs.get('Run complete serial source suite'),
-    ['node scripts/run-tests.js --deadline-seconds=3400 --test-concurrency=1 tests/*.test.js']
+    ['node scripts/run-tests.js --deadline-seconds=3400 --test-concurrency=2 tests/*.test.js']
   );
   assert.equal(workflowStepBlock(workflow, 'Check security verifier syntax'), [
     '      - name: Check security verifier syntax',
@@ -4727,7 +4727,7 @@ test('CI source gate is least privilege, pinned, serial, and release inert', () 
     '          npm_config_cache: ${{ runner.temp }}/crate-npm-cache',
     "          CRATE_UI_TEST_BROWSER_PIN: '1'",
     '          CRATE_UI_TEST_BROWSER: ${{ runner.temp }}/crate-ci-chrome/payload/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing',
-    '        run: node scripts/run-tests.js --deadline-seconds=3400 --test-concurrency=1 tests/*.test.js',
+    '        run: node scripts/run-tests.js --deadline-seconds=3400 --test-concurrency=2 tests/*.test.js',
     '',
   ].join('\n'));
   assert.equal(workflowStepBlock(workflow, 'Verify fixed Chrome for Testing remained unchanged'), [
