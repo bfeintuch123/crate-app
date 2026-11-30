@@ -26,6 +26,10 @@ const activeIntervals = new Set();
 
 fs.mkdirSync(TEST_USER_DATA, { recursive: true, mode: 0o700 });
 os.homedir = () => TEST_HOME;
+const TEST_TMPDIR_ENV_ORIGINAL = process.env.TMPDIR;
+const OWNS_TEST_TMPDIR = !process.env.CRATE_PSD_RESTART_SEED;
+const TEST_TMPDIR = OWNS_TEST_TMPDIR ? fs.mkdtempSync(path.join(os.tmpdir(), 'crate-psd-safety-tmpdir-')) : null;
+if (TEST_TMPDIR) process.env.TMPDIR = TEST_TMPDIR;
 
 global.setInterval = function trackedSetInterval(fn, delay, ...args) {
   const timer = originalSetInterval(fn, delay, ...args);
@@ -490,6 +494,11 @@ test.after(() => {
   global.setInterval = originalSetInterval;
   global.clearInterval = originalClearInterval;
   os.homedir = originalHomedir;
+  if (OWNS_TEST_TMPDIR) {
+    if (TEST_TMPDIR_ENV_ORIGINAL === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = TEST_TMPDIR_ENV_ORIGINAL;
+    fs.rmSync(TEST_TMPDIR, { recursive: true, force: true });
+  }
   fs.rmSync(TEST_HOME, { recursive: true, force: true });
 });
 

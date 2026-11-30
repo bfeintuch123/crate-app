@@ -47,6 +47,18 @@ fs.mkdirSync(path.join(TEST_HOME, 'Desktop'), { recursive: true });
 fs.mkdirSync(path.join(TEST_HOME, 'Documents'), { recursive: true });
 fs.mkdirSync(path.join(TEST_HOME, 'Downloads'), { recursive: true });
 os.homedir = () => TEST_HOME;
+const TEST_TMPDIR_ENV_ORIGINAL = process.env.TMPDIR;
+const TEST_TMPDIR = fs.mkdtempSync(path.join(os.tmpdir(), 'crate-provenance-tmpdir-'));
+process.env.TMPDIR = TEST_TMPDIR;
+let testTmpdirCleaned = false;
+function cleanupTestTmpdir() {
+  if (testTmpdirCleaned) return;
+  testTmpdirCleaned = true;
+  if (TEST_TMPDIR_ENV_ORIGINAL === undefined) delete process.env.TMPDIR;
+  else process.env.TMPDIR = TEST_TMPDIR_ENV_ORIGINAL;
+  fs.rmSync(TEST_TMPDIR, { recursive: true, force: true });
+}
+process.once('exit', cleanupTestTmpdir);
 
 global.setInterval = function trackedSetInterval(fn, delay, ...args) {
   const timer = originalSetInterval(fn, delay, ...args);
@@ -3488,6 +3500,7 @@ test.after(() => {
   global.setTimeout = originalSetTimeout;
   global.clearTimeout = originalClearTimeout;
   os.homedir = originalHomedir;
+  cleanupTestTmpdir();
   fs.rmSync(TEST_HOME, { recursive: true, force: true });
 });
 

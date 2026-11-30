@@ -612,7 +612,20 @@ test('remembered-record [+]: disabled across a refresh while held, refused accep
 
 // Runs without Chrome: a browser path that exists but cannot be executed must
 // fail the launch cleanly, leaving no fixture directory and no browser process.
-test('a browser that cannot start fails the launch cleanly: no crash, no leftover fixture directory, no process', { timeout: 30000 }, async () => {
+async function withIsolatedTmpdir(run) {
+  const previousTmpdir = process.env.TMPDIR;
+  const isolatedTmpdir = fs.mkdtempSync(path.join(os.tmpdir(), 'crate-ac-tmp-'));
+  process.env.TMPDIR = isolatedTmpdir;
+  try {
+    return await run();
+  } finally {
+    if (previousTmpdir === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = previousTmpdir;
+    fs.rmSync(isolatedTmpdir, { recursive: true, force: true });
+  }
+}
+
+test('a browser that cannot start fails the launch cleanly: no crash, no leftover fixture directory, no process', { timeout: 30000 }, async () => withIsolatedTmpdir(async () => {
   const holder = fs.mkdtempSync(path.join(os.tmpdir(), 'crate-nonexec-browser-'));
   const fake = path.join(holder, 'not-a-browser');
   fs.writeFileSync(fake, 'synthetic, not executable');
@@ -635,7 +648,7 @@ test('a browser that cannot start fails the launch cleanly: no crash, no leftove
     const running = childProcess.spawnSync('/usr/bin/pgrep', ['-f', fake], { encoding: 'utf8' });
     assert.equal(running.stdout.trim(), '', 'no browser process is left');
   } finally { fs.rmSync(holder, { recursive: true, force: true }); }
-});
+}));
 
 // Light, no Chrome: a harmless test-owned node process stands in for the browser.
 const ownedFixtureDirs = () => fs.readdirSync(os.tmpdir()).filter(name => name.startsWith('crate-asset-controls-')).sort();
@@ -692,7 +705,7 @@ function withStubbedBrowser(marker, run) {
   });
 }
 
-test('a transport error during a pending request ends only the owned browser group and removes the fixture', { timeout: 30000 }, async () => {
+test('a transport error during a pending request ends only the owned browser group and removes the fixture', { timeout: 30000 }, async () => withIsolatedTmpdir(async () => {
   const ownedMarker = `crate-owned-transport-${process.pid}-${Date.now()}`;
   const bystanderMarker = `crate-bystander-${process.pid}-${Date.now()}`;
   const before = ownedFixtureDirs();
@@ -709,9 +722,9 @@ test('a transport error during a pending request ends only the owned browser gro
     assert.deepEqual(ownedFixtureDirs(), before, 'the fixture directory is removed');
     assert.equal(processRunning(bystanderMarker), true, 'an unrelated process is untouched');
   }, () => terminateTracked(bystander));
-});
+}));
 
-test('run and cleanup both failing: the original failure stays primary and every cleanup failure is reported', { timeout: 30000 }, async () => {
+test('run and cleanup both failing: the original failure stays primary and every cleanup failure is reported', { timeout: 30000 }, async () => withIsolatedTmpdir(async () => {
   // withBrowserPage: a failing test body and a failing close.
   const original = new Error('original assertion failure');
   const cleanup = new Error('post-run identity failure');
@@ -757,7 +770,7 @@ test('run and cleanup both failing: the original failure stays primary and every
   assert.equal(removalFailures, 1);
   assert.equal(processRunning(marker), false, 'no owned process remains');
   assert.deepEqual(ownedFixtureDirs(), before);
-});
+}));
 
 test('the test fixture keeps a failing body primary when its own fallback cleanup also fails', async () => {
   const body = new Error('body assertion failure');
