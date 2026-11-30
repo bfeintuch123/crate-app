@@ -363,7 +363,7 @@ Core path:
 - Record repeatable command evidence using `crate-runner-loop.md`: environment, branch/commit, pass/fail, duration, failures, and next action. Use `crate-handoff.md` when stopping, blocked, or transferring restartable work.
 
 Specialist routing:
-- Use `crate-autoreview.md` for its stated review triggers and modes, and for uncertain or high-risk fixes. Every major PR follows its mandatory exact-head correction loop and `AGENTS.md` Major PR Routing, regardless of diff size or loop mode.
+- Use `crate-autoreview.md` for its stated review triggers and modes, and for uncertain or high-risk fixes. Every major PR follows `AGENTS.md` (`## Major PR Routing`, which governs the correction loop in `crate-autoreview.md`), regardless of diff size or loop mode.
 - Use `crate-regression-detector.md` when blast radius or regression coverage needs investigation beyond the focused checks.
 - Use `crate-security-scan.md` for token, path, package, parser, shell, filesystem-boundary, dependency, or privacy risks.
 - Use `crate-provenance-review.md` when touching package output, Figma, diagnostics, live evidence, provenance, pending files, asset classification, or session decisions.
