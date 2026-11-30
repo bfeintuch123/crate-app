@@ -26311,6 +26311,289 @@ test('shared Illustrator link label comes from the accepted owner file, not a re
   assert.equal(review.files.find(row => row.name === path.basename(f.sharedLink))?.sourceName, path.basename(f.aSource));
 });
 
+function controlSpontaneousWatcherTimersForTest() {
+  // Insulates exact poll-count assertions from spontaneous real watcher startup
+  // (>=250ms) and interval ticks while keeping short coordinator deferrals (0ms)
+  // and waitForCondition timers live. Production callbacks execute unchanged.
+  const prevSetInterval = global.setInterval;
+  const prevClearInterval = global.clearInterval;
+  const prevSetTimeout = global.setTimeout;
+  const prevClearTimeout = global.clearTimeout;
+  const controlledIntervals = new Set();
+  const controlledTimeouts = new Set();
+
+  global.setInterval = function controlledSetInterval(fn, delay, ...args) {
+    const handle = { controlledInterval: true, delay };
+    controlledIntervals.add(handle);
+    activeIntervals.add(handle);
+    activeIntervalCallbacks.set(handle, () => fn(...args));
+    activeIntervalDelays.set(handle, delay);
+    return handle;
+  };
+  global.clearInterval = function controlledClearInterval(timer) {
+    if (controlledIntervals.delete(timer)) {
+      activeIntervals.delete(timer);
+      activeIntervalCallbacks.delete(timer);
+      activeIntervalDelays.delete(timer);
+      return;
+    }
+    return prevClearInterval(timer);
+  };
+  global.setTimeout = function controlledSetTimeout(fn, delay, ...args) {
+    if (typeof delay === 'number' && delay >= 250) {
+      const handle = { controlledTimeout: true, delay, cancelled: false, callback: () => fn(...args), unref() {} };
+      controlledTimeouts.add(handle);
+      activeTimeouts.add(handle);
+      return handle;
+    }
+    return prevSetTimeout(fn, delay, ...args);
+  };
+  global.clearTimeout = function controlledClearTimeout(timer) {
+    if (controlledTimeouts.delete(timer)) {
+      timer.cancelled = true;
+      activeTimeouts.delete(timer);
+      return;
+    }
+    return prevClearTimeout(timer);
+  };
+
+  return {
+    restore() {
+      for (const handle of [...controlledIntervals]) {
+        activeIntervals.delete(handle);
+        activeIntervalCallbacks.delete(handle);
+        activeIntervalDelays.delete(handle);
+      }
+      controlledIntervals.clear();
+      for (const handle of [...controlledTimeouts]) {
+        handle.cancelled = true;
+        activeTimeouts.delete(handle);
+      }
+      controlledTimeouts.clear();
+      global.setInterval = prevSetInterval;
+      global.clearInterval = prevClearInterval;
+      global.setTimeout = prevSetTimeout;
+      global.clearTimeout = prevClearTimeout;
+    },
+  };
+}
+
+test('shared Illustrator link label regression: overlapping Add Files admission refresh does not skip the next poll and preserves both label assertions', async () => {
+  resetTestHomeWorkspace();
+  storeInstance.set('settings.packageOutputLayoutMode', PACKAGE_OUTPUT_LAYOUT_MODES.FLAT);
+  const prefix = 'SharedNamedOverlap';
+  const dir = path.join(TEST_HOME, 'Desktop', `${prefix}-work`);
+  fs.mkdirSync(dir, { recursive: true });
+  const aSource = path.join(dir, `${prefix}_Accepted.ai`);
+  const bSource = path.join(dir, `${prefix}_Other.ai`);
+  const sharedLink = path.join(dir, `${prefix}_Shared.png`);
+  const bOnlyLink = path.join(dir, `${prefix}_OtherOnly.png`);
+  const outputDir = path.join(TEST_HOME, 'Desktop', `${prefix}-package`);
+  for (const filePath of [sharedLink, bOnlyLink]) fs.writeFileSync(filePath, `${path.basename(filePath)} bytes`);
+  writeSyntheticAiFile(aSource, 'accepted document');
+  writeSyntheticAiFile(bSource, 'other document');
+  fs.mkdirSync(outputDir, { recursive: true });
+
+  let rows = [];
+  let holdNextQuery = false;
+  let queryCount = 0;
+  let markAdmissionEntered;
+  const admissionEntered = new Promise(resolve => { markAdmissionEntered = resolve; });
+  let releaseAdmission;
+  const admissionGate = new Promise(resolve => { releaseAdmission = resolve; });
+
+  setChildProcessHandler(({ kind, command, args }) => {
+    if (isIllustratorPgrepCheck({ kind, command, args })) return { stdout: '654\n' };
+    if (isOsascriptInvocation({ kind, command, args }, 'crate-ai-active-session.applescript')) {
+      queryCount += 1;
+      const buildOutput = snapshotRows => {
+        const docs = snapshotRows.filter(row => row.startsWith('DOC\t')).length;
+        const links = snapshotRows.filter(row => row.startsWith('LINK\t')).length;
+        return { stdout: [...(docs ? [] : ['STATUS\tno-documents']), ...snapshotRows, `COMPLETE\t${docs}\t${links}`].join('\n') + '\n' };
+      };
+      if (holdNextQuery) {
+        holdNextQuery = false;
+        const capturedRows = [...rows];
+        markAdmissionEntered();
+        return admissionGate.then(() => buildOutput(capturedRows));
+      }
+      return buildOutput(rows);
+    }
+    return { stdout: '' };
+  });
+
+  const docName = source => (source === aSource ? 'Poster Draft' : path.basename(source));
+  const doc = (source, modified) => `DOC\t${source}\t${docName(source)}\t${modified}\ttrue`;
+  const link = (source, linked, modified) => `LINK\t${source}\t${docName(source)}\t${linked}\t${modified}\ttrue`;
+  const aRows = [doc(aSource, false), link(aSource, sharedLink, false)];
+  const bRows = [doc(bSource, true), link(bSource, sharedLink, true), link(bSource, bOnlyLink, true)];
+
+  const controlledTimers = controlSpontaneousWatcherTimersForTest();
+  try {
+    const project = await createProject(`${prefix} shared Illustrator owner`);
+    assert.ok(metadataTestHooks.getWatcherStartupTimer(project.id, 'live-app'), 'startup live-app timer is still scheduled');
+    const poll = async () => { await runTrackedIntervalCallbacks(); await metadataTestHooks.waitForWatcherIdle(project.id); };
+    const queriesBeforeAdd = queryCount;
+    holdNextQuery = true;
+    manualDialogFor([aSource]);
+    // Normal Add Files returns promptly even while the admission refresh is still in-flight.
+    await callIpc('projects:add-files', project.id);
+    await admissionEntered;
+    assert.equal(queryCount, queriesBeforeAdd + 1, 'Add Files started one admission Illustrator query');
+
+    rows = [...aRows];
+    let firstPollSettled = false;
+    const firstPoll = poll().finally(() => { firstPollSettled = true; });
+    await waitForCondition(
+      () => firstPollSettled || metadataTestHooks.getWatcherCoordinatorSnapshot(project.id).runningKind === 'live-app',
+      'overlapping refresh neither entered live-app coordinator slot nor settled'
+    );
+    assert.equal(firstPollSettled, false, 'overlapping refresh must wait for the in-flight admission poll instead of skipping');
+    assert.equal(metadataTestHooks.getWatcherCoordinatorSnapshot(project.id).runningKind, 'live-app');
+
+    // A second overlapping refresh coalesces onto the pending follow-up rather than running a redundant poll.
+    const beforeDuplicateCoalesced = metadataTestHooks.getWatcherCoordinatorSnapshot(project.id).counters.coalesced;
+    const duplicateOverlap = runTrackedIntervalCallbacks();
+    await waitForCondition(
+      () => metadataTestHooks.getWatcherCoordinatorSnapshot(project.id).counters.coalesced > beforeDuplicateCoalesced,
+      'duplicate overlapping refresh did not coalesce onto active live-app slot'
+    );
+
+    releaseAdmission();
+    await Promise.all([firstPoll, duplicateOverlap]);
+    await waitForCondition(() => {
+      const snap = metadataTestHooks.getWatcherCoordinatorSnapshot(project.id);
+      return !snap.running && snap.pendingKinds.length === 0;
+    }, 'coordinator deferred queue did not drain after overlap');
+    assert.equal(queryCount, queriesBeforeAdd + 2, 'overlapping refreshes must run exactly one follow-up Illustrator query');
+    assert.ok((await getProject(project.id)).pendingFiles.some(file => file.path === sharedLink));
+
+    assert.ok(await callIpc('projects:accept-pending', project.id, sharedLink));
+    rows = [...aRows, ...bRows];
+    const queriesBeforeNormalPoll = queryCount;
+    await poll();
+    assert.equal(queryCount, queriesBeforeNormalPoll + 1, 'non-overlapping refresh must not run redundant polls');
+
+    await callIpc('projects:pause', project.id);
+    await callIpc('projects:start-watching', project.id);
+    await poll();
+    const view = await getProject(project.id);
+    assert.deepEqual(sharedOwnerFileNames(view.files), [path.basename(aSource), path.basename(sharedLink)].sort());
+    const workspace = await callIpcRaw('projects:get-asset-workspace', project.id);
+    assert.equal(workspace.files.find(row => row.name === path.basename(sharedLink))?.sourceName, path.basename(aSource));
+    await prepareSharedOwnerPackage({ project });
+    const review = await callIpcRaw('projects:prepare-package-review', project.id);
+    assert.equal(review.files.find(row => row.name === path.basename(sharedLink))?.sourceName, path.basename(aSource));
+  } finally {
+    releaseAdmission();
+    controlledTimers.restore();
+  }
+});
+
+test('Illustrator scheduling: overlapping refresh respects pause, package-scan pause, and delete without running a stale follow-up poll', async () => {
+  for (const lifecycle of ['pause', 'package-scan', 'delete']) {
+    resetTestHomeWorkspace();
+    const dir = path.join(TEST_HOME, 'Desktop', `SchedLifecycle-${lifecycle}`);
+    fs.mkdirSync(dir, { recursive: true });
+    const aSource = path.join(dir, `Sched_${lifecycle}.ai`);
+    const sharedLink = path.join(dir, `Sched_${lifecycle}.png`);
+    fs.writeFileSync(sharedLink, 'synthetic png bytes');
+    writeSyntheticAiFile(aSource, 'lifecycle document');
+
+    let rows = [];
+    let holdNextQuery = false;
+    let queryCount = 0;
+    let markAdmissionEntered;
+    const admissionEntered = new Promise(resolve => { markAdmissionEntered = resolve; });
+    let releaseAdmission;
+    const admissionGate = new Promise(resolve => { releaseAdmission = resolve; });
+    let admissionResultPromise = Promise.resolve();
+
+    setChildProcessHandler(({ kind, command, args }) => {
+      if (isIllustratorPgrepCheck({ kind, command, args })) return { stdout: '654\n' };
+      if (isOsascriptInvocation({ kind, command, args }, 'crate-ai-active-session.applescript')) {
+        queryCount += 1;
+        const buildOutput = snapshotRows => {
+          const docs = snapshotRows.filter(row => row.startsWith('DOC\t')).length;
+          const links = snapshotRows.filter(row => row.startsWith('LINK\t')).length;
+          return { stdout: [...(docs ? [] : ['STATUS\tno-documents']), ...snapshotRows, `COMPLETE\t${docs}\t${links}`].join('\n') + '\n' };
+        };
+        if (holdNextQuery) {
+          holdNextQuery = false;
+          const capturedRows = [...rows];
+          markAdmissionEntered();
+          admissionResultPromise = admissionGate.then(() => buildOutput(capturedRows));
+          return admissionResultPromise;
+        }
+        return buildOutput(rows);
+      }
+      return { stdout: '' };
+    });
+
+    const controlledTimers = controlSpontaneousWatcherTimersForTest();
+    try {
+      const project = await createProject(`SchedLifecycle ${lifecycle}`);
+      const queriesBeforeAdd = queryCount;
+      holdNextQuery = true;
+      manualDialogFor([aSource]);
+      await callIpc('projects:add-files', project.id);
+      await admissionEntered;
+      assert.equal(queryCount, queriesBeforeAdd + 1, `${lifecycle}: admission query started`);
+
+      rows = [
+        `DOC\t${aSource}\t${path.basename(aSource)}\tfalse\ttrue`,
+        `LINK\t${aSource}\t${path.basename(aSource)}\t${sharedLink}\tfalse\ttrue`,
+      ];
+      let refreshSettled = false;
+      const overlappingRefresh = runTrackedIntervalCallbacks().finally(() => { refreshSettled = true; });
+      await waitForCondition(
+        () => refreshSettled || metadataTestHooks.getWatcherCoordinatorSnapshot(project.id).runningKind === 'live-app',
+        `${lifecycle}: overlapping refresh neither entered live-app coordinator slot nor settled`
+      );
+      assert.equal(refreshSettled, false, `${lifecycle}: overlapping refresh must wait on the in-flight admission poll`);
+      assert.equal(metadataTestHooks.getWatcherCoordinatorSnapshot(project.id).runningKind, 'live-app');
+
+      if (lifecycle === 'pause') {
+        await callIpc('projects:pause', project.id);
+        await overlappingRefresh;
+        releaseAdmission();
+        await admissionResultPromise;
+        await metadataTestHooks.waitForWatcherIdle(project.id);
+        assert.equal(queryCount, queriesBeforeAdd + 1, 'pause must prevent a follow-up Illustrator query');
+        assert.equal(metadataTestHooks.getWatcherCoordinatorSnapshot(project.id).running, false);
+        assert.equal(metadataTestHooks.getWatcherCoordinatorSnapshot(project.id).cancelled, true);
+      } else if (lifecycle === 'package-scan') {
+        let drainSettled = false;
+        const drainPromise = metadataTestHooks.pauseWatcherCoordinatorForPackage(project.id).finally(() => { drainSettled = true; });
+        await waitForCondition(
+          () => metadataTestHooks.getWatcherCoordinatorSnapshot(project.id).packageScanActive === true,
+          'package-scan pause did not activate coordinator packageScanActive'
+        );
+        assert.equal(drainSettled, false, 'package-scan drain must wait while overlapping live-app waiter is active');
+        releaseAdmission();
+        const drained = await drainPromise;
+        await overlappingRefresh;
+        assert.equal(drained, true, 'package-scan pause must drain the overlapping live-app waiter cleanly');
+        assert.equal(queryCount, queriesBeforeAdd + 1, 'package-scan pause must prevent a follow-up Illustrator query');
+        metadataTestHooks.resumeWatcherCoordinatorAfterPackage(project.id);
+        await runTrackedIntervalCallbacks();
+        await metadataTestHooks.waitForWatcherIdle(project.id);
+        assert.equal(queryCount, queriesBeforeAdd + 2, 'resumed watcher runs one normal refresh');
+      } else {
+        await callIpc('projects:delete', project.id);
+        await overlappingRefresh;
+        releaseAdmission();
+        await admissionResultPromise;
+        await metadataTestHooks.waitForWatcherIdle(project.id);
+        assert.equal(queryCount, queriesBeforeAdd + 1, 'delete must prevent a follow-up Illustrator query');
+      }
+    } finally {
+      releaseAdmission();
+      controlledTimers.restore();
+    }
+  }
+});
+
 // A shared asset first captured through Photoshop (row source 'psd-linked')
 // that an accepted Illustrator document also places. A second Illustrator
 // document opened from an earlier Crate package folder (so never captured)

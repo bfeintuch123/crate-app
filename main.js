@@ -12785,6 +12785,33 @@ const SAFE_FIGMA_ASSET_FORMATS = new Set([
 const psPollers = new Map();          // projectId -> setInterval id
 const psPollerStarting = new Set();   // guard: projectIds with initial poll in progress
 const psInProgress = new Set();       // projectIds currently mid-poll
+const psInProgressEntries = new Map(); // projectId -> { activationToken, wait(), settle() }
+function createPsInProgressEntry(activationToken) {
+  let settled = false;
+  let resolveWait;
+  const waitPromise = new Promise(resolve => { resolveWait = resolve; });
+  return {
+    activationToken,
+    wait: () => waitPromise,
+    settle() {
+      if (settled) return;
+      settled = true;
+      resolveWait();
+    },
+  };
+}
+function clearPsInProgressEntry(projectId, expectedEntry = null) {
+  const current = psInProgressEntries.get(projectId);
+  if (expectedEntry && current !== expectedEntry) return;
+  if (current) {
+    psInProgressEntries.delete(projectId);
+    current.settle();
+  }
+}
+function clearAllPsInProgressEntries() {
+  for (const entry of psInProgressEntries.values()) entry.settle();
+  psInProgressEntries.clear();
+}
 const liveAppDiagnosticLogTimestamps = new Map();
 const LIVE_APP_REFRESH_INTERVAL_MS = 10000; // 10 seconds; avoid sustained main-process polling pressure
 const LIVE_APP_INITIAL_REFRESH_DELAY_MS = 500;
@@ -16355,6 +16382,8 @@ async function pollPsForProjectCore(projectId, activationToken = null, watcherGe
   }
 
   psInProgress.add(projectId);
+  const inProgressEntry = createPsInProgressEntry(activationToken);
+  psInProgressEntries.set(projectId, inProgressEntry);
   logLiveAppDiagnostic(projectId, 'poll-fired', `live app evidence refresh fired for project ${projectId}`);
   let refreshOperation = null;
   const previousContinuationSnapshot = illustratorContinuationSnapshots.get(projectId);
@@ -16676,14 +16705,31 @@ async function pollPsForProjectCore(projectId, activationToken = null, watcherGe
   } finally {
     refreshOperation?.close();
     if (!continuationObserved && previousContinuationSnapshot) clearIllustratorContinuationSnapshot(projectId, activationToken, previousContinuationSnapshot);
-    if (activationToken === null || watchingActivationTokens.get(projectId) === activationToken) psInProgress.delete(projectId);
+    if (activationToken === null || watchingActivationTokens.get(projectId) === activationToken) {
+      if (!psInProgressEntries.has(projectId) || psInProgressEntries.get(projectId) === inProgressEntry) {
+        psInProgress.delete(projectId);
+      }
+    }
+    clearPsInProgressEntry(projectId, inProgressEntry);
+    inProgressEntry.settle();
   }
 }
 
 async function pollPsForProject(projectId, activationToken = null) {
-  return runBackgroundWatcherOperation(projectId, 'live-app', (watcherGeneration) => (
-    pollPsForProjectCore(projectId, activationToken, watcherGeneration)
-  ));
+  return runBackgroundWatcherOperation(projectId, 'live-app', async (watcherGeneration) => {
+    const activeEntry = psInProgressEntries.get(projectId);
+    if (activeEntry) {
+      await activeEntry.wait();
+      if (
+        !isActiveWatchingProject(projectId, activationToken) ||
+        (watcherGeneration !== null && !getWatcherCoordinator(projectId).isCurrent(projectId, watcherGeneration)) ||
+        psInProgress.has(projectId)
+      ) {
+        return;
+      }
+    }
+    return pollPsForProjectCore(projectId, activationToken, watcherGeneration);
+  });
 }
 
 /**
@@ -16726,6 +16772,7 @@ function stopPsPolling(projectId) {
   }
   psPollerStarting.delete(projectId);
   psInProgress.delete(projectId);
+  clearPsInProgressEntry(projectId);
   for (const key of [...liveAppDiagnosticLogTimestamps.keys()]) {
     if (key.startsWith(`${projectId}:`)) liveAppDiagnosticLogTimestamps.delete(key);
   }
@@ -29463,6 +29510,7 @@ registerTrustedIpcHandler('projects:delete-all', () => {
   psPollers.clear();
   psPollerStarting.clear();
   psInProgress.clear();
+  clearAllPsInProgressEntries();
   liveAppDiagnosticLogTimestamps.clear();
   // Clean up lastUsed pollers (v2.3.3)
   for (const [, intervalId] of lastUsedPollers) {
@@ -30004,6 +30052,7 @@ app.on('before-quit', () => {
   psPollers.clear();
   psPollerStarting.clear();
   psInProgress.clear();
+  clearAllPsInProgressEntries();
   liveAppDiagnosticLogTimestamps.clear();
   // Clean up lastUsed pollers (v2.3.3)
   for (const [, intervalId] of lastUsedPollers) {
