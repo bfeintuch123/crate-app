@@ -689,11 +689,12 @@ test('an unusable window size falls back to the default window', () => {
 // Two windows of bytes 0x80-0xff: never valid UTF-8, never an s, S or /, so each
 // window makes exactly two pair searches (s/ then S/) and both find nothing.
 const BOUNDARY_WINDOW = 1000000;
-function windowPairBuffer() {
-  const buffer = seededBytes(2 * BOUNDARY_WINDOW, 0x5eed0007);
+function highByteWindows(count) {
+  const buffer = seededBytes(count * BOUNDARY_WINDOW, 0x5eed0007);
   for (let i = 0; i < buffer.length; i++) buffer[i] |= 0x80;
   return buffer;
 }
+const windowPairBuffer = () => highByteWindows(2);
 // Every timed search appears to take exactly `msPerSearch` (the clock moves on
 // the second of its two reads), so one window costs exactly 2 * msPerSearch.
 function clockPerSearch(msPerSearch) {
@@ -721,4 +722,43 @@ test('a debt of exactly 4 ms is kept and anything above it falls back', () => {
   assert.ok(scanText(buffer, { windowBytes: BOUNDARY_WINDOW, now: clockPerSearch(2.2505) }) === whole);
   // The headroom is the 4 ms default: a 3.999 ms headroom trips at exactly 4 ms.
   assert.ok(scanText(buffer, { windowBytes: BOUNDARY_WINDOW, scanTimeHeadroomMs: 3.999, now: clockPerSearch(2.25) }) === whole);
+});
+
+// Search time across several windows. Each window of `highByteWindows` makes
+// two searches and reads the clock four times. Window i's searches together
+// appear to take `windowMs[i]` (0 past the list), and every window's allowance
+// is exactly 0.5 ms. The result says how the scan ended and how many windows it
+// searched, which is where it fell back. All values are exact in binary.
+function scanWindows(windowMs, count = 5) {
+  const buffer = highByteWindows(count);
+  let time = 0, reads = 0;
+  const now = () => { const read = reads++; if (read % 2) time += (windowMs[Math.floor(read / 4)] || 0) / 2; return time; };
+  const text = scanText(buffer, { windowBytes: BOUNDARY_WINDOW, now });
+  assert.ok(reads % 4 === 0, `${reads} clock reads`);
+  const ended = text === '' ? 'kept' : text === buffer.toString('utf8') ? 'whole' : 'other';
+  return `${ended} after ${reads / 4} windows`;
+}
+
+test('the debt carries from one window to the next', () => {
+  // Each window leaves 2 ms: 2, then exactly 4 (kept), then 6 at the third boundary.
+  assert.equal(scanWindows([2.5, 2.5, 2.5, 2.5, 2.5]), 'whole after 3 windows');
+});
+
+test('a cheaper window repays exactly its allowance, not the whole debt', () => {
+  // 4 ms of debt, repaid 0.5 ms by a window without search time, leaves 3.5 ms:
+  // a later 1 ms window brings it back to exactly 4 ms, which is kept ...
+  assert.equal(scanWindows([4.5, 0, 1, 0, 0]), 'kept after 5 windows');
+  // ... and a 1.25 ms window takes it to 4.25 ms, which falls back there.
+  assert.equal(scanWindows([4.5, 0, 1.25, 0, 0]), 'whole after 3 windows');
+});
+
+test('each window counts only its own search time', () => {
+  // 3 ms in the first window only: the debt goes 2.5, 2, 1.5, 1 and the scan finishes.
+  assert.equal(scanWindows([3, 0, 0, 0, 0]), 'kept after 5 windows');
+});
+
+test('the debt does not go below zero', () => {
+  // Three windows without search time leave no debt to draw on: 4.75 ms in the
+  // fourth leaves 4.25 ms, past the headroom.
+  assert.equal(scanWindows([0, 0, 0, 4.75, 0]), 'whole after 4 windows');
 });
