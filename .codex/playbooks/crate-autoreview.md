@@ -37,6 +37,8 @@ Do not apply fixes automatically. Use fix-recommendation mode to prepare specifi
 ## Major-PR Exact-Head Correction Loop
 Use this loop only when the Crate Fix Review Stack or an explicit workflow routes a major PR through corrective review. It supplements the existing autoreview modes; it does not change the review-only default or replace any stack playbook.
 
+`AGENTS.md` (`## Major PR Routing`) is the authoritative source for major-PR review, base-merge preservation, severity triage, delta review, escalation triggers, and the two-round follow-up cap. Follow `AGENTS.md` whenever this summary and `AGENTS.md` differ.
+
 Major surfaces are: watcher/admission; filesystem/path handling; provenance/project isolation; parsers/archive handling; packaging/quota; IPC; async/concurrency/cancellation/deadlines/stale-result handling; privacy/security; large-list state/performance; and signing/release.
 
 The required state machine is:
@@ -46,19 +48,18 @@ UNBOUND
   -> BIND exact PR base/head, changed-file boundary, and protected checks
   -> CLASSIFY major surface and risk
   -> RUN protected CI on that exact head
-  -> REVIEW with a fresh independent read-only Luna/high reviewer
-  -> [highest-risk security/performance/state-integrity?]
-       -> REVIEW with a second distinct independent read-only reviewer
+  -> TWO FRESH DISTINCT INDEPENDENT READ-ONLY FULL REVIEWS of the same frozen candidate head
   -> CLEAN PASS -> STOP before ready-for-review or merge
   -> FINDING / FAILED CHECK
-       -> WRITER FOLLOW-UP (normal commit, no history rewrite)
-       -> INVALIDATE all earlier CI/review evidence
+       -> SEVERITY TRIAGE (reviewer classifies; only blockers modify the PR head)
+       -> WRITER FOLLOW-UP ROUND (normal commits, no history rewrite)
+       -> INVALIDATE exact-head CI; apply AGENTS.md base-merge, delta-review, or full-review rule
        -> BIND the new exact head and repeat
 ```
 
-For a major PR, both protected exact-head CI and the required independent review(s) must be clean before the loop can report PASS. A failed check or actionable review finding pauses the loop and returns the issue to the sole repository writer with the exact evidence, affected scope, and requested validation. The reviewer remains read-only; the writer's follow-up is a separate authorized implementation step. A new commit always restarts the exact-head gates, even when the change appears unrelated to the prior finding.
+For a major PR, both protected exact-head CI on the current head and the required independent review(s) under `AGENTS.md` (`## Major PR Routing`) must be clean before the loop can report PASS. A failed check or blocking review finding pauses the loop and returns the issue to the sole repository writer with the exact evidence, affected scope, and requested validation; non-blocking findings are recorded without modifying the PR head. The reviewer remains read-only; the writer's follow-up is a separate authorized implementation step. Any head change always invalidates exact-head CI; review evidence follows the `AGENTS.md` base-merge, delta-review (including two delta reviews for security, privacy, or data-loss blockers), and full-re-review rules.
 
-Track the correction-cycle count explicitly. After three writer follow-up cycles, or if the same blocking issue persists, terminate the loop and escalate to Bryant with the unresolved evidence and a proposed decision. Infrastructure or identity mismatches are not waivers: stop and rebind or escalate. Never continue without a fresh exact-head gate, waive the second reviewer for a highest-risk change, or lower the review standard to make the loop pass.
+Track the follow-up round count explicitly. After two writer follow-up rounds, or if the same blocker persists, terminate the loop and escalate to Bryant with the unresolved evidence and a proposed decision. Infrastructure or identity mismatches are not waivers: stop and rebind or escalate. Never waive a required gate, silently lower the standard, merge unresolved blockers, or continue indefinitely.
 
 Docs/copy and exact version-only PRs may use the lighter existing review path unless their content affects safety or release integrity. Do not mark a PR ready or merge from this loop; those are separate Bryant-authorized gates.
 

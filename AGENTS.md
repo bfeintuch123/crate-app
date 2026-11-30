@@ -31,10 +31,13 @@ Never use `main` as the PR base for Crate release work unless Bryant explicitly 
 
 ## Major PR Routing
 - A major PR changes a major surface: watcher/admission; filesystem/path handling; provenance/project isolation; parsers/archive handling; packaging/quota; IPC; async/concurrency/cancellation/deadlines/stale-result handling; privacy/security; large-list state/performance; or signing/release.
-- Before ready-for-review or merge, a major PR requires protected CI that passed on the exact current head and two fresh, distinct, independent read-only reviews of that exact head (see Work Ownership and Review); preserve reviewer independence and report the models actually used.
-- Keep exactly one repository writer. A review finding returns to that writer for a normal follow-up commit; never rewrite history. Any head change invalidates earlier exact-head CI and review evidence, so repeat the required gates on the new head until a clean PASS.
-- The correction loop is bounded: after three writer follow-up cycles, or when the same blocking issue persists, stop and escalate to Bryant. Do not waive a required gate, silently lower the standard, or continue indefinitely.
-- Stop before marking a PR ready or merging; Bryant separately authorizes those gates. Docs/copy changes and exact version-only PRs use the lighter existing path unless their content affects safety or release integrity.
+- Before ready-for-review or merge, a major PR requires protected CI that passed on the exact current head and two fresh, distinct, independent read-only full reviews, both of the same frozen candidate head: the full SHA bound in the review packet (see Work Ownership and Review). Preserve reviewer independence and report the models actually used.
+- Any head change invalidates exact-head CI. It also invalidates review evidence unless every commit after the last reviewed head falls under the base-merge or delta-review rule below; any other change requires two fresh full reviews of the new head. Record each head in the PR: SHA, which rule applied, the command evidence, the CI run, and the review record.
+- Base merges: merge `v2.4.x` only when needed for mergeability, a required check, or a fix the PR depends on, always as a merge commit. Earlier reviews stay valid with CI alone when the merge is clean (`git show --remerge-diff <merge>` is empty) and the incoming base commits touch no file the PR changes and no helper, IPC channel, schema, or invariant its changes rely on. A conflict resolution, a manual edit in the merge, or any such overlap requires one delta review of the resolution and of the incoming base changes against the PR diff. Treat uncertain overlap as overlap.
+- Keep exactly one repository writer. The reviewer assigns severity; the writer may not downgrade it, and disputes go to Bryant. Blockers (correctness, data loss, security, privacy, project isolation, release integrity, a broken user workflow, or a failed required gate) return to that writer, batched into one follow-up round of normal commits; never rewrite history. Non-blocking findings do not change the head: list them in the PR and file them as GitHub Issues when that action is authorized.
+- Delta review: once both full reviews exist on the same head, a round that only resolves recorded blockers requires protected CI on the new head and one fresh, independent, read-only delta review instead of two full reviews (blockers classed security, privacy, or data loss require two fresh, distinct, independent, read-only delta reviews). Its packet is the original packet, all prior review reports, the last reviewed SHA, the new SHA, and the complete diff between them, with the full tree at the new head readable. The delta reviewer confirms each blocker is resolved, every hunk maps to a recorded finding, and callers and invariants of the changed code still hold, then returns PASS, new blockers, or a demand for full review. A base merge and a fix round on the same new head may share one delta review (or two when the fix round includes security, privacy, or data-loss blockers). Two fresh full reviews are required when the round changes non-test files outside the reviewed diff, touches a major surface the full reviews did not cover, changes an IPC contract, persisted format, or architecture, or when a delta reviewer demands it.
+- The correction loop is bounded: after two follow-up rounds, or when the same blocker persists, stop and escalate to Bryant to re-scope or split, authorize one targeted extra round, or require full re-review. Only Bryant may reclassify a blocker or accept its risk, on the PR record. Do not waive a required gate, silently lower the standard, merge unresolved blockers, or continue indefinitely.
+- Stop before marking a PR ready or merging; Bryant separately authorizes those gates. Docs/copy changes and exact version-only PRs use the lighter existing path unless their content affects safety or release integrity. Where a playbook restates an earlier correction loop, this section governs.
 
 ## Coding Threads and Environments
 
@@ -172,8 +175,9 @@ Crate and the minimum approved Finder surface; exclude customer or tester work,
 private filenames or paths, Figma links, credentials, notifications, unrelated
 apps, and desktop content. Disable audio unless it is the behavior under test.
 Bind evidence to the current PR head and refresh affected functional or
-appearance checks after relevant changes. Exact-head CI and independent-review
-requirements remain unchanged.
+appearance checks after relevant changes. Exact-head CI and the Major PR Routing
+review requirements still apply; a preserved review never preserves functional or
+appearance evidence.
 
 When media is collected, use the approved Crate Ops visual-evidence workflow
 for capture, validation, receipt handling, and publication. Do not create a
