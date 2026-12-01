@@ -4915,8 +4915,15 @@ test('tester beta keeps verified website distribution without public-stable gove
   assert.doesNotMatch(commonGovernance, /pulls\/<release-pr-number>\/reviews/iu);
   assert.match(releaseGate, /Never report tester-beta evidence as satisfying public stable/iu);
   assert.match(releaseGate, /account-gated download backend.*public launch/iu);
+  assert.match(testerFlow, /Gate 1 \(Kickoff\)/u);
+  assert.match(testerFlow, /Gate 2 \(Go Live\)/u);
+  assert.match(testerFlow, /never from an unpushed local commit/iu);
+  assert.match(testerFlow, /tree\(M\) == tree\(PR head\)/u);
+  assert.match(testerFlow, /never be merged or deployed until step 8 completes/iu);
   assert.match(betaOrdering, /No tester-beta site deploy until the published prerelease is immutable/iu);
-  assert.match(betaOrdering, /No tester-beta build, tag, GitHub release, site deploy, or live verification/iu);
+  assert.match(betaOrdering, /No tester-beta build while `v2\.4\.x` is not the default branch.*Bryant Gate 1 approval is absent.*version-only release-prep PR has not passed exact source CI and merged cleanly/iu);
+  assert.match(betaOrdering, /No tester-beta tag, GitHub release, site merge, site deploy, or live verification while .*Bryant Gate 2 approval.*exact source CI workflow has not passed and been bound by live API evidence for both the version-only PR and its protected-branch merge SHA/iu);
+  assert.match(betaOrdering, /No public build until the version-only release-prep PR has merged, required CI passes on its merge commit/iu);
   assert.match(betaOrdering, /version-only release-prep merge SHA/iu);
   assert.doesNotMatch(betaOrdering, /No version or release mutation until/iu);
   assert.doesNotMatch(betaOrdering, /No tester-beta site deploy[^\n]*attested subjects/iu);
