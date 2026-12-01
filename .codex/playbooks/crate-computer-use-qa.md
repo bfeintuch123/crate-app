@@ -297,6 +297,8 @@ Fail:
 ### Jenna-Machine Real-File Installed-App QA
 Use this flow only when Bryant explicitly approves internal QA on Jenna's machine using Jenna-approved real files, the installed Crate app, and already-installed source apps. Do not use this flow as approval to install apps, update apps, grant permissions, inspect unrelated files, or make a release decision. Jenna-machine QA findings feed bug triage and autoreview; they do not build, sign, notarize, tag, release, deploy, update `get-crate.com`, or replace release gates.
 
+For the repeatable 5-minute weekly tester-beta signed-DMG + live-Adobe smoke checklist (including non-destructive profile isolation, automated package checks, and reversible hide-copies relink verification), use `.codex/playbooks/crate-tier2-signed-smoke.md` and `.codex/tools/crate_qa_preflight.py` under the same privacy and original-file safety rules below.
+
 Preflight:
 - Confirm this is Jenna-machine internal validation, not external tester rollout.
 - Confirm the installed DMG-derived Crate app path on Jenna's Mac and visible version/build under test.
