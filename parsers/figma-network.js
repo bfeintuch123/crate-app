@@ -25,32 +25,49 @@ const SAFE_MESSAGES = Object.freeze({
 
 const trackedOperationBySignal = new WeakMap();
 
+// Tracks every request sent with one caller signal, so the caller can tell
+// when the last of them has really settled (a fetch can ignore its abort).
+// The settlement resolves once the caller has finalized AND every request it
+// started has settled.
 function trackFigmaNetworkOperation(signal) {
   if (!signal || typeof signal !== 'object') return Promise.resolve();
   let resolveSettlement;
   const settlement = new Promise(resolve => { resolveSettlement = resolve; });
   trackedOperationBySignal.set(signal, {
-    started: false,
+    pending: 0,
+    finalized: false,
     resolveSettlement,
   });
   return settlement;
+}
+
+function resolveTrackedFigmaNetworkOperationIfDone(signal, tracker) {
+  if (!tracker.finalized || tracker.pending > 0) return;
+  tracker.resolveSettlement();
+  if (trackedOperationBySignal.get(signal) === tracker) trackedOperationBySignal.delete(signal);
 }
 
 function finalizeFigmaNetworkOperationTracking(signal) {
   const tracker = signal && typeof signal === 'object'
     ? trackedOperationBySignal.get(signal)
     : null;
-  if (!tracker || tracker.started) return;
-  tracker.resolveSettlement();
-  trackedOperationBySignal.delete(signal);
+  if (!tracker) return;
+  tracker.finalized = true;
+  resolveTrackedFigmaNetworkOperationIfDone(signal, tracker);
 }
 
-function settleTrackedFigmaNetworkOperation(signal, tracker) {
-  if (!tracker) return;
-  tracker.resolveSettlement();
-  if (trackedOperationBySignal.get(signal) === tracker) {
-    trackedOperationBySignal.delete(signal);
-  }
+// Registers one request; returns its settle function (a no-op when untracked).
+function beginTrackedFigmaNetworkRequest(signal) {
+  const tracker = signal == null ? null : trackedOperationBySignal.get(signal);
+  if (!tracker) return () => {};
+  tracker.pending += 1;
+  let done = false;
+  return () => {
+    if (done) return;
+    done = true;
+    tracker.pending -= 1;
+    resolveTrackedFigmaNetworkOperationIfDone(signal, tracker);
+  };
 }
 
 const SIZE_BUCKETS = Object.freeze([
@@ -313,8 +330,7 @@ async function fetchBufferWithLimits({
     else signal.addEventListener('abort', abortFromCaller, { once: true });
   }
 
-  const operationTracker = signal == null ? null : trackedOperationBySignal.get(signal);
-  if (operationTracker) operationTracker.started = true;
+  const settleTrackedRequest = beginTrackedFigmaNetworkRequest(signal);
 
   const operation = (async () => {
     let currentUrl = assertHttpsUrl(url);
@@ -362,12 +378,7 @@ async function fetchBufferWithLimits({
       return { response, buffer };
     }
   })();
-  if (operationTracker) {
-    operation.then(
-      () => settleTrackedFigmaNetworkOperation(signal, operationTracker),
-      () => settleTrackedFigmaNetworkOperation(signal, operationTracker)
-    );
-  }
+  operation.then(settleTrackedRequest, settleTrackedRequest);
 
   const timeout = new Promise((_, reject) => {
     timeoutId = setTimeout(() => {
@@ -470,16 +481,33 @@ async function fetchStreamWithLimits({
     return Promise.race([promise, timeout, abortRace]).finally(() => clearTimeout(timer));
   };
 
+  // A caller tracking its signal learns when this request has really
+  // settled: the fetch itself (which may ignore the abort) and this call.
+  const settleTrackedRequest = beginTrackedFigmaNetworkRequest(signal);
+  let fetchSettled = true;
+  let callSettled = false;
+  const settleIfDone = () => { if (fetchSettled && callSettled) settleTrackedRequest(); };
   try {
     if (callerAborted) throw new FigmaNetworkError('timeout');
     if (deadlineAt != null && Date.now() >= deadlineAt) throw new FigmaNetworkError('timeout');
     const currentUrl = assertHttpsUrl(url);
     const firstByteStartedAt = Date.now();
-    const response = await withTimer(fetchImpl(currentUrl, {
-      headers,
-      redirect: 'manual',
-      signal: controller.signal,
-    }), firstByteTimeoutMs);
+    fetchSettled = false;
+    let fetchPromise;
+    try {
+      fetchPromise = Promise.resolve(fetchImpl(currentUrl, {
+        headers,
+        redirect: 'manual',
+        signal: controller.signal,
+      }));
+    } catch (error) {
+      fetchPromise = Promise.reject(error);
+    }
+    fetchPromise.then(
+      () => { fetchSettled = true; settleIfDone(); },
+      () => { fetchSettled = true; settleIfDone(); }
+    );
+    const response = await withTimer(fetchPromise, firstByteTimeoutMs);
     activeResponse = response;
     if (!response || !Number.isInteger(response.status)) throw new FigmaNetworkError('invalid-response');
     if (REDIRECT_STATUSES.has(response.status)) {
@@ -567,6 +595,8 @@ async function fetchStreamWithLimits({
     throw new FigmaNetworkError('request-failed');
   } finally {
     if (signal != null) signal.removeEventListener('abort', onCallerAbort);
+    callSettled = true;
+    settleIfDone();
   }
 }
 

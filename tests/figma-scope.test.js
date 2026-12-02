@@ -184,8 +184,28 @@ class StubFigmaParser extends FigmaParser {
 
 class FilteredScopeFigmaParser extends StubFigmaParser {
   async _fetchAPI(endpoint) {
-    this.requestedEndpoints = [...(this.requestedEndpoints || []), endpoint];
     const parsed = new URL(endpoint, 'https://figma.example');
+    // depth=1 lists the pages without their children, as Figma does.
+    if (parsed.pathname === `/files/${FILE_KEY}` && parsed.searchParams.get('depth') === '1') {
+      this.requestedEndpoints = [...(this.requestedEndpoints || []), endpoint];
+      return {
+        version: '42',
+        lastModified: '2026-12-01T10:00:00Z',
+        document: {
+          id: '0:0',
+          type: 'DOCUMENT',
+          name: 'Filtered fixture',
+          children: [
+            { id: '1:1', type: 'CANVAS', name: 'Page One' },
+            { id: '1:2', type: 'CANVAS', name: 'Page Two' },
+          ],
+        },
+      };
+    }
+    if (!(parsed.pathname === `/files/${FILE_KEY}` && parsed.searchParams.has('ids'))) {
+      return super._fetchAPI(endpoint);
+    }
+    this.requestedEndpoints = [...(this.requestedEndpoints || []), endpoint];
     if (parsed.pathname === `/files/${FILE_KEY}` && parsed.searchParams.has('ids')) {
       const requestedId = parsed.searchParams.get('ids');
       const selectedLayer = {
@@ -364,7 +384,8 @@ test('tracked-link preflight verifies file access and locks Current Page without
     lockedPageName: 'Page One',
     statusReason: null,
   });
-  assert.deepEqual(parser.requestedEndpoints, [`/files/${FILE_KEY}?ids=1%3A1`]);
+  // PR-5: a page link is checked against the page list alone (?depth=1).
+  assert.deepEqual(parser.requestedEndpoints, [`/files/${FILE_KEY}?depth=1`]);
 });
 
 test('tracked-link preflight resolves a selected node to its enclosing page', async () => {
@@ -378,10 +399,11 @@ test('tracked-link preflight resolves a selected node to its enclosing page', as
   assert.equal(result.valid, true);
   assert.equal(result.scope.lockedPageId, '1:1');
   assert.equal(result.scope.lockedPageName, 'Page One');
-  assert.deepEqual(parser.requestedEndpoints, [`/files/${FILE_KEY}?ids=2%3A1`]);
+  // PR-5: the page list first, then a streamed read of the node.
+  assert.deepEqual(parser.requestedEndpoints, [`/files/${FILE_KEY}?depth=1`, `/files/${FILE_KEY}?ids=2%3A1`]);
 });
 
-test('tracked-link preflight resolves a page from the filtered ids response without depth truncation', async () => {
+test('tracked-link preflight resolves a page id from the page list without reading the page', async () => {
   const parser = new FilteredScopeFigmaParser();
   const result = await parser.validateTrackedFileScope(FILE_KEY, {
     scopeMode: 'current-page',
@@ -393,7 +415,8 @@ test('tracked-link preflight resolves a page from the filtered ids response with
   assert.equal(result.scope.lockStatus, 'locked');
   assert.equal(result.scope.lockedPageId, '1:1');
   assert.equal(result.scope.lockedPageName, 'Page One');
-  assert.deepEqual(parser.requestedEndpoints, [`/files/${FILE_KEY}?ids=1%3A1`]);
+  assert.deepEqual(parser.requestedEndpoints, [`/files/${FILE_KEY}?depth=1`]);
+  assert.deepEqual(result.changeToken, { source: 'depth1', version: '42', touchedAt: '2026-12-01T10:00:00Z' });
 });
 
 test('tracked-link preflight resolves a nested layer through its returned ancestor chain', async () => {
@@ -408,7 +431,7 @@ test('tracked-link preflight resolves a nested layer through its returned ancest
   assert.equal(result.scope.lockStatus, 'locked');
   assert.equal(result.scope.lockedPageId, '1:1');
   assert.equal(result.scope.lockedPageName, 'Page One');
-  assert.deepEqual(parser.requestedEndpoints, [`/files/${FILE_KEY}?ids=4%3A1`]);
+  assert.deepEqual(parser.requestedEndpoints, [`/files/${FILE_KEY}?depth=1`, `/files/${FILE_KEY}?ids=4%3A1`]);
 });
 
 test('tracked-link preflight still rejects a missing node in a filtered ids response', async () => {
@@ -422,7 +445,7 @@ test('tracked-link preflight still rejects a missing node in a filtered ids resp
   assert.equal(result.valid, false);
   assert.equal(result.reason, 'figma-current-page-requested-node-not-found');
   assert.equal(result.scope.lockStatus, 'unresolved');
-  assert.deepEqual(parser.requestedEndpoints, [`/files/${FILE_KEY}?ids=9%3A9`]);
+  assert.deepEqual(parser.requestedEndpoints, [`/files/${FILE_KEY}?depth=1`, `/files/${FILE_KEY}?ids=9%3A9`]);
 });
 
 test('tracked-link preflight reports an unresolved requested page without fetching assets', async () => {

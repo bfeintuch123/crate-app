@@ -6,7 +6,9 @@ try {
 
 // ===== Constants =====
 const MAX_PROJECTS = 7;
-const PROJECT_CREATION_REQUEST_TIMEOUT_MS = 30000;
+// Above main's whole Figma link check (45 s; a nested layer's streamed read
+// may wait 30 s for Figma's first byte) plus starting the watch session.
+const PROJECT_CREATION_REQUEST_TIMEOUT_MS = 90000;
 const ADD_FILES_RENDER_RECONCILE_TIMEOUT_MS = 12000;
 const PRESENTATION_FILE_EXTS = new Set(['.ppt', '.pptx', '.key']);
 const PRIMARY_WORKING_FILE_EXTS = new Set([
@@ -39,6 +41,8 @@ let state = {
   figmaSectionExpanded: false,
   figmaScanInFlight: false,
   figmaScanStartedAt: null,
+  // projectId -> latest figma:scan-progress payload (counts and times only).
+  figmaScanProgress: {},
   lastFigmaWarning: null,
   editFigmaProjectId: null,
   assetWorkspace: null,
@@ -194,6 +198,30 @@ const FIGMA_SCAN_STATUS_BADGES = Object.freeze({
   pending: { label: 'Not scanned', className: 'protected figma-scan-pending', title: 'Crate has not read this Figma file yet' },
   waiting: { label: 'Changed', className: 'protected figma-scan-waiting', title: 'This Figma file changed. Crate reads it again soon, or use Scan Now.' },
 });
+// Row text for a figma:scan-progress payload (plan PR-5.5).  The payload has
+// counts and times only; a wait that has passed shows nothing.
+function getFigmaScanProgressText(progress, now = Date.now()) {
+  if (!progress || typeof progress !== 'object') return '';
+  const formatCount = value => Number(value).toLocaleString();
+  switch (progress.phase) {
+    case 'reading':
+      return 'Reading Figma file\u2026';
+    case 'importing': {
+      const total = Number.isSafeInteger(progress.total) && progress.total > 0 ? progress.total : null;
+      if (!total) return 'Importing Figma assets\u2026';
+      const current = Number.isSafeInteger(progress.current) && progress.current >= 0 ? progress.current : 0;
+      return `Importing ${formatCount(Math.min(total, current + 1))} of ${formatCount(total)}`;
+    }
+    case 'waiting': {
+      if (!Number.isSafeInteger(progress.retryAt) || progress.retryAt <= now) return '';
+      const time = new Date(progress.retryAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+      return `Waiting for Figma until ${time}`;
+    }
+    default:
+      return '';
+  }
+}
+
 const FIGMA_SCOPE_FAILURE_STATUS_REASONS = new Set([
   'figma-current-page-no-page-or-node-param',
   'figma-current-page-requested-page-not-found',
@@ -233,6 +261,8 @@ function getFigmaLinkErrorMessage(error) {
       return 'Use the exact Figma page or selected layer link, or replace the Figma link, then try again.';
     case 'figma_verification_failed':
       return 'Crate could not verify that Figma link. Check your connection and try again.';
+    case 'figma_slow_response':
+      return 'Figma is slow to answer for this file. Try again in a moment.';
     default:
       return '';
   }
@@ -1092,6 +1122,9 @@ function setProjectCreationStatus(message) {
   status.textContent = message || '';
 }
 
+// True while the current create request includes a Figma link to check.
+let projectCreationChecksFigmaLink = false;
+
 function setProjectCreationPhase(phase) {
   projectCreationPhase = phase;
   const locked = isProjectCreationLocked();
@@ -1103,10 +1136,16 @@ function setProjectCreationPhase(phase) {
     createButton.disabled = locked || atCap;
     // While recovery is checking saved projects, Start Watching stays disabled
     // under its own label; the recovery button carries the busy state.
+    // While a create with a Figma link waits on the link check, the button
+    // keeps its active look with a spinner (plan PR-5.4).
+    const checkingFigmaLink = phase === 'creating' && projectCreationChecksFigmaLink;
     createButton.textContent = phase === 'creating'
-      ? 'Starting\u2026'
+      ? (checkingFigmaLink ? 'Checking Figma link\u2026' : 'Starting\u2026')
       : (phase === 'unresolved' ? 'Restart Crate to continue' : '\u25B6 Start Watching');
     createButton.setAttribute('aria-busy', phase === 'creating' ? 'true' : 'false');
+    if (createButton.classList && typeof createButton.classList.toggle === 'function') {
+      createButton.classList.toggle('is-figma-checking', checkingFigmaLink);
+    }
   }
   if (phase === 'creating' || phase === 'unresolved') projectCreationRecoveryFocusPending = false;
 
@@ -1389,6 +1428,7 @@ async function createProject() {
   const creationAttempt = ++projectCreationAttemptId;
   const creationAccountEpoch = accountWorkspaceEpoch;
   projectListReadEpoch += 1;
+  projectCreationChecksFigmaLink = !!figmaUrl;
   setProjectCreationPhase('creating');
   let createRequestTimer = null;
 
@@ -3614,6 +3654,15 @@ function createAssetFileRow(
     category.className = 'nested-asset-origin';
     category.textContent = file.assetOrigin === 'existing' ? 'Existing' : 'Added';
     origin.insertBefore(category, origin.children[0] || null);
+  }
+  if (file && file.virtualFigmaSource === true && project && project.id) {
+    // Live Figma scan progress for this project's Figma row, kept current
+    // in place by updateFigmaScanProgressRows.
+    const progressLine = document.createElement('div');
+    progressLine.className = 'figma-scan-progress';
+    progressLine.setAttribute('data-project-id', project.id);
+    progressLine.textContent = getFigmaScanProgressText(state.figmaScanProgress[project.id]);
+    copy.appendChild(progressLine);
   }
   row.appendChild(copy);
 
@@ -7164,6 +7213,26 @@ function closeEditFigmaLinkModal() {
   setModalBackgroundState(false);
 }
 
+// The Edit Figma Link Save button while main checks the link: disabled and
+// aria-busy, in the active style with a spinner (plan PR-5.4).
+function setFigmaLinkSaveBusy(button, busy, busyLabel = 'Checking Figma link\u2026') {
+  if (!button) return;
+  if (busy) {
+    if (button.dataset) button.dataset.figmaIdleLabel = button.textContent;
+    button.disabled = true;
+    button.setAttribute('aria-busy', 'true');
+    if (button.classList && typeof button.classList.add === 'function') button.classList.add('is-figma-checking');
+    button.textContent = busyLabel;
+    return;
+  }
+  button.disabled = false;
+  button.setAttribute('aria-busy', 'false');
+  if (button.classList && typeof button.classList.remove === 'function') button.classList.remove('is-figma-checking');
+  const idleLabel = button.dataset && button.dataset.figmaIdleLabel;
+  button.textContent = idleLabel || 'Save';
+  if (button.dataset) delete button.dataset.figmaIdleLabel;
+}
+
 async function persistFigmaLinkEdit(payload, successMessage) {
   const projectId = state.editFigmaProjectId;
   if (!projectId) return false;
@@ -7180,7 +7249,15 @@ async function persistFigmaLinkEdit(payload, successMessage) {
   if (!isCurrentEditModal()) return false;
 
   const errorEl = $('#edit-figma-error');
-  const result = await window.crate.setProjectFigmaLink(projectId, payload);
+  const saveButton = $('#btn-edit-figma-save');
+  if (saveButton && typeof saveButton.getAttribute === 'function' && saveButton.getAttribute('aria-busy') === 'true') return false;
+  setFigmaLinkSaveBusy(saveButton, true, payload && payload.action === 'remove' ? 'Saving\u2026' : 'Checking Figma link\u2026');
+  let result;
+  try {
+    result = await window.crate.setProjectFigmaLink(projectId, payload);
+  } finally {
+    setFigmaLinkSaveBusy(saveButton, false);
+  }
 
   if (!result || !result.success) {
     if (isCurrentEditModal() && errorEl) {
@@ -7458,6 +7535,13 @@ function setupMainProcessListeners() {
     }
   });
 
+  // Figma scan progress (counts only), at most once a second per project.
+  if (typeof window.crate.onFigmaScanProgress === 'function') {
+    window.crate.onFigmaScanProgress((data) => {
+      applyFigmaScanProgress(data);
+    });
+  }
+
   // Figma scan error notification
   window.crate.onFigmaScanError((data) => {
     state.figmaScanStartedAt = null;
@@ -7466,6 +7550,34 @@ function setupMainProcessListeners() {
       timestamp: Date.now(),
     });
   });
+}
+
+// ===== Figma Scan Progress =====
+function applyFigmaScanProgress(data) {
+  if (!data || typeof data.projectId !== 'string' || !data.projectId) return;
+  if (data.phase === 'idle') {
+    delete state.figmaScanProgress[data.projectId];
+  } else if (['reading', 'importing', 'waiting'].includes(data.phase)) {
+    state.figmaScanProgress[data.projectId] = {
+      phase: data.phase,
+      current: Number.isSafeInteger(data.current) ? data.current : null,
+      total: Number.isSafeInteger(data.total) ? data.total : null,
+      retryAt: Number.isSafeInteger(data.retryAt) ? data.retryAt : null,
+    };
+  } else {
+    return;
+  }
+  updateFigmaScanProgressRows(data.projectId);
+}
+
+function updateFigmaScanProgressRows(projectId) {
+  if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return;
+  const text = getFigmaScanProgressText(state.figmaScanProgress[projectId]);
+  for (const line of document.querySelectorAll('.figma-scan-progress')) {
+    if (line && typeof line.getAttribute === 'function' && line.getAttribute('data-project-id') === projectId) {
+      line.textContent = text;
+    }
+  }
 }
 
 // ===== Figma Scan Status =====

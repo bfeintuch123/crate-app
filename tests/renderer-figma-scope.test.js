@@ -673,13 +673,15 @@ test('renderer accepts modern Figma URL shapes that the main process parses', ()
 test('Figma link preflight deadline stays below the renderer project-creation boundary', () => {
   const mainSource = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
   const rendererSource = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'app.js'), 'utf8');
-  const mainMatch = mainSource.match(/const FIGMA_LINK_PREFLIGHT_TIMEOUT_MS = ([\d_]+);/);
+  // PR-5: the whole link check (quick requests plus a nested node's streamed
+  // read, 30 s to its first byte) stays below the creation boundary.
+  const mainMatch = mainSource.match(/const FIGMA_LINK_PREFLIGHT_DEADLINE_MS = ([\d_]+);/);
   const rendererMatch = rendererSource.match(/const PROJECT_CREATION_REQUEST_TIMEOUT_MS = ([\d_]+);/);
   assert.ok(mainMatch);
   assert.ok(rendererMatch);
   const preflightMs = Number(mainMatch[1].replace(/_/g, ''));
   const creationMs = Number(rendererMatch[1].replace(/_/g, ''));
-  assert.ok(preflightMs > 0);
+  assert.ok(preflightMs >= 30_000, 'the check covers the 30 s first-byte limit');
   assert.ok(preflightMs < creationMs);
 });
 
@@ -5922,7 +5924,7 @@ test('never-settling project creation fails closed with restart guidance and ign
 
   const createPromise = renderer.createProject();
   await Promise.resolve();
-  const watchdog = timers.find(timer => timer.delay === 30000);
+  const watchdog = timers.find(timer => timer.delay === 90000);
   assert.ok(watchdog);
   assert.equal(createCalls, 1);
   watchdog.callback();
@@ -7990,7 +7992,7 @@ for (const outcome of ['transport', 'unknown-typed', 'deadline']) test(`recovery
   const f = settledRecoveryFixture(t); const creating = f.start();
   if (outcome === 'transport') f.reject(new Error('transport disappeared'));
   else if (outcome === 'unknown-typed') f.settle({ error: 'unknown_persistence' });
-  else f.fire(30000);
+  else f.fire(90000);
   await creating; f.assertLocked('unresolved'); f.expire(true); f.allow(2);
   f.reads[0].resolve(f.list()); if (outcome === 'deadline') f.persist();
   await recoveryTurn(); f.assertLocked('unresolved'); await f.start(); assert.equal(f.creates(), 1);
@@ -9645,4 +9647,135 @@ test('a warning that mentions Crate is not mistaken for a rate limit', () => {
   assert.equal(renderer.getFigmaFailureCategoryFromWarning('Crate could not read this Figma file.'), null);
   assert.equal(renderer.getFigmaFailureCategoryFromWarning('Figma is temporarily rate limiting this scan.'), 'rate-limited');
   assert.equal(renderer.getFigmaFailureCategoryFromWarning('Figma rate limit reached (429).'), 'rate-limited');
+});
+
+// ---------- PR-5 "Faster linking and loading feedback" ----------
+
+test('PR-5: Start Watching with a Figma link shows an active "Checking Figma link…" state, then restores', async () => {
+  const { document, elements } = createInteractiveRendererDom();
+  const delayedCreate = createDeferred();
+  const renderer = loadRendererHelpers(document, {
+    crate: {
+      createProject: async () => delayedCreate.promise,
+      getProjects: async () => [],
+    },
+  });
+  renderer.setupEventListeners();
+  vm.runInContext('state.figmaSectionExpanded = true', renderer);
+  document.getElementById('input-project-name').value = 'Linked project';
+  document.getElementById('input-figma-url').value = 'https://www.figma.com/design/ABC123/File?node-id=2-1';
+  const button = document.getElementById('btn-create-project');
+
+  const creating = renderer.createProject();
+  await Promise.resolve();
+  assert.equal(button.textContent, 'Checking Figma link…');
+  assert.equal(button.classList.contains('is-figma-checking'), true, 'active style, not the disabled grey');
+  assert.equal(button.getAttribute('aria-busy'), 'true');
+  assert.equal(button.disabled, true, 'still guarded against a second click');
+
+  delayedCreate.resolve({ error: 'figma_slow_response' });
+  await creating;
+  assert.equal(button.classList.contains('is-figma-checking'), false);
+  assert.equal(button.getAttribute('aria-busy'), 'false');
+  assert.equal(button.textContent, '▶ Start Watching');
+  assert.equal(document.getElementById('figma-section-error').textContent, 'Figma is slow to answer for this file. Try again in a moment.');
+});
+
+test('PR-5: Start Watching without a Figma link keeps "Starting…" without the Figma state', async () => {
+  const { document, elements } = createInteractiveRendererDom();
+  const delayedCreate = createDeferred();
+  const renderer = loadRendererHelpers(document, {
+    crate: {
+      createProject: async () => delayedCreate.promise,
+      getProjects: async () => [],
+    },
+  });
+  renderer.setupEventListeners();
+  document.getElementById('input-project-name').value = 'Local project';
+  const creating = renderer.createProject();
+  await Promise.resolve();
+  assert.equal(document.getElementById('btn-create-project').textContent, 'Starting…');
+  assert.equal(document.getElementById('btn-create-project').classList.contains('is-figma-checking'), false);
+  delayedCreate.resolve({ error: 'max_projects_reached' });
+  await creating;
+});
+
+test('PR-5: Edit Figma Link Save is busy while the link is checked, and a slow Figma is explained', async () => {
+  const { document, elements } = createInteractiveRendererDom();
+  const delayedSave = createDeferred();
+  let calls = 0;
+  const project = {
+    id: 'project-busy-save', name: 'Busy Save', status: 'watching', files: [], pendingFiles: [],
+    figmaScopeMode: 'current-page', figmaTrackedFiles: [], figmaSession: { trackedFiles: [] },
+  };
+  const renderer = loadRendererHelpers(document, {
+    crate: {
+      setProjectFigmaLink: async () => { calls += 1; return delayedSave.promise; },
+      getProjects: async () => [],
+    },
+  });
+  renderer.testProject = project;
+  vm.runInContext('state.projects = [testProject]', renderer);
+  const save = document.getElementById('btn-edit-figma-save');
+  save.textContent = 'Save';
+  renderer.openEditFigmaLinkModal(project.id);
+  document.getElementById('edit-figma-url').value = 'https://www.figma.com/design/ABC123/File?node-id=2-1';
+
+  const saving = renderer.saveEditFigmaLinkModal();
+  await Promise.resolve();
+  assert.equal(save.textContent, 'Checking Figma link…');
+  assert.equal(save.getAttribute('aria-busy'), 'true');
+  assert.equal(save.disabled, true);
+  assert.equal(save.classList.contains('is-figma-checking'), true);
+  // A second press while busy sends nothing.
+  await renderer.saveEditFigmaLinkModal();
+  assert.equal(calls, 1);
+
+  delayedSave.resolve({ success: false, error: 'figma_slow_response' });
+  await saving;
+  assert.equal(save.textContent, 'Save');
+  assert.equal(save.getAttribute('aria-busy'), 'false');
+  assert.equal(save.disabled, false);
+  assert.equal(save.classList.contains('is-figma-checking'), false);
+  assert.equal(document.getElementById('edit-figma-error').textContent, 'Figma is slow to answer for this file. Try again in a moment.');
+});
+
+test('PR-5: Figma scan progress row text and in-place updates', () => {
+  const { document } = createInteractiveRendererDom();
+  const renderer = loadRendererHelpers(document, { crate: {} });
+  const now = Date.UTC(2026, 11, 2, 16, 0, 0);
+  assert.equal(renderer.getFigmaScanProgressText({ phase: 'reading' }, now), 'Reading Figma file…');
+  assert.equal(renderer.getFigmaScanProgressText({ phase: 'importing', current: 339, total: 3400 }, now),
+    `Importing ${(340).toLocaleString()} of ${(3400).toLocaleString()}`);
+  assert.equal(renderer.getFigmaScanProgressText({ phase: 'importing', current: 0, total: null }, now), 'Importing Figma assets…');
+  const retryAt = now + 5 * 60 * 1000;
+  const waiting = renderer.getFigmaScanProgressText({ phase: 'waiting', retryAt }, now);
+  assert.equal(waiting, `Waiting for Figma until ${new Date(retryAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`);
+  assert.equal(renderer.getFigmaScanProgressText({ phase: 'waiting', retryAt: now - 1 }, now), '', 'a passed wait shows nothing');
+  assert.equal(renderer.getFigmaScanProgressText({ phase: 'idle' }, now), '');
+
+  const line = createElementStub('div');
+  line.className = 'figma-scan-progress';
+  line.setAttribute('data-project-id', 'project-progress');
+  const otherLine = createElementStub('div');
+  otherLine.setAttribute('data-project-id', 'other-project');
+  otherLine.textContent = 'unchanged';
+  const originalQuery = document.querySelectorAll.bind(document);
+  document.querySelectorAll = selector => (selector === '.figma-scan-progress' ? [line, otherLine] : originalQuery(selector));
+  renderer.applyFigmaScanProgress({ projectId: 'project-progress', phase: 'importing', current: 1, total: 3, retryAt: null, timestamp: now });
+  assert.equal(line.textContent, 'Importing 2 of 3');
+  assert.equal(otherLine.textContent, 'unchanged');
+  renderer.applyFigmaScanProgress({ projectId: 'project-progress', phase: 'idle', current: null, total: null, retryAt: null, timestamp: now });
+  assert.equal(line.textContent, '');
+  assert.equal(vm.runInContext("Object.prototype.hasOwnProperty.call(state.figmaScanProgress, 'project-progress')", renderer), false);
+  renderer.applyFigmaScanProgress({ projectId: 'project-progress', phase: 'unexpected' });
+  assert.equal(line.textContent, '');
+});
+
+test('PR-5: the preload exposes figma:scan-progress and the busy style replaces the disabled grey', () => {
+  const preload = fs.readFileSync(path.join(__dirname, '..', 'preload.js'), 'utf8');
+  assert.match(preload, /onFigmaScanProgress: \(callback\) => \{\s*ipcRenderer\.on\('figma:scan-progress'/);
+  const css = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'styles.css'), 'utf8');
+  assert.match(css, /\.app-btn\.is-figma-checking:disabled,[\s\S]*?background: var\(--black\);[\s\S]*?cursor: progress;/);
+  assert.match(css, /\.app-btn\.is-figma-checking::before,[\s\S]*?animation: figma-check-spin/);
 });
