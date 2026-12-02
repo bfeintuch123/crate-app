@@ -26114,8 +26114,8 @@ registerTrustedIpcHandler('projects:pre-package-scan', async (event, projectId) 
       phaseElapsedMs: 0,
     }, false);
   }
-  const operation = captureProjectOperation(projectId); if (!operation) return null;
-  const operationCurrent = operation.current;
+  let operation = captureProjectOperation(projectId); if (!operation) return null;
+  let operationCurrent = operation.current;
   const preScanStartedAt = Date.now();
   const IN_SCAN_FILE_CACHE_MAX_BYTES = 128 * 1024 * 1024;
   const IN_SCAN_BUFFER_EXTENSIONS = new Set(['.ai', '.pdf', '.xd', '.indd', '.psd']);
@@ -26223,6 +26223,19 @@ registerTrustedIpcHandler('projects:pre-package-scan', async (event, projectId) 
     packageScanDiagnosticState.set(projectId, drainDiagnostic);
     invalidatePackageReviewForProject(projectId);
     return createPackageReviewErrorResult(projectId, 'package_scan_incomplete', drainDiagnostic);
+  }
+  // #376: the drain waits for a live-app reading already running. When that reading revised the
+  // Illustrator scope (a recovery, say), it then drops its own staging, because the drain moved the
+  // coordinator's generation. Only the scope revision has moved: account, status and activation
+  // are unchanged, and this scan has read nothing yet. So it takes the revised scope as its own and
+  // reads and stages for itself. Anything else that moved still ends the scan as before.
+  if (!operation.current() && operation.currentIgnoringScope()) {
+    const revised = captureProjectOperation(projectId);
+    if (revised) {
+      operation.close();
+      operation = revised;
+      operationCurrent = operation.current;
+    }
   }
   const projects = getProjects();
   let project = projects.find(p => p.id === projectId);
