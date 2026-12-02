@@ -7,6 +7,10 @@ try {
 // ===== Constants =====
 const MAX_PROJECTS = 7;
 const PROJECT_CREATION_REQUEST_TIMEOUT_MS = 30000;
+// With a Figma link, creation first waits for main's link check (at most
+// 45 s; a nested layer's streamed read may wait 30 s for Figma's first byte),
+// so the boundary is longer only then (PR-5, Bryant decision D-timeout).
+const PROJECT_CREATION_FIGMA_REQUEST_TIMEOUT_MS = 60000;
 const ADD_FILES_RENDER_RECONCILE_TIMEOUT_MS = 12000;
 const PRESENTATION_FILE_EXTS = new Set(['.ppt', '.pptx', '.key']);
 const PRIMARY_WORKING_FILE_EXTS = new Set([
@@ -39,6 +43,8 @@ let state = {
   figmaSectionExpanded: false,
   figmaScanInFlight: false,
   figmaScanStartedAt: null,
+  // projectId -> latest figma:scan-progress payload (counts and times only).
+  figmaScanProgress: {},
   lastFigmaWarning: null,
   editFigmaProjectId: null,
   assetWorkspace: null,
@@ -194,6 +200,35 @@ const FIGMA_SCAN_STATUS_BADGES = Object.freeze({
   pending: { label: 'Not scanned', className: 'protected figma-scan-pending', title: 'Crate has not read this Figma file yet' },
   waiting: { label: 'Changed', className: 'protected figma-scan-waiting', title: 'This Figma file changed. Crate reads it again soon, or use Scan Now.' },
 });
+// Row text for a figma:scan-progress payload (plan PR-5.5).  The payload has
+// counts and times only; a wait that has passed shows nothing.
+function getFigmaScanProgressText(progress, now = Date.now()) {
+  if (!progress || typeof progress !== 'object') return '';
+  const formatCount = value => Number(value).toLocaleString();
+  switch (progress.phase) {
+    case 'reading':
+      return 'Reading Figma file\u2026';
+    case 'importing': {
+      const total = Number.isSafeInteger(progress.total) && progress.total > 0 ? progress.total : null;
+      if (!total) return 'Importing Figma assets\u2026';
+      const current = Number.isSafeInteger(progress.current) && progress.current >= 0 ? progress.current : 0;
+      return `Importing ${formatCount(Math.min(total, current + 1))} of ${formatCount(total)}`;
+    }
+    case 'waiting': {
+      if (!Number.isSafeInteger(progress.retryAt) || progress.retryAt <= now) return '';
+      // A wait that ends on another day shows the date too (Fable F4).
+      const end = new Date(progress.retryAt);
+      const sameDay = end.toDateString() === new Date(now).toDateString();
+      const time = sameDay
+        ? end.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+        : end.toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+      return `Waiting for Figma until ${time}`;
+    }
+    default:
+      return '';
+  }
+}
+
 const FIGMA_SCOPE_FAILURE_STATUS_REASONS = new Set([
   'figma-current-page-no-page-or-node-param',
   'figma-current-page-requested-page-not-found',
@@ -233,6 +268,8 @@ function getFigmaLinkErrorMessage(error) {
       return 'Use the exact Figma page or selected layer link, or replace the Figma link, then try again.';
     case 'figma_verification_failed':
       return 'Crate could not verify that Figma link. Check your connection and try again.';
+    case 'figma_slow_response':
+      return 'Figma is slow to answer for this file. Try again in a moment.';
     default:
       return '';
   }
@@ -1096,6 +1133,9 @@ function setProjectCreationStatus(message) {
   status.textContent = message || '';
 }
 
+// True while the current create request includes a Figma link to check.
+let projectCreationChecksFigmaLink = false;
+
 function setProjectCreationPhase(phase) {
   projectCreationPhase = phase;
   const locked = isProjectCreationLocked();
@@ -1107,10 +1147,16 @@ function setProjectCreationPhase(phase) {
     createButton.disabled = locked || atCap;
     // While recovery is checking saved projects, Start Watching stays disabled
     // under its own label; the recovery button carries the busy state.
+    // While a create with a Figma link waits on the link check, the button
+    // keeps its active look with a spinner (plan PR-5.4).
+    const checkingFigmaLink = phase === 'creating' && projectCreationChecksFigmaLink;
     createButton.textContent = phase === 'creating'
-      ? 'Starting\u2026'
+      ? (checkingFigmaLink ? 'Checking Figma link\u2026' : 'Starting\u2026')
       : (phase === 'unresolved' ? 'Restart Crate to continue' : '\u25B6 Start Watching');
     createButton.setAttribute('aria-busy', phase === 'creating' ? 'true' : 'false');
+    if (createButton.classList && typeof createButton.classList.toggle === 'function') {
+      createButton.classList.toggle('is-figma-checking', checkingFigmaLink);
+    }
   }
   if (phase === 'creating' || phase === 'unresolved') projectCreationRecoveryFocusPending = false;
 
@@ -1393,6 +1439,7 @@ async function createProject() {
   const creationAttempt = ++projectCreationAttemptId;
   const creationAccountEpoch = accountWorkspaceEpoch;
   projectListReadEpoch += 1;
+  projectCreationChecksFigmaLink = !!figmaUrl;
   setProjectCreationPhase('creating');
   let createRequestTimer = null;
 
@@ -1413,7 +1460,10 @@ async function createProject() {
     const createOutcome = await Promise.race([
       createRequest,
       new Promise(resolve => {
-        createRequestTimer = setTimeout(() => resolve(timeoutResult), PROJECT_CREATION_REQUEST_TIMEOUT_MS);
+        createRequestTimer = setTimeout(
+          () => resolve(timeoutResult),
+          figmaUrl ? PROJECT_CREATION_FIGMA_REQUEST_TIMEOUT_MS : PROJECT_CREATION_REQUEST_TIMEOUT_MS
+        );
       }),
     ]);
     if (createOutcome === timeoutResult) {
@@ -3619,6 +3669,15 @@ function createAssetFileRow(
     category.textContent = file.assetOrigin === 'existing' ? 'Existing' : 'Added';
     origin.insertBefore(category, origin.children[0] || null);
   }
+  if (file && file.virtualFigmaSource === true && project && project.id) {
+    // Live Figma scan progress for this project's Figma row, kept current
+    // in place by updateFigmaScanProgressRows.
+    const progressLine = document.createElement('div');
+    progressLine.className = 'figma-scan-progress';
+    progressLine.setAttribute('data-project-id', project.id);
+    progressLine.textContent = getFigmaScanProgressText(state.figmaScanProgress[project.id]);
+    copy.appendChild(progressLine);
+  }
   row.appendChild(copy);
 
   let hasStatusBadge = false;
@@ -4600,6 +4659,8 @@ function acceptAccountSnapshot(snapshot) {
   accountStatus = snapshot;
   if (!snapshot.canUseWorkspace || previousId !== snapshot.identity?.id) {
     accountWorkspaceEpoch++;
+    // No Figma progress line outlives the account it belonged to.
+    for (const projectId of Object.keys(state.figmaScanProgress)) clearFigmaScanProgressRow(projectId);
     projectCreationFollowUpRead?.detach();
     detachProjectCreationRecoveryRead();
   }
@@ -7160,6 +7221,8 @@ function openEditFigmaLinkModal(projectId) {
   const lease = claimModalLease('modal-edit-figma-link');
   if (!lease) return false;
   state.editFigmaProjectId = projectId;
+  // A new opening never inherits an earlier Save's busy state.
+  resetFigmaLinkSaveBusy();
 
   const urlInput = $('#edit-figma-url');
   const scopeInput = $('#edit-figma-scope');
@@ -7196,6 +7259,39 @@ function closeEditFigmaLinkModal() {
   setModalBackgroundState(false);
 }
 
+// The Edit Figma Link Save button while main checks the link: disabled and
+// aria-busy, in the active style with a spinner (plan PR-5.4).
+function setFigmaLinkSaveBusy(button, busy, busyLabel = 'Checking Figma link\u2026') {
+  if (!button) return;
+  if (busy) {
+    if (button.dataset) button.dataset.figmaIdleLabel = button.textContent;
+    button.disabled = true;
+    button.setAttribute('aria-busy', 'true');
+    if (button.classList && typeof button.classList.add === 'function') button.classList.add('is-figma-checking');
+    button.textContent = busyLabel;
+    return;
+  }
+  button.disabled = false;
+  button.setAttribute('aria-busy', 'false');
+  if (button.classList && typeof button.classList.remove === 'function') button.classList.remove('is-figma-checking');
+  const idleLabel = button.dataset && button.dataset.figmaIdleLabel;
+  button.textContent = idleLabel || 'Save';
+  if (button.dataset) delete button.dataset.figmaIdleLabel;
+}
+
+// The Save request that owns the busy state, scoped to one opening of the
+// modal: a reopened modal never shows an older request's busy state
+// (PR-5 fix round 1, Bryant D-save).
+let figmaLinkSaveOwner = null;
+
+function resetFigmaLinkSaveBusy() {
+  figmaLinkSaveOwner = null;
+  const saveButton = $('#btn-edit-figma-save');
+  if (saveButton && typeof saveButton.getAttribute === 'function' && saveButton.getAttribute('aria-busy') === 'true') {
+    setFigmaLinkSaveBusy(saveButton, false);
+  }
+}
+
 async function persistFigmaLinkEdit(payload, successMessage) {
   const projectId = state.editFigmaProjectId;
   if (!projectId) return false;
@@ -7212,25 +7308,41 @@ async function persistFigmaLinkEdit(payload, successMessage) {
   if (!isCurrentEditModal()) return false;
 
   const errorEl = $('#edit-figma-error');
-  const result = await window.crate.setProjectFigmaLink(projectId, payload);
+  const saveButton = $('#btn-edit-figma-save');
+  // One request per opening of the modal.
+  if (figmaLinkSaveOwner && figmaLinkSaveOwner.sessionId === editModalSessionId) return false;
+  const owner = { sessionId: editModalSessionId };
+  figmaLinkSaveOwner = owner;
+  setFigmaLinkSaveBusy(saveButton, true, payload && payload.action === 'remove' ? 'Saving\u2026' : 'Checking Figma link\u2026');
+  // The button stays busy until this request is fully handled, including the
+  // project refresh before the modal closes (Neon low 6).
+  try {
+    const result = await window.crate.setProjectFigmaLink(projectId, payload);
 
-  if (!result || !result.success) {
-    if (isCurrentEditModal() && errorEl) {
-      errorEl.textContent = getFigmaLinkErrorMessage(result && result.error) || 'Failed to save Figma link.';
-      errorEl.style.display = 'block';
+    if (!result || !result.success) {
+      if (isCurrentEditModal() && errorEl) {
+        errorEl.textContent = getFigmaLinkErrorMessage(result && result.error) || 'Failed to save Figma link.';
+        errorEl.style.display = 'block';
+      }
+      return false;
     }
-    return false;
-  }
 
-  if (!isCurrentEditModal()) return false;
-  const projects = await getAccountCurrentProjects();
-  if (!isCurrentEditModal()) return false;
-  state.projects = projects;
-  closeEditFigmaLinkModal();
-  renderFiles();
-  renderProjects();
-  showToast(successMessage);
-  return true;
+    if (!isCurrentEditModal()) return false;
+    const projects = await getAccountCurrentProjects();
+    if (!isCurrentEditModal()) return false;
+    state.projects = projects;
+    closeEditFigmaLinkModal();
+    renderFiles();
+    renderProjects();
+    showToast(successMessage);
+    return true;
+  } finally {
+    // Only the owner clears it; a reopened modal already started clean.
+    if (figmaLinkSaveOwner === owner) {
+      figmaLinkSaveOwner = null;
+      setFigmaLinkSaveBusy(saveButton, false);
+    }
+  }
 }
 
 async function saveEditFigmaLinkModal() {
@@ -7462,6 +7574,7 @@ function setupMainProcessListeners() {
 
   // Figma auth error notification
   window.crate.onFigmaAuthError((data) => {
+    if (data && typeof data.projectId === 'string') clearFigmaScanProgressRow(data.projectId);
     showToast(data.error || 'Figma token expired — reconnect in Settings');
     renderFigmaSettings();
   });
@@ -7476,6 +7589,9 @@ function setupMainProcessListeners() {
   // Figma scan complete notification
   window.crate.onFigmaScanComplete((data) => {
     state.figmaScanStartedAt = null;
+    // The scan is over: its reading or import line goes at once, without
+    // waiting for the throttled "idle" (a wait for Figma stays).
+    if (data && typeof data.projectId === 'string') clearFigmaScanProgressRow(data.projectId, { keepWaiting: true });
     const displayWarning = getFigmaWarningDisplayText(data.warning, data.retryAt);
     if (displayWarning) {
       state.lastFigmaWarning = displayWarning;
@@ -7490,14 +7606,57 @@ function setupMainProcessListeners() {
     }
   });
 
+  // Figma scan progress (counts only), at most once a second per project.
+  if (typeof window.crate.onFigmaScanProgress === 'function') {
+    window.crate.onFigmaScanProgress((data) => {
+      applyFigmaScanProgress(data);
+    });
+  }
+
   // Figma scan error notification
   window.crate.onFigmaScanError((data) => {
     state.figmaScanStartedAt = null;
+    if (data && typeof data.projectId === 'string') clearFigmaScanProgressRow(data.projectId, { keepWaiting: true });
     updateFigmaScanStatus({
       errors: [data.error || 'Unknown error'],
       timestamp: Date.now(),
     });
   });
+}
+
+// ===== Figma Scan Progress =====
+function applyFigmaScanProgress(data) {
+  if (!data || typeof data.projectId !== 'string' || !data.projectId) return;
+  if (data.phase === 'idle') {
+    delete state.figmaScanProgress[data.projectId];
+  } else if (['reading', 'importing', 'waiting'].includes(data.phase)) {
+    state.figmaScanProgress[data.projectId] = {
+      phase: data.phase,
+      current: Number.isSafeInteger(data.current) ? data.current : null,
+      total: Number.isSafeInteger(data.total) ? data.total : null,
+      retryAt: Number.isSafeInteger(data.retryAt) ? data.retryAt : null,
+    };
+  } else {
+    return;
+  }
+  updateFigmaScanProgressRows(data.projectId);
+}
+
+function clearFigmaScanProgressRow(projectId, { keepWaiting = false } = {}) {
+  const progress = state.figmaScanProgress[projectId];
+  if (!progress || (keepWaiting && progress.phase === 'waiting')) return;
+  delete state.figmaScanProgress[projectId];
+  updateFigmaScanProgressRows(projectId);
+}
+
+function updateFigmaScanProgressRows(projectId) {
+  if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return;
+  const text = getFigmaScanProgressText(state.figmaScanProgress[projectId]);
+  for (const line of document.querySelectorAll('.figma-scan-progress')) {
+    if (line && typeof line.getAttribute === 'function' && line.getAttribute('data-project-id') === projectId) {
+      line.textContent = text;
+    }
+  }
 }
 
 // ===== Figma Scan Status =====
