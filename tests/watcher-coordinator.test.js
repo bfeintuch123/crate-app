@@ -415,7 +415,7 @@ test('one-time and manual scans preserve execution while recurring scans use the
     main.indexOf('const figmaRequestScheduler = createFigmaRequestScheduler('),
     main.indexOf('async function startFigmaPolling')
   );
-  assert.match(scheduler, /runPoll: \(projectId, activationToken\) => pollFigmaForProject\(projectId, false, activationToken\)/);
+  assert.match(scheduler, /runPoll: async \(projectId, activationToken\) => \{[\s\S]*?await pollFigmaForProject\(projectId, false, activationToken\)/);
   // PR-3b-2: the recurring poll skips during a package scan, like lsof, and
   // reads outside the watcher slot.
   const recurringFigma = extractNamedFunction(main, 'pollFigmaForProject');

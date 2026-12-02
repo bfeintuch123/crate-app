@@ -48,6 +48,80 @@ if (!fetch && typeof globalThis.fetch === 'function') {
 
 const FIGMA_API_BASE = 'https://api.figma.com/v1';
 
+// ---------- Request observer (PR-7 fix round 1) ----------
+// Main paces Figma requests by the tiers of Figma's rate limits.  Every
+// request to the Figma API is reported once, when its response (or its
+// failure) is known: the tier, the file key, the status and the rate-limit
+// headers.  Nothing else (no token, no URL, no body).
+const FIGMA_PLAN_TIERS = new Set(['enterprise', 'org', 'pro', 'starter', 'student']);
+let configuredFigmaRequestObserver = null;
+
+// Tier by endpoint, from Figma's rate-limit page: tier 1 GET file (any
+// query), file nodes and rendered images; tier 2 image fills; tier 3 file
+// metadata and users.  Other endpoints are not counted.
+function classifyFigmaApiRequest(rawUrl) {
+  let url;
+  try {
+    url = new URL(String(rawUrl));
+  } catch (_) {
+    return null;
+  }
+  if (url.hostname !== 'api.figma.com') return null;
+  const pathName = url.pathname.replace(/\/+$/, '');
+  if (pathName === '/v1/me') return { tier: 3, fileKey: null };
+  let match = pathName.match(/^\/v1\/files\/([^/]+)\/(meta|metadata)$/);
+  if (match) return { tier: 3, fileKey: decodeURIComponent(match[1]) };
+  match = pathName.match(/^\/v1\/files\/([^/]+)\/images$/);
+  if (match) return { tier: 2, fileKey: decodeURIComponent(match[1]) };
+  match = pathName.match(/^\/v1\/files\/([^/]+)(\/nodes)?$/);
+  if (match) return { tier: 1, fileKey: decodeURIComponent(match[1]) };
+  match = pathName.match(/^\/v1\/images\/([^/]+)$/);
+  if (match) return { tier: 1, fileKey: decodeURIComponent(match[1]) };
+  return null;
+}
+
+function notifyFigmaRequestObserver(info, response) {
+  const observer = configuredFigmaRequestObserver;
+  if (typeof observer !== 'function') return;
+  const header = (name) => {
+    try {
+      return response && response.headers && typeof response.headers.get === 'function'
+        ? response.headers.get(name)
+        : null;
+    } catch (_) {
+      return null;
+    }
+  };
+  const planTier = String(header('x-figma-plan-tier') || '').trim().toLowerCase();
+  const status = response && Number.isInteger(response.status) ? response.status : 0;
+  try {
+    observer({
+      tier: info.tier,
+      fileKey: info.fileKey,
+      status,
+      retryAfterMs: status === 429 ? parseFigmaRetryAfterMs(header('retry-after')) : null,
+      planTier: FIGMA_PLAN_TIERS.has(planTier) ? planTier : null,
+      rateLimitType: normalizeFigmaRateLimitType(header('x-figma-rate-limit-type')),
+    });
+  } catch (_) {
+    // An observer failure never affects the request.
+  }
+}
+
+// The fetch every Figma API call uses: the request is sent unchanged; the
+// observer hears about it once.
+function observedFigmaFetch(rawUrl, options) {
+  const response = fetch(rawUrl, options);
+  const info = configuredFigmaRequestObserver ? classifyFigmaApiRequest(rawUrl) : null;
+  if (info) {
+    Promise.resolve(response).then(
+      (value) => notifyFigmaRequestObserver(info, value),
+      () => notifyFigmaRequestObserver(info, null)
+    );
+  }
+  return response;
+}
+
 // ---------- Streaming document reader host ----------
 // The main process owns the request and the token; the document's bytes go
 // to a reader process as copied chunks, at most FIGMA_READER_CREDIT_BYTES in
@@ -837,6 +911,14 @@ class FigmaParser extends BaseParser {
     configuredCredentialStore = credentialStore || null;
   }
 
+  // Main's request observer (PR-7): see classifyFigmaApiRequest.
+  static configureRequestObserver(observer) {
+    if (observer !== null && typeof observer !== 'function') {
+      throw new TypeError('Figma request observer must be a function.');
+    }
+    configuredFigmaRequestObserver = observer;
+  }
+
   /**
    * Figma-specific dedupe.
    * Base parser dedupe is path-based, but Figma assets are URL/imageRef objects.
@@ -1033,7 +1115,7 @@ class FigmaParser extends BaseParser {
     for (const asset of assets) {
       try {
         const { response, buffer } = await fetchBufferWithLimits({
-          fetchImpl: fetch,
+          fetchImpl: observedFigmaFetch,
           url: asset.path,
           timeoutMs: FIGMA_NETWORK_LIMITS.requestTimeoutMs,
           maxBytes: FIGMA_NETWORK_LIMITS.assetResponseBytes,
@@ -1071,7 +1153,7 @@ class FigmaParser extends BaseParser {
     const url = `${FIGMA_API_BASE}${endpoint}`;
     try {
       const { response, buffer, errorBody } = await fetchBufferWithLimits({
-        fetchImpl: fetch,
+        fetchImpl: observedFigmaFetch,
         url,
         headers: { 'X-Figma-Token': token },
         signal: options && options.signal,
@@ -1694,8 +1776,14 @@ class FigmaParser extends BaseParser {
     if (!fetch) return { valid: false, reason: 'request-failed' };
 
     try {
-      await this._fetchAPI('/me', candidate);
-      return { valid: true };
+      const me = await this._fetchAPI('/me', candidate);
+      // Whose rate limits these are (PR-7 P4): only a one-way digest of the
+      // Figma user id leaves the parser, never the id itself.
+      const userId = me && (typeof me.id === 'string' || typeof me.id === 'number') ? String(me.id) : '';
+      const identity = userId && userId.length <= 128
+        ? crypto.createHash('sha256').update(`crate-figma-identity:${userId}`).digest('hex').slice(0, 16)
+        : null;
+      return identity ? { valid: true, identity } : { valid: true };
     } catch (error) {
       const reason = Number.isInteger(error && error._crateFigmaApiStatus)
         ? figmaApiFailureReasonFromStatus(error._crateFigmaApiStatus)
@@ -1897,7 +1985,7 @@ class FigmaParser extends BaseParser {
         return located ? { status: 'located', ...located } : fromSummary(summary);
       }
       const { response, errorBody } = await fetchStreamWithLimits({
-        fetchImpl: fetch,
+        fetchImpl: observedFigmaFetch,
         url: `${FIGMA_API_BASE}${endpoint}`,
         headers: { 'X-Figma-Token': token },
         signal: local.signal,
@@ -2570,7 +2658,7 @@ class FigmaParser extends BaseParser {
       const reader = startFigmaReader(scopeEntry, { deadlineAt, signal });
       try {
         const { response, errorBody } = await fetchStreamWithLimits({
-          fetchImpl: fetch,
+          fetchImpl: observedFigmaFetch,
           url: `${FIGMA_API_BASE}${endpoint}`,
           headers: { 'X-Figma-Token': token },
           signal: signal || undefined,
@@ -3379,4 +3467,4 @@ class FigmaParser extends BaseParser {
   }
 }
 
-module.exports = { FigmaParser, parseFigmaRetryAfterMs, configureFigmaStreamReaderLauncher, FIGMA_LINK_CHECK_LIMITS };
+module.exports = { FigmaParser, parseFigmaRetryAfterMs, configureFigmaStreamReaderLauncher, FIGMA_LINK_CHECK_LIMITS, classifyFigmaApiRequest };

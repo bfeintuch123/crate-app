@@ -3224,8 +3224,6 @@ function advanceFigmaConnectionGeneration() {
   // and no progress row of the old connection stays on screen.
   cancelFigmaConnectPreflights();
   clearAllFigmaScanProgress({ notify: true });
-  // A new token (or none) starts with a fresh request budget (PR-7).
-  figmaRequestScheduler.resetBudget();
   // Reads made with the old connection stop (socket and reader).
   closeFigmaReadOwners(null);
   return figmaConnectionGeneration;
@@ -3572,7 +3570,7 @@ function formatFigmaNextReadDelay(nextReadAt, now) {
 
 // Builds the per-scan decision used by the parser.  Returns null to read the
 // file, or a stored scope entry to report without reading.
-function createFigmaReadDecider({ projectId, scanTrackedFiles, trigger, rateLimitType, now = Date.now() }) {
+function createFigmaReadDecider({ projectId, scanTrackedFiles, trigger, rateLimitType, now = Date.now(), isTier1Capped = () => false }) {
   const decisions = new Map();
   const trackedByPrimaryKey = new Map();
   for (const entry of scanTrackedFiles || []) {
@@ -3581,7 +3579,7 @@ function createFigmaReadDecider({ projectId, scanTrackedFiles, trigger, rateLimi
   }
   // What to do for a tracked file whose resolved candidate has this token.
   // Returns null (read) or { reason, scopeEntry } (skip or defer).
-  const decideResolved = (tracked, row, resolvedToken) => {
+  const decideResolved = (tracked, row, resolvedToken, capped = false) => {
     // Changed only when a token from the same source says so; with no token
     // there is no evidence of a change.
     const changed = !!(row && normalizeFigmaChangeTokenForState(resolvedToken) &&
@@ -3592,8 +3590,12 @@ function createFigmaReadDecider({ projectId, scanTrackedFiles, trigger, rateLimi
       return { reason: 'refused-cooldown', scopeEntry: figmaRetryScopeEntry(row) };
     }
     // A View/Collab ("low") seat never spends Tier 1 reads on a timer, even
-    // before the first read.  Scan Now and pre-package still read.
-    if (rateLimitType === 'low' && (trigger === 'timer' || trigger === 'initial')) {
+    // before the first read.  Neither does a file on a monthly-capped plan
+    // (PR-7 P2, a Starter-plan file).  Scan Now and pre-package still read.
+    if ((rateLimitType === 'low' || capped) && (trigger === 'timer' || trigger === 'initial')) {
+      const fewReads = rateLimitType === 'low'
+        ? 'your Figma seat allows only a few full reads'
+        : "this file's Figma plan allows only a few full reads a month";
       // A row only a link check wrote (never read) is no stored result: the
       // file still waits for its first read (plan PR-5.2).
       const readRow = row && Number.isSafeInteger(row.lastReadEndedAt) ? row : null;
@@ -3611,8 +3613,8 @@ function createFigmaReadDecider({ projectId, scanTrackedFiles, trigger, rateLimi
           readDeferredReason: 'low-seat',
           readDeferredUntil: null,
           warning: readRow && changed
-            ? 'Figma file updated. Use Scan Now in Settings to read it; your Figma seat allows only a few full reads.'
-            : 'Use Scan Now in Settings to read this Figma file; your Figma seat allows only a few full reads.',
+            ? `Figma file updated. Use Scan Now in Settings to read it; ${fewReads}.`
+            : `Use Scan Now in Settings to read this Figma file; ${fewReads}.`,
         }),
       };
     }
@@ -3631,11 +3633,12 @@ function createFigmaReadDecider({ projectId, scanTrackedFiles, trigger, rateLimi
       const nextReadAt = row.lastReadEndedAt + figmaReadPaceMs(row);
       if (now < nextReadAt && !changed) {
         // Same version, not finished: wait, showing the honest stored result.
-        return { reason: 'retry-paced', scopeEntry: figmaRetryScopeEntry(row) };
+        return { reason: 'retry-paced', scopeEntry: figmaRetryScopeEntry(row), waitUntil: nextReadAt };
       }
       if (now < nextReadAt) {
         return {
           reason: 'paced',
+          waitUntil: nextReadAt,
           scopeEntry: figmaDeferredScopeEntry(tracked, row, {
             readDeferredReason: 'paced',
             readDeferredUntil: nextReadAt,
@@ -3667,7 +3670,7 @@ function createFigmaReadDecider({ projectId, scanTrackedFiles, trigger, rateLimi
     // fallback key can never spend a read or overwrite its row.
     const resolvedKey = (row && row.resolvedKey) || primaryKey;
     const resolvedToken = fileKey === resolvedKey ? changeToken : allChangeTokens[resolvedKey];
-    const resolvedDecision = decideResolved(tracked, row, resolvedToken);
+    const resolvedDecision = decideResolved(tracked, row, resolvedToken, isTier1Capped(resolvedKey));
     if (!resolvedDecision) return null;
     if (fileKey !== resolvedKey) return { omit: true, reason: resolvedDecision.reason };
     return resolvedDecision;
@@ -3678,20 +3681,22 @@ function createFigmaReadDecider({ projectId, scanTrackedFiles, trigger, rateLimi
   // only unfinished, and "not scanned" if it was never read.
   const deferForBudget = ({ fileKey, primaryKey, changeToken, allChangeTokens = {} }, until) => {
     const tracked = primaryKey ? trackedByPrimaryKey.get(primaryKey) : null;
-    if (!tracked) return null;
+    // Not a tracked file: never read without the budget (Neon L3).
+    if (!tracked) return { omit: true, reason: 'request-budget' };
     const row = readFigmaScanStateRow(projectId, primaryKey, getFigmaScopeKey(tracked));
     const resolvedKey = (row && row.resolvedKey) || primaryKey;
     if (fileKey !== resolvedKey) return { omit: true, reason: 'request-budget' };
     const readRow = row && Number.isSafeInteger(row.lastReadEndedAt) ? row : null;
     if (!readRow) {
-      return { reason: 'request-budget', scopeEntry: figmaDeferredScopeEntry(tracked, null, {}) };
+      return { reason: 'request-budget', scopeEntry: figmaDeferredScopeEntry(tracked, null, {}), waitUntil: until };
     }
     const resolvedToken = fileKey === resolvedKey ? changeToken : allChangeTokens[resolvedKey];
     const changed = !!(normalizeFigmaChangeTokenForState(resolvedToken) &&
       !figmaChangeTokensMatch(readRow.changeToken, resolvedToken));
-    if (!changed) return { reason: 'request-budget', scopeEntry: figmaRetryScopeEntry(readRow) };
+    if (!changed) return { reason: 'request-budget', scopeEntry: figmaRetryScopeEntry(readRow), waitUntil: until };
     return {
       reason: 'request-budget',
+      waitUntil: until,
       scopeEntry: figmaDeferredScopeEntry(tracked, readRow, {
         readDeferredReason: 'paced',
         readDeferredUntil: until,
@@ -3699,7 +3704,31 @@ function createFigmaReadDecider({ projectId, scanTrackedFiles, trigger, rateLimi
       }),
     };
   };
-  return { decide, deferForBudget, decisions };
+  // PR-7 P2/P3: a read Figma's limits do not allow now (a server cooldown, or
+  // a monthly tier 1 budget that is used up) is not sent.  The file fails
+  // closed, honestly, until `until`.
+  const failForRateLimit = ({ fileKey, primaryKey }, until, warning) => {
+    const tracked = primaryKey ? trackedByPrimaryKey.get(primaryKey) : null;
+    if (!tracked) return { omit: true, reason: 'rate-limit-policy' };
+    const row = readFigmaScanStateRow(projectId, primaryKey, getFigmaScopeKey(tracked));
+    const resolvedKey = (row && row.resolvedKey) || primaryKey;
+    if (fileKey !== resolvedKey) return { omit: true, reason: 'rate-limit-policy' };
+    const currentPage = tracked.scopeMode !== FIGMA_SCOPE_ENTIRE_FILE;
+    return {
+      reason: 'rate-limit-policy',
+      scopeEntry: figmaDeferredScopeEntry(tracked, row, {
+        fileFetchStatus: 'failed',
+        fileFetchFailureReason: 'rate-limited',
+        statusReason: currentPage ? 'figma-current-page-rate-limited' : null,
+        ...(currentPage ? { lockStatus: 'unresolved', lockedPageId: null, lockedPageName: null } : { lockStatus: 'entire-file' }),
+        assetFetchStatus: 'not-attempted',
+        readDeferredReason: null,
+        readDeferredUntil: Number.isSafeInteger(until) ? until : null,
+        warning,
+      }),
+    };
+  };
+  return { decide, deferForBudget, failForRateLimit, decisions };
 }
 
 // Records what a read established.  A write applies only if the row is
@@ -10154,7 +10183,10 @@ function getFigmaRateLimitRetryAt(projectId, project = null) {
   const persisted = normalizeFigmaRateLimitRetryAt(
     project && project.figmaSession && project.figmaSession.rateLimitRetryAt
   );
-  const retryAt = Math.max(inMemory || 0, persisted || 0);
+  // PR-7 P3/P4: a server cooldown for the plan of one of its files (kept
+  // for the same Figma identity across a reconnect) holds the project too.
+  const planCooldown = normalizeFigmaRateLimitRetryAt(project ? getFigmaProjectPlanCooldownUntil(project) : 0);
+  const retryAt = Math.max(inMemory || 0, persisted || 0, planCooldown || 0);
   if (retryAt > Date.now()) {
     figmaRateLimitBackoffs.set(projectId, retryAt);
     return retryAt;
@@ -16104,6 +16136,10 @@ async function pollFigmaForProjectCore(projectId, isInitialScan = false, activat
     emitFigmaScanProgress(projectId, progress);
   };
   const readOwner = openFigmaReadOwner(projectId, 'session');
+  // PR-7 P3: Scan Now and a link change go ahead of background polls.
+  const endUserInitiatedRead = trigger === 'manual' || trigger === 'link-change'
+    ? beginFigmaUserInitiatedRead()
+    : () => {};
   let read;
   try {
     read = await readFigmaScanOutcome({
@@ -16120,6 +16156,7 @@ async function pollFigmaForProjectCore(projectId, isInitialScan = false, activat
       reportScanProgress,
     });
   } finally {
+    endUserInitiatedRead();
     closeFigmaReadOwner(readOwner);
     // The read is over: the row's progress line clears, unless the read
     // ended waiting for Figma (a rate limit), which the row keeps showing.
@@ -16237,10 +16274,16 @@ async function readFigmaScanOutcome({
     const requestState = getFigmaRequestState();
     const noMeta = requestState.noMetaAt !== null;
     const lastNoMetaCheckAt = figmaNoMetaCheckedAt.get(projectId);
+    // PR-7 P2: a low seat, or a file on a monthly-capped plan, never spends
+    // tier 1 on a timer.
+    const rateLimitPolicy = getFigmaRateLimitPolicy();
+    const isTier1Capped = (fileKey) => isFigmaTier1Capped(fileKey, rateLimitPolicy, requestState.rateLimitType);
+    const tier1CappedProject = requestState.rateLimitType === 'low' ||
+      scanTrackedFiles.some(entry => entry && isTier1Capped(entry.key));
     if (
       noMeta && (
-        // A low seat's background scans never run the Tier 1 version check.
-        (requestState.rateLimitType === 'low' && (trigger === 'timer' || trigger === 'initial')) ||
+        // A low seat's (or capped plan's) background scans never run the Tier 1 version check.
+        (tier1CappedProject && (trigger === 'timer' || trigger === 'initial')) ||
         (trigger === 'timer' && Number.isSafeInteger(lastNoMetaCheckAt) && scanStartedAt - lastNoMetaCheckAt < FIGMA_NO_META_RECHECK_MS)
       )
     ) {
@@ -16252,6 +16295,7 @@ async function readFigmaScanOutcome({
       trigger,
       rateLimitType: requestState.rateLimitType,
       now: scanStartedAt,
+      isTier1Capped,
     });
     let readingReported = false;
 
@@ -16265,24 +16309,19 @@ async function readFigmaScanOutcome({
       fileKeys,
       scopeEntries: scanTrackedFiles,
       decideFileRead: (request) => {
-        // PR-7: the version check behind this decision was one request (tier
-        // 3 for /meta, tier 1 for the depth=1 source).
-        figmaRequestScheduler.charge(request && request.changeToken && request.changeToken.source === 'depth1' ? 1 : 3, 1);
+        // Requests are charged for what they really spend, by the request
+        // observer (PR-7 fix round 1, M2).  Here Crate decides whether a
+        // read may be sent now.
         let decision = readDecider.decide(request);
         if (!decision) {
-          // A read costs a document request (tier 1) and an image map
-          // (tier 2).  A timer read waits for the shared budget; Scan Now, a
-          // link change and the first scan are charged but never wait.
-          if (trigger === 'timer') {
-            if (!figmaRequestScheduler.tryTake([1, 2])) {
-              const until = Math.max(figmaRequestScheduler.nextRefillAt(1), figmaRequestScheduler.nextRefillAt(2));
-              decision = readDecider.deferForBudget(request, until);
-            }
-          } else {
-            figmaRequestScheduler.charge(1, 1);
-            figmaRequestScheduler.charge(2, 1);
-          }
+          decision = gateFigmaReadForRateLimits({
+            projectId, trigger, request, readDecider, policy: rateLimitPolicy, seat: requestState.rateLimitType,
+          });
         }
+        const waitUntil = decision && (Number.isSafeInteger(decision.waitUntil)
+          ? decision.waitUntil
+          : (decision.scopeEntry && Number.isSafeInteger(decision.scopeEntry.readDeferredUntil) ? decision.scopeEntry.readDeferredUntil : null));
+        if (trigger === 'timer' && waitUntil) noteFigmaPollWait(projectId, waitUntil);
         // A document read is about to start.
         if (!decision && !readingReported) {
           readingReported = true;
@@ -16291,7 +16330,7 @@ async function readFigmaScanOutcome({
         return decision;
       },
       noMeta,
-      noDepthFallback: requestState.rateLimitType === 'low' && (trigger === 'timer' || trigger === 'initial'),
+      noDepthFallback: tier1CappedProject && (trigger === 'timer' || trigger === 'initial'),
       token,
       signal: readOwner.signal,
       readFile: createFigmaLaneReadFile(readOwner),
@@ -16305,6 +16344,22 @@ async function readFigmaScanOutcome({
     }
     if (!isFigmaScopeCurrent()) {
       return { result: { skipped: true, reason: 'figma-scope-superseded' } };
+    }
+    // PR-7 P2: a read of a monthly-capped file says honestly when only a few
+    // full reads are left this month.
+    {
+      const policyAfterRead = getFigmaRateLimitPolicy();
+      for (const entry of Array.isArray(scanResult.scopeEntries) ? scanResult.scopeEntries : []) {
+        if (!entry || entry.readDecision !== 'read' || entry.warning) continue;
+        const left = getFigmaMonthlyTier1Left(entry.fileKey, policyAfterRead);
+        if (left !== null && left <= FIGMA_RATE_LIMITS.warnWhenMonthlyLeftAtMost) {
+          entry.warning = left === 0
+            ? "This was the last full read of this Figma file this month under Figma's limits."
+            : (left === 1
+              ? "1 full read of this Figma file is left this month under Figma's limits."
+              : `${left} full reads of this Figma file are left this month under Figma's limits.`);
+        }
+      }
     }
     // Only a current scan may record what it learned about the token.
     const requestStatePatch = {};
@@ -16864,22 +16919,276 @@ async function pollFigmaForProject(projectId, isInitialScan = false, activationT
 // ---------- Shared Figma request scheduler (plan PR-7) ----------
 // One scheduler starts every recurring Figma poll.  It replaces the
 // per-project 60 s setInterval.  Projects are due at an interval with jitter
-// that backs off from 60 s to 5 min while nothing changes.  Requests are paced
-// by token buckets per Figma rate-limit tier, shared by every project:
-// tier 3 the /meta version check, tier 1 a document read (and the depth=1
-// version check), tier 2 the image map.  It decides only WHEN a poll starts
-// and whether a timer read may spend a tier 1 request; the read lane, the
-// commit gate, per-file pacing, refusals and Retry-After are unchanged.
+// that backs off from 60 s to 5 min while nothing happens.  Requests are
+// paced by token buckets per Figma rate-limit tier and per plan of the file
+// (limits apply per user and per plan of the resource), shared by every
+// project.  Every request is charged for what it really spent, through the
+// parser's request observer.  The scheduler decides only WHEN a poll starts
+// and whether a timer read may spend tier 1 now; the read lane, the commit
+// gate, per-file pacing, refusals and Retry-After are unchanged.
 const FIGMA_SCHEDULER_BASE_INTERVAL_MS = 60_000;
 const FIGMA_SCHEDULER_MAX_INTERVAL_MS = 5 * 60_000;
 const FIGMA_SCHEDULER_JITTER_RATIO = 0.1;
-// Requests per minute (bucket capacity is one minute's worth), by seat.
-// "unknown" is the conservative pace used until Figma reports a seat.
-const FIGMA_TIER_RATES_PER_MINUTE = Object.freeze({
-  high: Object.freeze({ 1: 10, 2: 25, 3: 50 }),
-  unknown: Object.freeze({ 1: 6, 2: 10, 3: 20 }),
-  low: Object.freeze({ 1: 1, 2: 5, 3: 10 }),
+// Fix round 1, B1: a timer is never armed for longer than this (Node and
+// Electron fire a delay above 2^31-1 ms after 1 ms).  A longer wait is slept
+// in chunks, each only re-arming, and keeps its real due time.
+const FIGMA_SCHEDULER_MAX_TIMER_MS = 24 * 60 * 60_000;
+// P3: background polls and reads yield to a user-initiated read.
+const FIGMA_SCHEDULER_USER_READ_YIELD_MS = 2_000;
+
+// Figma's published REST API rate limits
+// (developers.figma.com/docs/rest-api/rate-limits, effective 2025-11-17:
+// "Rate limits are per-minute unless otherwise specified").  Every number
+// Crate paces by is here, so it can be changed in one place.
+const FIGMA_RATE_LIMITS = Object.freeze({
+  // Requests per minute by tier (bucket capacity is one minute's worth).
+  perMinute: Object.freeze({
+    // Full/Dev seats ("high"), by the plan of the file.
+    high: Object.freeze({
+      starter: Object.freeze({ 1: 10, 2: 25, 3: 50 }),
+      student: Object.freeze({ 1: 10, 2: 25, 3: 50 }),
+      pro: Object.freeze({ 1: 15, 2: 50, 3: 100 }),
+      org: Object.freeze({ 1: 20, 2: 100, 3: 150 }),
+      enterprise: Object.freeze({ 1: 20, 2: 100, 3: 150 }),
+    }),
+    // View/Collab seats ("low"): tier 1 is monthly (below); its per-minute
+    // bucket is only a backstop.
+    low: Object.freeze({ 1: 1, 2: 5, 3: 10 }),
+    // Seat or plan not known yet: at or below the lowest published rates.
+    fallback: Object.freeze({ 1: 6, 2: 10, 3: 20 }),
+  }),
+  // Tier 1 requests per calendar month in monthly-capped mode (conservative
+  // local budgets: Figma documents "up to 20 per month" for View/Collab and
+  // "up to 6 per month" for Starter files).
+  monthlyTier1: Object.freeze({ starter: 6, view: 20 }),
+  // Tokens per minute that background timer reads leave for user reads.
+  backgroundReserve: Object.freeze({ 1: 1, 2: 2, 3: 0 }),
+  warnWhenMonthlyLeftAtMost: 3,
 });
+
+function getFigmaRatesPerMinute(seat, plan) {
+  if (seat === 'low') return FIGMA_RATE_LIMITS.perMinute.low;
+  if (seat === 'high' && plan && FIGMA_RATE_LIMITS.perMinute.high[plan]) return FIGMA_RATE_LIMITS.perMinute.high[plan];
+  return FIGMA_RATE_LIMITS.perMinute.fallback;
+}
+
+// ---------- Rate-limit policy state (P1, P2, P4) ----------
+// Persisted: the Figma identity (a one-way digest of its user id), the
+// learned seat, each file's plan, server cooldowns per plan, and the tier 1
+// count of the current month.  It belongs to the Figma identity: a
+// reconnect by the same identity keeps it; another identity starts over.
+const FIGMA_RATE_LIMIT_POLICY_KEY = 'figmaRateLimitPolicy';
+const FIGMA_PLAN_TIER_VALUES = new Set(['enterprise', 'org', 'pro', 'starter', 'student']);
+const FIGMA_POLICY_MAX_FILE_PLANS = 200;
+
+function getFigmaCalendarMonth(now = Date.now()) {
+  const date = new Date(now);
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
+}
+
+function getNextFigmaMonthStart(now = Date.now()) {
+  const date = new Date(now);
+  return new Date(date.getFullYear(), date.getMonth() + 1, 1).getTime();
+}
+
+function getFigmaRateLimitPolicy(now = Date.now()) {
+  let raw = null;
+  try {
+    raw = store.get(FIGMA_RATE_LIMIT_POLICY_KEY, null);
+  } catch (_) {
+    raw = null;
+  }
+  const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const filePlans = {};
+  const rawPlans = source.filePlans && typeof source.filePlans === 'object' ? source.filePlans : {};
+  for (const [fileKey, plan] of Object.entries(rawPlans).slice(-FIGMA_POLICY_MAX_FILE_PLANS)) {
+    if (/^[A-Za-z0-9_-]{1,128}$/.test(fileKey) && FIGMA_PLAN_TIER_VALUES.has(plan)) filePlans[fileKey] = plan;
+  }
+  const cooldowns = {};
+  const rawCooldowns = source.cooldowns && typeof source.cooldowns === 'object' ? source.cooldowns : {};
+  for (const [label, until] of Object.entries(rawCooldowns)) {
+    if ((label === 'unknown' || FIGMA_PLAN_TIER_VALUES.has(label)) && Number.isSafeInteger(until) && until > now) {
+      cooldowns[label] = Math.min(until, now + FIGMA_MAX_RATE_LIMIT_BACKOFF_MS);
+    }
+  }
+  const month = getFigmaCalendarMonth(now);
+  const counts = {};
+  if (source.monthly && source.monthly.month === month && source.monthly.counts && typeof source.monthly.counts === 'object') {
+    for (const [label, count] of Object.entries(source.monthly.counts)) {
+      if (/^[a-z]{1,16}$/.test(label) && Number.isSafeInteger(count) && count >= 0) counts[label] = count;
+    }
+  }
+  return {
+    identity: typeof source.identity === 'string' && /^[0-9a-f]{16}$/.test(source.identity) ? source.identity : null,
+    seat: source.seat === 'low' || source.seat === 'high' ? source.seat : null,
+    filePlans,
+    cooldowns,
+    monthly: { month, counts },
+  };
+}
+
+function setFigmaRateLimitPolicy(policy) {
+  try {
+    store.set(FIGMA_RATE_LIMIT_POLICY_KEY, policy);
+  } catch (error) {
+    console.warn('[crate][figma] rate-limit policy write failed:', sanitizeFigmaRendererIssue(error));
+  }
+}
+
+function getFigmaFilePlan(fileKey, policy = getFigmaRateLimitPolicy()) {
+  return typeof fileKey === 'string' && policy.filePlans[fileKey] ? policy.filePlans[fileKey] : null;
+}
+
+// The seat Crate paces by: the one Figma reported for this connection.
+function getFigmaSeat() {
+  return getFigmaRequestState().rateLimitType;
+}
+
+// The monthly tier 1 budget that applies to a file, or null when it is not
+// monthly-capped (P2): a View/Collab seat, or a file on a Starter plan.
+function getFigmaMonthlyTier1Budget(fileKey, policy = getFigmaRateLimitPolicy(), seat = getFigmaSeat()) {
+  if (seat === 'low') return { label: 'view', budget: FIGMA_RATE_LIMITS.monthlyTier1.view };
+  if (getFigmaFilePlan(fileKey, policy) === 'starter') return { label: 'starter', budget: FIGMA_RATE_LIMITS.monthlyTier1.starter };
+  return null;
+}
+
+function getFigmaMonthlyTier1Left(fileKey, policy = getFigmaRateLimitPolicy(), seat = getFigmaSeat()) {
+  const cap = getFigmaMonthlyTier1Budget(fileKey, policy, seat);
+  if (!cap) return null;
+  return Math.max(0, cap.budget - (policy.monthly.counts[cap.label] || 0));
+}
+
+function isFigmaTier1Capped(fileKey, policy = getFigmaRateLimitPolicy(), seat = getFigmaSeat()) {
+  return getFigmaMonthlyTier1Budget(fileKey, policy, seat) !== null;
+}
+
+// An active server cooldown (Retry-After) for the plan of a file.
+function getFigmaPlanCooldownUntil(fileKey, policy = getFigmaRateLimitPolicy(), now = Date.now()) {
+  const label = getFigmaFilePlan(fileKey, policy) || 'unknown';
+  const until = Math.max(policy.cooldowns[label] || 0, label !== 'unknown' ? (policy.cooldowns.unknown || 0) : 0);
+  return until > now ? until : 0;
+}
+
+function getFigmaProjectPlanCooldownUntil(project) {
+  const files = project ? normalizeTrackedFigmaFiles(project.figmaTrackedFiles || []) : [];
+  if (files.length === 0) return 0;
+  const policy = getFigmaRateLimitPolicy();
+  return Math.max(0, ...files.map(file => getFigmaPlanCooldownUntil(file.key, policy)));
+}
+
+// The parser's request observer: every Figma API request, once.
+function handleFigmaApiRequest({ tier, fileKey, status, retryAfterMs, planTier, rateLimitType } = {}) {
+  if (tier !== 1 && tier !== 2 && tier !== 3) return;
+  const now = Date.now();
+  const policy = getFigmaRateLimitPolicy(now);
+  let changed = false;
+  if (typeof fileKey === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(fileKey) && FIGMA_PLAN_TIER_VALUES.has(planTier) &&
+      policy.filePlans[fileKey] !== planTier) {
+    delete policy.filePlans[fileKey];
+    policy.filePlans[fileKey] = planTier;
+    const keys = Object.keys(policy.filePlans);
+    if (keys.length > FIGMA_POLICY_MAX_FILE_PLANS) delete policy.filePlans[keys[0]];
+    changed = true;
+  }
+  if ((rateLimitType === 'low' || rateLimitType === 'high') && policy.seat !== rateLimitType) {
+    policy.seat = rateLimitType;
+    changed = true;
+  }
+  if ((rateLimitType === 'low' || rateLimitType === 'high') && getFigmaRequestState().rateLimitType !== rateLimitType) {
+    updateFigmaRequestState({ rateLimitType });
+  }
+  const plan = getFigmaFilePlan(fileKey, policy);
+  if (tier === 1) {
+    const cap = getFigmaMonthlyTier1Budget(fileKey, policy);
+    const label = cap ? cap.label : (plan || 'unknown');
+    policy.monthly.counts[label] = (policy.monthly.counts[label] || 0) + 1;
+    changed = true;
+  }
+  if (status === 429 && Number.isSafeInteger(retryAfterMs) && retryAfterMs > 0) {
+    const label = plan || 'unknown';
+    const until = now + Math.min(retryAfterMs, FIGMA_MAX_RATE_LIMIT_BACKOFF_MS);
+    if (!(policy.cooldowns[label] >= until)) {
+      policy.cooldowns[label] = until;
+      changed = true;
+    }
+  }
+  if (changed) setFigmaRateLimitPolicy(policy);
+  figmaRequestScheduler.charge(tier, 1, plan);
+}
+
+// P4: a connect learns whose limits these are.  The same identity keeps its
+// cooldowns, monthly counts and seat; another (or an unknown) one starts
+// over.  File plans are facts about files and are kept.
+function adoptFigmaIdentity(identityDigest) {
+  // A one-way digest of the Figma user id (from verifyTokenCandidate).
+  const identity = typeof identityDigest === 'string' && /^[0-9a-f]{16}$/.test(identityDigest) ? identityDigest : null;
+  const policy = getFigmaRateLimitPolicy();
+  const same = !!identity && policy.identity === identity;
+  if (!same) {
+    setFigmaRateLimitPolicy({
+      identity,
+      seat: null,
+      filePlans: policy.filePlans,
+      cooldowns: {},
+      monthly: { month: policy.monthly.month, counts: {} },
+    });
+  }
+  return { same, seat: same ? policy.seat : null };
+}
+
+// When a Figma wait ends, in words the shared log redaction keeps (a clock
+// time such as 4:42 would read as a node id).
+function formatFigmaWaitEnd(until, now = Date.now()) {
+  const ms = Math.max(0, until - now);
+  if (ms < 60 * 60_000) return formatFigmaNextReadDelay(until, now);
+  if (ms < 48 * 60 * 60_000) return `within ${Math.ceil(ms / (60 * 60_000))} hours`;
+  return `after ${new Date(until).toLocaleDateString('en-US', { month: 'long', day: 'numeric' })}`;
+}
+
+// Whether a read decided for `request` may be sent now (PR-7 P2, P3).
+// Returns null to read, or a decision that waits or fails closed.
+function gateFigmaReadForRateLimits({ projectId, trigger, request, readDecider, policy, seat }) {
+  const fileKey = request && request.fileKey;
+  const now = Date.now();
+  // Figma asked Crate to wait (Retry-After) for this plan: nothing is sent.
+  const cooldownUntil = getFigmaPlanCooldownUntil(fileKey, policy, now);
+  if (cooldownUntil) {
+    return readDecider.failForRateLimit(request, cooldownUntil,
+      `Figma asked Crate to wait before reading this file again. Crate can read it ${formatFigmaWaitEnd(cooldownUntil, now)}.`);
+  }
+  // A monthly-capped file whose budget is used up: nothing is sent.
+  const left = getFigmaMonthlyTier1Left(fileKey, policy, seat);
+  if (left !== null && left <= 0) {
+    const until = getNextFigmaMonthStart(now);
+    return readDecider.failForRateLimit(request, until,
+      `Figma's monthly limit of full reads for this file is used up. Crate can read it ${formatFigmaWaitEnd(until, now)}.`);
+  }
+  if (trigger !== 'timer') return null;
+  // Background reads yield to a user-initiated one, and leave a reserve.
+  if (figmaUserInitiatedReads > 0) return readDecider.deferForBudget(request, now + FIGMA_SCHEDULER_USER_READ_YIELD_MS);
+  const plan = getFigmaFilePlan(fileKey, policy);
+  const reserve = FIGMA_RATE_LIMITS.backgroundReserve;
+  if (!figmaRequestScheduler.reserve(projectId, [1, 2], plan, { headroom: reserve })) {
+    const until = Math.max(
+      figmaRequestScheduler.nextRefillAt(1, 1 + reserve[1], plan),
+      figmaRequestScheduler.nextRefillAt(2, 1 + reserve[2], plan)
+    );
+    return readDecider.deferForBudget(request, until);
+  }
+  return null;
+}
+
+// P3: user-initiated reads (Scan Now, a link change, a package) in flight.
+let figmaUserInitiatedReads = 0;
+function beginFigmaUserInitiatedRead() {
+  figmaUserInitiatedReads += 1;
+  let ended = false;
+  return () => {
+    if (ended) return;
+    ended = true;
+    figmaUserInitiatedReads = Math.max(0, figmaUserInitiatedReads - 1);
+  };
+}
 
 function figmaSchedulerJitter(intervalMs, random) {
   const draw = typeof random === 'function' ? random() : Math.random();
@@ -16887,17 +17196,22 @@ function figmaSchedulerJitter(intervalMs, random) {
   return Math.round(intervalMs * (1 + (unit * 2 - 1) * FIGMA_SCHEDULER_JITTER_RATIO));
 }
 
-// True when a poll did real work: a read, an import, a held commit or an
-// error.  Anything else is idle and lengthens the interval.
+// True when a poll was not idle: a read, an import, a held commit, an
+// error, or a file waiting on pacing or the request budget (M1).  Anything
+// else lengthens the interval.
+const FIGMA_WAITING_READ_DECISIONS = Object.freeze(['paced', 'retry-paced', 'request-budget']);
 function isFigmaPollResultActive(result) {
   if (!result || typeof result !== 'object') return false;
   if (result.error) return true;
+  if (Array.isArray(result.errors) && result.errors.length > 0) return true;
   if (result.commitPending === true) return true;
+  if (Number.isSafeInteger(result.waitUntil)) return true;
   if (Number.isSafeInteger(result.addedCount) && result.addedCount > 0) return true;
-  const reads = result.candidateDiagnostics && result.candidateDiagnostics.readDecisionCounts
-    ? result.candidateDiagnostics.readDecisionCounts.read
-    : 0;
-  return Number.isSafeInteger(reads) && reads > 0;
+  const counts = result.candidateDiagnostics && result.candidateDiagnostics.readDecisionCounts
+    ? result.candidateDiagnostics.readDecisionCounts
+    : {};
+  if (Number.isSafeInteger(counts.read) && counts.read > 0) return true;
+  return FIGMA_WAITING_READ_DECISIONS.some(reason => Number.isSafeInteger(counts[reason]) && counts[reason] > 0);
 }
 
 function createFigmaRequestScheduler({
@@ -16908,43 +17222,59 @@ function createFigmaRequestScheduler({
   runPoll,
   getSeat = () => null,
   getRetryAt = () => 0,
-  getVersionCost = () => ({ tier: 3, count: 1 }),
+  getVersionCost = () => ({ tier: 3, count: 1, plan: null }),
+  isUserReadPending = () => false,
 } = {}) {
   const entries = new Map();
   const buckets = new Map();
   let timer = null;
+  let armedDueAt = 0;
+  let armedChunk = false;
   let stopped = false;
 
-  const ratesFor = () => FIGMA_TIER_RATES_PER_MINUTE[getSeat()] || FIGMA_TIER_RATES_PER_MINUTE.unknown;
-  const bucket = (tier) => {
-    const perMinute = ratesFor()[tier];
+  const bucketKey = (tier, plan) => `${tier}|${plan || 'unknown'}`;
+  const bucket = (tier, plan = null) => {
+    const perMinute = getFigmaRatesPerMinute(getSeat(), plan)[tier];
     const ratePerMs = perMinute / 60_000;
     const at = now();
-    let state = buckets.get(tier);
+    const key = bucketKey(tier, plan);
+    let state = buckets.get(key);
     if (!state) {
       state = { tokens: perMinute, updatedAt: at };
-      buckets.set(tier, state);
+      buckets.set(key, state);
     }
     const elapsed = Math.max(0, at - state.updatedAt);
     state.tokens = Math.min(perMinute, state.tokens + elapsed * ratePerMs);
     state.updatedAt = at;
     return { state, perMinute, ratePerMs };
   };
-  const available = (tier) => bucket(tier).state.tokens;
-  // Charged work may go into debt: it delays later timer polls only.
-  const charge = (tier, count = 1) => {
-    const { state } = bucket(tier);
-    state.tokens -= count;
+  const available = (tier, plan = null) => bucket(tier, plan).state.tokens;
+  const capacity = (tier, plan = null) => bucket(tier, plan).perMinute;
+  // What was spent is charged, even into debt: debt delays timer polls only.
+  const charge = (tier, count = 1, plan = null) => {
+    bucket(tier, plan).state.tokens -= count;
   };
-  const tryTake = (tiers) => {
-    const list = Array.isArray(tiers) ? tiers : [tiers];
-    if (list.some(tier => available(tier) < 1)) return false;
-    for (const tier of list) charge(tier, 1);
+  // Takes tokens now if all are there (beyond `headroom` per tier, the
+  // tokens timer work leaves for user reads).  For a project's poll the
+  // tokens are a reservation, refunded when the poll ends: the requests it
+  // really makes are charged by the request observer (B2).
+  const reserve = (projectId, costs, plan = null, { headroom = {} } = {}) => {
+    const list = (Array.isArray(costs) ? costs : [costs]).map(cost => (
+      typeof cost === 'number' ? { tier: cost, count: 1 } : cost
+    ));
+    if (list.some(cost => available(cost.tier, plan) < cost.count + (headroom[cost.tier] || 0))) return false;
+    for (const cost of list) charge(cost.tier, cost.count, plan);
+    const entry = projectId !== null && projectId !== undefined ? entries.get(projectId) : null;
+    if (entry) for (const cost of list) entry.reserved.push({ tier: cost.tier, count: cost.count, plan });
     return true;
   };
+  const tryTake = (tiers, plan = null) => reserve(null, tiers, plan);
+  const refund = (entry) => {
+    for (const cost of entry.reserved.splice(0)) charge(cost.tier, -cost.count, cost.plan);
+  };
   // When `count` tokens of `tier` will be there.
-  const nextRefillAt = (tier, count = 1) => {
-    const { state, ratePerMs } = bucket(tier);
+  const nextRefillAt = (tier, count = 1, plan = null) => {
+    const { state, ratePerMs } = bucket(tier, plan);
     const missing = Math.max(0, count - state.tokens);
     return now() + (ratePerMs > 0 ? Math.ceil(missing / ratePerMs) : FIGMA_SCHEDULER_MAX_INTERVAL_MS);
   };
@@ -16952,24 +17282,33 @@ function createFigmaRequestScheduler({
   const arm = () => {
     if (timer !== null) clearTimer(timer);
     timer = null;
+    armedChunk = false;
     if (stopped || entries.size === 0) return;
     let earliest = Infinity;
     for (const entry of entries.values()) {
       if (!entry.running && entry.nextDueAt < earliest) earliest = entry.nextDueAt;
     }
     if (earliest === Infinity) return;
-    timer = setTimer(figmaRequestSchedulerFire, Math.max(1, earliest - now()));
+    const delay = Math.max(1, earliest - now());
+    armedDueAt = earliest;
+    armedChunk = delay > FIGMA_SCHEDULER_MAX_TIMER_MS;
+    timer = setTimer(figmaRequestSchedulerFire, Math.min(delay, FIGMA_SCHEDULER_MAX_TIMER_MS));
     if (timer && typeof timer.unref === 'function') timer.unref();
   };
 
   const finish = (projectId, entry, result) => {
     if (entries.get(projectId) !== entry) return;
     entry.running = false;
+    refund(entry);
     entry.intervalMs = isFigmaPollResultActive(result)
       ? FIGMA_SCHEDULER_BASE_INTERVAL_MS
       : Math.min(FIGMA_SCHEDULER_MAX_INTERVAL_MS, entry.intervalMs * 2);
     const at = now();
     let nextDueAt = at + figmaSchedulerJitter(entry.intervalMs, random);
+    // A file waiting on pacing or the budget is looked at again when its
+    // wait ends, so "Crate reads it again within N min" holds (M1).
+    const waitUntil = result && Number.isSafeInteger(result.waitUntil) ? result.waitUntil : 0;
+    if (waitUntil > 0) nextDueAt = Math.min(nextDueAt, Math.max(at + 1000, waitUntil + figmaSchedulerJitter(1000, random)));
     const retryAt = result && Number.isSafeInteger(result.retryAt) ? result.retryAt : 0;
     if (retryAt > nextDueAt) nextDueAt = retryAt + figmaSchedulerJitter(1000, random);
     entry.nextDueAt = nextDueAt;
@@ -16977,27 +17316,41 @@ function createFigmaRequestScheduler({
   };
 
   // The timer callback: every due project, and always the earliest one (the
-  // timer was armed for it).
+  // timer was armed for it).  A chunk of a long wait only re-arms.
   function figmaRequestSchedulerFire() {
+    const wokeForChunk = armedChunk && timer !== null;
     // Called early (not by its own timer): the armed timer is replaced.
     if (timer !== null) clearTimer(timer);
     timer = null;
     if (stopped) return;
     const at = now();
+    if (wokeForChunk && at < armedDueAt) {
+      arm();
+      return;
+    }
     const ordered = [...entries.entries()]
       .filter(([, entry]) => !entry.running)
       .sort((left, right) => left[1].nextDueAt - right[1].nextDueAt);
     ordered.forEach(([projectId, entry], index) => {
       if (index > 0 && entry.nextDueAt > at) return;
+      if (!wokeForChunk && index === 0 && entry.nextDueAt - at > FIGMA_SCHEDULER_MAX_TIMER_MS) return;
       const retryAt = getRetryAt(projectId);
       if (Number.isSafeInteger(retryAt) && retryAt > at) {
         entry.nextDueAt = retryAt + figmaSchedulerJitter(1000, random);
         return;
       }
-      const cost = getVersionCost(projectId) || { tier: 3, count: 1 };
-      const count = Math.max(1, Number.isSafeInteger(cost.count) ? cost.count : 1);
-      if (available(cost.tier) < count) {
-        entry.nextDueAt = nextRefillAt(cost.tier, count) + figmaSchedulerJitter(1000, random);
+      // P3: a user-initiated read goes first.
+      if (isUserReadPending()) {
+        entry.nextDueAt = at + FIGMA_SCHEDULER_USER_READ_YIELD_MS;
+        return;
+      }
+      const cost = getVersionCost(projectId) || { tier: 3, count: 1, plan: null };
+      const plan = cost.plan || null;
+      // A version check costs no more than a full bucket (Fable L1).
+      const count = Math.min(capacity(cost.tier, plan), Math.max(1, Number.isSafeInteger(cost.count) ? cost.count : 1));
+      // B2: reserved now, in the same turn as the check.
+      if (!reserve(projectId, [{ tier: cost.tier, count }], plan)) {
+        entry.nextDueAt = nextRefillAt(cost.tier, count, plan) + figmaSchedulerJitter(1000, random);
         return;
       }
       entry.running = true;
@@ -17018,29 +17371,50 @@ function createFigmaRequestScheduler({
         intervalMs: FIGMA_SCHEDULER_BASE_INTERVAL_MS,
         nextDueAt: now() + figmaSchedulerJitter(FIGMA_SCHEDULER_BASE_INTERVAL_MS, random),
         running: false,
+        reserved: [],
       });
       arm();
       return true;
     },
     unregister(projectId) {
-      if (!entries.delete(projectId)) return false;
+      const entry = entries.get(projectId);
+      if (!entry) return false;
+      refund(entry);
+      entries.delete(projectId);
       arm();
       return true;
     },
-    // Nothing polls any more (disconnect, delete all, sign-out): the request
-    // budget starts over for whatever connects next.
+    // Nothing polls any more (disconnect, delete all).  The request budget
+    // is kept: it belongs to the Figma identity (P4).
     clear() {
+      for (const entry of entries.values()) refund(entry);
       entries.clear();
-      buckets.clear();
       arm();
-    },
-    resetBudget() {
-      buckets.clear();
     },
     stop() {
       stopped = true;
       entries.clear();
       arm();
+    },
+    // B3/P4: a Figma connection change.  Every waiting project goes back to
+    // the base interval, due no earlier than `dueAtFor(projectId)` (an
+    // active server cooldown); another identity also starts a new budget.
+    onConnectionChange({ keepBudget = true, dueAtFor = () => 0 } = {}) {
+      if (!keepBudget) buckets.clear();
+      const at = now();
+      for (const [projectId, entry] of entries) {
+        if (entry.running) continue;
+        entry.intervalMs = FIGMA_SCHEDULER_BASE_INTERVAL_MS;
+        const floor = dueAtFor(projectId);
+        entry.nextDueAt = Math.max(
+          at + figmaSchedulerJitter(FIGMA_SCHEDULER_BASE_INTERVAL_MS, random),
+          Number.isSafeInteger(floor) && floor > at ? floor + figmaSchedulerJitter(1000, random) : 0
+        );
+      }
+      arm();
+    },
+    resetBudget() {
+      buckets.clear();
     },
     has: (projectId) => entries.has(projectId),
     keys: () => [...entries.keys()],
@@ -17048,33 +17422,62 @@ function createFigmaRequestScheduler({
     get timerArmed() { return timer !== null; },
     entry: (projectId) => {
       const entry = entries.get(projectId);
-      return entry ? { ...entry } : null;
+      return entry ? { ...entry, reserved: entry.reserved.map(cost => ({ ...cost })) } : null;
     },
     available,
+    capacity,
     charge,
+    reserve,
     tryTake,
     nextRefillAt,
     fire: figmaRequestSchedulerFire,
   };
 }
 
-// How many version checks a project's poll makes, and from which tier.
+// How many version checks a project's poll makes, from which tier, and for
+// which plan.
 function getFigmaPollVersionCost(projectId) {
   const project = getProjects().find(item => item.id === projectId);
   const files = project ? normalizeTrackedFigmaFiles(project.figmaTrackedFiles || []) : [];
   const noMeta = getFigmaRequestState().noMetaAt !== null;
-  return { tier: noMeta ? 1 : 3, count: Math.max(1, files.length) };
+  return {
+    tier: noMeta ? 1 : 3,
+    count: Math.max(1, files.length),
+    plan: files.length > 0 ? getFigmaFilePlan(files[0].key) : null,
+  };
+}
+
+// The wait a timer poll's files reported (pacing or budget), per project,
+// for the scheduler's next due time (M1).
+const figmaPollWaitUntil = new Map();
+function noteFigmaPollWait(projectId, until) {
+  if (!Number.isSafeInteger(until) || until <= 0) return;
+  const current = figmaPollWaitUntil.get(projectId);
+  if (!current || until < current) figmaPollWaitUntil.set(projectId, until);
 }
 
 const figmaRequestScheduler = createFigmaRequestScheduler({
-  runPoll: (projectId, activationToken) => pollFigmaForProject(projectId, false, activationToken),
-  getSeat: () => getFigmaRequestState().rateLimitType,
+  runPoll: async (projectId, activationToken) => {
+    figmaPollWaitUntil.delete(projectId);
+    const result = await pollFigmaForProject(projectId, false, activationToken);
+    const waitUntil = figmaPollWaitUntil.get(projectId);
+    figmaPollWaitUntil.delete(projectId);
+    return waitUntil && result && typeof result === 'object' ? { ...result, waitUntil } : result;
+  },
+  getSeat: getFigmaSeat,
   getRetryAt: (projectId) => {
     const project = getProjects().find(item => item.id === projectId);
     return project ? getFigmaRateLimitRetryAt(projectId, project) : 0;
   },
   getVersionCost: getFigmaPollVersionCost,
+  isUserReadPending: () => figmaUserInitiatedReads > 0,
 });
+
+try {
+  require('./parsers/figma').FigmaParser.configureRequestObserver(handleFigmaApiRequest);
+} catch (error) {
+  console.warn('[crate][figma] request observer unavailable:', sanitizeFigmaRendererIssue(error));
+}
 
 /**
  * Start Figma polling for a project.
@@ -17118,8 +17521,7 @@ async function startFigmaPolling(projectId, activationToken = null) {
   }
 
   // Recurring polls come from the shared scheduler (plan PR-7).
-  figmaRequestScheduler.register(projectId, activationToken);
-  figmaPollers.set(projectId, activationToken);
+  if (figmaRequestScheduler.register(projectId, activationToken)) figmaPollers.set(projectId, activationToken);
 }
 
 /**
@@ -26560,6 +26962,17 @@ end if`;
         let figmaStillReadingBytes = null;
         let figmaScanResult;
         figmaPrePackageReadOwners.set(projectId, prePackageReadOwner);
+        // PR-7 P3: a package's read goes ahead of background polls.  Its
+        // requests are charged like any other (the request observer).
+        const endPrePackageUserRead = beginFigmaUserInitiatedRead();
+        const prePackagePolicy = getFigmaRateLimitPolicy();
+        const prePackageDecider = createFigmaReadDecider({
+          projectId,
+          scanTrackedFiles,
+          trigger: 'manual',
+          rateLimitType: getFigmaSeat(),
+          now: Date.now(),
+        });
         try {
           figmaScanResult = await parser.autoTrackScan({
             sinceMs: watchStart,
@@ -26569,8 +26982,16 @@ end if`;
             fileKeys,
             scopeEntries: scanTrackedFiles,
             signal: prePackageReadOwner.signal,
-            decideFileRead: ({ fileKey, primaryKey, scopeEntry, changeToken }) => {
+            decideFileRead: (request) => {
+              const { fileKey, primaryKey, scopeEntry, changeToken } = request;
               if (!scopeEntry) return null;
+              // During a server cooldown, or with a monthly budget used up,
+              // the package's read is not sent: it fails closed (P2, P3).
+              const limited = gateFigmaReadForRateLimits({
+                projectId, trigger: 'pre-package', request, readDecider: prePackageDecider,
+                policy: prePackagePolicy, seat: getFigmaSeat(),
+              });
+              if (limited) return limited;
               const reuseSummary = getReusableFigmaDocumentSummary(projectId, {
                 primaryKey: primaryKey || fileKey,
                 scopeKey: getFigmaScopeKey(scopeEntry),
@@ -26589,6 +27010,7 @@ end if`;
             }),
           });
         } finally {
+          endPrePackageUserRead();
           if (figmaPrePackageReadOwners.get(projectId) === prePackageReadOwner) figmaPrePackageReadOwners.delete(projectId);
           closeFigmaReadOwner(prePackageReadOwner);
         }
@@ -32147,6 +32569,19 @@ registerTrustedIpcHandler('figma:connect', async (event, token) => {
   advanceFigmaConnectionGeneration();
   purgeAllFigmaScanState();
   clearFigmaRequestState();
+  // PR-7 P4 (and B3): the same Figma identity keeps its server cooldowns,
+  // monthly counts, seat and request budget; another identity starts over.
+  // Either way every waiting project is due again at the base interval, but
+  // never before an active cooldown ends.
+  const identity = adoptFigmaIdentity(verification.identity);
+  if (identity.same && identity.seat) updateFigmaRequestState({ rateLimitType: identity.seat });
+  figmaRequestScheduler.onConnectionChange({
+    keepBudget: identity.same,
+    dueAtFor: (projectId) => {
+      const project = getProjects().find(item => item.id === projectId);
+      return project ? getFigmaProjectPlanCooldownUntil(project) : 0;
+    },
+  });
   // Connect returns now; linked projects are checked in the background and
   // start Figma polling as their checks pass (plan PR-5.1).
   startFigmaConnectPreflights();

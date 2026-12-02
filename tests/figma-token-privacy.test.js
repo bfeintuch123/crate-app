@@ -298,7 +298,14 @@ test('verifyTokenCandidate validates before storage and returns only privacy-saf
     const FigmaParser = loadFigmaParser({ fetchImpl });
     const parser = new FigmaParser();
 
-    assert.deepEqual(await parser.verifyTokenCandidate(candidateToken), { valid: true });
+    // PR-7 P4: besides validity, only a one-way digest of the Figma user id
+    // (whose rate limits these are) comes back; never the id or the email.
+    const verified = await parser.verifyTokenCandidate(candidateToken);
+    assert.deepEqual(Object.keys(verified).sort(), ['identity', 'valid']);
+    assert.equal(verified.valid, true);
+    assert.match(verified.identity, /^[0-9a-f]{16}$/);
+    assert.equal(JSON.stringify(verified).includes('user-id'), false);
+    assert.equal(JSON.stringify(verified).includes('private@example.test'), false);
 
     status = 401;
     const { result, output } = await captureConsole(() => parser.verifyTokenCandidate(candidateToken));

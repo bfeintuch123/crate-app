@@ -772,6 +772,13 @@ async function cleanupProjectsAndTimers() {
   fetchHandler = async () => ({ ok: false, status: 500, json: async () => ({}) });
   await callIpc('settings:update', 'includeDiagnosticReport', false);
   await callIpc('projects:delete-all');
+  // PR-7: the rate-limit policy and request budget belong to a Figma
+  // identity and outlive a test; each test starts with neither.  A connect
+  // by an unknown identity starts a new budget.
+  fakeStoreInstance.delete('figmaRateLimitPolicy');
+  await callIpc('figma:connect', 'cleanup-token');
+  storedFigmaToken = null;
+  fakeStoreInstance.delete('figmaRequestState');
   removeUnsafeTestCacheEntries();
   await waitForCacheCleanupSettled();
   clearTrackedTimers();
@@ -6526,4 +6533,36 @@ test('PR-7: quitting stops the shared scheduler', () => {
   const quit = mainSource.slice(mainSource.indexOf("app.on('before-quit'"), mainSource.indexOf("app.on('before-quit'") + 3000);
   assert.match(quit, /figmaRequestScheduler\.stop\(\);/);
   assert.equal(/setInterval\(\(\) => \{\s*pollFigmaForProject\(/.test(mainSource), false, 'no per-project Figma interval remains');
+});
+
+// ---------- PR-7 fix round 1 ----------
+
+test('B3/P4: reconnecting re-arms watching projects; the same Figma identity keeps an active cooldown, another drops it', async () => {
+  nextFigmaTokenVerification = { valid: true, identity: 'a0a0a0a0a0a0a0a1' };
+  assert.equal((await callIpc('figma:connect', 'token-A')).success, true);
+  const project = await createConnectedFigmaProject('PR-7 reconnect');
+  await waitForCondition(() => figmaSchedulerTimers().length === 1, 'the project is registered');
+  // A server cooldown for the plan of its file (as a 429 records it).
+  const policy = fakeStoreInstance.get('figmaRateLimitPolicy');
+  assert.equal(policy && policy.identity, 'a0a0a0a0a0a0a0a1', 'the identity digest is remembered');
+  policy.cooldowns = { unknown: Date.now() + 20 * 60_000 };
+  fakeStoreInstance.set('figmaRateLimitPolicy', policy);
+
+  // The same identity reconnects: the cooldown stays, and the project is
+  // due when it ends (not stranded, not early).
+  assert.equal((await callIpc('figma:connect', 'token-A2')).success, true);
+  await waitForFigmaLinkChecksSettled();
+  assert.ok(fakeStoreInstance.get('figmaRateLimitPolicy').cooldowns.unknown > Date.now());
+  await waitForCondition(() => figmaSchedulerTimers().length === 1, 're-armed');
+  assert.ok(figmaSchedulerTimers()[0].delay >= 19 * 60_000, `due after the cooldown (${figmaSchedulerTimers()[0].delay} ms)`);
+
+  // Another identity: no cooldown, due at the base interval.
+  nextFigmaTokenVerification = { valid: true, identity: 'b0b0b0b0b0b0b0b2' };
+  assert.equal((await callIpc('figma:connect', 'token-B')).success, true);
+  await waitForFigmaLinkChecksSettled();
+  assert.deepEqual(fakeStoreInstance.get('figmaRateLimitPolicy').cooldowns, {});
+  await waitForCondition(() => figmaSchedulerTimers().length === 1, 're-armed');
+  const delay = figmaSchedulerTimers()[0].delay;
+  assert.ok(delay >= 54_000 && delay <= 66_000, `due at the base interval (${delay} ms)`);
+  void project;
 });
