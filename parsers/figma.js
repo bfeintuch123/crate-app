@@ -147,10 +147,44 @@ function figmaIdsUrlFixedLength(endpointBeforeIds, endpointAfterIds = '') {
 // parts are summarized by the reader and merged in document order.  The
 // work left is a cursor (ids only on disk) that resumes on the next read.
 const FIGMA_SPLIT_MAX_DEPTH = 4;
-const FIGMA_SPLIT_DEFAULT_SHARD_CAP = 40;
-const FIGMA_SPLIT_LOW_SEAT_SHARD_CAP = 4;
 const FIGMA_SPLIT_MAX_RESTARTS = 2;
 const FIGMA_SPLIT_HINT_REPROBE_MS = 24 * 60 * 60 * 1000;
+// Tier 1 requests per pass (Bryant, 2026-12-02, pr6/CAPS-DECISION.md).  A
+// cap bounds every Tier 1 request of the read, its overhead included.
+const FIGMA_SPLIT_CAPS = Object.freeze({
+  // A file of unknown plan or seat: one pass after the user's go-ahead.
+  unknownConsent: 12,
+  // A verified Dev/Full seat: automatic passes, the tokens they leave in
+  // PR-7's per-minute bucket for user reads, and user-started passes.
+  openAutomatic: Object.freeze({ pro: 6, org: 10, enterprise: 12 }),
+  openReserve: Object.freeze({ pro: 2, org: 3, enterprise: 4 }),
+  openUser: Object.freeze({ pro: 20, org: 30, enterprise: 40 }),
+});
+const FIGMA_SPLIT_USER_TRIGGERS = new Set(['manual', 'link-change', 'pre-package']);
+const FIGMA_SPLIT_MODES = new Set(['open', 'capped', 'capped-seat', 'unknown']);
+const FIGMA_SPLIT_OPEN_PLANS = new Set(['pro', 'org', 'enterprise']);
+// A file not known to be open tries one whole read again only on a user's
+// read, at most once in 30 days.
+const FIGMA_SPLIT_CAUTIOUS_REPROBE_MS = 30 * 24 * 60 * 60 * 1000;
+// The longest single wait for a Tier 1 token inside a user's pass.
+const FIGMA_SPLIT_MAX_PACE_WAIT_MS = 60 * 1000;
+// What a file read in parts (or not) says.  Counts only: nothing private.
+const FIGMA_SPLIT_COPY = Object.freeze({
+  'split-offer': 'Figma would not send this file in one piece. Reading it in parts uses up to 12 Figma file reads ' +
+    "(Crate's estimate), taken from the monthly reads shared by all your Figma files. " +
+    'To read it in parts, use Scan Now in Settings again.',
+  'split-paused': 'Crate read part of this large Figma file and stopped to protect your shared monthly Figma reads. ' +
+    'Use Scan Now in Settings to continue (up to 12 more file reads). If the file changes first, Crate has to start again.',
+  'split-changed': 'This Figma file changed while Crate was reading it in parts, so Crate has to start again. ' +
+    'Use Scan Now in Settings when edits pause.',
+  'split-capped': 'Figma would not send this file in one piece. Files on a Starter plan allow only about 6 to 20 full ' +
+    'Figma reads a month, shared across all your files, so Crate does not read this file in parts.',
+  'split-capped-seat': 'Figma would not send this file in one piece. A View or Collab seat allows only about 6 to 20 full ' +
+    'Figma reads a month, shared across all your files, so Crate does not read this file in parts. A Full or Dev seat can.',
+  // A verified Dev/Full seat only: these passes do continue by themselves.
+  'split-incomplete': 'Crate is reading this large Figma file in parts and continues on the next scan.',
+  'split-restart': 'This Figma file changed while Crate was reading it in parts. Crate will read it again shortly.',
+});
 const FIGMA_SPLIT_MAX_CURSOR_ITEMS = 1_500_000;
 const FIGMA_SPLIT_ID_PATTERN = /^[A-Za-z0-9:;_.-]{1,256}$/;
 // Answers that mean "too big to send whole".  A 404, 403, 401, 429 or 5xx is
@@ -253,29 +287,59 @@ function figmaSplitError(reason, message) {
   return safeFigmaParserError(message, { reason, endpointCategory: 'file' });
 }
 
+// The split policy main passes for one read (PR-7's terms, see the caps
+// above): the file's mode, its plan when open, and what started the read.
+// Anything unknown is the cautious mode.
+function normalizeFigmaSplitPolicy(value) {
+  const policy = value && typeof value === 'object' ? value : {};
+  const plan = FIGMA_SPLIT_OPEN_PLANS.has(policy.plan) ? policy.plan : null;
+  let mode = FIGMA_SPLIT_MODES.has(policy.mode) ? policy.mode : 'unknown';
+  if (mode === 'open' && !plan) mode = 'unknown';
+  const trigger = typeof policy.trigger === 'string' ? policy.trigger : 'timer';
+  return { mode, plan, trigger, automatic: !FIGMA_SPLIT_USER_TRIGGERS.has(trigger) };
+}
+
 // What one read knows and decides about splitting.  `input` comes from main
-// (the stored hint and cursor, and the pass's request cap); `output()` goes
-// back to main to keep and store.
+// (the stored hint, offer and cursor, the policy and the request gate);
+// `output()` goes back to main to keep and store.
 function createFigmaSplitContext(input, { changeToken = null, now = Date.now() } = {}) {
   if (!input || typeof input !== 'object') return null;
   const token = normalizeFigmaChangeToken(changeToken);
-  const shardCap = Number.isSafeInteger(input.shardCap) && input.shardCap > 0
-    ? Math.min(input.shardCap, 1000)
-    : FIGMA_SPLIT_DEFAULT_SHARD_CAP;
+  const policy = normalizeFigmaSplitPolicy(input.policy);
+  const gate = typeof input.gate === 'function' ? input.gate : null;
+  const open = policy.mode === 'open';
+  const capped = policy.mode === 'capped' || policy.mode === 'capped-seat';
   const state = {
     hint: input.hint === 'split' ? 'split' : null,
     hintSetAt: Number.isSafeInteger(input.hintSetAt) && input.hintSetAt >= 0 ? input.hintSetAt : null,
     refusals: Number.isSafeInteger(input.refusals) && input.refusals >= 0 ? Math.min(input.refusals, 10) : 0,
+    offeredAt: Number.isSafeInteger(input.offeredAt) && input.offeredAt >= 0 ? input.offeredAt : null,
     cursor: normalizeFigmaSplitCursor(input.cursor, { withNames: true }),
   };
+  // Unknown plan or seat: a Scan Now after the offer was shown is the
+  // user's go-ahead for one pass.
+  const consent = policy.mode === 'unknown' && policy.trigger === 'manual' && state.offeredAt !== null;
+  const cap = open
+    ? (policy.automatic ? FIGMA_SPLIT_CAPS.openAutomatic[policy.plan] : FIGMA_SPLIT_CAPS.openUser[policy.plan])
+    : (consent ? FIGMA_SPLIT_CAPS.unknownConsent : 0);
+  const reserve = open && policy.automatic ? FIGMA_SPLIT_CAPS.openReserve[policy.plan] : 0;
   const context = {
     token,
-    shardCap,
-    used: 0,
-    // Splitting goes straight to the parts while the hint is fresh; once a
-    // day one whole read is tried again (the re-probe).
+    policy,
+    cap,
+    // Every Tier 1 request this read sends.  A `?depth=1` version check fed
+    // this read, so it counts too; /meta is Tier 3 and never counts.
+    used: token && token.source === 'depth1' ? 1 : 0,
+    // Set once the read reads in parts: the cap then bounds `used`.
+    inPass: false,
+    // Splitting goes straight to the parts while the hint is fresh.  An
+    // open file tries one whole read again once a day; any other file only
+    // on a user's read, once in 30 days.
     get useHint() {
-      return state.hint === 'split' && !(Number.isSafeInteger(state.hintSetAt) && now - state.hintSetAt >= FIGMA_SPLIT_HINT_REPROBE_MS);
+      if (state.hint !== 'split') return false;
+      const age = Number.isSafeInteger(state.hintSetAt) ? now - state.hintSetAt : 0;
+      if (open) return age < FIGMA_SPLIT_HINT_REPROBE_MS;
+      return policy.automatic || age < FIGMA_SPLIT_CAUTIOUS_REPROBE_MS;
     },
     // Whether this target resumes a cursor of this version and scope.
     hasCursorFor(target) {
@@ -284,13 +348,74 @@ function createFigmaSplitContext(input, { changeToken = null, now = Date.now() }
         (target.scopeMode !== 'current-page' || cursor.pageId === target.pageId) &&
         figmaChangeTokensEqual(cursor.token, token));
     },
-    shouldSplit(target) {
-      return context.hasCursorFor(target) || context.useHint;
+    // What this read does for a target: 'pass' (read in parts now), 'whole'
+    // (the whole read first) or 'hold' (send nothing; see holdError).  Only
+    // an open file splits, resumes or restarts by itself.
+    planFor(target) {
+      const resume = context.hasCursorFor(target);
+      if (!resume && !context.useHint) return 'whole';
+      if (open) return 'pass';
+      return consent ? 'pass' : 'hold';
     },
-    take() {
-      if (context.used >= shardCap) return false;
-      context.used += 1;
-      return true;
+    // After Figma refused the whole read: whether the same call goes on to
+    // read in parts.
+    passAfterRefusal() {
+      return open || consent;
+    },
+    // The INCOMPLETE answer of a read that sends nothing more: a capped file
+    // never splits; an unknown one shows the offer (and records it), or says
+    // how far its last pass got.
+    holdError(target) {
+      if (capped) {
+        const reason = policy.mode === 'capped-seat' ? 'split-capped-seat' : 'split-capped';
+        return figmaSplitError(reason, FIGMA_SPLIT_COPY[reason]);
+      }
+      if (state.offeredAt === null) state.offeredAt = now;
+      if (context.hasCursorFor(target) && state.cursor.acc.parts > 0) {
+        return figmaSplitError('split-paused', FIGMA_SPLIT_COPY['split-paused']);
+      }
+      return figmaSplitError('split-offer', FIGMA_SPLIT_COPY['split-offer']);
+    },
+    // A pass stopped at its cap (or for a token it may not wait for).
+    capError() {
+      const reason = open ? 'split-incomplete' : 'split-paused';
+      return figmaSplitError(reason, FIGMA_SPLIT_COPY[reason]);
+    },
+    // Called before every Tier 1 request of this read.  In a pass: the cap,
+    // then the gate (an active Retry-After stops; a token not yet there
+    // stops an automatic pass and paces a user's pass).
+    async beforeRequest(signal = null) {
+      if (!context.inPass) {
+        context.used += 1;
+        return;
+      }
+      for (;;) {
+        if (signal && signal.aborted) {
+          throw safeFigmaParserError('The Figma read was stopped.', { reason: 'timeout', endpointCategory: 'file' });
+        }
+        if (context.used >= cap) throw context.capError();
+        let answer = null;
+        try {
+          answer = gate ? gate({ automatic: policy.automatic, reserve, plan: policy.plan }) : null;
+        } catch (_) {
+          throw context.capError();
+        }
+        if (answer && answer.stop) {
+          throw safeFigmaParserError('Figma asked Crate to wait before reading this file again.', {
+            reason: 'rate-limited',
+            endpointCategory: 'file',
+            retryAfterMs: Number.isSafeInteger(answer.retryAfterMs) ? answer.retryAfterMs : null,
+          });
+        }
+        const waitMs = answer && Number.isSafeInteger(answer.waitUntil) ? answer.waitUntil - Date.now() : 0;
+        if (waitMs > 0) {
+          if (policy.automatic || waitMs > FIGMA_SPLIT_MAX_PACE_WAIT_MS) throw context.capError();
+          await abortableFigmaDelay(waitMs, signal);
+          continue;
+        }
+        context.used += 1;
+        return;
+      }
     },
     // A whole read (of the file, or of the page) answered or refused.
     noteWholeRead(error) {
@@ -298,29 +423,27 @@ function createFigmaSplitContext(input, { changeToken = null, now = Date.now() }
         state.hint = null;
         state.hintSetAt = null;
         state.refusals = 0;
+        state.offeredAt = null;
         return;
       }
-      if (error._crateFigmaApiFailureReason === 'response-too-large') {
-        // The byte fuse: never stream that far again before splitting.
-        state.hint = 'split';
-        state.hintSetAt = now;
-        return;
-      }
-      state.refusals = Math.min(10, state.refusals + 1);
-      if (state.refusals >= 2 || state.hint === 'split') {
+      state.refusals = Math.min(10, state.refusals + (error._crateFigmaApiFailureReason === 'response-too-large' ? 0 : 1));
+      // The byte fuse, a repeated refusal, a renewed hint, or any file not
+      // known to be open: never send the whole read again before splitting.
+      if (!open || error._crateFigmaApiFailureReason === 'response-too-large' || state.refusals >= 2 || state.hint === 'split') {
         state.hint = 'split';
         state.hintSetAt = now;
       }
     },
-    // The cursor for this target: the stored one, or a new pass.  A version
-    // change after a pass had read parts counts as a restart.
+    // The cursor for this target: the stored one, or a new pass.  For an
+    // open file, a version change after a pass had read parts counts as a
+    // restart (at most two); any other pass is the user's and starts fresh.
     cursorFor(target) {
       if (context.hasCursorFor(target)) return state.cursor;
       const previous = state.cursor;
       const sameScope = previous && previous.scopeMode === target.scopeMode &&
         (target.scopeMode !== 'current-page' || previous.pageId === target.pageId);
       let restarts = 0;
-      if (sameScope && previous.acc.parts > 0) {
+      if (open && sameScope && previous.acc.parts > 0) {
         if (previous.restarts >= FIGMA_SPLIT_MAX_RESTARTS) {
           state.cursor = null;
           return null;
@@ -329,6 +452,20 @@ function createFigmaSplitContext(input, { changeToken = null, now = Date.now() }
       }
       state.cursor = context.freshCursor(target, restarts, token);
       return state.cursor;
+    },
+    // The file changed under a pass.  Open: start again (at most twice).
+    // Otherwise the pass ends; the next one needs another Scan Now.
+    restartError(target, cursor, liveToken) {
+      if (!open) {
+        state.cursor = null;
+        return figmaSplitError('split-changed', FIGMA_SPLIT_COPY['split-changed']);
+      }
+      if (cursor.restarts >= FIGMA_SPLIT_MAX_RESTARTS) {
+        state.cursor = null;
+        return figmaSplitError('file-changed', 'The Figma file changed during the scan.');
+      }
+      state.cursor = context.freshCursor(target, cursor.restarts + 1, liveToken || cursor.token);
+      return figmaSplitError('split-restart', FIGMA_SPLIT_COPY['split-restart']);
     },
     freshCursor(target, restarts, cursorToken) {
       return {
@@ -351,8 +488,10 @@ function createFigmaSplitContext(input, { changeToken = null, now = Date.now() }
         splitMode: state.hint,
         splitModeSetAt: state.hint ? state.hintSetAt : null,
         splitRefusals: state.refusals,
+        splitOfferedAt: state.hint ? state.offeredAt : null,
         cursor: state.cursor,
         restartCount: state.cursor ? state.cursor.restarts : 0,
+        tier1Requests: context.used,
       };
     },
   };
@@ -824,12 +963,9 @@ function figmaFileFetchFailureWarning(isCurrentPage, failureReason) {
   if (failureReason === 'status-400') {
     return `Figma declined to send this file. Very large files can cause this. ${tail}`;
   }
-  // PR-6: a file read in parts.
-  if (failureReason === 'split-incomplete') {
-    return `Crate is reading this large Figma file in parts and continues on the next scan. ${tail}`;
-  }
-  if (failureReason === 'split-restart') {
-    return `This Figma file changed while Crate was reading it in parts. Crate will read it again shortly. ${tail}`;
+  // PR-6: a file read in parts, or one Crate will not read in parts.
+  if (Object.prototype.hasOwnProperty.call(FIGMA_SPLIT_COPY, failureReason)) {
+    return `${FIGMA_SPLIT_COPY[failureReason]} ${tail}`;
   }
   if (failureReason === 'file-changed') {
     return 'File changed during scan — Crate will retry when edits pause.';
@@ -1580,7 +1716,7 @@ class FigmaParser extends BaseParser {
   }
 
   // PR-6: the split cursor's one shape (memory and disk), and the per-pass
-  // request caps.  Static, so main reaches them through FigmaParser alone.
+  // Tier 1 caps.  Static, so main reaches them through FigmaParser alone.
   static normalizeSplitCursor(value, options = {}) {
     return normalizeFigmaSplitCursor(value, options);
   }
@@ -1589,8 +1725,8 @@ class FigmaParser extends BaseParser {
     return figmaSplitCursorForStorage(value);
   }
 
-  static get SPLIT_SHARD_CAPS() {
-    return { default: FIGMA_SPLIT_DEFAULT_SHARD_CAP, lowSeat: FIGMA_SPLIT_LOW_SEAT_SHARD_CAP };
+  static get SPLIT_CAPS() {
+    return FIGMA_SPLIT_CAPS;
   }
 
   static _normalizeFigmaFileKey(value) {
@@ -2637,7 +2773,9 @@ class FigmaParser extends BaseParser {
         confirmNodeId: extra.confirmNode ? requestedNodeId : null,
         warning,
       };
-      if (split.shouldSplit(target)) return this._runFigmaSplitPass(fileKey, token, target, apiBudget, options);
+      const plan = split.planFor(target);
+      if (plan === 'hold') throw split.holdError(target);
+      if (plan === 'pass') return this._runFigmaSplitPass(fileKey, token, target, apiBudget, options);
       try {
         const summary = await readPage(pageId, extra);
         split.noteWholeRead(null);
@@ -2646,6 +2784,7 @@ class FigmaParser extends BaseParser {
       } catch (error) {
         if (!isFigmaSplitTrigger(error, options && options.signal)) throw error;
         split.noteWholeRead(error);
+        if (!split.passAfterRefusal()) throw split.holdError(target);
         return this._runFigmaSplitPass(fileKey, token, target, apiBudget, options);
       }
     };
@@ -2810,10 +2949,8 @@ class FigmaParser extends BaseParser {
   async _lookupFigmaNodes(fileKey, token, ids, apiBudget, options = {}) {
     const endpoint = `/files/${fileKey}/nodes?ids=${ids.map(id => encodeURIComponent(id)).join(',')}`;
     const answers = options && options.lookupAnswers ? options.lookupAnswers : null;
-    // A split pass spends its request cap on lookups too.
-    if (options && typeof options.takeRequest === 'function' && !options.takeRequest()) {
-      return { failure: { reason: 'split-incomplete', retryAfterMs: null } };
-    }
+    // A split pass spends its request cap on lookups too: the request meter
+    // in _streamFigmaSummary stops one at the cap (a failure, below).
     try {
       const summary = await this._streamFigmaSummary(endpoint, token, { envelope: 'nodes', lookupIds: ids }, apiBudget, options);
       if (answers) answers.succeeded = true;
@@ -2853,14 +2990,18 @@ class FigmaParser extends BaseParser {
 
   /**
    * Entire File with splitting (PR-6): the whole read first, unless a cursor
-   * of this version or the split hint says to read in parts.  A whole read
-   * Figma refuses as too big continues as a split pass in the same call.
+   * of this version or the split hint says to read in parts (or, for a file
+   * not known to be open, to send nothing).  A whole read Figma refuses as
+   * too big continues as a split pass in the same call only for an open
+   * file, or after the user's go-ahead.
    * @private
    */
   async _readEntireFileSummary(fileKey, token, scopeEntry, apiBudget, options = {}) {
     const split = options.split;
     const target = { scopeMode: 'entire-file', warning: typeof (scopeEntry && scopeEntry.warning) === 'string' ? scopeEntry.warning : null };
-    if (split.shouldSplit(target)) return this._runFigmaSplitPass(fileKey, token, target, apiBudget, options);
+    const plan = split.planFor(target);
+    if (plan === 'hold') throw split.holdError(target);
+    if (plan === 'pass') return this._runFigmaSplitPass(fileKey, token, target, apiBudget, options);
     try {
       const summary = await this._readFigmaDocumentSummary(fileKey, token, scopeEntry, apiBudget, options);
       split.noteWholeRead(null);
@@ -2869,6 +3010,7 @@ class FigmaParser extends BaseParser {
     } catch (error) {
       if (!isFigmaSplitTrigger(error, options.signal)) throw error;
       split.noteWholeRead(error);
+      if (!split.passAfterRefusal()) throw split.holdError(target);
       return this._runFigmaSplitPass(fileKey, token, target, apiBudget, options);
     }
   }
@@ -2885,7 +3027,10 @@ class FigmaParser extends BaseParser {
   async _runFigmaSplitPass(fileKey, token, target, apiBudget, options = {}) {
     const split = options.split;
     const signal = options && options.signal ? options.signal : null;
-    const streamOptions = { signal, onProgress: options && options.onProgress };
+    // Every request of the pass goes through the split context's meter.
+    const streamOptions = { signal, onProgress: options && options.onProgress, split };
+    split.inPass = true;
+    if (split.cap <= 0) throw split.holdError(target);
     if (!split.token) {
       throw figmaSplitError('incomplete', 'Crate could not read this Figma file in parts: no version to check it against.');
     }
@@ -2929,22 +3074,21 @@ class FigmaParser extends BaseParser {
         throw figmaSplitError('too-large', 'This Figma file has more images than Crate can read.');
       }
     };
-    // The file changed under the pass (a part it listed is gone): start again
-    // with a new pass, at most twice, then report it.
-    const restart = (liveToken) => {
-      if (cursor.restarts >= FIGMA_SPLIT_MAX_RESTARTS) {
-        split.save(null);
-        return figmaSplitError('file-changed', 'The Figma file changed during the scan.');
-      }
-      split.save(split.freshCursor(target, cursor.restarts + 1, liveToken || cursor.token));
-      return figmaSplitError('split-restart', 'The Figma file changed while Crate was reading it in parts.');
-    };
+    // The file changed under the pass (a part it listed is gone).
+    const restart = (liveToken) => split.restartError(target, cursor, liveToken);
     const pagesFixed = figmaIdsUrlFixedLength(`/files/${fileKey}?ids=`);
     const nodesFixed = figmaIdsUrlFixedLength(`/files/${fileKey}/nodes?ids=`);
     const halves = (item) => {
       const middle = Math.ceil(item.ids.length / 2);
       return [{ ...item, ids: item.ids.slice(0, middle) }, { ...item, ids: item.ids.slice(middle) }];
     };
+    // The parts of a listed container (or the pages of a refused file).  A
+    // listing exists only because its whole was refused, so a single batch
+    // of two or more starts at its halves: the whole set again would repeat
+    // the refused request.
+    const startAtHalves = (batches) => (
+      batches.length === 1 && batches[0].ids.length > 1 ? halves(batches[0]) : batches
+    );
     // The parts a refused item becomes, or null when it cannot be split.
     const partsOf = (item) => {
       if (item.t === 'pages') {
@@ -2971,9 +3115,6 @@ class FigmaParser extends BaseParser {
         cursor.queue.shift();
         split.save(cursor);
         continue;
-      }
-      if (!split.take()) {
-        throw figmaSplitError('split-incomplete', 'Crate read part of this large Figma file and continues on the next scan.');
       }
       let summary;
       try {
@@ -3002,7 +3143,7 @@ class FigmaParser extends BaseParser {
       }
       if (item.t === 'list-pages') {
         const pageIds = (Array.isArray(summary.pages) ? summary.pages : []).map(page => page && page.id).filter(id => typeof id === 'string');
-        const batches = figmaLookupBatches(pageIds, pagesFixed).map(ids => ({ t: 'pages', ids, d: 0 }));
+        const batches = startAtHalves(figmaLookupBatches(pageIds, pagesFixed).map(ids => ({ t: 'pages', ids, d: 0 })));
         cursor.queue.splice(0, 1, ...batches);
       } else if (item.t === 'pages' || item.t === 'nodes') {
         if (Array.isArray(summary.absentIds) && summary.absentIds.length > 0) throw restart(null);
@@ -3028,8 +3169,8 @@ class FigmaParser extends BaseParser {
         nodesAnswered = true;
         if (item.page) cursor.pageName = typeof summary.name === 'string' ? summary.name : cursor.pageName;
         merge(summary);
-        const children = figmaLookupBatches(Array.isArray(summary.childIds) ? summary.childIds : [], nodesFixed)
-          .map(ids => ({ t: 'nodes', ids, d: item.d }));
+        const children = startAtHalves(figmaLookupBatches(Array.isArray(summary.childIds) ? summary.childIds : [], nodesFixed)
+          .map(ids => ({ t: 'nodes', ids, d: item.d })));
         cursor.queue.splice(0, 1, ...children);
       }
       acc.parts += 1;
@@ -3045,10 +3186,7 @@ class FigmaParser extends BaseParser {
     // with.  A failed check is retried by the next pass, alone.
     cursor.needsRecheck = true;
     split.save(cursor);
-    if (cursor.token.source === 'depth1' && !split.take()) {
-      throw figmaSplitError('split-incomplete', 'Crate read part of this large Figma file and continues on the next scan.');
-    }
-    const live = await this._rereadFigmaChangeToken(fileKey, token, cursor.token.source, apiBudget, signal);
+    const live = await this._rereadFigmaChangeToken(fileKey, token, cursor.token.source, apiBudget, signal, split);
     if (!figmaChangeTokensEqual(live, cursor.token)) throw restart(live);
     split.save(null);
     return this._splitPassSummary(cursor, target, null);
@@ -3122,7 +3260,6 @@ class FigmaParser extends BaseParser {
     return this._resolveComponentLookups(fileKey, token, pageSummary, { warning: target.warning || null }, apiBudget, {
       ...options,
       splitMode: true,
-      takeRequest: () => options.split.take(),
       nodesAnswered,
     });
   }
@@ -3131,13 +3268,15 @@ class FigmaParser extends BaseParser {
    * The change token again, from the SAME source the scan used (§5.1).
    * @private
    */
-  async _rereadFigmaChangeToken(fileKey, token, source, apiBudget, signal = null) {
+  async _rereadFigmaChangeToken(fileKey, token, source, apiBudget, signal = null, split = null) {
     const requestOptions = signal ? { signal } : {};
     if (source === 'meta') {
       const data = await this._fetchAPI(`/files/${fileKey}/meta`, token, apiBudget, requestOptions);
       const file = data && typeof data.file === 'object' && data.file ? data.file : {};
       return normalizeFigmaChangeToken({ source: 'meta', version: file.version, touchedAt: file.last_touched_at });
     }
+    // The `?depth=1` source is Tier 1: inside the pass's cap.
+    if (split) await split.beforeRequest(signal);
     const data = await this._fetchAPI(`/files/${fileKey}?depth=1`, token, apiBudget, requestOptions);
     return normalizeFigmaChangeToken({ source: 'depth1', version: data && data.version, touchedAt: data && data.lastModified });
   }
@@ -3181,6 +3320,7 @@ class FigmaParser extends BaseParser {
    */
   async _streamFigmaSummary(endpoint, token, scopeEntry, apiBudget, options = {}) {
     const signal = options && options.signal ? options.signal : null;
+    const split = options && options.split && typeof options.split.beforeRequest === 'function' ? options.split : null;
     const onProgress = options && typeof options.onProgress === 'function' ? options.onProgress : null;
     assertFigmaScanNotRateLimited(apiBudget, endpoint);
     // The document stream has no whole-scan deadline: only its per-request
@@ -3201,6 +3341,8 @@ class FigmaParser extends BaseParser {
       }
       // No request is sent once the scan's time is up.
       if (deadlineAt != null && Date.now() >= deadlineAt) break;
+      // PR-6: every attempt (a retry too) is one Tier 1 request of the read.
+      if (split) await split.beforeRequest(signal);
       const reader = startFigmaReader(scopeEntry, { deadlineAt, signal });
       try {
         const { response, errorBody } = await fetchStreamWithLimits({
@@ -4095,8 +4237,9 @@ module.exports = {
   configureFigmaStreamReaderLauncher,
   normalizeFigmaSplitCursor,
   figmaSplitCursorForStorage,
-  FIGMA_SPLIT_DEFAULT_SHARD_CAP,
-  FIGMA_SPLIT_LOW_SEAT_SHARD_CAP,
+  FIGMA_SPLIT_CAPS,
+  FIGMA_SPLIT_COPY,
   FIGMA_SPLIT_HINT_REPROBE_MS,
+  FIGMA_SPLIT_CAUTIOUS_REPROBE_MS,
   FIGMA_LINK_CHECK_LIMITS,
 };

@@ -6380,19 +6380,15 @@ test('a cached image is reused only when verified and non-empty; a rendered node
 
 // ---------- PR-6: split what Figma refuses ----------
 
-test('PR-6: a page Figma refuses whole is read in parts; a low seat stops at its request cap and the next Scan Now resumes', async () => {
-  const project = await createConnectedFigmaProject('Figma Split Page');
-  await callIpc('projects:set-existing-assets-decision', project.id, 'include');
-  fakeStoreInstance.set('figmaRequestState', { rateLimitType: 'low', noMetaAt: null, noMetaCheckedAt: null });
-  const apiRequests = [];
-  const frames = ['2:1', '2:2', '2:3'].map((id, i) => ({
-    id, type: 'FRAME', name: `Frame ${i}`, fills: [],
-    children: [{ id: `3:${i}`, type: 'RECTANGLE', name: `Split Photo ${i}`, fills: [{ type: 'IMAGE', imageRef: `split-${i}` }] }],
+// A page of eight frames, any two of which Figma refuses together.
+function splitPageFigmaFetch(apiRequests) {
+  const frames = Array.from({ length: 8 }, (_, i) => ({
+    id: `2:${i + 1}`, type: 'FRAME', name: `Frame ${i}`, fills: [],
+    children: [{ id: `3:${i + 1}`, type: 'RECTANGLE', name: `Split Photo ${i}`, fills: [{ type: 'IMAGE', imageRef: `split-${i}` }] }],
   }));
   const page = { id: '1:1', type: 'CANVAS', name: 'Page One', children: frames };
   const tooLarge = () => figmaApiResponse(400, { status: 400, err: 'Request too large' });
-  useRealFigmaAutoTrackScan = true;
-  fetchHandler = recordingFetch(apiRequests, async (endpoint) => {
+  return recordingFetch(apiRequests, async (endpoint) => {
     if (endpoint === '/v1/files/FIG22/meta') {
       return figmaApiResponse(200, { file: { name: 'Brand Cloud', version: '7', last_touched_at: '2026-12-01T10:00:00Z' } });
     }
@@ -6407,47 +6403,78 @@ test('PR-6: a page Figma refuses whole is read in parts; a low seat stops at its
       return figmaApiResponse(200, { nodes: { [ids[0]]: { document: frames.find(f => f.id === ids[0]), components: {} } } });
     }
     if (endpoint === '/v1/files/FIG22/images') {
-      return figmaApiResponse(200, { meta: { images: Object.fromEntries([0, 1, 2].map(i => [`split-${i}`, `https://cdn.figma.example/split-${i}.png`])) } });
+      return figmaApiResponse(200, { meta: { images: Object.fromEntries(frames.map((_, i) => [`split-${i}`, `https://cdn.figma.example/split-${i}.png`])) } });
     }
     if (endpoint.startsWith('/split-')) return { ok: true, status: 200, buffer: async () => Buffer.from(`bytes ${endpoint}`), json: async () => ({}) };
     throw new Error(`Unexpected Figma API request: ${endpoint}`);
   });
-  try {
-    // A low seat: the refused page read, then at most four parts in a pass.
-    assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
-    assert.deepEqual(apiRequests, [
-      '/v1/files/FIG22/meta',
-      '/v1/files/FIG22',
-      `/v1/files/FIG22/nodes?ids=${encodeURIComponent('1:1')}&depth=1`,
-      `/v1/files/FIG22/nodes?ids=${['2:1', '2:2', '2:3'].map(encodeURIComponent).join(',')}`,
-      `/v1/files/FIG22/nodes?ids=${['2:1', '2:2'].map(encodeURIComponent).join(',')}`,
-      `/v1/files/FIG22/nodes?ids=${encodeURIComponent('2:1')}`,
-    ]);
-    assert.equal(figmaAutoCount(await projectById(project.id)), 0, 'nothing is imported from an unfinished pass');
-    let workspace = await callIpc('projects:get-asset-workspace', project.id);
-    assert.notEqual(workspace.trackedFigmaFiles[0].figmaScanStatus, 'ready');
+}
 
-    // The next Scan Now resumes where the pass stopped: no page read again.
+const tier1Requests = apiRequests => apiRequests.filter(endpoint => endpoint.startsWith('/v1/files/FIG22') &&
+  endpoint !== '/v1/files/FIG22/meta' && endpoint !== '/v1/files/FIG22/images');
+
+test('PR-6 caps: a page Figma refuses whole shows the cost first; the next Scan Now reads 12 Tier 1 parts; the Scan Now after finishes', async () => {
+  const project = await createConnectedFigmaProject('Figma Split Page');
+  await callIpc('projects:set-existing-assets-decision', project.id, 'include');
+  const apiRequests = [];
+  useRealFigmaAutoTrackScan = true;
+  fetchHandler = splitPageFigmaFetch(apiRequests);
+  const trackedEntry = async () => (await projectById(project.id)).figmaSession.trackedFiles[0];
+  // Unknown plan and seat: the refused page read, then the offer.
+  assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+  assert.deepEqual(apiRequests, ['/v1/files/FIG22/meta', '/v1/files/FIG22']);
+  let entry = await trackedEntry();
+  assert.equal(entry.fileFetchFailureReason, 'split-offer');
+  assert.match(entry.warning, /up to 12 Figma file reads/);
+  assert.equal(figmaAutoCount(await projectById(project.id)), 0);
+
+  // The go-ahead: straight to the parts, twelve Tier 1 requests, no more.
+  apiRequests.length = 0;
+  assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+  assert.equal(apiRequests[0], '/v1/files/FIG22/meta');
+  assert.equal(apiRequests.includes('/v1/files/FIG22'), false, 'no whole page read again');
+  assert.equal(tier1Requests(apiRequests).length, 12);
+  entry = await trackedEntry();
+  assert.equal(entry.fileFetchFailureReason, 'split-paused');
+  assert.equal(figmaAutoCount(await projectById(project.id)), 0, 'nothing is imported from an unfinished pass');
+  let workspace = await callIpc('projects:get-asset-workspace', project.id);
+  assert.notEqual(workspace.trackedFigmaFiles[0].figmaScanStatus, 'ready');
+
+  // The next Scan Now resumes where the pass stopped and finishes.
+  apiRequests.length = 0;
+  assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+  assert.equal(tier1Requests(apiRequests).length, 3, 'the last three frames');
+  assert.deepEqual(apiRequests.filter(endpoint => endpoint.startsWith('/v1/')).slice(-2), ['/v1/files/FIG22/meta', '/v1/files/FIG22/images']);
+  const fresh = await projectById(project.id);
+  assert.equal(figmaAutoCount(fresh), 8);
+  assert.equal(fresh.files.filter(file => file.source === 'figma-auto').every(file => file.figmaPageId === '1:1'), true);
+  // A part read in the first pass keeps its layer name: the cursor was
+  // resumed from memory, where names are kept (never from disk).
+  assert.ok(fresh.files.some(file => file.source === 'figma-auto' && /Split_Photo_0/.test(file.name)), 'frame 2:1\'s name survived the resume');
+  workspace = await callIpc('projects:get-asset-workspace', project.id);
+  assert.equal(workspace.trackedFigmaFiles[0].figmaScanStatus, 'ready');
+  // No signed URL reached the store (the cursor itself holds ids only:
+  // tests/figma-split.test.js and figma-change-detection.test.js).
+  assert.doesNotMatch(JSON.stringify(fakeStoreInstance.data), /cdn\.figma\.example/);
+});
+
+test('PR-6 caps: a View/Collab seat never splits: the refusal says why, and the next Scan Now sends no Tier 1', async () => {
+  const project = await createConnectedFigmaProject('Figma Split Low Seat');
+  await callIpc('projects:set-existing-assets-decision', project.id, 'include');
+  fakeStoreInstance.set('figmaRequestState', { rateLimitType: 'low', noMetaAt: null, noMetaCheckedAt: null });
+  const apiRequests = [];
+  useRealFigmaAutoTrackScan = true;
+  fetchHandler = splitPageFigmaFetch(apiRequests);
+  try {
+    assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+    assert.deepEqual(apiRequests, ['/v1/files/FIG22/meta', '/v1/files/FIG22']);
+    const entry = (await projectById(project.id)).figmaSession.trackedFiles[0];
+    assert.equal(entry.fileFetchFailureReason, 'split-capped-seat');
+    assert.match(entry.warning, /A View or Collab seat allows only about 6 to 20 full Figma reads a month/);
     apiRequests.length = 0;
     assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
-    assert.deepEqual(apiRequests.filter(endpoint => endpoint.startsWith('/v1/')), [
-      '/v1/files/FIG22/meta',
-      `/v1/files/FIG22/nodes?ids=${encodeURIComponent('2:2')}`,
-      `/v1/files/FIG22/nodes?ids=${encodeURIComponent('2:3')}`,
-      '/v1/files/FIG22/meta',
-      '/v1/files/FIG22/images',
-    ]);
-    const fresh = await projectById(project.id);
-    assert.equal(figmaAutoCount(fresh), 3);
-    assert.equal(fresh.files.filter(file => file.source === 'figma-auto').every(file => file.figmaPageId === '1:1'), true);
-    // The part read in the first pass keeps its layer name: the cursor was
-    // resumed from memory, where names are kept (never from disk).
-    assert.ok(fresh.files.some(file => file.source === 'figma-auto' && /Split_Photo_0/.test(file.name)), 'frame 2:1\'s name survived the resume');
-    workspace = await callIpc('projects:get-asset-workspace', project.id);
-    assert.equal(workspace.trackedFigmaFiles[0].figmaScanStatus, 'ready');
-    // No signed URL reached the store (the cursor itself holds ids only:
-    // tests/figma-split.test.js and figma-change-detection.test.js).
-    assert.doesNotMatch(JSON.stringify(fakeStoreInstance.data), /cdn\.figma\.example/);
+    assert.deepEqual(tier1Requests(apiRequests), [], 'not even on Scan Now');
+    assert.equal(figmaAutoCount(await projectById(project.id)), 0);
   } finally {
     fakeStoreInstance.delete('figmaRequestState');
   }

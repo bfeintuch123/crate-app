@@ -1432,11 +1432,12 @@ test('PR-6: a split read\'s progress is kept in memory, fenced, newest first, an
     fileKey: 'K', primaryKey: 'K', scopeEntry: { scopeMode: 'entire-file' }, changeToken,
     run: async () => { if (gate) await gate; return { extractResult: { scope: { fileFetchStatus: 'failed' }, splitState: state } }; },
   });
-  const state = { splitMode: 'split', splitModeSetAt: 100, splitRefusals: 2, cursor };
+  const state = { splitMode: 'split', splitModeSetAt: 100, splitRefusals: 2, splitOfferedAt: 101, cursor };
   await splitRead(lane.openFigmaReadOwner('P1', 'session'), state);
   const kept = plain(lane.getRememberedFigmaSplitState('P1', 'K', 'scope:entire-file'));
   assert.equal(kept.hint, 'split');
   assert.equal(kept.refusals, 2);
+  assert.equal(kept.offeredAt, 101, 'PR-6 caps: the offer is kept with the hint');
   assert.equal(kept.cursor.acc.refNames['ref-a'], 'Hero', 'names stay in memory');
   // An older read that ends later does not replace it.
   const slow = deferred();

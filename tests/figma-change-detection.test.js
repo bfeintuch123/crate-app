@@ -203,6 +203,7 @@ function loadMainStateRules() {
       'clearFigmaAssetsCompleteForFileKeys', 'figmaScopeRank', 'normalizeFigmaFetchStatus',
       'normalizeFigmaFetchFailureReason', 'getFigmaTrackedFileScanStatus', 'figmaDeferredScopeEntry',
       'getFigmaFailureCategory', 'normalizeFigmaScanManifest', 'figmaSplitRowFields', 'withFigmaKnownPages',
+      'getFigmaSplitPolicy', 'createFigmaSplitGate',
     ].map(name => extractTopLevelFunction(source, name)),
     'globalThis.rules = { createFigmaReadDecider, recordFigmaScanStateAfterRead, clearFigmaAssetsCompleteForFileKeys, '
       + 'getFigmaScanStateStore, figmaChangeTokensMatch, getFigmaTrackedFileScanStatus, getFigmaScopeKey, getFigmaFailureCategory, '
@@ -220,15 +221,17 @@ function loadMainStateRules() {
         _normalizeFigmaFileKey: key => (typeof key === 'string' && /^[A-Za-z0-9]+$/.test(key) ? key : null),
         // PR-6: the stored form of a split cursor comes from the parser.
         splitCursorForStorage: require('../parsers/figma').FigmaParser.splitCursorForStorage,
-        SPLIT_SHARD_CAPS: require('../parsers/figma').FigmaParser.SPLIT_SHARD_CAPS,
       },
     }),
-    // PR-6 withFigmaKnownPages: the remembered split state and the seat.
+    // PR-6 withFigmaKnownPages: the remembered split state, the seat and
+    // the project's Retry-After.
     FIGMA_SCOPE_ENTIRE_FILE: 'entire-file',
     rememberedSplit: null,
     requestState: { rateLimitType: null },
+    retryAt: 0,
     getRememberedFigmaSplitState: () => context.rememberedSplit,
     getFigmaRequestState: () => context.requestState,
+    getFigmaRateLimitRetryAt: () => context.retryAt,
   };
   vm.runInNewContext(code, context);
   context.rules.context = context;
@@ -855,11 +858,12 @@ test('a read stores its split hint and cursor in the row, ids only; a read that 
   const rules = loadMainStateRules();
   completeRead(rules, {
     fileFetchStatus: 'failed', fileFetchFailureReason: 'split-incomplete', assetFetchStatus: 'not-attempted',
-    splitStates: { KEY1: { splitMode: 'split', splitModeSetAt: T0 - 5, splitRefusals: 2, cursor: SPLIT_CURSOR, restartCount: 1 } },
+    splitStates: { KEY1: { splitMode: 'split', splitModeSetAt: T0 - 5, splitRefusals: 2, splitOfferedAt: T0 - 4, cursor: SPLIT_CURSOR, restartCount: 1 } },
   });
   const stored = row(rules);
   assert.equal(stored.splitMode, 'split');
   assert.equal(stored.splitModeSetAt, T0 - 5);
+  assert.equal(stored.splitOfferedAt, T0 - 4, 'PR-6 caps: when the cost of reading in parts was shown');
   assert.equal(stored.splitRefusals, 2);
   assert.equal(stored.restartCount, 1);
   assert.deepEqual(stored.splitCursor.queue, SPLIT_CURSOR.queue);
@@ -874,6 +878,10 @@ test('a read stores its split hint and cursor in the row, ids only; a read that 
   assert.equal(row(rules).splitCursor, null);
   assert.equal(row(rules).restartCount, 0);
   assert.equal(row(rules).splitMode, 'split', 'the hint is kept across versions');
+  // A whole read that Figma sent clears the hint and the offer with it.
+  completeRead(rules, { now: T0 + 3000, splitStates: { KEY1: { splitMode: null, splitModeSetAt: null, splitRefusals: 0, splitOfferedAt: T0, cursor: null } } });
+  assert.equal(row(rules).splitMode, null);
+  assert.equal(row(rules).splitOfferedAt, null, 'no offer without the hint');
 });
 
 test('a malformed stored cursor is no cursor (a new pass starts)', () => {
@@ -910,28 +918,53 @@ test('a split pass the file kept changing under is paced longer with each restar
   }
 });
 
-test('each scan gets its split state: memory first, then the row, with 4 requests on a low seat and 40 otherwise', () => {
+test('each scan gets its split state (memory first, then the row), its policy for the trigger, and the Retry-After gate', () => {
   const rules = loadMainStateRules();
   completeRead(rules, {
-    fileFetchStatus: 'failed', fileFetchFailureReason: 'split-incomplete', assetFetchStatus: 'not-attempted',
-    splitStates: { KEY1: { splitMode: 'split', splitModeSetAt: T0 - 5, splitRefusals: 2, cursor: SPLIT_CURSOR } },
+    fileFetchFailureReason: 'split-paused', fileFetchStatus: 'failed', assetFetchStatus: 'not-attempted',
+    splitStates: { KEY1: { splitMode: 'split', splitModeSetAt: T0 - 5, splitRefusals: 2, splitOfferedAt: T0 - 4, cursor: SPLIT_CURSOR } },
   });
-  let [entry] = plain(rules.withFigmaKnownPages('P1', TRACKED));
+  let [entry] = plain(rules.withFigmaKnownPages('P1', TRACKED, 'manual'));
   assert.equal(entry.knownPageId, '1:1');
   assert.equal(entry.split.hint, 'split');
   assert.equal(entry.split.hintSetAt, T0 - 5);
   assert.equal(entry.split.refusals, 2);
+  assert.equal(entry.split.offeredAt, T0 - 4, 'the offer: the next Scan Now is the go-ahead');
   assert.deepEqual(entry.split.cursor.queue, SPLIT_CURSOR.queue, 'the stored cursor');
-  assert.equal(entry.split.shardCap, 40);
+  // Before PR-7: no file's plan is known, so no file is open.
+  assert.deepEqual(entry.split.policy, { mode: 'unknown', plan: null, trigger: 'manual' });
+  for (const trigger of ['initial', 'timer', 'link-change', 'pre-package']) {
+    assert.equal(plain(rules.withFigmaKnownPages('P1', TRACKED, trigger))[0].split.policy.trigger, trigger);
+  }
+  assert.equal(plain(rules.withFigmaKnownPages('P1', TRACKED))[0].split.policy.trigger, 'timer', 'a timer when not said');
   rules.context.requestState = { rateLimitType: 'low' };
-  assert.equal(plain(rules.withFigmaKnownPages('P1', TRACKED))[0].split.shardCap, 4, 'a low seat');
+  assert.equal(plain(rules.withFigmaKnownPages('P1', TRACKED, 'manual'))[0].split.policy.mode, 'capped-seat', 'a View/Collab seat');
+  rules.context.requestState = { rateLimitType: 'high' };
+  assert.equal(plain(rules.withFigmaKnownPages('P1', TRACKED, 'manual'))[0].split.policy.mode, 'unknown', 'a Full seat of unknown plan');
+  // The gate: nothing is sent while the project waits for Figma.
+  const [live] = rules.withFigmaKnownPages('P1', TRACKED, 'manual');
+  assert.equal(live.split.gate({ automatic: false, reserve: 0, plan: null }), null);
+  rules.context.retryAt = Date.now() + 30_000;
+  const stop = live.split.gate({ automatic: false, reserve: 0, plan: null });
+  assert.equal(stop.stop, 'rate-limited');
+  assert.ok(stop.retryAfterMs > 25_000 && stop.retryAfterMs <= 30_000);
+  rules.context.retryAt = 0;
   // What this session learned (with names) comes before the row.
-  rules.context.rememberedSplit = { hint: null, hintSetAt: null, refusals: 0, cursor: null };
-  [entry] = plain(rules.withFigmaKnownPages('P1', TRACKED));
+  rules.context.rememberedSplit = { hint: null, hintSetAt: null, refusals: 0, offeredAt: null, cursor: null };
+  [entry] = plain(rules.withFigmaKnownPages('P1', TRACKED, 'manual'));
   assert.equal(entry.split.hint, null);
+  assert.equal(entry.split.offeredAt, null);
   assert.equal(entry.split.cursor, null);
+  assert.equal(entry.split.policy.mode, 'unknown');
   // Entire File gets its split state too, and no page.
   const [entire] = plain(rules.withFigmaKnownPages('P1', [{ key: 'KEY1', primaryKey: 'KEY1', scopeMode: 'entire-file' }]));
   assert.equal(entire.knownPageId, undefined);
   assert.ok(entire.split);
+  // The two callers: a poll passes its own trigger, a package scan its own.
+  const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+  const calls = main.match(/withFigmaKnownPages\(projectId, expandFigmaTrackedFilesForScan\(rawTrackedFiles\)(, [^)]*)?\)/g);
+  assert.deepEqual(calls, [
+    "withFigmaKnownPages(projectId, expandFigmaTrackedFilesForScan(rawTrackedFiles), trigger)",
+    "withFigmaKnownPages(projectId, expandFigmaTrackedFilesForScan(rawTrackedFiles), 'pre-package')",
+  ]);
 });

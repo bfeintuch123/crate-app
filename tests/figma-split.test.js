@@ -184,8 +184,13 @@ const enc = id => encodeURIComponent(id);
 const refsInOrder = result => result.assets.map(asset => asset.imageRef);
 const endpoints = requests => requests.map(request => request.endpoint);
 
-function extract(parser, scopeEntry, { split = {}, changeToken = TOKEN } = {}) {
-  return quietly(() => parser.extractAssetsFromFileKey('K', scopeEntry, null, { splitInput: split, changeToken }));
+// The split algorithm's own tests run as a verified Enterprise Dev/Full
+// seat on a user's read (a pass of up to 40 Tier 1 requests); the caps by
+// mode and trigger have their own tests below.
+const OPEN_USER = { mode: 'open', plan: 'enterprise', trigger: 'manual' };
+function extract(parser, scopeEntry, { split = {}, changeToken = TOKEN, policy = OPEN_USER, gate = null } = {}) {
+  const splitInput = split ? { policy, ...(gate ? { gate } : {}), ...split } : split;
+  return quietly(() => parser.extractAssetsFromFileKey('K', scopeEntry, null, { splitInput, changeToken }));
 }
 
 // The whole-document walk of the same fixture, with no size limit.
@@ -208,12 +213,11 @@ test('a 400 "too large" on the whole file splits it, page by page and frame by f
   assert.deepEqual(endpoints(requests), [
     '/files/K',
     '/files/K?depth=1',
-    `/files/K?ids=${enc('1:1')},${enc('1:2')},${enc('1:3')}`,
+    // PR-6 caps: the parts of a refused whole start at its halves.
     `/files/K?ids=${enc('1:1')},${enc('1:2')}`,
     `/files/K?ids=${enc('1:1')}`,
     `/files/K?ids=${enc('1:2')}`,
     `/files/K/nodes?ids=${enc('1:2')}&depth=1`,
-    `/files/K/nodes?ids=${['3:1', '3:2', '3:3', '3:4', '3:9'].map(enc).join(',')}`,
     `/files/K/nodes?ids=${['3:1', '3:2', '3:3'].map(enc).join(',')}`,
     `/files/K/nodes?ids=${['3:1', '3:2'].map(enc).join(',')}`,
     `/files/K/nodes?ids=${enc('3:3')}`,
@@ -221,7 +225,6 @@ test('a 400 "too large" on the whole file splits it, page by page and frame by f
     `/files/K/nodes?ids=${enc('3:4')}`,
     `/files/K/nodes?ids=${enc('3:9')}`,
     `/files/K/nodes?ids=${enc('3:9')}&depth=1`,
-    `/files/K/nodes?ids=${['5:1', '5:2'].map(enc).join(',')}`,
     `/files/K/nodes?ids=${enc('5:1')}`,
     `/files/K/nodes?ids=${enc('5:2')}`,
     `/files/K?ids=${enc('1:3')}`,
@@ -422,7 +425,8 @@ test('the request cap stops a pass with its place kept; a stored cursor resumes 
   const doc = bigFixture();
   const { loaded } = loadParserWithFetch(figmaFor(doc));
   const capped = loadParserWithFetch(figmaFor(doc));
-  const first = await extract(capped.parser, ENTIRE, { split: { hint: 'split', hintSetAt: Date.now(), shardCap: 6 } });
+  // An automatic pass on a Pro seat: six Tier 1 requests.
+  const first = await extract(capped.parser, ENTIRE, { split: { hint: 'split', hintSetAt: Date.now() }, policy: { mode: 'open', plan: 'pro', trigger: 'timer' } });
   assert.equal(first.scope.fileFetchStatus, 'failed');
   assert.equal(first.scope.fileFetchFailureReason, 'split-incomplete');
   assert.match(first.scope.warning, /in parts/);
@@ -432,7 +436,7 @@ test('the request cap stops a pass with its place kept; a stored cursor resumes 
   assert.equal(JSON.stringify(stored).includes('Photo'), false, 'no layer names on disk');
   assert.equal('refNames' in stored.acc, false);
   const resumed = loadParserWithFetch(figmaFor(doc));
-  const second = await extract(resumed.parser, ENTIRE, { split: { hint: 'split', hintSetAt: Date.now(), cursor: stored, shardCap: 40 } });
+  const second = await extract(resumed.parser, ENTIRE, { split: { hint: 'split', hintSetAt: Date.now(), cursor: stored } });
   assert.equal(second.scope.fileFetchStatus, 'success');
   const all = endpoints(capped.requests).concat(endpoints(resumed.requests));
   assert.equal(new Set(all.filter(endpoint => endpoint.includes('nodes') || endpoint.includes('ids='))).size,
@@ -443,15 +447,6 @@ test('the request cap stops a pass with its place kept; a stored cursor resumes 
   // ref-a2 was only in a part read before it.
   assert.match(second.assets.find(asset => asset.imageRef === 'ref-a2').name, /__ref-a2$/);
   assert.match(first.splitState.cursor.acc.refNames['ref-a2'], /Footer Photo/, 'the name was known in memory');
-});
-
-test('a low seat spends at most four requests per pass', async () => {
-  const doc = bigFixture();
-  const { parser, requests, loaded } = loadParserWithFetch(figmaFor(doc));
-  assert.equal(loaded.FIGMA_SPLIT_LOW_SEAT_SHARD_CAP, 4);
-  const result = await extract(parser, ENTIRE, { split: { hint: 'split', hintSetAt: Date.now(), shardCap: loaded.FIGMA_SPLIT_LOW_SEAT_SHARD_CAP } });
-  assert.equal(result.scope.fileFetchFailureReason, 'split-incomplete');
-  assert.equal(requests.length, 4);
 });
 
 test('a part that disappears mid-pass restarts it; a 429 stops it with its place kept', async () => {
@@ -483,6 +478,316 @@ test('an aborted read never splits', async () => {
   assert.deepEqual(endpoints(requests), ['/files/K']);
   assert.equal(result.splitState.splitRefusals, 0, 'an aborted read is no refusal');
   assert.equal(result.splitState.cursor, null, 'and starts no split pass');
+});
+
+// ---------- PR-6 caps (pr6/CAPS-DECISION.md) ----------
+// Tier 1 per Figma's rate-limit page: GET file (any query) and file nodes.
+// /meta is Tier 3 and the image map Tier 2: never counted.
+const tier1 = requests => endpoints(requests).filter(endpoint => endpoint !== '/files/K/meta' && endpoint !== '/files/K/images');
+const unknownOn = trigger => ({ mode: 'unknown', trigger });
+const DEPTH1_TOKEN = { source: 'depth1', version: '7', touchedAt: '2026-12-01T10:00:00Z' };
+const DAY = 24 * 60 * 60 * 1000;
+// A file Figma refuses whole whose page sets all fit.
+const justTooBig = doc => ({ limit: JSON.stringify(doc).length - 1 });
+// One page of `count` frames, any two of which Figma refuses together.
+function wideFixture(count) {
+  const frames = Array.from({ length: count }, (_, i) => frame(`2:${i + 1}`, `F${i}`, [rect(`3:${i + 1}`, `P${i}`, `ref-w${i}`, 4800)]));
+  return { name: 'Wide', version: '7', document: node('0:0', 'DOCUMENT', 'Doc', { children: [node('1:1', 'CANVAS', 'Page', { children: frames })] }) };
+}
+// A gate that records what it was asked and answers from `answers` (by
+// call number), else sends.
+function recordingGate(answers = {}) {
+  const calls = [];
+  const gate = (ask) => {
+    calls.push(ask);
+    const answer = answers[calls.length];
+    return typeof answer === 'function' ? answer() : (answer || null);
+  };
+  return { gate, calls };
+}
+
+test('caps, unknown: the first refusal of a whole read stops with the cost warning, on every trigger; nothing is split', async () => {
+  const { loaded } = loadParserWithFetch(figmaFor(bigFixture()));
+  for (const trigger of ['initial', 'timer', 'link-change', 'pre-package', 'manual']) {
+    const { parser, requests } = loadParserWithFetch(figmaFor(bigFixture()));
+    const result = await extract(parser, ENTIRE, { policy: unknownOn(trigger) });
+    assert.deepEqual(endpoints(requests), ['/files/K'], `${trigger}: the whole read only`);
+    assert.equal(result.scope.fileFetchFailureReason, 'split-offer', trigger);
+    assert.ok(result.scope.warning.startsWith(loaded.FIGMA_SPLIT_COPY['split-offer']), trigger);
+    assert.match(result.scope.warning, /would not send this file in one piece/);
+    assert.match(result.scope.warning, /up to 12 Figma file reads \(Crate's estimate\)/);
+    assert.match(result.scope.warning, /shared by all your Figma files/);
+    assert.match(result.scope.warning, /use Scan Now in Settings again/);
+    assert.equal(result.splitState.splitMode, 'split', `${trigger}: the hint is set at the first refusal`);
+    assert.ok(Number.isSafeInteger(result.splitState.splitOfferedAt), `${trigger}: the offer is recorded`);
+    assert.equal(result.splitState.cursor, null, `${trigger}: no pass started`);
+  }
+  // A Current Page read: the same.
+  const page = loadParserWithFetch(figmaFor(bigFixture()));
+  const result = await extract(page.parser, PAGE_TWO, { policy: unknownOn('manual') });
+  assert.deepEqual(endpoints(page.requests), [`/files/K?ids=${enc('1:2')}`]);
+  assert.equal(result.scope.fileFetchFailureReason, 'split-offer');
+});
+
+test('caps, unknown: a Scan Now after the offer reads in parts, at most 12 Tier 1 requests in total, overhead included', async () => {
+  const offered = { hint: 'split', hintSetAt: Date.now(), offeredAt: Date.now() };
+  const meta = loadParserWithFetch(figmaFor(bigFixture()));
+  const first = await extract(meta.parser, ENTIRE, { split: offered, policy: unknownOn('manual') });
+  assert.notEqual(endpoints(meta.requests)[0], '/files/K', 'straight to the parts');
+  assert.equal(tier1(meta.requests).length, 12, 'twelve Tier 1 requests, no more');
+  assert.equal(first.splitState.tier1Requests, 12);
+  assert.equal(first.scope.fileFetchFailureReason, 'split-paused');
+  assert.match(first.scope.warning, /Use Scan Now in Settings to continue/);
+  assert.ok(first.splitState.cursor.acc.parts > 0, 'the place is kept');
+  // A token without /meta: the version check that fed the read is one of the 12.
+  const depth1 = loadParserWithFetch(figmaFor(bigFixture()));
+  const second = await extract(depth1.parser, ENTIRE, { split: offered, policy: unknownOn('manual'), changeToken: DEPTH1_TOKEN });
+  assert.equal(tier1(depth1.requests).length, 11, 'eleven sent: the version check was the twelfth');
+  assert.equal(second.splitState.tier1Requests, 12);
+});
+
+test('caps, unknown: no automatic resume (timer, first scan, link change and Package send nothing); the next Scan Now resumes', async () => {
+  const doc = bigFixture();
+  const offered = { hint: 'split', hintSetAt: Date.now(), offeredAt: Date.now() };
+  const first = await extract(loadParserWithFetch(figmaFor(doc)).parser, ENTIRE, { split: offered, policy: unknownOn('manual') });
+  const cursor = first.splitState.cursor;
+  assert.ok(cursor && cursor.queue.length > 0);
+  for (const trigger of ['timer', 'initial', 'link-change', 'pre-package']) {
+    const { parser, requests } = loadParserWithFetch(figmaFor(doc));
+    const held = await extract(parser, ENTIRE, { split: { ...offered, cursor }, policy: unknownOn(trigger) });
+    assert.deepEqual(endpoints(requests), [], `${trigger}: nothing sent`);
+    assert.equal(held.scope.fileFetchFailureReason, 'split-paused', trigger);
+    assert.deepEqual(held.splitState.cursor.queue, cursor.queue, `${trigger}: the place is still kept`);
+  }
+  const resumed = loadParserWithFetch(figmaFor(doc));
+  const done = await extract(resumed.parser, ENTIRE, { split: { ...offered, cursor }, policy: unknownOn('manual') });
+  assert.equal(done.scope.fileFetchStatus, 'success');
+  assert.ok(tier1(resumed.requests).length <= 12);
+  assert.deepEqual(refsInOrder(done), refsInOrder(await wholeWalk(doc, ENTIRE)));
+});
+
+test('caps, unknown: a Scan Now before any offer only shows it; a version change ends a go-ahead pass with no restart', async () => {
+  const doc = bigFixture();
+  // A hint without an offer (learned while the file was open, say).
+  const shown = loadParserWithFetch(figmaFor(doc));
+  const offer = await extract(shown.parser, ENTIRE, { split: { hint: 'split', hintSetAt: Date.now() }, policy: unknownOn('manual') });
+  assert.deepEqual(endpoints(shown.requests), []);
+  assert.equal(offer.scope.fileFetchFailureReason, 'split-offer');
+  assert.ok(Number.isSafeInteger(offer.splitState.splitOfferedAt));
+  // The go-ahead pass sees the file change at its end: it stops, with no
+  // second pass in the same call and no cursor for a timer to resume.
+  const changing = loadParserWithFetch(figmaFor(doc, { ...justTooBig(doc), version: '8' }));
+  const changed = await extract(changing.parser, ENTIRE, {
+    split: { hint: 'split', hintSetAt: Date.now(), offeredAt: offer.splitState.splitOfferedAt },
+    policy: unknownOn('manual'),
+  });
+  assert.equal(changed.scope.fileFetchFailureReason, 'split-changed');
+  assert.match(changed.scope.warning, /changed while Crate was reading it in parts, so Crate has to start again/);
+  assert.equal(changed.splitState.cursor, null);
+  assert.equal(endpoints(changing.requests).filter(endpoint => endpoint === '/files/K?depth=1').length, 1, 'one pass only');
+  // A go-ahead with a cursor of an older version starts a fresh pass: it
+  // is the user's pass, not an automatic restart (no restart limit).
+  const stale = (await extract(loadParserWithFetch(figmaFor(doc)).parser, ENTIRE, {
+    split: { hint: 'split', hintSetAt: Date.now(), offeredAt: Date.now() }, policy: unknownOn('manual'),
+  })).splitState.cursor;
+  const fresh = loadParserWithFetch(figmaFor({ ...doc, version: '9' }, justTooBig(doc)));
+  const restarted = await extract(fresh.parser, ENTIRE, {
+    split: { hint: 'split', hintSetAt: Date.now(), offeredAt: Date.now(), cursor: { ...stale, restarts: 2 } },
+    policy: unknownOn('manual'), changeToken: { ...TOKEN, version: '9' },
+  });
+  assert.equal(restarted.scope.fileFetchStatus, 'success');
+});
+
+test('caps, capped: a Starter file or a View/Collab seat never splits, even on Scan Now; the copy says why', async () => {
+  const doc = bigFixture();
+  for (const [mode, reason, words] of [
+    ['capped-seat', 'split-capped-seat', /A View or Collab seat allows only about 6 to 20 full Figma reads a month, shared across all your files/],
+    ['capped', 'split-capped', /Files on a Starter plan allow only about 6 to 20 full Figma reads a month, shared across all your files/],
+  ]) {
+    const first = loadParserWithFetch(figmaFor(doc));
+    const refused = await extract(first.parser, ENTIRE, { policy: { mode, trigger: 'manual' } });
+    assert.deepEqual(endpoints(first.requests), ['/files/K'], mode);
+    assert.equal(refused.scope.fileFetchFailureReason, reason);
+    assert.match(refused.scope.warning, words);
+    assert.match(refused.scope.warning, /does not read this file in parts/);
+    assert.equal(refused.splitState.splitMode, 'split');
+    for (const trigger of ['manual', 'timer', 'pre-package']) {
+      const again = loadParserWithFetch(figmaFor(doc));
+      const held = await extract(again.parser, ENTIRE, {
+        split: { hint: 'split', hintSetAt: Date.now(), offeredAt: Date.now() }, policy: { mode, trigger },
+      });
+      assert.deepEqual(endpoints(again.requests), [], `${mode} ${trigger}: nothing sent once refused`);
+      assert.equal(held.scope.fileFetchFailureReason, reason);
+    }
+  }
+});
+
+test('caps: a file not known to be open tries the whole read again only on a user read, once in 30 days', async () => {
+  const doc = bigFixture();
+  const old = { hint: 'split', hintSetAt: Date.now() - 31 * DAY, offeredAt: Date.now() - 31 * DAY };
+  const timer = loadParserWithFetch(figmaFor(doc));
+  await extract(timer.parser, ENTIRE, { split: old, policy: { mode: 'capped', trigger: 'timer' } });
+  assert.deepEqual(endpoints(timer.requests), [], 'a timer never re-probes');
+  const recent = loadParserWithFetch(figmaFor(doc));
+  await extract(recent.parser, ENTIRE, { split: { ...old, hintSetAt: Date.now() - 29 * DAY }, policy: { mode: 'capped', trigger: 'manual' } });
+  assert.deepEqual(endpoints(recent.requests), [], 'not within 30 days');
+  const user = loadParserWithFetch(figmaFor(doc));
+  const reprobed = await extract(user.parser, ENTIRE, { split: old, policy: { mode: 'capped', trigger: 'manual' } });
+  assert.deepEqual(endpoints(user.requests), ['/files/K'], 'one whole read');
+  assert.ok(reprobed.splitState.splitModeSetAt > old.hintSetAt, 'the hint is renewed');
+  // An unknown file's go-ahead after 30 days: the whole read first, then
+  // the parts, all inside the 12.
+  const consent = loadParserWithFetch(figmaFor(doc));
+  const read = await extract(consent.parser, ENTIRE, { split: old, policy: unknownOn('manual') });
+  assert.equal(endpoints(consent.requests)[0], '/files/K');
+  assert.equal(tier1(consent.requests).length, 12);
+  assert.equal(read.scope.fileFetchFailureReason, 'split-paused');
+});
+
+test('caps, open: an automatic pass stops at 6, 10 or 12 Tier 1 requests, the refused whole read included, and keeps its reserve', async () => {
+  for (const [plan, cap, reserve] of [['pro', 6, 2], ['org', 10, 3], ['enterprise', 12, 4]]) {
+    for (const trigger of ['timer', 'initial']) {
+      const { parser, requests } = loadParserWithFetch(figmaFor(bigFixture()));
+      const { gate, calls } = recordingGate();
+      const result = await extract(parser, ENTIRE, { policy: { mode: 'open', plan, trigger }, gate });
+      assert.equal(endpoints(requests)[0], '/files/K', `${plan} ${trigger}: the whole read first`);
+      assert.equal(tier1(requests).length, cap, `${plan} ${trigger}`);
+      assert.equal(result.scope.fileFetchFailureReason, 'split-incomplete');
+      assert.match(result.scope.warning, /continues on the next scan/);
+      assert.equal(calls.length, cap - 1, 'the gate is asked before every request of the pass');
+      assert.ok(calls.every(call => call.automatic === true && call.reserve === reserve && call.plan === plan), `${plan}: reserve ${reserve}`);
+    }
+  }
+});
+
+test('caps, open: no token beyond the reserve stops an automatic pass (place kept); a user pass waits for it', async () => {
+  const doc = bigFixture();
+  const automatic = loadParserWithFetch(figmaFor(doc));
+  const later = recordingGate({ 3: () => ({ waitUntil: Date.now() + 60 }) });
+  const stopped = await extract(automatic.parser, ENTIRE, { policy: { mode: 'open', plan: 'enterprise', trigger: 'timer' }, gate: later.gate });
+  assert.equal(stopped.scope.fileFetchFailureReason, 'split-incomplete');
+  assert.equal(tier1(automatic.requests).length, 3, 'the whole read and two parts');
+  assert.ok(stopped.splitState.cursor.queue.length > 0, 'the place is kept');
+  const user = loadParserWithFetch(figmaFor(doc));
+  const paced = recordingGate({ 3: () => ({ waitUntil: Date.now() + 60 }) });
+  const startedAt = Date.now();
+  const done = await extract(user.parser, ENTIRE, { policy: { mode: 'open', plan: 'enterprise', trigger: 'manual' }, gate: paced.gate });
+  assert.equal(done.scope.fileFetchStatus, 'success', 'the user pass waited and went on');
+  assert.ok(Date.now() - startedAt >= 50);
+  assert.equal(paced.calls[2].automatic, false);
+  assert.equal(paced.calls[2].reserve, 0, 'a user pass may use the reserve');
+  // A wait longer than a minute is not waited out: the place is kept.
+  const far = loadParserWithFetch(figmaFor(doc));
+  const tooLong = await extract(far.parser, ENTIRE, {
+    policy: { mode: 'open', plan: 'enterprise', trigger: 'manual' },
+    gate: recordingGate({ 2: () => ({ waitUntil: Date.now() + 61_000 }) }).gate,
+  });
+  assert.equal(tooLong.scope.fileFetchFailureReason, 'split-incomplete');
+});
+
+test('caps, open: a user pass is capped at 20, 30 or 40 Tier 1 requests; an automatic pass resumes by itself', async () => {
+  const doc = wideFixture(24);
+  for (const [plan, cap] of [['pro', 20], ['org', 30], ['enterprise', 40]]) {
+    for (const trigger of ['manual', 'link-change', 'pre-package']) {
+      const { parser, requests } = loadParserWithFetch(figmaFor(doc));
+      const result = await extract(parser, ENTIRE, { policy: { mode: 'open', plan, trigger } });
+      assert.equal(tier1(requests).length, cap, `${plan} ${trigger}`);
+      assert.equal(result.scope.fileFetchFailureReason, 'split-incomplete');
+    }
+  }
+  // Resumed by a timer: an open file's pass continues by itself.
+  const first = await extract(loadParserWithFetch(figmaFor(doc)).parser, ENTIRE, { policy: { mode: 'open', plan: 'enterprise', trigger: 'timer' } });
+  const cursor = first.splitState.cursor;
+  const resumed = loadParserWithFetch(figmaFor(doc));
+  await extract(resumed.parser, ENTIRE, {
+    split: { hint: 'split', hintSetAt: Date.now(), cursor },
+    policy: { mode: 'open', plan: 'enterprise', trigger: 'timer' },
+  });
+  assert.ok(tier1(resumed.requests).length > 0, 'the timer resumed it');
+  assert.equal(endpoints(resumed.requests).includes('/files/K'), false, 'from its place, with no whole read');
+});
+
+test('caps: the count includes the refused read, a dropped-connection retry, the node resolution and the depth=1 version check', async () => {
+  const doc = bigFixture();
+  let dropped = false;
+  const { parser, requests } = loadParserWithFetch(figmaFor(doc, {}, {
+    [`/files/K/nodes?ids=${enc('1:2')}&depth=1`]: () => {
+      if (dropped) return null;
+      dropped = true;
+      throw new Error('socket hang up');
+    },
+  }));
+  const result = await extract(parser, { scopeMode: 'current-page', requestedNodeId: '3:11' }, {
+    policy: { mode: 'open', plan: 'pro', trigger: 'timer' },
+    changeToken: DEPTH1_TOKEN,
+  });
+  assert.deepEqual(endpoints(requests), [
+    `/files/K?ids=${enc('3:11')}`,
+    `/files/K?ids=${enc('1:2')}`,
+    `/files/K/nodes?ids=${enc('1:2')}&depth=1`,
+    `/files/K/nodes?ids=${enc('1:2')}&depth=1`,
+    `/files/K/nodes?ids=${['3:1', '3:2', '3:3'].map(enc).join(',')}`,
+  ], 'node, refused page, the listing twice (a retry), one part');
+  assert.equal(result.splitState.tier1Requests, 6, 'with the depth=1 version check: Pro\'s 6');
+  assert.equal(result.scope.fileFetchFailureReason, 'split-incomplete');
+});
+
+test('caps: /meta is not Tier 1; the depth=1 end check is', async () => {
+  const doc = bigFixture();
+  const meta = loadParserWithFetch(figmaFor(doc, justTooBig(doc)));
+  const metaRead = await extract(meta.parser, ENTIRE, { policy: { mode: 'open', plan: 'pro', trigger: 'timer' } });
+  assert.equal(metaRead.scope.fileFetchStatus, 'success');
+  assert.ok(endpoints(meta.requests).includes('/files/K/meta'));
+  assert.equal(metaRead.splitState.tier1Requests, tier1(meta.requests).length, '/meta is not counted');
+  assert.equal(metaRead.splitState.tier1Requests, 4, 'the whole read, the page list and two page sets');
+  const depth1 = loadParserWithFetch(figmaFor(doc, justTooBig(doc), {
+    '/files/K?depth=1': () => jsonResponse({ ...doc, document: shallow(doc.document), lastModified: DEPTH1_TOKEN.touchedAt }),
+  }));
+  const depth1Read = await extract(depth1.parser, ENTIRE, { policy: { mode: 'open', plan: 'pro', trigger: 'timer' }, changeToken: DEPTH1_TOKEN });
+  assert.equal(depth1Read.scope.fileFetchStatus, 'success');
+  assert.equal(endpoints(depth1.requests).filter(endpoint => endpoint === '/files/K?depth=1').length, 2, 'the page list and the end check');
+  assert.equal(depth1Read.splitState.tier1Requests, 6, 'the version check, 4 reads and the end check');
+});
+
+test('caps: nothing is sent during a Retry-After; the file fails closed with the wait', async () => {
+  const doc = bigFixture();
+  for (const [policy, split] of [
+    [{ mode: 'open', plan: 'pro', trigger: 'manual' }, { hint: 'split', hintSetAt: Date.now() }],
+    [unknownOn('manual'), { hint: 'split', hintSetAt: Date.now(), offeredAt: Date.now() }],
+  ]) {
+    const { parser, requests } = loadParserWithFetch(figmaFor(doc));
+    const { gate, calls } = recordingGate({ 1: { stop: 'rate-limited', retryAfterMs: 30_000 } });
+    const result = await extract(parser, ENTIRE, { split, policy, gate });
+    assert.deepEqual(endpoints(requests), [], `${policy.mode}: nothing sent`);
+    assert.equal(calls.length, 1);
+    assert.equal(result.scope.fileFetchFailureReason, 'rate-limited');
+    assert.ok(result.scope.retryAfterMs > 25_000 && result.scope.retryAfterMs <= 30_000);
+  }
+});
+
+test('caps: one shared budget holds across files: a pass on a second file stops when the first spent it', async () => {
+  const doc = bigFixture();
+  let tokens = 7;
+  const shared = () => (tokens > 0 ? (tokens -= 1, null) : { waitUntil: Date.now() + 30_000 });
+  const policy = { mode: 'open', plan: 'enterprise', trigger: 'timer' };
+  const split = { hint: 'split', hintSetAt: Date.now() };
+  const first = loadParserWithFetch(figmaFor(doc));
+  await extract(first.parser, ENTIRE, { split, policy, gate: shared });
+  assert.equal(tier1(first.requests).length, 7, 'the first file spends all seven tokens');
+  const second = loadParserWithFetch(figmaFor(doc));
+  const result = await extract(second.parser, ENTIRE, { split, policy, gate: shared });
+  assert.deepEqual(endpoints(second.requests), [], 'none left for the second');
+  assert.equal(result.scope.fileFetchFailureReason, 'split-incomplete');
+});
+
+test('caps: after a refusal the parts start at the halves, never the refused set again', async () => {
+  const doc = bigFixture();
+  const { parser, requests } = loadParserWithFetch(figmaFor(doc));
+  await extract(parser, ENTIRE);
+  const list = endpoints(requests);
+  assert.equal(list.includes(`/files/K?ids=${['1:1', '1:2', '1:3'].map(enc).join(',')}`), false, 'not every page again');
+  assert.equal(list.includes(`/files/K/nodes?ids=${['3:1', '3:2', '3:3', '3:4', '3:9'].map(enc).join(',')}`), false, 'not every frame again');
+  assert.equal(list.includes(`/files/K/nodes?ids=${['5:1', '5:2'].map(enc).join(',')}`), false, 'not the giant frame\'s pair again');
 });
 
 // ---------- #374 findings ----------

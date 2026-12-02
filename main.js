@@ -3521,6 +3521,9 @@ function normalizeFigmaScanStateRow(row) {
     // row, and the cursor of a split pass (ids only, never names or URLs).
     splitModeSetAt: safeInt(row.splitModeSetAt),
     splitRefusals: Math.min(safeInt(row.splitRefusals) || 0, 10),
+    // PR-6 caps: when the cost of reading in parts was shown (the next Scan
+    // Now is the go-ahead for a file of unknown plan or seat).
+    splitOfferedAt: safeInt(row.splitOfferedAt),
     splitCursor: FigmaParser.splitCursorForStorage(row.splitCursor),
     manifest: normalizeFigmaScanManifest(row.manifest),
     updatedAt: safeInt(row.updatedAt) || 0,
@@ -3864,6 +3867,7 @@ function figmaSplitRowFields(splitState) {
     splitMode: splitState.splitMode === 'split' ? 'split' : null,
     splitModeSetAt: splitState.splitMode === 'split' && Number.isSafeInteger(splitState.splitModeSetAt) ? splitState.splitModeSetAt : null,
     splitRefusals: Number.isSafeInteger(splitState.splitRefusals) ? splitState.splitRefusals : 0,
+    splitOfferedAt: splitState.splitMode === 'split' && Number.isSafeInteger(splitState.splitOfferedAt) ? splitState.splitOfferedAt : null,
     splitCursor: cursor,
     restartCount: cursor ? cursor.restarts : 0,
   };
@@ -14173,6 +14177,8 @@ function normalizeFigmaSplitStateForMemory(splitState) {
     hint: splitState.splitMode === 'split' ? 'split' : null,
     hintSetAt: Number.isSafeInteger(splitState.splitModeSetAt) && splitState.splitModeSetAt >= 0 ? splitState.splitModeSetAt : null,
     refusals: Number.isSafeInteger(splitState.splitRefusals) && splitState.splitRefusals >= 0 ? Math.min(splitState.splitRefusals, 10) : 0,
+    offeredAt: splitState.splitMode === 'split' && Number.isSafeInteger(splitState.splitOfferedAt) && splitState.splitOfferedAt >= 0
+      ? splitState.splitOfferedAt : null,
     cursor: FigmaParser.normalizeSplitCursor(splitState.cursor, { withNames: true }),
   };
 }
@@ -16305,27 +16311,57 @@ function relabelFigmaAutoRows(projectId, labels, isCurrent = () => true) {
   return changed;
 }
 
+// PR-6 caps (pr6/CAPS-DECISION.md): what a split read of this file may
+// spend, in PR-7's terms (mode 'open', 'capped', 'capped-seat' or
+// 'unknown'; the plan when open; the trigger).  Until PR-7 lands this is a
+// narrow adapter: Crate knows only the token-wide seat ('low' is a View or
+// Collab seat) and never a file's plan, so no file is 'open' yet.
+// PR-7 wiring: mode = getFigmaTier1Mode(fileKey), plan = getFigmaFilePlan(fileKey).
+function getFigmaSplitPolicy(fileKey, trigger) {
+  const seat = getFigmaRequestState().rateLimitType;
+  return { mode: seat === 'low' ? 'capped-seat' : 'unknown', plan: null, trigger };
+}
+
+// Asked before every request of a split pass: null to send, { stop } to
+// send nothing, or { waitUntil } for a Tier 1 token not there yet.  Until
+// PR-7 lands: the project's active Retry-After only.  PR-7 wiring: stop on
+// getFigmaPlanCooldownUntil(fileKey); an automatic pass yields to
+// figmaUserInitiatedReads; then one Tier 1 token from
+// figmaRequestScheduler.reserve(projectId, [1], plan, { headroom: { 1: reserve } }),
+// else { waitUntil: figmaRequestScheduler.nextRefillAt(1, 1 + reserve, plan) }.
+function createFigmaSplitGate(projectId) {
+  return () => {
+    const now = Date.now();
+    const retryAt = getFigmaRateLimitRetryAt(projectId);
+    if (Number.isSafeInteger(retryAt) && retryAt > now) return { stop: 'rate-limited', retryAfterMs: retryAt - now };
+    return null;
+  };
+}
+
 // The page a Current Page tracked file was last locked to, from its stored
 // scan state (any version): the page a page-scoped read starts with.
 // PR-6: also what the read needs to split: the hint, the refusal count, the
-// cursor (memory first, else the row) and its request cap (4 for a low seat).
-function withFigmaKnownPages(projectId, scanTrackedFiles) {
-  const caps = require('./parsers/figma').FigmaParser.SPLIT_SHARD_CAPS;
-  const shardCap = getFigmaRequestState().rateLimitType === 'low' ? caps.lowSeat : caps.default;
+// offer, the cursor (memory first, else the row), the policy for this
+// trigger and the request gate.
+function withFigmaKnownPages(projectId, scanTrackedFiles, trigger = 'timer') {
+  const gate = createFigmaSplitGate(projectId);
   return (Array.isArray(scanTrackedFiles) ? scanTrackedFiles : []).map((entry) => {
     if (!entry) return entry;
     const primaryKey = typeof entry.primaryKey === 'string' && entry.primaryKey ? entry.primaryKey : entry.key;
     const scopeKey = getFigmaScopeKey(entry);
     const row = primaryKey ? readFigmaScanStateRow(projectId, primaryKey, scopeKey) : null;
     const remembered = primaryKey ? getRememberedFigmaSplitState(projectId, primaryKey, scopeKey) : null;
+    const policy = getFigmaSplitPolicy(entry.key, trigger);
     const split = remembered
-      ? { ...remembered, shardCap }
+      ? { ...remembered, policy, gate }
       : {
         hint: row && row.splitMode === 'split' ? 'split' : null,
         hintSetAt: row ? row.splitModeSetAt : null,
         refusals: row ? row.splitRefusals : 0,
+        offeredAt: row && row.splitMode === 'split' ? row.splitOfferedAt : null,
         cursor: row ? row.splitCursor : null,
-        shardCap,
+        policy,
+        gate,
       };
     const withSplit = { ...entry, split };
     if (entry.scopeMode === FIGMA_SCOPE_ENTIRE_FILE) return withSplit;
@@ -16923,7 +16959,7 @@ async function readFigmaScanOutcome({
     const latestProject = getProjects().find(p => p.id === projectId) || project;
     const figmaSession = getFigmaSessionForRead(latestProject);
     const rawTrackedFiles = (figmaSession && Array.isArray(figmaSession.trackedFiles)) ? figmaSession.trackedFiles : [];
-    const scanTrackedFiles = withFigmaKnownPages(projectId, expandFigmaTrackedFilesForScan(rawTrackedFiles));
+    const scanTrackedFiles = withFigmaKnownPages(projectId, expandFigmaTrackedFilesForScan(rawTrackedFiles), trigger);
     const teamIds = (figmaSession && Array.isArray(figmaSession.teamIds)) ? figmaSession.teamIds : [];
     const fileKeys = scanTrackedFiles.map(entry => entry.key);
     const safeTrackedFileSummaries = summarizeTrackedFigmaFilesForLog(rawTrackedFiles);
@@ -27066,7 +27102,7 @@ end if`;
     const latestProject = getProjects().find(p => p.id === projectId) || project;
     const figmaSession = latestProject.figmaSession || ensuredSession || null;
     const rawTrackedFiles = (figmaSession && Array.isArray(figmaSession.trackedFiles)) ? figmaSession.trackedFiles : [];
-    const scanTrackedFiles = withFigmaKnownPages(projectId, expandFigmaTrackedFilesForScan(rawTrackedFiles));
+    const scanTrackedFiles = withFigmaKnownPages(projectId, expandFigmaTrackedFilesForScan(rawTrackedFiles), 'pre-package');
     const teamIds = (figmaSession && Array.isArray(figmaSession.teamIds)) ? figmaSession.teamIds : [];
     const fileKeys = scanTrackedFiles.map(entry => entry.key);
     const trackedCandidateCount = new Set(
