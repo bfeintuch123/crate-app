@@ -71,6 +71,8 @@ const LANE_FUNCTIONS = [
   'figmaChangeTokenKey', 'rememberFigmaDocumentSummary', 'getReusableFigmaDocumentSummary', 'forgetFigmaDocumentSummaries',
   'normalizeFigmaChangeTokenForState', 'figmaChangeTokensMatch',
   'getFigmaPrePackageReadProgress', 'figmaStillReadingResult',
+  'applyFigmaNoticeOutcome', 'commitFigmaImportJob', 'figmaNoticeFromOutcome', 'applyHeldFigmaNotice',
+  'figmaKeyReadSequence', 'scheduleFigmaCommitContinuation',
 ];
 
 // Loads the lane and commit functions with a controllable world around them.
@@ -119,6 +121,32 @@ function loadLane({ now = () => Date.now() } = {}) {
     updateFigmaSessionRateLimitWarning: projectId => { calls.push(['write:rate-limit-warning', projectId]); return true; },
     markProjectFigmaConnectionUnavailable: projectId => { calls.push(['write:connection', projectId]); return true; },
     sendToRenderer: (channel, payload) => calls.push(['event', channel, payload && payload.projectId]),
+    figmaRateLimitWarning: () => 'rate limited',
+    setImmediate,
+    // The import job's writes (PR-4), recorded in order.  Each chunk takes
+    // world.chunkSize items.
+    ensureProjectFigmaSession: projectId => calls.push(['write:session', projectId]),
+    mergeFigmaScopeEntriesIntoSession: projectId => { calls.push(['write:merge', projectId]); return null; },
+    clearFigmaRateLimitState: projectId => { calls.push(['write:clear-rate-limit', projectId]); return false; },
+    insertDownloadedFigmaAssetChunk: (projectId, items) => {
+      const taken = items.slice(0, world.chunkSize || 2);
+      if (world.chunkSpinMs) { const until = Date.now() + world.chunkSpinMs; while (Date.now() < until) { /* a write's time */ } }
+      calls.push(['write:chunk', projectId, taken.map(item => item.id)]);
+      return { consumed: taken.length, addedCount: taken.length, complete: true, elapsedMs: 1 };
+    },
+    lastFileActivity: new Map(),
+    inactivityNotified: new Set(),
+    recordFigmaScanStateAfterRead: ({ projectId, manifests, ingestionComplete }) => (
+      calls.push(['write:scan-state', projectId, { manifests, ingestionComplete }])
+    ),
+    completeFigmaAssetBaselineScan: projectId => calls.push(['write:baseline', projectId]),
+    relabelFigmaAutoRows: () => false,
+    sendProjectFileStateToRenderer: projectId => calls.push(['event', 'file-state', projectId]),
+    getProjects: () => [],
+    sanitizeFigmaRendererIssues: issues => issues || [],
+    sanitizeFigmaRendererIssue: (issue, fallback) => issue || fallback,
+    figmaScanTimestamps: new Map(),
+    stopFigmaPolling: () => {},
     registerTrustedIpcHandler: (channel, handler) => { context.handlers[channel] = handler; },
     handlers: {},
   };
@@ -134,6 +162,9 @@ function loadLane({ now = () => Date.now() } = {}) {
     'const packageReviewPreparing = new Map();',
     'let figmaReadSequence = 0;',
     'const figmaDocumentSummaries = new Map();',
+    'const figmaPendingNotices = new Map();',
+    'const figmaRowReadSequences = new Map();',
+    'const figmaRateLimitBackoffSetAt = new Map();',
     'const figmaPrePackageReadOwners = new Map();',
     "const FIGMA_STILL_READING_ERROR = 'figma_still_reading';",
     "const FIGMA_SCOPE_CURRENT_PAGE = 'current-page';",
@@ -143,7 +174,8 @@ function loadLane({ now = () => Date.now() } = {}) {
     ...LANE_FUNCTIONS.map(extractTopLevelFunction),
     extractIpcHandler('projects:package-review-closed'),
     `globalThis.lane = { ${LANE_FUNCTIONS.join(', ')}, figmaReadRegistry, figmaReadOwners, figmaPendingCommits,
-      figmaCommitInProgress, figmaCommitRetryTimers, packageReviewPreparing, figmaDocumentSummaries, figmaPrePackageReadOwners };`,
+      figmaCommitInProgress, figmaCommitRetryTimers, packageReviewPreparing, figmaDocumentSummaries, figmaPrePackageReadOwners,
+      figmaPendingNotices, figmaRowReadSequences, figmaWrittenReadSequences, figmaRateLimitBackoffSetAt };`,
   ].join('\n');
   vm.createContext(context);
   vm.runInContext(code, context);
@@ -536,12 +568,14 @@ test('a held result older than the last written read of its file is dropped, nev
   await settleTurns();
   assert.equal(calls.filter(call => call[0].startsWith('write:')).length, 1);
   // The same check runs inside the slot, in the commit's own turn.
+  // PR-4: per-key read numbers (Fable L2); the scan's writes are in commitFigmaImportJob.
   assert.match(extractTopLevelFunction('commitFigmaScanResult'),
-    /isFigmaCommitFenceCurrent\(outcome\) \|\| isFigmaReadSuperseded\(projectId, outcome\.readKeys, outcome\.readSequence\)/);
-  assert.match(extractTopLevelFunction('commitFigmaScanResult'), /noteFigmaReadWritten\(projectId, outcome\.readKeys, outcome\.readSequence\)/);
+    /isFigmaCommitFenceCurrent\(outcome\) \|\| isFigmaReadSuperseded\(projectId, outcome\.readKeys, outcome\.readSequence, outcome\.readKeySequences\)/);
+  assert.match(extractTopLevelFunction('commitFigmaImportJob'), /noteFigmaReadWritten\(projectId, outcome\.readKeys, outcome\.readSequence, outcome\.readKeySequences\)/);
   const prePackage = MAIN.slice(MAIN.indexOf("registerTrustedIpcHandler('projects:pre-package-scan'"));
   assert.match(prePackage, /const prePackageReadSequence = nextFigmaReadSequence\(\);/);
-  assert.match(prePackage, /mergeFigmaScopeEntriesIntoSession\(projectId, figmaScanResult\.scopeEntries \|\| \[\]\);\s*\/\/[^\n]*\n\s*noteFigmaReadWritten\(projectId, getFigmaReadOrderKeys\(scanTrackedFiles\), prePackageReadSequence\);/);
+  // PR-4 (Neon R2-M1): a fresh number at the merge.
+  assert.match(prePackage, /mergeFigmaScopeEntriesIntoSession\(projectId, figmaScanResult\.scopeEntries \|\| \[\]\);[\s\S]{0,400}?noteFigmaReadWritten\(projectId, getFigmaReadOrderKeys\(scanTrackedFiles\), nextFigmaReadSequence\(\)\);/);
 });
 
 test('a held read is replaced only by a newer read or a rejected token, never by a deferral (Fable M1)', async () => {
@@ -766,4 +800,528 @@ test('the package flow reports "still reading" instead of a bare in-flight error
   assert.match(prePackage, /reuseSummary \? \{ reason: 'reused', reuseSummary \} : null/);
   const { lane } = loadLane();
   assert.equal(lane.getFigmaPrePackageReadProgress('P1'), null, 'no package scan waiting');
+});
+
+// ---------- PR-4: the import job ----------
+
+const turns = async (count = 6) => { for (let i = 0; i < count; i++) await new Promise(resolve => setImmediate(resolve)); };
+const writes = calls => calls.filter(call => call[0].startsWith('write:'));
+const chunkWrites = calls => calls.filter(call => call[0] === 'write:chunk');
+
+// A scan whose downloads are done: `count` rows to write.
+function importJob(lane, world, projectId, count, extra = {}) {
+  return {
+    ...readOutcome(lane, world, projectId, 5),
+    assetsFound: count,
+    importItems: Array.from({ length: count }, (_, index) => ({ id: index })),
+    downloadsPending: false,
+    downloadsComplete: true,
+    addedCount: 0,
+    manifests: { KEY: { items: [['r', 'ref-0']] } },
+    teamIds: [],
+    fileKeys: ['K'],
+    ...extra,
+  };
+}
+
+test('an import job writes its rows in chunks, one write per turn, each through the gate, then its tail', async () => {
+  const { lane, calls, world } = loadLane();
+  world.chunkSize = 2;
+  const job = importJob(lane, world, 'P1', 5);
+  const first = await lane.submitFigmaCommit('P1', job);
+  assert.equal(first.committed, 'partial');
+  assert.equal(first.commitPending, true);
+  // The head and the first chunk only: the rest come in later turns.
+  assert.deepEqual(plain(writes(calls).map(call => call[0])), ['write:session', 'write:merge', 'write:clear-rate-limit', 'write:chunk']);
+  assert.equal(lane.figmaPendingCommits.get('P1'), job, 'the job stays pending until its tail');
+  await turns(12);
+  assert.deepEqual(plain(chunkWrites(calls).map(call => call[2])), [[0, 1], [2, 3], [4]]);
+  assert.equal(calls.filter(call => call[0] === 'write:session').length, 1, 'the head is written once');
+  const tail = writes(calls).at(-1);
+  assert.equal(tail[0], 'write:scan-state', 'the scan-state row comes last');
+  assert.deepEqual(plain(tail[2]), { manifests: { KEY: { items: [['r', 'ref-0']] } }, ingestionComplete: true });
+  assert.equal(lane.figmaPendingCommits.has('P1'), false);
+  assert.equal(calls.filter(call => call[1] === 'figma:scan-complete').length, 1);
+  // One file-state send, at the tail (none per chunk).
+  assert.equal(calls.filter(call => call[1] === 'file-state').length, 1);
+});
+
+test('a job with downloads still running writes what it has and waits; the tail comes after the last batch', async () => {
+  const { lane, calls, world } = loadLane();
+  world.chunkSize = 10;
+  const job = importJob(lane, world, 'P1', 2, { downloadsPending: true, downloadsComplete: false });
+  assert.equal((await lane.submitFigmaCommit('P1', job)).committed, 'partial');
+  assert.equal(chunkWrites(calls).length, 1);
+  assert.equal(calls.some(call => call[0] === 'write:scan-state'), false, 'no tail while downloads run');
+  // The downloader's next batch, then its end.
+  job.importItems.push({ id: 7 });
+  assert.equal((await lane.attemptFigmaCommit('P1')).committed, 'partial');
+  job.downloadsPending = false;
+  job.downloadsComplete = true;
+  assert.equal((await lane.attemptFigmaCommit('P1')).committed, true);
+  assert.deepEqual(plain(chunkWrites(calls).map(call => call[2])), [[0, 1], [7]]);
+  assert.equal(writes(calls).at(-1)[0], 'write:scan-state');
+  // Downloads that did not all finish leave the row incomplete.
+  const second = loadLane();
+  const failed = importJob(second.lane, second.world, 'P1', 1, { downloadsComplete: false });
+  await second.lane.submitFigmaCommit('P1', failed);
+  await turns();
+  assert.equal(second.calls.find(call => call[0] === 'write:scan-state')[2].ingestionComplete, false);
+});
+
+test('no import chunk is written during a package scan, review preparation, an open review or packaging; the held job resumes', async () => {
+  const holders = {
+    'package scan': { hold: context => context.scanInFlight.add('P1'), release: (context, lane) => { context.scanInFlight.delete('P1'); lane.retryPendingFigmaCommits('P1'); } },
+    preparation: { hold: (context, lane) => lane.beginPackageReviewPreparing('P1'), release: (context, lane) => lane.endPackageReviewPreparing('P1') },
+    review: {
+      hold: context => openReview(context, 'P1', TOKEN_A, Date.now() + 60_000),
+      release: context => context.handlers['projects:package-review-closed'](null, 'P1', TOKEN_A),
+    },
+    packaging: { hold: context => { context.packageInFlight = true; }, release: (context, lane) => { context.packageInFlight = false; lane.retryPendingFigmaCommits(null); } },
+  };
+  for (const [name, { hold, release }] of Object.entries(holders)) {
+    const { lane, context, calls, world } = loadLane();
+    world.chunkSize = 2;
+    const job = importJob(lane, world, 'P1', 6);
+    await lane.submitFigmaCommit('P1', job);
+    assert.equal(chunkWrites(calls).length, 1, name);
+    // The package flow starts between two chunks.
+    hold(context, lane);
+    await turns(12);
+    assert.equal(chunkWrites(calls).length, 1, `${name}: no chunk while it holds`);
+    assert.equal(calls.some(call => call[0] === 'write:scan-state'), false, name);
+    assert.equal(lane.figmaPendingCommits.get('P1'), job, `${name}: the job is kept`);
+    // The downloader's batches still join the held job.
+    job.importItems.push({ id: 9 });
+    assert.equal((await lane.attemptFigmaCommit('P1')).reason, 'package-active', name);
+    assert.equal(chunkWrites(calls).length, 1, name);
+    await release(context, lane);
+    await turns(16);
+    assert.deepEqual(plain(chunkWrites(calls).map(call => call[2]).flat()), [0, 1, 2, 3, 4, 5, 9], `${name}: resumed after it ends`);
+    assert.equal(writes(calls).at(-1)[0], 'write:scan-state', name);
+    assert.equal(lane.figmaPendingCommits.has('P1'), false, name);
+  }
+  // The gate is checked in the commit's own turn, before each chunk.
+  const commit = extractTopLevelFunction('commitFigmaScanResult');
+  assert.match(commit, /if \(isFigmaCommitBlockedByPackage\(projectId\)\) \{\s*return \{ skipped: true, reason: 'package-active' \};\s*\}[\s\S]*commitFigmaImportJob\(projectId, outcome, isCurrent\)/);
+  assert.doesNotMatch(extractTopLevelFunction('commitFigmaImportJob'), /\bawait\b/);
+});
+
+test('a newer read, or a fence change, drops a job between its chunks', async () => {
+  {
+    const { lane, calls, world } = loadLane();
+    world.chunkSize = 2;
+    const job = importJob(lane, world, 'P1', 6);
+    await lane.submitFigmaCommit('P1', job);
+    // A package scan's own pass writes the file (a newer read).
+    lane.noteFigmaReadWritten('P1', [['K', 'scope:current-page']], 9);
+    await turns(12);
+    assert.equal(chunkWrites(calls).length, 1, 'no chunk of the older read lands after the newer one');
+    assert.equal(lane.figmaPendingCommits.has('P1'), false);
+  }
+  {
+    const { lane, calls, world } = loadLane();
+    world.chunkSize = 2;
+    await lane.submitFigmaCommit('P1', importJob(lane, world, 'P1', 6));
+    world.scopeRevision.set('P1', 1);
+    await turns(12);
+    assert.equal(chunkWrites(calls).length, 1, 'no chunk after a link or scope change');
+    assert.equal(lane.figmaPendingCommits.has('P1'), false);
+  }
+});
+
+test('a chunk continuation lets a full loop turn pass, so timers run between two chunks', async () => {
+  const { lane, calls, world } = loadLane();
+  world.chunkSize = 1;
+  world.chunkSpinMs = 3;
+  const order = [];
+  setTimeout(() => order.push(['timer', chunkWrites(calls).length]), 0);
+  await lane.submitFigmaCommit('P1', importJob(lane, world, 'P1', 3));
+  await turns(12);
+  // The timer runs after the first chunk and before the last one.
+  assert.equal(order.length, 1);
+  assert.ok(order[0][1] < 3, `the timer ran after ${order[0][1]} chunks`);
+  assert.match(extractTopLevelFunction('scheduleFigmaCommitContinuation'), /setImmediate\(\(\) => setImmediate\(/);
+});
+
+// ---------- PR-4: #372 follow-ups ----------
+
+test('a 429 while a read is held is kept and shown after that read lands, and its backoff is not cleared (Fable L1)', async () => {
+  const { lane, context, calls, world } = loadLane();
+  openReview(context, 'P1', TOKEN_A, Date.now() + 60_000);
+  const held = importJob(lane, world, 'P1', 1, { scanStartedAt: 100 });
+  await lane.submitFigmaCommit('P1', held);
+  // A later poll is rate limited while the read is held.
+  lane.figmaRateLimitBackoffSetAt.set('P1', 200);
+  const notice = { ...pendingOutcome(lane, world, 'P1'), retryAt: Date.now() + 60_000, scanStartedAt: 200 };
+  await lane.submitFigmaCommit('P1', notice);
+  assert.equal(lane.figmaPendingCommits.get('P1'), held, 'the held read is not replaced');
+  assert.equal(lane.figmaPendingNotices.get('P1'), notice, 'the notice is kept, not dropped');
+  await context.handlers['projects:package-review-closed'](null, 'P1', TOKEN_A);
+  await turns(12);
+  const kinds = calls.filter(call => call[0].startsWith('write:')).map(call => call[0]);
+  assert.equal(kinds.includes('write:clear-rate-limit'), false, 'a backoff set after the read began stays');
+  assert.equal(kinds.at(-1), 'write:rate-limit-warning', 'the notice lands after the read');
+  assert.ok(kinds.indexOf('write:scan-state') < kinds.indexOf('write:rate-limit-warning'));
+  assert.equal(lane.figmaPendingNotices.has('P1'), false);
+
+  // A rate-limited poll that read nothing is a notice too.
+  const scanNotice = lane.figmaNoticeFromOutcome({ ...readOutcome(lane, world, 'P1', 6, { read: false }), isRateLimited: true, rateLimitRetryAt: 999, scanStartedAt: 3 });
+  assert.equal(scanNotice.kind, 'rate-limit-backoff');
+  assert.equal(scanNotice.retryAt, 999);
+  // An older backoff (set before the read began) is cleared by the read.
+  const second = loadLane();
+  second.lane.figmaRateLimitBackoffSetAt.set('P1', 50);
+  await second.lane.submitFigmaCommit('P1', importJob(second.lane, second.world, 'P1', 0, { scanStartedAt: 100, assetsFound: 0 }));
+  assert.ok(second.calls.some(call => call[0] === 'write:clear-rate-limit'));
+  // A notice whose backoff is over, or whose fence changed, is not shown.
+  const third = loadLane();
+  third.lane.figmaPendingNotices.set('P1', { ...pendingOutcome(third.lane, third.world, 'P1'), retryAt: Date.now() - 1 });
+  third.lane.applyHeldFigmaNotice('P1');
+  assert.equal(third.calls.length, 0);
+});
+
+test('a file this poll did not read reports the read that wrote its row, so a newer read supersedes it (Fable L2)', async () => {
+  const { lane, world } = loadLane();
+  // The package scan wrote the row from read 8; a deferred poll (read 10)
+  // did not read that file and carries the stored lock.
+  lane.noteFigmaReadWritten('P1', [['K', 'scope:current-page']], 8);
+  const deferred = { ...readOutcome(lane, world, 'P1', 10, { read: false }), readKeySequences: { 'K\0scope:current-page': 7 } };
+  assert.equal(lane.isFigmaReadSuperseded('P1', deferred.readKeys, deferred.readSequence, deferred.readKeySequences), true,
+    'its unread file carries read 7, older than the written 8');
+  assert.equal(lane.isFigmaReadSuperseded('P1', deferred.readKeys, deferred.readSequence), false, 'without it the poll number would win');
+  const result = await lane.submitFigmaCommit('P1', deferred);
+  assert.equal(result.reason, 'figma-commit-superseded');
+  // A file it did read uses the poll's own number.
+  assert.equal(lane.figmaKeyReadSequence({ 'X\0s': 3 }, 'K', 'scope:current-page', 10), 10);
+  assert.equal(lane.figmaKeyReadSequence({ 'K\0scope:current-page': 0 }, 'K', 'scope:current-page', 10), 0, 'after a restart: 0');
+  // The read outcome builds the numbers from the stored rows' reads.
+  const read = MAIN.slice(MAIN.indexOf('async function readFigmaScanOutcome('));
+  assert.match(read, /readKeySequences\[`\$\{primaryKey\}\\0\$\{scopeKey\}`\] =\s*figmaRowReadSequences\.get\(JSON\.stringify\(\[projectId, primaryKey, scopeKey\]\)\) \|\| 0;/);
+});
+
+test('read numbers are cleared on a connection change and a link or scope change of that project (Neon R2-L1, Fable L4)', () => {
+  const { lane } = loadLane();
+  lane.noteFigmaReadWritten('P1', [['K', 's']], 3);
+  lane.noteFigmaReadWritten('P2', [['K', 's']], 4);
+  lane.figmaRowReadSequences.set(JSON.stringify(['P1', 'K', 's']), 3);
+  lane.figmaRowReadSequences.set(JSON.stringify(['P2', 'K', 's']), 4);
+  lane.clearFigmaWrittenReadSequences('P1');
+  assert.deepEqual([...lane.figmaWrittenReadSequences.keys()], [JSON.stringify(['P2', 'K', 's'])]);
+  assert.deepEqual([...lane.figmaRowReadSequences.keys()], [JSON.stringify(['P2', 'K', 's'])]);
+  lane.clearFigmaWrittenReadSequences(null);
+  assert.equal(lane.figmaWrittenReadSequences.size + lane.figmaRowReadSequences.size, 0);
+  assert.match(extractTopLevelFunction('advanceFigmaConnectionGeneration'), /clearFigmaWrittenReadSequences\(null\);/);
+  assert.match(extractTopLevelFunction('advanceFigmaScopeRevision'), /clearFigmaWrittenReadSequences\(projectId\);/);
+});
+
+// ---------- PR-4: the D3 extension (skip the downloads) ----------
+
+function loadCompleteImportDecision() {
+  const world = { row: null, projects: [], verified: new Map() };
+  const context = {
+    path, URL, Map, Set, JSON,
+    os: { homedir: () => '/Users/test' },
+    readFigmaScanStateRow: () => world.row,
+    getProjects: () => world.projects,
+    // A verified cache file: its size; 'unsafe' throws (a link, wrong owner, outside the folder).
+    getVerifiedCacheFileStatSync: (filePath, root) => {
+      const entry = world.verified.get(filePath);
+      if (entry === 'unsafe' || !filePath.startsWith(`${root}/`)) throw new Error('unsafe cache file');
+      return entry === undefined ? null : { size: entry };
+    },
+  };
+  const names = ['getCompleteFigmaImportDecision', 'figmaProjectCacheDirPath', 'getFigmaScanAssetIdentity', 'getFigmaAssetDedupKey',
+    'figmaStoredScopeEntryFromRow', 'figmaChangeTokensMatch', 'normalizeFigmaChangeTokenForState'];
+  vm.createContext(context);
+  vm.runInContext(`${names.map(extractTopLevelFunction).join('\n')}\nglobalThis.decide = getCompleteFigmaImportDecision;`, context);
+  return { decide: (...args) => plain(context.decide(...args)), world };
+}
+
+test('a package scan skips the downloads only when every manifest asset is imported and verified, with both flags and the same version', () => {
+  const { decide, world } = loadCompleteImportDecision();
+  const dir = '/Users/test/.crate/figma-assets/P1';
+  const query = { primaryKey: 'K', scopeKey: 'scope:current-page', fileKey: 'K', changeToken: TOKEN_V7 };
+  const reset = () => {
+    world.row = {
+      projectId: 'P1', primaryKey: 'K', scopeKey: 'scope:current-page', changeToken: TOKEN_V7, resolvedKey: 'K',
+      documentComplete: true, assetsComplete: true, scopeMode: 'current-page', lockStatus: 'locked', lockedPageId: '1:1',
+      lockedPageName: 'Page One', fileFetchStatus: 'success', assetFetchStatus: 'success',
+      manifest: { items: [['r', 'img-a'], ['n', '9:1']] },
+    };
+    // Rows as the import writes them: identity = the image ref, or the node.
+    world.projects = [{ id: 'P1', files: [
+      { source: 'figma-auto', path: `${dir}/a.png`, figmaFileKey: 'K', figmaAssetIdentity: 'img-a', figmaAssetDedupKey: null },
+      { source: 'figma-auto', path: `${dir}/n.png`, figmaFileKey: 'K', figmaAssetIdentity: '9:1', figmaAssetDedupKey: null },
+    ] }];
+    world.verified = new Map([[`${dir}/a.png`, 10], [`${dir}/n.png`, 12]]);
+  };
+  // The rows carry the keys the import writes (getFigmaScanAssetIdentity of
+  // the scanned asset), so the decision must find them by the manifest ids.
+  const ids = vm.createContext({ URL });
+  vm.runInContext(`${extractTopLevelFunction('getFigmaAssetDedupKey')}\n${extractTopLevelFunction('getFigmaScanAssetIdentity')}\nglobalThis.identity = getFigmaScanAssetIdentity;`, ids);
+  const importedKey = asset => ids.identity({ figmaFileKey: 'K', ...asset }).figmaAssetDedupKey;
+  const fullReset = () => {
+    reset();
+    world.projects[0].files[0].figmaAssetDedupKey = importedKey({ imageRef: 'img-a', nodeId: '2:1' });
+    world.projects[0].files[1].figmaAssetDedupKey = importedKey({ nodeId: '9:1' });
+  };
+  fullReset();
+  const yes = decide('P1', query);
+  assert.equal(yes.reason, 'reused-complete');
+  assert.equal(yes.scopeEntry.lockedPageId, '1:1');
+  assert.equal(yes.scopeEntry.assetFetchStatus, 'success');
+
+  const negatives = {
+    'another live version': () => { query.changeToken = TOKEN_V8; },
+    'document flag false': () => { world.row.documentComplete = false; },
+    'assets flag false': () => { world.row.assetsComplete = false; },
+    'no manifest': () => { world.row.manifest = null; },
+    'no stored row': () => { world.row = null; },
+    'resolved to another file': () => { world.row.resolvedKey = 'OTHER'; },
+    'an asset missing from the files': () => { world.projects[0].files.pop(); },
+    'an asset row not from Figma': () => { world.projects[0].files[1].source = 'manual'; },
+    'its cache file is missing': () => { world.verified.delete(`${dir}/n.png`); },
+    'its cache file is empty': () => { world.verified.set(`${dir}/n.png`, 0); },
+    'its cache file is unsafe': () => { world.verified.set(`${dir}/n.png`, 'unsafe'); },
+    'its path is outside the project cache folder': () => {
+      world.projects[0].files[1].path = '/Users/test/Desktop/n.png';
+      world.verified.set('/Users/test/Desktop/n.png', 12);
+    },
+    'its path is in a subfolder of the cache folder': () => {
+      world.projects[0].files[1].path = `${dir}/sub/n.png`;
+      world.verified.set(`${dir}/sub/n.png`, 12);
+    },
+    'its path is in another project\'s folder': () => {
+      world.projects[0].files[1].path = '/Users/test/.crate/figma-assets/P2/n.png';
+      world.verified.set('/Users/test/.crate/figma-assets/P2/n.png', 12);
+    },
+    'the project is gone': () => { world.projects = []; },
+  };
+  for (const [name, change] of Object.entries(negatives)) {
+    fullReset();
+    const original = query.changeToken;
+    change();
+    const result = decide('P1', { ...query });
+    query.changeToken = original;
+    assert.equal(result, null, `${name}: no skip`);
+  }
+  // An excluded asset still needs its row and file (strict reading).
+  fullReset();
+  world.projects[0].excludedAssetKeys = [world.projects[0].files[1].figmaAssetDedupKey];
+  assert.equal(decide('P1', query).reason, 'reused-complete');
+  world.projects[0].files.pop();
+  assert.equal(decide('P1', query), null);
+  // The pre-package decider asks this first, before 3b-3's summary reuse.
+  const prePackage = MAIN.slice(MAIN.indexOf("registerTrustedIpcHandler('projects:pre-package-scan'"));
+  assert.match(prePackage, /const complete = getCompleteFigmaImportDecision\(projectId, \{[\s\S]{0,300}?\}\);\s*if \(complete\) return complete;\s*const reuseSummary = getReusableFigmaDocumentSummary/);
+});
+
+// ---------- PR-4: downloads and the progress hook ----------
+
+test('downloads run at most four at a time; progress goes to an internal hook only, never its own IPC channel', async () => {
+  const context = { Set, Array, Math, Promise };
+  vm.createContext(context);
+  vm.runInContext([
+    extractConstant('FIGMA_DOWNLOAD_CONCURRENCY'),
+    'const figmaImportProgressListeners = new Set();',
+    ...['onFigmaImportProgress', 'notifyFigmaImportProgress', 'runFigmaDownloadsConcurrently'].map(extractTopLevelFunction),
+    'globalThis.hooks = { onFigmaImportProgress, notifyFigmaImportProgress, runFigmaDownloadsConcurrently };',
+  ].join('\n'), context);
+  const { onFigmaImportProgress, notifyFigmaImportProgress, runFigmaDownloadsConcurrently } = context.hooks;
+  let inFlight = 0;
+  let most = 0;
+  const results = await runFigmaDownloadsConcurrently(Array.from({ length: 25 }, (_, index) => index), async (item) => {
+    inFlight += 1;
+    most = Math.max(most, inFlight);
+    await new Promise(resolve => setTimeout(resolve, 1));
+    inFlight -= 1;
+    return item * 2;
+  });
+  assert.equal(most, 4);
+  assert.deepEqual(plain(results), Array.from({ length: 25 }, (_, index) => index * 2), 'results keep their order');
+
+  const seen = [];
+  const off = onFigmaImportProgress(event => seen.push(plain(event)));
+  onFigmaImportProgress(() => { throw new Error('a failing listener is ignored'); });
+  notifyFigmaImportProgress('P1', 25, 100);
+  off();
+  notifyFigmaImportProgress('P1', 50, 100);
+  assert.deepEqual(seen, [{ projectId: 'P1', done: 25, total: 100 }]);
+  // The downloader reports after each batch; there is no progress channel yet (PR-5 owns it).
+  assert.match(extractTopLevelFunction('downloadFigmaAssetsForIngest'), /notifyFigmaImportProgress\(projectId, done, total\);/);
+  assert.doesNotMatch(MAIN, /figma:scan-progress|figma:import-progress/);
+});
+
+function loadDownloader(world) {
+  const context = {
+    console: { log: line => world.logs.push(line), warn() {}, error() {} },
+    Set, Map, Array, Math, Promise, Error, Number, String, setImmediate,
+    watchingActivationTokens: new Map([['P1', 'act-1']]),
+    isBoundWatchingActivationCurrent: () => world.current !== false,
+    sanitizeFigmaAssetFormat: format => format || 'png',
+    FIGMA_NETWORK_LIMITS: { assetOperationBytes: 1000, assetOperationTimeoutMs: 1000 },
+    createByteBudget: () => { const budget = { id: world.budgets.length + 1 }; world.budgets.push(budget); return budget; },
+    FIGMA_PACKAGE_TRANSFER_ERROR: 'transfer blocked',
+    // One download: world.answer(url, attempt) → a result; records the budget it used.
+    downloadFigmaAssetResult: async (url, fileName, projectId, format, budget) => {
+      const attempt = (world.attempts.get(url) || 0) + 1;
+      world.attempts.set(url, attempt);
+      world.calls.push({ url, budget: budget.id });
+      return world.answer(url, attempt);
+    },
+  };
+  vm.createContext(context);
+  vm.runInContext([
+    extractConstant('FIGMA_DOWNLOAD_CONCURRENCY'),
+    extractConstant('FIGMA_IMPORT_BATCH_SIZE'),
+    'const figmaImportProgressListeners = new Set();',
+    ...['notifyFigmaImportProgress', 'runFigmaDownloadsConcurrently', 'downloadFigmaAssetsForIngest',
+      'getFigmaScanAssetIdentity', 'getFigmaAssetDedupKey'].map(extractTopLevelFunction),
+    'globalThis.download = downloadFigmaAssetsForIngest;',
+  ].join('\n'), context);
+  return (assets, label = 'poll', options = {}) => context.download('P1', { existingFigmaAssetKeys: world.existing || new Set() },
+    assets, label, 'act-1', null, options);
+}
+
+const dlAsset = index => ({ url: `https://cdn/${index}.png`, imageRef: `ref${index}`, nodeId: `ref${index}`, name: `A${index}`, format: 'png', figmaFileKey: 'K', figmaFileName: 'F' });
+
+test('each batch of 25 has its own budget; an asset stopped by its batch budget is carried once into the next batch', async () => {
+  const world = { logs: [], budgets: [], attempts: new Map(), calls: [],
+    answer: (url, attempt) => (url.endsWith('/3.png') || url.endsWith('/30.png') || url.endsWith('/59.png')) && attempt === 1
+      ? { failure: 'budget' }
+      : (url.endsWith('/59.png') ? { failure: 'budget' } : { localPath: `/cache/${url.slice(-6)}` }) };
+  const download = loadDownloader(world);
+  const batches = [];
+  const result = await download(Array.from({ length: 60 }, (_, index) => dlAsset(index)), 'poll', {
+    onBatch: items => { batches.push(items.length); return true; },
+  });
+  // Batches of 25, 25, 10, then the carried assets in a batch of their own.
+  const budgetOf = url => world.calls.filter(call => call.url === url).map(call => call.budget);
+  assert.deepEqual(budgetOf('https://cdn/0.png'), [1]);
+  assert.deepEqual(budgetOf('https://cdn/25.png'), [2]);
+  assert.deepEqual(budgetOf('https://cdn/3.png'), [1, 2], 'carried into the next batch, with its fresh budget');
+  assert.deepEqual(budgetOf('https://cdn/30.png'), [2, 3]);
+  // 59 is stopped by the budget twice: carried once only, then a failure.
+  assert.equal(budgetOf('https://cdn/59.png').length, 2);
+  assert.equal(result.complete, false);
+  assert.equal(batches.reduce((a, b) => a + b, 0), 59);
+  assert.ok(world.logs.every(line => !/cdn|A\d+\b/.test(line)), 'counts only in the logs');
+  // One line per batch: 25, 25, 10 and the carried pair; the last had nothing ready.
+  assert.equal(world.logs.filter(line => /import batch \(poll\)/.test(line)).length, 4);
+  assert.equal(batches.length, 3);
+});
+
+test('expired URLs are refreshed once per batch and retried once; a pre-package failure blocks; known assets are skipped', async () => {
+  const world = { logs: [], budgets: [], attempts: new Map(), calls: [],
+    answer: url => (url.includes('/fresh/') ? (url.endsWith('/2.png') ? { failure: 'expired' } : { localPath: '/cache/x' }) : { failure: url.endsWith('/9.png') ? 'failed' : 'expired' }) };
+  const download = loadDownloader(world);
+  const refreshCalls = [];
+  const refreshUrls = async (assets) => {
+    refreshCalls.push(assets.map(asset => asset.imageRef));
+    // No fresh URL for ref4.
+    return new Map(assets.filter(asset => asset.imageRef !== 'ref4').map(asset => [dedupKey(asset.imageRef), `https://cdn/fresh/${asset.imageRef.slice(3)}.png`]));
+  };
+  // The refresh map is keyed as the import keys its assets.
+  const keys = vm.createContext({ URL });
+  vm.runInContext(`${extractTopLevelFunction('getFigmaAssetDedupKey')}\nglobalThis.key = getFigmaAssetDedupKey;`, keys);
+  const dedupKey = ref => keys.key({ figmaFileKey: 'K', figmaAssetIdentity: ref, imageRef: ref });
+  world.existing = new Set([dedupKey('ref5')]);
+  const result = await download([0, 1, 2, 4, 5].map(dlAsset), 'poll', { refreshUrls, onBatch: () => true });
+  assert.deepEqual(plain(refreshCalls), [['ref0', 'ref1', 'ref2', 'ref4']], 'one refresh for the batch, expired assets only; ref5 was already known');
+  assert.equal(world.calls.filter(call => call.url === 'https://cdn/fresh/2.png').length, 1, 'a second expiry is not refreshed again');
+  assert.equal(result.complete, false, 'ref2 (expired twice) and ref4 (no fresh URL) fail');
+  assert.equal(result.counts.refreshed, 1);
+  // A retry uses its own budget, not the spent batch budget.
+  assert.notEqual(world.calls.find(call => call.url === 'https://cdn/fresh/0.png').budget, world.calls.find(call => call.url === 'https://cdn/0.png').budget);
+
+  // In a package scan any failure blocks the package.
+  const strict = loadDownloader({ logs: [], budgets: [], attempts: new Map(), calls: [], answer: () => ({ failure: 'failed' }) });
+  await assert.rejects(strict([dlAsset(9)], 'pre-package'), error => error.message === 'transfer blocked' && error._crateFigmaPackageTransferBlocked === true);
+  // A job that is no longer current stops between batches.
+  const stopped = { logs: [], budgets: [], attempts: new Map(), calls: [], answer: () => ({ localPath: '/cache/x' }) };
+  const stop = loadDownloader(stopped);
+  const out = await stop(Array.from({ length: 60 }, (_, index) => dlAsset(index)), 'poll', {
+    onBatch: () => { stopped.current = false; return true; },
+  });
+  assert.equal(out.aborted, true);
+  assert.equal(stopped.calls.length, 25, 'no second batch');
+});
+
+// ---------- PR-4: one write per chunk ----------
+
+test('the realpath memo lasts one turn: inside it a path is canonicalized once, after it a moved link is seen', () => {
+  const os = require('node:os');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crate-memo-'));
+  try {
+    for (const name of ['a', 'b']) {
+      fs.mkdirSync(path.join(root, name));
+      fs.writeFileSync(path.join(root, name, 'f.png'), name);
+    }
+    fs.symlinkSync(path.join(root, 'a'), path.join(root, 'link'));
+    const context = { fs, path, Map };
+    vm.createContext(context);
+    vm.runInContext(`${extractTopLevelFunction('withRealpathTurnMemo')}\n${extractTopLevelFunction('normalizeTrackedFilePath')}\n` +
+      'globalThis.memo = { withRealpathTurnMemo, normalizeTrackedFilePath };', context);
+    const { withRealpathTurnMemo, normalizeTrackedFilePath } = context.memo;
+    const file = path.join(root, 'link', 'f.png');
+    const inA = fs.realpathSync.native(path.join(root, 'a', 'f.png')).toLowerCase();
+    const inB = fs.realpathSync.native(path.join(root, 'b', 'f.png')).toLowerCase();
+    const seen = withRealpathTurnMemo(() => {
+      const first = normalizeTrackedFilePath(file);
+      fs.unlinkSync(path.join(root, 'link'));
+      fs.symlinkSync(path.join(root, 'b'), path.join(root, 'link'));
+      // Nested turns share the outer memo, and keep it.
+      const nested = withRealpathTurnMemo(() => normalizeTrackedFilePath(file));
+      return [first, nested, normalizeTrackedFilePath(file)];
+    });
+    assert.deepEqual(plain(seen), [inA, inA, inA], 'one value within the turn');
+    assert.equal(normalizeTrackedFilePath.turnMemo, null, 'the memo ends with its turn');
+    assert.equal(normalizeTrackedFilePath(file), inB, 'the next turn sees the moved link');
+    assert.throws(() => withRealpathTurnMemo(() => { throw new Error('write failed'); }), /write failed/);
+    assert.equal(normalizeTrackedFilePath.turnMemo, null, 'and ends when the turn throws');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a write chunk takes rows only for its row budget, counted from its first row, and always at least one', () => {
+  const world = { spinPerRow: 0, setupSpin: 0, writes: 0 };
+  const spin = ms => { const until = Date.now() + ms; while (Date.now() < until) { /* work */ } };
+  const project = { id: 'P1', files: [], pendingFiles: [] };
+  const context = {
+    path, Map, Set, Date, console: { log() {} },
+    LIVE_CAPTURE_DECISIONS: { DIRECT_ADD: 'direct-add' },
+    withRealpathTurnMemo: fn => fn(),
+    normalizeTrackedFilePath: value => value,
+    getFigmaAssetDedupKey: file => file.figmaAssetDedupKey,
+    createLiveObservedFileStageIndex: () => { spin(world.setupSpin); return {}; },
+    hasEstablishedFigmaAssetBaseline: () => true,
+    stageLiveObservedFile: (proj, record) => { spin(world.spinPerRow); proj.files.push(record); return { changed: true, decision: 'direct-add', file: record }; },
+    getAssetReviewExclusionKey: () => null,
+    recordFigmaAssetProvenance: () => {},
+    deduplicateFiles: files => files,
+    clearFileVisualProjectCache: () => {},
+    mutateProject: (projectId, fn) => { world.writes += 1; return fn(project); },
+  };
+  vm.createContext(context);
+  vm.runInContext(`${extractConstant('FIGMA_COMMIT_CHUNK_BUDGET_MS')}\n${extractTopLevelFunction('insertDownloadedFigmaAssetChunk')}\nglobalThis.insert = insertDownloadedFigmaAssetChunk;`, context);
+  const items = count => Array.from({ length: count }, (_, index) => ({
+    asset: { figmaFileName: 'F' }, figmaFileKey: 'K', figmaAssetIdentity: `r${index}-${Math.random()}`,
+    figmaAssetDedupKey: `K:r${index}-${Math.random()}`, assetFormat: 'png', localPath: `/cache/${index}-${Math.random()}.png`,
+  }));
+  // 5 ms a row on a 50 ms budget: about ten rows, in ONE write.
+  world.spinPerRow = 5;
+  let chunk = context.insert('P1', items(100), 'poll');
+  assert.equal(world.writes, 1);
+  assert.ok(chunk.consumed >= 5 && chunk.consumed <= 12, `${chunk.consumed} rows in a 50 ms budget`);
+  // A slow setup (the project's own read) does not use up the row budget.
+  world.setupSpin = 80;
+  chunk = context.insert('P1', items(100), 'poll');
+  assert.ok(chunk.consumed >= 5, `${chunk.consumed} rows after a slow setup`);
+  // One very slow row still goes in: a chunk always makes progress.
+  world.setupSpin = 0;
+  world.spinPerRow = 70;
+  chunk = context.insert('P1', items(3), 'poll');
+  assert.equal(chunk.consumed, 1);
 });

@@ -2780,6 +2780,50 @@ class FigmaParser extends BaseParser {
     });
   }
 
+  /**
+   * PR-4: fresh signed URLs for assets whose CDN URL expired (403 or 410).
+   * Image refs come from the image map (one request per file); render
+   * fallback nodes from /images/{key} (batches of 500).  Returns
+   * { [fileKey]: { refs: { ref: url }, nodes: { id: url } } }; a request that
+   * fails leaves its assets out.  URLs stay in memory.
+   */
+  async refreshFigmaAssetUrls(assets, token, { signal = null } = {}) {
+    const byFile = new Map();
+    for (const asset of Array.isArray(assets) ? assets : []) {
+      if (!asset) continue;
+      const fileKey = typeof asset.figmaFileKey === 'string' && asset.figmaFileKey ? asset.figmaFileKey : asset.fileKey;
+      if (typeof fileKey !== 'string' || !fileKey) continue;
+      const entry = byFile.get(fileKey) || { refs: new Set(), nodes: new Set() };
+      if (typeof asset.imageRef === 'string' && asset.imageRef) entry.refs.add(asset.imageRef);
+      else if (typeof asset.nodeId === 'string' && asset.nodeId) entry.nodes.add(asset.nodeId);
+      byFile.set(fileKey, entry);
+    }
+    const requestOptions = signal ? { signal } : {};
+    const result = {};
+    for (const [fileKey, wanted] of byFile) {
+      const budget = createByteBudget(FIGMA_NETWORK_LIMITS.apiOperationBytes, FIGMA_NETWORK_LIMITS.apiOperationTimeoutMs);
+      const fresh = { refs: {}, nodes: {} };
+      if (wanted.refs.size > 0) {
+        try {
+          const data = await this._fetchAPI(`/files/${fileKey}/images`, token, budget, requestOptions);
+          const map = (data && data.meta && data.meta.images) || (data && data.images) || {};
+          for (const ref of wanted.refs) if (typeof map[ref] === 'string' && map[ref]) fresh.refs[ref] = map[ref];
+        } catch (_) {}
+      }
+      for (const batch of this._chunkArray([...wanted.nodes], 500)) {
+        try {
+          const data = await this._fetchAPI(`/images/${fileKey}?ids=${batch.join(',')}&format=png&scale=2`, token, budget, requestOptions);
+          const images = (data && data.images) || {};
+          for (const id of batch) if (typeof images[id] === 'string' && images[id]) fresh.nodes[id] = images[id];
+        } catch (_) {
+          break;
+        }
+      }
+      result[fileKey] = fresh;
+    }
+    return result;
+  }
+
   // D3: the image map and render step on a summary kept from a completed
   // read of the same version.  Any failure leaves the file INCOMPLETE.
   async _extractAssetsFromKeptSummary(fileKey, scopeEntry, summary, token, signal = null, apiBudget = null) {

@@ -360,6 +360,8 @@ setStub('electron', () => electronStub);
 
 // In-memory electron-store double.
 const fakeStoreSetHistory = [];
+// PR-4: the 10k import test turns the deep-copied write history off.
+let recordFakeStoreHistory = true;
 let fakeStoreInstance = null;
 let fakeStoreOptions = null;
 let fakeStoreConstructed = false;
@@ -438,7 +440,7 @@ class FakeStore {
   set(key, value) {
     if (typeof key === 'object') {
       Object.assign(this.data, key);
-      fakeStoreSetHistory.push({ key: null, value: JSON.parse(JSON.stringify(key)) });
+      if (recordFakeStoreHistory) fakeStoreSetHistory.push({ key: null, value: JSON.parse(JSON.stringify(key)) });
       return;
     }
     const parts = key.split('.');
@@ -452,7 +454,7 @@ class FakeStore {
       armProjectsReadFailureAfterSet = false;
       remainingProjectsReadFailures = 1;
     }
-    fakeStoreSetHistory.push({ key, value: JSON.parse(JSON.stringify(value)) });
+    if (recordFakeStoreHistory) fakeStoreSetHistory.push({ key, value: JSON.parse(JSON.stringify(value)) });
   }
   delete(key) {
     const parts = key.split('.');
@@ -4625,8 +4627,9 @@ test('main-process Figma logs redact tracked URLs, signed URLs, and local asset 
   assert.match(output, /scan config \(pre-package\)/);
   assert.match(output, /trackedFileCount=1/);
   assert.match(output, /"keyPresent":true/);
-  assert.match(output, /fileKeyPresent=true/);
-  assert.match(output, /localName=Brand_Cloud_Log_Privacy_Asset\.png/);
+  // PR-4: per-asset lines became per-batch counts.
+  assert.match(output, /import batch \(poll\) 1: ready=1 downloaded=1/);
+  assert.match(output, /import write \(poll\): added=1 items=1/);
   assert.match(output, /\[redacted-url\]/);
   assert.doesNotMatch(output, /FIGLOG/);
   assert.doesNotMatch(
@@ -5833,9 +5836,14 @@ test('a background read held by a package scan never overwrites the package scan
     releaseA();
     assert.equal((await background).success, true, 'the background read ends while the package scan runs');
     releaseB();
+    // PR-4: the background read's head (its Page A lock) landed before the
+    // package scan began, so this package scan fails closed on the moved
+    // page and corrects the lock; its import is held and then dropped.
     const result = await preScan;
-    assert.equal(result.error, undefined);
+    assert.equal(typeof result.error, 'string', 'the first package scan fails closed on the moved page');
     await new Promise(resolve => originalSetTimeout(resolve, 150));
+    nextFigmaScanResult = figmaScanResult([pageAsset('page-b', '1:2', 'Page B')], [pageEntry('1:2', 'Page B')]);
+    assert.equal((await callIpc('projects:pre-package-scan', project.id)).error, undefined, 'the next package scan succeeds');
 
     const fresh = await projectById(project.id);
     const tracked = fresh.figmaSession.trackedFiles[0];
@@ -5970,6 +5978,18 @@ test('a package scan reuses a completed read of the same version: no document re
   apiRequests.length = 0;
   const reused = await callIpc('projects:pre-package-scan', project.id);
   assert.equal(reused.error, undefined);
+  // PR-4: every asset is imported and on disk, so the download step (and
+  // its image map) is skipped as well.
+  assert.deepEqual(apiRequests, ['/v1/files/FIG22/meta'],
+    'only the live version check: no document, no image map, no download');
+
+  // With one asset's cache file gone, 3b-3's reuse runs: the image map and
+  // the download again, but still no document read.
+  const imported = (await projectById(project.id)).files.find(file => file.source === 'figma-auto');
+  fs.rmSync(imported.path, { force: true });
+  apiRequests.length = 0;
+  const partial = await callIpc('projects:pre-package-scan', project.id);
+  assert.equal(partial.error, undefined);
   assert.deepEqual(apiRequests, ['/v1/files/FIG22/meta', '/v1/files/FIG22/images'],
     'the live version check, then the image map: the document is not read again');
 
@@ -6070,4 +6090,258 @@ test('a package scan relabels the rows it finds on its page, inside its own scan
   assert.equal(rowA.figmaPageId, '1:1');
   assert.equal(rowA.figmaScopeMode, 'current-page');
   assert.equal(rowB.figmaPageId, null);
+});
+
+// ---------- PR-4: import thousands of Figma assets ----------
+
+function bulkAsset(index) {
+  return {
+    url: `https://cdn.figma.example/bulk-${index}.png?token=SHOULD_NOT_APPEAR_TOKEN`,
+    nodeId: `bulk-ref-${index}`,
+    imageRef: `bulk-ref-${index}`,
+    name: `Bulk ${index}`,
+    format: 'png',
+    figmaFileKey: 'FIG22',
+    figmaFileName: 'Brand Cloud',
+    figmaPageId: '1:1',
+    figmaPageName: 'Page One',
+  };
+}
+
+test('10,000 assets import in batches, resume after a forced interruption with zero re-downloads, within the stall bound', { timeout: 900000 }, async () => {
+  const COUNT = Number(process.env.CRATE_FIGMA_BULK_COUNT || 10000);
+  recordFakeStoreHistory = false;
+  const fetchCounts = new Map();
+  let fetches = 0;
+  let stopAfter = Infinity;
+  let interrupted = null;
+  try {
+    const project = await createLinkedFigmaProject('Figma Bulk Import');
+    await callIpc('projects:set-existing-assets-decision', project.id, 'include');
+    fetchHandler = async (rawUrl) => {
+      const key = String(rawUrl).split('?')[0];
+      fetchCounts.set(key, (fetchCounts.get(key) || 0) + 1);
+      fetches += 1;
+      if (fetches === stopAfter && interrupted) interrupted();
+      // A real response arrives in a later turn; an at-once one would let a
+      // lane run a whole batch in one turn and blur the stall measurement.
+      await new Promise(resolve => originalSetTimeout(resolve, 0));
+      return { ok: true, status: 200, buffer: async () => Buffer.from(`bulk ${key}`), json: async () => ({}) };
+    };
+    nextFigmaScanResult = figmaScanResult(Array.from({ length: COUNT }, (_, i) => bulkAsset(i)), [LANE_SCOPE_ENTRY]);
+
+    // A forced interruption part-way: stop watching after a third of the downloads.
+    stopAfter = Math.floor(COUNT / 3);
+    const interruptedAt = new Promise(resolve => { interrupted = resolve; });
+    const firstRun = callIpc('figma:scan-project', project.id);
+    await interruptedAt;
+    await callIpc('projects:pause', project.id);
+    await firstRun;
+    const afterStop = figmaAutoCount(await projectById(project.id));
+    assert.ok(afterStop > 0 && afterStop < COUNT, `part of the import landed before the stop (${afterStop})`);
+    // What was stored before the stop: imported rows and cached files.
+    const indexOf = name => { const match = /bulk[_-](\d+)/i.exec(name); return match ? Number(match[1]) : null; };
+    const storedAtStop = new Set(fs.readdirSync(projectCacheDir('figma-assets', project.id)).map(indexOf).filter(n => n !== null));
+    const countsAtStop = new Map(fetchCounts);
+
+    // Resume: watching again reads the file again (names are not persisted)
+    // and imports the rest, skipping what is imported or already cached.
+    const chunkTimes = [];
+    let maxGap = 0;
+    let sampling = true;
+    let lastTick = Date.now();
+    // Event-loop gaps over 100 ms, each with the last log line before it,
+    // so the PR body can say which step blocked.
+    let lastLine = 'start';
+    const longGaps = [];
+    const sample = () => {
+      if (!sampling) return;
+      const now = Date.now();
+      maxGap = Math.max(maxGap, now - lastTick);
+      if (now - lastTick > 100) longGaps.push(`${now - lastTick}ms after "${lastLine}"`);
+      lastTick = now;
+      originalSetTimeout(sample, 5);
+    };
+    sample();
+    const { output } = await captureConsole(async () => {
+      const captured = console.log;
+      let tailLogged = false;
+      console.log = (...args) => {
+        lastLine = String(args[0]).slice(0, 90);
+        if (/Added \d+ Figma assets/.test(lastLine)) tailLogged = true;
+        captured(...args);
+      };
+      await callIpc('projects:start-watching', project.id);
+      // Wait for the import's tail without reading the projects meanwhile:
+      // a projects read normalizes every row and would add its own gaps.
+      const deadline = Date.now() + 840000;
+      while (Date.now() < deadline && !tailLogged) {
+        await new Promise(resolve => originalSetTimeout(resolve, 50));
+      }
+      // The tail's one file-state send runs in a later turn.
+      await new Promise(resolve => originalSetTimeout(resolve, 500));
+    });
+    sampling = false;
+    for (const match of output.matchAll(/import write \(poll\): added=\d+ items=(\d+) ms=(\d+) rowsMs=(\d+)/g)) {
+      chunkTimes.push({ items: Number(match[1]), ms: Number(match[2]), rowsMs: Number(match[3]) });
+    }
+
+    assert.equal(figmaAutoCount(await projectById(project.id)), COUNT);
+    // Zero re-downloads: nothing stored before the stop is fetched again.
+    // The only repeats are requests that were in flight at the stop and
+    // were aborted (at most one per download lane), whose bytes never came.
+    const refetched = [...fetchCounts.entries()].filter(([, count]) => count > 1).map(([url]) => indexOf(url));
+    assert.equal(refetched.filter(index => storedAtStop.has(index)).length, 0, 'no stored asset is fetched again');
+    assert.ok(refetched.length <= 4, `${refetched.length} aborted in-flight requests were repeated`);
+    assert.ok(refetched.every(index => countsAtStop.get(`https://cdn.figma.example/bulk-${index}.png`) === 1));
+    assert.ok(fetches <= COUNT + 4, `${fetches} requests for ${COUNT} assets`);
+    // The rest came in many writes, not one.
+    assert.ok(chunkTimes.length >= Math.min(10, Math.ceil((COUNT - afterStop) / 200)), `${chunkTimes.length} writes`);
+    assert.ok(Math.max(...chunkTimes.map(chunk => chunk.items)) < COUNT - afterStop);
+    // The calibrated bound.  A write's main-thread block is the row work on
+    // its 50 ms budget plus the project's per-write cost (the floor: every
+    // write normalizes the whole project, one realpath per row, so it grows
+    // with the rows).  The budgeted part stays within about 100 ms; the
+    // floor is measured here and reported (PR body).
+    const maxRows = Math.max(...chunkTimes.map(chunk => chunk.rowsMs));
+    const floors = chunkTimes.map(chunk => chunk.ms - chunk.rowsMs).sort((a, b) => a - b);
+    const maxChunk = Math.max(...chunkTimes.map(chunk => chunk.ms));
+    console.log(`BULK_IMPORT_MEASURE count=${COUNT} chunks=${chunkTimes.length} maxChunkMs=${maxChunk} ` +
+      `maxRowsMs=${maxRows} floorMs(min/median/max)=${floors[0]}/${floors[Math.floor(floors.length / 2)]}/${floors[floors.length - 1]} ` +
+      `maxEventLoopGapMs=${maxGap}`);
+    console.log(`BULK_IMPORT_GAPS ${longGaps.join(' | ')}`);
+    assert.ok(maxRows <= 100, `the budgeted row work of one write took ${maxRows} ms`);
+  } finally {
+    recordFakeStoreHistory = true;
+  }
+});
+
+test('a CDN 403 or 410 refreshes the URLs once per batch (image map for refs, /images for rendered nodes) and retries', async () => {
+  for (const status of [403, 410]) {
+    // The new project's first scan finds nothing; the scan below is the one.
+    nextFigmaScanResult = figmaScanResult([], [LANE_SCOPE_ENTRY]);
+    const project = await createLinkedFigmaProject(`Figma CDN ${status}`);
+    await callIpc('projects:set-existing-assets-decision', project.id, 'include');
+    const requests = [];
+    const refAsset = name => ({ ...laneAsset(`${name}-${status}`), url: `https://cdn.figma.example/old-${name}-${status}.png?sig=OLD` });
+    const nodeAsset = { ...laneAsset(`node-${status}`), nodeId: `9:${status}`, url: `https://cdn.figma.example/old-node-${status}.png?sig=OLD` };
+    delete nodeAsset.imageRef;
+    nextFigmaScanResult = figmaScanResult([refAsset('a'), refAsset('b'), nodeAsset], [LANE_SCOPE_ENTRY]);
+    fetchHandler = recordingFetch(requests, async (endpoint) => {
+      if (endpoint.startsWith('/old-')) return figmaApiResponse(status, {});
+      if (endpoint === '/v1/files/FIG22/images') {
+        return figmaApiResponse(200, { meta: { images: {
+          [`img-a-${status}`]: `https://cdn.figma.example/new-a-${status}.png?sig=NEW`,
+          [`img-b-${status}`]: `https://cdn.figma.example/new-b-${status}.png?sig=NEW`,
+        } } });
+      }
+      if (endpoint === `/v1/images/FIG22?ids=9:${status}&format=png&scale=2`) {
+        return figmaApiResponse(200, { images: { [`9:${status}`]: `https://cdn.figma.example/new-node-${status}.png?sig=NEW` } });
+      }
+      if (endpoint.startsWith('/new-')) return { ok: true, status: 200, buffer: async () => Buffer.from(`fresh ${endpoint}`), json: async () => ({}) };
+      throw new Error(`Unexpected request: ${endpoint}`);
+    });
+    assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+    assert.equal(figmaAutoCount(await projectById(project.id)), 3, `${status}: all three are imported after the refresh`);
+    assert.equal(requests.filter(endpoint => endpoint === '/v1/files/FIG22/images').length, 1, `${status}: one image map for both refs`);
+    assert.equal(requests.filter(endpoint => endpoint.startsWith('/v1/images/FIG22')).length, 1, `${status}: one render request`);
+    for (const name of ['a', 'b', 'node']) {
+      assert.equal(requests.filter(endpoint => endpoint.startsWith(`/old-${name}-`)).length, 1, `${status}: ${name} old URL once`);
+      assert.equal(requests.filter(endpoint => endpoint.startsWith(`/new-${name}-`)).length, 1, `${status}: ${name} retried once`);
+    }
+    // Refreshed URLs stay in memory: none reaches the store.
+    assert.doesNotMatch(JSON.stringify(fakeStoreInstance.data), /sig=NEW|cdn\.figma\.example/);
+  }
+});
+
+test('a URL that fails again after its refresh is not retried twice, and the import is incomplete', async () => {
+  nextFigmaScanResult = figmaScanResult([], [LANE_SCOPE_ENTRY]);
+  const project = await createLinkedFigmaProject('Figma CDN Twice');
+  await callIpc('projects:set-existing-assets-decision', project.id, 'include');
+  const requests = [];
+  nextFigmaScanResult = figmaScanResult([
+    { ...laneAsset('gone'), url: 'https://cdn.figma.example/old-gone.png?sig=OLD' },
+    { ...laneAsset('fine'), url: 'https://cdn.figma.example/fine.png?sig=OK' },
+  ], [LANE_SCOPE_ENTRY]);
+  fetchHandler = recordingFetch(requests, async (endpoint) => {
+    if (endpoint.startsWith('/old-gone') || endpoint.startsWith('/new-gone')) return figmaApiResponse(403, {});
+    if (endpoint === '/v1/files/FIG22/images') {
+      return figmaApiResponse(200, { meta: { images: { 'img-gone': 'https://cdn.figma.example/new-gone.png?sig=NEW' } } });
+    }
+    if (endpoint.startsWith('/fine')) return { ok: true, status: 200, buffer: async () => Buffer.from('fine'), json: async () => ({}) };
+    throw new Error(`Unexpected request: ${endpoint}`);
+  });
+  rendererMessages.length = 0;
+  assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+  const files = (await projectById(project.id)).files.filter(file => file.source === 'figma-auto');
+  assert.deepEqual(files.map(file => /fine/i.test(file.name)), [true], 'only the good asset is imported');
+  assert.equal(requests.filter(endpoint => endpoint === '/v1/files/FIG22/images').length, 1, 'one refresh');
+  assert.equal(requests.filter(endpoint => endpoint.startsWith('/new-gone')).length, 1, 'one retry, no second refresh');
+  // A failed refresh (the image map fails) leaves the asset failed too.
+  nextFigmaScanResult = figmaScanResult([], [LANE_SCOPE_ENTRY]);
+  const second = await createLinkedFigmaProject('Figma CDN Map Fails');
+  await callIpc('projects:set-existing-assets-decision', second.id, 'include');
+  requests.length = 0;
+  nextFigmaScanResult = figmaScanResult([{ ...laneAsset('lost'), url: 'https://cdn.figma.example/old-lost.png?sig=OLD' }], [LANE_SCOPE_ENTRY]);
+  fetchHandler = recordingFetch(requests, async (endpoint) => (
+    endpoint === '/v1/files/FIG22/images' ? figmaApiResponse(500, {}) : figmaApiResponse(410, {})
+  ));
+  assert.equal((await callIpc('figma:scan-project', second.id)).success, true);
+  assert.equal(figmaAutoCount(await projectById(second.id)), 0);
+  assert.deepEqual(requests.filter(endpoint => !endpoint.startsWith('/v1/files/FIG22/images')), ['/old-lost.png?sig=OLD']);
+});
+
+test('a cached image is reused only when verified and non-empty; a rendered node is always fetched again', async () => {
+  const counts = new Map();
+  const handler = async (rawUrl) => {
+    const key = String(rawUrl).split('?')[0];
+    counts.set(key, (counts.get(key) || 0) + 1);
+    return { ok: true, status: 200, buffer: async () => Buffer.from(`bytes ${key}`), json: async () => ({}) };
+  };
+  // Learn the asset's deterministic cache name from a first project.
+  nextFigmaScanResult = figmaScanResult([], [LANE_SCOPE_ENTRY]);
+  const first = await createLinkedFigmaProject('Figma Cache Name');
+  await callIpc('projects:set-existing-assets-decision', first.id, 'include');
+  fetchHandler = handler;
+  const renderNode = { ...laneAsset('render-node'), nodeId: '9:77' };
+  delete renderNode.imageRef;
+  nextFigmaScanResult = figmaScanResult([laneAsset('cached-empty'), renderNode], [LANE_SCOPE_ENTRY]);
+  assert.equal((await callIpc('figma:scan-project', first.id)).success, true);
+  const names = fs.readdirSync(projectCacheDir('figma-assets', first.id));
+  const [cacheName] = names.filter(name => /cached[-_]empty/i.test(name));
+  const [nodeName] = names.filter(name => /render[-_]node/i.test(name));
+  assert.ok(cacheName && nodeName);
+
+  // A second project: its cache folder made by a real import, then an empty
+  // file at that asset's cache path (a write that never finished).
+  nextFigmaScanResult = figmaScanResult([], [LANE_SCOPE_ENTRY]);
+  const second = await createLinkedFigmaProject('Figma Cache Empty');
+  await callIpc('projects:set-existing-assets-decision', second.id, 'include');
+  nextFigmaScanResult = figmaScanResult([laneAsset('cache-folder')], [LANE_SCOPE_ENTRY]);
+  assert.equal((await callIpc('figma:scan-project', second.id)).success, true);
+  const emptyPath = path.join(projectCacheDir('figma-assets', second.id), cacheName);
+  fs.writeFileSync(emptyPath, '', { mode: 0o600 });
+  counts.clear();
+  nextFigmaScanResult = figmaScanResult([laneAsset('cache-folder'), laneAsset('cached-empty')], [LANE_SCOPE_ENTRY]);
+  assert.equal((await callIpc('figma:scan-project', second.id)).success, true);
+  assert.equal(counts.get('https://cdn.figma.example/cached-empty.png'), 1, 'the empty file is not reused');
+  assert.ok(fs.statSync(emptyPath).size > 0, 'and is replaced by the downloaded bytes');
+  assert.equal(figmaAutoCount(await projectById(second.id)), 2);
+  // A verified, non-empty file is reused without a request.
+  nextFigmaScanResult = figmaScanResult([], [LANE_SCOPE_ENTRY]);
+  const third = await createLinkedFigmaProject('Figma Cache Full');
+  await callIpc('projects:set-existing-assets-decision', third.id, 'include');
+  nextFigmaScanResult = figmaScanResult([laneAsset('cache-folder')], [LANE_SCOPE_ENTRY]);
+  assert.equal((await callIpc('figma:scan-project', third.id)).success, true);
+  fs.writeFileSync(path.join(projectCacheDir('figma-assets', third.id), cacheName), 'earlier bytes', { mode: 0o600 });
+  // A rendered node's render can change under the same id: never reused.
+  fs.writeFileSync(path.join(projectCacheDir('figma-assets', third.id), nodeName), 'earlier render', { mode: 0o600 });
+  counts.clear();
+  nextFigmaScanResult = figmaScanResult([laneAsset('cached-empty'), renderNode], [LANE_SCOPE_ENTRY]);
+  assert.equal((await callIpc('figma:scan-project', third.id)).success, true);
+  assert.equal(counts.get('https://cdn.figma.example/cached-empty.png'), undefined, 'the image is reused, no request');
+  assert.equal(counts.get('https://cdn.figma.example/render-node.png'), 1, 'the render is fetched again');
+  assert.equal(fs.readFileSync(path.join(projectCacheDir('figma-assets', third.id), nodeName), 'utf8'),
+    'bytes https://cdn.figma.example/render-node.png');
+  assert.equal(figmaAutoCount(await projectById(third.id)), 3);
 });

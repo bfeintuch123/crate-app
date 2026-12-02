@@ -966,18 +966,38 @@ async function getMdlsLastUsedMs(filePath) {
   }
 }
 
+// PR-4: within ONE synchronous turn that touches no files (a Figma import
+// write, or the file-state refresh's source membership), each path is
+// canonicalized once: these read the same rows many times.  The memo is
+// dropped when that turn's function returns.  It lives on the function, so
+// code that copies normalizeTrackedFilePath alone simply runs without it.
+function withRealpathTurnMemo(fn) {
+  const outer = normalizeTrackedFilePath.turnMemo;
+  if (!outer) normalizeTrackedFilePath.turnMemo = new Map();
+  try {
+    return fn();
+  } finally {
+    if (!outer) normalizeTrackedFilePath.turnMemo = null;
+  }
+}
+
 function normalizeTrackedFilePath(filePath) {
   if (typeof filePath !== 'string' || filePath.trim() === '') return '';
+  const memo = normalizeTrackedFilePath.turnMemo;
+  if (memo && memo.has(filePath)) return memo.get(filePath);
 
   const resolvedPath = path.resolve(filePath.trim()).replace(/\/+$/, '');
 
   // Canonicalize to the real on-disk path when possible so later scans can't
   // re-add the same file through an alternate alias (case, symlink, iCloud path, etc.).
+  let normalized;
   try {
-    return fs.realpathSync.native(resolvedPath).replace(/\/+$/, '').toLowerCase();
+    normalized = fs.realpathSync.native(resolvedPath).replace(/\/+$/, '').toLowerCase();
   } catch (e) {
-    return resolvedPath.toLowerCase();
+    normalized = resolvedPath.toLowerCase();
   }
+  if (memo) memo.set(filePath, normalized);
+  return normalized;
 }
 
 function getFigmaAssetDedupKey(record) {
@@ -1309,8 +1329,16 @@ function getKnownPackageOutputPaths(projects = getProjects()) {
       if (typeof outputPath === 'string' && outputPath.trim()) paths.push(outputPath);
     }
   }
-  return Array.from(new Set(paths.map(outputPath => path.resolve(outputPath))));
+  const resolved = Object.freeze(Array.from(new Set(paths.map(outputPath => path.resolve(outputPath)))));
+  resolvedPackageOutputPathLists.add(resolved);
+  return resolved;
 }
+
+// Lists from getKnownPackageOutputPaths: frozen, every entry a path.resolve
+// result. isAutoCaptureExcludedPath can reject most entries by a string
+// prefix instead of resolving both paths per entry (PR-4: a 10k-row write
+// checked every row against every known output folder).
+const resolvedPackageOutputPathLists = new WeakSet();
 
 function rememberGeneratedPackageOutputPath(outputPath) {
   if (typeof outputPath !== 'string' || !outputPath.trim()) return;
@@ -1337,7 +1365,14 @@ function isAutoCaptureExcludedPath(filePath, projects = getProjects(), outputPat
   if (lowerBase === PROVENANCE_MANIFEST_FILENAME.toLowerCase()) return true;
   if (lowerSegments.some(segment => AUTO_CAPTURE_PACKAGE_OUTPUT_FOLDER_NAMES.has(segment))) return true;
 
-  for (const outputPath of outputPaths || getKnownPackageOutputPaths(projects)) {
+  const knownOutputPaths = outputPaths || getKnownPackageOutputPaths(projects);
+  // Exact on POSIX: a path inside or equal to a resolved folder starts with
+  // that folder's string, so any other entry cannot match.
+  const resolvedFilePath = path.sep === '/' && resolvedPackageOutputPathLists.has(knownOutputPaths)
+    ? path.resolve(filePath)
+    : null;
+  for (const outputPath of knownOutputPaths) {
+    if (resolvedFilePath !== null && !resolvedFilePath.startsWith(outputPath)) continue;
     if (isPathInsideOrEqual(outputPath, filePath)) return true;
   }
 
@@ -3012,6 +3047,28 @@ function stageLiveObservedFile(project, fileEntry, observation = {}, stageIndex 
     const stagedFile = stripLiveCaptureMetadata(fileEntry);
     if (!Array.isArray(project.pendingFiles)) project.pendingFiles = [];
     const candidateKey = getTrackedFileDedupKey(stagedFile);
+    // PR-4 batch mode: many direct adds share one index; the caller runs
+    // deduplicateFiles once for the batch.  Pending rows are filtered only
+    // when one could match.
+    if (index && index.batchDirectAdds === true) {
+      const pathRow = index.firstFileByPath.get(normalizedPath);
+      if (index.pendingKeys.has(candidateKey) || (pathRow && project.pendingFiles.includes(pathRow))) {
+        project.pendingFiles = project.pendingFiles.filter(file => (
+          getTrackedFileDedupKey(file) !== candidateKey &&
+          normalizeTrackedFilePath(file && file.path) !== normalizedPath
+        ));
+        index.pendingKeys.delete(candidateKey);
+      }
+      if (!String(observation.reason || '').startsWith('initial-') &&
+          (classification.evidence?.savedEvidence || classification.evidence?.filesystemSaved ||
+           classification.evidence?.parserConfirmed || observation.reason === 'chokidar-add')) {
+        noteWorkingFileChoiceAdmission(project, stagedFile, observation.reason || observation.appFamily);
+      }
+      project.files.push(stagedFile);
+      if (candidateKey) index.acceptedKeys.add(candidateKey);
+      if (normalizedPath && !index.firstFileByPath.has(normalizedPath)) index.firstFileByPath.set(normalizedPath, stagedFile);
+      return { ...classification, changed: true, evidenceChanged, file: stagedFile };
+    }
     project.pendingFiles = project.pendingFiles.filter(file => (
       getTrackedFileDedupKey(file) !== candidateKey &&
       normalizeTrackedFilePath(file && file.path) !== normalizedPath
@@ -3083,9 +3140,13 @@ function pruneExcludedAutoCapturedFiles(project) {
   if (!project || !Array.isArray(project.files)) return false;
 
   const before = project.files.length;
+  // PR-4: the store's package output paths are read once per prune, not once
+  // per file (each per-file read re-read and re-normalized every project).
+  let outputPaths = null;
   project.files = project.files.filter(file => {
     if (!file || file.source === 'manual-browse' || file.source === 'manual') return true;
-    return !isAutoCaptureExcludedPath(file.path);
+    if (outputPaths === null) outputPaths = getKnownPackageOutputPaths(getProjects());
+    return !isAutoCaptureExcludedPath(file.path, [], outputPaths);
   });
   return project.files.length !== before;
 }
@@ -3219,6 +3280,8 @@ function advanceFigmaConnectionGeneration() {
   figmaNoMetaCheckedAt.clear();
   // Reads made with the old connection stop (socket and reader).
   closeFigmaReadOwners(null);
+  // Read numbers of the old connection are not needed (Neon R2-L1).
+  clearFigmaWrittenReadSequences(null);
   return figmaConnectionGeneration;
 }
 const figmaScanStateMemoryRows = new Map();
@@ -3345,8 +3408,26 @@ function normalizeFigmaScanStateRow(row) {
     refusedAt: safeInt(row.refusedAt),
     restartCount: safeInt(row.restartCount) || 0,
     splitMode: typeof row.splitMode === 'string' && /^[a-z-]{1,24}$/.test(row.splitMode) ? row.splitMode : null,
+    manifest: normalizeFigmaScanManifest(row.manifest),
     updatedAt: safeInt(row.updatedAt) || 0,
   };
+}
+
+// PR-4: the refs ('r') and render nodes ('n') of a completed read.  Ids
+// only: never names, never URLs.
+const FIGMA_MANIFEST_MAX_ITEMS = 1_500_000;
+function normalizeFigmaScanManifest(value) {
+  if (!value || typeof value !== 'object' || !Array.isArray(value.items)) return null;
+  const items = [];
+  for (const item of value.items) {
+    // One unreadable item makes the whole manifest unusable: a shorter list
+    // would let the download skip pass without checking that asset.
+    if (items.length >= FIGMA_MANIFEST_MAX_ITEMS) return null;
+    if (!Array.isArray(item) || (item[0] !== 'r' && item[0] !== 'n')) return null;
+    if (typeof item[1] !== 'string' || item[1].length > 256 || !/^[A-Za-z0-9:;_.-]+$/.test(item[1])) return null;
+    items.push([item[0], item[1]]);
+  }
+  return { items };
 }
 
 function readFigmaScanStateRow(projectId, primaryKey, scopeKey) {
@@ -3570,7 +3651,15 @@ function createFigmaReadDecider({ projectId, scanTrackedFiles, trigger, rateLimi
 // Records what a read established.  A write applies only if the row is
 // unchanged since this scan decided to read it (callers check the live
 // watch/scope fence first).
-function recordFigmaScanStateAfterRead({ projectId, scopeEntries, decisions, ingestionComplete, now = Date.now() }) {
+function recordFigmaScanStateAfterRead({
+  projectId,
+  scopeEntries,
+  decisions,
+  ingestionComplete,
+  manifests = null,
+  readSequence = null,
+  now = Date.now(),
+}) {
   const byPrimaryKey = new Map();
   const refusedByPrimaryKey = new Map();
   for (const entry of Array.isArray(scopeEntries) ? scopeEntries : []) {
@@ -3621,12 +3710,19 @@ function recordFigmaScanStateAfterRead({ projectId, scopeEntries, decisions, ing
       lastReadDurationMs: durationMs,
       lastReadEndedAt: now,
       refusedAt: entry.fileFetchStatus === 'failed' && FIGMA_REFUSAL_REASONS.has(entry.fileFetchFailureReason) ? now : null,
+      // The ids of what this read found (PR-4), for a completed read only.
+      manifest: documentComplete && manifests && typeof manifests === 'object'
+        ? { items: Array.isArray(manifests[entry.fileKey]) ? manifests[entry.fileKey] : [] }
+        : null,
       updatedAt: Math.max(now, (existing && existing.updatedAt ? existing.updatedAt + 1 : 0)),
     });
     if (!row) continue;
     try {
       stateStore.putFigmaScanState(row);
       written++;
+      if (Number.isSafeInteger(readSequence) && typeof figmaRowReadSequences !== 'undefined') {
+        figmaRowReadSequences.set(JSON.stringify([projectId, primaryKey, decision.scopeKey]), readSequence);
+      }
     } catch (error) {
       console.warn('[crate][figma] scan state write failed:', sanitizeFigmaRendererIssue(error));
     }
@@ -9887,15 +9983,20 @@ function getFigmaScanRetryAfterMs(scanResult) {
   return candidates.length > 0 ? Math.max(...candidates) : null;
 }
 
+// When each backoff was set: a read that began before it must not clear it.
+const figmaRateLimitBackoffSetAt = new Map(); // projectId -> ms
+
 function setFigmaRateLimitBackoff(projectId, retryAfterMs = null) {
   const duration = normalizeFigmaRateLimitDuration(retryAfterMs) || FIGMA_RATE_LIMIT_BACKOFF_MS;
   const retryAt = Date.now() + duration;
   figmaRateLimitBackoffs.set(projectId, retryAt);
+  figmaRateLimitBackoffSetAt.set(projectId, Date.now());
   return retryAt;
 }
 
 function clearFigmaRateLimitBackoff(projectId) {
   figmaRateLimitBackoffs.delete(projectId);
+  figmaRateLimitBackoffSetAt.delete(projectId);
 }
 
 function getFigmaRateLimitRetryAt(projectId, project = null) {
@@ -12186,6 +12287,7 @@ function advanceFigmaScopeRevision(projectId) {
   figmaScopeRevisions.set(projectId, revision);
   // A link or scope change stops every read of the old link or scope.
   closeFigmaReadOwners(projectId);
+  clearFigmaWrittenReadSequences(projectId);
   return revision;
 }
 function isFigmaScopeUpdatePending(projectId) {
@@ -12391,6 +12493,12 @@ function getWorkingSourceWatchCoverage(project, file, membership, pending = fals
 }
 
 function syncAcceptedSourceWatchSubscriptions(projectId) {
+  // One synchronous pass over every row's source membership, which reads
+  // each row's path several times (PR-4: seconds at 10k rows otherwise).
+  return withRealpathTurnMemo(() => syncAcceptedSourceWatchSubscriptionsInTurn(projectId));
+}
+
+function syncAcceptedSourceWatchSubscriptionsInTurn(projectId) {
   const subscription = acceptedSourceWatchSubscriptions.get(projectId);
   if (!isAcceptedSourceWatchSubscriptionCurrent(projectId, subscription)) return;
   const project = getFreshActiveWatchingProject(projectId, subscription.activationToken);
@@ -13780,28 +13888,45 @@ function getFigmaReadOrderKeys(scanTrackedFiles) {
   return [...keys.values()];
 }
 
-function isFigmaReadSuperseded(projectId, readKeys, readSequence) {
+// The read number of a file key in an outcome.  A file the poll did not
+// read (paced, deferred, cooldown) reports its stored row, so it carries the
+// number of the read that wrote that row (Fable L2, PR-4): a newer write
+// (a package scan's) supersedes it.
+function figmaKeyReadSequence(readKeySequences, primaryKey, scopeKey, readSequence) {
+  const own = readKeySequences && readKeySequences[`${primaryKey}\0${scopeKey}`];
+  return Number.isSafeInteger(own) ? own : readSequence;
+}
+
+function isFigmaReadSuperseded(projectId, readKeys, readSequence, readKeySequences = null) {
   if (!Number.isSafeInteger(readSequence) || !Array.isArray(readKeys)) return false;
   return readKeys.some(([primaryKey, scopeKey]) => (
-    (figmaWrittenReadSequences.get(JSON.stringify([projectId, primaryKey, scopeKey])) || 0) > readSequence
+    (figmaWrittenReadSequences.get(JSON.stringify([projectId, primaryKey, scopeKey])) || 0) >
+      figmaKeyReadSequence(readKeySequences, primaryKey, scopeKey, readSequence)
   ));
 }
 
-function noteFigmaReadWritten(projectId, readKeys, readSequence) {
+function noteFigmaReadWritten(projectId, readKeys, readSequence, readKeySequences = null) {
   if (!Number.isSafeInteger(readSequence) || !Array.isArray(readKeys)) return;
   for (const [primaryKey, scopeKey] of readKeys) {
     const key = JSON.stringify([projectId, primaryKey, scopeKey]);
-    figmaWrittenReadSequences.set(key, Math.max(figmaWrittenReadSequences.get(key) || 0, readSequence));
+    const sequence = figmaKeyReadSequence(readKeySequences, primaryKey, scopeKey, readSequence);
+    figmaWrittenReadSequences.set(key, Math.max(figmaWrittenReadSequences.get(key) || 0, sequence));
   }
 }
+
+// The read number of the read whose result the stored scan-state row holds.
+const figmaRowReadSequences = new Map(); // JSON [projectId, primaryKey, scopeKey] -> read number
 
 function clearFigmaWrittenReadSequences(projectId = null) {
   if (projectId === null) {
     figmaWrittenReadSequences.clear();
+    figmaRowReadSequences.clear();
     return;
   }
-  for (const key of [...figmaWrittenReadSequences.keys()]) {
-    if (JSON.parse(key)[0] === projectId) figmaWrittenReadSequences.delete(key);
+  for (const map of [figmaWrittenReadSequences, figmaRowReadSequences]) {
+    for (const key of [...map.keys()]) {
+      if (JSON.parse(key)[0] === projectId) map.delete(key);
+    }
   }
 }
 
@@ -13816,7 +13941,7 @@ function figmaOutcomeCarriesRead(outcome) {
 
 function figmaOutcomeReplacesHeld(outcome, held) {
   if (!held || !figmaOutcomeCarriesRead(held) || !isFigmaCommitFenceCurrent(held) ||
-      isFigmaReadSuperseded(held.projectId, held.readKeys, held.readSequence)) return true;
+      isFigmaReadSuperseded(held.projectId, held.readKeys, held.readSequence, held.readKeySequences)) return true;
   if (outcome && outcome.authFailed === true) return true;
   return figmaOutcomeCarriesRead(outcome) &&
     Number.isSafeInteger(outcome.readSequence) && outcome.readSequence > held.readSequence;
@@ -13859,10 +13984,12 @@ function scheduleFigmaCommitReviewExpiryRetry(projectId) {
 function clearPendingFigmaCommits(projectId = null) {
   if (projectId === null) {
     figmaPendingCommits.clear();
+    figmaPendingNotices.clear();
     for (const id of [...figmaCommitRetryTimers.keys()]) clearFigmaCommitRetryTimer(id);
     return;
   }
   figmaPendingCommits.delete(projectId);
+  figmaPendingNotices.delete(projectId);
   clearFigmaCommitRetryTimer(projectId);
 }
 
@@ -13884,16 +14011,54 @@ function retryPendingFigmaCommits(projectId = null) {
 // read is replaced only by a newer read (or a rejected token); any other
 // later outcome is dropped instead.
 function submitFigmaCommit(projectId, outcome) {
-  if (figmaOutcomeReplacesHeld(outcome, figmaPendingCommits.get(projectId))) {
+  const held = figmaPendingCommits.get(projectId);
+  if (figmaOutcomeReplacesHeld(outcome, held)) {
     figmaPendingCommits.set(projectId, outcome);
+  } else {
+    // A notice that arrives while a read is held is kept, and applied right
+    // after that read lands (Fable L1, PR-4): a 429 or a lost connection is
+    // never dropped.
+    const notice = figmaNoticeFromOutcome(outcome);
+    if (notice) figmaPendingNotices.set(projectId, notice);
   }
   return attemptFigmaCommit(projectId);
+}
+
+const figmaPendingNotices = new Map(); // projectId -> notice outcome held behind a read
+
+function figmaNoticeFromOutcome(outcome) {
+  if (!outcome) return null;
+  if (outcome.kind === 'rate-limit-backoff' || outcome.kind === 'not-connected' || outcome.kind === 'scan-error') return outcome;
+  if (outcome.kind === 'scan' && outcome.isRateLimited && Number.isSafeInteger(outcome.rateLimitRetryAt) && outcome.rateLimitRetryAt > 0) {
+    return {
+      projectId: outcome.projectId,
+      activationToken: outcome.activationToken,
+      scopeRevision: outcome.scopeRevision,
+      connectionGeneration: outcome.connectionGeneration,
+      kind: 'rate-limit-backoff',
+      retryAt: outcome.rateLimitRetryAt,
+      scanStartedAt: outcome.scanStartedAt,
+      warning: figmaRateLimitWarning(),
+    };
+  }
+  return null;
+}
+
+// Applies a notice kept behind a read, once that read has landed.
+// Called only from inside commitFigmaScanResult's turn.
+function applyHeldFigmaNotice(projectId) {
+  const notice = figmaPendingNotices.get(projectId);
+  if (!notice) return;
+  figmaPendingNotices.delete(projectId);
+  if (!isFigmaCommitFenceCurrent(notice)) return;
+  if (notice.kind === 'rate-limit-backoff' && !(notice.retryAt > Date.now())) return;
+  applyFigmaNoticeOutcome(projectId, notice);
 }
 
 async function attemptFigmaCommit(projectId) {
   const pending = figmaPendingCommits.get(projectId);
   if (!pending) return { skipped: true, reason: 'no-pending-commit' };
-  if (!isFigmaCommitFenceCurrent(pending) || isFigmaReadSuperseded(projectId, pending.readKeys, pending.readSequence)) {
+  if (!isFigmaCommitFenceCurrent(pending) || isFigmaReadSuperseded(projectId, pending.readKeys, pending.readSequence, pending.readKeySequences)) {
     figmaPendingCommits.delete(projectId);
     return { skipped: true, reason: 'figma-commit-superseded' };
   }
@@ -13904,6 +14069,9 @@ async function attemptFigmaCommit(projectId) {
   const result = await runBackgroundWatcherOperation(projectId, 'figma-commit', () => (
     commitFigmaScanResult(projectId)
   ), { awaitDeferred: true });
+  // An import job written in part goes on by itself (the next chunk, or the
+  // downloader's next batch).
+  if (result && result.committed === 'partial') return { committed: 'partial', commitPending: true };
   // Any skip means not committed: the result stays and is retried.
   if (figmaPendingCommits.get(projectId) === pending) {
     if (result && result.reason === 'package-active') scheduleFigmaCommitReviewExpiryRetry(projectId);
@@ -15270,6 +15438,109 @@ function createFigmaAssetCacheFileName(fileName, identityKey) {
  * Download a Figma asset from CDN URL to local disk.
  * @returns {Promise<string|null>} Local file path or null on failure
  */
+// One asset download (PR-4).  Returns { localPath, reused } or
+// { failure: 'expired' | 'budget' | 'failed', status }.  An image ref's
+// verified cache file is reused without a request: image refs are
+// content-addressed, and cache files are written atomically, so a file at
+// the final path is complete.  Render-fallback nodes are always fetched,
+// since a node's render can change between versions.
+async function downloadFigmaAssetResult(
+  url,
+  fileName,
+  projectId,
+  format = 'png',
+  assetBudget = null,
+  activationToken = null,
+  operationGuard = null,
+  identityKey = null,
+  signal = null,
+  { reuseCached = false, isCurrent: isCurrentOverride = null } = {}
+) {
+  const isCurrent = typeof isCurrentOverride === 'function'
+    ? isCurrentOverride
+    : () => isBoundWatchingActivationCurrent(projectId, activationToken) &&
+      (!operationGuard || operationGuard()) && !(signal && signal.aborted);
+  const budget = assetBudget || createByteBudget(
+    FIGMA_NETWORK_LIMITS.assetOperationBytes,
+    FIGMA_NETWORK_LIMITS.assetOperationTimeoutMs
+  );
+  try {
+    // v2.4.2: Use actual format from Figma API if available, fall back to png
+    const ext = sanitizeFigmaAssetFormat(format);
+    const safeName = createFigmaAssetCacheFileName(fileName, identityKey);
+    const cachedPath = () => {
+      const projectDir = ensureFigmaProjectAssetsDir(projectId);
+      return { projectDir, localPath: path.join(projectDir, `${safeName}.${ext}`) };
+    };
+
+    if (reuseCached && fs.existsSync(figmaProjectCacheDirPath(projectId))) {
+      const { projectDir, localPath } = cachedPath();
+      const cachedStat = getVerifiedCacheFileStatSync(localPath, projectDir, 'figma-cache-file');
+      if (cachedStat && cachedStat.size > 0) {
+        if (!isCurrent()) return { failure: 'failed' };
+        if (!hardenOwnerOnlyCacheFileSync(localPath, projectDir, 'figma-cache-file', FIGMA_ASSET_FILE_MODE)) {
+          throw cacheSafetyError('figma-cache-file', 'permissions');
+        }
+        return { localPath, reused: true };
+      }
+    }
+
+    // No request once the import was stopped.
+    if (!isCurrent()) return { failure: 'failed' };
+    const { response, buffer } = await fetchBufferWithLimits({
+      fetchImpl: fetch,
+      url,
+      ...(signal ? { signal } : {}),
+      timeoutMs: FIGMA_NETWORK_LIMITS.requestTimeoutMs,
+      maxBytes: FIGMA_NETWORK_LIMITS.assetResponseBytes,
+      budget,
+      maxRedirects: FIGMA_NETWORK_LIMITS.assetRedirects,
+    });
+    if (!response.ok) {
+      // A signed CDN URL that expired answers 403 or 410.
+      return { failure: response.status === 403 || response.status === 410 ? 'expired' : 'failed', status: response.status };
+    }
+
+    if (buffer.length === 0) return { failure: 'failed' };
+    if (!isCurrent()) return { failure: 'failed' };
+    const { projectDir, localPath } = cachedPath();
+
+    // Skip if already exists with same size
+    const existingStat = getVerifiedCacheFileStatSync(localPath, projectDir, 'figma-cache-file');
+    if (existingStat) {
+      const existingSize = existingStat.size;
+      if (existingSize === buffer.length) {
+        if (!isCurrent()) return { failure: 'failed' };
+        if (!hardenOwnerOnlyCacheFileSync(
+          localPath,
+          projectDir,
+          'figma-cache-file',
+          FIGMA_ASSET_FILE_MODE
+        )) {
+          throw cacheSafetyError('figma-cache-file', 'permissions');
+        }
+        return { localPath };
+      }
+    }
+
+    if (!isCurrent()) return { failure: 'failed' };
+    // Always through a temporary file and a rename (PR-4): an interrupted
+    // write never leaves a partial file at the final path.
+    writeOwnerOnlyCacheFileSync(localPath, buffer, projectDir, FIGMA_ASSET_FILE_MODE, { replace: true });
+    return { localPath };
+  } catch (e) {
+    const budgetSpent = budget.usedBytes >= budget.maxBytes ||
+      (Number.isSafeInteger(budget.deadlineAt) && Date.now() >= budget.deadlineAt);
+    if (budgetSpent && !(signal && signal.aborted)) return { failure: 'budget' };
+    console.error('[crate][figma] downloadFigmaAsset error:', redactFigmaLogText(e.message));
+    return { failure: 'failed' };
+  }
+}
+
+/**
+ * Download a Figma asset from CDN URL to local disk.
+ * @returns {Promise<string|null>} Local file path or null on failure
+ */
 async function downloadFigmaAsset(
   url,
   fileName,
@@ -15281,59 +15552,10 @@ async function downloadFigmaAsset(
   identityKey = null,
   signal = null
 ) {
-  const isCurrent = () => isBoundWatchingActivationCurrent(projectId, activationToken) &&
-    (!operationGuard || operationGuard()) && !(signal && signal.aborted);
-  try {
-    const { response, buffer } = await fetchBufferWithLimits({
-      fetchImpl: fetch,
-      url,
-      ...(signal ? { signal } : {}),
-      timeoutMs: FIGMA_NETWORK_LIMITS.requestTimeoutMs,
-      maxBytes: FIGMA_NETWORK_LIMITS.assetResponseBytes,
-      budget: assetBudget || createByteBudget(
-        FIGMA_NETWORK_LIMITS.assetOperationBytes,
-        FIGMA_NETWORK_LIMITS.assetOperationTimeoutMs
-      ),
-      maxRedirects: FIGMA_NETWORK_LIMITS.assetRedirects,
-    });
-    if (!response.ok) return null;
-
-    if (buffer.length === 0) return null;
-    if (!isCurrent()) return null;
-
-    const projectDir = ensureFigmaProjectAssetsDir(projectId);
-
-    // v2.4.2: Use actual format from Figma API if available, fall back to png
-    const ext = sanitizeFigmaAssetFormat(format);
-    const safeName = createFigmaAssetCacheFileName(fileName, identityKey);
-    const localPath = path.join(projectDir, `${safeName}.${ext}`);
-
-    // Skip if already exists with same size
-    const existingStat = getVerifiedCacheFileStatSync(localPath, projectDir, 'figma-cache-file');
-    if (existingStat) {
-      const existingSize = existingStat.size;
-      if (existingSize === buffer.length) {
-        if (!isCurrent()) return null;
-        if (!hardenOwnerOnlyCacheFileSync(
-          localPath,
-          projectDir,
-          'figma-cache-file',
-          FIGMA_ASSET_FILE_MODE
-        )) {
-          throw cacheSafetyError('figma-cache-file', 'permissions');
-        }
-        return localPath;
-      }
-    }
-
-    if (!isCurrent()) return null;
-    writeOwnerOnlyCacheFileSync(localPath, buffer, projectDir, FIGMA_ASSET_FILE_MODE, { replace: !!existingStat });
-    console.log(`[crate][figma] downloaded asset: ${formatFigmaLocalNameForLog(localPath)}`);
-    return localPath;
-  } catch (e) {
-    console.error('[crate][figma] downloadFigmaAsset error:', redactFigmaLogText(e.message));
-    return null;
-  }
+  const result = await downloadFigmaAssetResult(
+    url, fileName, projectId, format, assetBudget, activationToken, operationGuard, identityKey, signal
+  );
+  return result.localPath || null;
 }
 
 function hasEstablishedFigmaAssetBaseline(project) {
@@ -15469,6 +15691,83 @@ function getFigmaAssetLabels(assets, scopeMode) {
   return labels;
 }
 
+// Maps fresh URLs ({ refs, nodes }) from the parser onto import identities.
+function figmaRefreshedUrlsByDedupKey(assets, urls) {
+  const byKey = new Map();
+  for (const asset of assets) {
+    const { figmaFileKey, figmaAssetDedupKey } = getFigmaScanAssetIdentity(asset);
+    const perFile = urls && urls[figmaFileKey];
+    if (!perFile || !figmaAssetDedupKey) continue;
+    const url = typeof asset.imageRef === 'string' && asset.imageRef
+      ? perFile.refs && perFile.refs[asset.imageRef]
+      : perFile.nodes && perFile.nodes[asset.nodeId];
+    if (typeof url === 'string' && url) byKey.set(figmaAssetDedupKey, url);
+  }
+  return byKey;
+}
+
+// The project's Figma cache folder, without creating it.
+function figmaProjectCacheDirPath(projectId) {
+  return path.join(os.homedir(), '.crate', 'figma-assets', String(projectId));
+}
+
+// D3 extension (PR-4): a package scan skips the read, the image map AND the
+// downloads only when ALL of these hold: the stored row's version is the
+// live one, both completion flags are set, it has a manifest, and every
+// manifest asset has its row in the project with its cache file verified on
+// disk.  Returns the stored scope entry to report, or null.
+function getCompleteFigmaImportDecision(projectId, { primaryKey, scopeKey, fileKey, changeToken }) {
+  const row = readFigmaScanStateRow(projectId, primaryKey, scopeKey);
+  if (!row || row.documentComplete !== true || row.assetsComplete !== true || !row.manifest) return null;
+  if ((row.resolvedKey || primaryKey) !== fileKey) return null;
+  if (!figmaChangeTokensMatch(row.changeToken, changeToken)) return null;
+  const project = getProjects().find(item => item.id === projectId);
+  if (!project) return null;
+  const rowsByKey = new Map();
+  for (const file of project.files || []) {
+    if (!file || file.source !== 'figma-auto') continue;
+    const key = getFigmaAssetDedupKey(file);
+    if (key) rowsByKey.set(key, file);
+  }
+  const projectDir = figmaProjectCacheDirPath(projectId);
+  for (const [kind, id] of row.manifest.items) {
+    const { figmaAssetDedupKey } = getFigmaScanAssetIdentity({
+      figmaFileKey: fileKey,
+      imageRef: kind === 'r' ? id : undefined,
+      nodeId: id,
+    });
+    const file = figmaAssetDedupKey ? rowsByKey.get(figmaAssetDedupKey) : null;
+    if (!file || typeof file.path !== 'string' || path.dirname(file.path) !== projectDir) return null;
+    try {
+      const stat = getVerifiedCacheFileStatSync(file.path, projectDir, 'figma-cache-file');
+      if (!stat || !(stat.size > 0)) return null;
+    } catch (_) {
+      return null;
+    }
+  }
+  return {
+    reason: 'reused-complete',
+    scopeEntry: { ...figmaStoredScopeEntryFromRow(row), fileFetchStatus: 'success', assetFetchStatus: 'success' },
+  };
+}
+
+// PR-4: the persisted manifest of a read: per file key, the image refs and
+// render nodes it found.  Ids only, never names or URLs.
+function getFigmaAssetManifests(assets) {
+  const manifests = {};
+  for (const asset of Array.isArray(assets) ? assets : []) {
+    if (!asset || typeof asset !== 'object') continue;
+    const { figmaFileKey } = getFigmaScanAssetIdentity(asset);
+    if (!figmaFileKey) continue;
+    const item = typeof asset.imageRef === 'string' && asset.imageRef
+      ? ['r', asset.imageRef]
+      : (typeof asset.nodeId === 'string' && asset.nodeId ? ['n', asset.nodeId] : null);
+    if (!item) continue;
+    (manifests[figmaFileKey] = manifests[figmaFileKey] || []).push(item);
+  }
+  return manifests;
+}
+
 // Moves every figma-auto row of the scan's result onto the scan's page, in
 // one write.  Rows not in the result keep their labels, so package-time
 // scope still leaves them out.  Synchronous.
@@ -15518,11 +15817,55 @@ function createFigmaIngestContext(project) {
   };
 }
 
+// --- Bulk import (PR-4) ---
+// Downloads run 4 at a time in batches; each batch has its own byte and time
+// budget, and an asset its batch's budget stopped is carried into the next
+// batch once.  An expired signed URL (CDN 403 or 410) is refreshed once per
+// batch.  Each finished batch is handed on whole; rows are written in
+// time-budgeted chunks, one write per chunk.
+const FIGMA_DOWNLOAD_CONCURRENCY = 4;
+const FIGMA_IMPORT_BATCH_SIZE = 25;
+// The time a write chunk spends adding rows.  The project normalization each
+// write ends with comes on top (the "floor", which grows with the project).
+const FIGMA_COMMIT_CHUNK_BUDGET_MS = 50;
+const FIGMA_IMPORT_WRITE_ROWS = 200;
+const FIGMA_IMPORT_WRITE_INTERVAL_MS = 250;
+const FIGMA_IMPORT_WRITE_DUTY_FACTOR = 4;
+const figmaImportProgressListeners = new Set();
+
+// Internal progress hook: { projectId, done, total } after each batch.  PR-5's
+// renderer channel will subscribe here; there is no IPC of its own.
+function onFigmaImportProgress(listener) {
+  if (typeof listener !== 'function') return () => {};
+  figmaImportProgressListeners.add(listener);
+  return () => figmaImportProgressListeners.delete(listener);
+}
+
+function notifyFigmaImportProgress(projectId, done, total) {
+  for (const listener of [...figmaImportProgressListeners]) {
+    try { listener({ projectId, done, total }); } catch (_) {}
+  }
+}
+
+async function runFigmaDownloadsConcurrently(items, worker, concurrency = FIGMA_DOWNLOAD_CONCURRENCY) {
+  const results = new Array(items.length);
+  let next = 0;
+  const lanes = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await worker(items[index]);
+    }
+  });
+  await Promise.all(lanes);
+  return results;
+}
+
 /**
  * The download half of an import: identity, a dedupe against the project
- * snapshot, and the download.  It writes only cache files, never the
- * project.  onItem (optional) receives each downloaded asset at once.
- * @returns {Promise<{items: Array, complete: boolean, aborted: boolean}>}
+ * snapshot, and the downloads in batches.  It writes only cache files.
+ * onBatch(items) receives each finished batch (it returns false to stop);
+ * refreshUrls(assets) returns Map(dedupKey -> fresh URL) for expired ones.
+ * @returns {Promise<{complete: boolean, aborted: boolean, counts: Object}>}
  */
 async function downloadFigmaAssetsForIngest(
   projectId,
@@ -15531,110 +15874,198 @@ async function downloadFigmaAssetsForIngest(
   contextLabel = 'scan',
   activationToken = null,
   operationGuard = null,
-  { signal = null, onItem = null } = {}
+  { signal = null, onBatch = null, refreshUrls = null } = {}
 ) {
+  // Checked once per batch (it reads the projects); each download checks the
+  // cheap part (the watch session and the abort) instead.
   const isCurrent = () => isBoundWatchingActivationCurrent(projectId, activationToken) &&
     (!operationGuard || operationGuard()) && !(signal && signal.aborted);
-  const assetBudget = createByteBudget(
-    FIGMA_NETWORK_LIMITS.assetOperationBytes,
-    FIGMA_NETWORK_LIMITS.assetOperationTimeoutMs
-  );
-  const items = [];
+  const isCurrentForItem = () => (activationToken === null || watchingActivationTokens.get(projectId) === activationToken) &&
+    !(signal && signal.aborted);
+  const counts = { downloaded: 0, reused: 0, failed: 0, refreshed: 0, carried: 0 };
   let complete = true;
+  const fail = () => {
+    complete = false;
+    counts.failed += 1;
+    if (contextLabel === 'pre-package') {
+      const error = new Error(FIGMA_PACKAGE_TRANSFER_ERROR);
+      error._crateFigmaPackageTransferBlocked = true;
+      throw error;
+    }
+  };
 
+  const queue = [];
   for (const asset of assets) {
-    if (!isCurrent()) return { items, complete: false, aborted: true };
     const { figmaFileKey, figmaAssetIdentity, figmaAssetDedupKey } = getFigmaScanAssetIdentity(asset);
     if (!figmaFileKey || !figmaAssetIdentity || !figmaAssetDedupKey) {
       complete = false;
-      console.log(
-        `[crate][figma] asset skip (${contextLabel}): fileKeyPresent=${!!figmaFileKey} ` +
-        `assetKeyPresent=${!!figmaAssetIdentity} reason=identity_unavailable`
-      );
+      counts.failed += 1;
       continue;
     }
-    if (context.existingFigmaAssetKeys.has(figmaAssetDedupKey)) {
-      console.log(
-        `[crate][figma] asset duplicate skip (${contextLabel}): fileKeyPresent=${!!figmaFileKey} ` +
-        `assetKeyPresent=true reason=existing_asset_key`
-      );
-      continue;
-    }
-
-    const fileName = `${asset.figmaFileName}_${asset.name}`;
-    const assetFormat = sanitizeFigmaAssetFormat(asset.format);
-    const localPath = await downloadFigmaAsset(
-      asset.url,
-      fileName,
-      projectId,
-      assetFormat,
-      assetBudget,
-      activationToken,
-      operationGuard,
+    // Already in the project, or earlier in this import.
+    if (context.existingFigmaAssetKeys.has(figmaAssetDedupKey)) continue;
+    context.existingFigmaAssetKeys.add(figmaAssetDedupKey);
+    queue.push({
+      asset,
+      figmaFileKey,
+      figmaAssetIdentity,
       figmaAssetDedupKey,
-      signal
-    );
-
-    if (!isCurrent()) return { items, complete: false, aborted: true };
-    if (!localPath) {
-      complete = false;
-      console.log(
-        `[crate][figma] asset skip (${contextLabel}): fileKeyPresent=${!!figmaFileKey} ` +
-        `name=${formatFigmaLogScalar(asset.name)} reason=download_failed`
-      );
-      if (contextLabel === 'pre-package') {
-        const error = new Error(FIGMA_PACKAGE_TRANSFER_ERROR);
-        error._crateFigmaPackageTransferBlocked = true;
-        throw error;
-      }
-      continue;
-    }
-    const item = { asset, figmaFileKey, figmaAssetIdentity, figmaAssetDedupKey, assetFormat, localPath };
-    items.push(item);
-    if (typeof onItem === 'function') {
-      const accepted = onItem(item);
-      if (accepted === false) return { items, complete: false, aborted: true };
-    } else {
-      // A later asset with the same identity in this batch is not downloaded again.
-      context.existingFigmaAssetKeys.add(figmaAssetDedupKey);
-    }
+      assetFormat: sanitizeFigmaAssetFormat(asset.format),
+      fileName: `${asset.figmaFileName}_${asset.name}`,
+      carried: false,
+      refreshed: false,
+    });
   }
-  return { items, complete, aborted: false };
+
+  const total = queue.length;
+  // The caller's write (the job's head) and the first batch run in separate turns.
+  if (total > 0) await new Promise(resolve => setImmediate(resolve));
+  let done = 0;
+  let index = 0;
+  let carry = [];
+  let batchNumber = 0;
+  const download = (item, budget) => downloadFigmaAssetResult(
+    item.asset.url,
+    item.fileName,
+    projectId,
+    item.assetFormat,
+    budget,
+    activationToken,
+    operationGuard,
+    item.figmaAssetDedupKey,
+    signal,
+    // Only content-addressed image refs are reused from the cache.
+    { reuseCached: typeof item.asset.imageRef === 'string' && item.asset.imageRef.trim() !== '', isCurrent: isCurrentForItem }
+  );
+
+  while (index < queue.length || carry.length > 0) {
+    if (!isCurrent()) return { complete: false, aborted: true, counts };
+    batchNumber += 1;
+    const batch = carry;
+    carry = [];
+    while (batch.length < FIGMA_IMPORT_BATCH_SIZE && index < queue.length) batch.push(queue[index++]);
+    const budget = createByteBudget(
+      FIGMA_NETWORK_LIMITS.assetOperationBytes,
+      FIGMA_NETWORK_LIMITS.assetOperationTimeoutMs
+    );
+    const results = await runFigmaDownloadsConcurrently(batch, item => download(item, budget));
+    if (!isCurrent()) return { complete: false, aborted: true, counts };
+    const ready = [];
+    const expired = [];
+    batch.forEach((item, position) => {
+      const result = results[position] || { failure: 'failed' };
+      if (result.localPath) {
+        if (result.reused) counts.reused += 1;
+        else counts.downloaded += 1;
+        ready.push({ ...item, localPath: result.localPath });
+      } else if (result.failure === 'expired' && !item.refreshed) {
+        expired.push(item);
+      } else if (result.failure === 'budget' && !item.carried) {
+        // Continuation: the next batch has a fresh budget.
+        item.carried = true;
+        counts.carried += 1;
+        carry.push(item);
+      } else {
+        fail();
+      }
+    });
+    if (expired.length > 0) {
+      // One refresh per batch: the image map for image refs, /images for renders.
+      let freshUrls = null;
+      if (typeof refreshUrls === 'function') {
+        try {
+          freshUrls = await refreshUrls(expired.map(item => item.asset));
+        } catch (_) {
+          freshUrls = null;
+        }
+      }
+      if (!isCurrent()) return { complete: false, aborted: true, counts };
+      if (freshUrls instanceof Map) counts.refreshed += 1;
+      const retryBudget = createByteBudget(
+        FIGMA_NETWORK_LIMITS.assetOperationBytes,
+        FIGMA_NETWORK_LIMITS.assetOperationTimeoutMs
+      );
+      const retry = [];
+      for (const item of expired) {
+        const url = freshUrls instanceof Map ? freshUrls.get(item.figmaAssetDedupKey) : null;
+        if (typeof url !== 'string' || !url) {
+          fail();
+          continue;
+        }
+        item.refreshed = true;
+        item.asset = { ...item.asset, url };
+        retry.push(item);
+      }
+      const retried = await runFigmaDownloadsConcurrently(retry, item => download(item, retryBudget));
+      if (!isCurrent()) return { complete: false, aborted: true, counts };
+      retry.forEach((item, position) => {
+        const result = retried[position] || { failure: 'failed' };
+        if (result.localPath) {
+          counts.downloaded += 1;
+          ready.push({ ...item, localPath: result.localPath });
+        } else {
+          fail();
+        }
+      });
+    }
+    done += ready.length;
+    console.log(
+      `[crate][figma] import batch (${contextLabel}) ${batchNumber}: ready=${ready.length} ` +
+      `downloaded=${counts.downloaded} reused=${counts.reused} failed=${counts.failed} ` +
+      `carried=${counts.carried} refreshed=${counts.refreshed} total=${total}`
+    );
+    if (ready.length > 0 && typeof onBatch === 'function') {
+      const accepted = await onBatch(ready);
+      if (accepted === false) return { complete: false, aborted: true, counts };
+    }
+    notifyFigmaImportProgress(projectId, done, total);
+    // Yield to timers and IPC between batches, even when every download was
+    // answered at once (or reused from the cache).
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  return { complete, aborted: false, counts };
 }
 
 /**
- * The write half of an import: the per-asset write pair (the row, then its
- * provenance), checked against the fresh project.  Synchronous.
- * @returns {{addedCount: number, complete: boolean}}
+ * The write half of an import: rows and their provenance for a chunk of
+ * downloaded assets, in ONE write (PR-4), against the project as it is now.
+ * It takes items until its time budget is spent.  A shared stage index
+ * lets deduplicateFiles and the exclusion merge run once per chunk.
+ * Synchronous.
+ * @returns {{consumed: number, addedCount: number, complete: boolean, elapsedMs: number}}
  */
-function insertDownloadedFigmaAssets(projectId, project, context, items, contextLabel = 'scan', isCurrent = () => true) {
+function insertDownloadedFigmaAssetChunk(projectId, items, contextLabel = 'scan', isCurrent = () => true, {
+  budgetMs = FIGMA_COMMIT_CHUNK_BUDGET_MS,
+} = {}) {
+  const startedAt = Date.now();
+  let consumed = 0;
   let addedCount = 0;
   let complete = true;
-  for (const item of items) {
-    if (!isCurrent()) return { addedCount, complete: false };
-    const { asset, figmaFileKey, figmaAssetIdentity, figmaAssetDedupKey, assetFormat, localPath } = item;
-    const normalizedLocalPath = normalizeTrackedFilePath(localPath);
-    if (context.existingPaths.has(normalizedLocalPath)) {
-      const existingPathRecord = (project.files || []).find(file => (
-        normalizeTrackedFilePath(file && file.path) === normalizedLocalPath &&
-        file.source === 'figma-auto' &&
-        getFigmaAssetDedupKey(file) === figmaAssetDedupKey
-      ));
-      if (!existingPathRecord) complete = false;
-      console.log(
-        `[crate][figma] asset duplicate skip (${contextLabel}): fileKeyPresent=${!!figmaFileKey} ` +
-        `localName=${formatFigmaLocalNameForLog(localPath)} reason=existing_path`
-      );
-      continue;
-    }
-
-    const result = mutateProject(projectId, (proj) => {
-      if (!isCurrent()) return null;
-      const projectPaths = new Set(proj.files.map(f => normalizeTrackedFilePath(f.path)));
-      if (projectPaths.has(normalizedLocalPath)) return null;
-      if (figmaAssetDedupKey) {
-        const projectFigmaKeys = new Set(proj.files.map(getFigmaAssetDedupKey).filter(Boolean));
-        if (projectFigmaKeys.has(figmaAssetDedupKey)) return null;
+  let rowsMs = 0;
+  if (!Array.isArray(items) || items.length === 0 || !isCurrent()) {
+    return { consumed: 0, addedCount: 0, complete: items && items.length === 0, elapsedMs: 0 };
+  }
+  withRealpathTurnMemo(() => mutateProject(projectId, (proj) => {
+    if (!isCurrent()) return null;
+    const projectPaths = new Set((proj.files || []).map(f => normalizeTrackedFilePath(f.path)));
+    const projectFigmaKeys = new Set((proj.files || []).map(getFigmaAssetDedupKey).filter(Boolean));
+    const stageIndex = createLiveObservedFileStageIndex(proj);
+    stageIndex.batchDirectAdds = true;
+    const newExclusions = [];
+    const baselineEstablished = hasEstablishedFigmaAssetBaseline(proj);
+    let changed = false;
+    // The budget is for adding rows; reading the project is part of the floor.
+    const rowsStartedAt = Date.now();
+    for (const item of items) {
+      if (consumed > 0 && Date.now() - rowsStartedAt >= budgetMs) break;
+      consumed += 1;
+      const { asset, figmaFileKey, figmaAssetIdentity, figmaAssetDedupKey, assetFormat, localPath } = item;
+      const normalizedLocalPath = normalizeTrackedFilePath(localPath);
+      if (projectFigmaKeys.has(figmaAssetDedupKey)) continue;
+      if (projectPaths.has(normalizedLocalPath)) {
+        // The path belongs to a row with another identity.
+        complete = false;
+        continue;
       }
       const fileRecord = {
         path: localPath,
@@ -15650,66 +16081,48 @@ function insertDownloadedFigmaAssets(projectId, project, context, items, context
         figmaAssetIdentity,
         figmaAssetKey: figmaAssetIdentity,
         figmaAssetDedupKey,
-        assetOrigin: hasEstablishedFigmaAssetBaseline(proj) ? 'added' : 'existing',
+        assetOrigin: baselineEstablished ? 'added' : 'existing',
       };
       const staged = stageLiveObservedFile(proj, fileRecord, {
         allowDirect: true,
         appFamily: 'figma',
         reason: 'figma-project-tracked-cloud',
-      });
-      if (!staged.changed || staged.decision !== LIVE_CAPTURE_DECISIONS.DIRECT_ADD) return null;
+      }, stageIndex);
+      if (!staged.changed || staged.decision !== LIVE_CAPTURE_DECISIONS.DIRECT_ADD) {
+        complete = false;
+        continue;
+      }
       // Honor a choice made before this first cloud snapshot finished, without
       // reapplying it to duplicates or overriding later individual choices.
       if (fileRecord.assetOrigin === 'existing' && proj.assetBaseline?.decision === 'skip') {
         const key = getAssetReviewExclusionKey(fileRecord);
-        if (key) proj.excludedAssetKeys = [...new Set([...(proj.excludedAssetKeys || []), key])];
+        if (key) newExclusions.push(key);
       }
-      console.log(
-        `[crate][figma] asset inserted (${contextLabel}): fileKeyPresent=${!!figmaFileKey} ` +
-        `name=${formatFigmaLocalNameForLog(fileRecord.name)} localName=${formatFigmaLocalNameForLog(localPath)}`
-      );
-      return { files: proj.files, fileRecord };
-    });
-
-    if (result) {
-      if (!isCurrent()) return { addedCount, complete: false };
-      const projectHasLocalPath = (project.files || []).some(f => normalizeTrackedFilePath(f.path) === normalizedLocalPath);
-      const projectHasFigmaKey = figmaAssetDedupKey && (project.files || []).some(f => getFigmaAssetDedupKey(f) === figmaAssetDedupKey);
-      if (!projectHasLocalPath && !projectHasFigmaKey) {
-        project.files.push({ ...result.fileRecord });
-        project.files = deduplicateFiles(project.files);
-        clearFileVisualProjectCache(projectId);
-      }
-      mutateProject(projectId, (proj) => {
-        if (!isCurrent()) return null;
-        const storedFile = (proj.files || []).find(file => (
-          normalizeTrackedFilePath(file.path) === normalizedLocalPath &&
-          (!figmaAssetDedupKey || getFigmaAssetDedupKey(file) === figmaAssetDedupKey)
-        )) || result.fileRecord;
-        recordFigmaAssetProvenance(proj, storedFile, asset, contextLabel);
-        return null;
-      });
-      addedCount++;
-      context.existingPaths.add(normalizedLocalPath);
-      if (figmaAssetDedupKey) context.existingFigmaAssetKeys.add(figmaAssetDedupKey);
-    } else {
-      const currentProject = getProjects().find(candidate => candidate.id === projectId);
-      const currentProjectHasAsset = (currentProject && currentProject.files || []).some(file => (
-        getFigmaAssetDedupKey(file) === figmaAssetDedupKey
-      ));
-      if (!currentProjectHasAsset) complete = false;
-      console.log(
-        `[crate][figma] asset duplicate skip (${contextLabel}): fileKeyPresent=${!!figmaFileKey} ` +
-        `assetKeyPresent=${!!figmaAssetIdentity} localName=${formatFigmaLocalNameForLog(localPath)} reason=already_in_project`
-      );
+      recordFigmaAssetProvenance(proj, staged.file || fileRecord, asset, contextLabel);
+      projectPaths.add(normalizedLocalPath);
+      projectFigmaKeys.add(figmaAssetDedupKey);
+      addedCount += 1;
+      changed = true;
     }
-  }
-  return { addedCount, complete };
+    rowsMs = Date.now() - rowsStartedAt;
+    if (!changed) return { changed: false };
+    proj.files = deduplicateFiles(proj.files);
+    if (newExclusions.length > 0) {
+      proj.excludedAssetKeys = [...new Set([...(proj.excludedAssetKeys || []), ...newExclusions])];
+    }
+    return { changed: true };
+  }, { persistIfChanged: true, trustResultChanged: true }));
+  if (addedCount > 0) clearFileVisualProjectCache(projectId);
+  const elapsedMs = Date.now() - startedAt;
+  // ms: the whole write; rowsMs: the budgeted row work.  The rest is the
+  // project's own per-write cost, which grows with its rows.
+  console.log(`[crate][figma] import write (${contextLabel}): added=${addedCount} items=${consumed} ms=${elapsedMs} rowsMs=${rowsMs}`);
+  return { consumed: Math.max(consumed, items.length === 0 ? 0 : consumed), addedCount, complete, elapsedMs };
 }
 
 /**
- * Download Figma scan assets and insert them into project state, each asset
- * right after its download (the pre-package scan's own import).
+ * Download Figma scan assets and insert them into project state, a batch
+ * at a time (the pre-package scan's own import).
  * @returns {Promise<{addedCount: number, complete: boolean}>}
  */
 async function ingestFigmaAssetsIntoProject(
@@ -15718,7 +16131,8 @@ async function ingestFigmaAssetsIntoProject(
   assets,
   contextLabel = 'scan',
   activationToken = null,
-  operationGuard = null
+  operationGuard = null,
+  { refreshUrls = null, signal = null } = {}
 ) {
   const isCurrent = () => isBoundWatchingActivationCurrent(projectId, activationToken) && (!operationGuard || operationGuard());
   if (!Array.isArray(assets)) return { addedCount: 0, complete: false };
@@ -15729,13 +16143,26 @@ async function ingestFigmaAssetsIntoProject(
   let addedCount = 0;
   let complete = true;
   const downloaded = await downloadFigmaAssetsForIngest(projectId, context, assets, contextLabel, activationToken, operationGuard, {
-    onItem: (item) => {
-      const inserted = insertDownloadedFigmaAssets(projectId, project, context, [item], contextLabel, isCurrent);
-      addedCount += inserted.addedCount;
-      if (!inserted.complete) complete = false;
+    signal,
+    refreshUrls,
+    onBatch: async (items) => {
+      let remaining = items;
+      while (remaining.length > 0) {
+        if (!isCurrent()) return false;
+        const chunk = insertDownloadedFigmaAssetChunk(projectId, remaining, contextLabel, isCurrent);
+        addedCount += chunk.addedCount;
+        if (!chunk.complete) complete = false;
+        if (chunk.consumed === 0) return false;
+        remaining = remaining.slice(chunk.consumed);
+        if (remaining.length > 0) await new Promise(resolve => setImmediate(resolve));
+      }
       return isCurrent();
     },
   });
+  if (addedCount > 0) {
+    const fresh = getProjects().find(item => item.id === projectId);
+    if (fresh && Array.isArray(project.files)) project.files = fresh.files.slice();
+  }
   return { addedCount, complete: complete && downloaded.complete && !downloaded.aborted };
 }
 
@@ -15803,6 +16230,7 @@ async function pollFigmaForProjectCore(projectId, isInitialScan = false, activat
   figmaInProgress.add(projectId);
   const readOwner = openFigmaReadOwner(projectId, 'session');
   let read;
+  let commit = null;
   try {
     read = await readFigmaScanOutcome({
       projectId,
@@ -15816,6 +16244,59 @@ async function pollFigmaForProjectCore(projectId, isInitialScan = false, activat
       scanStartedAt,
       readOwner,
     });
+    if (read.outcome) {
+      // The head of the job (session, rate-limit state) is written first;
+      // then each downloaded batch joins the job and is written in chunks.
+      const job = read.outcome;
+      commit = await submitFigmaCommit(projectId, job);
+      if (job.downloadsPending && figmaPendingCommits.get(projectId) === job) {
+        const isJobCurrent = () => (
+          figmaPendingCommits.get(projectId) === job &&
+          !readOwner.closed &&
+          isFigmaCommitFenceCurrent(job)
+        );
+        const downloads = await downloadFigmaAssetsForIngest(
+          projectId,
+          createFigmaIngestContext(project),
+          job.pendingAssets,
+          'poll',
+          activationToken,
+          isJobCurrent,
+          {
+            signal: readOwner.signal,
+            refreshUrls: assets => parser.refreshFigmaAssetUrls(assets, token, { signal: readOwner.signal })
+              .then(urls => figmaRefreshedUrlsByDedupKey(assets, urls)),
+            onBatch: (items) => {
+              if (!isJobCurrent()) return false;
+              job.importItems.push(...items);
+              // Each write pays the project's normalization once (it grows
+              // with the project), so rows are written when 200 wait, or
+              // after 250 ms or four times the last write's time, whichever
+              // is longer: writes then hold the main thread at most about a
+              // fifth of the time.
+              const writeIntervalMs = Math.max(FIGMA_IMPORT_WRITE_INTERVAL_MS,
+                FIGMA_IMPORT_WRITE_DUTY_FACTOR * (job.lastWriteMs || 0));
+              if (job.importItems.length >= FIGMA_IMPORT_WRITE_ROWS ||
+                  Date.now() - (job.lastWriteTriggerAt || 0) >= writeIntervalMs) {
+                job.lastWriteTriggerAt = Date.now();
+                void attemptFigmaCommit(projectId).catch(() => {});
+              }
+              return true;
+            },
+          }
+        );
+        job.pendingAssets = [];
+        job.downloadsComplete = downloads.complete === true && downloads.aborted !== true;
+        job.downloadsPending = false;
+        if (figmaPendingCommits.get(projectId) === job) {
+          commit = await attemptFigmaCommit(projectId);
+        } else if ((job.addedCount || 0) > 0) {
+          // A replaced or stopped job never reaches its tail: show the rows it
+          // wrote (a no-op once its watch session is over).
+          sendProjectFileStateToRenderer(projectId, job.activationToken);
+        }
+      }
+    }
   } finally {
     closeFigmaReadOwner(readOwner);
     // The read is over: its in-progress flag is released whether or not its
@@ -15831,9 +16312,8 @@ async function pollFigmaForProjectCore(projectId, isInitialScan = false, activat
     }
   }
   if (!read.outcome) return read.result;
-  const commit = await submitFigmaCommit(projectId, read.outcome);
   if (commit && commit.committed === true) return commit.result;
-  if (commit && commit.commitPending === true) return read.pendingResult;
+  if (commit && (commit.commitPending === true || commit.committed === 'partial')) return read.pendingResult;
   return { skipped: true, reason: (commit && commit.reason) || 'figma-commit-superseded' };
 }
 
@@ -15995,33 +16475,23 @@ async function readFigmaScanOutcome({
       }
     }
 
-    let downloads = null;
     const assetsFound = scanResult.assets.length;
-    if (!authFailed && assetsFound > 0) {
-      console.log(`[crate][figma] Found ${scanResult.files.length} files, ${assetsFound} assets`);
-      // Downloads run here, outside the watcher slot; only the commit writes
-      // the rows.
-      const scopedAssets = scanResult.assets.map((asset) => ({
-        ...asset,
-        figmaScopeMode: getProjectFigmaScopeMode(latestProject)
-      }));
-      downloads = await downloadFigmaAssetsForIngest(
-        projectId,
-        createFigmaIngestContext(project),
-        scopedAssets,
-        'poll',
-        activationToken,
-        isFigmaScopeCurrent,
-        { signal: readOwner.signal }
-      );
-      if (
-        !isActiveWatchingProject(projectId, activationToken) ||
-        (watcherGeneration !== null && !getWatcherCoordinator(projectId).isCurrent(projectId, watcherGeneration))
-      ) {
-        return { result: { skipped: true, reason: 'watch-session-superseded' } };
-      }
-      if (!isFigmaScopeCurrent()) {
-        return { result: { skipped: true, reason: 'figma-scope-superseded' } };
+    // Downloads run after this read (PR-4), batch by batch, and each batch
+    // is written through the commit; see pollFigmaForProjectCore.
+    const pendingAssets = !authFailed && assetsFound > 0
+      ? scanResult.assets.map((asset) => ({ ...asset, figmaScopeMode: getProjectFigmaScopeMode(latestProject) }))
+      : [];
+    if (pendingAssets.length > 0) console.log(`[crate][figma] Found ${scanResult.files.length} files, ${assetsFound} assets`);
+    // Files this poll did not read report their stored row: they carry the
+    // number of the read that wrote it (Fable L2).
+    const readKeySequences = {};
+    for (const [primaryKey, scopeKey] of getFigmaReadOrderKeys(scanTrackedFiles)) {
+      const wasRead = (scanResult.scopeEntries || []).some(entry => (
+        entry && entry.primaryKey === primaryKey && entry.readDecision === 'read'
+      ));
+      if (!wasRead) {
+        readKeySequences[`${primaryKey}\0${scopeKey}`] =
+          figmaRowReadSequences.get(JSON.stringify([projectId, primaryKey, scopeKey])) || 0;
       }
     }
 
@@ -16049,7 +16519,14 @@ async function readFigmaScanOutcome({
       rateLimitRetryAt,
       canEstablishFigmaBaseline,
       baselinePendingAt: baselineScan ? baselineScan.pendingAt : null,
-      downloads,
+      readKeySequences,
+      // The import job (PR-4).
+      pendingAssets,
+      manifests: isRateLimited ? null : getFigmaAssetManifests(scanResult.assets),
+      importItems: [],
+      downloadsPending: pendingAssets.length > 0,
+      downloadsComplete: pendingAssets.length === 0,
+      addedCount: 0,
     };
     const pendingResult = authFailed
       ? {
@@ -16105,18 +16582,36 @@ async function readFigmaScanOutcome({
 function commitFigmaScanResult(projectId) {
   const outcome = figmaPendingCommits.get(projectId);
   if (!outcome) return { skipped: true, reason: 'no-pending-commit' };
-  if (!isFigmaCommitFenceCurrent(outcome) || isFigmaReadSuperseded(projectId, outcome.readKeys, outcome.readSequence)) {
+  if (!isFigmaCommitFenceCurrent(outcome) || isFigmaReadSuperseded(projectId, outcome.readKeys, outcome.readSequence, outcome.readKeySequences)) {
     figmaPendingCommits.delete(projectId);
     return { skipped: true, reason: 'figma-commit-superseded' };
   }
   if (isFigmaCommitBlockedByPackage(projectId)) {
     return { skipped: true, reason: 'package-active' };
   }
-  figmaPendingCommits.delete(projectId);
+  // A scan is an import job (PR-4): it stays pending until its tail, so a
+  // review that opens between its chunks holds the rest.
+  if (outcome.kind !== 'scan') figmaPendingCommits.delete(projectId);
   clearFigmaCommitRetryTimer(projectId);
   figmaCommitInProgress.add(projectId);
   const isCurrent = () => isFigmaCommitFenceCurrent(outcome);
   try {
+    if (outcome.kind === 'scan') return commitFigmaImportJob(projectId, outcome, isCurrent);
+    return applyFigmaNoticeOutcome(projectId, outcome);
+  } finally {
+    figmaCommitInProgress.delete(projectId);
+    // Defensive: the check above admits no commit while a review is open, so
+    // a token left here can only be an expired one.  A Figma write never
+    // leaves a review standing.
+    if (currentPackageReviewTokenByProject.has(projectId)) invalidatePackageReviewForProject(projectId);
+  }
+}
+
+// Notices (rate-limit backoff, not connected, scan errors): one write each.
+// Part of commitFigmaScanResult; called only from it, in its turn.
+function applyFigmaNoticeOutcome(projectId, outcome) {
+  {
+    // (one block: the notice kinds below)
     if (outcome.kind === 'rate-limit-backoff') {
       updateFigmaSessionRateLimitWarning(projectId, outcome.retryAt);
       sendToRenderer('figma:scan-complete', {
@@ -16150,26 +16645,48 @@ function commitFigmaScanResult(projectId) {
       return { committed: true, result: { projectId, error: outcome.safeError } };
     }
 
-    // kind 'scan'
-    const { scanResult, candidateDiagnostics, isRateLimited, rateLimitRetryAt, teamIds, fileKeys, scanStartedAt } = outcome;
-    noteFigmaReadWritten(projectId, outcome.readKeys, outcome.readSequence);
+    return { committed: true, result: null };
+  }
+}
+
+// Continues a job whose rows are not all written, after this turn, through
+// the slot again (so local watchers and IPC run between chunks).
+function scheduleFigmaCommitContinuation(projectId) {
+  // Two hops: an immediate set from the timers or poll phase runs in that
+  // same loop turn, so one hop would run two chunks with no timer or IPC
+  // between them.  The second hop always lands a full loop turn later.
+  setImmediate(() => setImmediate(() => {
+    if (figmaPendingCommits.has(projectId)) void attemptFigmaCommit(projectId).catch(() => {});
+  }));
+}
+
+// The scan part of commitFigmaScanResult (PR-4): an import job written in
+// parts, each in one synchronous turn after the gate and fence checks:
+//   head (once): session merge, rate-limit state, auth;
+//   chunks: downloaded rows and their provenance, one write per chunk on a
+//     time budget;
+//   tail (downloads done, nothing left): the scan-state row and its
+//     manifest, the baseline, the page relabel and the renderer events.
+function commitFigmaImportJob(projectId, outcome, isCurrent) {
+  const { scanResult, candidateDiagnostics, isRateLimited, rateLimitRetryAt, teamIds, fileKeys, scanStartedAt } = outcome;
+  if (!outcome.headDone) {
+    outcome.headDone = true;
+    noteFigmaReadWritten(projectId, outcome.readKeys, outcome.readSequence, outcome.readKeySequences);
     ensureProjectFigmaSession(projectId);
-    const scopeStateResult = mergeFigmaScopeEntriesIntoSession(projectId, scanResult.scopeEntries || []);
-    const activeProject = getProjects().find(p => p.id === projectId);
-    let activeWarnings = (((activeProject || {}).figmaSession || {}).warnings) || [];
+    outcome.scopeStateResult = mergeFigmaScopeEntriesIntoSession(projectId, scanResult.scopeEntries || []);
     if (isRateLimited) {
       const rateLimitScopeUpdate = updateFigmaSessionRateLimitWarning(projectId, rateLimitRetryAt);
       if (rateLimitScopeUpdate) {
         sendToRenderer('project:updated', { projectId });
       }
-      const refreshedProject = getProjects().find(p => p.id === projectId) || activeProject;
-      activeWarnings = (((refreshedProject || {}).figmaSession || {}).warnings) || activeWarnings;
-    } else {
+    } else if (!(figmaRateLimitBackoffSetAt.get(projectId) > scanStartedAt)) {
+      // A backoff that started after this read began (a later 429) stays.
       const clearedRateLimit = clearFigmaRateLimitState(projectId);
       if (clearedRateLimit) sendToRenderer('project:updated', { projectId });
     }
 
     if (outcome.authFailed) {
+      figmaPendingCommits.delete(projectId);
       const warningUpdate = markProjectFigmaConnectionUnavailable(projectId);
       if (warningUpdate) sendToRenderer('project:updated', { projectId });
       // Notify renderer about auth failure
@@ -16184,154 +16701,145 @@ function commitFigmaScanResult(projectId) {
         },
       };
     }
+  }
 
-    if (!outcome.downloads) {
-      // Nothing to download: a read is complete unless rate limiting cut it short.
-      recordFigmaScanStateAfterRead({
-        projectId,
-        scopeEntries: scanResult.scopeEntries,
-        decisions: outcome.decisions,
-        ingestionComplete: !isRateLimited,
-      });
-      if (outcome.canEstablishFigmaBaseline) {
-        completeFigmaAssetBaselineScan(projectId, scanStartedAt, isCurrent, outcome.baselinePendingAt);
-      }
-      // Notify renderer even when no assets found
-      const scanErrors = sanitizeFigmaRendererIssues(scanResult.errors);
-      const sessionWarning = sanitizeFigmaRendererIssue(
-        activeWarnings[0] || (scanResult.warnings && scanResult.warnings[0]),
-        null
-      );
-      if (scanResult.files.length === 0 && (teamIds.length > 0 || fileKeys.length > 0)) {
-        sendToRenderer('figma:scan-complete', {
-          projectId, filesFound: 0, assetsFound: 0, addedCount: 0,
-          ...(isRateLimited ? { rateLimited: true } : {}),
-          errors: scanErrors, timestamp: Date.now(),
-          warning: sessionWarning || 'No recent Figma files found. Make sure your file was modified recently.',
-          candidateDiagnostics,
-          ...(rateLimitRetryAt ? { retryAt: rateLimitRetryAt, retryAfterMs: rateLimitRetryAt - Date.now() } : {})
-        });
-      } else {
-        sendToRenderer('figma:scan-complete', {
-          projectId, filesFound: scanResult.files.length, assetsFound: 0, addedCount: 0,
-          ...(isRateLimited ? { rateLimited: true } : {}),
-          errors: scanErrors, timestamp: Date.now(),
-          warning: sessionWarning,
-          candidateDiagnostics,
-          ...(rateLimitRetryAt ? { retryAt: rateLimitRetryAt, retryAfterMs: rateLimitRetryAt - Date.now() } : {})
-        });
-      }
-      if (scopeStateResult) {
-        sendToRenderer('project:updated', { projectId });
-      }
-      figmaScanTimestamps.set(projectId, scanStartedAt);
-      return {
-        committed: true,
-        result: {
-          projectId,
-          filesFound: scanResult.files.length,
-          assetsFound: 0,
-          addedCount: 0,
-          errors: scanErrors,
-          warning: sessionWarning,
-          candidateDiagnostics,
-          ...(isRateLimited ? { rateLimited: true } : {}),
-          ...(rateLimitRetryAt ? { retryAt: rateLimitRetryAt, retryAfterMs: rateLimitRetryAt - Date.now() } : {})
-        },
-      };
-    }
-
-    // The per-asset write pair, against the project as it is now.
-    const freshProject = getProjects().find(p => p.id === projectId);
-    const inserted = freshProject
-      ? insertDownloadedFigmaAssets(
-        projectId,
-        freshProject,
-        createFigmaIngestContext(freshProject),
-        outcome.downloads.items,
-        'poll',
-        isCurrent
-      )
-      : { addedCount: 0, complete: false };
-    const ingestionComplete = outcome.downloads.complete === true &&
-      outcome.downloads.aborted !== true &&
-      inserted.complete === true;
-
-    recordFigmaScanStateAfterRead({
-      projectId,
-      scopeEntries: scanResult.scopeEntries,
-      decisions: outcome.decisions,
-      ingestionComplete: ingestionComplete && !isRateLimited,
-    });
-    if (outcome.canEstablishFigmaBaseline && ingestionComplete) {
-      completeFigmaAssetBaselineScan(projectId, scanStartedAt, isCurrent, outcome.baselinePendingAt);
-    }
-    const addedCount = inserted.addedCount;
-    // PR-3.11: rows already in the project that this scan found again move
-    // onto its page, in one write.
-    const relabeled = relabelFigmaAutoRows(projectId, outcome.assetLabels, isCurrent);
-    if (relabeled && addedCount === 0) sendProjectFileStateToRenderer(projectId, outcome.activationToken);
-
-    if (addedCount > 0) {
-      // Update activity timestamp
+  // One chunk of rows per turn.
+  if (Array.isArray(outcome.importItems) && outcome.importItems.length > 0) {
+    const chunk = insertDownloadedFigmaAssetChunk(projectId, outcome.importItems, 'poll', isCurrent);
+    outcome.lastWriteMs = chunk.elapsedMs;
+    outcome.importItems.splice(0, chunk.consumed);
+    outcome.addedCount = (outcome.addedCount || 0) + chunk.addedCount;
+    if (!chunk.complete) outcome.insertComplete = false;
+    if (chunk.addedCount > 0) {
       lastFileActivity.set(projectId, Date.now());
       inactivityNotified.delete(projectId);
-
-      // Notify renderer
-      sendProjectFileStateToRenderer(projectId, outcome.activationToken);
-
-      console.log(`[crate][figma] Added ${addedCount} Figma assets to project ${projectId}`);
+      // No file-state send per chunk: it recomputes the whole project's source
+      // membership (seconds at 10k rows). It is sent once, at the tail, as
+      // before; PR-5's progress channel reports the import meanwhile.
     }
-    if (scopeStateResult) {
-      sendToRenderer('project:updated', { projectId });
+    if (outcome.importItems.length > 0) {
+      scheduleFigmaCommitContinuation(projectId);
+      return { committed: 'partial' };
     }
+  }
+  // The downloader adds more and comes back.
+  if (outcome.downloadsPending) return { committed: 'partial' };
 
-    // Added assets do not hide a partial result: if any file's images were
-    // not all returned, its errors and warning stay visible.
-    // Any file that was not read completely keeps the scan's errors visible,
-    // even when another file added assets.
-    const hasAssetFetchFailure = (scanResult.scopeEntries || []).some(entry => (
-      entry && (entry.fileFetchStatus !== 'success' || entry.assetFetchStatus !== 'success')
-    ));
-    const keepScanIssues = addedCount === 0 || hasAssetFetchFailure;
-    const errors = keepScanIssues ? sanitizeFigmaRendererIssues(scanResult.errors) : [];
-    const warning = sanitizeFigmaRendererIssue(
-      activeWarnings[0] || (keepScanIssues ? (scanResult.warnings && scanResult.warnings[0]) : null),
+  // Tail.
+  figmaPendingCommits.delete(projectId);
+  // The read lands first; a notice that came after it (a 429) then shows.
+  const applyNoticeAfterTail = () => applyHeldFigmaNotice(projectId);
+  const hasAssets = outcome.assetsFound > 0 && !isRateLimited;
+  const ingestionComplete = hasAssets
+    ? outcome.downloadsComplete === true && outcome.insertComplete !== false
+    : !isRateLimited;
+  recordFigmaScanStateAfterRead({
+    projectId,
+    scopeEntries: scanResult.scopeEntries,
+    decisions: outcome.decisions,
+    ingestionComplete: ingestionComplete && !isRateLimited,
+    manifests: outcome.manifests || null,
+    readSequence: outcome.readSequence,
+  });
+  if (outcome.canEstablishFigmaBaseline && ingestionComplete) {
+    completeFigmaAssetBaselineScan(projectId, scanStartedAt, isCurrent, outcome.baselinePendingAt);
+  }
+  const addedCount = outcome.addedCount || 0;
+  // PR-3.11: rows already in the project that this scan found again move
+  // onto its page, in one write.
+  const relabeled = relabelFigmaAutoRows(projectId, outcome.assetLabels, isCurrent);
+  if (relabeled || addedCount > 0) sendProjectFileStateToRenderer(projectId, outcome.activationToken);
+  if (addedCount > 0) console.log(`[crate][figma] Added ${addedCount} Figma assets to project ${projectId}`);
+  if (outcome.scopeStateResult) {
+    sendToRenderer('project:updated', { projectId });
+  }
+  const activeProject = getProjects().find(p => p.id === projectId);
+  const activeWarnings = (((activeProject || {}).figmaSession || {}).warnings) || [];
+
+  if (!hasAssets) {
+    // Notify renderer even when no assets found
+    const scanErrors = sanitizeFigmaRendererIssues(scanResult.errors);
+    const sessionWarning = sanitizeFigmaRendererIssue(
+      activeWarnings[0] || (scanResult.warnings && scanResult.warnings[0]),
       null
     );
-    sendToRenderer('figma:scan-complete', {
-      projectId,
-      filesFound: scanResult.files.length,
-      assetsFound: outcome.assetsFound,
-      addedCount,
-      errors,
-      timestamp: Date.now(),
-      warning,
-      candidateDiagnostics,
-      ...(rateLimitRetryAt ? { retryAt: rateLimitRetryAt, retryAfterMs: rateLimitRetryAt - Date.now() } : {})
-    });
-
+    if (scanResult.files.length === 0 && (teamIds.length > 0 || fileKeys.length > 0)) {
+      sendToRenderer('figma:scan-complete', {
+        projectId, filesFound: 0, assetsFound: 0, addedCount: 0,
+        ...(isRateLimited ? { rateLimited: true } : {}),
+        errors: scanErrors, timestamp: Date.now(),
+        warning: sessionWarning || 'No recent Figma files found. Make sure your file was modified recently.',
+        candidateDiagnostics,
+        ...(rateLimitRetryAt ? { retryAt: rateLimitRetryAt, retryAfterMs: rateLimitRetryAt - Date.now() } : {})
+      });
+    } else {
+      sendToRenderer('figma:scan-complete', {
+        projectId, filesFound: scanResult.files.length, assetsFound: 0, addedCount: 0,
+        ...(isRateLimited ? { rateLimited: true } : {}),
+        errors: scanErrors, timestamp: Date.now(),
+        warning: sessionWarning,
+        candidateDiagnostics,
+        ...(rateLimitRetryAt ? { retryAt: rateLimitRetryAt, retryAfterMs: rateLimitRetryAt - Date.now() } : {})
+      });
+    }
     figmaScanTimestamps.set(projectId, scanStartedAt);
+    applyNoticeAfterTail();
     return {
       committed: true,
       result: {
         projectId,
         filesFound: scanResult.files.length,
-        assetsFound: outcome.assetsFound,
-        addedCount,
-        errors,
-        warning,
+        assetsFound: 0,
+        addedCount: 0,
+        errors: scanErrors,
+        warning: sessionWarning,
         candidateDiagnostics,
+        ...(isRateLimited ? { rateLimited: true } : {}),
         ...(rateLimitRetryAt ? { retryAt: rateLimitRetryAt, retryAfterMs: rateLimitRetryAt - Date.now() } : {})
       },
     };
-  } finally {
-    figmaCommitInProgress.delete(projectId);
-    // Defensive: the check above admits no commit while a review is open, so
-    // a token left here can only be an expired one.  A Figma write never
-    // leaves a review standing.
-    if (currentPackageReviewTokenByProject.has(projectId)) invalidatePackageReviewForProject(projectId);
   }
+
+  // Added assets do not hide a partial result: if any file's images were
+  // not all returned, its errors and warning stay visible.
+  // Any file that was not read completely keeps the scan's errors visible,
+  // even when another file added assets.
+  const hasAssetFetchFailure = (scanResult.scopeEntries || []).some(entry => (
+    entry && (entry.fileFetchStatus !== 'success' || entry.assetFetchStatus !== 'success')
+  ));
+  const keepScanIssues = addedCount === 0 || hasAssetFetchFailure;
+  const errors = keepScanIssues ? sanitizeFigmaRendererIssues(scanResult.errors) : [];
+  const warning = sanitizeFigmaRendererIssue(
+    activeWarnings[0] || (keepScanIssues ? (scanResult.warnings && scanResult.warnings[0]) : null),
+    null
+  );
+  sendToRenderer('figma:scan-complete', {
+    projectId,
+    filesFound: scanResult.files.length,
+    assetsFound: outcome.assetsFound,
+    addedCount,
+    errors,
+    timestamp: Date.now(),
+    warning,
+    candidateDiagnostics,
+    ...(rateLimitRetryAt ? { retryAt: rateLimitRetryAt, retryAfterMs: rateLimitRetryAt - Date.now() } : {})
+  });
+
+  figmaScanTimestamps.set(projectId, scanStartedAt);
+  applyNoticeAfterTail();
+  return {
+    committed: true,
+    result: {
+      projectId,
+      filesFound: scanResult.files.length,
+      assetsFound: outcome.assetsFound,
+      addedCount,
+      errors,
+      warning,
+      candidateDiagnostics,
+      ...(rateLimitRetryAt ? { retryAt: rateLimitRetryAt, retryAfterMs: rateLimitRetryAt - Date.now() } : {})
+    },
+  };
 }
 
 const figmaRescanAfterLinkChange = new Map();
@@ -25806,6 +26314,14 @@ end if`;
             signal: prePackageReadOwner.signal,
             decideFileRead: ({ fileKey, primaryKey, scopeEntry, changeToken }) => {
               if (!scopeEntry) return null;
+              // Everything is already imported and on disk: nothing to do.
+              const complete = getCompleteFigmaImportDecision(projectId, {
+                primaryKey: primaryKey || fileKey,
+                scopeKey: getFigmaScopeKey(scopeEntry),
+                fileKey,
+                changeToken,
+              });
+              if (complete) return complete;
               const reuseSummary = getReusableFigmaDocumentSummary(projectId, {
                 primaryKey: primaryKey || fileKey,
                 scopeKey: getFigmaScopeKey(scopeEntry),
@@ -25845,7 +26361,10 @@ end if`;
         }
         mergeFigmaScopeEntriesIntoSession(projectId, figmaScanResult.scopeEntries || []);
         // Anything read before this pass may no longer overwrite what it wrote.
-        noteFigmaReadWritten(projectId, getFigmaReadOrderKeys(scanTrackedFiles), prePackageReadSequence);
+        // A fresh number at the merge (Neon R2-M1): a session read that began
+        // while this scan waited on its version check cannot overwrite it.
+        void prePackageReadSequence;
+        noteFigmaReadWritten(projectId, getFigmaReadOrderKeys(scanTrackedFiles), nextFigmaReadSequence());
         const candidateDiagnostics = summarizeFigmaCandidateDiagnosticsForLog(figmaScanResult.candidateDiagnostics);
         const retryAfterMs = getFigmaScanRetryAfterMs(figmaScanResult);
         const isRateLimited = figmaScanResult.rateLimited === true ||
@@ -25886,7 +26405,14 @@ end if`;
             scopedAssets,
             'pre-package',
             operation.activationToken,
-            () => operationCurrent() && isFigmaScopeCurrent()
+            () => operationCurrent() && isFigmaScopeCurrent(),
+            {
+              // An expired CDN URL is refreshed once per batch (PR-4).
+              refreshUrls: async assets => figmaRefreshedUrlsByDedupKey(
+                assets,
+                await parser.refreshFigmaAssetUrls(assets, await parser.getStoredToken())
+              ),
+            }
           );
           if (!operationCurrent()) return null;
           figmaIngestionComplete = ingestion.complete;
