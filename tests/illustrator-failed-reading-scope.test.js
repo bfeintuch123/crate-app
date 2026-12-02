@@ -13,8 +13,10 @@ function replaceOnce(before, after) { assert.equal(harness.split(before).length 
 replaceOnce("const test = require('node:test');", "const scopeTest = require('node:test'); const test = new Proxy(scopeTest, { apply() {} });");
 // The saved-file link scan reads only paths under /Users or /Volumes.
 replaceOnce("fs.mkdtempSync(path.join(os.tmpdir(), 'crate-provenance-dual-write-home-'))", "fs.mkdtempSync(path.join(path.dirname(MAIN_UNDER_TEST_ROOT), 'failed-reading-home-'))");
-// Read-only views of main-process state, plus one poll outside the watcher coordinator.
+// Read-only views of main-process state, one poll outside the watcher coordinator, and a stop for
+// the live-app refresh interval (its map entry stays, so a second start stays a no-op until Pause).
 replaceOnce("  isLsofPollInProgress(projectId) {", `  scopeFlag(projectId) { return illustratorActivationScopes.get(projectId)?.baselineFlag || null; },
+  stopLiveAppRefreshInterval(projectId) { const timer = psPollers.get(projectId); if (timer) clearInterval(timer); return !!timer; },
   scopeStatus(projectId) { return illustratorActivationScopes.get(projectId)?.status || null; },
   pollOutsideCoordinator(projectId) { return pollPsForProjectCore(projectId, getActiveWatchingActivationToken(projectId), null); },
   isLivePollInProgress(projectId) { return psInProgress.has(projectId); },
@@ -202,6 +204,19 @@ function scopeCases() {
     await poll(id, 2);
     await callIpcRaw('projects:set-existing-assets-decision', id, 'include');
     await poll(id);
+    // The activation's live-app startup poll (500 ms) has normally fired by now; wait for it rather
+    // than assume it. Then stop the 10 s refresh interval, so that every later reading is one the
+    // test drives however slowly the test runs.
+    await waitForCondition(() => metadataTestHooks.getWatcherStartupTimer(id, 'live-app') === undefined, 'live-app startup poll fired');
+    // waitForWatcherIdle does not wait for a deferred operation, and a startup poll that met a busy
+    // coordinator is deferred.
+    await waitForCondition(() => {
+      const coordinator = metadataTestHooks.getWatcherCoordinatorSnapshot(id);
+      return !coordinator.running && coordinator.pendingOperations.length === 0;
+    }, 'setup: no watcher operation running or deferred');
+    await metadataTestHooks.waitForWatcherIdle(id);
+    await pollFinished(id);
+    assert.equal(metadataTestHooks.stopLiveAppRefreshInterval(id), true, 'setup: live-app refresh interval stopped');
     const c = { f, app, id };
     const ws = await workspace(c);
     assert.equal(ws.included, swatchCount, 'setup: every linked asset included');
@@ -273,19 +288,40 @@ function scopeCases() {
     return { ws, pkg };
   }
 
-  // Pause, then Watch again: a new activation whose first reading is the next query.
+  // Pause, then Watch again: a new activation whose first reading is the next query. Every later
+  // reading is one the test drives. The activation's live-app startup poll (a 500 ms timer) is
+  // captured and never run, and its 10 s refresh interval is stopped: on a slow runner either one
+  // otherwise adds an Illustrator reading at an arbitrary step of the test.
   async function restart(c, { failOnce = null, fail, hold = null, wait = true } = {}) {
     await callIpcRaw('projects:pause', c.id);
     clearTrackedTimers();
     if (fail !== undefined) c.app.fail = fail;
     c.app.failOnce = failOnce;
     if (hold) c.app.hold = hold;
-    const watching = callIpcRaw('projects:start-watching', c.id);
+    const startup = metadataTestHooks.controlLiveAppStartupPoll();
+    const watching = callIpcRaw('projects:start-watching', c.id).finally(() => startup.restore()).then(result => {
+      assert.deepEqual(startup.scheduled.map(({ projectId, kind }) => [projectId, kind]), [[c.id, 'live-app']], 'activation live-app startup poll captured');
+      assert.equal(metadataTestHooks.stopLiveAppRefreshInterval(c.id), true, 'activation live-app refresh interval stopped');
+      return result;
+    });
+    // Still awaited by every caller; this only keeps a failure after an earlier one from going unhandled.
+    watching.catch(() => {});
     // Wrapped, so that awaiting restart() does not wait for the held activation.
     if (!wait) return { watching };
     await watching;
     await metadataTestHooks.waitForWatcherIdle(c.id);
     return null;
+  }
+
+  // A new watched project outside setup(), with its activation's live-app timers held as restart()
+  // holds them. projects:create awaits the activation, so the startup callback is scheduled by then.
+  async function createHeldProject(name) {
+    const startup = metadataTestHooks.controlLiveAppStartupPoll();
+    let project;
+    try { project = await createProject(name); } finally { await startup.restore(); }
+    assert.deepEqual(startup.scheduled.map(({ projectId, kind }) => [projectId, kind]), [[project.id, 'live-app']], name + ': live-app startup poll captured');
+    assert.equal(metadataTestHooks.stopLiveAppRefreshInterval(project.id), true, name + ': live-app refresh interval stopped');
+    return project;
   }
 
   const scope = id => metadataTestHooks.getIllustratorActivationScopeSnapshot(id);
@@ -399,16 +435,21 @@ function scopeCases() {
     await restart(c, { fail: 'empty' });
     const second = await pendingAiFile(c, 'Second.ai', extraLinks);
     // From here readings complete; the accept moves the scope to recovering-explicit, so the next
-    // complete reading, whichever route takes it, is the explicit-add recovery.
+    // complete reading is the explicit-add recovery.
     c.app.fail = null;
     c.app.docs = [{ path: c.f.doc, links: [...c.f.swatches] }, { path: second, links: extraLinks }];
     // The accept is stored even when its own refreshed answer is superseded by the scan it starts.
     await callIpcRaw('projects:accept-pending', c.id, second);
     await metadataTestHooks.waitForWatcherIdle(c.id);
     assert.ok(projectFileNames(c).includes('Second.ai'), 'accepted');
+    // The test takes that reading itself, before the save: a reading that revises the scope cancels
+    // a verification scan still running (see failed-reading 13), and the save's scan is not awaited.
+    await poll(c.id);
     // A save event verifies the new working document, as the folder watcher would after a save.
     await emitWatcher('change', second);
     await metadataTestHooks.waitForWatcherIdle(c.id);
+    await waitForCondition(() => Object.values(stored(c.id).workingSourceVerification || {})
+      .every(receipt => receipt.status !== 'pending'), 'saved document verified');
     await poll(c.id);
     assert.equal(hasPath(scope(c.id).baselineDocumentPaths, second), false, 'the admitted document is not put in the baseline');
     assert.deepEqual([status(c.id), flag(c.id)], ['ready', 'activation']);
@@ -1008,7 +1049,7 @@ function scopeCases() {
     fs.writeFileSync(pngPath, uniqueBytes('non_ai', pngPath));
     const app = illustrator();
     app.fail = 'osascript-timeout';
-    const project = await createProject('Non Illustrator');
+    const project = await createHeldProject('Non Illustrator');
     await waitForCondition(() => app.queries >= 1, 'activation query failed');
     assert.equal(status(project.id), 'failed-closed');
     manualDialogFor([psdPath, pngPath]);
@@ -1081,7 +1122,7 @@ function scopeCases() {
 
     const app = illustrator();
     app.running = false;
-    const project = await createProject('Add Files AI');
+    const project = await createHeldProject('Add Files AI');
     const c = { id: project.id, app, f: { dir, doc, flyer, flyerArt } };
     await waitForCondition(() => app.queries >= 0, 'project ready');
     await callIpcRaw('projects:pause', c.id);
@@ -1140,7 +1181,7 @@ function scopeCases() {
 
     const app = illustrator();
     app.running = false;
-    const project = await createProject('Open File lastused-scan');
+    const project = await createHeldProject('Open File lastused-scan');
     const c = { id: project.id, app, f: { dir, doc, flyer, flyerArt } };
     await waitForCondition(() => status(c.id) === 'ready', 'activation scope ready');
     await metadataTestHooks.waitForWatcherIdle(c.id);
@@ -1212,7 +1253,7 @@ function scopeCases() {
 
     const psdApp = illustrator();
     psdApp.fail = 'osascript-timeout';
-    const psdProject = await createProject('PSD Links AI');
+    const psdProject = await createHeldProject('PSD Links AI');
     await waitForCondition(() => psdApp.queries >= 1, 'psd project activation query failed');
     assert.equal(status(psdProject.id), 'failed-closed');
 
@@ -1251,7 +1292,7 @@ function scopeCases() {
     inddApp.fail = 'osascript-timeout';
     inddApp.inddDocs = [{ path: inddPath, links: [inddScanAi] }];
     inddApp.inddScanLinks = [inddScriptAi];
-    const inddProject = await createProject('InDesign Links AI');
+    const inddProject = await createHeldProject('InDesign Links AI');
     await waitForCondition(() => inddApp.queries >= 1, 'indd project activation query failed');
     assert.equal(status(inddProject.id), 'failed-closed');
 
@@ -1299,7 +1340,7 @@ function scopeCases() {
 
     const app = illustrator();
     app.fail = 'osascript-timeout';
-    const project = await createProject('Generic PDF SVG EPS');
+    const project = await createHeldProject('Generic PDF SVG EPS');
     await waitForCondition(() => app.queries >= 1, 'activation query failed');
     assert.equal(status(project.id), 'failed-closed');
 
@@ -1341,7 +1382,7 @@ function scopeCases() {
 
     const app = illustrator();
     app.running = false;
-    const project = await createProject('PSD Re-Add AI');
+    const project = await createHeldProject('PSD Re-Add AI');
     const c = { id: project.id, app, f: { dir: psdDir, psdPath, psdBadgeAi, flyer, flyerArt } };
     await waitForCondition(() => status(c.id) === 'ready', 'activation scope ready');
     await metadataTestHooks.waitForWatcherIdle(c.id);
@@ -1419,7 +1460,7 @@ function scopeCases() {
     const app = illustrator();
     app.fail = 'osascript-timeout';
     app.docs = [{ path: psdBadgeAi, links: [] }, { path: flyer, links: [flyerArt] }];
-    const project = await createProject('PSD Re-Add In-Session');
+    const project = await createHeldProject('PSD Re-Add In-Session');
     const c = { id: project.id, app, f: { dir: psdDir, psdPath, psdBadgeAi, flyer, flyerArt } };
     await waitForCondition(() => app.queries >= 1, 'activation query failed');
     assert.equal(status(c.id), 'failed-closed');
