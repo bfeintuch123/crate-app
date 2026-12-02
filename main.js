@@ -3144,8 +3144,10 @@ function pruneExcludedAutoCapturedFiles(project) {
   if (!project || !Array.isArray(project.files)) return false;
 
   const before = project.files.length;
-  // PR-4: the store's package output paths are read once per prune, not once
-  // per file (each per-file read re-read and re-normalized every project).
+  // The store's package output folders are read once per prune, not once
+  // per row: the default argument of isAutoCaptureExcludedPath re-read and
+  // re-normalized every project for each row.  Nothing in this filter
+  // changes the store, and the list lives only for this call.
   let outputPaths = null;
   project.files = project.files.filter(file => {
     if (!file || file.source === 'manual-browse' || file.source === 'manual') return true;
