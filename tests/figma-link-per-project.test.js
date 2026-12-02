@@ -5792,3 +5792,157 @@ for (const action of ['pause', 'scope-change', 'disconnect', 'delete']) {
     if (action !== 'delete') assert.equal(figmaAutoCount(await projectById(project.id)), 0);
   });
 }
+
+// ---------- PR-3b-2 fix round 1 ----------
+
+test('a background read held by a package scan never overwrites the package scan\'s newer page (Neon B1: node moved A to B)', async () => {
+  storedFigmaToken = 'test-token';
+  const project = await callIpc('projects:create', 'Figma Node Moved', 'branding', 'current-page',
+    'https://www.figma.com/file/FIG22/Brand-Cloud?node-id=2-1');
+  await new Promise(resolve => originalSetTimeout(resolve, 20));
+  const pageEntry = (pageId, pageName) => ({ ...LANE_SCOPE_ENTRY, lockedPageId: pageId, lockedPageName: pageName });
+  const pageAsset = (name, pageId, pageName) => ({ ...laneAsset(name), name: `Asset ${pageName}`, figmaPageId: pageId, figmaPageName: pageName });
+  let releaseA;
+  let releaseB;
+  const gateA = new Promise(resolve => { releaseA = resolve; });
+  const gateB = new Promise(resolve => { releaseB = resolve; });
+  let startedA = false;
+  let startedB = false;
+  fetchHandler = async (rawUrl) => {
+    if (String(rawUrl).includes('page-a')) { startedA = true; await gateA; }
+    if (String(rawUrl).includes('page-b')) { startedB = true; await gateB; }
+    return { ok: true, status: 200, buffer: async () => Buffer.from(`bytes ${String(rawUrl).split('?')[0]}`), json: async () => ({}) };
+  };
+  try {
+    // A background read finds node 2:1 on Page A and is downloading its asset.
+    nextFigmaScanResult = figmaScanResult([pageAsset('page-a', '1:1', 'Page A')], [pageEntry('1:1', 'Page A')]);
+    const background = callIpc('figma:scan-project', project.id);
+    await waitForCondition(() => startedA, 'the background download started', 3000);
+    // The designer moves the node to Page B and clicks Package.
+    nextFigmaScanResult = figmaScanResult([pageAsset('page-b', '1:2', 'Page B')], [pageEntry('1:2', 'Page B')]);
+    const preScan = callIpc('projects:pre-package-scan', project.id);
+    await waitForCondition(() => startedB, 'the package scan is downloading the Page B asset', 5000);
+    releaseA();
+    assert.equal((await background).success, true, 'the background read ends while the package scan runs');
+    releaseB();
+    const result = await preScan;
+    assert.equal(result.error, undefined);
+    await new Promise(resolve => originalSetTimeout(resolve, 150));
+
+    const fresh = await projectById(project.id);
+    const tracked = fresh.figmaSession.trackedFiles[0];
+    assert.equal(tracked.lockedPageId, '1:2', 'the package scan\'s page stays locked');
+    assert.equal(fresh.files.some(file => file.source === 'figma-auto' && file.figmaPageId === '1:1'), false,
+      'the stale Page A asset is never imported');
+    assert.equal(fresh.files.some(file => file.source === 'figma-auto' && file.figmaPageId === '1:2'), true);
+    await callIpc('projects:set-existing-assets-decision', project.id, 'include');
+    const review = await callIpcRaw('projects:prepare-package-review', project.id);
+    const names = (review.files || []).map(file => file.name);
+    assert.equal(names.length, 1, JSON.stringify({ error: review.error || null, names }));
+    assert.match(names[0], /Page_B/);
+  } finally {
+    releaseA();
+    releaseB();
+  }
+});
+
+function lowSeatFigmaFetch(apiRequests, state) {
+  return async (rawUrl) => {
+    const url = new URL(rawUrl);
+    if (url.hostname === 'cdn.figma.test') {
+      return { ok: true, status: 200, buffer: async () => Buffer.from(`bytes ${url.pathname}`), json: async () => ({}) };
+    }
+    const endpoint = `${url.pathname}${url.search}`;
+    apiRequests.push(endpoint);
+    if (endpoint === '/v1/files/FIG22/meta') {
+      if (state.metaGate) {
+        const gate = state.metaGate;
+        state.metaGate = null;
+        await gate;
+      }
+      return figmaApiResponse(200, { file: { name: 'Brand Cloud', version: state.version, last_touched_at: `2026-12-01T10:00:0${state.version}Z` } });
+    }
+    if (endpoint === '/v1/files/FIG22') {
+      return figmaApiResponse(200, { version: state.version, document: { id: '0:0', type: 'DOCUMENT', children: [{ id: '1:1', type: 'CANVAS', name: 'Page One',
+        children: state.images.map((ref, i) => ({ id: `2:${i + 1}`, type: 'RECTANGLE', name: `Photo ${ref}`, fills: [{ type: 'IMAGE', imageRef: ref }] })) }] } });
+    }
+    if (endpoint === '/v1/files/FIG22/images') {
+      if (state.imagesGate) await state.imagesGate;
+      return figmaApiResponse(200, { meta: { images: Object.fromEntries(state.images.map(ref => [ref, `https://cdn.figma.test/${ref}.png`])) } });
+    }
+    throw new Error(`Unexpected Figma API request: ${endpoint}`);
+  };
+}
+
+test('a low-seat timer deferral never replaces a held Scan Now read: its asset lands when the review closes (Fable M1)', async () => {
+  const project = await createConnectedFigmaProject('Figma Low Seat Hold');
+  await waitForFigmaPollTimer();
+  const apiRequests = [];
+  const state = { version: '7', images: ['img-a'], metaGate: null, imagesGate: null };
+  useRealFigmaAutoTrackScan = true;
+  fetchHandler = lowSeatFigmaFetch(apiRequests, state);
+  try {
+    assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+    await waitForProject(project.id, item => figmaAutoCount(item) === 1, 'the first asset is imported');
+    await callIpc('projects:set-existing-assets-decision', project.id, 'include');
+    fakeStoreInstance.set('figmaRequestState', { rateLimitType: 'low', noMetaAt: null, noMetaCheckedAt: null });
+    state.version = '8';
+    state.images = ['img-a', 'img-b'];
+    const review = await callIpcRaw('projects:prepare-package-review', project.id);
+    assert.equal(typeof review.token, 'string');
+    apiRequests.length = 0;
+    assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+    assert.equal(apiRequests.filter(endpoint => endpoint === '/v1/files/FIG22').length, 1, 'Scan Now read the document');
+    assert.equal(figmaAutoCount(await projectById(project.id)), 1, 'held during the review');
+    // The 60 s timer fires while the review is open: a low-seat deferral.
+    await fireFigmaPollTimerAndSettle(apiRequests);
+    assert.equal(apiRequests.filter(endpoint => endpoint === '/v1/files/FIG22').length, 1, 'the timer did not read');
+    assert.deepEqual(await callIpcRaw('projects:package-review-closed', project.id, review.token), { closed: true });
+    await waitForProject(project.id, item => figmaAutoCount(item) === 2, 'the held read lands');
+    const workspace = await callIpc('projects:get-asset-workspace', project.id);
+    assert.equal(workspace.trackedFigmaFiles[0].figmaScanStatus, 'ready');
+  } finally {
+    fakeStoreInstance.delete('figmaRequestState');
+  }
+});
+
+test('a timer result decided before a package scan\'s own pass does not land after it (Fable L1, by the read order)', async () => {
+  const project = await createConnectedFigmaProject('Figma Stale Order');
+  const poller = await waitForFigmaPollTimer();
+  const apiRequests = [];
+  const state = { version: '7', images: ['img-a'], metaGate: null, imagesGate: null };
+  useRealFigmaAutoTrackScan = true;
+  fetchHandler = lowSeatFigmaFetch(apiRequests, state);
+  let releaseMeta = () => {};
+  let releaseImages = () => {};
+  try {
+    assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+    assert.equal(figmaAutoCount(await projectById(project.id)), 1);
+    fakeStoreInstance.set('figmaRequestState', { rateLimitType: 'low', noMetaAt: null, noMetaCheckedAt: null });
+    state.version = '8';
+    state.images = ['img-a', 'img-b'];
+    apiRequests.length = 0;
+    // The timer's version check is in flight when the user clicks Package.
+    state.metaGate = new Promise(resolve => { releaseMeta = resolve; });
+    state.imagesGate = new Promise(resolve => { releaseImages = resolve; });
+    poller.fn(...poller.args);
+    await waitForRequest(apiRequests, '/v1/files/FIG22/meta');
+    const packageScan = callIpc('projects:pre-package-scan', project.id);
+    await waitForRequest(apiRequests, '/v1/files/FIG22');
+    releaseMeta();
+    await new Promise(resolve => originalSetTimeout(resolve, 100));
+    releaseImages();
+    const result = await packageScan;
+    assert.equal(result.error, undefined);
+    await new Promise(resolve => originalSetTimeout(resolve, 300));
+    const after = await projectById(project.id);
+    assert.equal(figmaAutoCount(after), 2, 'the package scan imported the new asset');
+    const tracked = after.figmaSession.trackedFiles[0];
+    assert.equal(tracked.readDeferredReason || null, null, 'the older timer deferral did not land');
+    assert.equal(tracked.assetFetchStatus, 'success');
+  } finally {
+    releaseMeta();
+    releaseImages();
+    fakeStoreInstance.delete('figmaRequestState');
+  }
+});

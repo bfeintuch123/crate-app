@@ -921,3 +921,52 @@ test('the Current Page walk looks ids up in the index, never by searching the wh
   }
   assert.equal(wholeDocumentSearches, 0, 'every component lookup uses the id index');
 });
+
+// ---------- PR-3b-2 fix round 1 (Neon M2): the abort reaches every wait of a read ----------
+
+test('an abort while the reader is producing its result stops the reader at once', async () => {
+  let kills = 0;
+  let endPosted = false;
+  const { parser } = loadParserWithFetch(
+    endpoint => (endpoint === '/files/K' ? jsonResponse({ document: { id: '0:0', type: 'DOCUMENT', children: [] } }) : jsonResponse({}, 404)),
+    () => {
+      const proc = fakeLauncher((message) => { if (message.type === 'end') endPosted = true; })();
+      const kill = proc.kill;
+      proc.kill = () => { kills += 1; kill(); };
+      return proc;
+    }
+  );
+  const controller = new AbortController();
+  const started = Date.now();
+  const pending = quietly(() => parser._readFigmaDocumentSummary('K', 'token', null, null, { signal: controller.signal }));
+  for (let i = 0; i < 100 && !endPosted; i++) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.equal(endPosted, true, 'the whole body was sent; the reader is producing its result');
+  controller.abort();
+  await assert.rejects(pending, error => error._crateFigmaApiFailureReason === 'timeout');
+  assert.ok(Date.now() - started < 2000, 'not left to the 60 s result wait');
+  assert.ok(kills >= 1, 'the reader process is stopped');
+});
+
+test('an abort reaches the version check (/meta) and the /me check', async () => {
+  const hang = () => new Promise(() => {});
+  const scopeEntries = [{ key: 'K', primaryKey: 'K', scopeMode: 'entire-file' }];
+  for (const stage of ['meta', 'me']) {
+    const { parser, requests } = loadParserWithFetch(endpoint => {
+      if (endpoint === '/files/K/meta') return stage === 'meta' ? hang() : jsonResponse({}, 403);
+      if (endpoint === '/files/K?depth=1') return jsonResponse({}, 403);
+      if (endpoint === '/me') return hang();
+      return jsonResponse({}, 404);
+    }, null);
+    const controller = new AbortController();
+    const started = Date.now();
+    const pending = quietly(() => parser.autoTrackScan({ fileKeys: ['K'], scopeEntries, signal: controller.signal }));
+    const waitFor = stage === 'meta' ? '/files/K/meta' : '/me';
+    for (let i = 0; i < 200 && !requests.includes(waitFor); i++) await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(requests.includes(waitFor), true, stage);
+    controller.abort();
+    const result = await pending;
+    assert.ok(Date.now() - started < 3000, `${stage}: not left to the 30 s request timeout`);
+    assert.equal(result.assets.length, 0, stage);
+    assert.equal(requests.includes('/files/K'), false, `${stage}: no document read after the abort`);
+  }
+});

@@ -107,7 +107,7 @@ const FIGMA_READER_MAX_MESSAGE_BYTES = 1024 * 1024;
 
 // Starts a reader process for one document.  `deadlineAt` (optional) bounds
 // every wait on the reader, so a stalled reader never outlives the scan.
-function startFigmaReader(scopeEntry, { deadlineAt = null } = {}) {
+function startFigmaReader(scopeEntry, { deadlineAt = null, signal = null } = {}) {
   const launcher = configuredFigmaReaderLauncher || forkFigmaReaderProcess;
   let proc = null;
   let inFlight = 0;
@@ -118,6 +118,17 @@ function startFigmaReader(scopeEntry, { deadlineAt = null } = {}) {
   let rejectResult;
   const result = new Promise((resolve, reject) => { resolveResult = resolve; rejectResult = reject; });
   result.catch(() => {});
+  // An abort stops the reader at any point, including the wait for its
+  // result after the last byte (Neon M2).
+  if (signal && typeof signal.addEventListener === 'function') {
+    const onAbort = () => fail(figmaReaderFailure('aborted'));
+    if (signal.aborted) queueMicrotask(onAbort);
+    else {
+      signal.addEventListener('abort', onAbort, { once: true });
+      const detach = () => signal.removeEventListener('abort', onAbort);
+      result.then(detach, detach);
+    }
+  }
   const wake = () => { while (waiters.length > 0) waiters.shift()(); };
   const fail = (error) => {
     if (settled) return;
@@ -1537,14 +1548,15 @@ class FigmaParser extends BaseParser {
    * Verify the stored token is valid and get user info.
    * @returns {Promise<{valid: boolean, user?: {id: string, handle: string, email: string}}>}
    */
-  async verifyToken(apiBudget = null) {
+  async verifyToken(apiBudget = null, options = {}) {
     const token = await this.getStoredToken();
     if (!token) return { valid: false };
 
     if (!fetch) return { valid: false, error: 'node-fetch not installed' };
 
     try {
-      const userData = await this._fetchAPI('/me', token, apiBudget);
+      const userData = await this._fetchAPI('/me', token, apiBudget,
+        options && options.signal ? { signal: options.signal } : {});
       return {
         valid: true,
         user: {
@@ -1715,6 +1727,7 @@ class FigmaParser extends BaseParser {
   async getFileMetadata(fileKey, diagnostic = null, apiBudget = null, options = {}) {
     const token = options && typeof options.token === 'string' ? options.token : await this.getStoredToken();
     if (!token || !fetch) return null;
+    const requestOptions = options && options.signal ? { signal: options.signal } : {};
 
     const fromFile = (data, changeToken, extra = {}) => ({
       key: fileKey,
@@ -1728,7 +1741,7 @@ class FigmaParser extends BaseParser {
       ...extra
     });
     const depthOneMetadata = async (metaUnavailable) => {
-      const data = await this._fetchAPI(`/files/${fileKey}?depth=1`, token, apiBudget);
+      const data = await this._fetchAPI(`/files/${fileKey}?depth=1`, token, apiBudget, requestOptions);
       return fromFile(data, normalizeFigmaChangeToken({
         source: 'depth1',
         version: data && data.version,
@@ -1764,7 +1777,7 @@ class FigmaParser extends BaseParser {
 
     try {
       // /meta is Tier 3: version and last-touched time without the document.
-      const data = await this._fetchAPI(`/files/${fileKey}/meta`, token, apiBudget);
+      const data = await this._fetchAPI(`/files/${fileKey}/meta`, token, apiBudget, requestOptions);
       const file = data && typeof data.file === 'object' && data.file ? data.file : {};
       return {
         key: fileKey,
@@ -1832,6 +1845,7 @@ class FigmaParser extends BaseParser {
     const teamIds = options.teamIds || [];
     const fileKeys = Array.from(new Set((options.fileKeys || []).filter(key => typeof key === 'string' && key.trim())));
     const recentFiles = [];
+    const requestOptions = options.signal ? { signal: options.signal } : {};
     const apiBudget = options.apiBudget || createByteBudget(
       FIGMA_NETWORK_LIMITS.apiOperationBytes,
       FIGMA_NETWORK_LIMITS.apiOperationTimeoutMs
@@ -1890,7 +1904,7 @@ class FigmaParser extends BaseParser {
         if (isFigmaScanRateLimited(apiBudget)) break;
         let teamName = 'Team';
         try {
-          const teamData = await this._fetchAPI(`/teams/${teamId}`, token, apiBudget);
+          const teamData = await this._fetchAPI(`/teams/${teamId}`, token, apiBudget, requestOptions);
           teamName = teamData.name || teamName;
         } catch (e) {
           // A rejected token fails every team the same way.
@@ -1912,7 +1926,7 @@ class FigmaParser extends BaseParser {
 
         let projects = [];
         try {
-          const projectsData = await this._fetchAPI(`/teams/${teamId}/projects`, token, apiBudget);
+          const projectsData = await this._fetchAPI(`/teams/${teamId}/projects`, token, apiBudget, requestOptions);
           projects = projectsData.projects || [];
         } catch (e) {
           const msg = `Cannot list projects for the configured Figma team: ${redactFigmaParserText(e.message)}`;
@@ -1925,7 +1939,7 @@ class FigmaParser extends BaseParser {
         for (const project of projects) {
           if (isFigmaScanRateLimited(apiBudget)) break;
           try {
-            const filesData = await this._fetchAPI(`/projects/${project.id}/files`, token, apiBudget);
+            const filesData = await this._fetchAPI(`/projects/${project.id}/files`, token, apiBudget, requestOptions);
             const files = filesData.files || [];
 
             for (const file of files) {
@@ -1963,6 +1977,7 @@ class FigmaParser extends BaseParser {
         };
         const meta = await this.getFileMetadata(fileKey, candidateDiagnostic, apiBudget, {
           token,
+          signal: options.signal || null,
           noMeta: options.noMeta === true,
           noDepthFallback: options.noDepthFallback === true
         });
@@ -2055,7 +2070,7 @@ class FigmaParser extends BaseParser {
     // seam) have them serialized and read through the same reader.
     if (this._fetchAPI !== FigmaParser.prototype._fetchAPI) {
       const data = await this._fetchAPI(endpoint, token, apiBudget);
-      const reader = startFigmaReader(scopeEntry);
+      const reader = startFigmaReader(scopeEntry, { signal });
       try {
         await reader.write(Buffer.from(JSON.stringify(data), 'utf8'));
         return await reader.end();
@@ -2090,7 +2105,7 @@ class FigmaParser extends BaseParser {
       }
       // No request is sent once the scan's time is up.
       if (deadlineAt != null && Date.now() >= deadlineAt) break;
-      const reader = startFigmaReader(scopeEntry, { deadlineAt });
+      const reader = startFigmaReader(scopeEntry, { deadlineAt, signal });
       try {
         const { response, errorBody } = await fetchStreamWithLimits({
           fetchImpl: fetch,
@@ -2601,6 +2616,7 @@ class FigmaParser extends BaseParser {
       fileKeys,
       apiBudget,
       token,
+      signal: options.signal || null,
       noMeta: options.noMeta === true,
       noDepthFallback: options.noDepthFallback === true
     });
@@ -2626,7 +2642,7 @@ class FigmaParser extends BaseParser {
       trackedMetadataFailures.length > 0 &&
       trackedMetadataFailures.every(diagnostic => diagnostic.metadataFailureReason === 'access-denied')
     ) {
-      const tokenCheck = await this.verifyToken(apiBudget);
+      const tokenCheck = await this.verifyToken(apiBudget, { signal: options.signal || null });
       if (!tokenCheck.valid && !isFigmaScanRateLimited(apiBudget) && tokenCheck.reason !== 'request-failed' &&
           tokenCheck.reason !== 'timeout' && tokenCheck.reason !== 'server-error') {
         metadataDiagnostics.push({ metadataStatus: 'failed', metadataFailureReason: 'invalid-token' });

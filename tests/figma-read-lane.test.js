@@ -65,6 +65,9 @@ const LANE_FUNCTIONS = [
   'clearFigmaCommitRetryTimer', 'scheduleFigmaCommitRetry', 'scheduleFigmaCommitReviewExpiryRetry',
   'clearPendingFigmaCommits', 'retryPendingFigmaCommits', 'submitFigmaCommit', 'attemptFigmaCommit',
   'commitFigmaScanResult', 'hasInFlightPackageInputScan',
+  'nextFigmaReadSequence', 'getFigmaReadOrderKeys', 'isFigmaReadSuperseded', 'noteFigmaReadWritten',
+  'clearFigmaWrittenReadSequences', 'figmaOutcomeCarriesRead', 'figmaOutcomeReplacesHeld',
+  'invalidatePackageReviewForProject', 'invalidateAllPackageReviews',
 ];
 
 // Loads the lane and commit functions with a controllable world around them.
@@ -103,12 +106,6 @@ function loadLane({ now = () => Date.now() } = {}) {
     isActiveWatchingProject: (projectId, token) => world.activation.get(projectId) === token,
     getFigmaScopeKey: entry => `scope:${entry && entry.scopeMode}`,
     hasInFlightAssetBaselineScan: () => false,
-    invalidatePackageReviewForProject: projectId => {
-      calls.push(['invalidate', projectId]);
-      const token = context.currentPackageReviewTokenByProject.get(projectId);
-      if (token) context.packageReviewSnapshots.delete(token);
-      context.currentPackageReviewTokenByProject.delete(projectId);
-    },
     // The coordinator slot: runs the work at once, or answers with a skip.
     runBackgroundWatcherOperation: async (projectId, kind, work) => {
       calls.push(['slot', projectId, kind]);
@@ -132,6 +129,10 @@ function loadLane({ now = () => Date.now() } = {}) {
     'const figmaCommitInProgress = new Set();',
     'const figmaCommitRetryTimers = new Map();',
     'const packageReviewPreparing = new Map();',
+    'let figmaReadSequence = 0;',
+    'const figmaWrittenReadSequences = new Map();',
+    'let packageReviewAuthorizationSequence = 0;',
+    'const verifiedPsdProofHandoffs = new Map();',
     ...LANE_FUNCTIONS.map(extractTopLevelFunction),
     extractIpcHandler('projects:package-review-closed'),
     `globalThis.lane = { ${LANE_FUNCTIONS.join(', ')}, figmaReadRegistry, figmaReadOwners, figmaPendingCommits,
@@ -486,4 +487,128 @@ test('the lane hook keys a read by tracked file, scope and candidate key', async
     readFile({ fileKey: 'K', primaryKey: 'K', scopeEntry: { scopeMode: 'entire-file' }, run }),
   ]);
   assert.equal(runs, 2);
+});
+
+// ---------- fix round 1 ----------
+
+const settleTurns = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
+
+function readOutcome(lane, world, projectId, readSequence, { read = true, authFailed = false, primaryKey = 'K' } = {}) {
+  world.activation.set(projectId, 'act-1');
+  return {
+    ...lane.captureFigmaCommitFence(projectId, 'act-1'),
+    kind: 'scan',
+    readSequence,
+    readKeys: [[primaryKey, 'scope:current-page']],
+    authFailed,
+    scanResult: { files: [], errors: [], warnings: [], scopeEntries: [{ primaryKey, readDecision: read ? 'read' : 'low-seat' }] },
+  };
+}
+
+test('a held result older than the last written read of its file is dropped, never committed (Neon B1)', async () => {
+  const { lane, context, calls, world } = loadLane();
+  openReview(context, 'P1', TOKEN_A, Date.now() + 60_000);
+  // A background result (read number 1) is held while a package scan runs.
+  const stale = { ...pendingOutcome(lane, world, 'P1'), readSequence: 1, readKeys: [['K', 'scope:current-page']] };
+  await lane.submitFigmaCommit('P1', stale);
+  assert.equal(lane.figmaPendingCommits.get('P1'), stale);
+  // The package scan's own pass (read number 2) writes the same file.
+  lane.noteFigmaReadWritten('P1', [['K', 'scope:current-page']], 2);
+  assert.equal(lane.isFigmaReadSuperseded('P1', stale.readKeys, 1), true);
+  assert.equal(lane.isFigmaReadSuperseded('P1', [['OTHER', 'scope:current-page']], 1), false, 'another file is not affected');
+  assert.equal(lane.isFigmaReadSuperseded('P2', stale.readKeys, 1), false, 'another project is not affected');
+  await context.handlers['projects:package-review-closed'](null, 'P1', TOKEN_A);
+  await settleTurns();
+  assert.equal(lane.figmaPendingCommits.has('P1'), false, 'the stale result is dropped');
+  assert.equal(calls.filter(call => call[0].startsWith('write:')).length, 0, 'and writes nothing');
+
+  // A result read after that pass still lands.
+  const fresh = { ...pendingOutcome(lane, world, 'P1'), readSequence: 3, readKeys: [['K', 'scope:current-page']] };
+  await lane.submitFigmaCommit('P1', fresh);
+  await settleTurns();
+  assert.equal(calls.filter(call => call[0].startsWith('write:')).length, 1);
+  // The same check runs inside the slot, in the commit's own turn.
+  assert.match(extractTopLevelFunction('commitFigmaScanResult'),
+    /isFigmaCommitFenceCurrent\(outcome\) \|\| isFigmaReadSuperseded\(projectId, outcome\.readKeys, outcome\.readSequence\)/);
+  assert.match(extractTopLevelFunction('commitFigmaScanResult'), /noteFigmaReadWritten\(projectId, outcome\.readKeys, outcome\.readSequence\)/);
+  const prePackage = MAIN.slice(MAIN.indexOf("registerTrustedIpcHandler('projects:pre-package-scan'"));
+  assert.match(prePackage, /const prePackageReadSequence = nextFigmaReadSequence\(\);/);
+  assert.match(prePackage, /mergeFigmaScopeEntriesIntoSession\(projectId, figmaScanResult\.scopeEntries \|\| \[\]\);\s*\/\/[^\n]*\n\s*noteFigmaReadWritten\(projectId, getFigmaReadOrderKeys\(scanTrackedFiles\), prePackageReadSequence\);/);
+});
+
+test('a held read is replaced only by a newer read or a rejected token, never by a deferral (Fable M1)', async () => {
+  const { lane, context, world } = loadLane();
+  openReview(context, 'P1', TOKEN_A, Date.now() + 60_000);
+  const held = readOutcome(lane, world, 'P1', 5);
+  await lane.submitFigmaCommit('P1', held);
+  for (const later of [
+    readOutcome(lane, world, 'P1', 6, { read: false }),
+    { ...pendingOutcome(lane, world, 'P1'), kind: 'rate-limit-backoff' },
+    { ...pendingOutcome(lane, world, 'P1'), kind: 'not-connected' },
+    readOutcome(lane, world, 'P1', 4),
+  ]) {
+    await lane.submitFigmaCommit('P1', later);
+    assert.equal(lane.figmaPendingCommits.get('P1'), held, `${later.kind} ${later.readSequence} does not replace the held read`);
+  }
+  const newer = readOutcome(lane, world, 'P1', 7);
+  await lane.submitFigmaCommit('P1', newer);
+  assert.equal(lane.figmaPendingCommits.get('P1'), newer, 'a newer read replaces it');
+  const rejected = readOutcome(lane, world, 'P1', 8, { read: false, authFailed: true });
+  await lane.submitFigmaCommit('P1', rejected);
+  assert.equal(lane.figmaPendingCommits.get('P1'), rejected, 'a rejected token replaces it');
+  // A held read that can no longer land (stale fence or a newer written read)
+  // does not block a later outcome.
+  const deferral = readOutcome(lane, world, 'P1', 9, { read: false });
+  lane.figmaPendingCommits.set('P1', readOutcome(lane, world, 'P1', 7));
+  lane.noteFigmaReadWritten('P1', [['K', 'scope:current-page']], 8);
+  await lane.submitFigmaCommit('P1', deferral);
+  assert.equal(lane.figmaPendingCommits.get('P1'), deferral);
+});
+
+test('the expiry retry is armed when a review opens after the hold began (preparation, packaging) (Neon M1, Fable M3 case 1)', async () => {
+  for (const holder of ['preparing', 'packaging']) {
+    const { lane, context, calls, world } = loadLane();
+    if (holder === 'preparing') lane.beginPackageReviewPreparing('P1');
+    else context.packageInFlight = true;
+    await lane.submitFigmaCommit('P1', pendingOutcome(lane, world, 'P1'));
+    assert.equal(lane.figmaCommitRetryTimers.has('P1'), false, 'no review yet, so no expiry to wait for');
+    // The holder ends with a (short-lived) review open.
+    openReview(context, 'P1', TOKEN_A, Date.now() + 80);
+    if (holder === 'preparing') lane.endPackageReviewPreparing('P1');
+    else {
+      context.packageInFlight = false;
+      lane.retryPendingFigmaCommits(null);
+    }
+    assert.equal(lane.figmaCommitRetryTimers.has('P1'), true, `${holder}: the expiry retry is armed`);
+    await new Promise(resolve => setTimeout(resolve, 300));
+    assert.equal(calls.filter(call => call[0].startsWith('write:')).length, 1, `${holder}: lands at the expiry`);
+  }
+});
+
+test('a refreshed review re-arms the expiry retry for the newer token (Fable M3 case 2)', async () => {
+  const { lane, context, calls, world } = loadLane();
+  openReview(context, 'P1', TOKEN_A, Date.now() + 60);
+  await lane.submitFigmaCommit('P1', pendingOutcome(lane, world, 'P1'));
+  // Before the first expiry the review is refreshed with a later one.
+  context.packageReviewSnapshots.delete(TOKEN_A);
+  openReview(context, 'P1', TOKEN_B, Date.now() + 200);
+  await new Promise(resolve => setTimeout(resolve, 120));
+  assert.equal(calls.filter(call => call[0].startsWith('write:')).length, 0, 'still held by the newer review');
+  assert.equal(lane.figmaCommitRetryTimers.has('P1'), true, 're-armed for the newer review');
+  await new Promise(resolve => setTimeout(resolve, 250));
+  assert.equal(calls.filter(call => call[0].startsWith('write:')).length, 1, 'lands at the newer expiry');
+});
+
+test('main invalidating the review retries the held result (Fable M3 case 3, also Neon N1)', async () => {
+  for (const all of [false, true]) {
+    const { lane, context, calls, world } = loadLane();
+    openReview(context, 'P1', TOKEN_A, Date.now() + 60_000);
+    await lane.submitFigmaCommit('P1', pendingOutcome(lane, world, 'P1'));
+    if (all) lane.invalidateAllPackageReviews();
+    else lane.invalidatePackageReviewForProject('P1');
+    await new Promise(resolve => setTimeout(resolve, 30));
+    assert.equal(calls.filter(call => call[0].startsWith('write:')).length, 1, all ? 'invalidate all' : 'invalidate one');
+    // The renderer's later close for that token changes nothing.
+    assert.deepEqual(plain(context.handlers['projects:package-review-closed'](null, 'P1', TOKEN_A)), { closed: false });
+  }
 });

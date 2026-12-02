@@ -13647,6 +13647,74 @@ function captureFigmaCommitFence(projectId, activationToken) {
   };
 }
 
+// Read ordering (PR-3b-2 fix round 1, Neon B1).  Every read of a tracked
+// file takes a number when it starts; a write records the number of the read
+// it came from, per (project, tracked file, scope).  A held or late result
+// whose read started before the last written read of any of its files is
+// dropped, so it never overwrites state from a newer read (the package
+// scan's own pass, Scan Now or a later poll).
+let figmaReadSequence = 0;
+const figmaWrittenReadSequences = new Map(); // JSON [projectId, primaryKey, scopeKey] -> read number
+
+function nextFigmaReadSequence() {
+  figmaReadSequence += 1;
+  return figmaReadSequence;
+}
+
+function getFigmaReadOrderKeys(scanTrackedFiles) {
+  const keys = new Map();
+  for (const entry of Array.isArray(scanTrackedFiles) ? scanTrackedFiles : []) {
+    if (!entry) continue;
+    const primaryKey = typeof entry.primaryKey === 'string' && entry.primaryKey ? entry.primaryKey : entry.key;
+    if (typeof primaryKey !== 'string' || !primaryKey) continue;
+    const scopeKey = getFigmaScopeKey(entry);
+    keys.set(`${primaryKey}\0${scopeKey}`, [primaryKey, scopeKey]);
+  }
+  return [...keys.values()];
+}
+
+function isFigmaReadSuperseded(projectId, readKeys, readSequence) {
+  if (!Number.isSafeInteger(readSequence) || !Array.isArray(readKeys)) return false;
+  return readKeys.some(([primaryKey, scopeKey]) => (
+    (figmaWrittenReadSequences.get(JSON.stringify([projectId, primaryKey, scopeKey])) || 0) > readSequence
+  ));
+}
+
+function noteFigmaReadWritten(projectId, readKeys, readSequence) {
+  if (!Number.isSafeInteger(readSequence) || !Array.isArray(readKeys)) return;
+  for (const [primaryKey, scopeKey] of readKeys) {
+    const key = JSON.stringify([projectId, primaryKey, scopeKey]);
+    figmaWrittenReadSequences.set(key, Math.max(figmaWrittenReadSequences.get(key) || 0, readSequence));
+  }
+}
+
+function clearFigmaWrittenReadSequences(projectId = null) {
+  if (projectId === null) {
+    figmaWrittenReadSequences.clear();
+    return;
+  }
+  for (const key of [...figmaWrittenReadSequences.keys()]) {
+    if (JSON.parse(key)[0] === projectId) figmaWrittenReadSequences.delete(key);
+  }
+}
+
+// An outcome that came from reading a document (or that reports a rejected
+// token).  A held one of these is replaced only by a newer one (Fable M1):
+// a deferral, skip or notice never replaces it.
+function figmaOutcomeCarriesRead(outcome) {
+  if (!outcome || outcome.kind !== 'scan') return false;
+  const entries = outcome.scanResult && Array.isArray(outcome.scanResult.scopeEntries) ? outcome.scanResult.scopeEntries : [];
+  return entries.some(entry => entry && entry.readDecision === 'read');
+}
+
+function figmaOutcomeReplacesHeld(outcome, held) {
+  if (!held || !figmaOutcomeCarriesRead(held) || !isFigmaCommitFenceCurrent(held) ||
+      isFigmaReadSuperseded(held.projectId, held.readKeys, held.readSequence)) return true;
+  if (outcome && outcome.authFailed === true) return true;
+  return figmaOutcomeCarriesRead(outcome) &&
+    Number.isSafeInteger(outcome.readSequence) && outcome.readSequence > held.readSequence;
+}
+
 // The link, scope, Figma connection and watch session a result was read
 // under must all still be current.
 function isFigmaCommitFenceCurrent(fence) {
@@ -13694,21 +13762,31 @@ function clearPendingFigmaCommits(projectId = null) {
 function retryPendingFigmaCommits(projectId = null) {
   const projectIds = projectId === null ? [...figmaPendingCommits.keys()] : [projectId];
   for (const id of projectIds) {
-    if (!figmaPendingCommits.has(id) || isFigmaCommitBlockedByPackage(id)) continue;
+    if (!figmaPendingCommits.has(id)) continue;
+    if (isFigmaCommitBlockedByPackage(id)) {
+      // Held by a review that opened after the hold began (or a newer one):
+      // retry no later than its expiry.
+      scheduleFigmaCommitReviewExpiryRetry(id);
+      continue;
+    }
     void attemptFigmaCommit(id).catch(() => {});
   }
 }
 
-// Keeps the result (replacing an older one) and tries to commit it.
+// Keeps the result and tries to commit it.  A held result that came from a
+// read is replaced only by a newer read (or a rejected token); any other
+// later outcome is dropped instead.
 function submitFigmaCommit(projectId, outcome) {
-  figmaPendingCommits.set(projectId, outcome);
+  if (figmaOutcomeReplacesHeld(outcome, figmaPendingCommits.get(projectId))) {
+    figmaPendingCommits.set(projectId, outcome);
+  }
   return attemptFigmaCommit(projectId);
 }
 
 async function attemptFigmaCommit(projectId) {
   const pending = figmaPendingCommits.get(projectId);
   if (!pending) return { skipped: true, reason: 'no-pending-commit' };
-  if (!isFigmaCommitFenceCurrent(pending)) {
+  if (!isFigmaCommitFenceCurrent(pending) || isFigmaReadSuperseded(projectId, pending.readKeys, pending.readSequence)) {
     figmaPendingCommits.delete(projectId);
     return { skipped: true, reason: 'figma-commit-superseded' };
   }
@@ -15615,6 +15693,7 @@ async function readFigmaScanOutcome({
   readOwner,
 }) {
   const fence = captureFigmaCommitFence(projectId, activationToken);
+  const readSequence = nextFigmaReadSequence();
   // A scan is current only for the same link, scope and Figma connection.
   const isFigmaScopeCurrent = () => (
     getFigmaScopeRevision(projectId) === fence.scopeRevision &&
@@ -15775,6 +15854,8 @@ async function readFigmaScanOutcome({
     const outcome = {
       ...fence,
       kind: 'scan',
+      readSequence,
+      readKeys: getFigmaReadOrderKeys(scanTrackedFiles),
       authFailed,
       scanStartedAt,
       teamIds,
@@ -15848,7 +15929,7 @@ async function readFigmaScanOutcome({
 function commitFigmaScanResult(projectId) {
   const outcome = figmaPendingCommits.get(projectId);
   if (!outcome) return { skipped: true, reason: 'no-pending-commit' };
-  if (!isFigmaCommitFenceCurrent(outcome)) {
+  if (!isFigmaCommitFenceCurrent(outcome) || isFigmaReadSuperseded(projectId, outcome.readKeys, outcome.readSequence)) {
     figmaPendingCommits.delete(projectId);
     return { skipped: true, reason: 'figma-commit-superseded' };
   }
@@ -15895,6 +15976,7 @@ function commitFigmaScanResult(projectId) {
 
     // kind 'scan'
     const { scanResult, candidateDiagnostics, isRateLimited, rateLimitRetryAt, teamIds, fileKeys, scanStartedAt } = outcome;
+    noteFigmaReadWritten(projectId, outcome.readKeys, outcome.readSequence);
     ensureProjectFigmaSession(projectId);
     const scopeStateResult = mergeFigmaScopeEntriesIntoSession(projectId, scanResult.scopeEntries || []);
     const activeProject = getProjects().find(p => p.id === projectId);
@@ -25525,6 +25607,7 @@ end if`;
         // and waits at most FIGMA_PREPACKAGE_READ_WAIT_MS.  A read it could
         // not finish is a failed read, so packaging stays blocked.
         const prePackageReadOwner = openFigmaReadOwner(projectId, 'pre-package');
+        const prePackageReadSequence = nextFigmaReadSequence();
         let figmaScanResult;
         try {
           figmaScanResult = await parser.autoTrackScan({
@@ -25559,6 +25642,8 @@ end if`;
           updateFigmaRequestState({ rateLimitType: figmaScanResult.rateLimitType });
         }
         mergeFigmaScopeEntriesIntoSession(projectId, figmaScanResult.scopeEntries || []);
+        // Anything read before this pass may no longer overwrite what it wrote.
+        noteFigmaReadWritten(projectId, getFigmaReadOrderKeys(scanTrackedFiles), prePackageReadSequence);
         const candidateDiagnostics = summarizeFigmaCandidateDiagnosticsForLog(figmaScanResult.candidateDiagnostics);
         const retryAfterMs = getFigmaScanRetryAfterMs(figmaScanResult);
         const isRateLimited = figmaScanResult.rateLimited === true ||
@@ -28236,6 +28321,8 @@ function invalidatePackageReviewForProject(projectId) {
   const token = currentPackageReviewTokenByProject.get(projectId);
   if (token) packageReviewSnapshots.delete(token);
   currentPackageReviewTokenByProject.delete(projectId);
+  // A Figma result held for this review is retried (after this turn).
+  if (token && figmaPendingCommits.has(projectId)) scheduleFigmaCommitRetry(projectId, 0);
 }
 
 function invalidateAllPackageReviews() {
@@ -28243,6 +28330,7 @@ function invalidateAllPackageReviews() {
   packageReviewSnapshots.clear();
   currentPackageReviewTokenByProject.clear();
   verifiedPsdProofHandoffs.clear();
+  for (const projectId of figmaPendingCommits.keys()) scheduleFigmaCommitRetry(projectId, 0);
 }
 
 // Consent is private to the issuing account lifetime. The local sequence also
@@ -30812,6 +30900,7 @@ registerTrustedIpcHandler('projects:delete', (event, id) => {
   invalidatePackageReviewForProject(id);
   closeFigmaReadOwners(id);
   clearPendingFigmaCommits(id);
+  clearFigmaWrittenReadSequences(id);
   clearVerifiedPsdProofHandoffsForProject(id);
   incompletePackageScans.delete(id);
   packageScanDiagnosticState.delete(id);
@@ -30852,6 +30941,7 @@ registerTrustedIpcHandler('projects:delete-all', () => {
   closeNeedsSaveNotifications();
   closeFigmaReadOwners(null);
   clearPendingFigmaCommits(null);
+  clearFigmaWrittenReadSequences(null);
   packageReviewSnapshots.clear();
   currentPackageReviewTokenByProject.clear();
   consumedPackageReviewTokens.clear();
