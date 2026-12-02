@@ -4736,6 +4736,8 @@ async function renderFigmaSettings() {
     if (assetCountEl) {
       assetCountEl.textContent = status.totalFigmaAssets || 0;
     }
+    const scopeHintEl = $('#figma-scope-hint');
+    if (scopeHintEl) scopeHintEl.classList.toggle('hidden', status.metaScopeMissing !== true);
   } else {
     connected.classList.add('hidden');
     disconnected.classList.remove('hidden');

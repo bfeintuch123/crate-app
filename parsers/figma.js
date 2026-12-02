@@ -273,6 +273,9 @@ function isFigmaInvalidTokenFailure(value) {
 }
 
 function classifyFigmaParserFailure(value) {
+  // Without /me on scans, a 401 on any request must still read as a rejected
+  // token so polling stops.
+  if (isFigmaInvalidTokenFailure(value)) return 'invalid-token';
   if (value && typeof value === 'object') {
     if (typeof value._crateFigmaApiFailureReason === 'string' && value._crateFigmaApiFailureReason.trim()) {
       return formatFigmaParserScalar(value._crateFigmaApiFailureReason, 'request-failed');
@@ -1633,6 +1636,8 @@ class FigmaParser extends BaseParser {
         if (!existing.projectName && fileRecord.projectName) existing.projectName = fileRecord.projectName;
         if (!existing.teamId && fileRecord.teamId) existing.teamId = fileRecord.teamId;
         if (!existing.teamName && fileRecord.teamName) existing.teamName = fileRecord.teamName;
+        if (!existing.changeToken && fileRecord.changeToken) existing.changeToken = fileRecord.changeToken;
+        if (fileRecord.metaUnavailable === true) existing.metaUnavailable = true;
         if (existing.trackedIndex == null && fileRecord.trackedIndex != null) existing.trackedIndex = fileRecord.trackedIndex;
         existing.isTracked = existing.isTracked || isTracked;
         existing.discoverySource = mergeDiscoverySources(existing.discoverySource, discoverySource);
@@ -1658,6 +1663,12 @@ class FigmaParser extends BaseParser {
           const teamData = await this._fetchAPI(`/teams/${teamId}`, token, apiBudget);
           teamName = teamData.name || teamName;
         } catch (e) {
+          // A rejected token fails every team the same way.
+          if (isFigmaInvalidTokenFailure(e)) {
+            candidateDiagnostics.push({ metadataStatus: 'failed', metadataFailureReason: 'invalid-token' });
+            errors.push({ type: 'auth', message: 'Figma token invalid or not set' });
+            break;
+          }
           const safeMessage = redactFigmaParserText(e.message);
           const hint = figmaParserText(e).toLowerCase().includes('not found')
             ? 'Team not found or not accessible via API. If this is a personal workspace, paste a direct Figma file URL instead.'
@@ -2130,7 +2141,7 @@ class FigmaParser extends BaseParser {
 
     // Read the token once per scan.  /me is not called: a rejected token is
     // seen on the first /meta request instead (one fewer request per scan).
-    const token = await this.getStoredToken();
+    const token = typeof options.token === 'string' && options.token ? options.token : await this.getStoredToken();
     const tokenStatus = token && fetch
       ? { valid: true }
       : { valid: false, reason: 'invalid-token' };
@@ -2194,6 +2205,22 @@ class FigmaParser extends BaseParser {
     }
     result.metaUnavailable = files.some(file => file && file.metaUnavailable === true);
     result.rateLimitType = getFigmaScanRateLimitType(apiBudget);
+
+    // When every tracked file refused both version requests (403/404), ask
+    // /me once whether the token itself was rejected, as scans did before.
+    const trackedMetadataFailures = metadataDiagnostics.filter(diagnostic => diagnostic && diagnostic.metadataStatus === 'failed');
+    if (
+      fileKeys.length > 0 &&
+      trackedMetadataFailures.length === metadataDiagnostics.length &&
+      trackedMetadataFailures.length > 0 &&
+      trackedMetadataFailures.every(diagnostic => diagnostic.metadataFailureReason === 'access-denied')
+    ) {
+      const tokenCheck = await this.verifyToken(apiBudget);
+      if (!tokenCheck.valid && !isFigmaScanRateLimited(apiBudget) && tokenCheck.reason !== 'request-failed' &&
+          tokenCheck.reason !== 'timeout' && tokenCheck.reason !== 'server-error') {
+        metadataDiagnostics.push({ metadataStatus: 'failed', metadataFailureReason: 'invalid-token' });
+      }
+    }
 
     // A token Figma rejects on /meta stops the scan with the same auth error
     // the old /me check produced, so polling stops instead of retrying.
@@ -2265,14 +2292,17 @@ class FigmaParser extends BaseParser {
         if (decision && decision.omit === true) continue;
         if (decision && decision.scopeEntry && typeof decision.scopeEntry === 'object') {
           const stored = decision.scopeEntry;
+          // A stored result is reported, but its failure reasons are not
+          // counted as fresh answers from Figma (a stored 429 must never
+          // start a new cooldown).
           extractionDiagnostics.push({
             fileFetchStatus: stored.fileFetchStatus || 'unknown',
-            fileFetchFailureReason: stored.fileFetchFailureReason || null,
+            fileFetchFailureReason: null,
             lockStatus: stored.lockStatus || 'unknown',
             statusReason: stored.statusReason || null,
             candidateSource: scopeEntry && scopeEntry.candidateSource,
             assetFetchStatus: stored.assetFetchStatus || 'unknown',
-            assetFetchFailureReason: stored.assetFetchFailureReason || null,
+            assetFetchFailureReason: null,
             assetCount: 0,
             readDecision: typeof decision.reason === 'string' ? decision.reason : 'skipped',
             changeSource: file.changeToken && file.changeToken.source ? file.changeToken.source : 'none',

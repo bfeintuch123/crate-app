@@ -189,18 +189,21 @@ function loadMainStateRules() {
   const code = [
     "const FIGMA_SCOPE_CURRENT_PAGE = 'current-page';",
     "const FIGMA_SCOPE_ENTIRE_FILE = 'entire-file';",
+    "const FIGMA_CONNECTION_STATUS_REASON = 'figma-connection-invalid';",
     ...['FIGMA_SCAN_STATE_MIN_PACE_MS', 'FIGMA_SCAN_STATE_MAX_PACE_MS', 'FIGMA_SCAN_STATE_NO_VERSION_BACKOFF_MS',
-      'FIGMA_FETCH_STATUS_VALUES'].map(constant),
+      'FIGMA_FETCH_STATUS_VALUES', 'FIGMA_TOO_LARGE_FAILURE_REASONS', 'FIGMA_BUSY_FAILURE_REASONS',
+      'FIGMA_SCOPE_FAILURE_STATUS_REASONS'].map(constant),
     source.slice(memoryAdapterStart, memoryAdapterEnd),
     ...[
       'getFigmaScanStateStore', 'getFigmaScopeKey', 'normalizeFigmaChangeTokenForState', 'figmaChangeTokensMatch',
       'normalizeFigmaScanStateRow', 'readFigmaScanStateRow', 'figmaReadPaceMs', 'figmaStoredScopeEntryFromRow',
-      'formatFigmaNextReadTime', 'createFigmaReadDecider', 'recordFigmaScanStateAfterRead',
+      'formatFigmaNextReadDelay', 'figmaRetryScopeEntry', 'createFigmaReadDecider', 'recordFigmaScanStateAfterRead',
       'clearFigmaAssetsCompleteForFileKeys', 'figmaScopeRank', 'normalizeFigmaFetchStatus',
-      'normalizeFigmaFetchFailureReason', 'getFigmaTrackedFileScanStatus',
+      'normalizeFigmaFetchFailureReason', 'getFigmaTrackedFileScanStatus', 'figmaDeferredScopeEntry',
+      'getFigmaFailureCategory',
     ].map(name => extractTopLevelFunction(source, name)),
     'globalThis.rules = { createFigmaReadDecider, recordFigmaScanStateAfterRead, clearFigmaAssetsCompleteForFileKeys, '
-      + 'getFigmaScanStateStore, figmaChangeTokensMatch, getFigmaTrackedFileScanStatus, getFigmaScopeKey };',
+      + 'getFigmaScanStateStore, figmaChangeTokensMatch, getFigmaTrackedFileScanStatus, getFigmaScopeKey, getFigmaFailureCategory };',
   ].join('\n');
   const context = {
     store: undefined,
@@ -398,4 +401,135 @@ test('CrateSqliteStore keeps figma_scan_state rows by project, file and scope, a
   assert.throws(() => sqlite.putFigmaScanState({ projectId: 'P1' }), /needs a project/);
   const stored = fs.readFileSync(path.join(userData, 'crate-state.sqlite')).toString('latin1');
   assert.equal(stored.includes('token'), false);
+});
+
+// ---------- correction round 1 (Neon B2, B3, N4; N1, N2) ----------
+
+test('a low seat never reads on a timer even before the first read (no stored row)', () => {
+  const rules = loadMainStateRules();
+  for (const trigger of ['timer', 'initial']) {
+    const decision = rules.createFigmaReadDecider({ projectId: 'P9', scanTrackedFiles: TRACKED, trigger, rateLimitType: 'low', now: T0 })
+      .decide({ fileKey: 'KEY1', primaryKey: 'KEY1', changeToken: TOKEN });
+    assert.equal(decision.reason, 'low-seat', trigger);
+    assert.equal(decision.scopeEntry.fileFetchStatus, 'not-attempted');
+    assert.equal(decision.scopeEntry.readDeferredReason, 'low-seat');
+    assert.equal(rules.getFigmaTrackedFileScanStatus(decision.scopeEntry), 'waiting');
+  }
+  assert.equal(rules.createFigmaReadDecider({ projectId: 'P9', scanTrackedFiles: TRACKED, trigger: 'manual', rateLimitType: 'low', now: T0 })
+    .decide({ fileKey: 'KEY1', primaryKey: 'KEY1', changeToken: TOKEN }), null);
+});
+
+test('while the resolved candidate waits, a fallback candidate is never read and never overwrites the row', () => {
+  const rules = loadMainStateRules();
+  const tracked = [
+    { key: 'KEY1', primaryKey: 'KEY1', scopeMode: 'current-page', requestedPageId: '1:1' },
+    { key: 'ALT2', primaryKey: 'KEY1', scopeMode: 'current-page', requestedPageId: '1:1' },
+  ];
+  const first = rules.createFigmaReadDecider({ projectId: 'P1', scanTrackedFiles: tracked, trigger: 'manual', now: T0 });
+  first.decide({ fileKey: 'ALT2', primaryKey: 'KEY1', changeToken: TOKEN });
+  rules.recordFigmaScanStateAfterRead({
+    projectId: 'P1', decisions: first.decisions, ingestionComplete: true, now: T0,
+    scopeEntries: [{ fileKey: 'ALT2', primaryKey: 'KEY1', readDecision: 'read', changeToken: TOKEN,
+      scopeMode: 'current-page', lockStatus: 'locked', lockedPageId: '1:1', fileFetchStatus: 'success', assetFetchStatus: 'success' }],
+  });
+  const changed = { ...TOKEN, version: '99' };
+  for (const [trigger, rateLimitType, reason] of [['timer', null, 'paced'], ['timer', 'low', 'low-seat']]) {
+    const decider = rules.createFigmaReadDecider({ projectId: 'P1', scanTrackedFiles: tracked, trigger, rateLimitType, now: T0 + 1000 });
+    const allChangeTokens = { KEY1: TOKEN, ALT2: changed };
+    const primary = decider.decide({ fileKey: 'KEY1', primaryKey: 'KEY1', changeToken: TOKEN, allChangeTokens });
+    assert.equal(JSON.stringify(primary), `{"omit":true,"reason":"${reason}"}`);
+    assert.equal(decider.decide({ fileKey: 'ALT2', primaryKey: 'KEY1', changeToken: changed, allChangeTokens }).reason, reason);
+  }
+  const row = rules.getFigmaScanStateStore().getFigmaScanState('P1', 'KEY1', rules.getFigmaScopeKey(tracked[0]));
+  assert.equal(row.resolvedKey, 'ALT2');
+  assert.equal(row.documentComplete, true);
+});
+
+test('a waiting file drops an empty-page note and an expired rate limit, and reads as "changed"', () => {
+  const rules = loadMainStateRules();
+  const decider = rules.createFigmaReadDecider({ projectId: 'P1', scanTrackedFiles: TRACKED, trigger: 'manual', now: T0 });
+  decider.decide({ fileKey: 'KEY1', primaryKey: 'KEY1', changeToken: TOKEN });
+  rules.recordFigmaScanStateAfterRead({
+    projectId: 'P1', decisions: decider.decisions, ingestionComplete: true, now: T0,
+    scopeEntries: [{ fileKey: 'KEY1', primaryKey: 'KEY1', readDecision: 'read', changeToken: TOKEN, scopeMode: 'current-page',
+      lockStatus: 'locked', lockedPageId: '1:1', statusReason: 'figma-current-page-zero-image-refs',
+      warning: 'Current Page Only resolved the page, but Crate found no exportable image assets on that page.',
+      fileFetchStatus: 'success', assetFetchStatus: 'success' }],
+  });
+  const paced = rules.createFigmaReadDecider({ projectId: 'P1', scanTrackedFiles: TRACKED, trigger: 'timer', now: T0 + 1000 })
+    .decide({ fileKey: 'KEY1', primaryKey: 'KEY1', changeToken: { ...TOKEN, version: '43' } });
+  assert.equal(paced.scopeEntry.statusReason, null);
+  assert.equal(rules.getFigmaFailureCategory(paced.scopeEntry), 'figma-changed');
+  assert.equal(paced.scopeEntry.lockStatus, 'locked');
+});
+
+test('a 401 on any request reads as a rejected token, and team discovery keeps the change token', async () => {
+  const { parser } = loadParserWithFetch(endpoint => {
+    if (endpoint === '/files/KEY1/meta') return jsonResponse({}, 500);
+    if (endpoint === '/files/KEY1') return jsonResponse({}, 401);
+    return jsonResponse({}, 404);
+  });
+  const result = await quietly(() => parser.extractAssetsFromFileKey('KEY1', null));
+  assert.equal(result.scope.fileFetchFailureReason, 'invalid-token');
+
+  const team = loadParserWithFetch(endpoint => {
+    if (endpoint === '/teams/T1') return jsonResponse({}, 401);
+    return jsonResponse({}, 404);
+  });
+  const teamResult = await quietly(() => team.parser.autoTrackScan({ teamIds: ['T1', 'T2'], fileKeys: [] }));
+  assert.deepEqual(team.requests, ['/teams/T1']);
+  assert.deepEqual(teamResult.errors, [{ type: 'auth', message: 'Figma token invalid or not set' }]);
+
+  const both = loadParserWithFetch(endpoint => {
+    if (endpoint === '/teams/T1') return jsonResponse({ name: 'Team' });
+    if (endpoint === '/teams/T1/projects') return jsonResponse({ projects: [{ id: 'PR1', name: 'P' }] });
+    if (endpoint === '/projects/PR1/files') return jsonResponse({ files: [{ key: 'KEY1', name: 'F', last_modified: new Date().toISOString() }] });
+    if (endpoint === '/files/KEY1/meta') return jsonResponse(META);
+    return jsonResponse({}, 500);
+  });
+  const seen = [];
+  await quietly(() => both.parser.autoTrackScan({
+    teamIds: ['T1'], fileKeys: ['KEY1'], scopeEntries: SCOPE,
+    decideFileRead: info => { seen.push(info.changeToken); return { omit: true }; },
+  }));
+  assert.deepEqual(seen[0], { source: 'meta', version: '42', touchedAt: '2026-12-01T10:00:00Z' });
+});
+
+// ---------- correction round 1 (Fable B1, B3, N1) ----------
+
+test('an unchanged but unfinished file waits with its honest status, and a stored 429 is never replayed', () => {
+  const rules = loadMainStateRules();
+  completeRead(rules, { assetFetchStatus: 'failed' });
+  const retry = rules.createFigmaReadDecider({ projectId: 'P1', scanTrackedFiles: TRACKED, trigger: 'timer', now: T0 + 1000 })
+    .decide({ fileKey: 'KEY1', primaryKey: 'KEY1', changeToken: { ...TOKEN } });
+  assert.equal(retry.reason, 'retry-paced');
+  assert.equal(retry.scopeEntry.readDeferredReason ?? null, null);
+  assert.equal(rules.getFigmaTrackedFileScanStatus(retry.scopeEntry), 'incomplete');
+  const noToken = rules.createFigmaReadDecider({ projectId: 'P1', scanTrackedFiles: TRACKED, trigger: 'timer', now: T0 + 1000 })
+    .decide({ fileKey: 'KEY1', primaryKey: 'KEY1', changeToken: null });
+  assert.equal(noToken.reason, 'retry-paced', 'no token is no evidence of a change');
+
+  const limited = loadMainStateRules();
+  const decider = limited.createFigmaReadDecider({ projectId: 'P1', scanTrackedFiles: TRACKED, trigger: 'manual', now: T0 });
+  decider.decide({ fileKey: 'KEY1', primaryKey: 'KEY1', changeToken: TOKEN });
+  limited.recordFigmaScanStateAfterRead({
+    projectId: 'P1', decisions: decider.decisions, ingestionComplete: false, now: T0,
+    scopeEntries: [{ fileKey: 'KEY1', primaryKey: 'KEY1', readDecision: 'read', changeToken: TOKEN, scopeMode: 'current-page',
+      lockStatus: 'unresolved', fileFetchStatus: 'failed', fileFetchFailureReason: 'rate-limited', assetFetchStatus: 'not-attempted' }],
+  });
+  for (const rateLimitType of [null, 'low']) {
+    const entry = limited.createFigmaReadDecider({ projectId: 'P1', scanTrackedFiles: TRACKED, trigger: 'timer', rateLimitType, now: T0 + 1000 })
+      .decide({ fileKey: 'KEY1', primaryKey: 'KEY1', changeToken: TOKEN }).scopeEntry;
+    assert.notEqual(entry.fileFetchFailureReason, 'rate-limited', String(rateLimitType));
+    assert.notEqual(limited.getFigmaFailureCategory(entry), 'rate-limited', String(rateLimitType));
+  }
+});
+
+test('the wait note gives a delay, never a clock time the log redaction would hide', () => {
+  const rules = loadMainStateRules();
+  completeRead(rules, { durationMs: 30_000 });
+  const paced = rules.createFigmaReadDecider({ projectId: 'P1', scanTrackedFiles: TRACKED, trigger: 'timer', now: T0 + 1000 })
+    .decide({ fileKey: 'KEY1', primaryKey: 'KEY1', changeToken: { ...TOKEN, version: '43' } });
+  assert.equal(paced.scopeEntry.warning, 'Figma file changed. Crate reads it again within 3 min.');
+  assert.equal(/\d:\d/.test(paced.scopeEntry.warning), false);
 });

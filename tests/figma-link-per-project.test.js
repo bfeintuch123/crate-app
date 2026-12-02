@@ -5163,7 +5163,9 @@ test('an unchanged, completely read Figma file is polled with /meta only: no Tie
       return figmaApiResponse(200, { file: { name: 'Brand Cloud', version: '7', last_touched_at: lastTouchedAt } });
     }
     if (endpoint === '/v1/files/FIG22') {
+      // The document's own version differs from /meta's: only /meta's is compared.
       return figmaApiResponse(200, {
+        version: '99',
         document: { id: '0:0', type: 'DOCUMENT', children: [{ id: '1:1', type: 'CANVAS', name: 'Page One', children: [] }] },
       });
     }
@@ -5287,4 +5289,187 @@ test('an expired Entire File rate limit is not kept as a failure after a restart
   assert.equal(fresh.figmaSession.trackedFiles[0].lockStatus, 'entire-file');
   assert.equal(fresh.figmaSession.trackedFiles[0].failureCategory ?? null, null);
   assert.deepEqual(fresh.figmaSession.warnings, []);
+});
+
+// ---------- PR-2 correction round 1 (Neon B1, B2, N5) ----------
+
+const EMPTY_PAGE_DOCUMENT = {
+  version: '7',
+  document: { id: '0:0', type: 'DOCUMENT', children: [{ id: '1:1', type: 'CANVAS', name: 'Page One', children: [] }] },
+};
+
+function recordingFetch(apiRequests, handler) {
+  return async (rawUrl) => {
+    const url = new URL(rawUrl);
+    const endpoint = `${url.pathname}${url.search}`;
+    apiRequests.push(endpoint);
+    return handler(endpoint);
+  };
+}
+
+async function waitForRequest(apiRequests, endpoint) {
+  for (let attempt = 0; attempt < 200 && !apiRequests.includes(endpoint); attempt++) {
+    await new Promise(resolve => originalSetTimeout(resolve, 10));
+  }
+  return apiRequests.includes(endpoint);
+}
+
+test('a scan still running when Figma is disconnected writes no Figma state afterwards', async () => {
+  const project = await createConnectedFigmaProject('Figma Disconnect Race');
+  const apiRequests = [];
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  useRealFigmaAutoTrackScan = true;
+  fetchHandler = recordingFetch(apiRequests, async (endpoint) => {
+    if (endpoint === '/v1/files/FIG22/meta') return figmaApiResponse(404, {});
+    if (endpoint === '/v1/files/FIG22?depth=1') {
+      await gate;
+      return figmaApiResponse(200, { name: 'Brand Cloud', version: '7', lastModified: '2026-12-01T10:00:00Z' });
+    }
+    if (endpoint === '/v1/files/FIG22') return figmaApiResponse(200, EMPTY_PAGE_DOCUMENT);
+    throw new Error(`Unexpected Figma API request: ${endpoint}`);
+  });
+  const pending = callIpc('figma:scan-project', project.id);
+  assert.equal(await waitForRequest(apiRequests, '/v1/files/FIG22?depth=1'), true);
+  await callIpc('figma:disconnect');
+  release();
+  await pending;
+  assert.equal(fakeStoreInstance.get('figmaRequestState') ?? null, null, 'no /meta memo written after disconnect');
+  const fresh = (await callIpc('projects:get-all')).find(item => item.id === project.id);
+  assert.equal(fresh.figmaSession.trackedFiles[0].statusReason, 'figma-connection-invalid');
+  assert.notEqual(fresh.figmaSession.trackedFiles[0].fileFetchStatus, 'success');
+});
+
+test('disconnecting and connecting a token purges stored scan state, so the file is read again', async () => {
+  const project = await createConnectedFigmaProject('Figma Reconnect Purge');
+  const apiRequests = [];
+  useRealFigmaAutoTrackScan = true;
+  fetchHandler = recordingFetch(apiRequests, async (endpoint) => {
+    if (endpoint === '/v1/files/FIG22/meta') {
+      return figmaApiResponse(200, { file: { name: 'Brand Cloud', version: '7', last_touched_at: '2026-12-01T10:00:00Z' } });
+    }
+    if (endpoint === '/v1/files/FIG22') return figmaApiResponse(200, EMPTY_PAGE_DOCUMENT);
+    throw new Error(`Unexpected Figma API request: ${endpoint}`);
+  });
+  assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+  apiRequests.length = 0;
+  await fireFigmaPollTimerAndSettle(apiRequests);
+  assert.deepEqual(apiRequests, ['/v1/files/FIG22/meta'], 'stored state skips the read');
+
+  await callIpc('figma:disconnect');
+  apiRequests.length = 0;
+  const connected = await callIpc('figma:connect', 'figd_synthetic_test_token');
+  assert.equal(connected.success, true);
+  assert.equal(await waitForRequest(apiRequests, '/v1/files/FIG22'), true, 'the new token reads the file again');
+});
+
+test('changing the scope purges stored scan state and reads at once', async () => {
+  const project = await createConnectedFigmaProject('Figma Scope Purge');
+  const apiRequests = [];
+  useRealFigmaAutoTrackScan = true;
+  fetchHandler = recordingFetch(apiRequests, async (endpoint) => {
+    if (endpoint === '/v1/files/FIG22/meta') {
+      return figmaApiResponse(200, { file: { name: 'Brand Cloud', version: '7', last_touched_at: '2026-12-01T10:00:00Z' } });
+    }
+    if (endpoint === '/v1/files/FIG22') return figmaApiResponse(200, EMPTY_PAGE_DOCUMENT);
+    throw new Error(`Unexpected Figma API request: ${endpoint}`);
+  });
+  assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+  apiRequests.length = 0;
+  const changed = await callIpc('projects:set-figma-link', project.id, { action: 'preserve', scopeMode: 'entire-file' });
+  assert.equal(changed.success, true);
+  assert.equal(await waitForRequest(apiRequests, '/v1/files/FIG22'), true);
+});
+
+test('on a low seat a timer poll never reads the document, even before the first read', async () => {
+  const project = await createConnectedFigmaProject('Figma Low Seat Timer');
+  fakeStoreInstance.set('figmaRequestState', { rateLimitType: 'low', noMetaAt: null, noMetaCheckedAt: null });
+  const apiRequests = [];
+  useRealFigmaAutoTrackScan = true;
+  fetchHandler = recordingFetch(apiRequests, async (endpoint) => {
+    if (endpoint === '/v1/files/FIG22/meta') {
+      return figmaApiResponse(200, { file: { name: 'Brand Cloud', version: '7', last_touched_at: '2026-12-01T10:00:00Z' } });
+    }
+    if (endpoint === '/v1/files/FIG22') return figmaApiResponse(200, EMPTY_PAGE_DOCUMENT);
+    throw new Error(`Unexpected Figma API request: ${endpoint}`);
+  });
+  try {
+    await fireFigmaPollTimerAndSettle(apiRequests);
+    assert.deepEqual(apiRequests, ['/v1/files/FIG22/meta']);
+    const workspace = await callIpc('projects:get-asset-workspace', project.id);
+    assert.equal(workspace.trackedFigmaFiles[0].figmaScanStatus, 'waiting');
+    apiRequests.length = 0;
+    assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+    assert.equal(apiRequests.includes('/v1/files/FIG22'), true, 'Scan Now still reads on a low seat');
+  } finally {
+    fakeStoreInstance.delete('figmaRequestState');
+  }
+});
+
+// ---------- PR-2 correction round 1 (Fable B1, B2) ----------
+
+function metaAndDocument(apiRequests, overrides = {}) {
+  return recordingFetch(apiRequests, async (endpoint) => {
+    if (overrides[endpoint]) return overrides[endpoint]();
+    if (endpoint === '/v1/files/FIG22/meta') {
+      return figmaApiResponse(200, { file: { name: 'Brand Cloud', version: '7', last_touched_at: '2026-12-01T10:00:00Z' } });
+    }
+    if (endpoint === '/v1/files/FIG22') return figmaApiResponse(200, EMPTY_PAGE_DOCUMENT);
+    throw new Error(`Unexpected Figma API request: ${endpoint}`);
+  });
+}
+
+test('stored scan state survives the launch-time account check, and a real sign-out purges it', async () => {
+  const project = await createConnectedFigmaProject('Figma Account Purge');
+  const apiRequests = [];
+  useRealFigmaAutoTrackScan = true;
+  fetchHandler = metaAndDocument(apiRequests);
+  assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+
+  // Launch: restore publishes "checking" for the same account, then signs in.
+  testAccountSession.publish('checking', '', { id: 'test-account' });
+  restoreTestAccount();
+  await new Promise(resolve => originalSetTimeout(resolve, 30));
+  apiRequests.length = 0;
+  assert.equal((await callIpc('projects:start-watching', project.id)) !== null, true);
+  await new Promise(resolve => originalSetTimeout(resolve, 60));
+  if (apiRequests.length === 0) await fireFigmaPollTimerAndSettle(apiRequests);
+  assert.equal(apiRequests.includes('/v1/files/FIG22'), false, 'the same account keeps its stored state');
+
+  // A real sign-out purges; the next read downloads the document again
+  // (signing back in resumes watching, which reads at once).
+  apiRequests.length = 0;
+  testAccountSession.publish('signed_out', 'Signed out of Crate.', null);
+  restoreTestAccount();
+  if (!(await waitForRequest(apiRequests, '/v1/files/FIG22'))) {
+    await callIpc('projects:start-watching', project.id);
+    await waitForRequest(apiRequests, '/v1/files/FIG22');
+  }
+  assert.equal(apiRequests.includes('/v1/files/FIG22'), true);
+});
+
+test('after a 429 on the document, a later poll does not start a new cooldown from the stored result', async () => {
+  const project = await createConnectedFigmaProject('Figma No Replayed Rate Limit');
+  const apiRequests = [];
+  let limitDocument = true;
+  useRealFigmaAutoTrackScan = true;
+  fetchHandler = metaAndDocument(apiRequests, {
+    '/v1/files/FIG22': () => (limitDocument
+      ? figmaApiResponse(429, {}, { 'retry-after': '1' })
+      : figmaApiResponse(200, EMPTY_PAGE_DOCUMENT)),
+  });
+  const limited = await callIpc('figma:scan-project', project.id);
+  assert.equal(limited.rateLimited, true);
+  await new Promise(resolve => originalSetTimeout(resolve, 1200));
+  limitDocument = false;
+  rendererMessages.length = 0;
+  apiRequests.length = 0;
+  await fireFigmaPollTimerAndSettle(apiRequests);
+  const complete = rendererMessages.filter(message => message.channel === 'figma:scan-complete').pop();
+  assert.ok(complete, 'the timer poll completed');
+  assert.notEqual(complete.data.rateLimited, true, 'no cooldown without a new 429');
+  apiRequests.length = 0;
+  const now = await callIpc('figma:scan-project', project.id);
+  assert.equal(now.success, true, 'Scan Now is not refused');
+  assert.equal(apiRequests.includes('/v1/files/FIG22'), true);
 });

@@ -256,6 +256,20 @@ function initializeAccountSession() {
     openExternal: url => shell.openExternal(url),
   });
   accountSession.on('change', snapshot => {
+    // Stored Figma scan state belongs to the signed-in account.  It is purged
+    // on a real sign-out, an expired sign-in, or a switch between two known
+    // accounts; never by the launch-time "checking" pass of the same account.
+    const previousAccountId = typeof accountWorkspaceId === 'string' && accountWorkspaceId ? accountWorkspaceId : null;
+    const nextAccountId = typeof snapshot.identity?.id === 'string' && snapshot.identity.id ? snapshot.identity.id : null;
+    if (
+      snapshot.state === 'signed_out' ||
+      snapshot.state === 'expired' ||
+      (previousAccountId && nextAccountId && previousAccountId !== nextAccountId)
+    ) {
+      advanceFigmaConnectionGeneration();
+      purgeAllFigmaScanState();
+      clearFigmaRequestState();
+    }
     const allowed = snapshot.canUseWorkspace;
     const identityChanged = accountWorkspaceId !== snapshot.identity?.id;
     const generationChanged = accountWorkspaceGeneration !== accountSession.generation;
@@ -265,9 +279,6 @@ function initializeAccountSession() {
       if (!allowed || identityChanged) {
         clearFileVisualProjectCache();
         try { store?.clearStatCache?.(); } catch (_) {}
-        // Stored Figma scan state belongs to the signed-in account.
-        purgeAllFigmaScanState();
-        clearFigmaRequestState();
       }
     }
     // An identity change while access had already lapsed (a sign-out, then a
@@ -3139,6 +3150,11 @@ function getFigmaFailureCategory(scope = {}) {
     statusReason === 'figma-current-page-rate-limited' ||
     fileFetchFailureReason === 'rate-limited'
   ) return 'rate-limited';
+  // A changed file waiting for its paced read, or for Scan Now on a low seat,
+  // says so; an older empty-page note no longer applies.
+  if ((scope.readDeferredReason === 'paced' || scope.readDeferredReason === 'low-seat') && scope.fileFetchStatus !== 'failed') {
+    return 'figma-changed';
+  }
   if (statusReason === 'figma-current-page-zero-image-refs') return 'informational';
   if (FIGMA_SCOPE_FAILURE_STATUS_REASONS.has(statusReason)) return 'scope';
   if (
@@ -3148,8 +3164,6 @@ function getFigmaFailureCategory(scope = {}) {
   if (FIGMA_TOO_LARGE_FAILURE_REASONS.has(fileFetchFailureReason)) return 'too-large';
   if (FIGMA_BUSY_FAILURE_REASONS.has(fileFetchFailureReason)) return 'figma-busy';
   if (statusReason === 'figma-current-page-file-fetch-failed' || fileFetchFailureReason) return 'unknown';
-  // A changed file waiting for its paced read, or for Scan Now on a low seat.
-  if (scope.readDeferredReason === 'paced' || scope.readDeferredReason === 'low-seat') return 'figma-changed';
   // The file was read but its images were not all returned.  This is never
   // silent: it is categorized like the file-level reason it came from.
   if (scope.fileFetchStatus === 'success' && scope.assetFetchStatus === 'failed') {
@@ -3186,6 +3200,17 @@ const FIGMA_SCAN_STATE_MAX_PACE_MS = 15 * 60 * 1000;
 const FIGMA_SCAN_STATE_NO_VERSION_BACKOFF_MS = 5 * 60 * 1000;
 const FIGMA_NO_META_RECHECK_MS = 2 * 60 * 1000;
 const FIGMA_REQUEST_STATE_KEY = 'figmaRequestState';
+// Bumped by connect, disconnect and sign-out or account switch.  A scan that
+// started under an older generation writes nothing (in memory, never stored).
+let figmaConnectionGeneration = 0;
+// Per project, when a depth=1 version check last ran for a token without /meta.
+const figmaNoMetaCheckedAt = new Map();
+
+function advanceFigmaConnectionGeneration() {
+  figmaConnectionGeneration += 1;
+  figmaNoMetaCheckedAt.clear();
+  return figmaConnectionGeneration;
+}
 const figmaScanStateMemoryRows = new Map();
 const figmaScanStateMemoryAdapter = {
   getFigmaScanState(projectId, primaryKey, scopeKey) {
@@ -3372,12 +3397,60 @@ function figmaStoredScopeEntryFromRow(row, overrides = {}) {
   };
 }
 
-function formatFigmaNextReadTime(timestamp) {
-  try {
-    return new Date(timestamp).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
-  } catch (_) {
-    return 'soon';
+// The scope entry for a file whose read waits (pacing or a low seat).  It
+// keeps the page lock, is never complete, and drops stale results that the
+// change made meaningless (an empty-page note or an expired rate limit).
+// The stored result shown while an UNCHANGED, unfinished file waits for its
+// paced retry: PR-1's honest status, never "changed", and never a replayed
+// rate limit (only a live 429 starts a cooldown).
+function figmaRetryScopeEntry(row) {
+  const entry = figmaStoredScopeEntryFromRow(row);
+  if (entry.fileFetchFailureReason === 'rate-limited') {
+    entry.fileFetchStatus = 'not-attempted';
+    entry.fileFetchFailureReason = null;
+    entry.statusReason = null;
+    entry.warning = null;
   }
+  if (entry.assetFetchFailureReason === 'rate-limited') {
+    entry.assetFetchStatus = 'not-attempted';
+    entry.assetFetchFailureReason = null;
+    entry.warning = null;
+  }
+  return entry;
+}
+
+function figmaDeferredScopeEntry(tracked, row, overrides) {
+  const base = row
+    ? figmaStoredScopeEntryFromRow(row)
+    : {
+      scopeMode: tracked && tracked.scopeMode === FIGMA_SCOPE_ENTIRE_FILE ? FIGMA_SCOPE_ENTIRE_FILE : FIGMA_SCOPE_CURRENT_PAGE,
+      lockStatus: tracked && tracked.scopeMode === FIGMA_SCOPE_ENTIRE_FILE ? 'entire-file' : 'pending',
+      lockedPageId: null,
+      lockedPageName: null,
+      statusReason: null,
+      warning: null,
+      fileFetchStatus: 'not-attempted',
+      fileFetchFailureReason: null,
+      assetFetchStatus: 'not-attempted',
+      assetFetchFailureReason: null,
+      retryAfterMs: null,
+    };
+  const keepFailure = base.fileFetchStatus === 'failed' && base.fileFetchFailureReason !== 'rate-limited';
+  return {
+    ...base,
+    statusReason: keepFailure ? base.statusReason : null,
+    fileFetchStatus: keepFailure ? 'failed' : (base.fileFetchStatus === 'success' ? 'success' : 'not-attempted'),
+    fileFetchFailureReason: keepFailure ? base.fileFetchFailureReason : null,
+    assetFetchStatus: base.assetFetchStatus === 'success' ? 'not-attempted' : (base.assetFetchStatus || 'not-attempted'),
+    ...overrides,
+  };
+}
+
+// "within N min": a clock time such as 4:42 would be redacted as a node id
+// by the shared log redaction that every stored warning passes through.
+function formatFigmaNextReadDelay(nextReadAt, now) {
+  const minutes = Math.max(1, Math.ceil((nextReadAt - now) / 60000));
+  return `within ${minutes} min`;
 }
 
 // Builds the per-scan decision used by the parser.  Returns null to read the
@@ -3389,6 +3462,63 @@ function createFigmaReadDecider({ projectId, scanTrackedFiles, trigger, rateLimi
     const primaryKey = typeof entry.primaryKey === 'string' ? entry.primaryKey : entry.key;
     if (primaryKey && !trackedByPrimaryKey.has(primaryKey)) trackedByPrimaryKey.set(primaryKey, entry);
   }
+  // What to do for a tracked file whose resolved candidate has this token.
+  // Returns null (read) or { reason, scopeEntry } (skip or defer).
+  const decideResolved = (tracked, row, resolvedToken) => {
+    // Changed only when a token from the same source says so; with no token
+    // there is no evidence of a change.
+    const changed = !!(row && normalizeFigmaChangeTokenForState(resolvedToken) &&
+      !figmaChangeTokensMatch(row.changeToken, resolvedToken));
+    // A View/Collab ("low") seat never spends Tier 1 reads on a timer, even
+    // before the first read.  Scan Now and pre-package still read.
+    if (rateLimitType === 'low' && (trigger === 'timer' || trigger === 'initial')) {
+      if (row && row.documentComplete && row.assetsComplete && figmaChangeTokensMatch(row.changeToken, resolvedToken)) {
+        return { reason: 'unchanged', scopeEntry: figmaStoredScopeEntryFromRow(row) };
+      }
+      if (row && !changed) return { reason: 'retry-paced', scopeEntry: figmaRetryScopeEntry(row) };
+      return {
+        reason: 'low-seat',
+        scopeEntry: figmaDeferredScopeEntry(tracked, row, {
+          readDeferredReason: 'low-seat',
+          readDeferredUntil: null,
+          warning: row
+            ? 'Figma file updated. Use Scan Now in Settings to read it; your Figma seat allows only a few full reads.'
+            : 'Use Scan Now in Settings to read this Figma file; your Figma seat allows only a few full reads.',
+        }),
+      };
+    }
+    if (!row) return null;
+    const complete = row.documentComplete && row.assetsComplete;
+    if (complete && figmaChangeTokensMatch(row.changeToken, resolvedToken)) {
+      return { reason: 'unchanged', scopeEntry: figmaStoredScopeEntryFromRow(row) };
+    }
+    if (!normalizeFigmaChangeTokenForState(resolvedToken) && complete &&
+        Number.isSafeInteger(row.lastReadEndedAt) && now - row.lastReadEndedAt < FIGMA_SCAN_STATE_NO_VERSION_BACKOFF_MS) {
+      return { reason: 'no-version-backoff', scopeEntry: figmaStoredScopeEntryFromRow(row) };
+    }
+    // Pacing: a changed or unfinished file is not read again sooner than
+    // max(60 s, 5 x the last read), capped at 15 min.
+    if (Number.isSafeInteger(row.lastReadEndedAt)) {
+      const nextReadAt = row.lastReadEndedAt + figmaReadPaceMs(row);
+      if (now < nextReadAt && !changed) {
+        // Same version, not finished: wait, showing the honest stored result.
+        return { reason: 'retry-paced', scopeEntry: figmaRetryScopeEntry(row) };
+      }
+      if (now < nextReadAt) {
+        return {
+          reason: 'paced',
+          scopeEntry: figmaDeferredScopeEntry(tracked, row, {
+            readDeferredReason: 'paced',
+            readDeferredUntil: nextReadAt,
+            warning: row.fileFetchStatus === 'failed' && row.fileFetchFailureReason !== 'rate-limited' && row.warning
+              ? row.warning
+              : `Figma file changed. Crate reads it again ${formatFigmaNextReadDelay(nextReadAt, now)}.`,
+          }),
+        };
+      }
+    }
+    return null;
+  };
   const decide = ({ fileKey, primaryKey, changeToken, allChangeTokens = {} }) => {
     const tracked = primaryKey ? trackedByPrimaryKey.get(primaryKey) : null;
     if (!tracked) return null;
@@ -3400,58 +3530,18 @@ function createFigmaReadDecider({ projectId, scanTrackedFiles, trigger, rateLimi
       rowUpdatedAt: row ? row.updatedAt : null,
       changeToken: normalizeFigmaChangeTokenForState(changeToken),
     });
-    // Manual Scan Now and link changes always read.
-    if (trigger === 'manual' || trigger === 'link-change' || !row) return null;
+    // Manual Scan Now and link changes always read every candidate.
+    if (trigger === 'manual' || trigger === 'link-change') return null;
 
-    // Only the candidate key that resolved is compared; other candidates of
-    // the same tracked file are left out while it is skipped.
-    const resolvedKey = row.resolvedKey || primaryKey;
+    // The candidate key that resolved decides for the whole tracked file.
+    // Other candidates are left out whenever it is skipped or deferred, so a
+    // fallback key can never spend a read or overwrite its row.
+    const resolvedKey = (row && row.resolvedKey) || primaryKey;
     const resolvedToken = fileKey === resolvedKey ? changeToken : allChangeTokens[resolvedKey];
-    const complete = row.documentComplete && row.assetsComplete;
-    const unchanged = figmaChangeTokensMatch(row.changeToken, resolvedToken);
-    if (complete && unchanged) {
-      if (fileKey !== resolvedKey) return { omit: true, reason: 'unchanged' };
-      return { reason: 'unchanged', scopeEntry: figmaStoredScopeEntryFromRow(row) };
-    }
-    if (fileKey !== resolvedKey && Object.prototype.hasOwnProperty.call(allChangeTokens, resolvedKey)) {
-      // The resolved candidate decides for this tracked file.
-      return null;
-    }
-    if (!normalizeFigmaChangeTokenForState(resolvedToken) && complete &&
-        Number.isSafeInteger(row.lastReadEndedAt) && now - row.lastReadEndedAt < FIGMA_SCAN_STATE_NO_VERSION_BACKOFF_MS) {
-      return { reason: 'no-version-backoff', scopeEntry: figmaStoredScopeEntryFromRow(row) };
-    }
-    // A View/Collab ("low") seat never spends Tier 1 requests on a timer.
-    if (rateLimitType === 'low' && (trigger === 'timer' || trigger === 'initial')) {
-      return {
-        reason: 'low-seat',
-        scopeEntry: figmaStoredScopeEntryFromRow(row, {
-          assetFetchStatus: row.assetFetchStatus === 'success' ? 'not-attempted' : (row.assetFetchStatus || 'not-attempted'),
-          readDeferredReason: 'low-seat',
-          readDeferredUntil: null,
-          warning: 'Figma file updated. Use Scan Now in Settings to read it; your Figma seat allows only a few full reads.',
-        }),
-      };
-    }
-    // Pacing: a changed or unfinished file is not read again sooner than
-    // max(60 s, 5 x the last read), capped at 15 min.
-    if (Number.isSafeInteger(row.lastReadEndedAt)) {
-      const nextReadAt = row.lastReadEndedAt + figmaReadPaceMs(row);
-      if (now < nextReadAt) {
-        return {
-          reason: 'paced',
-          scopeEntry: figmaStoredScopeEntryFromRow(row, {
-            assetFetchStatus: row.assetFetchStatus === 'success' ? 'not-attempted' : (row.assetFetchStatus || 'not-attempted'),
-            readDeferredReason: 'paced',
-            readDeferredUntil: nextReadAt,
-            warning: row.fileFetchStatus === 'failed' && row.warning
-              ? row.warning
-              : `Figma file changed. Crate reads it again at ${formatFigmaNextReadTime(nextReadAt)}.`,
-          }),
-        };
-      }
-    }
-    return null;
+    const resolvedDecision = decideResolved(tracked, row, resolvedToken);
+    if (!resolvedDecision) return null;
+    if (fileKey !== resolvedKey) return { omit: true, reason: resolvedDecision.reason };
+    return resolvedDecision;
   };
   return { decide, decisions };
 }
@@ -15066,7 +15156,12 @@ async function pollFigmaForProjectCore(projectId, isInitialScan = false, activat
       fileKeys.filter(key => typeof key === 'string' && key.trim())
     ).size;
     const figmaScopeRevision = getFigmaScopeRevision(projectId);
-    const isFigmaScopeCurrent = () => getFigmaScopeRevision(projectId) === figmaScopeRevision;
+    const scanConnectionGeneration = figmaConnectionGeneration;
+    // A scan is current only for the same link, scope and Figma connection.
+    const isFigmaScopeCurrent = () => (
+      getFigmaScopeRevision(projectId) === figmaScopeRevision &&
+      figmaConnectionGeneration === scanConnectionGeneration
+    );
     const baselineScan = teamIds.length > 0 || fileKeys.length > 0
       ? beginFigmaAssetBaselineScan(projectId, scanStartedAt)
       : null;
@@ -15093,10 +15188,11 @@ async function pollFigmaForProjectCore(projectId, isInitialScan = false, activat
     // which a timer polls at most once every 2 minutes (never on a low seat).
     const requestState = getFigmaRequestState();
     const noMeta = requestState.noMetaAt !== null;
+    const lastNoMetaCheckAt = figmaNoMetaCheckedAt.get(projectId);
     if (
       noMeta && trigger === 'timer' &&
       (requestState.rateLimitType === 'low' ||
-        (requestState.noMetaCheckedAt !== null && scanStartedAt - requestState.noMetaCheckedAt < FIGMA_NO_META_RECHECK_MS))
+        (Number.isSafeInteger(lastNoMetaCheckAt) && scanStartedAt - lastNoMetaCheckAt < FIGMA_NO_META_RECHECK_MS))
     ) {
       return { skipped: true, reason: 'version-source-paced' };
     }
@@ -15117,19 +15213,9 @@ async function pollFigmaForProjectCore(projectId, isInitialScan = false, activat
       fileKeys,
       scopeEntries: scanTrackedFiles,
       decideFileRead: readDecider.decide,
-      noMeta
+      noMeta,
+      token
     });
-    const requestStatePatch = {};
-    if (scanResult.metaUnavailable === true) {
-      requestStatePatch.noMetaAt = requestState.noMetaAt || Date.now();
-      requestStatePatch.noMetaCheckedAt = Date.now();
-    } else if (noMeta) {
-      requestStatePatch.noMetaCheckedAt = Date.now();
-    }
-    if (scanResult.rateLimitType === 'low' || scanResult.rateLimitType === 'high') {
-      requestStatePatch.rateLimitType = scanResult.rateLimitType;
-    }
-    if (Object.keys(requestStatePatch).length > 0) updateFigmaRequestState(requestStatePatch);
     if (!isActiveWatchingProject(projectId, activationToken)) {
       return { skipped: true, reason: 'watch-session-superseded' };
     }
@@ -15140,6 +15226,14 @@ async function pollFigmaForProjectCore(projectId, isInitialScan = false, activat
     if (!isFigmaScopeCurrent()) {
       return { skipped: true, reason: 'figma-scope-superseded' };
     }
+    // Only a current scan may record what it learned about the token.
+    const requestStatePatch = {};
+    if (scanResult.metaUnavailable === true) requestStatePatch.noMetaAt = requestState.noMetaAt || Date.now();
+    if (scanResult.metaUnavailable === true || noMeta) figmaNoMetaCheckedAt.set(projectId, Date.now());
+    if (scanResult.rateLimitType === 'low' || scanResult.rateLimitType === 'high') {
+      requestStatePatch.rateLimitType = scanResult.rateLimitType;
+    }
+    if (Object.keys(requestStatePatch).length > 0) updateFigmaRequestState(requestStatePatch);
     const scopeStateResult = mergeFigmaScopeEntriesIntoSession(projectId, scanResult.scopeEntries || []);
     const activeProject = getProjects().find(p => p.id === projectId) || latestProject;
     let activeWarnings = (((activeProject || {}).figmaSession || {}).warnings) || [];
@@ -15191,7 +15285,7 @@ async function pollFigmaForProjectCore(projectId, isInitialScan = false, activat
 
     if (scanResult.assets.length === 0) {
       // Nothing to download: a read is complete unless rate limiting cut it short.
-      recordFigmaScanStateAfterRead({
+      if (isFigmaScopeCurrent()) recordFigmaScanStateAfterRead({
         projectId,
         scopeEntries: scanResult.scopeEntries,
         decisions: readDecider.decisions,
@@ -15271,7 +15365,7 @@ async function pollFigmaForProjectCore(projectId, isInitialScan = false, activat
       return { skipped: true, reason: 'figma-scope-superseded' };
     }
 
-    recordFigmaScanStateAfterRead({
+    if (isFigmaScopeCurrent()) recordFigmaScanStateAfterRead({
       projectId,
       scopeEntries: scanResult.scopeEntries,
       decisions: readDecider.decisions,
@@ -24829,6 +24923,10 @@ end if`;
           };
         }
 
+        // A 429 here also tells Crate the seat type (plan: from any 429).
+        if (figmaScanResult.rateLimitType === 'low' || figmaScanResult.rateLimitType === 'high') {
+          updateFigmaRequestState({ rateLimitType: figmaScanResult.rateLimitType });
+        }
         mergeFigmaScopeEntriesIntoSession(projectId, figmaScanResult.scopeEntries || []);
         const candidateDiagnostics = summarizeFigmaCandidateDiagnosticsForLog(figmaScanResult.candidateDiagnostics);
         const retryAfterMs = getFigmaScanRetryAfterMs(figmaScanResult);
@@ -30114,7 +30212,7 @@ registerTrustedIpcHandler('projects:delete-all', () => {
   figmaInProgress.clear();
   figmaManualScanInFlight.clear();
   figmaPackageTransferBlocks.clear();
-  purgeAllFigmaScanState();
+  figmaRescanAfterLinkChange.clear();
   figmaScopeRevisions.clear();
   pendingFigmaScopeUpdates.clear();
   figmaPollingRestartAfterScopeUpdate.clear();
@@ -30149,7 +30247,12 @@ registerTrustedIpcHandler('projects:delete-all', () => {
 
   clearFileVisualProjectCache();
   try { store?.clearStatCache?.(); } catch (_) {}
-  store.set('projects', []);
+  // Projects and their stored Figma scan state go together.
+  withFigmaScanStateTransaction(() => {
+    store.set('projects', []);
+    purgeAllFigmaScanState();
+  });
+  figmaNoMetaCheckedAt.clear();
   if (projectCacheIds !== null) {
     scheduleProjectCacheCleanup({
       projectIds: projectCacheIds,
@@ -30254,6 +30357,9 @@ registerTrustedIpcHandler('figma:status', async () => {
 
   return {
     connected: !!token,
+    // The token cannot read /meta (no file metadata scope): Crate checks for
+    // changes with a slower request.  Counts nothing private.
+    metaScopeMissing: !!token && getFigmaRequestState().noMetaAt !== null,
     autoTracking: !!token && trackingProjects.length > 0,
     activeProjectCount: trackingProjects.length,
     activePollerCount: getActiveFigmaPollerProjectCount(),
@@ -30282,7 +30388,10 @@ registerTrustedIpcHandler('figma:connect', async (event, token) => {
   }
 
   figmaRateLimitBackoffs.clear();
-  // A new token gets a fresh /meta and seat-type check.
+  // A new token gets a fresh /meta and seat-type check, and nothing read
+  // with the previous token is reused.
+  advanceFigmaConnectionGeneration();
+  purgeAllFigmaScanState();
   clearFigmaRequestState();
   // Start Figma polling for any currently watching projects
   const projects = getProjects();
@@ -30322,6 +30431,8 @@ registerTrustedIpcHandler('figma:disconnect', async () => {
   figmaManualScanInFlight.clear();
   figmaScanTimestamps.clear();
   figmaRateLimitBackoffs.clear();
+  figmaRescanAfterLinkChange.clear();
+  advanceFigmaConnectionGeneration();
   purgeAllFigmaScanState();
   clearFigmaRequestState();
 
