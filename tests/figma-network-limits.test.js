@@ -367,13 +367,20 @@ test('Figma API rejects oversized JSON without exposing endpoint or token', asyn
   );
 });
 
-test('autoTrackScan shares one API byte budget through verification, discovery, and extraction', async () => {
+test('autoTrackScan shares one API byte budget through discovery and extraction, without /me', async () => {
   const FigmaParser = loadFigmaParser(async () => response({ status: 500 }));
   const seenBudgets = [];
+  let verifyCalls = 0;
+  let tokenReads = 0;
 
   class BudgetProbeParser extends FigmaParser {
-    async verifyToken(apiBudget) {
-      seenBudgets.push(apiBudget);
+    async getStoredToken() {
+      tokenReads += 1;
+      return 'token';
+    }
+
+    async verifyToken() {
+      verifyCalls += 1;
       return { valid: true };
     }
 
@@ -410,7 +417,9 @@ test('autoTrackScan shares one API byte budget through verification, discovery, 
   assert.equal(result.files.length, 1);
   assert.equal(result.scopeEntries[0].primaryKey, 'PRIMARYKEY');
   assert.equal(result.scopeEntries[0].assetFetchStatus, 'success');
-  assert.equal(seenBudgets.length, 3);
+  assert.equal(seenBudgets.length, 2);
   assert.equal(seenBudgets.every(budget => budget === seenBudgets[0]), true);
+  assert.equal(verifyCalls, 0, 'a scan no longer calls /me');
+  assert.equal(tokenReads, 1, 'the token is read once per scan');
   assert.equal(seenBudgets[0].maxBytes, FIGMA_NETWORK_LIMITS.apiOperationBytes);
 });

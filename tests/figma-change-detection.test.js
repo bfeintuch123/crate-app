@@ -1,0 +1,401 @@
+'use strict';
+// PR-2 "Figma request hygiene and change detection": /meta as the version
+// source, no /me on scans, one token read per scan, stored scan state that
+// skips unchanged complete files, changed-file pacing and low-seat rules.
+
+const test = require('node:test');
+const assert = require('./bounded-assert');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const vm = require('node:vm');
+const Module = require('node:module');
+const { Readable } = require('node:stream');
+
+const { CrateSqliteStore } = require('../parsers/sqlite-store');
+
+function jsonResponse(payload, status = 200, headers = {}) {
+  const lower = Object.fromEntries(Object.entries(headers).map(([key, value]) => [key.toLowerCase(), String(value)]));
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: name => lower[String(name).toLowerCase()] ?? null },
+    body: Readable.from([Buffer.from(JSON.stringify(payload))]),
+  };
+}
+
+function loadParserWithFetch(responder) {
+  const parserPath = require.resolve('../parsers/figma');
+  const cached = require.cache[parserPath];
+  const originalLoad = Module._load;
+  const requests = [];
+  delete require.cache[parserPath];
+  Module._load = function(request, parent, isMain) {
+    if (request === 'node-fetch') {
+      return async rawUrl => {
+        const url = new URL(rawUrl);
+        const endpoint = `${url.pathname.replace(/^\/v1/, '')}${url.search}`;
+        requests.push(endpoint);
+        return responder(endpoint);
+      };
+    }
+    return originalLoad.call(this, request, parent, isMain);
+  };
+  let FigmaParser;
+  try {
+    FigmaParser = require('../parsers/figma').FigmaParser;
+  } finally {
+    Module._load = originalLoad;
+    delete require.cache[parserPath];
+    if (cached) require.cache[parserPath] = cached;
+  }
+  let tokenReads = 0;
+  const parser = new class extends FigmaParser {
+    async getStoredToken() { tokenReads += 1; return 'token'; }
+  }();
+  return { parser, requests, tokenReads: () => tokenReads };
+}
+
+async function quietly(fn) {
+  const saved = [console.log, console.warn, console.error];
+  console.log = console.warn = console.error = () => {};
+  try { return await fn(); } finally { [console.log, console.warn, console.error] = saved; }
+}
+
+const DOCUMENT = {
+  document: {
+    id: '0:0', type: 'DOCUMENT', children: [
+      { id: '1:1', type: 'CANVAS', name: 'Page One', children: [] },
+    ],
+  },
+};
+const META = { file: { name: 'Private Name', version: '42', last_touched_at: '2026-12-01T10:00:00Z' } };
+const SCOPE = [{ key: 'KEY1', primaryKey: 'KEY1', scopeMode: 'current-page', requestedPageId: '1:1' }];
+
+// ---------- parser ----------
+
+test('a scan reads /meta for the version, never /me or /metadata, and reads the token once', async () => {
+  const { parser, requests, tokenReads } = loadParserWithFetch(endpoint => {
+    if (endpoint === '/files/KEY1/meta') return jsonResponse(META);
+    if (endpoint === '/files/KEY1') return jsonResponse(DOCUMENT);
+    return jsonResponse({}, 404);
+  });
+  const result = await quietly(() => parser.autoTrackScan({ fileKeys: ['KEY1'], scopeEntries: SCOPE }));
+  assert.deepEqual(requests, ['/files/KEY1/meta', '/files/KEY1']);
+  assert.equal(tokenReads(), 1);
+  assert.deepEqual(result.scopeEntries[0].changeToken, { source: 'meta', version: '42', touchedAt: '2026-12-01T10:00:00Z' });
+  assert.equal(result.scopeEntries[0].readDecision, 'read');
+  assert.equal(Number.isSafeInteger(result.scopeEntries[0].readDurationMs), true);
+  assert.deepEqual(result.candidateDiagnostics.versionSourceCounts, { meta: 1 });
+  assert.deepEqual(result.candidateDiagnostics.readDecisionCounts, { read: 1 });
+});
+
+test('an unchanged file answered by main is not read: only /meta is requested', async () => {
+  const { parser, requests } = loadParserWithFetch(endpoint => (
+    endpoint === '/files/KEY1/meta' ? jsonResponse(META) : jsonResponse({}, 500)
+  ));
+  const seen = [];
+  const result = await quietly(() => parser.autoTrackScan({
+    fileKeys: ['KEY1'],
+    scopeEntries: SCOPE,
+    decideFileRead: info => {
+      seen.push(info);
+      return {
+        reason: 'unchanged',
+        scopeEntry: {
+          scopeMode: 'current-page', lockStatus: 'locked', lockedPageId: '1:1', lockedPageName: 'Page One',
+          statusReason: null, warning: null, fileFetchStatus: 'success', assetFetchStatus: 'success',
+        },
+      };
+    },
+  }));
+  assert.deepEqual(requests, ['/files/KEY1/meta'], 'no Tier 1 request for an unchanged file');
+  assert.equal(seen[0].fileKey, 'KEY1');
+  assert.equal(seen[0].primaryKey, 'KEY1');
+  assert.deepEqual(seen[0].changeToken, { source: 'meta', version: '42', touchedAt: '2026-12-01T10:00:00Z' });
+  assert.equal(result.files.length, 1, 'filesFound stays at least 1');
+  assert.equal(result.scopeEntries[0].lockStatus, 'locked');
+  assert.equal(result.scopeEntries[0].readDecision, 'unchanged');
+  assert.deepEqual(result.candidateDiagnostics.readDecisionCounts, { unchanged: 1 });
+});
+
+test('a 403 or 404 on /meta falls back to depth=1 once and marks /meta unavailable', async () => {
+  for (const status of [403, 404]) {
+    const { parser, requests } = loadParserWithFetch(endpoint => {
+      if (endpoint === '/files/KEY1/meta') return jsonResponse({ err: 'no' }, status);
+      if (endpoint === '/files/KEY1?depth=1') return jsonResponse({ name: 'N', version: '9', lastModified: '2026-12-01T09:00:00Z' });
+      if (endpoint === '/files/KEY1') return jsonResponse(DOCUMENT);
+      return jsonResponse({}, 500);
+    });
+    const result = await quietly(() => parser.autoTrackScan({ fileKeys: ['KEY1'], scopeEntries: SCOPE }));
+    assert.deepEqual(requests, ['/files/KEY1/meta', '/files/KEY1?depth=1', '/files/KEY1']);
+    assert.equal(result.metaUnavailable, true);
+    assert.deepEqual(result.scopeEntries[0].changeToken, { source: 'depth1', version: '9', touchedAt: '2026-12-01T09:00:00Z' });
+  }
+});
+
+test('a token known to lack /meta goes straight to depth=1', async () => {
+  const { parser, requests } = loadParserWithFetch(endpoint => {
+    if (endpoint === '/files/KEY1?depth=1') return jsonResponse({ name: 'N', version: '9', lastModified: '2026-12-01T09:00:00Z' });
+    if (endpoint === '/files/KEY1') return jsonResponse(DOCUMENT);
+    return jsonResponse({}, 500);
+  });
+  await quietly(() => parser.autoTrackScan({ fileKeys: ['KEY1'], scopeEntries: SCOPE, noMeta: true }));
+  assert.deepEqual(requests, ['/files/KEY1?depth=1', '/files/KEY1']);
+});
+
+test('a 401 on /meta stops the scan with the auth error and no Tier 1 request', async () => {
+  const { parser, requests } = loadParserWithFetch(() => jsonResponse({ err: 'bad token' }, 401));
+  const result = await quietly(() => parser.autoTrackScan({ fileKeys: ['KEY1', 'KEY2'], scopeEntries: SCOPE }));
+  assert.deepEqual(requests, ['/files/KEY1/meta']);
+  assert.deepEqual(result.errors, [{ type: 'auth', message: 'Figma token invalid or not set' }]);
+  assert.equal(result.files.length, 0);
+});
+
+test('a 429 on /meta never falls back and records the seat type', async () => {
+  const { parser, requests } = loadParserWithFetch(() => jsonResponse({}, 429, { 'retry-after': '60', 'x-figma-rate-limit-type': 'low' }));
+  const result = await quietly(() => parser.autoTrackScan({ fileKeys: ['KEY1'], scopeEntries: SCOPE }));
+  assert.deepEqual(requests, ['/files/KEY1/meta']);
+  assert.equal(result.rateLimited, true);
+  assert.equal(result.rateLimitType, 'low');
+});
+
+// ---------- main.js rules (pinned against the real source) ----------
+
+function extractTopLevelFunction(source, name) {
+  const start = source.indexOf(`\nfunction ${name}(`);
+  assert.ok(start >= 0, `main.js defines ${name}`);
+  let depth = 0;
+  let seenBody = false;
+  for (let index = source.indexOf(') {', start) + 2; index < source.length; index++) {
+    const char = source[index];
+    if (char === '{') { depth++; seenBody = true; }
+    if (char === '}') depth--;
+    if (seenBody && depth === 0) return source.slice(start + 1, index + 1);
+  }
+  throw new Error(`unterminated ${name}`);
+}
+
+function loadMainStateRules() {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+  const constant = name => {
+    const match = source.match(new RegExp(`\\nconst ${name} = [\\s\\S]*?;\\n`));
+    assert.ok(match, `main.js defines ${name}`);
+    return match[0];
+  };
+  const memoryAdapterStart = source.indexOf('\nconst figmaScanStateMemoryRows = new Map();');
+  const memoryAdapterEnd = source.indexOf('\n};\n', memoryAdapterStart) + 4;
+  assert.ok(memoryAdapterStart > 0 && memoryAdapterEnd > memoryAdapterStart);
+  const code = [
+    "const FIGMA_SCOPE_CURRENT_PAGE = 'current-page';",
+    "const FIGMA_SCOPE_ENTIRE_FILE = 'entire-file';",
+    ...['FIGMA_SCAN_STATE_MIN_PACE_MS', 'FIGMA_SCAN_STATE_MAX_PACE_MS', 'FIGMA_SCAN_STATE_NO_VERSION_BACKOFF_MS',
+      'FIGMA_FETCH_STATUS_VALUES'].map(constant),
+    source.slice(memoryAdapterStart, memoryAdapterEnd),
+    ...[
+      'getFigmaScanStateStore', 'getFigmaScopeKey', 'normalizeFigmaChangeTokenForState', 'figmaChangeTokensMatch',
+      'normalizeFigmaScanStateRow', 'readFigmaScanStateRow', 'figmaReadPaceMs', 'figmaStoredScopeEntryFromRow',
+      'formatFigmaNextReadTime', 'createFigmaReadDecider', 'recordFigmaScanStateAfterRead',
+      'clearFigmaAssetsCompleteForFileKeys', 'figmaScopeRank', 'normalizeFigmaFetchStatus',
+      'normalizeFigmaFetchFailureReason', 'getFigmaTrackedFileScanStatus',
+    ].map(name => extractTopLevelFunction(source, name)),
+    'globalThis.rules = { createFigmaReadDecider, recordFigmaScanStateAfterRead, clearFigmaAssetsCompleteForFileKeys, '
+      + 'getFigmaScanStateStore, figmaChangeTokensMatch, getFigmaTrackedFileScanStatus, getFigmaScopeKey };',
+  ].join('\n');
+  const context = {
+    store: undefined,
+    structuredClone,
+    console: { warn() {} },
+    sanitizeFigmaRendererIssue: String,
+    sanitizeStoredFigmaSessionText: (value, max) => (typeof value === 'string' && value.trim() ? value.trim().slice(0, max) : null),
+    normalizeStoredFigmaScopeId: value => (typeof value === 'string' && /^\d+:\d+$/.test(value) ? value : null),
+    require: () => ({ FigmaParser: { _normalizeFigmaFileKey: key => (typeof key === 'string' && /^[A-Za-z0-9]+$/.test(key) ? key : null) } }),
+  };
+  vm.runInNewContext(code, context);
+  return context.rules;
+}
+
+const TRACKED = [{ key: 'KEY1', primaryKey: 'KEY1', scopeMode: 'current-page', requestedPageId: '1:1' }];
+const TOKEN = { source: 'meta', version: '42', touchedAt: '2026-12-01T10:00:00Z' };
+const T0 = Date.UTC(2026, 11, 1, 12, 0, 0);
+
+function completeRead(rules, { now = T0, durationMs = 2000, assetFetchStatus = 'success', ingestionComplete = true, token = TOKEN } = {}) {
+  const decider = rules.createFigmaReadDecider({ projectId: 'P1', scanTrackedFiles: TRACKED, trigger: 'manual', now });
+  assert.equal(decider.decide({ fileKey: 'KEY1', primaryKey: 'KEY1', changeToken: token }), null, 'manual always reads');
+  return rules.recordFigmaScanStateAfterRead({
+    projectId: 'P1',
+    decisions: decider.decisions,
+    ingestionComplete,
+    now,
+    scopeEntries: [{
+      fileKey: 'KEY1', primaryKey: 'KEY1', readDecision: 'read', readDurationMs: durationMs, changeToken: token,
+      scopeMode: 'current-page', lockStatus: 'locked', lockedPageId: '1:1', lockedPageName: 'Page One',
+      fileFetchStatus: 'success', assetFetchStatus,
+    }],
+  });
+}
+
+test('an unchanged, complete file is skipped with its lock; any change or gap reads again', () => {
+  const rules = loadMainStateRules();
+  assert.equal(completeRead(rules), 1);
+  const decide = (trigger, changeToken, now = T0 + 30_000, extra = {}) => rules.createFigmaReadDecider({
+    projectId: 'P1', scanTrackedFiles: TRACKED, trigger, now, ...extra,
+  }).decide({ fileKey: 'KEY1', primaryKey: 'KEY1', changeToken });
+
+  const skip = decide('timer', { ...TOKEN });
+  assert.equal(skip.reason, 'unchanged');
+  assert.equal(skip.scopeEntry.lockStatus, 'locked');
+  assert.equal(skip.scopeEntry.lockedPageId, '1:1');
+  assert.equal(skip.scopeEntry.fileFetchStatus, 'success');
+  assert.equal(skip.scopeEntry.assetFetchStatus, 'success');
+  assert.equal(decide('initial', { ...TOKEN }).reason, 'unchanged', 'state survives a new watch session');
+  assert.equal(decide('manual', { ...TOKEN }), null, 'Scan Now always reads');
+
+  // version same but last_touched_at changed: a change (paced within the window)
+  const touched = decide('timer', { ...TOKEN, touchedAt: '2026-12-01T11:00:00Z' });
+  assert.equal(touched.reason, 'paced');
+  assert.equal(touched.scopeEntry.readDeferredUntil, T0 + 60_000);
+  assert.notEqual(touched.scopeEntry.assetFetchStatus, 'success', 'a waiting file is never complete');
+  // same values from a different source: treated as changed
+  assert.equal(decide('timer', { ...TOKEN, source: 'depth1' }).reason, 'paced');
+  // after the pace window a changed file is read
+  assert.equal(decide('timer', { ...TOKEN, version: '43' }, T0 + 61_000), null);
+  assert.equal(rules.figmaChangeTokensMatch(TOKEN, { ...TOKEN, version: '43' }), false);
+});
+
+test('pacing is max(60 s, 5 x the last read), capped at 15 min', () => {
+  for (const [durationMs, expected] of [[1000, 60_000], [30_000, 150_000], [600_000, 900_000]]) {
+    const rules = loadMainStateRules();
+    completeRead(rules, { durationMs });
+    const decision = rules.createFigmaReadDecider({ projectId: 'P1', scanTrackedFiles: TRACKED, trigger: 'timer', now: T0 + 1 })
+      .decide({ fileKey: 'KEY1', primaryKey: 'KEY1', changeToken: { ...TOKEN, version: '43' } });
+    assert.equal(decision.scopeEntry.readDeferredUntil, T0 + expected, `duration ${durationMs}`);
+  }
+});
+
+test('incomplete images or downloads are never skipped', () => {
+  for (const options of [{ assetFetchStatus: 'failed' }, { ingestionComplete: false }]) {
+    const rules = loadMainStateRules();
+    completeRead(rules, options);
+    const decision = rules.createFigmaReadDecider({ projectId: 'P1', scanTrackedFiles: TRACKED, trigger: 'timer', now: T0 + 61_000 })
+      .decide({ fileKey: 'KEY1', primaryKey: 'KEY1', changeToken: { ...TOKEN } });
+    assert.equal(decision, null, JSON.stringify(options));
+  }
+});
+
+test('a low seat never reads on a timer, and Scan Now still reads', () => {
+  const rules = loadMainStateRules();
+  completeRead(rules);
+  const changed = { ...TOKEN, version: '43' };
+  const timer = rules.createFigmaReadDecider({ projectId: 'P1', scanTrackedFiles: TRACKED, trigger: 'timer', rateLimitType: 'low', now: T0 + 3_600_000 })
+    .decide({ fileKey: 'KEY1', primaryKey: 'KEY1', changeToken: changed });
+  assert.equal(timer.reason, 'low-seat');
+  assert.match(timer.scopeEntry.warning, /Scan Now/);
+  const manual = rules.createFigmaReadDecider({ projectId: 'P1', scanTrackedFiles: TRACKED, trigger: 'manual', rateLimitType: 'low', now: T0 + 3_600_000 })
+    .decide({ fileKey: 'KEY1', primaryKey: 'KEY1', changeToken: changed });
+  assert.equal(manual, null);
+});
+
+test('with no version at all, a complete file rescans no sooner than 5 min', () => {
+  const rules = loadMainStateRules();
+  completeRead(rules);
+  const at = now => rules.createFigmaReadDecider({ projectId: 'P1', scanTrackedFiles: TRACKED, trigger: 'timer', now })
+    .decide({ fileKey: 'KEY1', primaryKey: 'KEY1', changeToken: null });
+  assert.equal(at(T0 + 120_000).reason, 'no-version-backoff');
+  assert.equal(at(T0 + 301_000), null);
+});
+
+test('a state write is fenced: a row changed since the decision is not overwritten', () => {
+  const rules = loadMainStateRules();
+  completeRead(rules);
+  const decider = rules.createFigmaReadDecider({ projectId: 'P1', scanTrackedFiles: TRACKED, trigger: 'manual', now: T0 + 100 });
+  decider.decide({ fileKey: 'KEY1', primaryKey: 'KEY1', changeToken: { ...TOKEN, version: '50' } });
+  // Another writer updates the row in between.
+  completeRead(rules, { now: T0 + 200, token: { ...TOKEN, version: '51' } });
+  const written = rules.recordFigmaScanStateAfterRead({
+    projectId: 'P1', decisions: decider.decisions, ingestionComplete: true, now: T0 + 300,
+    scopeEntries: [{ fileKey: 'KEY1', primaryKey: 'KEY1', readDecision: 'read', changeToken: { ...TOKEN, version: '50' },
+      scopeMode: 'current-page', lockStatus: 'locked', lockedPageId: '1:1', fileFetchStatus: 'success', assetFetchStatus: 'success' }],
+  });
+  assert.equal(written, 0);
+  const row = rules.getFigmaScanStateStore().getFigmaScanState('P1', 'KEY1', rules.getFigmaScopeKey(TRACKED[0]));
+  assert.equal(row.changeToken.version, '51');
+});
+
+test('a failed read clears both flags, and removing a Figma asset clears assetsComplete', () => {
+  const rules = loadMainStateRules();
+  completeRead(rules);
+  const scopeKey = rules.getFigmaScopeKey(TRACKED[0]);
+  assert.equal(rules.clearFigmaAssetsCompleteForFileKeys('P1', ['KEY1']), 1);
+  let row = rules.getFigmaScanStateStore().getFigmaScanState('P1', 'KEY1', scopeKey);
+  assert.equal(row.documentComplete, true);
+  assert.equal(row.assetsComplete, false);
+
+  const decider = rules.createFigmaReadDecider({ projectId: 'P1', scanTrackedFiles: TRACKED, trigger: 'manual', now: T0 + 1000 });
+  decider.decide({ fileKey: 'KEY1', primaryKey: 'KEY1', changeToken: TOKEN });
+  rules.recordFigmaScanStateAfterRead({
+    projectId: 'P1', decisions: decider.decisions, ingestionComplete: true, now: T0 + 2000,
+    scopeEntries: [{ fileKey: 'KEY1', primaryKey: 'KEY1', readDecision: 'read', changeToken: TOKEN,
+      scopeMode: 'current-page', lockStatus: 'unresolved', fileFetchStatus: 'failed', fileFetchFailureReason: 'response-too-large',
+      assetFetchStatus: 'not-attempted' }],
+  });
+  row = rules.getFigmaScanStateStore().getFigmaScanState('P1', 'KEY1', scopeKey);
+  assert.equal(row.documentComplete, false);
+  assert.equal(row.assetsComplete, false);
+  assert.equal(row.fileFetchFailureReason, 'response-too-large');
+});
+
+test('a fallback candidate is left out while the resolved candidate is unchanged', () => {
+  const rules = loadMainStateRules();
+  const tracked = [
+    { key: 'KEY1', primaryKey: 'KEY1', scopeMode: 'current-page', requestedPageId: '1:1' },
+    { key: 'ALT2', primaryKey: 'KEY1', scopeMode: 'current-page', requestedPageId: '1:1' },
+  ];
+  const decider = rules.createFigmaReadDecider({ projectId: 'P1', scanTrackedFiles: tracked, trigger: 'manual', now: T0 });
+  decider.decide({ fileKey: 'ALT2', primaryKey: 'KEY1', changeToken: TOKEN });
+  rules.recordFigmaScanStateAfterRead({
+    projectId: 'P1', decisions: decider.decisions, ingestionComplete: true, now: T0,
+    scopeEntries: [{ fileKey: 'ALT2', primaryKey: 'KEY1', readDecision: 'read', changeToken: TOKEN,
+      scopeMode: 'current-page', lockStatus: 'locked', lockedPageId: '1:1', fileFetchStatus: 'success', assetFetchStatus: 'success' }],
+  });
+  const timer = rules.createFigmaReadDecider({ projectId: 'P1', scanTrackedFiles: tracked, trigger: 'timer', now: T0 + 1000 });
+  const allChangeTokens = { KEY1: { ...TOKEN, version: '1' }, ALT2: TOKEN };
+  assert.equal(JSON.stringify(timer.decide({ fileKey: 'KEY1', primaryKey: 'KEY1', changeToken: allChangeTokens.KEY1, allChangeTokens })), '{"omit":true,"reason":"unchanged"}');
+  assert.equal(timer.decide({ fileKey: 'ALT2', primaryKey: 'KEY1', changeToken: TOKEN, allChangeTokens }).reason, 'unchanged');
+});
+
+test('a waiting row is never Ready', () => {
+  const { getFigmaTrackedFileScanStatus } = loadMainStateRules();
+  const base = { scopeMode: 'current-page', lockStatus: 'locked', fileFetchStatus: 'success', assetFetchStatus: 'not-attempted' };
+  assert.equal(getFigmaTrackedFileScanStatus({ ...base, readDeferredReason: 'paced' }), 'waiting');
+  assert.equal(getFigmaTrackedFileScanStatus({ ...base, readDeferredReason: 'low-seat' }), 'waiting');
+  assert.equal(getFigmaTrackedFileScanStatus({ ...base, fileFetchStatus: 'failed', readDeferredReason: 'paced' }), 'blocked');
+});
+
+// ---------- SQLite table ----------
+
+test('CrateSqliteStore keeps figma_scan_state rows by project, file and scope, and purges them', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'crate-figma-state-'));
+  fs.chmodSync(dir, 0o700);
+  const userData = fs.realpathSync.native(dir);
+  t.after(() => fs.rmSync(userData, { recursive: true, force: true }));
+  const defaults = { projects: [], settings: {}, usage: { packagesThisMonth: 0, resetDate: '2026-12-01' } };
+  let sqlite = new CrateSqliteStore({ userDataRealPath: userData, defaults });
+  const row = scope => ({ projectId: 'P1', primaryKey: 'KEY1', scopeKey: scope, documentComplete: true, updatedAt: 5 });
+  sqlite.putFigmaScanState(row('current-page|page=1:1|node='));
+  sqlite.putFigmaScanState(row('entire-file|page=|node='));
+  sqlite.putFigmaScanState({ ...row('entire-file|page=|node='), projectId: 'P2' });
+  sqlite.close();
+
+  sqlite = new CrateSqliteStore({ userDataRealPath: userData, defaults });
+  t.after(() => sqlite.close());
+  assert.equal(sqlite.getFigmaScanState('P1', 'KEY1', 'current-page|page=1:1|node=').documentComplete, true, 'rows survive a restart');
+  assert.equal(sqlite.listFigmaScanState('P1').length, 2);
+  assert.equal(sqlite.getFigmaScanState('P1', 'KEY1', 'missing'), null);
+  assert.equal(sqlite.deleteFigmaScanStateForProject('P1'), 2);
+  assert.equal(sqlite.listFigmaScanState('P2').length, 1);
+  assert.equal(sqlite.deleteAllFigmaScanState(), 1);
+  assert.throws(() => sqlite.putFigmaScanState({ projectId: 'P1' }), /needs a project/);
+  const stored = fs.readFileSync(path.join(userData, 'crate-state.sqlite')).toString('latin1');
+  assert.equal(stored.includes('token'), false);
+});

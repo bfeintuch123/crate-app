@@ -265,6 +265,9 @@ function initializeAccountSession() {
       if (!allowed || identityChanged) {
         clearFileVisualProjectCache();
         try { store?.clearStatCache?.(); } catch (_) {}
+        // Stored Figma scan state belongs to the signed-in account.
+        purgeAllFigmaScanState();
+        clearFigmaRequestState();
       }
     }
     // An identity change while access had already lapsed (a sign-out, then a
@@ -3084,6 +3087,7 @@ const FIGMA_FAILURE_CATEGORIES = new Set([
   'file-access',
   'too-large',
   'figma-busy',
+  'figma-changed',
   'scope',
   'unknown',
   'informational',
@@ -3144,6 +3148,8 @@ function getFigmaFailureCategory(scope = {}) {
   if (FIGMA_TOO_LARGE_FAILURE_REASONS.has(fileFetchFailureReason)) return 'too-large';
   if (FIGMA_BUSY_FAILURE_REASONS.has(fileFetchFailureReason)) return 'figma-busy';
   if (statusReason === 'figma-current-page-file-fetch-failed' || fileFetchFailureReason) return 'unknown';
+  // A changed file waiting for its paced read, or for Scan Now on a low seat.
+  if (scope.readDeferredReason === 'paced' || scope.readDeferredReason === 'low-seat') return 'figma-changed';
   // The file was read but its images were not all returned.  This is never
   // silent: it is categorized like the file-level reason it came from.
   if (scope.fileFetchStatus === 'success' && scope.assetFetchStatus === 'failed') {
@@ -3171,7 +3177,371 @@ function normalizeFigmaFetchFailureReason(value) {
 
 // Per-source scan status shown on the workspace row.  "ready" means the file
 // was read AND every image was returned; anything less is never "ready".
+// ---------- Figma scan state (figma_scan_state) ----------
+// One row per (project, tracked file, scope).  Rows survive restarts and new
+// watch sessions, and let a poll skip an unchanged, completely read file.
+// Fence values (scope revision, activation token) are never stored.
+const FIGMA_SCAN_STATE_MIN_PACE_MS = 60 * 1000;
+const FIGMA_SCAN_STATE_MAX_PACE_MS = 15 * 60 * 1000;
+const FIGMA_SCAN_STATE_NO_VERSION_BACKOFF_MS = 5 * 60 * 1000;
+const FIGMA_NO_META_RECHECK_MS = 2 * 60 * 1000;
+const FIGMA_REQUEST_STATE_KEY = 'figmaRequestState';
+const figmaScanStateMemoryRows = new Map();
+const figmaScanStateMemoryAdapter = {
+  getFigmaScanState(projectId, primaryKey, scopeKey) {
+    const row = figmaScanStateMemoryRows.get(JSON.stringify([projectId, primaryKey, scopeKey]));
+    return row ? structuredClone(row) : null;
+  },
+  listFigmaScanState(projectId) {
+    return [...figmaScanStateMemoryRows.values()]
+      .filter(row => row.projectId === projectId)
+      .map(row => structuredClone(row));
+  },
+  putFigmaScanState(row) {
+    figmaScanStateMemoryRows.set(JSON.stringify([row.projectId, row.primaryKey, row.scopeKey]), structuredClone(row));
+    return true;
+  },
+  deleteFigmaScanState(projectId, primaryKey, scopeKey) {
+    return figmaScanStateMemoryRows.delete(JSON.stringify([projectId, primaryKey, scopeKey])) ? 1 : 0;
+  },
+  deleteFigmaScanStateForProject(projectId) {
+    let removed = 0;
+    for (const [key, row] of figmaScanStateMemoryRows) {
+      if (row.projectId === projectId) {
+        figmaScanStateMemoryRows.delete(key);
+        removed++;
+      }
+    }
+    return removed;
+  },
+  deleteAllFigmaScanState() {
+    const removed = figmaScanStateMemoryRows.size;
+    figmaScanStateMemoryRows.clear();
+    return removed;
+  },
+};
+
+function getFigmaScanStateStore() {
+  return store && typeof store.getFigmaScanState === 'function' && typeof store.putFigmaScanState === 'function'
+    ? store
+    : figmaScanStateMemoryAdapter;
+}
+
+// Runs a project change and the matching state purge in one SQLite
+// transaction when the store supports it.
+function withFigmaScanStateTransaction(fn) {
+  return store && typeof store.transaction === 'function' && typeof store.getFigmaScanState === 'function'
+    ? store.transaction(fn)
+    : fn();
+}
+
+function purgeFigmaScanStateForProject(projectId) {
+  try {
+    return getFigmaScanStateStore().deleteFigmaScanStateForProject(projectId);
+  } catch (error) {
+    console.warn('[crate][figma] scan state purge failed:', sanitizeFigmaRendererIssue(error));
+    return 0;
+  }
+}
+
+function purgeAllFigmaScanState() {
+  try {
+    return getFigmaScanStateStore().deleteAllFigmaScanState();
+  } catch (error) {
+    console.warn('[crate][figma] scan state purge failed:', sanitizeFigmaRendererIssue(error));
+    return 0;
+  }
+}
+
+function getFigmaScopeKey(scanTrackedFile) {
+  const scopeMode = scanTrackedFile && scanTrackedFile.scopeMode === FIGMA_SCOPE_ENTIRE_FILE
+    ? FIGMA_SCOPE_ENTIRE_FILE
+    : FIGMA_SCOPE_CURRENT_PAGE;
+  const pageId = normalizeStoredFigmaScopeId(scanTrackedFile && scanTrackedFile.requestedPageId) || '';
+  const nodeId = normalizeStoredFigmaScopeId(scanTrackedFile && scanTrackedFile.requestedNodeId) || '';
+  return `${scopeMode}|page=${pageId}|node=${nodeId}`;
+}
+
+function normalizeFigmaChangeTokenForState(value) {
+  if (!value || typeof value !== 'object') return null;
+  const source = value.source === 'meta' || value.source === 'depth1' ? value.source : null;
+  const clean = part => (typeof part === 'string' && part.length <= 64 && /^[\w:.+-]+$/.test(part) ? part : null);
+  const version = clean(value.version);
+  const touchedAt = clean(value.touchedAt);
+  return source && (version || touchedAt) ? { source, version, touchedAt } : null;
+}
+
+// Tokens compare only within the same source; a change in either part counts.
+function figmaChangeTokensMatch(left, right) {
+  const a = normalizeFigmaChangeTokenForState(left);
+  const b = normalizeFigmaChangeTokenForState(right);
+  return !!(a && b && a.source === b.source && a.version === b.version && a.touchedAt === b.touchedAt);
+}
+
+function normalizeFigmaScanStateRow(row) {
+  if (!row || typeof row !== 'object') return null;
+  const projectId = typeof row.projectId === 'string' ? row.projectId : null;
+  const primaryKey = typeof row.primaryKey === 'string' ? row.primaryKey : null;
+  const scopeKey = typeof row.scopeKey === 'string' ? row.scopeKey : null;
+  if (!projectId || !primaryKey || !scopeKey) return null;
+  const safeInt = value => (Number.isSafeInteger(value) && value >= 0 ? value : null);
+  const { FigmaParser } = require('./parsers/figma');
+  const resolvedKey = FigmaParser._normalizeFigmaFileKey(row.resolvedKey) || null;
+  return {
+    projectId,
+    primaryKey,
+    scopeKey,
+    changeToken: normalizeFigmaChangeTokenForState(row.changeToken),
+    scopeMode: row.scopeMode === FIGMA_SCOPE_ENTIRE_FILE ? FIGMA_SCOPE_ENTIRE_FILE : FIGMA_SCOPE_CURRENT_PAGE,
+    lockStatus: ['locked', 'entire-file', 'unresolved', 'pending'].includes(row.lockStatus) ? row.lockStatus : 'unresolved',
+    lockedPageId: normalizeStoredFigmaScopeId(row.lockedPageId),
+    lockedPageName: sanitizeStoredFigmaSessionText(row.lockedPageName, 200),
+    documentComplete: row.documentComplete === true,
+    assetsComplete: row.assetsComplete === true,
+    resolvedKey,
+    statusReason: sanitizeStoredFigmaSessionText(row.statusReason, 160),
+    warning: sanitizeStoredFigmaSessionText(row.warning, 500),
+    fileFetchStatus: normalizeFigmaFetchStatus(row.fileFetchStatus),
+    fileFetchFailureReason: normalizeFigmaFetchFailureReason(row.fileFetchFailureReason),
+    assetFetchStatus: normalizeFigmaFetchStatus(row.assetFetchStatus),
+    assetFetchFailureReason: normalizeFigmaFetchFailureReason(row.assetFetchFailureReason),
+    lastReadDurationMs: safeInt(row.lastReadDurationMs),
+    lastReadEndedAt: safeInt(row.lastReadEndedAt),
+    refusedAt: safeInt(row.refusedAt),
+    restartCount: safeInt(row.restartCount) || 0,
+    splitMode: typeof row.splitMode === 'string' && /^[a-z-]{1,24}$/.test(row.splitMode) ? row.splitMode : null,
+    updatedAt: safeInt(row.updatedAt) || 0,
+  };
+}
+
+function readFigmaScanStateRow(projectId, primaryKey, scopeKey) {
+  try {
+    return normalizeFigmaScanStateRow(getFigmaScanStateStore().getFigmaScanState(projectId, primaryKey, scopeKey));
+  } catch (error) {
+    console.warn('[crate][figma] scan state read failed:', sanitizeFigmaRendererIssue(error));
+    return null;
+  }
+}
+
+function figmaReadPaceMs(row) {
+  const duration = row && Number.isSafeInteger(row.lastReadDurationMs) ? row.lastReadDurationMs : 0;
+  return Math.min(FIGMA_SCAN_STATE_MAX_PACE_MS, Math.max(FIGMA_SCAN_STATE_MIN_PACE_MS, duration * 5));
+}
+
+function getFigmaRequestState() {
+  const raw = store.get(FIGMA_REQUEST_STATE_KEY, null);
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { rateLimitType: null, noMetaAt: null, noMetaCheckedAt: null };
+  return {
+    rateLimitType: raw.rateLimitType === 'low' || raw.rateLimitType === 'high' ? raw.rateLimitType : null,
+    noMetaAt: Number.isSafeInteger(raw.noMetaAt) ? raw.noMetaAt : null,
+    noMetaCheckedAt: Number.isSafeInteger(raw.noMetaCheckedAt) ? raw.noMetaCheckedAt : null,
+  };
+}
+
+function updateFigmaRequestState(patch) {
+  const next = { ...getFigmaRequestState(), ...patch };
+  try {
+    store.set(FIGMA_REQUEST_STATE_KEY, next);
+  } catch (error) {
+    console.warn('[crate][figma] request state write failed:', sanitizeFigmaRendererIssue(error));
+  }
+  return next;
+}
+
+// Cleared on connect, disconnect and sign-out: it describes one token.
+function clearFigmaRequestState() {
+  try {
+    if (typeof store.delete === 'function') store.delete(FIGMA_REQUEST_STATE_KEY);
+  } catch (_) {}
+}
+
+function figmaStoredScopeEntryFromRow(row, overrides = {}) {
+  return {
+    scopeMode: row.scopeMode,
+    lockStatus: row.lockStatus,
+    lockedPageId: row.lockedPageId,
+    lockedPageName: row.lockedPageName,
+    statusReason: row.statusReason || null,
+    warning: row.warning || null,
+    fileFetchStatus: row.fileFetchStatus || 'not-attempted',
+    fileFetchFailureReason: row.fileFetchFailureReason || null,
+    assetFetchStatus: row.assetFetchStatus || 'not-attempted',
+    assetFetchFailureReason: row.assetFetchFailureReason || null,
+    retryAfterMs: null,
+    ...overrides,
+  };
+}
+
+function formatFigmaNextReadTime(timestamp) {
+  try {
+    return new Date(timestamp).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  } catch (_) {
+    return 'soon';
+  }
+}
+
+// Builds the per-scan decision used by the parser.  Returns null to read the
+// file, or a stored scope entry to report without reading.
+function createFigmaReadDecider({ projectId, scanTrackedFiles, trigger, rateLimitType, now = Date.now() }) {
+  const decisions = new Map();
+  const trackedByPrimaryKey = new Map();
+  for (const entry of scanTrackedFiles || []) {
+    const primaryKey = typeof entry.primaryKey === 'string' ? entry.primaryKey : entry.key;
+    if (primaryKey && !trackedByPrimaryKey.has(primaryKey)) trackedByPrimaryKey.set(primaryKey, entry);
+  }
+  const decide = ({ fileKey, primaryKey, changeToken, allChangeTokens = {} }) => {
+    const tracked = primaryKey ? trackedByPrimaryKey.get(primaryKey) : null;
+    if (!tracked) return null;
+    const scopeKey = getFigmaScopeKey(tracked);
+    const row = readFigmaScanStateRow(projectId, primaryKey, scopeKey);
+    decisions.set(`${primaryKey}\0${fileKey}`, {
+      primaryKey,
+      scopeKey,
+      rowUpdatedAt: row ? row.updatedAt : null,
+      changeToken: normalizeFigmaChangeTokenForState(changeToken),
+    });
+    // Manual Scan Now and link changes always read.
+    if (trigger === 'manual' || trigger === 'link-change' || !row) return null;
+
+    // Only the candidate key that resolved is compared; other candidates of
+    // the same tracked file are left out while it is skipped.
+    const resolvedKey = row.resolvedKey || primaryKey;
+    const resolvedToken = fileKey === resolvedKey ? changeToken : allChangeTokens[resolvedKey];
+    const complete = row.documentComplete && row.assetsComplete;
+    const unchanged = figmaChangeTokensMatch(row.changeToken, resolvedToken);
+    if (complete && unchanged) {
+      if (fileKey !== resolvedKey) return { omit: true, reason: 'unchanged' };
+      return { reason: 'unchanged', scopeEntry: figmaStoredScopeEntryFromRow(row) };
+    }
+    if (fileKey !== resolvedKey && Object.prototype.hasOwnProperty.call(allChangeTokens, resolvedKey)) {
+      // The resolved candidate decides for this tracked file.
+      return null;
+    }
+    if (!normalizeFigmaChangeTokenForState(resolvedToken) && complete &&
+        Number.isSafeInteger(row.lastReadEndedAt) && now - row.lastReadEndedAt < FIGMA_SCAN_STATE_NO_VERSION_BACKOFF_MS) {
+      return { reason: 'no-version-backoff', scopeEntry: figmaStoredScopeEntryFromRow(row) };
+    }
+    // A View/Collab ("low") seat never spends Tier 1 requests on a timer.
+    if (rateLimitType === 'low' && (trigger === 'timer' || trigger === 'initial')) {
+      return {
+        reason: 'low-seat',
+        scopeEntry: figmaStoredScopeEntryFromRow(row, {
+          assetFetchStatus: row.assetFetchStatus === 'success' ? 'not-attempted' : (row.assetFetchStatus || 'not-attempted'),
+          readDeferredReason: 'low-seat',
+          readDeferredUntil: null,
+          warning: 'Figma file updated. Use Scan Now in Settings to read it; your Figma seat allows only a few full reads.',
+        }),
+      };
+    }
+    // Pacing: a changed or unfinished file is not read again sooner than
+    // max(60 s, 5 x the last read), capped at 15 min.
+    if (Number.isSafeInteger(row.lastReadEndedAt)) {
+      const nextReadAt = row.lastReadEndedAt + figmaReadPaceMs(row);
+      if (now < nextReadAt) {
+        return {
+          reason: 'paced',
+          scopeEntry: figmaStoredScopeEntryFromRow(row, {
+            assetFetchStatus: row.assetFetchStatus === 'success' ? 'not-attempted' : (row.assetFetchStatus || 'not-attempted'),
+            readDeferredReason: 'paced',
+            readDeferredUntil: nextReadAt,
+            warning: row.fileFetchStatus === 'failed' && row.warning
+              ? row.warning
+              : `Figma file changed. Crate reads it again at ${formatFigmaNextReadTime(nextReadAt)}.`,
+          }),
+        };
+      }
+    }
+    return null;
+  };
+  return { decide, decisions };
+}
+
+// Records what a read established.  A write applies only if the row is
+// unchanged since this scan decided to read it (callers check the live
+// watch/scope fence first).
+function recordFigmaScanStateAfterRead({ projectId, scopeEntries, decisions, ingestionComplete, now = Date.now() }) {
+  const byPrimaryKey = new Map();
+  for (const entry of Array.isArray(scopeEntries) ? scopeEntries : []) {
+    if (!entry || entry.readDecision !== 'read' || typeof entry.primaryKey !== 'string') continue;
+    const current = byPrimaryKey.get(entry.primaryKey);
+    if (!current || figmaScopeRank(entry) > figmaScopeRank(current) ||
+        (entry.fileFetchStatus === 'success' && current.fileFetchStatus !== 'success')) {
+      byPrimaryKey.set(entry.primaryKey, entry);
+    }
+  }
+  const stateStore = getFigmaScanStateStore();
+  let written = 0;
+  for (const [primaryKey, entry] of byPrimaryKey) {
+    const decision = decisions.get(`${primaryKey}\0${entry.fileKey}`);
+    if (!decision) continue;
+    const existing = readFigmaScanStateRow(projectId, primaryKey, decision.scopeKey);
+    if ((existing ? existing.updatedAt : null) !== decision.rowUpdatedAt) continue;
+    const documentComplete = entry.fileFetchStatus === 'success';
+    const assetsComplete = documentComplete && entry.assetFetchStatus === 'success' && ingestionComplete === true;
+    const durationMs = Number.isSafeInteger(entry.readDurationMs) && entry.readDurationMs >= 0 ? entry.readDurationMs : null;
+    const row = normalizeFigmaScanStateRow({
+      ...(existing || {}),
+      projectId,
+      primaryKey,
+      scopeKey: decision.scopeKey,
+      changeToken: normalizeFigmaChangeTokenForState(entry.changeToken) || decision.changeToken,
+      scopeMode: entry.scopeMode,
+      lockStatus: entry.lockStatus,
+      lockedPageId: entry.lockedPageId,
+      lockedPageName: entry.lockedPageName,
+      documentComplete,
+      assetsComplete,
+      resolvedKey: entry.fileKey,
+      statusReason: entry.statusReason,
+      warning: entry.warning,
+      fileFetchStatus: entry.fileFetchStatus,
+      fileFetchFailureReason: entry.fileFetchFailureReason,
+      assetFetchStatus: assetsComplete || !documentComplete ? entry.assetFetchStatus : 'failed',
+      assetFetchFailureReason: entry.assetFetchFailureReason || (documentComplete && !assetsComplete && entry.assetFetchStatus === 'success' ? 'incomplete' : null),
+      lastReadDurationMs: durationMs,
+      lastReadEndedAt: now,
+      updatedAt: Math.max(now, (existing && existing.updatedAt ? existing.updatedAt + 1 : 0)),
+    });
+    if (!row) continue;
+    try {
+      stateStore.putFigmaScanState(row);
+      written++;
+    } catch (error) {
+      console.warn('[crate][figma] scan state write failed:', sanitizeFigmaRendererIssue(error));
+    }
+  }
+  return written;
+}
+
+// Removing a figma-auto file means that file's assets are no longer complete.
+function clearFigmaAssetsCompleteForFileKeys(projectId, fileKeys) {
+  const keys = new Set((fileKeys || []).filter(key => typeof key === 'string' && key));
+  if (keys.size === 0) return 0;
+  const stateStore = getFigmaScanStateStore();
+  let cleared = 0;
+  let rows = [];
+  try {
+    rows = typeof stateStore.listFigmaScanState === 'function' ? stateStore.listFigmaScanState(projectId) : [];
+  } catch (_) {
+    rows = [];
+  }
+  for (const raw of rows) {
+    const row = normalizeFigmaScanStateRow(raw);
+    if (!row || !row.assetsComplete) continue;
+    if (!keys.has(row.resolvedKey) && !keys.has(row.primaryKey)) continue;
+    try {
+      stateStore.putFigmaScanState({ ...row, assetsComplete: false, updatedAt: Math.max(Date.now(), row.updatedAt + 1) });
+      cleared++;
+    } catch (_) {}
+  }
+  return cleared;
+}
+
 function getFigmaTrackedFileScanStatus(sessionEntry, scanInFlight = false) {
+  if (sessionEntry && (sessionEntry.readDeferredReason === 'paced' || sessionEntry.readDeferredReason === 'low-seat')) {
+    if (sessionEntry.fileFetchStatus === 'failed') return 'blocked';
+    return 'waiting';
+  }
   const fileFetchStatus = sessionEntry ? normalizeFigmaFetchStatus(sessionEntry.fileFetchStatus) : null;
   if (!sessionEntry || !fileFetchStatus || fileFetchStatus === 'not-attempted' || fileFetchStatus === 'unknown') {
     if (sessionEntry && (sessionEntry.failureCategory === 'connection' || sessionEntry.failureCategory === 'rate-limited')) {
@@ -3541,6 +3911,12 @@ function migrateProjectFigmaLinkPrivacy(project) {
       for (const field of ['fileFetchFailureReason', 'assetFetchFailureReason']) {
         const value = normalizeFigmaFetchFailureReason(rawSessionEntry[field]);
         if (value) persistedFetchFields[field] = value;
+      }
+      if (rawSessionEntry.readDeferredReason === 'paced' || rawSessionEntry.readDeferredReason === 'low-seat') {
+        persistedFetchFields.readDeferredReason = rawSessionEntry.readDeferredReason;
+        if (Number.isSafeInteger(rawSessionEntry.readDeferredUntil)) {
+          persistedFetchFields.readDeferredUntil = rawSessionEntry.readDeferredUntil;
+        }
       }
       const persistedFailureState = () => ({
         statusReason: sanitizeStoredFigmaSessionText(rawSessionEntry.statusReason, 160)
@@ -3954,6 +4330,11 @@ function mergeFigmaScopeEntriesIntoSession(projectId, scopeEntries = []) {
         assetFetchFailureReason: hasScopeField('assetFetchFailureReason')
           ? normalizeFigmaFetchFailureReason(nextScope.assetFetchFailureReason)
           : (trackedFile.assetFetchFailureReason ?? null),
+        // Every scan result says whether its read was deferred; a read clears it.
+        readDeferredReason: nextScope.readDeferredReason === 'paced' || nextScope.readDeferredReason === 'low-seat'
+          ? nextScope.readDeferredReason
+          : null,
+        readDeferredUntil: Number.isSafeInteger(nextScope.readDeferredUntil) ? nextScope.readDeferredUntil : null,
       };
       const nextResolvedKey = typeof nextScope.fileKey === 'string' && nextScope.fileKey.trim()
         ? nextScope.fileKey.trim()
@@ -9305,6 +9686,8 @@ function summarizeFigmaCandidateDiagnosticsForLog(diagnostics) {
     fileFetchSizeLimitSourceCounts: safeCounts(diagnostics.fileFetchSizeLimitSourceCounts),
     fileFetchDeclaredSizeCounts: safeCounts(diagnostics.fileFetchDeclaredSizeCounts),
     fileFetchCompressionCounts: safeCounts(diagnostics.fileFetchCompressionCounts),
+    versionSourceCounts: safeCounts(diagnostics.versionSourceCounts),
+    readDecisionCounts: safeCounts(diagnostics.readDecisionCounts),
     assetResultCounts: {
       withAssets: Number.isFinite(diagnostics.assetResultCounts && diagnostics.assetResultCounts.withAssets)
         ? diagnostics.assetResultCounts.withAssets
@@ -14593,7 +14976,10 @@ async function ingestFigmaAssetsIntoProject(
  * Poll Figma API for recent files and extract assets.
  * Runs on watch session start and every 60 seconds.
  */
-async function pollFigmaForProjectCore(projectId, isInitialScan = false, activationToken = null, watcherGeneration = null) {
+async function pollFigmaForProjectCore(projectId, isInitialScan = false, activationToken = null, watcherGeneration = null, pollOptions = {}) {
+  const trigger = ['initial', 'timer', 'manual', 'link-change'].includes(pollOptions && pollOptions.trigger)
+    ? pollOptions.trigger
+    : (isInitialScan ? 'initial' : 'timer');
   if (isFigmaScopeUpdatePending(projectId)) {
     return { skipped: true, reason: 'figma-link-update-pending' };
   }
@@ -14686,6 +15072,25 @@ async function pollFigmaForProjectCore(projectId, isInitialScan = false, activat
       `scanStartedAt=${scanStartedAt} overlapMs=${isInitialScan ? 0 : FIGMA_INCREMENTAL_OVERLAP_MS}`
     );
 
+    // Change detection: a token known to lack /meta uses the depth=1 source,
+    // which a timer polls at most once every 2 minutes (never on a low seat).
+    const requestState = getFigmaRequestState();
+    const noMeta = requestState.noMetaAt !== null;
+    if (
+      noMeta && trigger === 'timer' &&
+      (requestState.rateLimitType === 'low' ||
+        (requestState.noMetaCheckedAt !== null && scanStartedAt - requestState.noMetaCheckedAt < FIGMA_NO_META_RECHECK_MS))
+    ) {
+      return { skipped: true, reason: 'version-source-paced' };
+    }
+    const readDecider = createFigmaReadDecider({
+      projectId,
+      scanTrackedFiles,
+      trigger,
+      rateLimitType: requestState.rateLimitType,
+      now: scanStartedAt,
+    });
+
     // Run auto-track scan
     const scanResult = await parser.autoTrackScan({
       sinceMs,
@@ -14693,8 +15098,21 @@ async function pollFigmaForProjectCore(projectId, isInitialScan = false, activat
       maxFiles: isInitialScan ? 20 : 10,
       teamIds,
       fileKeys,
-      scopeEntries: scanTrackedFiles
+      scopeEntries: scanTrackedFiles,
+      decideFileRead: readDecider.decide,
+      noMeta
     });
+    const requestStatePatch = {};
+    if (scanResult.metaUnavailable === true) {
+      requestStatePatch.noMetaAt = requestState.noMetaAt || Date.now();
+      requestStatePatch.noMetaCheckedAt = Date.now();
+    } else if (noMeta) {
+      requestStatePatch.noMetaCheckedAt = Date.now();
+    }
+    if (scanResult.rateLimitType === 'low' || scanResult.rateLimitType === 'high') {
+      requestStatePatch.rateLimitType = scanResult.rateLimitType;
+    }
+    if (Object.keys(requestStatePatch).length > 0) updateFigmaRequestState(requestStatePatch);
     if (!isActiveWatchingProject(projectId, activationToken)) {
       return { skipped: true, reason: 'watch-session-superseded' };
     }
@@ -14755,6 +15173,13 @@ async function pollFigmaForProjectCore(projectId, isInitialScan = false, activat
     }
 
     if (scanResult.assets.length === 0) {
+      // Nothing to download: a read is complete unless rate limiting cut it short.
+      recordFigmaScanStateAfterRead({
+        projectId,
+        scopeEntries: scanResult.scopeEntries,
+        decisions: readDecider.decisions,
+        ingestionComplete: !isRateLimited,
+      });
       if (canEstablishFigmaBaseline && isFigmaScopeCurrent()) {
         completeFigmaAssetBaselineScan(projectId, scanStartedAt, () => (
           isFigmaScopeCurrent() &&
@@ -14829,6 +15254,12 @@ async function pollFigmaForProjectCore(projectId, isInitialScan = false, activat
       return { skipped: true, reason: 'figma-scope-superseded' };
     }
 
+    recordFigmaScanStateAfterRead({
+      projectId,
+      scopeEntries: scanResult.scopeEntries,
+      decisions: readDecider.decisions,
+      ingestionComplete: ingestion.complete === true && !isRateLimited,
+    });
     if (canEstablishFigmaBaseline && ingestion.complete) {
       completeFigmaAssetBaselineScan(projectId, scanStartedAt, () => (
         isFigmaScopeCurrent() &&
@@ -14909,7 +15340,24 @@ async function pollFigmaForProjectCore(projectId, isInitialScan = false, activat
       figmaInProgress.delete(projectId);
     }
     scheduleDeletedProjectCacheCleanup(projectId);
+    if (figmaRescanAfterLinkChange.has(projectId) && !figmaInProgress.has(projectId)) {
+      const rescanToken = figmaRescanAfterLinkChange.get(projectId);
+      figmaRescanAfterLinkChange.delete(projectId);
+      if (isActiveWatchingProject(projectId, rescanToken)) requestFigmaRescanAfterLinkChange(projectId, rescanToken);
+    }
   }
+}
+
+const figmaRescanAfterLinkChange = new Map();
+
+function requestFigmaRescanAfterLinkChange(projectId, activationToken) {
+  if (figmaInProgress.has(projectId)) {
+    figmaRescanAfterLinkChange.set(projectId, activationToken);
+    return;
+  }
+  void runBackgroundWatcherOperation(projectId, 'figma', (watcherGeneration) => (
+    pollFigmaForProjectCore(projectId, true, activationToken, watcherGeneration, { trigger: 'link-change' })
+  )).catch(() => {});
 }
 
 async function pollFigmaForProject(projectId, isInitialScan = false, activationToken = null) {
@@ -14971,6 +15419,7 @@ async function startFigmaPolling(projectId, activationToken = null) {
  * Stop Figma polling for a project.
  */
 function stopFigmaPolling(projectId) {
+  figmaRescanAfterLinkChange.delete(projectId);
   const intervalId = figmaPollers.get(projectId);
   if (intervalId) {
     clearInterval(intervalId);
@@ -22752,11 +23201,16 @@ registerTrustedIpcHandler('projects:set-figma-link', async (event, projectId, pa
     }
     advanceFigmaScopeRevision(projectId);
     const settings = store.get('settings') || {};
-    const updated = mutateProject(projectId, (proj) => {
-      proj.figmaTrackedFiles = figmaTrackedFiles;
-      proj.figmaScopeMode = scopeMode;
-      proj.figmaSession = buildFigmaSessionSnapshot(proj, settings);
-      return proj;
+    // The link or scope changed: its stored scan state is stale.
+    const updated = withFigmaScanStateTransaction(() => {
+      const changed = mutateProject(projectId, (proj) => {
+        proj.figmaTrackedFiles = figmaTrackedFiles;
+        proj.figmaScopeMode = scopeMode;
+        proj.figmaSession = buildFigmaSessionSnapshot(proj, settings);
+        return proj;
+      });
+      if (changed) purgeFigmaScanStateForProject(projectId);
+      return changed;
     });
     figmaPackageTransferBlocks.delete(projectId);
 
@@ -22779,7 +23233,16 @@ registerTrustedIpcHandler('projects:set-figma-link', async (event, projectId, pa
       const latestProject = getProjects().find((candidate) => candidate.id === projectId);
       if (latestProject?.status === 'watching' && projectHasFigmaTrackedFiles(latestProject)) {
         const activationToken = getActiveWatchingActivationToken(projectId);
-        if (activationToken !== null) startFigmaPolling(projectId, activationToken);
+        if (activationToken !== null) {
+          if (figmaPollers.has(projectId) || figmaPollerStarting.has(projectId)) {
+            // A poller already exists: scan the new link now instead of waiting
+            // for its next tick.  An in-flight scan of the old link is fenced by
+            // the scope revision; this one runs as soon as it ends.
+            requestFigmaRescanAfterLinkChange(projectId, activationToken);
+          } else {
+            startFigmaPolling(projectId, activationToken);
+          }
+        }
       }
     }
   }
@@ -22845,7 +23308,8 @@ registerTrustedIpcHandler('projects:remove-file', async (event, projectId, fileI
   let removed = false;
   let changed = false;
   assertAccountCurrent();
-  const result = mutateProject(projectId, (project) => {
+  let removedFigmaFileKey = null;
+  const result = withFigmaScanStateTransaction(() => { const mutated = mutateProject(projectId, (project) => {
     // C2: Use fileId for removal when available (embedded files share the parent PSD path).
     // Fall back to path match for non-embedded files.
     const removedFile = project.files.find(file => (
@@ -22905,7 +23369,14 @@ registerTrustedIpcHandler('projects:remove-file', async (event, projectId, fileI
     ));
     removed = !!removedFile;
     changed = removed;
+    if (removedFile && removedFile.source === 'figma-auto' && typeof removedFile.figmaFileKey === 'string') {
+      removedFigmaFileKey = removedFile.figmaFileKey;
+    }
     return project.files;
+  });
+    // Same transaction: a removed Figma asset leaves its file incomplete.
+    if (removedFigmaFileKey) clearFigmaAssetsCompleteForFileKeys(projectId, [removedFigmaFileKey]);
+    return mutated;
   });
   if (result && changed) {
     if (removed) reconcileProjectAssetBaselineScanSources(projectId);
@@ -29572,13 +30043,17 @@ registerTrustedIpcHandler('projects:delete', (event, id) => {
   figmaPollingRestartAfterScopeUpdate.delete(id);
   figmaPackageTransferBlocks.delete(id);
   let removed = false;
-  const result = mutateProject(id, (project, projects) => {
-    const idx = projects.indexOf(project);
-    if (idx !== -1) {
-      projects.splice(idx, 1);
-      removed = true;
-    }
-    return projects;
+  const result = withFigmaScanStateTransaction(() => {
+    const deleted = mutateProject(id, (project, projects) => {
+      const idx = projects.indexOf(project);
+      if (idx !== -1) {
+        projects.splice(idx, 1);
+        removed = true;
+      }
+      return projects;
+    });
+    if (removed) purgeFigmaScanStateForProject(id);
+    return deleted;
   });
   if (removed) {
     clearFileVisualProjectCache();
@@ -29620,6 +30095,7 @@ registerTrustedIpcHandler('projects:delete-all', () => {
   figmaInProgress.clear();
   figmaManualScanInFlight.clear();
   figmaPackageTransferBlocks.clear();
+  purgeAllFigmaScanState();
   figmaScopeRevisions.clear();
   pendingFigmaScopeUpdates.clear();
   figmaPollingRestartAfterScopeUpdate.clear();
@@ -29787,6 +30263,8 @@ registerTrustedIpcHandler('figma:connect', async (event, token) => {
   }
 
   figmaRateLimitBackoffs.clear();
+  // A new token gets a fresh /meta and seat-type check.
+  clearFigmaRequestState();
   // Start Figma polling for any currently watching projects
   const projects = getProjects();
   for (const project of projects) {
@@ -29825,6 +30303,8 @@ registerTrustedIpcHandler('figma:disconnect', async () => {
   figmaManualScanInFlight.clear();
   figmaScanTimestamps.clear();
   figmaRateLimitBackoffs.clear();
+  purgeAllFigmaScanState();
+  clearFigmaRequestState();
 
   for (const project of getProjects()) {
     if (!projectHasFigmaTrackedFiles(project)) continue;
@@ -29855,7 +30335,7 @@ registerTrustedIpcHandler('figma:scan-project', async (event, projectId) => {
   }
 
   try {
-    const result = await pollFigmaForProjectCore(projectId, true, activationToken, null);
+    const result = await pollFigmaForProjectCore(projectId, true, activationToken, null, { trigger: 'manual' });
     if (result && result.rateLimited === true) {
       return {
         success: false,
@@ -29926,7 +30406,7 @@ registerTrustedIpcHandler('figma:scan-now', async (event) => {
   const scanResults = await Promise.all(
     scannableProjects.map(async ({ project, activationToken }) => {
       try {
-        return await pollFigmaForProjectCore(project.id, false, activationToken, null);
+        return await pollFigmaForProjectCore(project.id, false, activationToken, null, { trigger: 'manual' });
       } finally {
         if (watchingActivationTokens.get(project.id) === activationToken) {
           figmaManualScanInFlight.delete(project.id);

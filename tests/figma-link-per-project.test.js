@@ -38,6 +38,7 @@ const STARTUP_QUARANTINE_SHAPED_ACTIVE_ID = '.crate-cleanup-777-1234567890123-ab
 const STARTUP_HARDLINK_TARGET_PATH = path.join(TEST_HOME, 'startup-hardlink-target.bin');
 const TEST_CACHE_QUARANTINE_PATTERN = /^\.crate-cleanup-\d+-\d+-[0-9a-f]{12}$/i;
 const activeIntervals = new Set();
+const activeIntervalCallbacks = new Map();
 const activeTimeouts = new Set();
 
 let localStoreProbeTargetPath = null;
@@ -91,11 +92,13 @@ os.homedir = () => TEST_HOME;
 global.setInterval = function trackedSetInterval(fn, delay, ...args) {
   const timer = originalSetInterval(fn, delay, ...args);
   activeIntervals.add(timer);
+  activeIntervalCallbacks.set(timer, { fn, delay, args });
   return timer;
 };
 
 global.clearInterval = function trackedClearInterval(timer) {
   activeIntervals.delete(timer);
+  activeIntervalCallbacks.delete(timer);
   return originalClearInterval(timer);
 };
 
@@ -3288,11 +3291,8 @@ test('live scan stops real Figma API requests after an image-map rate limit', as
     const url = new URL(rawUrl);
     const endpoint = `${url.pathname}${url.search}`;
     apiRequests.push(endpoint);
-    if (endpoint === '/v1/me') {
-      return figmaApiResponse(200, { id: 'tester', handle: 'tester', email: 'tester@example.com' });
-    }
-    if (endpoint === '/v1/files/FIG22/metadata') {
-      return figmaApiResponse(200, { name: 'Brand Cloud', lastModified: new Date().toISOString() });
+    if (endpoint === '/v1/files/FIG22/meta') {
+      return figmaApiResponse(200, { file: { name: 'Brand Cloud', version: '7', last_touched_at: new Date().toISOString() } });
     }
     if (endpoint === '/v1/files/FIG22') {
       return figmaApiResponse(200, {
@@ -3324,8 +3324,7 @@ test('live scan stops real Figma API requests after an image-map rate limit', as
   assert.equal(scan.success, false);
   assert.equal(scan.rateLimited, true);
   assert.deepEqual(apiRequests, [
-    '/v1/me',
-    '/v1/files/FIG22/metadata',
+    '/v1/files/FIG22/meta',
     '/v1/files/FIG22',
     '/v1/files/FIG22/images',
   ]);
@@ -4182,10 +4181,7 @@ test('pre-package scan stops real Figma API requests after a metadata rate limit
     const url = new URL(rawUrl);
     const endpoint = `${url.pathname}${url.search}`;
     apiRequests.push(endpoint);
-    if (endpoint === '/v1/me') {
-      return figmaApiResponse(200, { id: 'tester', handle: 'tester', email: 'tester@example.com' });
-    }
-    if (endpoint === '/v1/files/FIG22/metadata') {
+    if (endpoint === '/v1/files/FIG22/meta') {
       return figmaApiResponse(429, {}, { 'retry-after': '75' });
     }
     throw new Error(`Unexpected Figma API request after rate limit: ${endpoint}`);
@@ -4194,7 +4190,7 @@ test('pre-package scan stops real Figma API requests after a metadata rate limit
   const result = await callIpc('projects:pre-package-scan', project.id);
 
   assert.match(result.error, /could not securely retrieve all Figma assets/i);
-  assert.deepEqual(apiRequests, ['/v1/me', '/v1/files/FIG22/metadata']);
+  assert.deepEqual(apiRequests, ['/v1/files/FIG22/meta']);
   assert.equal(fakeStoreInstance.get('usage.packagesThisMonth'), usageBefore);
   const fresh = (await callIpc('projects:get-all')).find(item => item.id === project.id);
   assert.equal(fresh.files.length, 0);
@@ -5139,4 +5135,105 @@ test('an Entire File read failure is visible and survives the persisted rebuild'
   assert.equal(rebuiltEntry.fileFetchStatus, 'failed');
   assert.equal(rebuiltEntry.fileFetchFailureReason, 'response-too-large');
   assert.deepEqual(rebuilt.figmaSession.warnings, [warning]);
+});
+
+// ---------- PR-2 change detection (end to end through main.js) ----------
+
+async function fireFigmaPollTimerAndSettle(apiRequests) {
+  const pollers = [...activeIntervalCallbacks.values()].filter(entry => entry.delay === 60000);
+  assert.equal(pollers.length, 1, 'one 60 s Figma poller is running');
+  const before = apiRequests.length;
+  pollers[0].fn(...pollers[0].args);
+  for (let attempt = 0; attempt < 100; attempt++) {
+    await new Promise(resolve => originalSetTimeout(resolve, 10));
+    if (apiRequests.length > before) break;
+  }
+  await new Promise(resolve => originalSetTimeout(resolve, 40));
+}
+
+test('an unchanged, completely read Figma file is polled with /meta only: no Tier 1, no /me', async () => {
+  const apiRequests = [];
+  let lastTouchedAt = '2026-12-01T10:00:00Z';
+  useRealFigmaAutoTrackScan = true;
+  fetchHandler = async (rawUrl) => {
+    const url = new URL(rawUrl);
+    const endpoint = `${url.pathname}${url.search}`;
+    apiRequests.push(endpoint);
+    if (endpoint === '/v1/files/FIG22/meta') {
+      return figmaApiResponse(200, { file: { name: 'Brand Cloud', version: '7', last_touched_at: lastTouchedAt } });
+    }
+    if (endpoint === '/v1/files/FIG22') {
+      return figmaApiResponse(200, {
+        document: { id: '0:0', type: 'DOCUMENT', children: [{ id: '1:1', type: 'CANVAS', name: 'Page One', children: [] }] },
+      });
+    }
+    throw new Error(`Unexpected Figma API request: ${endpoint}`);
+  };
+  const project = await createConnectedFigmaProject('Figma Change Detection');
+  const scan = await callIpc('figma:scan-project', project.id);
+  assert.equal(scan.success, true);
+  assert.equal(apiRequests.includes('/v1/files/FIG22'), true, 'Scan Now reads the document');
+
+  apiRequests.length = 0;
+  for (let poll = 0; poll < 10; poll++) await fireFigmaPollTimerAndSettle(apiRequests);
+  assert.deepEqual([...new Set(apiRequests)], ['/v1/files/FIG22/meta'], '10 polls make only /meta requests');
+  assert.equal(apiRequests.length, 10);
+  let fresh = (await callIpc('projects:get-all')).find(item => item.id === project.id);
+  assert.equal(fresh.figmaSession.trackedFiles[0].lockStatus, 'locked', 'a skipped poll keeps the page lock');
+  let workspace = await callIpc('projects:get-asset-workspace', project.id);
+  assert.equal(workspace.trackedFigmaFiles[0].figmaScanStatus, 'ready');
+
+  // The file changes right after a read: the next timer read waits for its pace.
+  lastTouchedAt = '2026-12-01T10:05:00Z';
+  apiRequests.length = 0;
+  await fireFigmaPollTimerAndSettle(apiRequests);
+  assert.deepEqual(apiRequests, ['/v1/files/FIG22/meta']);
+  fresh = (await callIpc('projects:get-all')).find(item => item.id === project.id);
+  assert.equal(fresh.figmaSession.trackedFiles[0].readDeferredReason, 'paced');
+  workspace = await callIpc('projects:get-asset-workspace', project.id);
+  assert.equal(workspace.trackedFigmaFiles[0].figmaScanStatus, 'waiting');
+
+  // Scan Now reads the changed file at once and clears the wait.
+  apiRequests.length = 0;
+  assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+  assert.deepEqual(apiRequests, ['/v1/files/FIG22/meta', '/v1/files/FIG22']);
+  fresh = (await callIpc('projects:get-all')).find(item => item.id === project.id);
+  assert.equal(fresh.figmaSession.trackedFiles[0].readDeferredReason ?? null, null);
+  workspace = await callIpc('projects:get-asset-workspace', project.id);
+  assert.equal(workspace.trackedFigmaFiles[0].figmaScanStatus, 'ready');
+});
+
+test('replacing the Figma link purges stored scan state so the new link is read', async () => {
+  const apiRequests = [];
+  useRealFigmaAutoTrackScan = true;
+  fetchHandler = async (rawUrl) => {
+    const url = new URL(rawUrl);
+    const endpoint = `${url.pathname}${url.search}`;
+    apiRequests.push(endpoint);
+    if (endpoint === '/v1/files/FIG22/meta') {
+      return figmaApiResponse(200, { file: { name: 'Brand Cloud', version: '7', last_touched_at: '2026-12-01T10:00:00Z' } });
+    }
+    if (endpoint === '/v1/files/FIG22') {
+      return figmaApiResponse(200, {
+        document: { id: '0:0', type: 'DOCUMENT', children: [{ id: '1:1', type: 'CANVAS', name: 'Page One', children: [] }] },
+      });
+    }
+    throw new Error(`Unexpected Figma API request: ${endpoint}`);
+  };
+  const project = await createConnectedFigmaProject('Figma Link Purge');
+  assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+  apiRequests.length = 0;
+  await fireFigmaPollTimerAndSettle(apiRequests);
+  assert.deepEqual(apiRequests, ['/v1/files/FIG22/meta'], 'stored state skips the read');
+
+  const relinked = await callIpc('projects:set-figma-link', project.id, {
+    action: 'replace',
+    url: 'https://www.figma.com/file/FIG22/Brand-Cloud?page-id=1%3A1',
+    scopeMode: 'current-page',
+  });
+  assert.equal(relinked.success, true);
+  for (let attempt = 0; attempt < 100 && !apiRequests.includes('/v1/files/FIG22'); attempt++) {
+    await new Promise(resolve => originalSetTimeout(resolve, 10));
+  }
+  assert.equal(apiRequests.includes('/v1/files/FIG22'), true, 'the link change reads at once, without waiting for the poller');
 });

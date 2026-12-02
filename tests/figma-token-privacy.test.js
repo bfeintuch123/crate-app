@@ -396,6 +396,10 @@ test('autoTrackScan redacts aggregated parser extraction errors and warnings', a
   const { FigmaParser } = require('../parsers/figma');
 
   class AggregatingParser extends FigmaParser {
+    async getStoredToken() {
+      return 'token';
+    }
+
     async verifyToken() {
       return { valid: true };
     }
