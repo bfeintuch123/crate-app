@@ -45,6 +45,8 @@ replaceExactlyOnce("  readPsd: () => {\n    if (currentPsdFixture instanceof Err
 replaceExactlyOnce('  captureProjectOperation,\n  runScanOnOpen', '  applyLiveAppEvidenceRefresh, refreshWorkingSourceLocators,\n  captureProjectOperation,\n  runScanOnOpen');
 // The shared structural check of stored verification records and the output evidence read.
 replaceExactlyOnce('  captureProjectOperation,\n  runScanOnOpen', '  isStructurallyValidWorkingSourceRecord, getValidRecordedEmbeddedOutputs,\n  captureProjectOperation,\n  runScanOnOpen');
+// The scoped project view and the working-file accessors, for the counted path lookups of one call.
+replaceExactlyOnce('  captureProjectOperation,\n  runScanOnOpen', '  getIllustratorScopedProjectView, getWorkingSourceSelection,\n  captureProjectOperation,\n  runScanOnOpen');
 const compiled = new Module(harnessPath, module);
 compiled.filename = harnessPath;
 compiled.paths = Module._nodeModulePaths(__dirname);
@@ -7441,6 +7443,59 @@ function excludedSourceMembershipCases() {
       assert.ok(withOwners.stats - without.stats <= 2, JSON.stringify({ count, withOwners, without }));
       assert.ok(withOwners.receiptLookups - without.receiptLookups <= 2, JSON.stringify({ count, withOwners, without }));
     }
+  }));
+
+  // ---- Path lookups of one pass: one scoped project view and one membership call resolve each project file a
+  // fixed number of times, whatever the number of Illustrator-linked rows. The project, its accepted document
+  // and its ready Illustrator scope come from the real routes; the linked rows are added to a copy of the stored
+  // project, each naming that document as its source.
+  const lookupCostProject = async label => {
+    const W = desk('Lookups.ai'), seed = desk('Lookups-seed.png');
+    const linked = Array.from({ length: 400 }, (_, i) => desk('Lookups-linked-' + i + '.png'));
+    const f = await newProject(label);
+    [seed, ...linked].forEach((p, i) => fs.writeFileSync(p, png(700 + i))); writeWorking('.ai', W, [seed]);
+    f.current().files = [{ path: W, name: path.basename(W), ext: '.ai', source: 'manual-browse', projectRole: 'source', addedAt: Date.now() }];
+    f.current().pendingFiles = []; f.current().assetBaseline = { schemaVersion: 1, status: 'legacy-included', decision: 'include', establishedAt: Date.now() }; roundTripFakeStore();
+    await metadataTestHooks.runScanOnOpen(f.id, W, null, null, { verifySelectedSource: true });
+    assert.deepEqual(f.current().files.map(row => row.name).sort(), ['Lookups-seed.png', 'Lookups.ai'], 'the real project holds the document and its one link');
+    const counted = run => {
+      let realpaths = 0; const orig = fs.realpathSync.native;
+      fs.realpathSync.native = function (...args) { realpaths++; return orig.apply(this, args); };
+      try { return { result: run(), realpaths }; } finally { fs.realpathSync.native = orig; }
+    };
+    const measure = count => {
+      const p = structuredClone(f.current());
+      p.files.push(...linked.slice(0, count).map(filePath => ({ path: filePath, name: path.basename(filePath), ext: '.png', source: 'ai-linked',
+        projectRole: 'asset', assetOrigin: 'existing', addedAt: Date.now(), sourceDocumentPath: W, dependencyOwners: [W] })));
+      const view = counted(() => metadataTestHooks.getIllustratorScopedProjectView(p));
+      assert.equal(view.result, p, 'every linked row is in scope: the view is the project itself');
+      const membership = counted(() => metadataTestHooks.getWorkingSourceMembership(p));
+      assert.equal([...membership.result.facts.values()].filter(fact => fact.included).length, count + 2, 'the document, its link and every linked row are included');
+      return { count, view: view.realpaths, membership: membership.realpaths };
+    };
+    return { f, W, measurements: [100, 200, 400].map(measure) };
+  };
+  // Measured: 6 lookups per row plus 6. Resolving every project file again for each row gave 10,908 at 100 rows.
+  baselineTest('lookup cost: one scoped project view resolves paths linearly in Illustrator-linked rows', { timeout: 120000 }, () => withEnv(async () => {
+    const { measurements } = await lookupCostProject('view lookup cost');
+    console.log('# VIEW_LOOKUP_COST ' + JSON.stringify(measurements));
+    for (const { count, view } of measurements) assert.ok(view <= 6 * count + 32, JSON.stringify(measurements));
+  }));
+  // Measured: the membership call builds the view once and then resolves each row once more (one lookup per row
+  // plus 2): 7 per row plus 8 in all. Before, its own part was 13 per row plus 33, and 12,241 in all at 100 rows.
+  baselineTest('lookup cost: one membership call resolves each project file once beyond its scoped view', { timeout: 120000 }, () => withEnv(async () => {
+    const { f, W, measurements } = await lookupCostProject('membership lookup cost');
+    console.log('# MEMBERSHIP_LOOKUP_COST ' + JSON.stringify(measurements));
+    for (const { count, view, membership } of measurements) {
+      assert.ok(membership - view <= count + 16, JSON.stringify(measurements));
+      assert.ok(membership <= 7 * count + 48, JSON.stringify(measurements));
+    }
+    // An accessor given the key its caller already computed answers exactly as without it.
+    const p = f.current(), row = p.files.find(file => file.path === W), key = metadataTestHooks.getAssetBaselineSourceRecoveryRouteKey(p, row);
+    assert.match(key, /^[a-f0-9]{64}$/);
+    assert.deepEqual(metadataTestHooks.getWorkingSourceSelection(p, row, key), metadataTestHooks.getWorkingSourceSelection(p, row));
+    assert.deepEqual(metadataTestHooks.getWorkingSourceVerification(p, row, key), metadataTestHooks.getWorkingSourceVerification(p, row));
+    assert.equal(metadataTestHooks.getWorkingSourceVerification(p, row).status, 'scanned');
   }));
 
   // ==== Round five: receipt-based owner retirement removed ====

@@ -1026,12 +1026,12 @@ function getFigmaAssetDedupKey(record) {
 // L1: Cache stat results to avoid redundant fs.statSync calls across invocations.
 // The cache is short-lived (cleared each call) — just prevents re-stat of the same
 // path within a single dedup pass.
-function deduplicateFiles(files) {
+function deduplicateFiles(files, dedupKeyOf = getTrackedFileDedupKey) {
 
   // Pass 1: normalized path dedup (catches case/trailing-slash/relative variants)
   const seenPaths = new Set();
   const pathDeduped = files.filter(f => {
-    const norm = getTrackedFileDedupKey(f);
+    const norm = dedupKeyOf(f);
     if (seenPaths.has(norm)) return false;
     seenPaths.add(norm);
     return true;
@@ -4936,8 +4936,10 @@ function isProjectAssetBaselineSource(file) {
   return inferProjectFileRole(file) === 'source';
 }
 
-function getAssetBaselineSourceRecoveryRouteKey(project, file) {
-  const sourceKey = getTrackedFileDedupKey(file);
+// The optional last argument of this function, of getWorkingSourceSelection and of getWorkingSourceVerification
+// is a key the caller has already computed for this file in the same synchronous pass. Without it each computes
+// the key itself.
+function getAssetBaselineSourceRecoveryRouteKey(project, file, sourceKey = getTrackedFileDedupKey(file)) {
   if (!project || typeof project.id !== 'string' || !project.id || !sourceKey) return null;
   return crypto.createHash('sha256')
     .update('asset-baseline-source-route')
@@ -4980,8 +4982,7 @@ function isRecoverableWorkingSourceSelectionRecord(project, key, record) {
     pair.decision.predecessorSelectionRevision === record.revision;
 }
 
-function getWorkingSourceSelection(project, file) {
-  const key = getAssetBaselineSourceRecoveryRouteKey(project, file);
+function getWorkingSourceSelection(project, file, key = getAssetBaselineSourceRecoveryRouteKey(project, file)) {
   const records = project?.workingSourceSelections;
   if (records === undefined) return { state: 'selected', reason: null, revision: 0 };
   if (!records || typeof records !== 'object' || Array.isArray(records)) {
@@ -5054,10 +5055,10 @@ function isStructurallyValidWorkingSourceRecord(record) {
   return true;
 }
 
-function getWorkingSourceVerification(project, file) {
-  const key = getAssetBaselineSourceRecoveryRouteKey(project, file);
+function getWorkingSourceVerification(project, file, routeKey) {
+  const key = routeKey === undefined ? getAssetBaselineSourceRecoveryRouteKey(project, file) : routeKey;
   const record = project?.workingSourceVerification?.[key];
-  const selection = getWorkingSourceSelection(project, file);
+  const selection = getWorkingSourceSelection(project, file, routeKey);
   if (!record || record.selectionRevision !== selection.revision) return null;
   if (!isStructurallyValidWorkingSourceRecord(record)) return null;
   // A concrete legacy PSD scan proves capture on these bytes, but its ordinary
@@ -5244,8 +5245,27 @@ function getValidPsdExtractionReceiptParent(row) {
 }
 
 function getWorkingSourceMembership(project, packageFiles = null) {
+  // Path lookups for this one synchronous call: each raw path is resolved once and each route key hashed once
+  // (the key of a logical embedded row still resolves its parent itself). The table is local to the call and
+  // nothing reads it afterwards. getExcludedOwnerSelections, which callers run after this returns, and the two
+  // helpers it uses (ownerCandidateKeys, recordedOwnerKeys) resolve paths themselves.
+  const resolvedPaths = new Map(), routeKeys = new Map();
+  const pathOf = rawPath => {
+    if (typeof rawPath !== 'string') return normalizeTrackedFilePath(rawPath);
+    let resolved = resolvedPaths.get(rawPath);
+    if (resolved === undefined) { resolved = normalizeTrackedFilePath(rawPath); resolvedPaths.set(rawPath, resolved); }
+    return resolved;
+  };
+  const dedupKeyOf = file => getTrackedFileDedupKey(file, pathOf);
+  const routeKeyOf = file => {
+    const sourceKey = dedupKeyOf(file);
+    if (!routeKeys.has(sourceKey)) routeKeys.set(sourceKey, getAssetBaselineSourceRecoveryRouteKey(project, file, sourceKey));
+    return routeKeys.get(sourceKey);
+  };
+  const selectionOf = file => getWorkingSourceSelection(project, file, routeKeyOf(file));
+  const verificationOf = file => getWorkingSourceVerification(project, file, routeKeyOf(file));
   const scopedProject = getIllustratorScopedProjectView(project);
-  const files = deduplicateFiles(scopedProject?.files || []);
+  const files = deduplicateFiles(scopedProject?.files || [], dedupKeyOf);
   const engaged = hasWorkingSourceSelectionState(project);
   // Whether the exclusion rule below applies to this project. Kept separate
   // from `engaged`, which also gates verification and required-asset roles.
@@ -5256,24 +5276,24 @@ function getWorkingSourceMembership(project, packageFiles = null) {
   const sources = files.filter(isWorkingSourceFile);
   const canonicalSourceCounts = new Map();
   for (const file of project?.files || []) {
-    const key = getAssetBaselineSourceRecoveryRouteKey(project, file);
+    const key = routeKeyOf(file);
     canonicalSourceCounts.set(key, (canonicalSourceCounts.get(key) || 0) + 1);
   }
   // A logical embedded resource reads its parent's bytes; it is not that file.
   const physicalFiles = files.filter(file => !isScanOnSaveEmbeddedPsdFile(file));
-  const byPath = new Map(physicalFiles.map(file => [normalizeTrackedFilePath(file.path), file]));
-  const packageKeys = packageFiles && new Set(packageFiles.map(getTrackedFileDedupKey));
+  const byPath = new Map(physicalFiles.map(file => [pathOf(file.path), file]));
+  const packageKeys = packageFiles && new Set(packageFiles.map(dedupKeyOf));
   const packagePaths = packageFiles && new Set(packageFiles.filter(file => !isScanOnSaveEmbeddedPsdFile(file))
-    .map(file => normalizeTrackedFilePath(file.path)));
+    .map(file => pathOf(file.path)));
   const requiredByPath = new Map();
   const edges = new Map();
   function edge(sourcePath, resourcePath) {
-    const source = normalizeTrackedFilePath(sourcePath), target = normalizeTrackedFilePath(resourcePath);
+    const source = pathOf(sourcePath), target = pathOf(resourcePath);
     if (!source || !target || source === target) return;
     const links = edges.get(source) || new Map(); links.set(target, resourcePath); edges.set(source, links);
   }
   for (const file of files) {
-    const verification = getWorkingSourceVerification(project, file);
+    const verification = verificationOf(file);
     for (const ref of verification?.requiredReferences || []) edge(file.path, ref.path);
     if (engaged) for (const output of verification?.requiredEmbeddedOutputs || []) edge(file.path, output.path);
     const evidence = file.captureEvidence || {};
@@ -5281,8 +5301,8 @@ function getWorkingSourceMembership(project, packageFiles = null) {
     // A source-validated reconciliation disproved only this resource's former
     // PSD relationship. Keep its provenance and genuine other-root obligations.
     const detachedFromParent = file.source === 'psd-embedded' && file.psdResource?.version === 1 &&
-      file.psdResource.current === false && normalizeTrackedFilePath(file.psdResource.parentPath) &&
-      normalizeTrackedFilePath(relationshipSource) === normalizeTrackedFilePath(file.psdResource.parentPath);
+      file.psdResource.current === false && pathOf(file.psdResource.parentPath) &&
+      pathOf(relationshipSource) === pathOf(file.psdResource.parentPath);
     if (!detachedFromParent) edge(relationshipSource, file.path);
   }
   // Worker-bound current resource metadata survives direct admission and
@@ -5298,23 +5318,23 @@ function getWorkingSourceMembership(project, packageFiles = null) {
   }
   // Traverse from selected working roots, retaining source-as-asset roles and
   // all known transitive obligations. Cycles do not resurrect excluded roots.
-  for (const root of sources.filter(file => getWorkingSourceSelection(project, file).state !== 'excluded')) {
-    const rootKey = normalizeTrackedFilePath(root.path), visited = new Set([rootKey]), queue = [rootKey];
+  for (const root of sources.filter(file => selectionOf(file).state !== 'excluded')) {
+    const rootKey = pathOf(root.path), visited = new Set([rootKey]), queue = [rootKey];
     for (let index = 0; index < queue.length; index++) {
       for (const [target, rawPath] of edges.get(queue[index]) || []) {
         if (target !== rootKey) {
           const entry = requiredByPath.get(target) || { path: rawPath, sources: new Map() };
-          entry.sources.set(getAssetBaselineSourceRecoveryRouteKey(project, root), root); requiredByPath.set(target, entry);
+          entry.sources.set(routeKeyOf(root), root); requiredByPath.set(target, entry);
         }
         if (!visited.has(target)) { visited.add(target); queue.push(target); }
       }
     }
   }
-  const sourcePaths = new Set(sources.map(file => normalizeTrackedFilePath(file.path)));
+  const sourcePaths = new Set(sources.map(file => pathOf(file.path)));
   // Owners recorded on a row count only while they are still project files:
   // a removed file cannot need an asset in the package.
   const projectPhysicalPaths = new Set((project?.files || []).filter(file => !isScanOnSaveEmbeddedPsdFile(file))
-    .map(file => normalizeTrackedFilePath(file.path)));
+    .map(file => pathOf(file.path)));
   const recordedOwnerMemo = new Map();
   const recordedOwnerKeys = file => {
     if (recordedOwnerMemo.has(file)) return recordedOwnerMemo.get(file);
@@ -5334,11 +5354,11 @@ function getWorkingSourceMembership(project, packageFiles = null) {
   // resource edges; they join the ownership links here, for support only.
   if (exclusionActive && !engaged) {
     const link = (sourcePath, targetPath) => {
-      const source = normalizeTrackedFilePath(sourcePath), target = normalizeTrackedFilePath(targetPath);
+      const source = pathOf(sourcePath), target = pathOf(targetPath);
       if (!source || !target || source === target) return;
       const links = ownershipEdges.get(source) || new Map(); links.set(target, targetPath); ownershipEdges.set(source, links);
     };
-    for (const file of files) for (const output of getWorkingSourceVerification(project, file)?.requiredEmbeddedOutputs || []) link(file.path, output.path);
+    for (const file of files) for (const output of verificationOf(file)?.requiredEmbeddedOutputs || []) link(file.path, output.path);
     for (const file of [...files, ...(scopedProject?.pendingFiles || [])]) {
       const resource = file.psdResource;
       if (file.source === 'psd-embedded' && resource?.version === 1 && resource.current !== false &&
@@ -5349,32 +5369,32 @@ function getWorkingSourceMembership(project, packageFiles = null) {
   // while that file is a project file: an ownership link for support and
   // withholding only, never a requirement, count or verification input.
   if (exclusionActive) for (const file of physicalFiles) {
-    const parentKey = normalizeTrackedFilePath(getValidPsdExtractionReceiptParent(file));
-    const key = parentKey && projectPhysicalPaths.has(parentKey) && normalizeTrackedFilePath(file.path);
+    const parentKey = pathOf(getValidPsdExtractionReceiptParent(file));
+    const key = parentKey && projectPhysicalPaths.has(parentKey) && pathOf(file.path);
     if (!key || key === parentKey) continue;
     const links = ownershipEdges.get(parentKey) || new Map(); links.set(key, file.path); ownershipEdges.set(parentKey, links);
   }
   if (exclusionActive) for (const file of physicalFiles) {
     for (const ownerKey of recordedOwnerKeys(file)) {
-      const links = ownershipEdges.get(ownerKey) || new Map(); links.set(normalizeTrackedFilePath(file.path), file.path); ownershipEdges.set(ownerKey, links);
+      const links = ownershipEdges.get(ownerKey) || new Map(); links.set(pathOf(file.path), file.path); ownershipEdges.set(ownerKey, links);
     }
   }
   for (const key of recoveryGuardKeys || []) {
-    const matches = (project.files || []).filter(file=>getAssetBaselineSourceRecoveryRouteKey(project,file)===key);
+    const matches = (project.files || []).filter(file=>routeKeyOf(file)===key);
     if (matches.length !== 1 || !isWorkingSourceFile(matches[0])) { recoveryGuardInvalid = true; continue; }
-    const root = matches[0], rootPath = normalizeTrackedFilePath(root.path);
-    if (getWorkingSourceSelection(project,root).state === 'excluded' && !requiredByPath.has(rootPath)) continue;
+    const root = matches[0], rootPath = pathOf(root.path);
+    if (selectionOf(root).state === 'excluded' && !requiredByPath.has(rootPath)) continue;
     const queue = [rootPath];
     for (let index=0; index<queue.length; index++) {
       const current = queue[index]; if (recoveryGuardPaths.has(current)) continue;
       recoveryGuardPaths.add(current);
-      const canonical = (project.files || []).filter(file=>!isScanOnSaveEmbeddedPsdFile(file)&&normalizeTrackedFilePath(file.path)===current);
+      const canonical = (project.files || []).filter(file=>!isScanOnSaveEmbeddedPsdFile(file)&&pathOf(file.path)===current);
       if (canonical.length !== 1 || !byPath.has(current)) { recoveryGuardInvalid = true; continue; }
-      const row = canonical[0], verification = getWorkingSourceVerification(project,row);
+      const row = canonical[0], verification = verificationOf(row);
       if (isWorkingSourceFile(row) && (!verification || !['scanned','no-extractor'].includes(verification.status) ||
           (path.extname(row.path||'').toLowerCase()==='.psd' && verification.provider==='psd-ordinary' && verification.status==='scanned'))) recoveryGuardInvalid = true;
       for (const [target] of edges.get(current) || []) queue.push(target);
-      for (const output of verification?.requiredEmbeddedOutputs || []) { edge(row.path,output.path); queue.push(normalizeTrackedFilePath(output.path)); }
+      for (const output of verification?.requiredEmbeddedOutputs || []) { edge(row.path,output.path); queue.push(pathOf(output.path)); }
     }
   }
   // Exclusion rule. An excluded document is a row the owner excluded directly
@@ -5397,7 +5417,7 @@ function getWorkingSourceMembership(project, packageFiles = null) {
   const unretainedExcludedRoots = new Map(), excludedDocuments = new Map(), excludedAssetDocumentKeys = new Set();
   if (exclusionActive) {
     if (engaged) for (const root of sources) {
-      const selection = getWorkingSourceSelection(project, root), rootKey = normalizeTrackedFilePath(root.path);
+      const selection = selectionOf(root), rootKey = pathOf(root.path);
       if (selection.state === 'excluded' && selection.reason === 'user-excluded' && rootKey && !requiredByPath.has(rootKey)) {
         unretainedExcludedRoots.set(rootKey, root); excludedDocuments.set(rootKey, root);
       }
@@ -5406,7 +5426,7 @@ function getWorkingSourceMembership(project, packageFiles = null) {
     if (individuallyExcluded.size) for (const [key, file] of byPath) {
       if (!ownershipEdges.has(key) || isWorkingSourceFile(file) || keptAsRequired(key) || !individuallyExcluded.has(getAssetReviewExclusionKey(file)) ||
           isBulkSkippedOnlyAssetRow(project, file)) continue;
-      excludedDocuments.set(key, file); excludedAssetDocumentKeys.add(getTrackedFileDedupKey(file));
+      excludedDocuments.set(key, file); excludedAssetDocumentKeys.add(dedupKeyOf(file));
     }
   }
   // Working files follow their own selection and required rows are written,
@@ -5472,8 +5492,8 @@ function getWorkingSourceMembership(project, packageFiles = null) {
     let owned = false;
     if (DEPENDENCY_CAPTURE_SOURCES.has(captureSource)) {
       const evidence = file.captureEvidence || {};
-      const producerKey = normalizeTrackedFilePath(evidence.relationshipSourcePath || evidence.sourceDocumentPath || file.assetBaselineSourcePath);
-      const ownerKey = logicalEmbedded ? normalizeTrackedFilePath(file.parentPsd || file.path) : rowKey;
+      const producerKey = pathOf(evidence.relationshipSourcePath || evidence.sourceDocumentPath || file.assetBaselineSourcePath);
+      const ownerKey = logicalEmbedded ? pathOf(file.parentPsd || file.path) : rowKey;
       owned = !!ownerKey && (excludedOnlyPaths.has(ownerKey) || (logicalEmbedded && excludedDocuments.has(ownerKey)));
       if (producerKey) { if (!ownerExcluded(producerKey)) return null; ties.push(producerKey); }
       if (logicalEmbedded && ownerKey) ties.push(ownerKey);
@@ -5496,7 +5516,7 @@ function getWorkingSourceMembership(project, packageFiles = null) {
     const tiesFrom = new Map();
     for (const [key, file] of byPath) {
       if (isWorkingSourceFile(file)) {
-        if (!excludedDocuments.has(key) && (getWorkingSourceSelection(project, file).state === 'selected' || keptAsRequired(key))) writtenPaths.add(key);
+        if (!excludedDocuments.has(key) && (selectionOf(file).state === 'selected' || keptAsRequired(key))) writtenPaths.add(key);
         continue;
       }
       if (keptAsRequired(key)) { writtenPaths.add(key); continue; }
@@ -5525,11 +5545,11 @@ function getWorkingSourceMembership(project, packageFiles = null) {
   const counts = { selectedWorkingSources: 0, excludedWorkingSources: 0, invalidWorkingSources: 0, includedAssets: 0,
     excludedAssets: 0, unresolvedVerification: 0, missingRequiredReferences: 0, relationshipHolds: 0 };
   for (const file of files) {
-    const source = isWorkingSourceFile(file), selection = source ? getWorkingSourceSelection(project, file) : null;
+    const source = isWorkingSourceFile(file), selection = source ? selectionOf(file) : null;
     const requiredBy = isScanOnSaveEmbeddedPsdFile(file) ? [] :
-      [...(requiredByPath.get(normalizeTrackedFilePath(file.path))?.sources.values() || [])];
+      [...(requiredByPath.get(pathOf(file.path))?.sources.values() || [])];
     const selectedSource = source && selection.state === 'selected';
-    const recoveryGuarded = recoveryGuardPaths.has(normalizeTrackedFilePath(file.path));
+    const recoveryGuarded = recoveryGuardPaths.has(pathOf(file.path));
     const includedAsDependency = (engaged || recoveryGuarded) && requiredBy.length > 0;
     // Withhold a row only under the exclusion rule above: an excluded document
     // reaches it, its own evidence ties it only to excluded documents and rows
@@ -5543,16 +5563,16 @@ function getWorkingSourceMembership(project, packageFiles = null) {
         excludedSourceOnly = !!ties && !ties.some(key => writtenPaths.has(key));
         withheld = excludedSourceOnly && !isOwnerKeptAfterSourceExclusion(project, file, ownerIntentMemo) && !isExistingIncludeEpisodeCurrent(file);
       } else {
-        const key = normalizeTrackedFilePath(file.path);
+        const key = pathOf(file.path);
         excludedSourceOnly = evidenceRows.has(key) && !supportedPaths.has(key);
         withheld = withholdable.has(key) && !supportedPaths.has(key);
       }
     }
     const eligible = source ? (selectedSource || includedAsDependency)
       : ((!isReviewExcluded(file) && !withheld) || includedAsDependency);
-    const included = eligible && (!packageKeys || packageKeys.has(getTrackedFileDedupKey(file)));
-    const verification = getWorkingSourceVerification(project, file);
-    const persistedVerification = Object.hasOwn(project.workingSourceVerification || {}, getAssetBaselineSourceRecoveryRouteKey(project, file));
+    const included = eligible && (!packageKeys || packageKeys.has(dedupKeyOf(file)));
+    const verification = verificationOf(file);
+    const persistedVerification = Object.hasOwn(project.workingSourceVerification || {}, routeKeyOf(file));
     // An untouched root with no concrete scan obligation keeps legacy readiness.
     // Known scan results and required roles consume their actual obligations,
     // never an invented demand for exhaustive inventory certification.
@@ -5571,14 +5591,14 @@ function getWorkingSourceMembership(project, packageFiles = null) {
     const retainedSourceIntent = selectedSource && (selection.revision > 0 ||
       (persistedVerification && !unscannedExcludedRole && !dormantClean));
     const packageSelectionOmitted = (engaged || recoveryGuarded) && packageKeys && eligible &&
-      (recoveryGuarded || includedAsDependency || retainedSourceIntent) && !packageKeys.has(getTrackedFileDedupKey(file));
+      (recoveryGuarded || includedAsDependency || retainedSourceIntent) && !packageKeys.has(dedupKeyOf(file));
     const unresolved = packageSelectionOmitted || selection?.state === 'invalid' || (verificationRequired &&
       (!verification || !['scanned', 'no-extractor'].includes(verificationStatus) || verification.unresolved.length > 0));
-    facts.set(getTrackedFileDedupKey(file), { sourceSelection: selection?.state || null, selectionReason: selection?.reason || null,
+    facts.set(dedupKeyOf(file), { sourceSelection: selection?.state || null, selectionReason: selection?.reason || null,
       selectionRevision: selection?.revision ?? null, includedAsDependency, included, excludedSourceOnly,
       ...(selection?.state === 'invalid' && selection.reason === 'continuation-identity-changed' &&
         selection.revision < Number.MAX_SAFE_INTEGER &&
-        canonicalSourceCounts.get(getAssetBaselineSourceRecoveryRouteKey(project, file)) === 1 ? { selectionRecovery: {
+        canonicalSourceCounts.get(routeKeyOf(file)) === 1 ? { selectionRecovery: {
           version: 1, reason: selection.reason, expectedRevision: selection.revision,
           actions: ['exclude', ...(getExplicitWorkingFileIdentity(project, file) ? ['restore'] : [])],
         } } : {}),
@@ -5602,11 +5622,11 @@ function getWorkingSourceMembership(project, packageFiles = null) {
     const knownReasons = new Set(['psd-extraction-receipt-unverified', 'psd-resource-identity-ambiguous', 'psd-resource-domain-changed',
       'psd-resource-continuity-unverified', 'legacy-psd-object-association-unverified']);
     const includedSourcePaths = new Set(requiredByPath.keys());
-    for (const file of files) if (facts.get(getTrackedFileDedupKey(file))?.included) {
+    for (const file of files) if (facts.get(dedupKeyOf(file))?.included) {
       // Logical embedded assets still read the parent even if its physical
       // working-source role is excluded. Keep that concrete ambiguity active.
       const sourcePath = isScanOnSaveEmbeddedPsdFile(file) ? file.parentPsd || file.path : file.path;
-      includedSourcePaths.add(normalizeTrackedFilePath(sourcePath));
+      includedSourcePaths.add(pathOf(sourcePath));
     }
     // Legacy association ambiguity concerns the legacy members actually read,
     // not the physical parent's unrelated, current validated representation.
@@ -5614,8 +5634,8 @@ function getWorkingSourceMembership(project, packageFiles = null) {
     for (const file of [...files, ...(scopedProject?.pendingFiles || [])]) {
       const legacyParent = isScanOnSaveEmbeddedPsdFile(file) ? file.parentPsd || file.path
         : file.source === 'psd-embedded' && !file.psdResource ? file.assetBaselineSourcePath : null;
-      const parent = normalizeTrackedFilePath(legacyParent);
-      if (parent && (facts.get(getTrackedFileDedupKey(file))?.included ||
+      const parent = pathOf(legacyParent);
+      if (parent && (facts.get(dedupKeyOf(file))?.included ||
           (!(files.includes(file)) && !isAssetReviewFileExcluded(project, file) && includedSourcePaths.has(parent)))) {
         includedLegacyParentPaths.add(parent);
       }
@@ -5626,7 +5646,7 @@ function getWorkingSourceMembership(project, packageFiles = null) {
         hold.sourcePath.length > 16384 || hold.sourcePath.includes('\0') ||
         Object.keys(hold).some(key => key !== 'reason' && key !== 'sourcePath') ||
         (hold.reason === 'legacy-psd-object-association-unverified' ? includedLegacyParentPaths : includedSourcePaths)
-          .has(normalizeTrackedFilePath(hold.sourcePath))).length : 1;
+          .has(pathOf(hold.sourcePath))).length : 1;
   }
   const records = project?.workingSourceSelections;
   const selectionInvalid = engaged && (!records || typeof records !== 'object' || Array.isArray(records) || Object.entries(records).some(([key, record]) =>
@@ -5635,21 +5655,21 @@ function getWorkingSourceMembership(project, packageFiles = null) {
     .map(file => sanitizeRendererSourceName(file.name || path.basename(file.path || '')) || 'Asset');
   const membership = { facts, counts, requiredByPath, getExcludedOwnerSelections, excludedAssetDocumentKeys, choiceReviewNames, blocked: recoveryGuardInvalid || hasWorkingSourceRecoveryHold(project) || selectionInvalid || counts.relationshipHolds > 0 ||
     (engaged && (counts.unresolvedVerification > 0 || counts.missingRequiredReferences > 0)) ||
-    [...recoveryGuardPaths].some(key=>{ const row=byPath.get(key), fact=row&&facts.get(getTrackedFileDedupKey(row));
+    [...recoveryGuardPaths].some(key=>{ const row=byPath.get(key), fact=row&&facts.get(dedupKeyOf(row));
       return !row || !fs.existsSync(row.path) || (packagePaths&&!packagePaths.has(key)) || (isWorkingSourceFile(row)&&
-        (!fact?.included || !['scanned','no-extractor'].includes(fact.verificationStatus) || getWorkingSourceVerification(project,row)?.unresolved?.length)); }) };
+        (!fact?.included || !['scanned','no-extractor'].includes(fact.verificationStatus) || verificationOf(row)?.unresolved?.length)); }) };
   // Only a concrete producer receipt creates an output-byte obligation. Keep
   // source scan validity separate, and share the same assessment with workspace,
   // package review and their final post-await disk/fact rechecks.
   if ((engaged || recoveryGuardPaths.size) && packageFiles && files.some(file =>
-      getWorkingSourceVerification(project, file)?.requiredEmbeddedOutputs?.length > 0)) {
+      verificationOf(file)?.requiredEmbeddedOutputs?.length > 0)) {
     const unavailable = getUnsatisfiedWorkingPsdOutputEntries(project, membership, packageFiles);
     for (const index of unavailable) {
-      const file = packageFiles[index], fact = facts.get(getTrackedFileDedupKey(file));
+      const file = packageFiles[index], fact = facts.get(dedupKeyOf(file));
       if (!fact) continue;
       const alreadyUnresolved = fact.sourceSelection === 'invalid' || (fact.verificationRequired &&
         (!['scanned', 'no-extractor'].includes(fact.verificationStatus) ||
-          (getWorkingSourceVerification(project, file)?.unresolved.length || 0) > 0));
+          (verificationOf(file)?.unresolved.length || 0) > 0));
       if (!alreadyUnresolved) counts.unresolvedVerification++;
       fact.verificationRequired = true;
       fact.verificationStatus = 'incomplete';
@@ -13678,11 +13698,14 @@ function getEmbeddedPsdDedupKey(file) {
   return `embedded-psd:${parent}:${index}:${originalName || safeName}`;
 }
 
-function getTrackedFileDedupKey(file) {
+// `normalizePath`, when it is a function, is one synchronous pass's own path lookup (getWorkingSourceMembership
+// passes one so that it resolves each path once). Anything else means the plain lookup: this function is also
+// handed straight to .map, which supplies an index in that position. A logical embedded row keeps its own lookup.
+function getTrackedFileDedupKey(file, normalizePath) {
   if (file && file.embedded && file.source === 'scan-on-save-embedded') {
     return getEmbeddedPsdDedupKey(file);
   }
-  return normalizeTrackedFilePath(file.path);
+  return (typeof normalizePath === 'function' ? normalizePath : normalizeTrackedFilePath)(file.path);
 }
 
 // --- lsof Polling (Tier 1 linked-asset capture) ---
@@ -17478,8 +17501,10 @@ function updateIllustratorActivationScope(projectId, activationToken, queryResul
   illustratorVerificationIncompleteByProject.delete(projectId);
   return { scope, project, ready: true }; }
 function getIllustratorRelationshipSourcePath(fileEntry, observation = {}) { const evidence = observation.liveEvidence || {}; return normalizeTrackedFilePath(observation.relationshipSourcePath || evidence.relationshipSourcePath || evidence.sourceDocumentPath || fileEntry?.sourceDocumentPath); }
+// A snapshot passed as observation.projectFilePaths is checked against the project (same length, same file
+// objects, same raw paths) the first time a call needs a project file's path, and never for a file that needs none.
 function createIllustratorProjectFilePathSnapshot(projectFiles) { const files = Array.isArray(projectFiles) ? projectFiles : []; return { entries: files.map(file => ({ file, rawPath: file && file.path })), paths: files.map(file => normalizeTrackedFilePath(file && file.path)) }; }
-function isIllustratorScopedFileAllowed(project, fileEntry, observation = {}) { if (!project || !fileEntry) return true; if (isExplicitUserCapturedFile(fileEntry)) return true; const projectFiles = Array.isArray(project.files) ? project.files : []; const projectFilePathSnapshot = observation.projectFilePaths && !Array.isArray(observation.projectFilePaths) ? observation.projectFilePaths : null; const projectFilePaths = projectFilePathSnapshot && Array.isArray(projectFilePathSnapshot.entries) && Array.isArray(projectFilePathSnapshot.paths) && projectFilePathSnapshot.entries.length === projectFiles.length && projectFilePathSnapshot.paths.length === projectFiles.length && projectFilePathSnapshot.entries.every((entry, index) => entry && entry.file === projectFiles[index] && entry.rawPath === (projectFiles[index] && projectFiles[index].path)) ? projectFilePathSnapshot.paths : null; const projectFilePathAt = index => projectFilePaths ? projectFilePaths[index] : normalizeTrackedFilePath(projectFiles[index] && projectFiles[index].path); const hasPersistedBaselineSource = typeof fileEntry.assetBaselineSourcePath === 'string'; if (observation.explicitBaselineRelationship === true || hasPersistedBaselineSource) { const sourcePath = normalizeTrackedFilePath(fileEntry.assetBaselineSourcePath) || getIllustratorRelationshipSourcePath(fileEntry, observation); const acceptedSource = projectFiles.find((file, index) => projectFilePathAt(index) === sourcePath); return !!acceptedSource && isProjectAssetBaselineSource(acceptedSource); } if (getScopedFileAppFamily(project, fileEntry, observation) !== 'illustrator') return true; const normalizedPath = normalizeTrackedFilePath(fileEntry.path), scope = getIllustratorActivationScope(project.id);
+function isIllustratorScopedFileAllowed(project, fileEntry, observation = {}) { if (!project || !fileEntry) return true; if (isExplicitUserCapturedFile(fileEntry)) return true; const projectFiles = Array.isArray(project.files) ? project.files : []; const projectFilePathSnapshot = observation.projectFilePaths && !Array.isArray(observation.projectFilePaths) ? observation.projectFilePaths : null; let projectFilePaths; const validProjectFilePaths = () => projectFilePathSnapshot && Array.isArray(projectFilePathSnapshot.entries) && Array.isArray(projectFilePathSnapshot.paths) && projectFilePathSnapshot.entries.length === projectFiles.length && projectFilePathSnapshot.paths.length === projectFiles.length && projectFilePathSnapshot.entries.every((entry, index) => entry && entry.file === projectFiles[index] && entry.rawPath === (projectFiles[index] && projectFiles[index].path)) ? projectFilePathSnapshot.paths : null; const projectFilePathAt = index => { if (projectFilePaths === undefined) projectFilePaths = validProjectFilePaths(); return projectFilePaths ? projectFilePaths[index] : normalizeTrackedFilePath(projectFiles[index] && projectFiles[index].path); }; const hasPersistedBaselineSource = typeof fileEntry.assetBaselineSourcePath === 'string'; if (observation.explicitBaselineRelationship === true || hasPersistedBaselineSource) { const sourcePath = normalizeTrackedFilePath(fileEntry.assetBaselineSourcePath) || getIllustratorRelationshipSourcePath(fileEntry, observation); const acceptedSource = projectFiles.find((file, index) => projectFilePathAt(index) === sourcePath); return !!acceptedSource && isProjectAssetBaselineSource(acceptedSource); } if (getScopedFileAppFamily(project, fileEntry, observation) !== 'illustrator') return true; const normalizedPath = normalizeTrackedFilePath(fileEntry.path), scope = getIllustratorActivationScope(project.id);
   if (isExplicitUserCapturedFile(fileEntry) || isAcceptedPendingCapturedFile(project, fileEntry) || projectFiles.some((file, index) => projectFilePathAt(index) === normalizedPath && isAcceptedIllustratorProjectFile(project, file))) return true; if (!scope || !normalizedPath) return false; if (scope.allowedLinkedPaths.has(normalizedPath) || scope.admittedDocumentPaths.has(normalizedPath)) return true; if (scope.status !== 'ready' || scope.excludedLinkedPaths.has(normalizedPath) || scope.baselineDocumentPaths.has(normalizedPath)) return false; const sourcePath = getIllustratorRelationshipSourcePath(fileEntry, observation); return sourcePath ? scope.admittedDocumentPaths.has(sourcePath) : (!isWeakBroadObserverFile(fileEntry) && ILLUSTRATOR_SOURCE_EXTENSIONS.has(path.extname(fileEntry.path || '').toLowerCase())); }
 function getScopedRecordAppFamily(value) { const normalized = normalizeLiveCaptureReason(value, ''); if (!normalized) return null; if (CAPTURE_SOURCE_APP_FAMILY.has(normalized)) return CAPTURE_SOURCE_APP_FAMILY.get(normalized); if (normalized === 'illustrator' || normalized.startsWith('ai-') || normalized.includes('illustrator')) return 'illustrator'; if (normalized === 'photoshop' || normalized.startsWith('psd-') || normalized.startsWith('ps-') || normalized.includes('photoshop')) return 'photoshop'; if (normalized === 'indesign' || normalized.startsWith('indd-') || normalized.includes('indesign')) return 'indesign'; if (normalized === 'figma' || normalized.startsWith('fig-') || normalized.includes('figma')) return 'figma'; if (normalized.includes('powerpoint') || normalized.includes('keynote') || normalized.includes('presentation')) return 'presentation'; if (normalized === 'generic' || normalized.startsWith('lastused-') || normalized === 'manual-browse' || normalized === 'lsof') return 'generic'; return null; } function getScopedRecordFamilies(record) { const values = [record?.appFamily, record?.source, record?.explicitUserAuthority?.source, record?.captureEvidence?.appFamily, record?.captureEvidence?.source, record?.captureEvidence?.observerMethod, record?.latest?.appFamily, record?.latest?.source, record?.latest?.observerMethod, record?.observer?.appFamily, record?.observer?.method, record?.payload?.appFamily, record?.payload?.source, record?.payload?.authoritySource, record?.payload?.observer?.method]; return new Set(values.map(getScopedRecordAppFamily).filter(Boolean)); }
 const SCOPED_PRIMARY_PATH_FIELDS = ['path', 'filePath', 'localPath', 'normalizedPath']; function isScopedRecord(value) { return isRecord(value) && ['id', 'fileId', 'evidenceKey', 'path', 'source', 'appFamily', 'captureEvidence', 'latest', 'observer', 'relationType', 'subjectNodeId', 'objectNodeId', 'type'].some(key => Object.prototype.hasOwnProperty.call(value, key)); } function scopedRecordIdentities(entry) { const item = entry.item, ids = [item.id, item.fileId, item.evidenceKey]; if (!Array.isArray(entry.parent) && typeof entry.key === 'string' && !['captureEvidence', 'latest', 'observer', 'payload', 'metadata'].includes(entry.key)) ids.push(entry.key); return ids.filter(value => typeof value === 'string'); } function scopedRecordPrimaryPath(record, key, nodePaths, ledgerPaths) { const values = [...SCOPED_PRIMARY_PATH_FIELDS.map(field => record?.[field]), ...SCOPED_PRIMARY_PATH_FIELDS.map(field => record?.latest?.[field]), ...SCOPED_PRIMARY_PATH_FIELDS.map(field => record?.payload?.[field])]; for (const value of values) { const normalized = typeof value === 'string' && (path.isAbsolute(value) || /normalizedPath/.test(key || '')) ? normalizeTrackedFilePath(value) : null; if (normalized) return normalized; } return ledgerPaths.get(key) || nodePaths.get(record?.objectNodeId) || (typeof key === 'string' && path.isAbsolute(key) ? normalizeTrackedFilePath(key) : null); }
@@ -17589,7 +17614,9 @@ function keepEligibleOwnerSourceNames(record, allowed) {
     if (!name || !allowed.has(name.toLowerCase())) delete record[field];
   }
 }
-function getIllustratorScopedProjectView(project) { if (!project) return project; const scope = getIllustratorActivationScope(project.id), hiddenPaths = new Set(scope ? [...scope.baselineDocumentPaths, ...scope.excludedLinkedPaths] : []), hiddenPendingPaths = new Set(), stalePendingFiles = new Set(), scopeAllowedPaths = new Set(); const failedReadingView = createFailedReadingView(project, scope); for (const file of [...(project.files || []), ...(project.pendingFiles || [])]) { const filePath = normalizeTrackedFilePath(file?.path); if ((project.pendingFiles || []).includes(file) && !isCurrentWatchSessionPendingFile(project, file)) { hiddenPaths.add(filePath); hiddenPendingPaths.add(filePath); stalePendingFiles.add(file); } else if (!isIllustratorScopedFileAllowed(project, file) && !isShownWhileReadingsFail(failedReadingView, scope, file)) hiddenPaths.add(filePath); else if (hiddenPaths.has(filePath) && !hiddenPendingPaths.has(filePath) && getScopedFileAppFamily(project, file) === 'illustrator') scopeAllowedPaths.add(filePath); } hiddenPaths.delete(null); if (!hiddenPaths.size) return project;
+// One project-file path snapshot per call: the scope check reuses it for every file instead of resolving every
+// project file again, and the loop reuses a project file's own entry. It is not kept after the call returns.
+function getIllustratorScopedProjectView(project) { if (!project) return project; const scope = getIllustratorActivationScope(project.id), hiddenPaths = new Set(scope ? [...scope.baselineDocumentPaths, ...scope.excludedLinkedPaths] : []), hiddenPendingPaths = new Set(), stalePendingFiles = new Set(), scopeAllowedPaths = new Set(); const failedReadingView = createFailedReadingView(project, scope); const projectFilePaths = createIllustratorProjectFilePathSnapshot(Array.isArray(project.files) ? [...project.files] : []), scopeObservation = { projectFilePaths }; let fileIndex = 0; for (const file of [...(project.files || []), ...(project.pendingFiles || [])]) { const known = projectFilePaths.entries[fileIndex], knownPath = projectFilePaths.paths[fileIndex++], filePath = known && known.file === file && known.rawPath === file?.path ? knownPath : normalizeTrackedFilePath(file?.path); if ((project.pendingFiles || []).includes(file) && !isCurrentWatchSessionPendingFile(project, file)) { hiddenPaths.add(filePath); hiddenPendingPaths.add(filePath); stalePendingFiles.add(file); } else if (!isIllustratorScopedFileAllowed(project, file, scopeObservation) && !isShownWhileReadingsFail(failedReadingView, scope, file)) hiddenPaths.add(filePath); else if (hiddenPaths.has(filePath) && !hiddenPendingPaths.has(filePath) && getScopedFileAppFamily(project, file) === 'illustrator') scopeAllowedPaths.add(filePath); } hiddenPaths.delete(null); if (!hiddenPaths.size) return project;
   const nodePaths = new Map(), ledgerPaths = new Map(); for (const hiddenPath of hiddenPaths) { nodePaths.set(createNodeId(NODE_TYPES.FILE, { normalizedPath: hiddenPath }), hiddenPath); const ledgerId = getLiveEvidenceKeyHash(hiddenPath); if (ledgerId) ledgerPaths.set(ledgerId, hiddenPath); } for (const [id, node] of Object.entries(project.provenance?.nodes || {})) { const nodePath = normalizeTrackedFilePath(node?.path || node?.normalizedPath); if (hiddenPaths.has(nodePath)) { nodePaths.set(id, nodePath); if (typeof node?.id === 'string') nodePaths.set(node.id, nodePath); } }
   const hiddenEntries = new WeakMap(), records = [], infos = [], infoByObject = new WeakMap(), markHidden = (parent, key) => { if (!parent) return false; let keys = hiddenEntries.get(parent); if (!keys) hiddenEntries.set(parent, keys = new Set()); const fresh = !keys.has(key); keys.add(key); return fresh; }, isHidden = (parent, key) => !!hiddenEntries.get(parent)?.has(key); let collected = 0; const collect = (value, parent, key, ancestors) => { if (!Array.isArray(value) && !isRecord(value)) return; if (++collected > 50000 || ancestors.has(value)) { markHidden(parent, key); return; } if (isScopedRecord(value)) records.push({ item: value, parent, key }); ancestors.add(value); try { for (const [childKey, child] of Object.entries(value)) { if (path.isAbsolute(childKey) && hiddenPaths.has(normalizeTrackedFilePath(childKey))) markHidden(value, childKey); else collect(child, value, childKey, ancestors); } } catch (_) { markHidden(parent, key); } finally { ancestors.delete(value); } }; for (const [key, value] of Object.entries(project)) collect(value, project, key, new Set());
   for (const entry of records) { const families = getScopedRecordFamilies(entry.item); if ((project.files || []).includes(entry.item) || (project.pendingFiles || []).includes(entry.item)) { const family = getScopedFileAppFamily(project, entry.item); if (family) families.add(family); } const info = { families, primaryPath: scopedRecordPrimaryPath(entry.item, entry.key, nodePaths, ledgerPaths), authorized: false, entry }; infos.push(info); infoByObject.set(entry.item, info); } const allowedPaths = new Set(scopeAllowedPaths); for (const info of infos) if (!stalePendingFiles.has(info.entry.item) && hiddenPaths.has(info.primaryPath) && !info.families.has('illustrator') && (info.families.size || isExplicitUserCapturedFile(info.entry.item))) allowedPaths.add(info.primaryPath); for (const info of infos) info.authorized = !stalePendingFiles.has(info.entry.item) && allowedPaths.has(info.primaryPath) && ((scopeAllowedPaths.has(info.primaryPath) && info.families.size === 1 && info.families.has('illustrator')) || (!info.families.has('illustrator') && info.families.size > 0) || isExplicitUserCapturedFile(info.entry.item) || (info.entry.item.type === NODE_TYPES.FILE && info.families.size === 0)); const retainingOwnersFor = createRetainedSharedIllustratorOwnerLookup(project, scope, hiddenPaths); for (const info of infos) info.retainingOwners = retainingOwnersFor(info.entry.item).map(file => infoByObject.get(file)).filter(Boolean); const hasVisibleRetainingOwner = info => info.retainingOwners.some(owner => !isHidden(owner.entry.parent, owner.entry.key));
