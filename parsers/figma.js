@@ -516,8 +516,12 @@ function currentPageScopeWarning(statusReason, failureReason = null) {
   }
 }
 
+// Reason keys Crate itself produces.  The generic redaction treats the word
+// "token" as sensitive, which would hide 'invalid-token' from the auth check.
+const FIGMA_SAFE_COUNT_KEYS = new Set(['invalid-token']);
+
 function incrementCount(target, key) {
-  const safeKey = formatFigmaParserScalar(key || 'unknown', 'unknown');
+  const safeKey = FIGMA_SAFE_COUNT_KEYS.has(key) ? key : formatFigmaParserScalar(key || 'unknown', 'unknown');
   target[safeKey] = (target[safeKey] || 0) + 1;
 }
 
@@ -1702,6 +1706,8 @@ class FigmaParser extends BaseParser {
       if (metaReason !== 'access-denied' && metaReason !== 'file-not-found') {
         return recordFailure(metaErr);
       }
+      // A low seat's timer never spends a Tier 1 request on the fallback.
+      if (options && options.noDepthFallback === true) return recordFailure(metaErr);
       // 403/404 on /meta: try the Tier 1 depth=1 source once.
       try {
         return await depthOneMetadata(true);
@@ -1869,7 +1875,8 @@ class FigmaParser extends BaseParser {
         };
         const meta = await this.getFileMetadata(fileKey, candidateDiagnostic, apiBudget, {
           token,
-          noMeta: options.noMeta === true
+          noMeta: options.noMeta === true,
+          noDepthFallback: options.noDepthFallback === true
         });
         if (meta) {
           candidateDiagnostic.metadataStatus = 'success';
@@ -2426,7 +2433,8 @@ class FigmaParser extends BaseParser {
       fileKeys,
       apiBudget,
       token,
-      noMeta: options.noMeta === true
+      noMeta: options.noMeta === true,
+      noDepthFallback: options.noDepthFallback === true
     });
 
     // Handle both old array format and new {recentFiles, errors} format

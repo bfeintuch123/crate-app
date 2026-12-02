@@ -7452,6 +7452,10 @@ function setupMainProcessListeners() {
     }
     // Update scan status line
     updateFigmaScanStatus(data);
+    // A scan can discover that the token cannot read /meta; refresh the hint.
+    if (!$('#figma-connected')?.classList?.contains('hidden')) {
+      renderFigmaSettings().catch((e) => logRendererError('Figma settings refresh failed', e));
+    }
   });
 
   // Figma scan error notification
