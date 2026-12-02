@@ -549,7 +549,12 @@ async function fetchStreamWithLimits({
       if (whole.length > wholeLimit) {
         throw new FigmaNetworkError('response-too-large', { sizeFacts: responseSizeFacts(response, 'read') });
       }
-      if (whole.length > 0) await onChunk(whole);
+      if (whole.length > 0) {
+        if (callerAborted) throw new FigmaNetworkError('timeout');
+        // An abort also interrupts a consumer that is applying backpressure.
+        await Promise.race([onChunk(whole), abortRace]);
+        if (callerAborted) throw new FigmaNetworkError('timeout');
+      }
       activeResponse = null;
       return { response, bytes: whole.length };
     }

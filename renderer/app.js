@@ -713,6 +713,9 @@ function setSelectedProject(projectId, { invalidate = false, restoreFocus = true
     } catch (_) {}
   }
 
+  // The previous project's review is abandoned by this switch or reset.
+  const abandonedReviewProjectId = packageReviewModalProjectId || state.selectedProjectId;
+  const abandonedReviewToken = state.packageReviewToken;
   state.selectedProjectId = nextProjectId;
   projectSelectionEpoch += 1;
   assetReviewBatchProjection = null;
@@ -731,6 +734,7 @@ function setSelectedProject(projectId, { invalidate = false, restoreFocus = true
   packageReviewConfirmationId += 1;
   packageReviewConfirmationInFlight = false;
   state.packageReviewToken = null;
+  notifyPackageReviewClosed(abandonedReviewProjectId, abandonedReviewToken);
   packageReviewModalProjectId = null;
   packageReviewModalSelectionEpoch = null;
   packageReviewModalRequestId = null;
@@ -5064,8 +5068,19 @@ function showPackageSuccessModal() {
   return true;
 }
 
+// Tells main a review was abandoned, so Figma changes held for it can land.
+// Only for genuine abandonment: packaging consumes its own token.
+function notifyPackageReviewClosed(projectId, reviewToken) {
+  if (typeof projectId !== 'string' || !projectId || typeof reviewToken !== 'string' || !reviewToken) return;
+  try {
+    const pending = window.crate?.packageReviewClosed?.(projectId, reviewToken);
+    if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+  } catch (_) {}
+}
+
 function cancelPackageReview() {
   if (packageReviewConfirmationInFlight) return;
+  notifyPackageReviewClosed(packageReviewModalProjectId || state.selectedProjectId, state.packageReviewToken);
   state.packageReviewToken = null;
   // A refresh may own a newer lease than the still-visible review.
   packageReviewRequestId += 1;
@@ -5092,6 +5107,7 @@ function changePackageReviewSelection() {
   if (packageReviewConfirmationInFlight || !packageReviewModalProjectId ||
       packageReviewModalProjectId !== state.selectedProjectId ||
       packageReviewModalSelectionEpoch !== projectSelectionEpoch) return;
+  notifyPackageReviewClosed(packageReviewModalProjectId, state.packageReviewToken);
   state.packageReviewToken = null;
   state.assetReviewOpen = true;
   packageReviewRequestId += 1;
@@ -6487,7 +6503,13 @@ async function showPackageModal({
           ? window.crate.preparePackageReview(projectId)
           : window.crate.preparePackageReview(projectId, reviewedOutputPath))
   );
-  if (!isCurrentRequest()) return false;
+  if (!isCurrentRequest()) {
+    // A review this request no longer shows must not stay open in main.
+    if (review?.projectId === projectId && typeof review.token === 'string') {
+      notifyPackageReviewClosed(projectId, review.token);
+    }
+    return false;
+  }
   if (review?.projectId && review.projectId !== projectId) return false;
   // These refusals come with no file list, so the review has no counts to show.
   const refusalInventory = Array.isArray(review?.files) ? {} : { inventoryUnavailable: true };

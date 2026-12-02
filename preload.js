@@ -53,6 +53,7 @@ contextBridge.exposeInMainWorld('crate', {
     : (outputPath === undefined
       ? ipcRenderer.invoke('projects:prepare-package-review', id)
       : ipcRenderer.invoke('projects:prepare-package-review', id, outputPath)),
+  packageReviewClosed: (projectId, reviewToken) => ipcRenderer.invoke('projects:package-review-closed', projectId, reviewToken),
   packageProject: (id, outputPath, reviewToken, preScanProofToken) => preScanProofToken !== undefined
     ? ipcRenderer.invoke('projects:package', id, outputPath, reviewToken, preScanProofToken)
     : ipcRenderer.invoke('projects:package', id, outputPath, reviewToken),

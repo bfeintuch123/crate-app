@@ -20,7 +20,8 @@ const FIGMA_READER_LIMITS = Object.freeze({
   // Bounds on everything the slim copy keeps, so a pathological document is
   // refused as too-large before the reader can run out of memory.
   maxTotalKeptStringBytes: 256 * 1024 * 1024,
-  maxKeptEntries: 12_000_000,
+  // An ordinary node keeps about 5 entries, so the node cap is met first.
+  maxKeptEntries: 15_000_000,
   maxNodes: 3_000_000,
   maxImageRefs: 500_000,
   maxImageNodes: 1_000_000,
@@ -123,17 +124,10 @@ const ESCAPE_BYTES = new Set([0x22, 0x5c, 0x2f, 0x62, 0x66, 0x6e, 0x72, 0x74]);
 
 // Collects the raw bytes of a kept string or number, bounded.
 class ByteCollector {
-  constructor(limit, budget = null) {
+  constructor(limit) {
     this.limit = limit;
-    this.budget = budget;
     this.parts = [];
     this.length = 0;
-  }
-
-  charge(bytes) {
-    if (!this.budget) return;
-    this.budget.used += bytes;
-    if (this.budget.used > this.budget.limit) throw new FigmaReaderError('too-large');
   }
 
   push(buffer, start, end) {
@@ -208,6 +202,11 @@ function createFigmaDocumentTokenizer(limits = FIGMA_READER_LIMITS, { locateNode
     }
     if (frame.kind === 'object') {
       if (keep && frame.target && frame.pendingKey !== null) {
+        // Names inside the two property maps are document data the slim copy
+        // keeps, so they count like kept strings.
+        if (frame.role === ROLE.PROP_MAP || frame.role === ROLE.PROP_DEF_MAP) {
+          chargeKeptString(Buffer.byteLength(frame.pendingKey));
+        }
         // An own data property, as JSON.parse creates, even for "__proto__".
         Object.defineProperty(frame.target, frame.pendingKey, {
           value, writable: true, enumerable: true, configurable: true,
@@ -340,9 +339,12 @@ function createFigmaDocumentTokenizer(limits = FIGMA_READER_LIMITS, { locateNode
     // The walks only use IMAGE paints; other paints are not kept.  The fills
     // array itself is kept, so "has fills" stays the same.
     if (frame.role === ROLE.PAINT && value && value.type !== 'IMAGE') {
+      // A dropped paint gives back what its fields used: their string bytes
+      // and their kept entries.
       for (const field of Object.values(value)) {
         if (typeof field === 'string') keptStringBudget.used -= Buffer.byteLength(field);
       }
+      keptEntries -= Object.keys(value).length;
       placeValue(null, false);
       return;
     }

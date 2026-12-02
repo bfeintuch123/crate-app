@@ -21,6 +21,12 @@ function replaceExactlyOnce(before, after) {
 }
 replaceExactlyOnce("const test = require('node:test');",
   "const baselineTest = require('node:test'); const test = new Proxy(baselineTest, { apply() {} });");
+// Test-only hooks into the gate (the harness already exposes main's
+// internals this way; nothing is added to production code).
+replaceExactlyOnce('  captureProjectOperation,\n  runScanOnOpen',
+  '  openFigmaInitialSnapshotGate, settleFigmaInitialSnapshotGate, runAfterFigmaInitialSnapshot, dropFigmaInitialSnapshotGate,\n' +
+  '  markFigmaTestScanInFlight(projectId, active) { if (active) scanInFlight.add(projectId); else scanInFlight.delete(projectId); },\n' +
+  '  captureProjectOperation,\n  runScanOnOpen');
 const compiled = new Module(harnessPath, module);
 compiled.filename = harnessPath;
 compiled.paths = Module._nodeModulePaths(__dirname);
@@ -75,20 +81,28 @@ function fasterLinkingCases() {
     }
     setStub('./parsers/figma', () => ({ FigmaParser: FastLinkingFigmaParser }));
     const previousFetchHandler = testFetchHandler;
-    testFetchHandler = async () => syntheticFigmaAssetResponse(true);
+    let assetDownloads = 0;
+    testFetchHandler = async () => {
+      assetDownloads += 1;
+      return syntheticFigmaAssetResponse(true);
+    };
     try {
       testRendererEvents.length = 0;
       const starting = callIpcRaw('projects:start-watching', created.id);
       if (figmaFirst) {
-        await waitForCondition(() => testRendererEvents.some(event => (
-          event.channel === 'figma:scan-complete' && event.data && event.data.projectId === created.id
-        )), 'the first Figma poll should finish while the snapshot waits', 5000);
+        // The first Figma poll reads the file and downloads both assets while
+        // the snapshot's lsof answer is held.
+        await waitForCondition(() => assetDownloads === 2,
+          'the first Figma poll should read and download while the snapshot waits', 5000);
+        await new Promise(resolve => originalSetTimeout(resolve, 100));
         const current = storeInstance.data.projects.find(item => item.id === created.id);
-        assert.equal(current.files.filter(file => file.source === 'figma-auto').length, 2);
         assert.equal(lsofCalls, 1, 'the snapshot must still be waiting on lsof');
-        // Baseline deferral: Figma may import early, but it neither completes
-        // its asset baseline nor runs the existing-assets reconcile (which
-        // could settle the project's baseline) before the snapshot settles.
+        // Its import is a Figma commit, which goes through the watcher slot
+        // the snapshot holds (#372), so nothing lands yet.  Baseline deferral
+        // (PR-5): the Figma baseline is not completed and the existing-assets
+        // reconcile has not run before the snapshot settles.
+        assert.equal(current.files.filter(file => file.source === 'figma-auto').length, 0,
+          'the Figma import waits for the snapshot');
         assert.equal(current.figmaAssetBaselineEstablishedAt, undefined,
           'the Figma baseline must wait for the initial snapshot');
         assert.equal(Number.isSafeInteger(current.figmaAssetBaselinePendingAt), true);
@@ -188,6 +202,44 @@ function fasterLinkingCases() {
       needsReview: [],
       baselineStatus: 'decision-required',
     },
+  });
+
+  // The baseline deferral gate itself.  Since #372 the Figma import commit
+  // also waits for the snapshot's slot, so the end-to-end cases above cannot
+  // reach a commit before the snapshot settles; these cases pin the gate.
+  baselineTest('PR-5 gate: a completion waits for the snapshot of its own activation only, and obeys the package gate', () => {
+    const hooks = metadataTestHooks;
+    const projectId = 'pr5-gate-project';
+    const ran = [];
+    // No gate: runs at once.
+    assert.equal(hooks.runAfterFigmaInitialSnapshot(projectId, 1, () => ran.push('no-gate')), 'ran');
+    // Open gate for activation 1: deferred; another activation runs at once.
+    hooks.openFigmaInitialSnapshotGate(projectId, 1);
+    assert.equal(hooks.runAfterFigmaInitialSnapshot(projectId, 1, () => ran.push('deferred-a')), 'deferred');
+    assert.equal(hooks.runAfterFigmaInitialSnapshot(projectId, 2, () => ran.push('other-activation')), 'ran');
+    assert.deepEqual(ran, ['no-gate', 'other-activation']);
+    // Settling with another activation does nothing; its own runs the queue.
+    hooks.settleFigmaInitialSnapshotGate(projectId, 2);
+    assert.deepEqual(ran, ['no-gate', 'other-activation']);
+    hooks.settleFigmaInitialSnapshotGate(projectId, 1);
+    assert.deepEqual(ran, ['no-gate', 'other-activation', 'deferred-a']);
+    // A deferred completion that settles while a package scan is active is
+    // dropped (a Figma write never lands during packaging).
+    hooks.openFigmaInitialSnapshotGate(projectId, 3);
+    hooks.runAfterFigmaInitialSnapshot(projectId, 3, () => ran.push('during-package'));
+    hooks.markFigmaTestScanInFlight(projectId, true);
+    try {
+      hooks.settleFigmaInitialSnapshotGate(projectId, 3);
+    } finally {
+      hooks.markFigmaTestScanInFlight(projectId, false);
+    }
+    assert.equal(ran.includes('during-package'), false);
+    // Ending the session drops what is queued.
+    hooks.openFigmaInitialSnapshotGate(projectId, 4);
+    hooks.runAfterFigmaInitialSnapshot(projectId, 4, () => ran.push('dropped'));
+    hooks.dropFigmaInitialSnapshotGate(projectId);
+    hooks.settleFigmaInitialSnapshotGate(projectId, 4);
+    assert.equal(ran.includes('dropped'), false);
   });
 
   const orders = process.env.CRATE_PR5_BASE_REFERENCE === '1' ? [false] : [false, true];
