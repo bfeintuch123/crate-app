@@ -3224,6 +3224,8 @@ function advanceFigmaConnectionGeneration() {
   // and no progress row of the old connection stays on screen.
   cancelFigmaConnectPreflights();
   clearAllFigmaScanProgress({ notify: true });
+  // A new token (or none) starts with a fresh request budget (PR-7).
+  figmaRequestScheduler.resetBudget();
   // Reads made with the old connection stop (socket and reader).
   closeFigmaReadOwners(null);
   return figmaConnectionGeneration;
@@ -3667,7 +3669,34 @@ function createFigmaReadDecider({ projectId, scanTrackedFiles, trigger, rateLimi
     if (fileKey !== resolvedKey) return { omit: true, reason: resolvedDecision.reason };
     return resolvedDecision;
   };
-  return { decide, decisions };
+  // PR-7: a timer read the shared request budget cannot afford now waits
+  // until `until`.  The file shows what it would while paced: "changed" if
+  // Figma reported a change since its last read, its stored result if it is
+  // only unfinished, and "not scanned" if it was never read.
+  const deferForBudget = ({ fileKey, primaryKey, changeToken, allChangeTokens = {} }, until) => {
+    const tracked = primaryKey ? trackedByPrimaryKey.get(primaryKey) : null;
+    if (!tracked) return null;
+    const row = readFigmaScanStateRow(projectId, primaryKey, getFigmaScopeKey(tracked));
+    const resolvedKey = (row && row.resolvedKey) || primaryKey;
+    if (fileKey !== resolvedKey) return { omit: true, reason: 'request-budget' };
+    const readRow = row && Number.isSafeInteger(row.lastReadEndedAt) ? row : null;
+    if (!readRow) {
+      return { reason: 'request-budget', scopeEntry: figmaDeferredScopeEntry(tracked, null, {}) };
+    }
+    const resolvedToken = fileKey === resolvedKey ? changeToken : allChangeTokens[resolvedKey];
+    const changed = !!(normalizeFigmaChangeTokenForState(resolvedToken) &&
+      !figmaChangeTokensMatch(readRow.changeToken, resolvedToken));
+    if (!changed) return { reason: 'request-budget', scopeEntry: figmaRetryScopeEntry(readRow) };
+    return {
+      reason: 'request-budget',
+      scopeEntry: figmaDeferredScopeEntry(tracked, readRow, {
+        readDeferredReason: 'paced',
+        readDeferredUntil: until,
+        warning: `Figma file changed. Crate reads it again ${formatFigmaNextReadDelay(until, now)}.`,
+      }),
+    };
+  };
+  return { decide, deferForBudget, decisions };
 }
 
 // Records what a read established.  A write applies only if the row is
@@ -13658,7 +13687,7 @@ function finishLsofPoll(projectId, onComplete) {
 const designAppRunningCache = new Map();
 
 // --- Figma Auto-Tracking ---
-const figmaPollers = new Map();    // projectId -> setInterval id
+const figmaPollers = new Map();    // projectId -> activation token (registered with figmaRequestScheduler)
 const figmaPollerStarting = new Set(); // guard: projectIds with initial poll in progress
 const figmaInProgress = new Set(); // projectIds currently mid-poll
 const figmaManualScanInFlight = new Set(); // projectIds currently running a manual Scan Now
@@ -16019,7 +16048,24 @@ async function readFigmaScanOutcome({
       fileKeys,
       scopeEntries: scanTrackedFiles,
       decideFileRead: (request) => {
-        const decision = readDecider.decide(request);
+        // PR-7: the version check behind this decision was one request (tier
+        // 3 for /meta, tier 1 for the depth=1 source).
+        figmaRequestScheduler.charge(request && request.changeToken && request.changeToken.source === 'depth1' ? 1 : 3, 1);
+        let decision = readDecider.decide(request);
+        if (!decision) {
+          // A read costs a document request (tier 1) and an image map
+          // (tier 2).  A timer read waits for the shared budget; Scan Now, a
+          // link change and the first scan are charged but never wait.
+          if (trigger === 'timer') {
+            if (!figmaRequestScheduler.tryTake([1, 2])) {
+              const until = Math.max(figmaRequestScheduler.nextRefillAt(1), figmaRequestScheduler.nextRefillAt(2));
+              decision = readDecider.deferForBudget(request, until);
+            }
+          } else {
+            figmaRequestScheduler.charge(1, 1);
+            figmaRequestScheduler.charge(2, 1);
+          }
+        }
         // A document read is about to start.
         if (!decision && !readingReported) {
           readingReported = true;
@@ -16593,6 +16639,221 @@ async function pollFigmaForProject(projectId, isInitialScan = false, activationT
   return pollFigmaForProjectCore(projectId, isInitialScan, activationToken, null);
 }
 
+// ---------- Shared Figma request scheduler (plan PR-7) ----------
+// One scheduler starts every recurring Figma poll.  It replaces the
+// per-project 60 s setInterval.  Projects are due at an interval with jitter
+// that backs off from 60 s to 5 min while nothing changes.  Requests are paced
+// by token buckets per Figma rate-limit tier, shared by every project:
+// tier 3 the /meta version check, tier 1 a document read (and the depth=1
+// version check), tier 2 the image map.  It decides only WHEN a poll starts
+// and whether a timer read may spend a tier 1 request; the read lane, the
+// commit gate, per-file pacing, refusals and Retry-After are unchanged.
+const FIGMA_SCHEDULER_BASE_INTERVAL_MS = 60_000;
+const FIGMA_SCHEDULER_MAX_INTERVAL_MS = 5 * 60_000;
+const FIGMA_SCHEDULER_JITTER_RATIO = 0.1;
+// Requests per minute (bucket capacity is one minute's worth), by seat.
+// "unknown" is the conservative pace used until Figma reports a seat.
+const FIGMA_TIER_RATES_PER_MINUTE = Object.freeze({
+  high: Object.freeze({ 1: 10, 2: 25, 3: 50 }),
+  unknown: Object.freeze({ 1: 6, 2: 10, 3: 20 }),
+  low: Object.freeze({ 1: 1, 2: 5, 3: 10 }),
+});
+
+function figmaSchedulerJitter(intervalMs, random) {
+  const draw = typeof random === 'function' ? random() : Math.random();
+  const unit = Number.isFinite(draw) ? Math.min(Math.max(draw, 0), 1) : 0.5;
+  return Math.round(intervalMs * (1 + (unit * 2 - 1) * FIGMA_SCHEDULER_JITTER_RATIO));
+}
+
+// True when a poll did real work: a read, an import, a held commit or an
+// error.  Anything else is idle and lengthens the interval.
+function isFigmaPollResultActive(result) {
+  if (!result || typeof result !== 'object') return false;
+  if (result.error) return true;
+  if (result.commitPending === true) return true;
+  if (Number.isSafeInteger(result.addedCount) && result.addedCount > 0) return true;
+  const reads = result.candidateDiagnostics && result.candidateDiagnostics.readDecisionCounts
+    ? result.candidateDiagnostics.readDecisionCounts.read
+    : 0;
+  return Number.isSafeInteger(reads) && reads > 0;
+}
+
+function createFigmaRequestScheduler({
+  now = () => Date.now(),
+  setTimer = (fn, delayMs) => setTimeout(fn, delayMs),
+  clearTimer = (timer) => clearTimeout(timer),
+  random = Math.random,
+  runPoll,
+  getSeat = () => null,
+  getRetryAt = () => 0,
+  getVersionCost = () => ({ tier: 3, count: 1 }),
+} = {}) {
+  const entries = new Map();
+  const buckets = new Map();
+  let timer = null;
+  let stopped = false;
+
+  const ratesFor = () => FIGMA_TIER_RATES_PER_MINUTE[getSeat()] || FIGMA_TIER_RATES_PER_MINUTE.unknown;
+  const bucket = (tier) => {
+    const perMinute = ratesFor()[tier];
+    const ratePerMs = perMinute / 60_000;
+    const at = now();
+    let state = buckets.get(tier);
+    if (!state) {
+      state = { tokens: perMinute, updatedAt: at };
+      buckets.set(tier, state);
+    }
+    const elapsed = Math.max(0, at - state.updatedAt);
+    state.tokens = Math.min(perMinute, state.tokens + elapsed * ratePerMs);
+    state.updatedAt = at;
+    return { state, perMinute, ratePerMs };
+  };
+  const available = (tier) => bucket(tier).state.tokens;
+  // Charged work may go into debt: it delays later timer polls only.
+  const charge = (tier, count = 1) => {
+    const { state } = bucket(tier);
+    state.tokens -= count;
+  };
+  const tryTake = (tiers) => {
+    const list = Array.isArray(tiers) ? tiers : [tiers];
+    if (list.some(tier => available(tier) < 1)) return false;
+    for (const tier of list) charge(tier, 1);
+    return true;
+  };
+  // When `count` tokens of `tier` will be there.
+  const nextRefillAt = (tier, count = 1) => {
+    const { state, ratePerMs } = bucket(tier);
+    const missing = Math.max(0, count - state.tokens);
+    return now() + (ratePerMs > 0 ? Math.ceil(missing / ratePerMs) : FIGMA_SCHEDULER_MAX_INTERVAL_MS);
+  };
+
+  const arm = () => {
+    if (timer !== null) clearTimer(timer);
+    timer = null;
+    if (stopped || entries.size === 0) return;
+    let earliest = Infinity;
+    for (const entry of entries.values()) {
+      if (!entry.running && entry.nextDueAt < earliest) earliest = entry.nextDueAt;
+    }
+    if (earliest === Infinity) return;
+    timer = setTimer(figmaRequestSchedulerFire, Math.max(1, earliest - now()));
+    if (timer && typeof timer.unref === 'function') timer.unref();
+  };
+
+  const finish = (projectId, entry, result) => {
+    if (entries.get(projectId) !== entry) return;
+    entry.running = false;
+    entry.intervalMs = isFigmaPollResultActive(result)
+      ? FIGMA_SCHEDULER_BASE_INTERVAL_MS
+      : Math.min(FIGMA_SCHEDULER_MAX_INTERVAL_MS, entry.intervalMs * 2);
+    const at = now();
+    let nextDueAt = at + figmaSchedulerJitter(entry.intervalMs, random);
+    const retryAt = result && Number.isSafeInteger(result.retryAt) ? result.retryAt : 0;
+    if (retryAt > nextDueAt) nextDueAt = retryAt + figmaSchedulerJitter(1000, random);
+    entry.nextDueAt = nextDueAt;
+    arm();
+  };
+
+  // The timer callback: every due project, and always the earliest one (the
+  // timer was armed for it).
+  function figmaRequestSchedulerFire() {
+    // Called early (not by its own timer): the armed timer is replaced.
+    if (timer !== null) clearTimer(timer);
+    timer = null;
+    if (stopped) return;
+    const at = now();
+    const ordered = [...entries.entries()]
+      .filter(([, entry]) => !entry.running)
+      .sort((left, right) => left[1].nextDueAt - right[1].nextDueAt);
+    ordered.forEach(([projectId, entry], index) => {
+      if (index > 0 && entry.nextDueAt > at) return;
+      const retryAt = getRetryAt(projectId);
+      if (Number.isSafeInteger(retryAt) && retryAt > at) {
+        entry.nextDueAt = retryAt + figmaSchedulerJitter(1000, random);
+        return;
+      }
+      const cost = getVersionCost(projectId) || { tier: 3, count: 1 };
+      const count = Math.max(1, Number.isSafeInteger(cost.count) ? cost.count : 1);
+      if (available(cost.tier) < count) {
+        entry.nextDueAt = nextRefillAt(cost.tier, count) + figmaSchedulerJitter(1000, random);
+        return;
+      }
+      entry.running = true;
+      let result = null;
+      Promise.resolve()
+        .then(() => runPoll(projectId, entry.activationToken))
+        .then(value => { result = value; }, () => { result = { error: 'poll-failed' }; })
+        .finally(() => finish(projectId, entry, result));
+    });
+    arm();
+  }
+
+  return {
+    register(projectId, activationToken) {
+      if (stopped) return false;
+      entries.set(projectId, {
+        activationToken,
+        intervalMs: FIGMA_SCHEDULER_BASE_INTERVAL_MS,
+        nextDueAt: now() + figmaSchedulerJitter(FIGMA_SCHEDULER_BASE_INTERVAL_MS, random),
+        running: false,
+      });
+      arm();
+      return true;
+    },
+    unregister(projectId) {
+      if (!entries.delete(projectId)) return false;
+      arm();
+      return true;
+    },
+    // Nothing polls any more (disconnect, delete all, sign-out): the request
+    // budget starts over for whatever connects next.
+    clear() {
+      entries.clear();
+      buckets.clear();
+      arm();
+    },
+    resetBudget() {
+      buckets.clear();
+    },
+    stop() {
+      stopped = true;
+      entries.clear();
+      arm();
+    },
+    has: (projectId) => entries.has(projectId),
+    keys: () => [...entries.keys()],
+    get size() { return entries.size; },
+    get timerArmed() { return timer !== null; },
+    entry: (projectId) => {
+      const entry = entries.get(projectId);
+      return entry ? { ...entry } : null;
+    },
+    available,
+    charge,
+    tryTake,
+    nextRefillAt,
+    fire: figmaRequestSchedulerFire,
+  };
+}
+
+// How many version checks a project's poll makes, and from which tier.
+function getFigmaPollVersionCost(projectId) {
+  const project = getProjects().find(item => item.id === projectId);
+  const files = project ? normalizeTrackedFigmaFiles(project.figmaTrackedFiles || []) : [];
+  const noMeta = getFigmaRequestState().noMetaAt !== null;
+  return { tier: noMeta ? 1 : 3, count: Math.max(1, files.length) };
+}
+
+const figmaRequestScheduler = createFigmaRequestScheduler({
+  runPoll: (projectId, activationToken) => pollFigmaForProject(projectId, false, activationToken),
+  getSeat: () => getFigmaRequestState().rateLimitType,
+  getRetryAt: (projectId) => {
+    const project = getProjects().find(item => item.id === projectId);
+    return project ? getFigmaRateLimitRetryAt(projectId, project) : 0;
+  },
+  getVersionCost: getFigmaPollVersionCost,
+});
+
 /**
  * Start Figma polling for a project.
  */
@@ -16634,12 +16895,9 @@ async function startFigmaPolling(projectId, activationToken = null) {
     return;
   }
 
-  // Start 60-second polling interval
-  const intervalId = setInterval(() => {
-    pollFigmaForProject(projectId, false, activationToken);
-  }, FIGMA_POLL_INTERVAL_MS);
-
-  figmaPollers.set(projectId, intervalId);
+  // Recurring polls come from the shared scheduler (plan PR-7).
+  figmaRequestScheduler.register(projectId, activationToken);
+  figmaPollers.set(projectId, activationToken);
 }
 
 /**
@@ -16649,11 +16907,8 @@ function stopFigmaPolling(projectId) {
   figmaRescanAfterLinkChange.delete(projectId);
   // This project's session reads stop; a package scan's read does not.
   closeFigmaReadOwners(projectId, ['session']);
-  const intervalId = figmaPollers.get(projectId);
-  if (intervalId) {
-    clearInterval(intervalId);
-    figmaPollers.delete(projectId);
-  }
+  figmaRequestScheduler.unregister(projectId);
+  figmaPollers.delete(projectId);
   figmaPollerStarting.delete(projectId);
   figmaInProgress.delete(projectId);
   figmaManualScanInFlight.delete(projectId);
@@ -31427,9 +31682,7 @@ registerTrustedIpcHandler('projects:delete-all', () => {
   }
   lsofPollers.clear();
   lsofInProgress.clear();
-  for (const [, intervalId] of figmaPollers) {
-    clearInterval(intervalId);
-  }
+  figmaRequestScheduler.clear();
   figmaPollers.clear();
   figmaPollerStarting.clear();
   figmaInProgress.clear();
@@ -31636,9 +31889,7 @@ registerTrustedIpcHandler('figma:disconnect', async () => {
   // Stop all Figma reads and polling
   closeFigmaReadOwners(null);
   clearPendingFigmaCommits(null);
-  for (const [projectId, intervalId] of figmaPollers) {
-    clearInterval(intervalId);
-  }
+  figmaRequestScheduler.clear();
   figmaPollers.clear();
   figmaPollerStarting.clear();
   figmaInProgress.clear();
@@ -31988,10 +32239,8 @@ app.on('before-quit', () => {
     clearInterval(intervalId);
   }
   lsofPollers.clear();
-  // Clean up Figma pollers
-  for (const [, intervalId] of figmaPollers) {
-    clearInterval(intervalId);
-  }
+  // Clean up Figma pollers: the shared scheduler stops for good.
+  figmaRequestScheduler.stop();
   figmaPollers.clear();
   figmaPollerStarting.clear();
   figmaInProgress.clear();

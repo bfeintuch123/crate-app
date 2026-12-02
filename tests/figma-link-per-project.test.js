@@ -102,21 +102,34 @@ global.clearInterval = function trackedClearInterval(timer) {
   return originalClearInterval(timer);
 };
 
+// PR-7: timeout callbacks are recorded too, so a test can fire the shared
+// Figma request scheduler's timer.
+const activeTimeoutCallbacks = new Map();
+
 global.setTimeout = function trackedSetTimeout(fn, delay, ...args) {
   let timer;
   const wrapped = (...wrappedArgs) => {
     activeTimeouts.delete(timer);
+    activeTimeoutCallbacks.delete(timer);
     return fn(...wrappedArgs);
   };
   timer = originalSetTimeout(wrapped, delay, ...args);
   activeTimeouts.add(timer);
+  activeTimeoutCallbacks.set(timer, { fn, delay, args });
   return timer;
 };
 
 global.clearTimeout = function trackedClearTimeout(timer) {
   activeTimeouts.delete(timer);
+  activeTimeoutCallbacks.delete(timer);
   return originalClearTimeout(timer);
 };
+
+// The armed timer of the shared Figma request scheduler (plan PR-7), which
+// replaced the per-project 60 s interval.
+function figmaSchedulerTimers() {
+  return [...activeTimeoutCallbacks.values()].filter(entry => entry.fn && entry.fn.name === 'figmaRequestSchedulerFire');
+}
 
 function clearTrackedTimers() {
   for (const timer of [...activeIntervals]) {
@@ -5194,11 +5207,11 @@ async function fireFigmaPollTimerAndSettle(apiRequests) {
   // The poller starts after the project's first scan finishes.
   let pollers = [];
   for (let attempt = 0; attempt < 500; attempt++) {
-    pollers = [...activeIntervalCallbacks.values()].filter(entry => entry.delay === 60000);
+    pollers = figmaSchedulerTimers();
     if (pollers.length > 0) break;
     await new Promise(resolve => originalSetTimeout(resolve, 10));
   }
-  assert.equal(pollers.length, 1, 'one 60 s Figma poller is running');
+  assert.equal(pollers.length, 1, 'the shared Figma scheduler has a poll armed');
   const before = apiRequests.length;
   pollers[0].fn(...pollers[0].args);
   for (let attempt = 0; attempt < 100; attempt++) {
@@ -5615,7 +5628,7 @@ test('a 401 on the document read stops polling even when /meta failed for anothe
   rendererMessages.length = 0;
   await callIpc('figma:scan-project', project.id);
   assert.equal(rendererMessages.some(message => message.channel === 'figma:auth-error'), true);
-  assert.equal([...activeIntervalCallbacks.values()].filter(entry => entry.delay === 60000).length, 0, 'polling stopped');
+  assert.equal(figmaSchedulerTimers().length, 0, 'polling stopped');
 });
 
 test('a low-seat initial scan does not run the depth=1 check once no /meta is known', async () => {
@@ -5638,11 +5651,11 @@ test('a low-seat initial scan does not run the depth=1 check once no /meta is kn
 
 async function waitForFigmaPollTimer() {
   for (let attempt = 0; attempt < 500; attempt++) {
-    const pollers = [...activeIntervalCallbacks.values()].filter(entry => entry.delay === 60000);
+    const pollers = figmaSchedulerTimers();
     if (pollers.length > 0) return pollers[0];
     await new Promise(resolve => originalSetTimeout(resolve, 10));
   }
-  assert.fail('a 60 s Figma poller is running');
+  assert.fail('the shared Figma scheduler has a poll armed');
 }
 
 const LANE_DOCUMENT = {
@@ -6305,4 +6318,58 @@ test('stopping polling or disconnecting clears a project\'s progress line (Neon 
     assert.equal(progressFor(project.id).length, count, 'no progress timer outlives the stop');
     await callIpc('projects:delete-all');
   }
+});
+
+// ---------- PR-7 "Shared Figma request scheduler" ----------
+
+test('PR-7: recurring Figma polls come from one shared scheduler timer, removed on pause, delete and disconnect', async () => {
+  const figmaIntervals = () => [...activeIntervalCallbacks.values()].filter(entry => entry.delay === 60000);
+  const waitForSchedulerTimers = async (expected, message) => {
+    await waitForCondition(() => figmaSchedulerTimers().length === expected, message);
+  };
+  const project = await createConnectedFigmaProject('PR-7 shared scheduler');
+  await waitForSchedulerTimers(1, 'the watching project is registered');
+  assert.equal(figmaIntervals().length, 0, 'no per-project 60 s interval');
+  const delay = figmaSchedulerTimers()[0].delay;
+  assert.ok(delay >= 54_000 && delay <= 66_000, `first poll due in ${delay} ms (60 s ± 10 %)`);
+
+  await callIpc('projects:pause', project.id);
+  await waitForSchedulerTimers(0, 'pause unregisters the project');
+
+  assert.ok(await callIpc('projects:start-watching', project.id));
+  await waitForSchedulerTimers(1, 'watching again registers it again');
+  await callIpc('projects:delete', project.id);
+  await waitForSchedulerTimers(0, 'delete unregisters the project');
+
+  await createConnectedFigmaProject('PR-7 shared scheduler disconnect');
+  await waitForSchedulerTimers(1, 'registered');
+  assert.equal((await callIpc('figma:disconnect')).success, true);
+  await waitForSchedulerTimers(0, 'disconnect clears the scheduler');
+  assert.equal(await getActiveFigmaPollerCount(), 0);
+});
+
+test('PR-7: Scan Now and a link change read at once whatever the timer budget', async () => {
+  const project = await createConnectedFigmaProject('PR-7 manual never waits');
+  const apiRequests = [];
+  useRealFigmaAutoTrackScan = true;
+  fetchHandler = metaAndDocument(apiRequests);
+  // Far more Scan Nows than the conservative tier 1 budget (6 a minute).
+  for (let index = 0; index < 9; index++) {
+    apiRequests.length = 0;
+    assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+    assert.equal(apiRequests.includes('/v1/files/FIG22'), true, `Scan Now ${index + 1} reads`);
+  }
+  apiRequests.length = 0;
+  const relinked = await callIpc('projects:set-figma-link', project.id, {
+    action: 'replace', url: 'https://www.figma.com/file/FIG22/Brand-Cloud?page-id=1%3A1', scopeMode: 'current-page',
+  });
+  assert.equal(relinked.success, true);
+  assert.equal(await waitForRequest(apiRequests, '/v1/files/FIG22'), true, 'the link change reads at once');
+});
+
+test('PR-7: quitting stops the shared scheduler', () => {
+  const mainSource = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+  const quit = mainSource.slice(mainSource.indexOf("app.on('before-quit'"), mainSource.indexOf("app.on('before-quit'") + 3000);
+  assert.match(quit, /figmaRequestScheduler\.stop\(\);/);
+  assert.equal(/setInterval\(\(\) => \{\s*pollFigmaForProject\(/.test(mainSource), false, 'no per-project Figma interval remains');
 });
