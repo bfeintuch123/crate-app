@@ -44,7 +44,7 @@ jobs:
           ! git config --local --name-only --get-regexp '^http\..*\.extraheader$' >/dev/null
 
       - name: Check benchmark changes for whitespace errors
-        run: git diff --check c264b89d8d37bf01a44cd5c71f8233091019a26a HEAD
+        run: git diff --check 532e1163e7a546047528ce7aea102755912c73fd HEAD
 
       - name: Reject repository package-manager configuration
         run: test ! -e .npmrc && test ! -L .npmrc && test ! -e npm-shrinkwrap.json && test ! -L npm-shrinkwrap.json
