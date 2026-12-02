@@ -3082,10 +3082,15 @@ const FIGMA_FAILURE_CATEGORIES = new Set([
   'connection',
   'rate-limited',
   'file-access',
+  'too-large',
+  'figma-busy',
   'scope',
   'unknown',
   'informational',
 ]);
+const FIGMA_TOO_LARGE_FAILURE_REASONS = new Set(['response-too-large', 'aggregate-limit', 'too-large']);
+const FIGMA_BUSY_FAILURE_REASONS = new Set(['timeout', 'figma-busy', 'server-error']);
+const FIGMA_FETCH_STATUS_VALUES = new Set(['success', 'failed', 'not-attempted', 'unknown']);
 const FIGMA_SCOPE_FAILURE_STATUS_REASONS = new Set([
   'figma-current-page-no-page-or-node-param',
   'figma-current-page-requested-page-not-found',
@@ -3136,8 +3141,48 @@ function getFigmaFailureCategory(scope = {}) {
     fileFetchFailureReason === 'access-denied' ||
     fileFetchFailureReason === 'file-not-found'
   ) return 'file-access';
+  if (FIGMA_TOO_LARGE_FAILURE_REASONS.has(fileFetchFailureReason)) return 'too-large';
+  if (FIGMA_BUSY_FAILURE_REASONS.has(fileFetchFailureReason)) return 'figma-busy';
   if (statusReason === 'figma-current-page-file-fetch-failed' || fileFetchFailureReason) return 'unknown';
+  // The file was read but its images were not all returned.  This is never
+  // silent: it is categorized like the file-level reason it came from.
+  if (scope.fileFetchStatus === 'success' && scope.assetFetchStatus === 'failed') {
+    const assetFetchFailureReason = typeof scope.assetFetchFailureReason === 'string'
+      ? scope.assetFetchFailureReason
+      : '';
+    if (assetFetchFailureReason === 'rate-limited') return 'rate-limited';
+    if (assetFetchFailureReason === 'invalid-token' || assetFetchFailureReason === 'not-connected') return 'connection';
+    if (FIGMA_TOO_LARGE_FAILURE_REASONS.has(assetFetchFailureReason)) return 'too-large';
+    if (FIGMA_BUSY_FAILURE_REASONS.has(assetFetchFailureReason)) return 'figma-busy';
+    return 'unknown';
+  }
   return null;
+}
+
+function normalizeFigmaFetchStatus(value) {
+  return FIGMA_FETCH_STATUS_VALUES.has(value) ? value : null;
+}
+
+function normalizeFigmaFetchFailureReason(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return /^[a-z0-9-]{1,40}$/.test(trimmed) ? trimmed : null;
+}
+
+// Per-source scan status shown on the workspace row.  "ready" means the file
+// was read AND every image was returned; anything less is never "ready".
+function getFigmaTrackedFileScanStatus(sessionEntry, scanInFlight = false) {
+  const fileFetchStatus = sessionEntry ? normalizeFigmaFetchStatus(sessionEntry.fileFetchStatus) : null;
+  if (!sessionEntry || !fileFetchStatus || fileFetchStatus === 'not-attempted' || fileFetchStatus === 'unknown') {
+    if (sessionEntry && (sessionEntry.failureCategory === 'connection' || sessionEntry.failureCategory === 'rate-limited')) {
+      return 'blocked';
+    }
+    return scanInFlight ? 'scanning' : 'pending';
+  }
+  if (fileFetchStatus === 'failed') return 'blocked';
+  if (sessionEntry.scopeMode === FIGMA_SCOPE_CURRENT_PAGE && sessionEntry.lockStatus !== 'locked') return 'blocked';
+  if (sessionEntry.failureCategory === 'connection' || sessionEntry.failureCategory === 'rate-limited') return 'blocked';
+  return sessionEntry.assetFetchStatus === 'success' ? 'ready' : 'incomplete';
 }
 
 function sanitizeStoredFigmaSessionText(value, maxLength) {
@@ -3488,16 +3533,54 @@ function migrateProjectFigmaLinkPrivacy(project) {
         return rebuiltEntry;
       }
 
+      const persistedFetchFields = {};
+      for (const field of ['fileFetchStatus', 'assetFetchStatus']) {
+        const value = normalizeFigmaFetchStatus(rawSessionEntry[field]);
+        if (value) persistedFetchFields[field] = value;
+      }
+      for (const field of ['fileFetchFailureReason', 'assetFetchFailureReason']) {
+        const value = normalizeFigmaFetchFailureReason(rawSessionEntry[field]);
+        if (value) persistedFetchFields[field] = value;
+      }
+      const persistedFailureState = () => ({
+        statusReason: sanitizeStoredFigmaSessionText(rawSessionEntry.statusReason, 160)
+          || rebuiltEntry.statusReason,
+        failureCategory: normalizeFigmaFailureCategory(rawSessionEntry.failureCategory)
+          || getFigmaFailureCategory({
+            statusReason: rawSessionEntry.statusReason || rebuiltEntry.statusReason,
+            fileFetchFailureReason: rawSessionEntry.fileFetchFailureReason,
+            fileFetchStatus: persistedFetchFields.fileFetchStatus,
+            assetFetchStatus: persistedFetchFields.assetFetchStatus,
+            assetFetchFailureReason: persistedFetchFields.assetFetchFailureReason,
+          })
+          || rebuiltEntry.failureCategory
+          || null,
+        warning: sanitizeStoredFigmaSessionText(rawSessionEntry.warning, 500)
+          || rebuiltEntry.warning,
+      });
       const allowedKeys = new Set(figmaTrackedFileKeys(locator));
       const normalizedResolvedKey = FigmaParser._normalizeFigmaFileKey(rawSessionEntry.resolvedKey);
       const resolvedKey = normalizedResolvedKey && allowedKeys.has(normalizedResolvedKey)
         ? normalizedResolvedKey
         : null;
       if (rebuiltSession.scopeMode === FIGMA_SCOPE_ENTIRE_FILE) {
+        if (rawSessionEntry.lockStatus === 'unresolved') {
+          // A failed Entire File read stays visible after restart.
+          return {
+            ...rebuiltEntry,
+            ...(resolvedKey ? { resolvedKey } : {}),
+            ...persistedFetchFields,
+            ...persistedFailureState(),
+            scopeMode: FIGMA_SCOPE_ENTIRE_FILE,
+            lockStatus: 'unresolved',
+          };
+        }
         if (rawSessionEntry.lockStatus !== 'entire-file') return rebuiltEntry;
         return {
           ...rebuiltEntry,
           ...(resolvedKey ? { resolvedKey } : {}),
+          ...persistedFetchFields,
+          ...persistedFailureState(),
           scopeMode: FIGMA_SCOPE_ENTIRE_FILE,
           lockStatus: 'entire-file',
         };
@@ -3525,17 +3608,8 @@ function migrateProjectFigmaLinkPrivacy(project) {
         lockedPageName: lockStatus === 'locked'
           ? sanitizeStoredFigmaSessionText(rawSessionEntry.lockedPageName, 200)
           : null,
-        statusReason: sanitizeStoredFigmaSessionText(rawSessionEntry.statusReason, 160)
-          || rebuiltEntry.statusReason,
-        failureCategory: normalizeFigmaFailureCategory(rawSessionEntry.failureCategory)
-          || getFigmaFailureCategory({
-            statusReason: rawSessionEntry.statusReason || rebuiltEntry.statusReason,
-            fileFetchFailureReason: rawSessionEntry.fileFetchFailureReason,
-          })
-          || rebuiltEntry.failureCategory
-          || null,
-        warning: sanitizeStoredFigmaSessionText(rawSessionEntry.warning, 500)
-          || rebuiltEntry.warning,
+        ...persistedFetchFields,
+        ...persistedFailureState(),
         scopeMode: FIGMA_SCOPE_CURRENT_PAGE,
       };
     });
@@ -3853,16 +3927,34 @@ function mergeFigmaScopeEntriesIntoSession(projectId, scopeEntries = []) {
       const nextScope = candidateScopes.sort((a, b) => figmaScopeRank(b) - figmaScopeRank(a))[0];
       if (!nextScope) continue;
 
+      // A scan result is authoritative for every field it carries, including
+      // null: a failed scan must clear an old page lock, and a clean scan must
+      // clear an old warning.  Fields the result omits keep their value.
+      const hasScopeField = field => Object.prototype.hasOwnProperty.call(nextScope, field);
       const nextLockStatus = typeof nextScope.lockStatus === 'string' ? nextScope.lockStatus : trackedFile.lockStatus;
-      const nextLockedPageId = nextScope.lockedPageId != null ? nextScope.lockedPageId : trackedFile.lockedPageId;
-      const nextLockedPageName = nextScope.lockedPageName != null ? nextScope.lockedPageName : trackedFile.lockedPageName;
+      const nextLockedPageId = hasScopeField('lockedPageId') ? (nextScope.lockedPageId ?? null) : trackedFile.lockedPageId;
+      const nextLockedPageName = hasScopeField('lockedPageName') ? (nextScope.lockedPageName ?? null) : trackedFile.lockedPageName;
       const nextStatusReason = Object.prototype.hasOwnProperty.call(nextScope, 'statusReason')
         ? nextScope.statusReason
         : trackedFile.statusReason;
       const nextFailureCategory = normalizeFigmaFailureCategory(nextScope.failureCategory)
         || getFigmaFailureCategory(nextScope)
         || null;
-      const nextWarning = nextScope.warning != null ? nextScope.warning : trackedFile.warning;
+      const nextWarning = hasScopeField('warning') ? (nextScope.warning ?? null) : trackedFile.warning;
+      const nextFetchFields = {
+        fileFetchStatus: hasScopeField('fileFetchStatus')
+          ? normalizeFigmaFetchStatus(nextScope.fileFetchStatus)
+          : (trackedFile.fileFetchStatus ?? null),
+        fileFetchFailureReason: hasScopeField('fileFetchFailureReason')
+          ? normalizeFigmaFetchFailureReason(nextScope.fileFetchFailureReason)
+          : (trackedFile.fileFetchFailureReason ?? null),
+        assetFetchStatus: hasScopeField('assetFetchStatus')
+          ? normalizeFigmaFetchStatus(nextScope.assetFetchStatus)
+          : (trackedFile.assetFetchStatus ?? null),
+        assetFetchFailureReason: hasScopeField('assetFetchFailureReason')
+          ? normalizeFigmaFetchFailureReason(nextScope.assetFetchFailureReason)
+          : (trackedFile.assetFetchFailureReason ?? null),
+      };
       const nextResolvedKey = typeof nextScope.fileKey === 'string' && nextScope.fileKey.trim()
         ? nextScope.fileKey.trim()
         : trackedFile.resolvedKey;
@@ -3894,6 +3986,12 @@ function mergeFigmaScopeEntriesIntoSession(projectId, scopeEntries = []) {
       if (trackedFile.resolvedKey !== nextResolvedKey) {
         trackedFile.resolvedKey = nextResolvedKey;
         changed = true;
+      }
+      for (const [field, value] of Object.entries(nextFetchFields)) {
+        if ((trackedFile[field] ?? null) !== value) {
+          trackedFile[field] = value;
+          changed = true;
+        }
       }
     }
 
@@ -7724,15 +7822,28 @@ async function getProjectAssetWorkspace(projectId, retryCount = 0) {
       visualRecords,
     });
   }
+  const figmaSessionTrackedFiles = Array.isArray(project.figmaSession?.trackedFiles)
+    ? project.figmaSession.trackedFiles
+    : [];
+  const figmaScanInFlight = figmaInProgress.has(project.id);
   const trackedFigmaFiles = (project.figmaTrackedFiles || []).map(trackedFile => {
     const figmaFileKey = typeof trackedFile?.key === 'string' && trackedFile.key.trim()
       ? trackedFile.key.trim()
       : null;
     const displayName = sanitizeRendererSourceName(trackedFile?.displayName || trackedFile?.name) || 'Figma file';
     const figmaSourceIdentity = createFigmaSourceIdentity(project.id, figmaFileKey);
+    let sessionEntry = null;
+    try {
+      sessionEntry = trackedFile && typeof trackedFile === 'object'
+        ? figmaSessionTrackedFiles.find(entry => entry && figmaLocatorMatches(trackedFile, entry)) || null
+        : null;
+    } catch (_) {
+      sessionEntry = null;
+    }
     return {
       displayName,
       ...(figmaSourceIdentity ? { figmaSourceIdentity } : {}),
+      figmaScanStatus: getFigmaTrackedFileScanStatus(sessionEntry, figmaScanInFlight),
     };
   });
   return {
@@ -9189,6 +9300,11 @@ function summarizeFigmaCandidateDiagnosticsForLog(diagnostics) {
     fileFetchFailureReasonCounts: safeCounts(diagnostics.fileFetchFailureReasonCounts),
     lockStatusCounts: safeCounts(diagnostics.lockStatusCounts),
     statusReasonCounts: safeCounts(diagnostics.statusReasonCounts),
+    assetFetchStatusCounts: safeCounts(diagnostics.assetFetchStatusCounts),
+    assetFetchFailureReasonCounts: safeCounts(diagnostics.assetFetchFailureReasonCounts),
+    fileFetchSizeLimitSourceCounts: safeCounts(diagnostics.fileFetchSizeLimitSourceCounts),
+    fileFetchDeclaredSizeCounts: safeCounts(diagnostics.fileFetchDeclaredSizeCounts),
+    fileFetchCompressionCounts: safeCounts(diagnostics.fileFetchCompressionCounts),
     assetResultCounts: {
       withAssets: Number.isFinite(diagnostics.assetResultCounts && diagnostics.assetResultCounts.withAssets)
         ? diagnostics.assetResultCounts.withAssets
@@ -11515,7 +11631,7 @@ function safePackageReviewDiagnosticInteger(value) {
 function isValidFigmaCurrentPagePackageScope(trackedFile, scopeEntry) {
   if (!trackedFile || !scopeEntry) return false;
   if (scopeEntry.scopeMode !== FIGMA_SCOPE_CURRENT_PAGE) return false;
-  if (scopeEntry.fileFetchStatus !== 'success' || scopeEntry.assetFetchStatus === 'failed') return false;
+  if (scopeEntry.fileFetchStatus !== 'success' || scopeEntry.assetFetchStatus !== 'success') return false;
   if (scopeEntry.lockStatus !== 'locked') return false;
 
   const resolvedPageId = normalizeStoredFigmaScopeId(scopeEntry.lockedPageId);
@@ -11568,7 +11684,7 @@ function didFigmaPrePackageScanSucceed(scanResult, rawTrackedFiles) {
     const primaryKey = typeof trackedFile.key === 'string' ? trackedFile.key.trim() : '';
     const candidateKeys = new Set(figmaTrackedFileKeys(trackedFile));
     return scopeEntries.some((entry) => {
-      if (!entry || entry.fileFetchStatus !== 'success' || entry.assetFetchStatus === 'failed') return false;
+      if (!entry || entry.fileFetchStatus !== 'success' || entry.assetFetchStatus !== 'success') return false;
       const entryPrimaryKey = typeof entry.primaryKey === 'string' ? entry.primaryKey.trim() : '';
       const matchesTrackedFile = entryPrimaryKey && primaryKey
         ? entryPrimaryKey === primaryKey
@@ -14736,9 +14852,15 @@ async function pollFigmaForProjectCore(projectId, isInitialScan = false, activat
       sendToRenderer('project:updated', { projectId });
     }
 
-    const errors = addedCount > 0 ? [] : sanitizeFigmaRendererIssues(scanResult.errors);
+    // Added assets do not hide a partial result: if any file's images were
+    // not all returned, its errors and warning stay visible.
+    const hasAssetFetchFailure = (scanResult.scopeEntries || []).some(entry => (
+      entry && entry.fileFetchStatus === 'success' && entry.assetFetchStatus === 'failed'
+    ));
+    const keepScanIssues = addedCount === 0 || hasAssetFetchFailure;
+    const errors = keepScanIssues ? sanitizeFigmaRendererIssues(scanResult.errors) : [];
     const warning = sanitizeFigmaRendererIssue(
-      activeWarnings[0] || (addedCount > 0 ? null : (scanResult.warnings && scanResult.warnings[0])),
+      activeWarnings[0] || (keepScanIssues ? (scanResult.warnings && scanResult.warnings[0]) : null),
       null
     );
     sendToRenderer('figma:scan-complete', {

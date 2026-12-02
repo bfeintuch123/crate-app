@@ -166,6 +166,8 @@ function safeFigmaParserError(message, details = {}) {
     if (details.status != null) error._crateFigmaApiStatus = details.status;
     if (details.endpointCategory) error._crateFigmaApiEndpointCategory = details.endpointCategory;
     if (details.reason) error._crateFigmaApiFailureReason = details.reason;
+    const sizeFacts = normalizeFigmaSizeFacts(details.sizeFacts);
+    if (sizeFacts) error._crateFigmaApiSizeFacts = sizeFacts;
     if (Number.isSafeInteger(details.retryAfterMs) && details.retryAfterMs > 0) {
       error._crateFigmaApiRetryAfterMs = Math.min(details.retryAfterMs, FIGMA_MAX_RETRY_AFTER_MS);
     }
@@ -181,6 +183,57 @@ function figmaApiFailureReasonFromStatus(status) {
   if (Number.isInteger(status) && status >= 500) return 'server-error';
   if (Number.isInteger(status)) return `status-${status}`;
   return 'request-failed';
+}
+
+const FIGMA_SIZE_BUCKETS = new Set(['over-128mb', 'over-512mb', 'over-2gb']);
+const FIGMA_ERROR_BODY_BYTES = 4096;
+const FIGMA_TOO_LARGE_REASONS = new Set(['response-too-large', 'aggregate-limit', 'too-large']);
+const FIGMA_BUSY_REASONS = new Set(['timeout', 'figma-busy', 'server-error']);
+
+function normalizeFigmaSizeFacts(value) {
+  if (!value || typeof value !== 'object') return null;
+  return {
+    limitSource: value.limitSource === 'declared' ? 'declared' : 'read',
+    declaredBucket: FIGMA_SIZE_BUCKETS.has(value.declaredBucket) ? value.declaredBucket : null,
+    compressed: value.compressed === true,
+  };
+}
+
+function getFigmaParserSizeFacts(value) {
+  return value && typeof value === 'object' ? normalizeFigmaSizeFacts(value._crateFigmaApiSizeFacts) : null;
+}
+
+// A 400 from Figma's file endpoint carries a short explanation.  Only these
+// keywords are read from it; the body itself is never logged or stored.
+function figmaBadRequestReason(errorBody) {
+  if (!errorBody || errorBody.length === 0) return 'status-400';
+  const text = errorBody.toString('utf8').toLowerCase();
+  if (/too large|too big|exceed|request entity|payload/.test(text)) return 'too-large';
+  if (/time ?out|timed out|try again|busy|unavailable/.test(text)) return 'figma-busy';
+  return 'status-400';
+}
+
+function figmaFileFetchFailureWarning(isCurrentPage, failureReason) {
+  const tail = isCurrentPage
+    ? 'No Figma assets will be captured for this file in this session.'
+    : 'No Figma assets from this file will be captured in this scan.';
+  if (FIGMA_TOO_LARGE_REASONS.has(failureReason)) {
+    return `This Figma file is too large for Crate to read right now. ${tail}`;
+  }
+  if (FIGMA_BUSY_REASONS.has(failureReason)) {
+    return `Figma did not finish sending this file in time. Crate will try again on the next scan. ${tail}`;
+  }
+  if (failureReason === 'status-400') {
+    return `Figma declined to send this file. Very large files can cause this. ${tail}`;
+  }
+  return null;
+}
+
+function figmaAssetFetchFailureWarning(failureReason) {
+  if (FIGMA_TOO_LARGE_REASONS.has(failureReason) || FIGMA_BUSY_REASONS.has(failureReason)) {
+    return 'Crate read this Figma file, but Figma did not return every image in time. Do not package until a scan gets them all.';
+  }
+  return 'Crate read this Figma file, but could not get every image from Figma. Do not package until a scan gets them all.';
 }
 
 function classifyFigmaParserFailure(value) {
@@ -287,6 +340,11 @@ function summarizeFigmaCandidateDiagnostics({
     fileFetchFailureReasonCounts: {},
     lockStatusCounts: {},
     statusReasonCounts: {},
+    assetFetchStatusCounts: {},
+    assetFetchFailureReasonCounts: {},
+    fileFetchSizeLimitSourceCounts: {},
+    fileFetchDeclaredSizeCounts: {},
+    fileFetchCompressionCounts: {},
     assetResultCounts: {
       withAssets: 0,
       withoutAssets: 0
@@ -324,6 +382,18 @@ function summarizeFigmaCandidateDiagnostics({
     }
     incrementCount(summary.lockStatusCounts, diagnostic && diagnostic.lockStatus);
     incrementCount(summary.statusReasonCounts, diagnostic && diagnostic.statusReason ? diagnostic.statusReason : 'none');
+    if (diagnostic && diagnostic.fileFetchStatus === 'success') {
+      incrementCount(summary.assetFetchStatusCounts, diagnostic.assetFetchStatus);
+      if (diagnostic.assetFetchStatus === 'failed') {
+        incrementCount(summary.assetFetchFailureReasonCounts, diagnostic.assetFetchFailureReason || 'unknown');
+      }
+    }
+    const sizeFacts = normalizeFigmaSizeFacts(diagnostic && diagnostic.fileFetchSizeFacts);
+    if (sizeFacts) {
+      incrementCount(summary.fileFetchSizeLimitSourceCounts, sizeFacts.limitSource);
+      if (sizeFacts.declaredBucket) incrementCount(summary.fileFetchDeclaredSizeCounts, sizeFacts.declaredBucket);
+      incrementCount(summary.fileFetchCompressionCounts, sizeFacts.compressed ? 'compressed' : 'uncompressed');
+    }
     if (diagnostic && diagnostic.assetCount > 0) summary.assetResultCounts.withAssets += 1;
     else summary.assetResultCounts.withoutAssets += 1;
     includeRetryAfter(diagnostic && diagnostic.retryAfterMs);
@@ -575,7 +645,7 @@ class FigmaParser extends BaseParser {
     assertFigmaScanNotRateLimited(apiBudget, endpoint);
     const url = `${FIGMA_API_BASE}${endpoint}`;
     try {
-      const { response, buffer } = await fetchBufferWithLimits({
+      const { response, buffer, errorBody } = await fetchBufferWithLimits({
         fetchImpl: fetch,
         url,
         headers: { 'X-Figma-Token': token },
@@ -587,11 +657,14 @@ class FigmaParser extends BaseParser {
           FIGMA_NETWORK_LIMITS.apiOperationTimeoutMs
         ),
         maxRedirects: FIGMA_NETWORK_LIMITS.apiRedirects,
+        errorBodyBytes: FIGMA_ERROR_BODY_BYTES,
       });
 
       if (!response.ok) {
         const status = response.status;
-        const reason = figmaApiFailureReasonFromStatus(status);
+        const reason = status === 400
+          ? figmaBadRequestReason(errorBody)
+          : figmaApiFailureReasonFromStatus(status);
         const endpointCategory = figmaEndpointCategory(endpoint);
         if (status === 401) {
           throw safeFigmaParserError('Invalid Figma API token. Please check your Personal Access Token.', { status, reason, endpointCategory });
@@ -629,7 +702,8 @@ class FigmaParser extends BaseParser {
       if (e && e._crateFigmaNetworkSafe) {
         throw safeFigmaParserError(figmaApiFailureMessage(endpoint), {
           reason: e.reason,
-          endpointCategory: figmaEndpointCategory(endpoint)
+          endpointCategory: figmaEndpointCategory(endpoint),
+          sizeFacts: e.sizeFacts
         });
       }
       if (e && e.name === 'AbortError') {
@@ -813,6 +887,13 @@ class FigmaParser extends BaseParser {
   }
 
   _figmaExtractionResult({ assets = [], errors = [], warnings = [], scope }) {
+    if (
+      scope && scope.fileFetchStatus === 'success' && scope.assetFetchStatus === 'failed' &&
+      !scope.warning && !(Number.isSafeInteger(scope.retryAfterMs) && scope.retryAfterMs > 0)
+    ) {
+      scope = { ...scope, warning: figmaAssetFetchFailureWarning(scope.assetFetchFailureReason) };
+      warnings = [...warnings, scope.warning];
+    }
     const safeScope = scope ? {
       ...scope,
       warning: scope.warning ? redactFigmaParserText(scope.warning) : scope.warning,
@@ -1657,6 +1738,7 @@ class FigmaParser extends BaseParser {
       const errors = [];
       const warnings = [];
       let assetFetchFailed = false;
+      let assetFetchFailureReason = null;
       let retryAfterMs = null;
       const scope = this._resolveScopeRoot(fileData.document, scopeEntry);
       const scopedRoot = scope.rootNode || fileData.document;
@@ -1736,10 +1818,12 @@ class FigmaParser extends BaseParser {
           );
           if (resolvedImageRefs.length < imageRefs.size) {
             assetFetchFailed = true;
+            assetFetchFailureReason = assetFetchFailureReason || 'incomplete';
             errors.push('Image-fill recovery did not return every tracked Figma asset.');
           }
         } catch (err) {
           assetFetchFailed = true;
+          assetFetchFailureReason = assetFetchFailureReason || classifyFigmaParserFailure(err);
           retryAfterMs = Math.max(retryAfterMs || 0, getFigmaParserRetryAfterMs(err) || 0) || null;
           errors.push(`Image-fill recovery failed for a tracked Figma file: ${redactFigmaParserText(err.message)}`);
           if (retryAfterMs || isFigmaScanRateLimited(apiBudget)) {
@@ -1756,6 +1840,7 @@ class FigmaParser extends BaseParser {
                 warning: scope.warning,
                 fileFetchStatus: 'success',
                 assetFetchStatus: 'failed',
+                assetFetchFailureReason,
                 retryAfterMs: Math.max(retryAfterMs || 0, getFigmaScanRetryAfterMs(apiBudget) || 0) || null
               }
             });
@@ -1783,6 +1868,7 @@ class FigmaParser extends BaseParser {
             warning: scope.warning,
             fileFetchStatus: 'success',
             assetFetchStatus: assetFetchFailed ? 'failed' : 'success',
+            assetFetchFailureReason: assetFetchFailed ? (assetFetchFailureReason || 'incomplete') : null,
             retryAfterMs
           }
         });
@@ -1811,6 +1897,7 @@ class FigmaParser extends BaseParser {
             warning: scope.warning,
             fileFetchStatus: 'success',
             assetFetchStatus: assetFetchFailed ? 'failed' : 'success',
+            assetFetchFailureReason: assetFetchFailed ? (assetFetchFailureReason || 'incomplete') : null,
             retryAfterMs
           }
         });
@@ -1851,10 +1938,12 @@ class FigmaParser extends BaseParser {
           }
           if (resolvedBatchNodeIds.size < batch.length) {
             assetFetchFailed = true;
+            assetFetchFailureReason = assetFetchFailureReason || 'incomplete';
             errors.push('Rendered asset recovery did not return every tracked Figma asset.');
           }
         } catch (err) {
           assetFetchFailed = true;
+          assetFetchFailureReason = assetFetchFailureReason || classifyFigmaParserFailure(err);
           retryAfterMs = Math.max(retryAfterMs || 0, getFigmaParserRetryAfterMs(err) || 0) || null;
           errors.push(`Batch image export failed for a tracked Figma file: ${redactFigmaParserText(err.message)}`);
           if (retryAfterMs || isFigmaScanRateLimited(apiBudget)) break;
@@ -1879,6 +1968,7 @@ class FigmaParser extends BaseParser {
           warning: scope.warning,
           fileFetchStatus: 'success',
           assetFetchStatus: assetFetchFailed ? 'failed' : 'success',
+          assetFetchFailureReason: assetFetchFailed ? (assetFetchFailureReason || 'incomplete') : null,
           retryAfterMs
         }
       });
@@ -1890,7 +1980,19 @@ class FigmaParser extends BaseParser {
         : FIGMA_SCOPE_REASONS.FILE_FETCH_FAILED;
       const fileFetchFailureReason = classifyFigmaParserFailure(e);
       const retryAfterMs = getFigmaParserRetryAfterMs(e);
-      const warning = isCurrentPage ? currentPageScopeWarning(statusReason, fileFetchFailureReason) : null;
+      const fileFetchSizeFacts = getFigmaParserSizeFacts(e);
+      // Rate limits keep their existing cooldown copy.  Otherwise a known
+      // size or timing reason gets honest copy in both scopes; Current Page
+      // keeps its scope-specific text for every other reason.
+      const reasonWarning = fileFetchFailureReason === 'rate-limited'
+        ? null
+        : figmaFileFetchFailureWarning(isCurrentPage, fileFetchFailureReason);
+      const warning = reasonWarning
+        || (isCurrentPage
+          ? currentPageScopeWarning(statusReason, fileFetchFailureReason)
+          : (fileFetchFailureReason === 'rate-limited'
+            ? null
+            : 'Crate could not read this Figma file. No Figma assets from this file will be captured in this scan.'));
       return this._figmaExtractionResult({
         assets: [],
         errors: [redactFigmaParserText(e.message)],
@@ -1904,6 +2006,7 @@ class FigmaParser extends BaseParser {
           warning,
           fileFetchStatus: 'failed',
           fileFetchFailureReason,
+          ...(fileFetchSizeFacts ? { fileFetchSizeFacts } : {}),
           assetFetchStatus: 'not-attempted',
           retryAfterMs
         }
@@ -2035,6 +2138,8 @@ class FigmaParser extends BaseParser {
             statusReason: extractResult.scope.statusReason || null,
             candidateSource: scopeEntry && scopeEntry.candidateSource,
             assetFetchStatus: extractResult.scope.assetFetchStatus || 'unknown',
+            assetFetchFailureReason: extractResult.scope.assetFetchFailureReason || null,
+            fileFetchSizeFacts: normalizeFigmaSizeFacts(extractResult.scope.fileFetchSizeFacts),
             assetCount: Array.isArray(extractResult.assets) ? extractResult.assets.length : 0,
             retryAfterMs: extractResult.scope.retryAfterMs || null
           });
@@ -2054,6 +2159,7 @@ class FigmaParser extends BaseParser {
             fileFetchStatus: extractResult.scope.fileFetchStatus || null,
             fileFetchFailureReason: extractResult.scope.fileFetchFailureReason || null,
             assetFetchStatus: extractResult.scope.assetFetchStatus || null,
+            assetFetchFailureReason: extractResult.scope.assetFetchFailureReason || null,
             retryAfterMs: extractResult.scope.retryAfterMs || null
           });
         }

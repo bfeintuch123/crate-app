@@ -179,10 +179,19 @@ const FIGMA_FAILURE_CATEGORIES = new Set([
   'connection',
   'rate-limited',
   'file-access',
+  'too-large',
+  'figma-busy',
   'scope',
   'unknown',
   'informational',
 ]);
+const FIGMA_SCAN_STATUS_BADGES = Object.freeze({
+  ready: { label: 'Ready', className: 'protected figma-scan-ready', title: 'Figma file read and every image returned' },
+  incomplete: { label: 'Incomplete', className: 'recovery figma-scan-incomplete', title: 'Figma did not return every image. Do not package yet.' },
+  blocked: { label: 'Blocked', className: 'recovery figma-scan-blocked', title: 'Crate could not read this Figma file. See the Figma note for this project.' },
+  scanning: { label: 'Scanning', className: 'protected figma-scan-scanning', title: 'Crate is reading this Figma file' },
+  pending: { label: 'Not scanned', className: 'protected figma-scan-pending', title: 'Crate has not read this Figma file yet' },
+});
 const FIGMA_SCOPE_FAILURE_STATUS_REASONS = new Set([
   'figma-current-page-no-page-or-node-param',
   'figma-current-page-requested-page-not-found',
@@ -1581,7 +1590,8 @@ function getFigmaFailureCategoryFromScope(scope = {}) {
 function getFigmaFailureCategoryFromWarning(warning) {
   const lowerWarning = typeof warning === 'string' ? warning.toLowerCase() : '';
   if (!lowerWarning) return null;
-  if (lowerWarning.includes('rate') || lowerWarning.includes('429') || lowerWarning.includes('cooldown')) {
+  // "Crate" contains "rate", so match the word, not the substring.
+  if (/\brate\b|\brate[- ]limit/.test(lowerWarning) || lowerWarning.includes('429') || lowerWarning.includes('cooldown')) {
     return 'rate-limited';
   }
   if (lowerWarning.includes('not connected') || lowerWarning.includes('reconnect in settings')) {
@@ -1594,6 +1604,8 @@ function getFigmaFailureCategoryFromWarning(warning) {
     lowerWarning.includes('prototype link')
   ) return 'scope';
   if (lowerWarning.includes('no exportable image assets')) return 'informational';
+  if (lowerWarning.includes('too large for crate to read')) return 'too-large';
+  if (lowerWarning.includes('did not finish sending this file in time')) return 'figma-busy';
   return null;
 }
 
@@ -1602,7 +1614,7 @@ function getProjectFigmaFailureCategory(project) {
   const categories = trackedFiles
     .map(file => normalizeFigmaFailureCategory(file && file.failureCategory) || getFigmaFailureCategoryFromScope(file))
     .filter(Boolean);
-  for (const category of ['connection', 'rate-limited', 'file-access', 'scope', 'unknown', 'informational']) {
+  for (const category of ['connection', 'rate-limited', 'file-access', 'too-large', 'figma-busy', 'scope', 'unknown', 'informational']) {
     if (categories.includes(category)) return category;
   }
   return getFigmaFailureCategoryFromWarning(getProjectFigmaWarning(project));
@@ -1638,7 +1650,7 @@ function getFigmaWarningDisplayText(warning, retryAt = null, failureCategory = n
   if (!message) return '';
   const lowerMessage = message.toLowerCase();
   const category = normalizeFigmaFailureCategory(failureCategory) || getFigmaFailureCategoryFromWarning(message);
-  const isRateLimited = category === 'rate-limited' || lowerMessage.includes('rate') || lowerMessage.includes('429') || lowerMessage.includes('cooldown');
+  const isRateLimited = category === 'rate-limited' || (!category && (/\brate\b|\brate[- ]limit/.test(lowerMessage) || lowerMessage.includes('429') || lowerMessage.includes('cooldown')));
   const retryText = isRateLimited ? formatFigmaRetryTime(retryAt) : '';
   return retryText ? `${message} ${retryText}` : message;
 }
@@ -1653,6 +1665,10 @@ function getFigmaFailureAction(category, retryAt = null) {
       return 'Check access or replace the Figma link, then try again.';
     case 'scope':
       return 'Use the exact Figma page or layer link, or replace the Figma link, then try again.';
+    case 'too-large':
+      return 'Crate cannot read Figma files this large yet. Remove this Figma link before packaging, or use a smaller file.';
+    case 'figma-busy':
+      return 'Crate will try again on the next scan. You can also use Scan Now in Settings.';
     case 'informational':
       return 'This page has no exportable image assets.';
     case 'unknown':
@@ -1667,6 +1683,8 @@ function getFigmaFailureTitle(category) {
     case 'rate-limited': return 'Figma rate limiting';
     case 'file-access': return 'Figma file access required';
     case 'scope': return 'Figma page or layer link required';
+    case 'too-large': return 'Figma file too large to read';
+    case 'figma-busy': return 'Figma did not respond in time';
     case 'informational': return 'No exportable Figma assets';
     case 'unknown':
     default: return 'Figma scan needs attention';
@@ -3607,6 +3625,10 @@ function createAssetFileRow(
   } else if (protectedSource && sourceRecoveryAllowed) {
     appendFileStatusBadge(row, 'Scan failed', 'recovery', 'Remove this source to recover the project, then add a valid project file');
     appendAssetFileRemovalAction(row, project, file, { recovery: true });
+  } else if (protectedSource && file.virtualFigmaSource === true && FIGMA_SCAN_STATUS_BADGES[file.figmaScanStatus]) {
+    // A Figma source is "Ready" only when the last scan read it completely.
+    const badge = FIGMA_SCAN_STATUS_BADGES[file.figmaScanStatus];
+    appendFileStatusBadge(row, badge.label, badge.className, badge.title);
   } else if (protectedSource) {
     appendFileStatusBadge(row, file.selectionUnavailable ? 'Unavailable' : 'Ready', 'protected', file.selectionUnavailable ? 'Refresh the project to check this working file’s selection.' : 'Working files are always included');
   } else if (file.includedAsDependency) {
@@ -4014,6 +4036,14 @@ function renderAssetWorkspace(project, options = {}, presentedFiles = null) {
   let keylessFigmaSourceNameCursor = 0;
   const figmaSourceFiles = [];
   const trackedFigmaFiles = Array.isArray(options.trackedFigmaFiles) ? options.trackedFigmaFiles : null;
+  const figmaScanStatusByIdentity = new Map();
+  for (const trackedFile of trackedFigmaFiles || []) {
+    const identity = typeof trackedFile?.figmaSourceIdentity === 'string' ? trackedFile.figmaSourceIdentity.trim() : '';
+    const status = Object.prototype.hasOwnProperty.call(FIGMA_SCAN_STATUS_BADGES, trackedFile?.figmaScanStatus)
+      ? trackedFile.figmaScanStatus
+      : null;
+    if (identity && status && !figmaScanStatusByIdentity.has(identity)) figmaScanStatusByIdentity.set(identity, status);
+  }
   for (const file of files) {
     if (file?.appFamily !== 'figma' || typeof file.sourceName !== 'string' || !file.sourceName.trim()) continue;
     const sourceName = file.sourceName.trim();
@@ -4039,8 +4069,9 @@ function renderAssetWorkspace(project, options = {}, presentedFiles = null) {
       protectedSource: true,
       sourceRecoveryAllowed: false,
       excluded: false,
+      figmaScanStatus: identity ? figmaScanStatusByIdentity.get(identity) || null : null,
       visualIdentity: identity ? `figma-source:${identity}` : null,
-      visualRevision: identity ? `figma-source:${identity}` : null,
+      visualRevision: identity ? `figma-source:${identity}:${figmaScanStatusByIdentity.get(identity) || 'none'}` : null,
     });
   }
   // Merge the authoritative safe tracked-file projection with materialized
@@ -4073,8 +4104,13 @@ function renderAssetWorkspace(project, options = {}, presentedFiles = null) {
         protectedSource: true,
         sourceRecoveryAllowed: false,
         excluded: false,
+        figmaScanStatus: Object.prototype.hasOwnProperty.call(FIGMA_SCAN_STATUS_BADGES, trackedFile?.figmaScanStatus)
+          ? trackedFile.figmaScanStatus
+          : null,
         visualIdentity: identity ? `figma-source:${identity}` : null,
-        visualRevision: identity ? `figma-source:${identity}` : null,
+        visualRevision: identity
+          ? `figma-source:${identity}:${Object.prototype.hasOwnProperty.call(FIGMA_SCAN_STATUS_BADGES, trackedFile?.figmaScanStatus) ? trackedFile.figmaScanStatus : 'none'}`
+          : null,
       });
   }
   const sourceFiles = orderWorkingSourcePresentation(project, [...physicalSourceFiles, ...figmaSourceFiles]);
@@ -7481,6 +7517,14 @@ function formatFigmaCandidateDiagnostics(summary) {
     : [];
   const metadataReasonParts = safeCountParts(summary.metadataFailureReasonCounts);
   const fileFetchReasonParts = safeCountParts(summary.fileFetchFailureReasonCounts);
+  const assetFetchSucceeded = countFrom(summary, 'assetFetchStatusCounts', 'success');
+  const assetFetchFailed = countFrom(summary, 'assetFetchStatusCounts', 'failed');
+  const assetFetchReasonParts = safeCountParts(summary.assetFetchFailureReasonCounts);
+  const sizeLimitDeclared = countFrom(summary, 'fileFetchSizeLimitSourceCounts', 'declared');
+  const sizeLimitRead = countFrom(summary, 'fileFetchSizeLimitSourceCounts', 'read');
+  const declaredSizeParts = safeCountParts(summary.fileFetchDeclaredSizeCounts);
+  const compressedCount = countFrom(summary, 'fileFetchCompressionCounts', 'compressed');
+  const uncompressedCount = countFrom(summary, 'fileFetchCompressionCounts', 'uncompressed');
 
   const parts = [`Figma candidate check: ${candidateCount} candidate${candidateCount === 1 ? '' : 's'}`];
   if (sourceParts.length > 0) parts.push(`sources ${sourceParts.join(', ')}`);
@@ -7489,6 +7533,13 @@ function formatFigmaCandidateDiagnostics(summary) {
   if (metadataReasonParts.length > 0) parts.push(`metadata reasons ${metadataReasonParts.join(', ')}`);
   parts.push(`file ok ${fileFetchSucceeded}/failed ${fileFetchFailed}`);
   if (fileFetchReasonParts.length > 0) parts.push(`file reasons ${fileFetchReasonParts.join(', ')}`);
+  if (sizeLimitDeclared + sizeLimitRead > 0) {
+    parts.push(`size limit on declared length ${sizeLimitDeclared}/bytes read ${sizeLimitRead}`);
+    if (declaredSizeParts.length > 0) parts.push(`declared size ${declaredSizeParts.join(', ')}`);
+    parts.push(`compressed ${compressedCount}/uncompressed ${uncompressedCount}`);
+  }
+  if (assetFetchSucceeded + assetFetchFailed > 0) parts.push(`images ok ${assetFetchSucceeded}/failed ${assetFetchFailed}`);
+  if (assetFetchReasonParts.length > 0) parts.push(`image reasons ${assetFetchReasonParts.join(', ')}`);
   return `(${parts.join('; ')})`;
 }
 
