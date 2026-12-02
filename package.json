@@ -36,7 +36,8 @@
           }
         }
       }
-    }
+    },
+    "tar": "8.0.5"
   },
   "build": {
     "appId": "com.crate.app",
