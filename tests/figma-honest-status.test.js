@@ -127,6 +127,8 @@ const DOCUMENT = {
   },
 };
 const CURRENT_PAGE = { scopeMode: 'current-page', requestedPageId: '1:1', candidateSource: 'primary' };
+// PR-3b-3: Current Page reads its page with ?ids=; Entire File reads the document.
+const isDocumentRead = endpoint => endpoint === '/files/KEY1' || endpoint === '/files/KEY1?ids=1%3A1';
 
 async function quietly(fn) {
   const saved = [console.log, console.warn, console.error];
@@ -178,7 +180,7 @@ test('an Entire File failure without a known reason still carries a warning', as
 test('a missing image map is visible in both scopes and records its reason', async () => {
   for (const scopeEntry of [null, CURRENT_PAGE]) {
     const { parser } = loadParserWithFetch(endpoint => {
-      if (endpoint === '/files/KEY1') return jsonResponse(DOCUMENT);
+      if (isDocumentRead(endpoint)) return jsonResponse(DOCUMENT);
       return jsonResponse({ err: 'unavailable' }, 503);
     });
     const result = await quietly(() => parser.extractAssetsFromFileKey('KEY1', scopeEntry));
@@ -192,7 +194,7 @@ test('a missing image map is visible in both scopes and records its reason', asy
 
 test('a partial image map is incomplete, never a success', async () => {
   const { parser } = loadParserWithFetch(endpoint => {
-    if (endpoint === '/files/KEY1') return jsonResponse(DOCUMENT);
+    if (isDocumentRead(endpoint)) return jsonResponse(DOCUMENT);
     if (endpoint === '/files/KEY1/images') return jsonResponse({ meta: { images: {} } });
     return jsonResponse({ images: {} });
   });
@@ -206,7 +208,7 @@ test('scan diagnostics carry counts only: size facts and image status', async ()
   const { parser } = loadParserWithFetch(endpoint => {
     if (endpoint === '/me') return jsonResponse({ id: 'user' });
     if (endpoint === '/files/KEY1/metadata') return jsonResponse({ name: 'Private Name', lastModified: new Date().toISOString() });
-    if (endpoint === '/files/KEY1') return streamResponse({ chunks: ['{}'], headers: { 'content-length': String(3 * 1024 * MB) } });
+    if (isDocumentRead(endpoint)) return streamResponse({ chunks: ['{}'], headers: { 'content-length': String(3 * 1024 * MB) } });
     return jsonResponse({}, 404);
   });
   const result = await quietly(() => parser.autoTrackScan({ fileKeys: ['KEY1'], scopeEntries: [] }));
@@ -364,7 +366,7 @@ test('a failed image map is not reported as "no exportable assets"', async () =>
     },
   };
   const { parser } = loadParserWithFetch(endpoint => (
-    endpoint === '/files/KEY1' ? jsonResponse(document) : jsonResponse({ err: 'down' }, 503)
+    isDocumentRead(endpoint) ? jsonResponse(document) : jsonResponse({ err: 'down' }, 503)
   ));
   const result = await quietly(() => parser.extractAssetsFromFileKey('KEY1', CURRENT_PAGE));
   assert.equal(result.scope.assetFetchStatus, 'failed');
