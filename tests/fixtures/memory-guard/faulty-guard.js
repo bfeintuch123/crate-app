@@ -72,6 +72,13 @@
 // With CRATE_GUARD_DESCRIBE=stall, die or throw, the sampler's describe request
 // never answers, finds the sampler ended, or throws.
 //
+// With CRATE_GUARD_REPORT_EXITING=1, it prints at exit how many processes other
+// than <role> it handed the guard as exiting:
+//   faulty-guard: shown exiting besides <role>: <n>
+// A process of the tree that ends by itself (`short-lived`, or the test file's
+// own process at the end of a run) can be caught by a real scan in the moment
+// it is exiting, and the guard counts it like any other.
+//
 // Everything else goes to the real sampler untouched.
 const fs = require('node:fs');
 const guard = require('../../../scripts/run-tests');
@@ -119,6 +126,25 @@ if (kind === 'exiting-at-exit') {
   });
 }
 const deadSamplers = new Set();
+// Every process, other than the fault's target, that a scan handed to the guard
+// showed exiting as the sampler reports it, by pid and start time.
+const exitingBesides = new Set();
+const reportExiting = process.env.CRATE_GUARD_REPORT_EXITING === '1';
+function noteExiting(rows) {
+  if (!reportExiting || !Array.isArray(rows)) return rows;
+  const target = recorded().get(role);
+  for (const row of rows) {
+    if (row.pid !== target && row.exiting === true && row.infoError === ESRCH && row.usageError === 0) {
+      exitingBesides.add(`${row.pid}:${row.start}`);
+    }
+  }
+  return rows;
+}
+if (reportExiting) {
+  process.on('exit', () => {
+    process.stderr.write(`faulty-guard: shown exiting besides ${role}: ${exitingBesides.size}\n`);
+  });
+}
 // What a scan shows of `target` after the end of the run, by CRATE_GUARD_LATE.
 const shownAs = (rows, target) => {
   const how = process.env.CRATE_GUARD_LATE;
@@ -393,9 +419,9 @@ async function startFaultySampler() {
     stop: () => real.stop(),
     scan: (...args) => use(async () => {
       if (stalling && number === 1) return unanswered();
-      if (kind === 'exiting-at-exit') return atExit(number, await real.scan(...args));
+      if (kind === 'exiting-at-exit') return noteExiting(await atExit(number, await real.scan(...args)));
       const rows = misread(await real.scan(...args));
-      return HELD.includes(kind) && number === 1 ? holdBack(rows, real) : rows;
+      return noteExiting(await (HELD.includes(kind) && number === 1 ? holdBack(rows, real) : rows));
     }),
     // The real sampler signals the group through a readable member; the faults
     // above do not change what it reads.
