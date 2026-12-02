@@ -17,7 +17,11 @@
 const FIGMA_READER_LIMITS = Object.freeze({
   maxDepth: 1024,
   maxKeptStringBytes: 1024 * 1024,
-  maxNodes: 5_000_000,
+  // Bounds on everything the slim copy keeps, so a pathological document is
+  // refused as too-large before the reader can run out of memory.
+  maxTotalKeptStringBytes: 256 * 1024 * 1024,
+  maxKeptEntries: 12_000_000,
+  maxNodes: 3_000_000,
   maxImageRefs: 500_000,
   maxImageNodes: 1_000_000,
 });
@@ -119,16 +123,24 @@ const ESCAPE_BYTES = new Set([0x22, 0x5c, 0x2f, 0x62, 0x66, 0x6e, 0x72, 0x74]);
 
 // Collects the raw bytes of a kept string or number, bounded.
 class ByteCollector {
-  constructor(limit) {
+  constructor(limit, budget = null) {
     this.limit = limit;
+    this.budget = budget;
     this.parts = [];
     this.length = 0;
+  }
+
+  charge(bytes) {
+    if (!this.budget) return;
+    this.budget.used += bytes;
+    if (this.budget.used > this.budget.limit) throw new FigmaReaderError('too-large');
   }
 
   push(buffer, start, end) {
     if (end <= start) return;
     this.length += end - start;
     if (this.length > this.limit) throw new FigmaReaderError('too-large');
+    this.charge(end - start);
     // Copy: the source chunk is not kept.
     this.parts.push(Buffer.from(buffer.subarray(start, end)));
   }
@@ -136,6 +148,7 @@ class ByteCollector {
   pushByte(byte) {
     this.length += 1;
     if (this.length > this.limit) throw new FigmaReaderError('too-large');
+    this.charge(1);
     this.parts.push(Buffer.from([byte]));
   }
 
@@ -150,7 +163,12 @@ function createFigmaDocumentTokenizer(limits = FIGMA_READER_LIMITS) {
   let root;
   let rootSet = false;
   let nodeCount = 0;
-  let pendingRole = ROLE.ROOT;
+  let keptEntries = 0;
+  const keptStringBudget = { used: 0, limit: limits.maxTotalKeptStringBytes };
+  const countKept = () => {
+    keptEntries += 1;
+    if (keptEntries > limits.maxKeptEntries) throw new FigmaReaderError('too-large');
+  };
   // string state
   let stringIsKey = false;
   let stringKeep = false;
@@ -174,6 +192,7 @@ function createFigmaDocumentTokenizer(limits = FIGMA_READER_LIMITS) {
       return;
     }
     const frame = top();
+    if (keep) countKept();
     if (frame.kind === 'object') {
       if (keep && frame.target && frame.pendingKey !== null) {
         // An own data property, as JSON.parse creates, even for "__proto__".
@@ -222,12 +241,9 @@ function createFigmaDocumentTokenizer(limits = FIGMA_READER_LIMITS) {
       } else if (role === ROLE.PROP_MAP || role === ROLE.PROP_DEF_MAP) {
         target = {};
         frameRole = role;
-      } else if (role === ROLE.COUNT) {
-        // A non-array exportSettings value: JSON.parse would give an object
-        // without a positive length, which the walk treats as no export.
-        target = {};
-        frameRole = ROLE.SKIP;
-      } else if (role === ROLE.NODES || role === ROLE.PAINTS) {
+      } else if (role === ROLE.COUNT || role === ROLE.SCALAR || role === ROLE.NODES || role === ROLE.PAINTS) {
+        // An object where exportSettings, a scalar field, children or fills
+        // belong cannot be attributed: fail closed rather than guess.
         throw new FigmaReaderError('invalid-shape');
       }
     } else if (role === ROLE.NODES || role === ROLE.PAINTS) {
@@ -236,8 +252,12 @@ function createFigmaDocumentTokenizer(limits = FIGMA_READER_LIMITS) {
     } else if (role === ROLE.COUNT) {
       target = [];
       frameRole = ROLE.COUNT;
-    } else if (role === ROLE.NODE || role === ROLE.ROOT) {
-      // An array where a node is expected cannot be attributed.
+    } else if (
+      role === ROLE.NODE || role === ROLE.ROOT || role === ROLE.SCALAR ||
+      role === ROLE.PROP_MAP || role === ROLE.PROP_DEF_MAP
+    ) {
+      // An array where a node, a scalar or a property map is expected
+      // cannot be attributed.
       throw new FigmaReaderError('invalid-shape');
     }
     stack.push({
@@ -257,6 +277,12 @@ function createFigmaDocumentTokenizer(limits = FIGMA_READER_LIMITS) {
     if (!frame || frame.kind !== kind) throw new FigmaReaderError('invalid-json');
     let value = frame.target;
     if (frame.role === ROLE.COUNT) value = { length: frame.count };
+    // The walks only use IMAGE paints; other paints are not kept.  The fills
+    // array itself is kept, so "has fills" stays the same.
+    if (frame.role === ROLE.PAINT && value && value.type !== 'IMAGE') {
+      placeValue(null, false);
+      return;
+    }
     placeValue(value, frame.keep);
   }
 
@@ -290,7 +316,7 @@ function createFigmaDocumentTokenizer(limits = FIGMA_READER_LIMITS) {
       if (kept === 'array-slot') throw new FigmaReaderError('invalid-shape');
       stringKeep = kept === true;
     }
-    stringCollector = stringKeep ? new ByteCollector(limits.maxKeptStringBytes) : null;
+    stringCollector = stringKeep ? new ByteCollector(limits.maxKeptStringBytes, keptStringBudget) : null;
     state = S.STRING;
   }
 
@@ -494,6 +520,24 @@ function summarizeFigmaDocument(slimRoot, scopeEntry = null, limits = FIGMA_READ
   const walker = Object.create(FigmaParser.prototype);
   const document = slimRoot && slimRoot.document;
   if (!document || typeof document !== 'object') throw new FigmaReaderError('invalid-shape');
+  // An id index built once, keeping the FIRST node in pre-order, which is
+  // exactly what _findNodeById's depth-first search returns.  Without it a
+  // Current Page walk is one full-document search per component reference.
+  const index = new Map();
+  const stack = [document];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node || typeof node !== 'object') continue;
+    if (node.id !== undefined && !index.has(node.id)) index.set(node.id, node);
+    if (Array.isArray(node.children)) {
+      for (let i = node.children.length - 1; i >= 0; i--) stack.push(node.children[i]);
+    }
+  }
+  const findInSubtree = FigmaParser.prototype._findNodeById;
+  walker._findNodeById = function findNodeByIndex(root, targetId) {
+    if (root === document) return (targetId && index.get(targetId)) || null;
+    return findInSubtree.call(this, root, targetId);
+  };
   const scope = walker._resolveScopeRoot(document, scopeEntry);
   const scopedRoot = scope.rootNode || document;
   const summary = {
@@ -566,15 +610,18 @@ function getParentPort() {
 // Process protocol (one document per process):
 //   parent -> { type: 'start', scopeEntry } | { type: 'chunk', data } | { type: 'end' }
 //   worker -> { type: 'ack', bytes } | { type: 'done', summary } | { type: 'error', reason }
-function startFigmaStreamWorkerProcess(port = getParentPort()) {
+function startFigmaStreamWorkerProcess(port = getParentPort(), { exitWhenDone = false } = {}) {
   if (!port) return false;
   let reader = null;
   let finished = false;
+  // One document per process: exit once the result is sent.
+  const exitSoon = () => { if (exitWhenDone) setImmediate(() => process.exit(0)); };
   const fail = (reason) => {
     if (finished) return;
     finished = true;
     reader = null;
     port.postMessage({ type: 'error', reason });
+    exitSoon();
   };
   port.on('message', (event) => {
     if (finished) return;
@@ -599,6 +646,7 @@ function startFigmaStreamWorkerProcess(port = getParentPort()) {
         finished = true;
         reader = null;
         port.postMessage({ type: 'done', summary });
+        exitSoon();
         return;
       }
       throw new FigmaReaderError('invalid-message');
@@ -610,7 +658,7 @@ function startFigmaStreamWorkerProcess(port = getParentPort()) {
 }
 
 if (require.main === module || process.parentPort) {
-  startFigmaStreamWorkerProcess();
+  startFigmaStreamWorkerProcess(getParentPort(), { exitWhenDone: true });
 }
 
 module.exports = {

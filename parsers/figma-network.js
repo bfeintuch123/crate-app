@@ -429,10 +429,16 @@ async function fetchStreamWithLimits({
   const controller = new AbortController();
   let activeResponse = null;
   let callerAborted = false;
+  let rejectOnAbort;
+  // Every wait also races the caller's abort, so an abort is never left to
+  // a first-byte or stall timer.
+  const abortRace = new Promise((_, reject) => { rejectOnAbort = reject; });
+  abortRace.catch(() => {});
   const onCallerAbort = () => {
     callerAborted = true;
     controller.abort();
     destroyResponseBody(activeResponse);
+    rejectOnAbort(new FigmaNetworkError('timeout'));
   };
   if (signal != null) {
     if (typeof signal !== 'object' || typeof signal.addEventListener !== 'function' || typeof signal.aborted !== 'boolean') {
@@ -444,6 +450,9 @@ async function fetchStreamWithLimits({
 
   // Races one step against a timer; a timeout aborts the transfer.
   const withTimer = (promise, timeoutMs) => {
+    // The raced promise may reject after the timer wins (for example with
+    // AbortError); that rejection is expected and must not go unhandled.
+    if (promise && typeof promise.catch === 'function') promise.catch(() => {});
     let timer;
     const remaining = deadlineAt == null ? timeoutMs : Math.min(timeoutMs, deadlineAt - Date.now());
     if (remaining <= 0) {
@@ -458,11 +467,12 @@ async function fetchStreamWithLimits({
         reject(new FigmaNetworkError('timeout'));
       }, remaining);
     });
-    return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+    return Promise.race([promise, timeout, abortRace]).finally(() => clearTimeout(timer));
   };
 
   try {
     if (callerAborted) throw new FigmaNetworkError('timeout');
+    if (deadlineAt != null && Date.now() >= deadlineAt) throw new FigmaNetworkError('timeout');
     const currentUrl = assertHttpsUrl(url);
     const firstByteStartedAt = Date.now();
     const response = await withTimer(fetchImpl(currentUrl, {
@@ -495,12 +505,20 @@ async function fetchStreamWithLimits({
     if (!body || typeof body[Symbol.asyncIterator] !== 'function') {
       // A response without a readable body stream is read whole, under the
       // same first-byte limit and fuse, and handed over as one chunk.
+      // Without a stream the whole body is in memory at once, so the
+      // buffered response cap applies, not the streaming fuse.
+      const wholeLimit = Math.min(maxDecodedBytes, FIGMA_NETWORK_LIMITS.apiResponseBytes);
+      const declared = parseContentLength(response);
+      if (declared != null && declared > wholeLimit) {
+        destroyResponseBody(response);
+        throw new FigmaNetworkError('response-too-large', { sizeFacts: responseSizeFacts(response, 'declared') });
+      }
       let whole;
       if (typeof response.buffer === 'function') whole = await withTimer(response.buffer(), firstByteTimeoutMs);
       else if (typeof response.arrayBuffer === 'function') whole = Buffer.from(await withTimer(response.arrayBuffer(), firstByteTimeoutMs));
       else throw new FigmaNetworkError('invalid-response');
       if (!Buffer.isBuffer(whole)) whole = Buffer.from(whole);
-      if (whole.length > maxDecodedBytes) {
+      if (whole.length > wholeLimit) {
         throw new FigmaNetworkError('response-too-large', { sizeFacts: responseSizeFacts(response, 'read') });
       }
       if (whole.length > 0) await onChunk(whole);
@@ -520,6 +538,7 @@ async function fetchStreamWithLimits({
       const chunk = Buffer.isBuffer(next.value) ? next.value : Buffer.from(next.value);
       bytes += chunk.length;
       if (bytes > maxDecodedBytes) {
+        controller.abort();
         destroyResponseBody(response);
         throw new FigmaNetworkError('response-too-large', { sizeFacts: responseSizeFacts(response, 'read') });
       }
@@ -527,9 +546,14 @@ async function fetchStreamWithLimits({
       await onChunk(chunk);
       if (callerAborted) throw new FigmaNetworkError('timeout');
     }
+    // A body destroyed by an abort can end "cleanly"; it is still an abort.
+    if (callerAborted) throw new FigmaNetworkError('timeout');
     activeResponse = null;
     return { response, bytes };
   } catch (error) {
+    // Any failure (a reader error from onChunk, the fuse, a timeout) closes
+    // the connection, not just the body.
+    controller.abort();
     destroyResponseBody(activeResponse);
     if (callerAborted) {
       const aborted = new FigmaNetworkError('timeout');

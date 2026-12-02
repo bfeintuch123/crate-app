@@ -3491,7 +3491,7 @@ function createFigmaReadDecider({ projectId, scanTrackedFiles, trigger, rateLimi
         scopeEntry: figmaDeferredScopeEntry(tracked, row, {
           readDeferredReason: 'low-seat',
           readDeferredUntil: null,
-          warning: row
+          warning: row && changed
             ? 'Figma file updated. Use Scan Now in Settings to read it; your Figma seat allows only a few full reads.'
             : 'Use Scan Now in Settings to read this Figma file; your Figma seat allows only a few full reads.',
         }),
@@ -15246,9 +15246,11 @@ async function pollFigmaForProjectCore(projectId, isInitialScan = false, activat
     const noMeta = requestState.noMetaAt !== null;
     const lastNoMetaCheckAt = figmaNoMetaCheckedAt.get(projectId);
     if (
-      noMeta && trigger === 'timer' &&
-      (requestState.rateLimitType === 'low' ||
-        (Number.isSafeInteger(lastNoMetaCheckAt) && scanStartedAt - lastNoMetaCheckAt < FIGMA_NO_META_RECHECK_MS))
+      noMeta && (
+        // A low seat's background scans never run the Tier 1 version check.
+        (requestState.rateLimitType === 'low' && (trigger === 'timer' || trigger === 'initial')) ||
+        (trigger === 'timer' && Number.isSafeInteger(lastNoMetaCheckAt) && scanStartedAt - lastNoMetaCheckAt < FIGMA_NO_META_RECHECK_MS)
+      )
     ) {
       return { skipped: true, reason: 'version-source-paced' };
     }

@@ -103,9 +103,13 @@ function figmaReaderFailure(reason) {
   return error;
 }
 
-function startFigmaReader(scopeEntry) {
+const FIGMA_READER_MAX_MESSAGE_BYTES = 1024 * 1024;
+
+// Starts a reader process for one document.  `deadlineAt` (optional) bounds
+// every wait on the reader, so a stalled reader never outlives the scan.
+function startFigmaReader(scopeEntry, { deadlineAt = null } = {}) {
   const launcher = configuredFigmaReaderLauncher || forkFigmaReaderProcess;
-  const proc = launcher();
+  let proc = null;
   let inFlight = 0;
   let settled = false;
   let failure = null;
@@ -121,48 +125,84 @@ function startFigmaReader(scopeEntry) {
     failure = error;
     rejectResult(error);
     wake();
-    proc.kill();
+    if (proc) proc.kill();
   };
-  proc.onMessage((message) => {
-    if (!message || typeof message !== 'object') return;
-    if (message.type === 'ack') {
-      inFlight = Math.max(0, inFlight - (Number.isSafeInteger(message.bytes) ? message.bytes : 0));
-      if (inFlight < FIGMA_READER_CREDIT_BYTES) wake();
-    } else if (message.type === 'done') {
-      if (settled) return;
-      settled = true;
-      resolveResult(message.summary);
-      wake();
-      proc.kill();
-    } else if (message.type === 'error') {
-      fail(figmaReaderFailure(message.reason));
+  const boundedWait = (timeoutMs) => (
+    Number.isSafeInteger(deadlineAt) ? Math.max(1, Math.min(timeoutMs, deadlineAt - Date.now())) : timeoutMs
+  );
+  // A message to a reader whose channel already closed is a reader failure,
+  // never a network failure (which would be retried).
+  const post = (message) => {
+    try {
+      proc.postMessage(message);
+    } catch (_) {
+      fail(figmaReaderFailure('reader-failed'));
+      throw failure;
     }
-  });
-  proc.onExit(() => fail(figmaReaderFailure('reader-failed')));
-  proc.postMessage({ type: 'start', scopeEntry: readerScopeEntry(scopeEntry) });
+  };
+  // The process starts with the first chunk, so an error response never
+  // starts a reader.
+  const ensureStarted = () => {
+    if (proc || settled) return;
+    try {
+      proc = launcher();
+    } catch (_) {
+      fail(figmaReaderFailure('reader-failed'));
+      throw failure;
+    }
+    proc.onMessage((message) => {
+      if (!message || typeof message !== 'object') return;
+      if (message.type === 'ack') {
+        inFlight = Math.max(0, inFlight - (Number.isSafeInteger(message.bytes) ? message.bytes : 0));
+        if (inFlight < FIGMA_READER_CREDIT_BYTES) wake();
+      } else if (message.type === 'done') {
+        if (settled) return;
+        settled = true;
+        resolveResult(message.summary);
+        wake();
+        proc.kill();
+      } else if (message.type === 'error') {
+        fail(figmaReaderFailure(message.reason));
+      }
+    });
+    proc.onExit(() => fail(figmaReaderFailure('reader-failed')));
+    post({ type: 'start', scopeEntry: readerScopeEntry(scopeEntry) });
+  };
   // A reader that stops answering is a failed read, never a hang.
   const waitWithTimeout = (timeoutMs) => new Promise((resolve) => {
     const timer = setTimeout(() => {
       fail(figmaReaderFailure('reader-failed'));
       resolve();
-    }, timeoutMs);
+    }, boundedWait(timeoutMs));
     waiters.push(() => { clearTimeout(timer); resolve(); });
   });
+  const sendPiece = async (piece) => {
+    while (!failure && !settled && inFlight + piece.length > FIGMA_READER_CREDIT_BYTES && inFlight > 0) {
+      await waitWithTimeout(FIGMA_READER_ACK_TIMEOUT_MS);
+    }
+    if (failure) throw failure;
+    if (settled) throw figmaReaderFailure('reader-failed');
+    inFlight += piece.length;
+    post({ type: 'chunk', data: piece });
+  };
   return {
     async write(chunk) {
-      while (!failure && !settled && inFlight >= FIGMA_READER_CREDIT_BYTES) {
-        await waitWithTimeout(FIGMA_READER_ACK_TIMEOUT_MS);
+      ensureStarted();
+      const bytes = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
+      // Copy into fresh arrays of at most 1 MB: a view into a shared buffer
+      // pool would otherwise carry unrelated bytes through structured clone,
+      // and a large chunk would exceed the credit window.
+      for (let offset = 0; offset < bytes.length; offset += FIGMA_READER_MAX_MESSAGE_BYTES) {
+        const piece = new Uint8Array(Math.min(FIGMA_READER_MAX_MESSAGE_BYTES, bytes.length - offset));
+        piece.set(bytes.subarray(offset, offset + piece.length));
+        await sendPiece(piece);
       }
-      if (failure) throw failure;
-      if (settled) throw figmaReaderFailure('reader-failed');
-      inFlight += chunk.length;
-      // Structured clone copies the bytes; the chunk is not shared.
-      proc.postMessage({ type: 'chunk', data: chunk });
     },
     end() {
+      ensureStarted();
       if (!settled) {
-        proc.postMessage({ type: 'end' });
-        const timer = setTimeout(() => fail(figmaReaderFailure('reader-failed')), FIGMA_READER_RESULT_TIMEOUT_MS);
+        post({ type: 'end' });
+        const timer = setTimeout(() => fail(figmaReaderFailure('reader-failed')), boundedWait(FIGMA_READER_RESULT_TIMEOUT_MS));
         result.then(() => clearTimeout(timer), () => clearTimeout(timer));
       }
       return result;
@@ -1972,6 +2012,12 @@ class FigmaParser extends BaseParser {
         return await reader.end();
       } catch (error) {
         reader.abort();
+        if (error && error._crateFigmaReaderSafe) {
+          throw safeFigmaParserError(figmaApiFailureMessage(endpoint), {
+            reason: error.reason === 'too-large' ? 'too-large' : 'reader-failed',
+            endpointCategory: figmaEndpointCategory(endpoint)
+          });
+        }
         throw error;
       }
     }
@@ -1984,7 +2030,9 @@ class FigmaParser extends BaseParser {
         if (deadlineAt != null && Date.now() + FIGMA_STREAM_RETRY_DELAY_MS >= deadlineAt) break;
         await new Promise(resolve => setTimeout(resolve, FIGMA_STREAM_RETRY_DELAY_MS));
       }
-      const reader = startFigmaReader(scopeEntry);
+      // No request is sent once the scan's time is up.
+      if (deadlineAt != null && Date.now() >= deadlineAt) break;
+      const reader = startFigmaReader(scopeEntry, { deadlineAt });
       try {
         const { response, errorBody } = await fetchStreamWithLimits({
           fetchImpl: fetch,
