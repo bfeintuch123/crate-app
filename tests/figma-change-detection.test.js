@@ -533,3 +533,49 @@ test('the wait note gives a delay, never a clock time the log redaction would hi
   assert.equal(paced.scopeEntry.warning, 'Figma file changed. Crate reads it again within 3 min.');
   assert.equal(/\d:\d/.test(paced.scopeEntry.warning), false);
 });
+
+// ---------- PR-2 round-2 follow-ups ----------
+
+test('cleared assetsComplete never reads as Ready; a stored 429 on a low seat asks for Scan Now; a lost connection is Blocked', () => {
+  const rules = loadMainStateRules();
+  completeRead(rules);
+  rules.clearFigmaAssetsCompleteForFileKeys('P1', ['KEY1']);
+  for (const rateLimitType of [null, 'low']) {
+    const decision = rules.createFigmaReadDecider({ projectId: 'P1', scanTrackedFiles: TRACKED, trigger: 'timer', rateLimitType, now: T0 + 1000 })
+      .decide({ fileKey: 'KEY1', primaryKey: 'KEY1', changeToken: TOKEN });
+    assert.notEqual(rules.getFigmaTrackedFileScanStatus(decision.scopeEntry), 'ready', String(rateLimitType));
+    assert.notEqual(decision.scopeEntry.assetFetchStatus, 'success', String(rateLimitType));
+  }
+
+  const limited = loadMainStateRules();
+  const decider = limited.createFigmaReadDecider({ projectId: 'P1', scanTrackedFiles: TRACKED, trigger: 'manual', now: T0 });
+  decider.decide({ fileKey: 'KEY1', primaryKey: 'KEY1', changeToken: TOKEN });
+  limited.recordFigmaScanStateAfterRead({
+    projectId: 'P1', decisions: decider.decisions, ingestionComplete: false, now: T0,
+    scopeEntries: [{ fileKey: 'KEY1', primaryKey: 'KEY1', readDecision: 'read', changeToken: TOKEN, scopeMode: 'current-page',
+      lockStatus: 'unresolved', fileFetchStatus: 'failed', fileFetchFailureReason: 'rate-limited', assetFetchStatus: 'not-attempted' }],
+  });
+  const low = limited.createFigmaReadDecider({ projectId: 'P1', scanTrackedFiles: TRACKED, trigger: 'timer', rateLimitType: 'low', now: T0 + 3_600_000 })
+    .decide({ fileKey: 'KEY1', primaryKey: 'KEY1', changeToken: TOKEN });
+  assert.equal(low.reason, 'low-seat');
+  assert.match(low.scopeEntry.warning, /Scan Now/);
+
+  const waiting = { scopeMode: 'current-page', lockStatus: 'locked', fileFetchStatus: 'success', assetFetchStatus: 'not-attempted', readDeferredReason: 'paced' };
+  assert.equal(rules.getFigmaTrackedFileScanStatus({ ...waiting, failureCategory: 'connection' }), 'blocked');
+  assert.equal(rules.getFigmaTrackedFileScanStatus({ ...waiting, failureCategory: 'rate-limited' }), 'blocked');
+});
+
+test('a low seat timer never falls back to depth=1, and a 401 reason survives the diagnostic counts', async () => {
+  const { parser, requests } = loadParserWithFetch(endpoint => (endpoint === '/files/KEY1/meta' ? jsonResponse({}, 403) : jsonResponse({}, 500)));
+  await quietly(() => parser.autoTrackScan({ fileKeys: ['KEY1'], scopeEntries: SCOPE, noDepthFallback: true,
+    decideFileRead: () => ({ omit: true }) }));
+  assert.equal(requests.includes('/files/KEY1?depth=1'), false);
+
+  const revoked = loadParserWithFetch(endpoint => {
+    if (endpoint === '/files/KEY1/meta') return jsonResponse({}, 500);
+    if (endpoint === '/files/KEY1') return jsonResponse({}, 401);
+    return jsonResponse({}, 404);
+  });
+  const result = await quietly(() => revoked.parser.autoTrackScan({ fileKeys: ['KEY1'], scopeEntries: SCOPE }));
+  assert.deepEqual(result.candidateDiagnostics.fileFetchFailureReasonCounts, { 'invalid-token': 1 });
+});

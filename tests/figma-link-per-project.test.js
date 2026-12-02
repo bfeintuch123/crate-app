@@ -8,7 +8,7 @@ const assert = require('./bounded-assert');
 const Module = require('module');
 const crypto = require('crypto');
 const { EventEmitter } = require('events');
-const { spawnSync } = require('child_process');
+const { spawnSync, fork: realChildProcessFork } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -505,6 +505,8 @@ setStub('child_process', () => ({
   execFileSync: () => '',
   exec: execStub,
   execFile: execFileStub,
+  // PR-3a: Figma documents are read in a reader process (parsers/figma-stream-worker.js).
+  fork: realChildProcessFork,
 }));
 
 let fetchHandler = async () => ({ ok: false, status: 500, json: async () => ({}) });
@@ -5140,7 +5142,13 @@ test('an Entire File read failure is visible and survives the persisted rebuild'
 // ---------- PR-2 change detection (end to end through main.js) ----------
 
 async function fireFigmaPollTimerAndSettle(apiRequests) {
-  const pollers = [...activeIntervalCallbacks.values()].filter(entry => entry.delay === 60000);
+  // The poller starts after the project's first scan finishes.
+  let pollers = [];
+  for (let attempt = 0; attempt < 500; attempt++) {
+    pollers = [...activeIntervalCallbacks.values()].filter(entry => entry.delay === 60000);
+    if (pollers.length > 0) break;
+    await new Promise(resolve => originalSetTimeout(resolve, 10));
+  }
   assert.equal(pollers.length, 1, 'one 60 s Figma poller is running');
   const before = apiRequests.length;
   pollers[0].fn(...pollers[0].args);
@@ -5427,13 +5435,13 @@ test('stored scan state survives the launch-time account check, and a real sign-
   assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
 
   // Launch: restore publishes "checking" for the same account, then signs in.
+  // The log is cleared BEFORE the account events, so the scan that resumes
+  // watching is observed: it must not download the document again.
+  apiRequests.length = 0;
   testAccountSession.publish('checking', '', { id: 'test-account' });
   restoreTestAccount();
-  await new Promise(resolve => originalSetTimeout(resolve, 30));
-  apiRequests.length = 0;
-  assert.equal((await callIpc('projects:start-watching', project.id)) !== null, true);
-  await new Promise(resolve => originalSetTimeout(resolve, 60));
-  if (apiRequests.length === 0) await fireFigmaPollTimerAndSettle(apiRequests);
+  assert.equal(await waitForRequest(apiRequests, '/v1/files/FIG22/meta'), true, 'watching resumed and checked the version');
+  await new Promise(resolve => originalSetTimeout(resolve, 100));
   assert.equal(apiRequests.includes('/v1/files/FIG22'), false, 'the same account keeps its stored state');
 
   // A real sign-out purges; the next read downloads the document again
@@ -5472,4 +5480,43 @@ test('after a 429 on the document, a later poll does not start a new cooldown fr
   const now = await callIpc('figma:scan-project', project.id);
   assert.equal(now.success, true, 'Scan Now is not refused');
   assert.equal(apiRequests.includes('/v1/files/FIG22'), true);
+});
+
+// ---------- PR-2 round-2 follow-ups (end to end) ----------
+
+test('a token without the /meta scope is remembered and shown as a hint', async () => {
+  const project = await createConnectedFigmaProject('Figma Scope Hint');
+  const apiRequests = [];
+  useRealFigmaAutoTrackScan = true;
+  fetchHandler = metaAndDocument(apiRequests, {
+    '/v1/files/FIG22/meta': () => figmaApiResponse(403, {}),
+    '/v1/files/FIG22?depth=1': () => figmaApiResponse(200, { name: 'Brand Cloud', version: '7', lastModified: '2026-12-01T10:00:00Z' }),
+  });
+  try {
+    assert.equal((await callIpc('figma:status')).metaScopeMissing, false);
+    assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+    assert.equal((await callIpc('figma:status')).metaScopeMissing, true);
+  } finally {
+    fakeStoreInstance.delete('figmaRequestState');
+  }
+});
+
+test('a failed image download keeps the file from being skipped as unchanged', async () => {
+  const project = await createConnectedFigmaProject('Figma Failed Download Not Skipped');
+  const apiRequests = [];
+  useRealFigmaAutoTrackScan = true;
+  const imageDocument = { version: '7', document: { id: '0:0', type: 'DOCUMENT', children: [{ id: '1:1', type: 'CANVAS', name: 'Page One', children: [
+    { id: '2:1', type: 'RECTANGLE', name: 'Hero', fills: [{ type: 'IMAGE', imageRef: 'img-hero' }] }] }] } };
+  fetchHandler = metaAndDocument(apiRequests, {
+    '/v1/files/FIG22': () => figmaApiResponse(200, imageDocument),
+    '/v1/files/FIG22/images': () => figmaApiResponse(200, { meta: { images: { 'img-hero': 'https://cdn.figma.example/hero.png' } } }),
+    '/hero.png': () => figmaApiResponse(500, {}),
+  });
+  assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+  rendererMessages.length = 0;
+  apiRequests.length = 0;
+  await fireFigmaPollTimerAndSettle(apiRequests);
+  const complete = rendererMessages.filter(message => message.channel === 'figma:scan-complete').pop();
+  assert.ok(complete, 'the timer poll completed');
+  assert.equal(complete.data.candidateDiagnostics.readDecisionCounts.unchanged ?? 0, 0, 'an incomplete download is never skipped as unchanged');
 });

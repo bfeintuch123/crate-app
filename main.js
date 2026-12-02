@@ -128,6 +128,7 @@ const TEMP_SCRIPT_FILE_MODE = 0o600;
 const OWNER_ONLY_DIR_MODE = 0o700;
 const OWNER_ONLY_FILE_MODE = 0o600;
 const PACKAGE_TRANSACTION_WORKER_PATH = path.join(__dirname, 'parsers', 'package-transaction-worker.js');
+const FIGMA_STREAM_WORKER_PATH = path.join(__dirname, 'parsers', 'figma-stream-worker.js');
 const ADD_FILES_PSD_WORKER_PATH = path.join(__dirname, 'parsers', 'add-files-psd-worker.js');
 const ADD_FILES_REGEX_WORKER_PATH = path.join(__dirname, 'parsers', 'add-files-regex-worker.js');
 const PACKAGE_TRANSACTION_CHUNK_BYTES = 1024 * 1024;
@@ -264,6 +265,9 @@ function initializeAccountSession() {
     if (
       snapshot.state === 'signed_out' ||
       snapshot.state === 'expired' ||
+      // A sign-in that failed or could not be opened leaves no account to
+      // compare the next one with, so it ends the stored state too.
+      (snapshot.state === 'error' && !nextAccountId) ||
       (previousAccountId && nextAccountId && previousAccountId !== nextAccountId)
     ) {
       advanceFigmaConnectionGeneration();
@@ -3405,6 +3409,8 @@ function figmaStoredScopeEntryFromRow(row, overrides = {}) {
 // rate limit (only a live 429 starts a cooldown).
 function figmaRetryScopeEntry(row) {
   const entry = figmaStoredScopeEntryFromRow(row);
+  // A row whose images are not complete never reads as a complete result.
+  if (!row.assetsComplete && entry.assetFetchStatus === 'success') entry.assetFetchStatus = 'not-attempted';
   if (entry.fileFetchFailureReason === 'rate-limited') {
     entry.fileFetchStatus = 'not-attempted';
     entry.fileFetchFailureReason = null;
@@ -3475,7 +3481,11 @@ function createFigmaReadDecider({ projectId, scanTrackedFiles, trigger, rateLimi
       if (row && row.documentComplete && row.assetsComplete && figmaChangeTokensMatch(row.changeToken, resolvedToken)) {
         return { reason: 'unchanged', scopeEntry: figmaStoredScopeEntryFromRow(row) };
       }
-      if (row && !changed) return { reason: 'retry-paced', scopeEntry: figmaRetryScopeEntry(row) };
+      // An unchanged, unfinished file keeps its honest status, unless its only
+      // stored result is a rate limit: then the row says to use Scan Now.
+      if (row && !changed && row.fileFetchFailureReason !== 'rate-limited' && row.assetFetchFailureReason !== 'rate-limited') {
+        return { reason: 'retry-paced', scopeEntry: figmaRetryScopeEntry(row) };
+      }
       return {
         reason: 'low-seat',
         scopeEntry: figmaDeferredScopeEntry(tracked, row, {
@@ -3620,7 +3630,12 @@ function clearFigmaAssetsCompleteForFileKeys(projectId, fileKeys) {
     if (!row || !row.assetsComplete) continue;
     if (!keys.has(row.resolvedKey) && !keys.has(row.primaryKey)) continue;
     try {
-      stateStore.putFigmaScanState({ ...row, assetsComplete: false, updatedAt: Math.max(Date.now(), row.updatedAt + 1) });
+      stateStore.putFigmaScanState({
+        ...row,
+        assetsComplete: false,
+        assetFetchStatus: row.assetFetchStatus === 'success' ? 'not-attempted' : row.assetFetchStatus,
+        updatedAt: Math.max(Date.now(), row.updatedAt + 1),
+      });
       cleared++;
     } catch (_) {}
   }
@@ -3628,6 +3643,11 @@ function clearFigmaAssetsCompleteForFileKeys(projectId, fileKeys) {
 }
 
 function getFigmaTrackedFileScanStatus(sessionEntry, scanInFlight = false) {
+  // A lost connection or a rate limit outranks a waiting read: nothing will
+  // read the file until it is resolved.
+  if (sessionEntry && (sessionEntry.failureCategory === 'connection' || sessionEntry.failureCategory === 'rate-limited')) {
+    return 'blocked';
+  }
   if (sessionEntry && (sessionEntry.readDeferredReason === 'paced' || sessionEntry.readDeferredReason === 'low-seat')) {
     if (sessionEntry.fileFetchStatus === 'failed') return 'blocked';
     return 'waiting';
@@ -9765,7 +9785,8 @@ function summarizeFigmaCandidateDiagnosticsForLog(diagnostics) {
   const safeCounts = (value) => {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
     return Object.entries(value).reduce((acc, [key, count]) => {
-      const safeKey = formatFigmaLogScalar(key, 'unknown');
+      // 'invalid-token' is Crate's own reason; the generic redaction would hide it.
+      const safeKey = key === 'invalid-token' ? key : formatFigmaLogScalar(key, 'unknown');
       acc[safeKey] = Number.isFinite(count) ? count : 0;
       return acc;
     }, {});
@@ -10429,7 +10450,42 @@ function migratePackageOutputLayoutMode(settings = store.get('settings') || {}) 
   return packageOutputLayoutMode;
 }
 
+// Figma documents are read in a utility process: the main process streams
+// the bytes there and receives only a bounded summary.
+function launchFigmaStreamReaderProcess() {
+  const child = utilityProcess.fork(FIGMA_STREAM_WORKER_PATH, [], {
+    env: {},
+    execArgv: [],
+    stdio: 'ignore',
+    serviceName: 'Crate Figma Reader',
+    allowLoadingUnsignedLibraries: false,
+    disclaim: false,
+  });
+  return {
+    postMessage(message) { child.postMessage(message); },
+    onMessage(handler) { child.on('message', handler); },
+    onExit(handler) {
+      child.once('exit', code => handler(code));
+      child.on('error', () => handler(-1));
+    },
+    kill() { try { child.kill(); } catch (_) {} },
+  };
+}
+
+function configureFigmaStreamReader() {
+  if (!utilityProcess || typeof utilityProcess.fork !== 'function') return false;
+  try {
+    const { configureFigmaStreamReaderLauncher } = require('./parsers/figma');
+    configureFigmaStreamReaderLauncher(launchFigmaStreamReaderProcess);
+    return true;
+  } catch (_) {
+    console.warn('[crate][figma] streaming reader could not be configured');
+    return false;
+  }
+}
+
 function configureFigmaCredentialStorage() {
+  configureFigmaStreamReader();
   try {
     const { safeStorage } = require('electron');
     const { FigmaParser } = require('./parsers/figma');
@@ -15214,6 +15270,7 @@ async function pollFigmaForProjectCore(projectId, isInitialScan = false, activat
       scopeEntries: scanTrackedFiles,
       decideFileRead: readDecider.decide,
       noMeta,
+      noDepthFallback: requestState.rateLimitType === 'low' && (trigger === 'timer' || trigger === 'initial'),
       token
     });
     if (!isActiveWatchingProject(projectId, activationToken)) {
