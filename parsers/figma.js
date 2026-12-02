@@ -92,7 +92,51 @@ function readerScopeEntry(scopeEntry) {
     requestedPageId: typeof scopeEntry.requestedPageId === 'string' ? scopeEntry.requestedPageId : null,
     requestedNodeId: typeof scopeEntry.requestedNodeId === 'string' ? scopeEntry.requestedNodeId : null,
     warning: typeof scopeEntry.warning === 'string' ? scopeEntry.warning : null,
+    // PR-3b-3: confirm a node is on its page, or summarize a /nodes envelope.
+    confirmNode: scopeEntry.confirmNode === true,
+    envelope: scopeEntry.envelope === 'nodes' ? 'nodes' : null,
+    lookupIds: scopeEntry.envelope === 'nodes' && Array.isArray(scopeEntry.lookupIds)
+      ? scopeEntry.lookupIds.filter(id => typeof id === 'string').slice(0, FIGMA_LOOKUP_BATCH_IDS)
+      : null,
   };
+}
+
+// PR-3b-3 component lookups (plan §5.3).
+const FIGMA_LOOKUP_BATCH_IDS = 200;
+const FIGMA_LOOKUP_BATCH_CHARS = 4000;
+const FIGMA_LOOKUP_MAX_ROUNDS = 8;
+const FIGMA_LOOKUP_FULL_READ_THRESHOLD = 100;
+
+// Batches of ids for /files/{key}/nodes?ids=: at most 200 ids and 4,000
+// characters of encoded ids each.
+function figmaLookupBatches(ids) {
+  const batches = [];
+  let batch = [];
+  let length = 0;
+  for (const id of ids) {
+    const encodedLength = encodeURIComponent(id).length + 1;
+    if (batch.length > 0 && (batch.length >= FIGMA_LOOKUP_BATCH_IDS || length + encodedLength > FIGMA_LOOKUP_BATCH_CHARS)) {
+      batches.push(batch);
+      batch = [];
+      length = 0;
+    }
+    batch.push(id);
+    length += encodedLength;
+  }
+  if (batch.length > 0) batches.push(batch);
+  return batches;
+}
+
+// A 404, or a 400 without a size or timeout keyword, on a scoped request.
+function isFigmaScopedRequestRejected(error) {
+  if (!error || !error._crateFigmaParserSafe) return false;
+  return error._crateFigmaApiStatus === 404 ||
+    (error._crateFigmaApiStatus === 400 && error._crateFigmaApiFailureReason === 'status-400');
+}
+
+function isFigmaRefusal(error) {
+  const reason = error && error._crateFigmaApiFailureReason;
+  return reason === 'too-large' || reason === 'response-too-large';
 }
 
 function figmaReaderFailure(reason) {
@@ -383,6 +427,7 @@ function figmaEndpointCategory(endpoint) {
   if (pathOnly === '/me') return 'user profile';
   if (/^\/files\/[^/]+\/(metadata|meta)$/.test(pathOnly)) return 'file metadata';
   if (/^\/files\/[^/]+\/images$/.test(pathOnly)) return 'file images';
+  if (/^\/files\/[^/]+\/nodes$/.test(pathOnly)) return 'file nodes';
   if (/^\/files\/[^/]+$/.test(pathOnly)) return 'file';
   if (/^\/images\/[^/]+$/.test(pathOnly)) return 'rendered images';
   if (/^\/teams\/[^/]+\/projects$/.test(pathOnly)) return 'team projects';
@@ -2058,6 +2103,191 @@ class FigmaParser extends BaseParser {
    * @returns {Promise<Array<{url: string, nodeId: string, name: string}>>}
    */
   /**
+   * Current Page reads only its page (PR-3b-3, plan PR-3 item 2): a streamed
+   * `?ids=<page>` when the page is known, otherwise `?ids=<node>` to find the
+   * node's page and then the page.  Components referenced from the page but
+   * not in it are looked up with /nodes (§5.3).  Entire File, the parser test
+   * seam, and any page-scoped request Figma rejects (404, or 400 without a
+   * size or timeout keyword) read the whole document as before.
+   * @private
+   */
+  async _readScopedDocumentSummary(fileKey, token, scopeEntry, apiBudget, options = {}) {
+    const isCurrentPage = scopeEntry && scopeEntry.scopeMode === 'current-page';
+    if (!isCurrentPage || this._fetchAPI !== FigmaParser.prototype._fetchAPI) {
+      return this._readFigmaDocumentSummary(fileKey, token, scopeEntry, apiBudget, options);
+    }
+    const requestedPageId = FigmaParser.normalizeNodeId(scopeEntry.requestedPageId);
+    const requestedNodeId = FigmaParser.normalizeNodeId(scopeEntry.requestedNodeId);
+    const warning = typeof scopeEntry.warning === 'string' ? scopeEntry.warning : null;
+    if (!requestedPageId && !requestedNodeId) {
+      // Nothing to scope to: the same unresolved result, without a read.
+      const scope = this._resolveScopeRoot(null, scopeEntry);
+      delete scope.rootNode;
+      return { scope, version: null, imageRefs: [], refNames: {}, imageNodeIds: [], nodeNames: {}, missingNodeIds: [], remoteIds: [] };
+    }
+    const knownPageId = requestedPageId ||
+      FigmaParser.normalizeNodeId(scopeEntry.knownPageId) ||
+      FigmaParser.normalizeNodeId(scopeEntry.lockedPageId);
+    const readPage = (pageId, extra = {}) => this._streamFigmaSummary(
+      `/files/${fileKey}?ids=${encodeURIComponent(pageId)}`,
+      token,
+      { scopeMode: 'current-page', requestedPageId: pageId, requestedNodeId: null, warning, ...extra },
+      apiBudget,
+      options
+    );
+    try {
+      let pageSummary = null;
+      if (knownPageId) {
+        const confirmNode = !requestedPageId && !!requestedNodeId;
+        const summary = await readPage(knownPageId, confirmNode ? { requestedNodeId, confirmNode: true } : {});
+        // A page from the link stands as answered (found or not found).  A
+        // page from stored state must still hold the node; if not, the
+        // node's page is resolved again.
+        if (requestedPageId) pageSummary = summary;
+        else if (summary.scope.lockStatus === 'locked' && summary.nodeOnPage === true) pageSummary = summary;
+      }
+      if (!pageSummary) {
+        const nodeSummary = await this._streamFigmaSummary(
+          `/files/${fileKey}?ids=${encodeURIComponent(requestedNodeId)}`,
+          token,
+          { scopeMode: 'current-page', requestedPageId: null, requestedNodeId, warning },
+          apiBudget,
+          options
+        );
+        if (nodeSummary.scope.lockStatus !== 'locked' || nodeSummary.requestedNodeIsPage) {
+          // Not found (today's reason), or the node is the page itself.
+          pageSummary = nodeSummary;
+        } else {
+          pageSummary = await readPage(nodeSummary.scope.lockedPageId);
+          if (pageSummary.scope.lockStatus !== 'locked') {
+            // The page went away between the two reads: the node is not found.
+            pageSummary = {
+              ...pageSummary,
+              scope: {
+                ...pageSummary.scope,
+                statusReason: FIGMA_SCOPE_REASONS.REQUESTED_NODE_NOT_FOUND,
+                warning: warning || currentPageScopeWarning(FIGMA_SCOPE_REASONS.REQUESTED_NODE_NOT_FOUND),
+              },
+            };
+          }
+        }
+      }
+      if (pageSummary.scope.lockStatus !== 'locked') return pageSummary;
+      return await this._resolveComponentLookups(fileKey, token, pageSummary, scopeEntry, apiBudget, options);
+    } catch (error) {
+      if (isFigmaScopedRequestRejected(error)) {
+        return this._readFigmaDocumentSummary(fileKey, token, scopeEntry, apiBudget, options);
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Looks up components referenced from a page read but not in it (§5.3).
+   * Absent (null or missing) and remote ids are skipped, as the full walk
+   * skips them.  Any other failure is recorded as `lookupFailure`, which
+   * leaves the file INCOMPLETE.  Over 100 missing ids: one full read instead.
+   * @private
+   */
+  async _resolveComponentLookups(fileKey, token, pageSummary, scopeEntry, apiBudget, options = {}) {
+    const remote = new Set(Array.isArray(pageSummary.remoteIds) ? pageSummary.remoteIds : []);
+    let missing = new Set((Array.isArray(pageSummary.missingNodeIds) ? pageSummary.missingNodeIds : []).filter(id => !remote.has(id)));
+    if (missing.size === 0) return pageSummary;
+    const lockedPageId = pageSummary.scope.lockedPageId;
+    if (missing.size > FIGMA_LOOKUP_FULL_READ_THRESHOLD) {
+      try {
+        const full = await this._readFigmaDocumentSummary(fileKey, token, {
+          scopeMode: 'current-page',
+          requestedPageId: lockedPageId,
+          requestedNodeId: null,
+          warning: typeof scopeEntry.warning === 'string' ? scopeEntry.warning : null,
+        }, apiBudget, options);
+        return { ...full, readStrategy: 'full-for-lookups' };
+      } catch (error) {
+        // A refused or fused full read falls back to batched lookups.
+        if (!isFigmaRefusal(error)) throw error;
+      }
+    }
+    const imageRefs = Array.isArray(pageSummary.imageRefs) ? pageSummary.imageRefs.slice() : [];
+    const seenRefs = new Set(imageRefs);
+    const refNames = { ...(pageSummary.refNames || {}) };
+    const asked = new Set();
+    let lookupFailure = null;
+    for (let round = 0; round < FIGMA_LOOKUP_MAX_ROUNDS && missing.size > 0 && !lookupFailure; round++) {
+      const ids = [...missing].filter(id => !asked.has(id) && !remote.has(id));
+      missing = new Set();
+      for (const id of ids) asked.add(id);
+      for (const batch of figmaLookupBatches(ids)) {
+        const answer = await this._lookupFigmaNodes(fileKey, token, batch, apiBudget, options);
+        if (answer.failure) {
+          lookupFailure = answer.failure;
+          break;
+        }
+        for (const ref of answer.imageRefs) {
+          if (seenRefs.has(ref)) continue;
+          seenRefs.add(ref);
+          imageRefs.push(ref);
+          if (!refNames[ref] && answer.refNames && answer.refNames[ref]) refNames[ref] = answer.refNames[ref];
+        }
+        for (const id of answer.remoteIds) remote.add(id);
+        for (const id of answer.missingNodeIds) {
+          if (!asked.has(id) && !remote.has(id)) missing.add(id);
+        }
+      }
+    }
+    for (const id of [...missing]) if (asked.has(id) || remote.has(id)) missing.delete(id);
+    if (!lookupFailure && missing.size > 0) lookupFailure = { reason: 'incomplete', retryAfterMs: null };
+    return {
+      ...pageSummary,
+      imageRefs,
+      refNames,
+      lookedUpIdCount: asked.size,
+      ...(lookupFailure ? { lookupFailure } : {}),
+    };
+  }
+
+  /**
+   * One /files/{key}/nodes?ids= batch, streamed through the reader.  A batch
+   * Figma rejects (404, or 400 without keywords) is halved; a single id it
+   * still rejects is absent.
+   * @private
+   */
+  async _lookupFigmaNodes(fileKey, token, ids, apiBudget, options = {}) {
+    const endpoint = `/files/${fileKey}/nodes?ids=${ids.map(id => encodeURIComponent(id)).join(',')}`;
+    try {
+      const summary = await this._streamFigmaSummary(endpoint, token, { envelope: 'nodes', lookupIds: ids }, apiBudget, options);
+      return {
+        imageRefs: Array.isArray(summary.imageRefs) ? summary.imageRefs : [],
+        refNames: summary.refNames || {},
+        remoteIds: Array.isArray(summary.remoteIds) ? summary.remoteIds : [],
+        missingNodeIds: Array.isArray(summary.missingNodeIds) ? summary.missingNodeIds : [],
+      };
+    } catch (error) {
+      if (isFigmaScopedRequestRejected(error)) {
+        if (ids.length === 1) return { imageRefs: [], refNames: {}, remoteIds: [], missingNodeIds: [] };
+        const middle = Math.ceil(ids.length / 2);
+        const first = await this._lookupFigmaNodes(fileKey, token, ids.slice(0, middle), apiBudget, options);
+        if (first.failure) return first;
+        const second = await this._lookupFigmaNodes(fileKey, token, ids.slice(middle), apiBudget, options);
+        if (second.failure) return second;
+        const refNames = { ...second.refNames, ...first.refNames };
+        return {
+          imageRefs: [...first.imageRefs, ...second.imageRefs.filter(ref => !first.imageRefs.includes(ref))],
+          refNames,
+          remoteIds: [...first.remoteIds, ...second.remoteIds],
+          missingNodeIds: [...first.missingNodeIds, ...second.missingNodeIds],
+        };
+      }
+      return {
+        failure: {
+          reason: classifyFigmaParserFailure(error),
+          retryAfterMs: getFigmaParserRetryAfterMs(error),
+        },
+      };
+    }
+  }
+
+  /**
    * Reads /files/{key} as a stream through the reader process and returns
    * its summary: the resolved scope, image refs and render candidates.  The
    * main process never buffers or parses the document.
@@ -2086,6 +2316,17 @@ class FigmaParser extends BaseParser {
       }
     }
 
+    return this._streamFigmaSummary(endpoint, token, scopeEntry, apiBudget, options);
+  }
+
+  /**
+   * Streams one Figma response (a document, a page-scoped document or a
+   * /nodes envelope) through a reader process and returns its summary.
+   * @private
+   */
+  async _streamFigmaSummary(endpoint, token, scopeEntry, apiBudget, options = {}) {
+    const signal = options && options.signal ? options.signal : null;
+    const onProgress = options && typeof options.onProgress === 'function' ? options.onProgress : null;
     assertFigmaScanNotRateLimited(apiBudget, endpoint);
     // The document stream has no whole-scan deadline: only its per-request
     // limits (first byte, stall, the decoded fuse) and the reader's own
@@ -2117,7 +2358,10 @@ class FigmaParser extends BaseParser {
           maxDecodedBytes: FIGMA_STREAM_LIMITS.maxDecodedBytes,
           deadlineAt,
           errorBodyBytes: FIGMA_ERROR_BODY_BYTES,
-          onChunk: chunk => reader.write(chunk),
+          onChunk: (chunk) => {
+            if (onProgress) onProgress(chunk.length);
+            return reader.write(chunk);
+          },
         });
         if (!response.ok) {
           reader.abort();
@@ -2184,120 +2428,144 @@ class FigmaParser extends BaseParser {
 
     try {
       // Stream the file through the reader; only its summary comes back.
+      // Current Page reads only its page (PR-3b-3), with component lookups.
       const signal = options && options.signal ? options.signal : null;
-      const documentSummary = await this._readFigmaDocumentSummary(fileKey, token, scopeEntry, apiBudget, { signal });
-      const followUpBudget = createFigmaFollowUpBudget(apiBudget);
-      const requestOptions = signal ? { signal } : {};
-
-      const assets = [];
-      const errors = [];
-      const warnings = [];
-      let assetFetchFailed = false;
-      let assetFetchFailureReason = null;
-      let retryAfterMs = null;
-      const scope = { ...documentSummary.scope };
-
-      if (scope.warning) {
-        warnings.push(redactFigmaParserText(scope.warning));
+      const onProgress = options && typeof options.onProgress === 'function' ? options.onProgress : null;
+      const documentSummary = await this._readScopedDocumentSummary(fileKey, token, scopeEntry, apiBudget, { signal, onProgress });
+      const result = await this._extractAssetsFromSummary(fileKey, documentSummary, apiBudget, token, signal);
+      // The summary goes back to the caller (main keeps it for reuse); it is
+      // never part of a scan result.
+      if (result.scope && result.scope.fileFetchStatus === 'success' && !documentSummary.lookupFailure) {
+        Object.defineProperty(result, 'documentSummary', { value: documentSummary, enumerable: true, configurable: true, writable: true });
       }
-      if (scope.scopeMode === 'current-page' && scope.lockStatus !== 'locked') {
-        return this._figmaExtractionResult({
-          assets: [],
-          errors,
-          warnings,
-          scope: {
-            scopeMode: scope.scopeMode,
-            lockStatus: scope.lockStatus,
-            lockedPageId: scope.lockedPageId,
-            lockedPageName: scope.lockedPageName,
-            statusReason: scope.statusReason,
-            warning: scope.warning,
-            fileFetchStatus: 'success',
-            assetFetchStatus: 'not-attempted'
-          }
-        });
-      }
+      return result;
+    } catch (e) {
+      console.error('[crate][figma] extractAssetsFromFileKey error:', redactFigmaParserText(e.message));
+      return this._figmaFileReadFailureResult(scopeEntry, e);
+    }
+  }
 
-      // Primary path: recover original placed image-fill assets via imageRef mapping
-      const imageRefs = new Set(Array.isArray(documentSummary.imageRefs) ? documentSummary.imageRefs : []);
-      const refNames = documentSummary.refNames && typeof documentSummary.refNames === 'object'
-        ? documentSummary.refNames
-        : {};
-      const imageRefList = Array.from(imageRefs);
-      console.log(
-        `[crate][figma] extractAssetsFromFileKey identifierPresent=${!!fileKey}: imageRefs found (${imageRefList.length})`
-      );
+  // The step after a document read: the image map (or the render fallback)
+  // for the refs in a document summary.  Also run alone on a kept summary
+  // when a package scan reuses a completed read (D3).
+  async _extractAssetsFromSummary(fileKey, documentSummary, apiBudget, token, signal = null) {
+    const followUpBudget = createFigmaFollowUpBudget(apiBudget);
+    const requestOptions = signal ? { signal } : {};
 
-      if (imageRefs.size > 0) {
-        try {
-          const imageMapData = await this._fetchAPI(`/files/${fileKey}/images`, token, followUpBudget, requestOptions);
-          const imageMap = (imageMapData && imageMapData.meta && imageMapData.meta.images)
-            || imageMapData.images
-            || {};
+    const assets = [];
+    const errors = [];
+    const warnings = [];
+    let assetFetchFailed = false;
+    let assetFetchFailureReason = null;
+    let retryAfterMs = null;
+    const scope = { ...documentSummary.scope };
 
-          const resolvedImageRefs = [];
-          for (const imageRef of imageRefs) {
-            const url = imageMap[imageRef];
-            if (!url) continue;
-            let inferredFormat = null;
-            try {
-              const pathname = new URL(url).pathname || '';
-              const match = pathname.toLowerCase().match(/\.([a-z0-9]{2,5})$/);
-              if (match) inferredFormat = match[1];
-            } catch (e) {
-              const bareUrl = String(url).split('?')[0].toLowerCase();
-              const match = bareUrl.match(/\.([a-z0-9]{2,5})$/);
-              if (match) inferredFormat = match[1];
-            }
-            resolvedImageRefs.push(imageRef);
-            assets.push({
-              url,
-              nodeId: imageRef,
-              name: this.buildFigmaAssetName(refNames[imageRef] || imageRef, `${fileKey}\0${imageRef}`),
-              imageRef,
-              figmaFileKey: fileKey,
-              figmaAssetKey: imageRef,
-              format: inferredFormat,
-              fileKey,
-              figmaPageId: scope.lockedPageId,
-              figmaPageName: scope.lockedPageName,
-              source: 'figma-auto'
-            });
+    if (scope.warning) {
+      warnings.push(redactFigmaParserText(scope.warning));
+    }
+    if (scope.scopeMode === 'current-page' && scope.lockStatus !== 'locked') {
+      return this._figmaExtractionResult({
+        assets: [],
+        errors,
+        warnings,
+        scope: {
+          scopeMode: scope.scopeMode,
+          lockStatus: scope.lockStatus,
+          lockedPageId: scope.lockedPageId,
+          lockedPageName: scope.lockedPageName,
+          statusReason: scope.statusReason,
+          warning: scope.warning,
+          fileFetchStatus: 'success',
+          assetFetchStatus: 'not-attempted'
+        }
+      });
+    }
+
+    // A component lookup that failed (other than as absent) leaves the file
+    // INCOMPLETE: no image map, no render fallback, never Ready.
+    if (documentSummary.lookupFailure) {
+      const failure = documentSummary.lookupFailure;
+      const lookupRetryAfterMs = Number.isSafeInteger(failure.retryAfterMs) && failure.retryAfterMs > 0 ? failure.retryAfterMs : null;
+      errors.push('Component lookups did not finish for a tracked Figma file.');
+      return this._figmaExtractionResult({
+        assets: [],
+        errors,
+        warnings,
+        scope: {
+          scopeMode: scope.scopeMode,
+          lockStatus: scope.lockStatus,
+          lockedPageId: scope.lockedPageId,
+          lockedPageName: scope.lockedPageName,
+          statusReason: scope.statusReason,
+          warning: scope.warning,
+          fileFetchStatus: 'success',
+          assetFetchStatus: 'failed',
+          assetFetchFailureReason: typeof failure.reason === 'string' ? failure.reason : 'incomplete',
+          retryAfterMs: Math.max(lookupRetryAfterMs || 0, getFigmaScanRetryAfterMs(followUpBudget) || 0) || null
+        }
+      });
+    }
+
+    // Primary path: recover original placed image-fill assets via imageRef mapping
+    const imageRefs = new Set(Array.isArray(documentSummary.imageRefs) ? documentSummary.imageRefs : []);
+    const refNames = documentSummary.refNames && typeof documentSummary.refNames === 'object'
+      ? documentSummary.refNames
+      : {};
+    const imageRefList = Array.from(imageRefs);
+    console.log(
+      `[crate][figma] extractAssetsFromFileKey identifierPresent=${!!fileKey}: imageRefs found (${imageRefList.length})`
+    );
+
+    if (imageRefs.size > 0) {
+      try {
+        const imageMapData = await this._fetchAPI(`/files/${fileKey}/images`, token, followUpBudget, requestOptions);
+        const imageMap = (imageMapData && imageMapData.meta && imageMapData.meta.images)
+          || imageMapData.images
+          || {};
+
+        const resolvedImageRefs = [];
+        for (const imageRef of imageRefs) {
+          const url = imageMap[imageRef];
+          if (!url) continue;
+          let inferredFormat = null;
+          try {
+            const pathname = new URL(url).pathname || '';
+            const match = pathname.toLowerCase().match(/\.([a-z0-9]{2,5})$/);
+            if (match) inferredFormat = match[1];
+          } catch (e) {
+            const bareUrl = String(url).split('?')[0].toLowerCase();
+            const match = bareUrl.match(/\.([a-z0-9]{2,5})$/);
+            if (match) inferredFormat = match[1];
           }
-          console.log(
-            `[crate][figma] extractAssetsFromFileKey identifierPresent=${!!fileKey}: image URLs resolved (${resolvedImageRefs.length})`
-          );
-          if (resolvedImageRefs.length < imageRefs.size) {
-            assetFetchFailed = true;
-            assetFetchFailureReason = assetFetchFailureReason || 'incomplete';
-            errors.push('Image-fill recovery did not return every tracked Figma asset.');
-          }
-        } catch (err) {
+          resolvedImageRefs.push(imageRef);
+          assets.push({
+            url,
+            nodeId: imageRef,
+            name: this.buildFigmaAssetName(refNames[imageRef] || imageRef, `${fileKey}\0${imageRef}`),
+            imageRef,
+            figmaFileKey: fileKey,
+            figmaAssetKey: imageRef,
+            format: inferredFormat,
+            fileKey,
+            figmaPageId: scope.lockedPageId,
+            figmaPageName: scope.lockedPageName,
+            source: 'figma-auto'
+          });
+        }
+        console.log(
+          `[crate][figma] extractAssetsFromFileKey identifierPresent=${!!fileKey}: image URLs resolved (${resolvedImageRefs.length})`
+        );
+        if (resolvedImageRefs.length < imageRefs.size) {
           assetFetchFailed = true;
-          assetFetchFailureReason = assetFetchFailureReason || classifyFigmaParserFailure(err);
-          retryAfterMs = Math.max(retryAfterMs || 0, getFigmaParserRetryAfterMs(err) || 0) || null;
-          errors.push(`Image-fill recovery failed for a tracked Figma file: ${redactFigmaParserText(err.message)}`);
-          if (retryAfterMs || isFigmaScanRateLimited(followUpBudget)) {
-            return this._figmaExtractionResult({
-              assets: [],
-              errors,
-              warnings,
-              scope: {
-                scopeMode: scope.scopeMode,
-                lockStatus: scope.lockStatus,
-                lockedPageId: scope.lockedPageId,
-                lockedPageName: scope.lockedPageName,
-                statusReason: scope.statusReason,
-                warning: scope.warning,
-                fileFetchStatus: 'success',
-                assetFetchStatus: 'failed',
-                assetFetchFailureReason,
-                retryAfterMs: Math.max(retryAfterMs || 0, getFigmaScanRetryAfterMs(followUpBudget) || 0) || null
-              }
-            });
-          }
-          // A failed image map leaves the file INCOMPLETE.  The render
-          // fallback is not a substitute for the placed images.
+          assetFetchFailureReason = assetFetchFailureReason || 'incomplete';
+          errors.push('Image-fill recovery did not return every tracked Figma asset.');
+        }
+      } catch (err) {
+        assetFetchFailed = true;
+        assetFetchFailureReason = assetFetchFailureReason || classifyFigmaParserFailure(err);
+        retryAfterMs = Math.max(retryAfterMs || 0, getFigmaParserRetryAfterMs(err) || 0) || null;
+        errors.push(`Image-fill recovery failed for a tracked Figma file: ${redactFigmaParserText(err.message)}`);
+        if (retryAfterMs || isFigmaScanRateLimited(followUpBudget)) {
           return this._figmaExtractionResult({
             assets: [],
             errors,
@@ -2312,50 +2580,12 @@ class FigmaParser extends BaseParser {
               fileFetchStatus: 'success',
               assetFetchStatus: 'failed',
               assetFetchFailureReason,
-              retryAfterMs
+              retryAfterMs: Math.max(retryAfterMs || 0, getFigmaScanRetryAfterMs(followUpBudget) || 0) || null
             }
           });
         }
-      }
-
-      if (assets.length > 0) {
-        const dedupedAssets = this.deduplicateFigmaAssets(assets);
-        console.log(
-          `[crate][figma] extractAssetsFromFileKey identifierPresent=${!!fileKey}: image-fill pipeline counts ` +
-          `resolved=${assets.length} deduped=${dedupedAssets.length} passed_to_ingestion=${dedupedAssets.length}`
-        );
-        console.log(`[crate][figma] extractAssetsFromFileKey identifierPresent=${!!fileKey}: fallback rendered-node path used=no`);
-        return this._figmaExtractionResult({
-          assets: dedupedAssets,
-          errors,
-          warnings,
-          scope: {
-            scopeMode: scope.scopeMode,
-            lockStatus: scope.lockStatus,
-            lockedPageId: scope.lockedPageId,
-            lockedPageName: scope.lockedPageName,
-            statusReason: scope.statusReason,
-            warning: scope.warning,
-            fileFetchStatus: 'success',
-            assetFetchStatus: assetFetchFailed ? 'failed' : 'success',
-            assetFetchFailureReason: assetFetchFailed ? (assetFetchFailureReason || 'incomplete') : null,
-            retryAfterMs
-          }
-        });
-      }
-
-      // Fallback path: node render exports (legacy behavior)
-      const imageNodeIds = Array.isArray(documentSummary.imageNodeIds) ? documentSummary.imageNodeIds.slice() : [];
-      const nodeNames = documentSummary.nodeNames && typeof documentSummary.nodeNames === 'object'
-        ? documentSummary.nodeNames
-        : {};
-      if (imageNodeIds.length === 0) {
-        // A failed or partial image map is not "no exportable assets".
-        if (scope.scopeMode === 'current-page' && !assetFetchFailed) {
-          scope.statusReason = FIGMA_SCOPE_REASONS.ZERO_IMAGE_REFS;
-          scope.warning = scope.warning || currentPageScopeWarning(scope.statusReason);
-          warnings.push(redactFigmaParserText(scope.warning));
-        }
+        // A failed image map leaves the file INCOMPLETE.  The render
+        // fallback is not a substitute for the placed images.
         return this._figmaExtractionResult({
           assets: [],
           errors,
@@ -2368,68 +2598,23 @@ class FigmaParser extends BaseParser {
             statusReason: scope.statusReason,
             warning: scope.warning,
             fileFetchStatus: 'success',
-            assetFetchStatus: assetFetchFailed ? 'failed' : 'success',
-            assetFetchFailureReason: assetFetchFailed ? (assetFetchFailureReason || 'incomplete') : null,
+            assetFetchStatus: 'failed',
+            assetFetchFailureReason,
             retryAfterMs
           }
         });
       }
+    }
 
-      console.log(`[crate][figma] extractAssetsFromFileKey identifierPresent=${!!fileKey}: fallback rendered-node path used=yes`);
-
-      // Request image exports (batch, max 500 per request)
-      const batches = this._chunkArray(imageNodeIds, 500);
-
-      for (const batch of batches) {
-        try {
-          const imagesData = await this._fetchAPI(
-            `/images/${fileKey}?ids=${batch.join(',')}&format=png&scale=2`,
-            token,
-            followUpBudget,
-            requestOptions
-          );
-
-          const resolvedBatchNodeIds = new Set();
-          if (imagesData.images) {
-            for (const [nodeId, url] of Object.entries(imagesData.images)) {
-              if (url) {
-                resolvedBatchNodeIds.add(nodeId);
-                assets.push({
-                  url,
-                  nodeId,
-                  name: this.buildFigmaAssetName(nodeNames[nodeId] || nodeId, `${fileKey}\0${nodeId}`),
-                  format: 'png',
-                  fileKey,
-                  figmaFileKey: fileKey,
-                  figmaAssetKey: nodeId,
-                  figmaPageId: scope.lockedPageId,
-                  figmaPageName: scope.lockedPageName,
-                  source: 'figma-auto'
-                });
-              }
-            }
-          }
-          if (resolvedBatchNodeIds.size < batch.length) {
-            assetFetchFailed = true;
-            assetFetchFailureReason = assetFetchFailureReason || 'incomplete';
-            errors.push('Rendered asset recovery did not return every tracked Figma asset.');
-          }
-        } catch (err) {
-          assetFetchFailed = true;
-          assetFetchFailureReason = assetFetchFailureReason || classifyFigmaParserFailure(err);
-          retryAfterMs = Math.max(retryAfterMs || 0, getFigmaParserRetryAfterMs(err) || 0) || null;
-          errors.push(`Batch image export failed for a tracked Figma file: ${redactFigmaParserText(err.message)}`);
-          if (retryAfterMs || isFigmaScanRateLimited(followUpBudget)) break;
-        }
-      }
-
-      const dedupedFallbackAssets = this.deduplicateFigmaAssets(assets);
+    if (assets.length > 0) {
+      const dedupedAssets = this.deduplicateFigmaAssets(assets);
       console.log(
-        `[crate][figma] extractAssetsFromFileKey identifierPresent=${!!fileKey}: fallback pipeline counts ` +
-        `resolved=${assets.length} deduped=${dedupedFallbackAssets.length} passed_to_ingestion=${dedupedFallbackAssets.length}`
+        `[crate][figma] extractAssetsFromFileKey identifierPresent=${!!fileKey}: image-fill pipeline counts ` +
+        `resolved=${assets.length} deduped=${dedupedAssets.length} passed_to_ingestion=${dedupedAssets.length}`
       );
+      console.log(`[crate][figma] extractAssetsFromFileKey identifierPresent=${!!fileKey}: fallback rendered-node path used=no`);
       return this._figmaExtractionResult({
-        assets: dedupedFallbackAssets,
+        assets: dedupedAssets,
         errors,
         warnings,
         scope: {
@@ -2445,10 +2630,109 @@ class FigmaParser extends BaseParser {
           retryAfterMs
         }
       });
-    } catch (e) {
-      console.error('[crate][figma] extractAssetsFromFileKey error:', redactFigmaParserText(e.message));
-      return this._figmaFileReadFailureResult(scopeEntry, e);
     }
+
+    // Fallback path: node render exports (legacy behavior)
+    const imageNodeIds = Array.isArray(documentSummary.imageNodeIds) ? documentSummary.imageNodeIds.slice() : [];
+    const nodeNames = documentSummary.nodeNames && typeof documentSummary.nodeNames === 'object'
+      ? documentSummary.nodeNames
+      : {};
+    if (imageNodeIds.length === 0) {
+      // A failed or partial image map is not "no exportable assets".
+      if (scope.scopeMode === 'current-page' && !assetFetchFailed) {
+        scope.statusReason = FIGMA_SCOPE_REASONS.ZERO_IMAGE_REFS;
+        scope.warning = scope.warning || currentPageScopeWarning(scope.statusReason);
+        warnings.push(redactFigmaParserText(scope.warning));
+      }
+      return this._figmaExtractionResult({
+        assets: [],
+        errors,
+        warnings,
+        scope: {
+          scopeMode: scope.scopeMode,
+          lockStatus: scope.lockStatus,
+          lockedPageId: scope.lockedPageId,
+          lockedPageName: scope.lockedPageName,
+          statusReason: scope.statusReason,
+          warning: scope.warning,
+          fileFetchStatus: 'success',
+          assetFetchStatus: assetFetchFailed ? 'failed' : 'success',
+          assetFetchFailureReason: assetFetchFailed ? (assetFetchFailureReason || 'incomplete') : null,
+          retryAfterMs
+        }
+      });
+    }
+
+    console.log(`[crate][figma] extractAssetsFromFileKey identifierPresent=${!!fileKey}: fallback rendered-node path used=yes`);
+
+    // Request image exports (batch, max 500 per request)
+    const batches = this._chunkArray(imageNodeIds, 500);
+
+    for (const batch of batches) {
+      try {
+        const imagesData = await this._fetchAPI(
+          `/images/${fileKey}?ids=${batch.join(',')}&format=png&scale=2`,
+          token,
+          followUpBudget,
+          requestOptions
+        );
+
+        const resolvedBatchNodeIds = new Set();
+        if (imagesData.images) {
+          for (const [nodeId, url] of Object.entries(imagesData.images)) {
+            if (url) {
+              resolvedBatchNodeIds.add(nodeId);
+              assets.push({
+                url,
+                nodeId,
+                name: this.buildFigmaAssetName(nodeNames[nodeId] || nodeId, `${fileKey}\0${nodeId}`),
+                format: 'png',
+                fileKey,
+                figmaFileKey: fileKey,
+                figmaAssetKey: nodeId,
+                figmaPageId: scope.lockedPageId,
+                figmaPageName: scope.lockedPageName,
+                source: 'figma-auto'
+              });
+            }
+          }
+        }
+        if (resolvedBatchNodeIds.size < batch.length) {
+          assetFetchFailed = true;
+          assetFetchFailureReason = assetFetchFailureReason || 'incomplete';
+          errors.push('Rendered asset recovery did not return every tracked Figma asset.');
+        }
+      } catch (err) {
+        assetFetchFailed = true;
+        assetFetchFailureReason = assetFetchFailureReason || classifyFigmaParserFailure(err);
+        retryAfterMs = Math.max(retryAfterMs || 0, getFigmaParserRetryAfterMs(err) || 0) || null;
+        errors.push(`Batch image export failed for a tracked Figma file: ${redactFigmaParserText(err.message)}`);
+        if (retryAfterMs || isFigmaScanRateLimited(followUpBudget)) break;
+      }
+    }
+
+    const dedupedFallbackAssets = this.deduplicateFigmaAssets(assets);
+    console.log(
+      `[crate][figma] extractAssetsFromFileKey identifierPresent=${!!fileKey}: fallback pipeline counts ` +
+      `resolved=${assets.length} deduped=${dedupedFallbackAssets.length} passed_to_ingestion=${dedupedFallbackAssets.length}`
+    );
+    return this._figmaExtractionResult({
+      assets: dedupedFallbackAssets,
+      errors,
+      warnings,
+      scope: {
+        scopeMode: scope.scopeMode,
+        lockStatus: scope.lockStatus,
+        lockedPageId: scope.lockedPageId,
+        lockedPageName: scope.lockedPageName,
+        statusReason: scope.statusReason,
+        warning: scope.warning,
+        fileFetchStatus: 'success',
+        assetFetchStatus: assetFetchFailed ? 'failed' : 'success',
+        assetFetchFailureReason: assetFetchFailed ? (assetFetchFailureReason || 'incomplete') : null,
+        retryAfterMs
+      }
+    });
   }
 
   // The result of a file whose document could not be read: INCOMPLETE, with
@@ -2496,23 +2780,42 @@ class FigmaParser extends BaseParser {
     });
   }
 
+  // D3: the image map and render step on a summary kept from a completed
+  // read of the same version.  Any failure leaves the file INCOMPLETE.
+  async _extractAssetsFromKeptSummary(fileKey, scopeEntry, summary, token, signal = null, apiBudget = null) {
+    const readBudget = createByteBudget(
+      FIGMA_NETWORK_LIMITS.apiOperationBytes,
+      FIGMA_NETWORK_LIMITS.apiOperationTimeoutMs
+    );
+    let result;
+    try {
+      result = await this._extractAssetsFromSummary(fileKey, structuredClone(summary), readBudget, token, signal);
+      delete result.documentSummary;
+    } catch (error) {
+      result = this._figmaFileReadFailureResult(scopeEntry, error);
+    }
+    const rateLimit = figmaReadRateLimitFacts(readBudget);
+    if (rateLimit) markFigmaScanRateLimited(apiBudget, rateLimit.retryAfterMs, rateLimit.rateLimitType);
+    return result;
+  }
+
   // One file's read.  With options.readFile (the main process's Figma read
   // lane) the read may be shared with another scan of the same file: it then
   // runs with a budget of its own, and the rate-limit facts it learned are
   // copied into this scan's budget.  A shared read this scan stopped waiting
   // for (an abort, or a bounded wait that ran out) is a failed read: the
   // file stays INCOMPLETE.
-  async _readTrackedFileForScan(fileKey, scopeEntry, apiBudget, token, options = {}) {
+  async _readTrackedFileForScan(fileKey, scopeEntry, apiBudget, token, options = {}, changeToken = null) {
     if (typeof options.readFile !== 'function') {
       return this.extractAssetsFromFileKey(fileKey, scopeEntry, apiBudget, { token, signal: options.signal || null });
     }
     const endpoint = `/files/${fileKey}`;
-    const run = async (signal) => {
+    const run = async (signal, onProgress = null) => {
       const readBudget = createByteBudget(
         FIGMA_NETWORK_LIMITS.apiOperationBytes,
         FIGMA_NETWORK_LIMITS.apiOperationTimeoutMs
       );
-      const extractResult = await this.extractAssetsFromFileKey(fileKey, scopeEntry, readBudget, { token, signal });
+      const extractResult = await this.extractAssetsFromFileKey(fileKey, scopeEntry, readBudget, { token, signal, onProgress });
       return { extractResult, rateLimit: figmaReadRateLimitFacts(readBudget) };
     };
     let outcome;
@@ -2521,6 +2824,8 @@ class FigmaParser extends BaseParser {
         fileKey,
         primaryKey: scopeEntry && typeof scopeEntry.primaryKey === 'string' ? scopeEntry.primaryKey : null,
         scopeEntry,
+        // The version this scan saw: a read of another version is never joined.
+        changeToken,
         run,
       });
     } catch (error) {
@@ -2753,7 +3058,14 @@ class FigmaParser extends BaseParser {
           continue;
         }
         const readStartedAt = Date.now();
-        const extractResult = await this._readTrackedFileForScan(file.key, scopeEntry, apiBudget, token, options);
+        // D3 (PR-3b-3): a completed read of this exact version, kept by main,
+        // is reused: only the image map and render step runs again.
+        const reuseSummary = decision && decision.reuseSummary && typeof decision.reuseSummary === 'object'
+          ? decision.reuseSummary
+          : null;
+        const extractResult = reuseSummary
+          ? await this._extractAssetsFromKeptSummary(file.key, scopeEntry, reuseSummary, token, options.signal || null, apiBudget)
+          : await this._readTrackedFileForScan(file.key, scopeEntry, apiBudget, token, options, normalizeFigmaChangeToken(file.changeToken));
         const readDurationMs = Math.max(0, Date.now() - readStartedAt);
         if (extractResult.errors && extractResult.errors.length > 0) { result.errors.push(...redactFigmaParserIssues(extractResult.errors)); }
         if (extractResult.warnings && extractResult.warnings.length > 0) { result.warnings.push(...redactFigmaParserIssues(extractResult.warnings)); }
@@ -2768,7 +3080,7 @@ class FigmaParser extends BaseParser {
             assetFetchFailureReason: extractResult.scope.assetFetchFailureReason || null,
             fileFetchSizeFacts: normalizeFigmaSizeFacts(extractResult.scope.fileFetchSizeFacts),
             assetCount: Array.isArray(extractResult.assets) ? extractResult.assets.length : 0,
-            readDecision: 'read',
+            readDecision: reuseSummary ? 'reused' : 'read',
             changeSource: file.changeToken && file.changeToken.source ? file.changeToken.source : 'none',
             retryAfterMs: extractResult.scope.retryAfterMs || null
           });
@@ -2791,7 +3103,7 @@ class FigmaParser extends BaseParser {
             assetFetchFailureReason: extractResult.scope.assetFetchFailureReason || null,
             retryAfterMs: extractResult.scope.retryAfterMs || null,
             changeToken: normalizeFigmaChangeToken(file.changeToken),
-            readDecision: 'read',
+            readDecision: reuseSummary ? 'reused' : 'read',
             readDurationMs
           });
           if (

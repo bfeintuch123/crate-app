@@ -77,11 +77,12 @@ const SCOPE = [{ key: 'KEY1', primaryKey: 'KEY1', scopeMode: 'current-page', req
 test('a scan reads /meta for the version, never /me or /metadata, and reads the token once', async () => {
   const { parser, requests, tokenReads } = loadParserWithFetch(endpoint => {
     if (endpoint === '/files/KEY1/meta') return jsonResponse(META);
-    if (endpoint === '/files/KEY1') return jsonResponse(DOCUMENT);
+    // PR-3b-3: Current Page reads only its page.
+    if (endpoint === '/files/KEY1?ids=1%3A1') return jsonResponse(DOCUMENT);
     return jsonResponse({}, 404);
   });
   const result = await quietly(() => parser.autoTrackScan({ fileKeys: ['KEY1'], scopeEntries: SCOPE }));
-  assert.deepEqual(requests, ['/files/KEY1/meta', '/files/KEY1']);
+  assert.deepEqual(requests, ['/files/KEY1/meta', '/files/KEY1?ids=1%3A1']);
   assert.equal(tokenReads(), 1);
   assert.deepEqual(result.scopeEntries[0].changeToken, { source: 'meta', version: '42', touchedAt: '2026-12-01T10:00:00Z' });
   assert.equal(result.scopeEntries[0].readDecision, 'read');
@@ -124,11 +125,11 @@ test('a 403 or 404 on /meta falls back to depth=1 once and marks /meta unavailab
     const { parser, requests } = loadParserWithFetch(endpoint => {
       if (endpoint === '/files/KEY1/meta') return jsonResponse({ err: 'no' }, status);
       if (endpoint === '/files/KEY1?depth=1') return jsonResponse({ name: 'N', version: '9', lastModified: '2026-12-01T09:00:00Z' });
-      if (endpoint === '/files/KEY1') return jsonResponse(DOCUMENT);
+      if (endpoint === '/files/KEY1?ids=1%3A1') return jsonResponse(DOCUMENT);
       return jsonResponse({}, 500);
     });
     const result = await quietly(() => parser.autoTrackScan({ fileKeys: ['KEY1'], scopeEntries: SCOPE }));
-    assert.deepEqual(requests, ['/files/KEY1/meta', '/files/KEY1?depth=1', '/files/KEY1']);
+    assert.deepEqual(requests, ['/files/KEY1/meta', '/files/KEY1?depth=1', '/files/KEY1?ids=1%3A1']);
     assert.equal(result.metaUnavailable, true);
     assert.deepEqual(result.scopeEntries[0].changeToken, { source: 'depth1', version: '9', touchedAt: '2026-12-01T09:00:00Z' });
   }
@@ -137,11 +138,11 @@ test('a 403 or 404 on /meta falls back to depth=1 once and marks /meta unavailab
 test('a token known to lack /meta goes straight to depth=1', async () => {
   const { parser, requests } = loadParserWithFetch(endpoint => {
     if (endpoint === '/files/KEY1?depth=1') return jsonResponse({ name: 'N', version: '9', lastModified: '2026-12-01T09:00:00Z' });
-    if (endpoint === '/files/KEY1') return jsonResponse(DOCUMENT);
+    if (endpoint === '/files/KEY1?ids=1%3A1') return jsonResponse(DOCUMENT);
     return jsonResponse({}, 500);
   });
   await quietly(() => parser.autoTrackScan({ fileKeys: ['KEY1'], scopeEntries: SCOPE, noMeta: true }));
-  assert.deepEqual(requests, ['/files/KEY1?depth=1', '/files/KEY1']);
+  assert.deepEqual(requests, ['/files/KEY1?depth=1', '/files/KEY1?ids=1%3A1']);
 });
 
 test('a 401 on /meta stops the scan with the auth error and no Tier 1 request', async () => {
@@ -608,17 +609,19 @@ test('once a candidate key reads and locks, later candidate keys of the same fil
     { key: 'ALT2', primaryKey: 'KEY1', scopeMode: 'current-page', requestedPageId: '1:1' },
   ];
   const ok = loadParserWithFetch(endpoint => (endpoint.endsWith('/meta') ? jsonResponse(META) : jsonResponse(doc)));
+  // PR-3b-3: a Current Page document read is a page read (?ids=).
+  const readsDocument = (requests, key) => requests.some(endpoint => endpoint === `/files/${key}` || endpoint.startsWith(`/files/${key}?ids=`));
   await quietly(() => ok.parser.autoTrackScan({ fileKeys: ['KEY1', 'ALT2'], scopeEntries: scopes }));
-  assert.equal(ok.requests.includes('/files/KEY1'), true);
-  assert.equal(ok.requests.includes('/files/ALT2'), false);
+  assert.equal(readsDocument(ok.requests, 'KEY1'), true);
+  assert.equal(readsDocument(ok.requests, 'ALT2'), false);
 
   const fallback = loadParserWithFetch(endpoint => {
     if (endpoint.endsWith('/meta')) return jsonResponse(META);
-    if (endpoint === '/files/KEY1') return jsonResponse({}, 404);
+    if (endpoint === '/files/KEY1' || endpoint.startsWith('/files/KEY1?ids=')) return jsonResponse({}, 404);
     return jsonResponse(doc);
   });
   await quietly(() => fallback.parser.autoTrackScan({ fileKeys: ['KEY1', 'ALT2'], scopeEntries: scopes }));
-  assert.equal(fallback.requests.includes('/files/ALT2'), true, 'a failed candidate falls through to the next');
+  assert.equal(readsDocument(fallback.requests, 'ALT2'), true, 'a failed candidate falls through to the next');
 });
 
 test('the refusal cooldown also holds for the read fuse and for initial scans; a link change still reads', () => {
@@ -649,10 +652,10 @@ test('a Current Page candidate that reads but cannot lock its page falls through
   ];
   const { parser, requests } = loadParserWithFetch(endpoint => {
     if (endpoint.endsWith('/meta')) return jsonResponse(META);
-    return jsonResponse(endpoint === '/files/KEY1' ? otherPage : lockedPage);
+    return jsonResponse(endpoint === '/files/KEY1' || endpoint.startsWith('/files/KEY1?ids=') ? otherPage : lockedPage);
   });
   const result = await quietly(() => parser.autoTrackScan({ fileKeys: ['KEY1', 'ALT2'], scopeEntries: scopes }));
-  assert.equal(requests.includes('/files/ALT2'), true);
+  assert.equal(requests.includes('/files/ALT2?ids=1%3A1'), true);
   assert.equal(result.scopeEntries.find(entry => entry.fileKey === 'ALT2').lockStatus, 'locked');
 });
 
@@ -761,4 +764,26 @@ test('the low-seat note says "updated" only when the stored row changed (M17)', 
   const changed = lowSeat({ ...TOKEN, version: '43' });
   assert.equal(changed.reason, 'low-seat');
   assert.match(changed.scopeEntry.warning, /Figma file updated/);
+});
+
+// ---------- PR-3b-3 acceptance ----------
+
+test('a version that changes on every poll causes at most one read per pacing interval', () => {
+  const rules = loadMainStateRules();
+  completeRead(rules, { now: T0, durationMs: 2000 });
+  const readAt = [];
+  // Polls every 20 s for 200 s; the file changes before every poll.
+  for (let poll = 1; poll <= 10; poll++) {
+    const now = T0 + poll * 20_000;
+    const token = { ...TOKEN, version: String(100 + poll) };
+    const decision = rules.createFigmaReadDecider({ projectId: 'P1', scanTrackedFiles: TRACKED, trigger: 'timer', now })
+      .decide({ fileKey: 'KEY1', primaryKey: 'KEY1', changeToken: token });
+    if (decision === null) {
+      readAt.push(now - T0);
+      completeRead(rules, { now, token, durationMs: 2000 });
+    } else {
+      assert.equal(decision.reason, 'paced', `poll ${poll}`);
+    }
+  }
+  assert.deepEqual(readAt, [60_000, 120_000, 180_000], 'one read per 60 s interval, never one per poll');
 });
