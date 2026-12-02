@@ -662,9 +662,14 @@ function summarizeFigmaNodesEnvelope(slimRoot, lookupIds, limits = FIGMA_READER_
   const roots = [];
   for (const id of ids) {
     const entry = Object.prototype.hasOwnProperty.call(nodes, id) ? nodes[id] : null;
-    if (!entry || typeof entry !== 'object' || !entry.document || typeof entry.document !== 'object') {
+    if (entry === null || entry === undefined) {
       absentIds.push(id);
       continue;
+    }
+    // PR-6 (#374 Fable L6): an entry that is neither null nor a node cannot
+    // be attributed, so the read fails closed instead of calling it absent.
+    if (typeof entry !== 'object' || !entry.document || typeof entry.document !== 'object') {
+      throw new FigmaReaderError('invalid-shape');
     }
     foundIds.push(id);
     roots.push(entry.document);
@@ -690,8 +695,9 @@ function summarizeFigmaNodesEnvelope(slimRoot, lookupIds, limits = FIGMA_READER_
     walker._findReferencedNodeIds(root, referenced);
     pending.push(...referenced);
   }
-  while (pending.length > 0) {
-    const id = pending.shift();
+  // An index, not shift(): a batch can reference tens of thousands of ids.
+  for (let head = 0; head < pending.length; head++) {
+    const id = pending[head];
     if (visited.has(id)) continue;
     visited.add(id);
     const node = index.get(id);
@@ -716,6 +722,214 @@ function summarizeFigmaNodesEnvelope(slimRoot, lookupIds, limits = FIGMA_READER_
   };
 }
 
+// ---------- PR-6: split reads ----------
+// A split read asks Figma for parts of a file it refused to send whole.
+// Each part is summarized here, and main merges the parts in document order.
+
+// The /nodes envelope's entry for one id: the node, null when Figma answered
+// it absent, and invalid-shape for anything else.
+function nodesEnvelopeEntry(nodes, id) {
+  const entry = Object.prototype.hasOwnProperty.call(nodes, id) ? nodes[id] : null;
+  if (entry === null || entry === undefined) return null;
+  if (typeof entry !== 'object' || !entry.document || typeof entry.document !== 'object') {
+    throw new FigmaReaderError('invalid-shape');
+  }
+  return entry;
+}
+
+function nodesEnvelopeOf(slimRoot) {
+  const nodes = slimRoot && slimRoot.nodes && typeof slimRoot.nodes === 'object' && !Array.isArray(slimRoot.nodes)
+    ? slimRoot.nodes
+    : null;
+  if (!nodes) throw new FigmaReaderError('invalid-shape');
+  return nodes;
+}
+
+function boundedIds(value, max) {
+  return Array.isArray(value) ? value.filter(id => typeof id === 'string' && id.length > 0 && id.length <= 256).slice(0, max) : [];
+}
+
+// GET /files/{key}?depth=1: the pages, in document order.
+function summarizeFigmaPageList(slimRoot) {
+  const document = slimRoot && slimRoot.document;
+  if (!document || typeof document !== 'object') throw new FigmaReaderError('invalid-shape');
+  const pages = [];
+  for (const child of Array.isArray(document.children) ? document.children : []) {
+    if (!child || typeof child !== 'object' || typeof child.id !== 'string') continue;
+    if (child.type !== 'CANVAS') continue;
+    pages.push({ id: child.id, name: typeof child.name === 'string' ? child.name : null });
+  }
+  return { envelope: 'page-list', pages };
+}
+
+// GET /files/{key}?ids=p1,p2: an Entire File walk of the requested pages, in
+// the response's document order.  A requested page missing from the answer
+// is reported (the file changed while it was being read).
+function summarizeFigmaPageSet(slimRoot, pageIds, limits = FIGMA_READER_LIMITS) {
+  const { FigmaParser } = require('./figma');
+  const walker = Object.create(FigmaParser.prototype);
+  const document = slimRoot && slimRoot.document;
+  if (!document || typeof document !== 'object') throw new FigmaReaderError('invalid-shape');
+  const wanted = new Set(pageIds);
+  const found = new Set();
+  const imageRefs = new Set();
+  const refNames = {};
+  const imageNodeIds = [];
+  const nodeNames = {};
+  for (const page of Array.isArray(document.children) ? document.children : []) {
+    if (!page || typeof page !== 'object' || !wanted.has(page.id) || found.has(page.id)) continue;
+    found.add(page.id);
+    walker._findImageFillRefs(page, imageRefs, refNames);
+    walker._findImageNodes(page, imageNodeIds, nodeNames);
+  }
+  if (imageRefs.size > limits.maxImageRefs || imageNodeIds.length > limits.maxImageNodes) throw new FigmaReaderError('too-large');
+  return {
+    envelope: 'page-set',
+    foundIds: pageIds.filter(id => found.has(id)),
+    absentIds: pageIds.filter(id => !found.has(id)),
+    imageRefs: Array.from(imageRefs),
+    refNames,
+    imageNodeIds,
+    nodeNames,
+  };
+}
+
+// GET /files/{key}/nodes?ids=<container>&depth=1: the container's OWN fields
+// (its image fills, its render candidacy and the ids it references) and its
+// children, in order.  The children's own subtrees are read separately.
+function summarizeFigmaContainer(slimRoot, containerId, confirmNodeId = null) {
+  const { FigmaParser } = require('./figma');
+  const walker = Object.create(FigmaParser.prototype);
+  const entry = nodesEnvelopeEntry(nodesEnvelopeOf(slimRoot), containerId);
+  if (!entry) return { envelope: 'container', found: false };
+  const node = entry.document;
+  const children = Array.isArray(node.children) ? node.children : [];
+  const own = { ...node };
+  delete own.children;
+  const imageRefs = new Set();
+  const refNames = {};
+  const imageNodeIds = [];
+  const nodeNames = {};
+  const referencedIds = new Set();
+  walker._findImageFillRefs(own, imageRefs, refNames);
+  walker._findImageNodes(own, imageNodeIds, nodeNames);
+  walker._findReferencedNodeIds(own, referencedIds);
+  const childIds = [];
+  const definedIds = [];
+  for (const child of children) {
+    if (!child || typeof child !== 'object' || typeof child.id !== 'string') continue;
+    childIds.push(child.id);
+  }
+  if (node.type === 'COMPONENT' || node.type === 'COMPONENT_SET') definedIds.push(node.id);
+  return {
+    envelope: 'container',
+    found: true,
+    id: typeof node.id === 'string' ? node.id : containerId,
+    type: typeof node.type === 'string' ? node.type : null,
+    name: typeof node.name === 'string' ? node.name : null,
+    // A page has no fills of its own to lose; any other container must carry
+    // its fills key, or its own fields are unknown.
+    ownFieldsPresent: node.type === 'CANVAS' || Array.isArray(node.fills) || node.fills === null,
+    imageRefs: Array.from(imageRefs),
+    refNames,
+    imageNodeIds,
+    nodeNames,
+    referencedIds: Array.from(referencedIds),
+    definedIds,
+    remoteIds: collectRemoteComponentIds(entry.components),
+    childIds,
+    containsNode: !!(confirmNodeId && (node.id === confirmNodeId || childIds.includes(confirmNodeId))),
+  };
+}
+
+// GET /files/{key}/nodes?ids=a,b: each requested node's whole subtree, in the
+// requested (document) order.  Entire File walks fills and render candidates.
+// Current Page also follows references that resolve inside this answer and
+// reports the rest as missing, and names the components it defines, so a
+// reference into another part of the page is not looked up again.
+function summarizeFigmaSubtrees(slimRoot, ids, scopeMode, confirmNodeId = null, limits = FIGMA_READER_LIMITS) {
+  const { FigmaParser } = require('./figma');
+  const walker = Object.create(FigmaParser.prototype);
+  const nodes = nodesEnvelopeOf(slimRoot);
+  const isCurrentPage = scopeMode === 'current-page';
+  const foundIds = [];
+  const absentIds = [];
+  const roots = [];
+  const remoteIds = new Set();
+  const index = new Map();
+  const definedIds = [];
+  let containsNode = false;
+  for (const id of ids) {
+    const entry = nodesEnvelopeEntry(nodes, id);
+    if (!entry) {
+      absentIds.push(id);
+      continue;
+    }
+    foundIds.push(id);
+    roots.push(entry.document);
+    for (const remoteId of collectRemoteComponentIds(entry.components)) remoteIds.add(remoteId);
+    const stack = [entry.document];
+    while (stack.length > 0) {
+      const node = stack.pop();
+      if (!node || typeof node !== 'object') continue;
+      if (node.id !== undefined && !index.has(node.id)) {
+        index.set(node.id, node);
+        if (node.type === 'COMPONENT' || node.type === 'COMPONENT_SET') definedIds.push(node.id);
+        if (confirmNodeId && node.id === confirmNodeId) containsNode = true;
+      }
+      if (Array.isArray(node.children)) {
+        for (let i = node.children.length - 1; i >= 0; i--) stack.push(node.children[i]);
+      }
+    }
+  }
+  const imageRefs = new Set();
+  const refNames = {};
+  const imageNodeIds = [];
+  const nodeNames = {};
+  for (const root of roots) {
+    walker._findImageFillRefs(root, imageRefs, refNames);
+    walker._findImageNodes(root, imageNodeIds, nodeNames);
+  }
+  const missingNodeIds = new Set();
+  if (isCurrentPage) {
+    const pending = [];
+    for (const root of roots) {
+      const referenced = new Set();
+      walker._findReferencedNodeIds(root, referenced);
+      pending.push(...referenced);
+    }
+    const visited = new Set();
+    for (let head = 0; head < pending.length; head++) {
+      const id = pending[head];
+      if (visited.has(id)) continue;
+      visited.add(id);
+      const node = index.get(id);
+      if (!node) {
+        missingNodeIds.add(id);
+        continue;
+      }
+      walker._findImageFillRefs(node, imageRefs, refNames);
+      const referenced = new Set();
+      walker._findReferencedNodeIds(node, referenced);
+      pending.push(...referenced);
+    }
+  }
+  if (imageRefs.size > limits.maxImageRefs || imageNodeIds.length > limits.maxImageNodes) throw new FigmaReaderError('too-large');
+  return {
+    envelope: 'subtrees',
+    foundIds,
+    absentIds,
+    imageRefs: Array.from(imageRefs),
+    refNames,
+    imageNodeIds,
+    nodeNames,
+    missingNodeIds: Array.from(missingNodeIds),
+    definedIds,
+    remoteIds: Array.from(remoteIds),
+    containsNode,
+  };
+}
+
 // In-process reader: write(chunk) synchronously, end() returns the summary.
 function createFigmaDocumentReader({ scopeEntry = null, limits = FIGMA_READER_LIMITS } = {}) {
   const tokenizer = createFigmaDocumentTokenizer(limits);
@@ -725,6 +939,18 @@ function createFigmaDocumentReader({ scopeEntry = null, limits = FIGMA_READER_LI
       const { document } = tokenizer.end();
       if (scopeEntry && scopeEntry.envelope === 'nodes') {
         return summarizeFigmaNodesEnvelope(document, scopeEntry.lookupIds, limits);
+      }
+      // PR-6 split reads.
+      if (scopeEntry && scopeEntry.envelope === 'page-list') return summarizeFigmaPageList(document);
+      if (scopeEntry && scopeEntry.envelope === 'page-set') {
+        return summarizeFigmaPageSet(document, boundedIds(scopeEntry.ids, 1000), limits);
+      }
+      if (scopeEntry && scopeEntry.envelope === 'container') {
+        return summarizeFigmaContainer(document, boundedIds(scopeEntry.ids, 1)[0] || '', scopeEntry.confirmNodeId || null);
+      }
+      if (scopeEntry && scopeEntry.envelope === 'subtrees') {
+        return summarizeFigmaSubtrees(document, boundedIds(scopeEntry.ids, 1000), scopeEntry.scopeMode,
+          scopeEntry.confirmNodeId || null, limits);
       }
       return summarizeFigmaDocument(document, scopeEntry, limits);
     },
@@ -817,4 +1043,8 @@ module.exports = {
   startFigmaStreamWorkerProcess,
   summarizeFigmaDocument,
   summarizeFigmaNodesEnvelope,
+  summarizeFigmaPageList,
+  summarizeFigmaPageSet,
+  summarizeFigmaContainer,
+  summarizeFigmaSubtrees,
 };

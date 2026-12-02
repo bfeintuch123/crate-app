@@ -6345,3 +6345,78 @@ test('a cached image is reused only when verified and non-empty; a rendered node
     'bytes https://cdn.figma.example/render-node.png');
   assert.equal(figmaAutoCount(await projectById(third.id)), 3);
 });
+
+// ---------- PR-6: split what Figma refuses ----------
+
+test('PR-6: a page Figma refuses whole is read in parts; a low seat stops at its request cap and the next Scan Now resumes', async () => {
+  const project = await createConnectedFigmaProject('Figma Split Page');
+  await callIpc('projects:set-existing-assets-decision', project.id, 'include');
+  fakeStoreInstance.set('figmaRequestState', { rateLimitType: 'low', noMetaAt: null, noMetaCheckedAt: null });
+  const apiRequests = [];
+  const frames = ['2:1', '2:2', '2:3'].map((id, i) => ({
+    id, type: 'FRAME', name: `Frame ${i}`, fills: [],
+    children: [{ id: `3:${i}`, type: 'RECTANGLE', name: `Split Photo ${i}`, fills: [{ type: 'IMAGE', imageRef: `split-${i}` }] }],
+  }));
+  const page = { id: '1:1', type: 'CANVAS', name: 'Page One', children: frames };
+  const tooLarge = () => figmaApiResponse(400, { status: 400, err: 'Request too large' });
+  useRealFigmaAutoTrackScan = true;
+  fetchHandler = recordingFetch(apiRequests, async (endpoint) => {
+    if (endpoint === '/v1/files/FIG22/meta') {
+      return figmaApiResponse(200, { file: { name: 'Brand Cloud', version: '7', last_touched_at: '2026-12-01T10:00:00Z' } });
+    }
+    // The page read (?ids=1:1), and any part of more than one frame: too large.
+    if (endpoint === '/v1/files/FIG22') return tooLarge();
+    if (endpoint === `/v1/files/FIG22/nodes?ids=${encodeURIComponent('1:1')}&depth=1`) {
+      return figmaApiResponse(200, { nodes: { '1:1': { document: { ...page, children: frames.map(({ children, ...own }) => own) }, components: {} } } });
+    }
+    if (endpoint.startsWith('/v1/files/FIG22/nodes?ids=')) {
+      const ids = decodeURIComponent(endpoint.slice('/v1/files/FIG22/nodes?ids='.length)).split(',');
+      if (ids.length > 1) return tooLarge();
+      return figmaApiResponse(200, { nodes: { [ids[0]]: { document: frames.find(f => f.id === ids[0]), components: {} } } });
+    }
+    if (endpoint === '/v1/files/FIG22/images') {
+      return figmaApiResponse(200, { meta: { images: Object.fromEntries([0, 1, 2].map(i => [`split-${i}`, `https://cdn.figma.example/split-${i}.png`])) } });
+    }
+    if (endpoint.startsWith('/split-')) return { ok: true, status: 200, buffer: async () => Buffer.from(`bytes ${endpoint}`), json: async () => ({}) };
+    throw new Error(`Unexpected Figma API request: ${endpoint}`);
+  });
+  try {
+    // A low seat: the refused page read, then at most four parts in a pass.
+    assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+    assert.deepEqual(apiRequests, [
+      '/v1/files/FIG22/meta',
+      '/v1/files/FIG22',
+      `/v1/files/FIG22/nodes?ids=${encodeURIComponent('1:1')}&depth=1`,
+      `/v1/files/FIG22/nodes?ids=${['2:1', '2:2', '2:3'].map(encodeURIComponent).join(',')}`,
+      `/v1/files/FIG22/nodes?ids=${['2:1', '2:2'].map(encodeURIComponent).join(',')}`,
+      `/v1/files/FIG22/nodes?ids=${encodeURIComponent('2:1')}`,
+    ]);
+    assert.equal(figmaAutoCount(await projectById(project.id)), 0, 'nothing is imported from an unfinished pass');
+    let workspace = await callIpc('projects:get-asset-workspace', project.id);
+    assert.notEqual(workspace.trackedFigmaFiles[0].figmaScanStatus, 'ready');
+
+    // The next Scan Now resumes where the pass stopped: no page read again.
+    apiRequests.length = 0;
+    assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+    assert.deepEqual(apiRequests.filter(endpoint => endpoint.startsWith('/v1/')), [
+      '/v1/files/FIG22/meta',
+      `/v1/files/FIG22/nodes?ids=${encodeURIComponent('2:2')}`,
+      `/v1/files/FIG22/nodes?ids=${encodeURIComponent('2:3')}`,
+      '/v1/files/FIG22/meta',
+      '/v1/files/FIG22/images',
+    ]);
+    const fresh = await projectById(project.id);
+    assert.equal(figmaAutoCount(fresh), 3);
+    assert.equal(fresh.files.filter(file => file.source === 'figma-auto').every(file => file.figmaPageId === '1:1'), true);
+    // The part read in the first pass keeps its layer name: the cursor was
+    // resumed from memory, where names are kept (never from disk).
+    assert.ok(fresh.files.some(file => file.source === 'figma-auto' && /Split_Photo_0/.test(file.name)), 'frame 2:1\'s name survived the resume');
+    workspace = await callIpc('projects:get-asset-workspace', project.id);
+    assert.equal(workspace.trackedFigmaFiles[0].figmaScanStatus, 'ready');
+    // No signed URL reached the store (the cursor itself holds ids only:
+    // tests/figma-split.test.js and figma-change-detection.test.js).
+    assert.doesNotMatch(JSON.stringify(fakeStoreInstance.data), /cdn\.figma\.example/);
+  } finally {
+    fakeStoreInstance.delete('figmaRequestState');
+  }
+});

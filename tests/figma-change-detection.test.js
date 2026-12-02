@@ -202,11 +202,11 @@ function loadMainStateRules() {
       'formatFigmaNextReadDelay', 'figmaRetryScopeEntry', 'createFigmaReadDecider', 'recordFigmaScanStateAfterRead',
       'clearFigmaAssetsCompleteForFileKeys', 'figmaScopeRank', 'normalizeFigmaFetchStatus',
       'normalizeFigmaFetchFailureReason', 'getFigmaTrackedFileScanStatus', 'figmaDeferredScopeEntry',
-      'getFigmaFailureCategory', 'normalizeFigmaScanManifest',
+      'getFigmaFailureCategory', 'normalizeFigmaScanManifest', 'figmaSplitRowFields', 'withFigmaKnownPages',
     ].map(name => extractTopLevelFunction(source, name)),
     'globalThis.rules = { createFigmaReadDecider, recordFigmaScanStateAfterRead, clearFigmaAssetsCompleteForFileKeys, '
       + 'getFigmaScanStateStore, figmaChangeTokensMatch, getFigmaTrackedFileScanStatus, getFigmaScopeKey, getFigmaFailureCategory, '
-      + 'readFigmaScanStateRow, normalizeFigmaScanManifest };',
+      + 'readFigmaScanStateRow, normalizeFigmaScanManifest, withFigmaKnownPages };',
   ].join('\n');
   const context = {
     store: undefined,
@@ -215,9 +215,23 @@ function loadMainStateRules() {
     sanitizeFigmaRendererIssue: String,
     sanitizeStoredFigmaSessionText: (value, max) => (typeof value === 'string' && value.trim() ? value.trim().slice(0, max) : null),
     normalizeStoredFigmaScopeId: value => (typeof value === 'string' && /^\d+:\d+$/.test(value) ? value : null),
-    require: () => ({ FigmaParser: { _normalizeFigmaFileKey: key => (typeof key === 'string' && /^[A-Za-z0-9]+$/.test(key) ? key : null) } }),
+    require: () => ({
+      FigmaParser: {
+        _normalizeFigmaFileKey: key => (typeof key === 'string' && /^[A-Za-z0-9]+$/.test(key) ? key : null),
+        // PR-6: the stored form of a split cursor comes from the parser.
+        splitCursorForStorage: require('../parsers/figma').FigmaParser.splitCursorForStorage,
+        SPLIT_SHARD_CAPS: require('../parsers/figma').FigmaParser.SPLIT_SHARD_CAPS,
+      },
+    }),
+    // PR-6 withFigmaKnownPages: the remembered split state and the seat.
+    FIGMA_SCOPE_ENTIRE_FILE: 'entire-file',
+    rememberedSplit: null,
+    requestState: { rateLimitType: null },
+    getRememberedFigmaSplitState: () => context.rememberedSplit,
+    getFigmaRequestState: () => context.requestState,
   };
   vm.runInNewContext(code, context);
+  context.rules.context = context;
   return context.rules;
 }
 
@@ -225,7 +239,7 @@ const TRACKED = [{ key: 'KEY1', primaryKey: 'KEY1', scopeMode: 'current-page', r
 const TOKEN = { source: 'meta', version: '42', touchedAt: '2026-12-01T10:00:00Z' };
 const T0 = Date.UTC(2026, 11, 1, 12, 0, 0);
 
-function completeRead(rules, { now = T0, durationMs = 2000, assetFetchStatus = 'success', ingestionComplete = true, token = TOKEN, manifests = undefined, fileFetchStatus = 'success' } = {}) {
+function completeRead(rules, { now = T0, durationMs = 2000, assetFetchStatus = 'success', ingestionComplete = true, token = TOKEN, manifests = undefined, fileFetchStatus = 'success', splitStates = undefined, fileFetchFailureReason = undefined } = {}) {
   const decider = rules.createFigmaReadDecider({ projectId: 'P1', scanTrackedFiles: TRACKED, trigger: 'manual', now });
   assert.equal(decider.decide({ fileKey: 'KEY1', primaryKey: 'KEY1', changeToken: token }), null, 'manual always reads');
   return rules.recordFigmaScanStateAfterRead({
@@ -234,10 +248,11 @@ function completeRead(rules, { now = T0, durationMs = 2000, assetFetchStatus = '
     ingestionComplete,
     now,
     manifests,
+    splitStates,
     scopeEntries: [{
       fileKey: 'KEY1', primaryKey: 'KEY1', readDecision: 'read', readDurationMs: durationMs, changeToken: token,
       scopeMode: 'current-page', lockStatus: 'locked', lockedPageId: '1:1', lockedPageName: 'Page One',
-      fileFetchStatus, assetFetchStatus,
+      fileFetchStatus, assetFetchStatus, ...(fileFetchFailureReason ? { fileFetchFailureReason } : {}),
     }],
   });
 }
@@ -824,4 +839,99 @@ test('a completed read stores its manifest of ids only; anything unreadable stor
   assert.equal(rules.normalizeFigmaScanManifest({ items: Array.from({ length: 1_500_001 }, () => ['r', 'a']) }), null, 'over the item cap');
   assert.equal(rules.normalizeFigmaScanManifest({ items: 'r:a' }), null);
   assert.equal(rules.normalizeFigmaScanManifest(null), null);
+});
+
+// ---------- PR-6: the split hint and cursor in the row ----------
+
+const SPLIT_CURSOR = {
+  v: 1, token: TOKEN, scopeMode: 'current-page', pageId: '1:1', pageName: 'Page One', restarts: 1, needsRecheck: false,
+  queue: [{ t: 'nodes', ids: ['3:1', '3:2'], d: 1 }, { t: 'list', ids: ['3:9'], d: 2 }],
+  acc: { refs: ['ab12'], nodes: ['3:4'], missing: ['9:1'], defined: [], remote: ['5:5'], containsNode: false, parts: 3,
+    refNames: { ab12: 'Secret Layer Name' }, nodeNames: { '3:4': 'Another Secret' } },
+};
+
+test('a read stores its split hint and cursor in the row, ids only; a read that reports none keeps them', () => {
+  const row = rules => plain(rules.readFigmaScanStateRow('P1', 'KEY1', rules.getFigmaScopeKey(TRACKED[0])));
+  const rules = loadMainStateRules();
+  completeRead(rules, {
+    fileFetchStatus: 'failed', fileFetchFailureReason: 'split-incomplete', assetFetchStatus: 'not-attempted',
+    splitStates: { KEY1: { splitMode: 'split', splitModeSetAt: T0 - 5, splitRefusals: 2, cursor: SPLIT_CURSOR, restartCount: 1 } },
+  });
+  const stored = row(rules);
+  assert.equal(stored.splitMode, 'split');
+  assert.equal(stored.splitModeSetAt, T0 - 5);
+  assert.equal(stored.splitRefusals, 2);
+  assert.equal(stored.restartCount, 1);
+  assert.deepEqual(stored.splitCursor.queue, SPLIT_CURSOR.queue);
+  assert.deepEqual(stored.splitCursor.acc.refs, ['ab12']);
+  assert.doesNotMatch(JSON.stringify(stored), /Secret/, 'no layer names on disk');
+  // The next read reports nothing about splitting: the stored state stays.
+  completeRead(rules, { now: T0 + 1000 });
+  assert.equal(row(rules).splitMode, 'split');
+  assert.deepEqual(row(rules).splitCursor.queue, SPLIT_CURSOR.queue);
+  // A finished split pass clears the cursor and the restarts.
+  completeRead(rules, { now: T0 + 2000, splitStates: { KEY1: { splitMode: 'split', splitModeSetAt: T0, splitRefusals: 0, cursor: null } } });
+  assert.equal(row(rules).splitCursor, null);
+  assert.equal(row(rules).restartCount, 0);
+  assert.equal(row(rules).splitMode, 'split', 'the hint is kept across versions');
+});
+
+test('a malformed stored cursor is no cursor (a new pass starts)', () => {
+  const { normalizeFigmaSplitCursor, figmaSplitCursorForStorage } = require('../parsers/figma');
+  assert.ok(figmaSplitCursorForStorage(SPLIT_CURSOR));
+  for (const [name, change] of Object.entries({
+    'another shape version': c => { c.v = 2; },
+    'a URL as an id': c => { c.acc.refs = ['https://cdn.figma.test/x.png?sig=1']; },
+    'a name as an id': c => { c.queue[0].ids = ['Hero Image']; },
+    'an unknown part type': c => { c.queue[0].t = 'whole'; },
+    'a depth past 4': c => { c.queue[0].d = 5; },
+    'too many restarts': c => { c.restarts = 3; },
+    'a page part without a page': c => { c.pageId = null; },
+    'a list part of two ids': c => { c.queue[1].ids = ['3:9', '3:8']; },
+  })) {
+    const cursor = JSON.parse(JSON.stringify(SPLIT_CURSOR));
+    change(cursor);
+    assert.equal(normalizeFigmaSplitCursor(cursor), null, name);
+  }
+  assert.equal(normalizeFigmaSplitCursor(SPLIT_CURSOR, { withNames: true }).acc.refNames.ab12, 'Secret Layer Name', 'memory keeps names');
+});
+
+test('a split pass the file kept changing under is paced longer with each restart', () => {
+  for (const [restartCount, expected] of [[0, 60_000], [1, 120_000], [2, 180_000]]) {
+    const rules = loadMainStateRules();
+    const cursor = restartCount > 0 ? { ...SPLIT_CURSOR, restarts: restartCount } : null;
+    completeRead(rules, {
+      durationMs: 1000, fileFetchStatus: 'failed', fileFetchFailureReason: 'split-restart', assetFetchStatus: 'not-attempted',
+      splitStates: { KEY1: { splitMode: 'split', splitModeSetAt: T0, splitRefusals: 0, cursor } },
+    });
+    const decision = rules.createFigmaReadDecider({ projectId: 'P1', scanTrackedFiles: TRACKED, trigger: 'timer', now: T0 + 1 })
+      .decide({ fileKey: 'KEY1', primaryKey: 'KEY1', changeToken: { ...TOKEN, version: '43' } });
+    assert.equal(decision.scopeEntry.readDeferredUntil, T0 + expected, `${restartCount} restarts`);
+  }
+});
+
+test('each scan gets its split state: memory first, then the row, with 4 requests on a low seat and 40 otherwise', () => {
+  const rules = loadMainStateRules();
+  completeRead(rules, {
+    fileFetchStatus: 'failed', fileFetchFailureReason: 'split-incomplete', assetFetchStatus: 'not-attempted',
+    splitStates: { KEY1: { splitMode: 'split', splitModeSetAt: T0 - 5, splitRefusals: 2, cursor: SPLIT_CURSOR } },
+  });
+  let [entry] = plain(rules.withFigmaKnownPages('P1', TRACKED));
+  assert.equal(entry.knownPageId, '1:1');
+  assert.equal(entry.split.hint, 'split');
+  assert.equal(entry.split.hintSetAt, T0 - 5);
+  assert.equal(entry.split.refusals, 2);
+  assert.deepEqual(entry.split.cursor.queue, SPLIT_CURSOR.queue, 'the stored cursor');
+  assert.equal(entry.split.shardCap, 40);
+  rules.context.requestState = { rateLimitType: 'low' };
+  assert.equal(plain(rules.withFigmaKnownPages('P1', TRACKED))[0].split.shardCap, 4, 'a low seat');
+  // What this session learned (with names) comes before the row.
+  rules.context.rememberedSplit = { hint: null, hintSetAt: null, refusals: 0, cursor: null };
+  [entry] = plain(rules.withFigmaKnownPages('P1', TRACKED));
+  assert.equal(entry.split.hint, null);
+  assert.equal(entry.split.cursor, null);
+  // Entire File gets its split state too, and no page.
+  const [entire] = plain(rules.withFigmaKnownPages('P1', [{ key: 'KEY1', primaryKey: 'KEY1', scopeMode: 'entire-file' }]));
+  assert.equal(entire.knownPageId, undefined);
+  assert.ok(entire.split);
 });

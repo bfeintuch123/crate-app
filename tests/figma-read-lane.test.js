@@ -73,6 +73,7 @@ const LANE_FUNCTIONS = [
   'getFigmaPrePackageReadProgress', 'figmaStillReadingResult',
   'applyFigmaNoticeOutcome', 'commitFigmaImportJob', 'figmaNoticeFromOutcome', 'applyHeldFigmaNotice',
   'figmaKeyReadSequence', 'scheduleFigmaCommitContinuation',
+  'rememberFigmaSplitState', 'getRememberedFigmaSplitState', 'normalizeFigmaSplitStateForMemory',
 ];
 
 // Loads the lane and commit functions with a controllable world around them.
@@ -149,6 +150,7 @@ function loadLane({ now = () => Date.now() } = {}) {
     stopFigmaPolling: () => {},
     registerTrustedIpcHandler: (channel, handler) => { context.handlers[channel] = handler; },
     handlers: {},
+    require: name => (name === './parsers/figma' ? require('../parsers/figma') : require(name)),
   };
   const code = [
     extractConstant('FIGMA_PREPACKAGE_READ_WAIT_MS'),
@@ -162,6 +164,9 @@ function loadLane({ now = () => Date.now() } = {}) {
     'const packageReviewPreparing = new Map();',
     'let figmaReadSequence = 0;',
     'const figmaDocumentSummaries = new Map();',
+    'const figmaSplitStates = new Map();',
+    'let figmaKeptReadSequence = 0;',
+    extractConstant('FIGMA_READ_OWNER_KINDS'),
     'const figmaPendingNotices = new Map();',
     'const figmaRowReadSequences = new Map();',
     'const figmaRateLimitBackoffSetAt = new Map();',
@@ -175,7 +180,7 @@ function loadLane({ now = () => Date.now() } = {}) {
     extractIpcHandler('projects:package-review-closed'),
     `globalThis.lane = { ${LANE_FUNCTIONS.join(', ')}, figmaReadRegistry, figmaReadOwners, figmaPendingCommits,
       figmaCommitInProgress, figmaCommitRetryTimers, packageReviewPreparing, figmaDocumentSummaries, figmaPrePackageReadOwners,
-      figmaPendingNotices, figmaRowReadSequences, figmaWrittenReadSequences, figmaRateLimitBackoffSetAt };`,
+      figmaPendingNotices, figmaRowReadSequences, figmaWrittenReadSequences, figmaRateLimitBackoffSetAt, figmaSplitStates };`,
   ].join('\n');
   vm.createContext(context);
   vm.runInContext(code, context);
@@ -291,7 +296,8 @@ test('scope, connection, delete and quit close every owner of a project or of al
   const fn = name => extractTopLevelFunction(name);
   assert.match(fn('advanceFigmaScopeRevision'), /closeFigmaReadOwners\(projectId\)/);
   assert.match(fn('advanceFigmaConnectionGeneration'), /closeFigmaReadOwners\(null\)/);
-  assert.match(fn('stopFigmaPolling'), /closeFigmaReadOwners\(projectId, \['session'\]\)/);
+  // PR-6 (#374 Fable M2): a keeper stops with the project's polling too.
+  assert.match(fn('stopFigmaPolling'), /closeFigmaReadOwners\(projectId, \['session', 'keeper'\]\)/);
   assert.match(extractIpcHandler('projects:delete'), /closeFigmaReadOwners\(id\)/);
   assert.match(extractIpcHandler('projects:delete-all'), /closeFigmaReadOwners\(null\)/);
   const quit = MAIN.slice(MAIN.indexOf("app.on('before-quit'"), MAIN.indexOf("app.on('before-quit'") + 1200);
@@ -1324,4 +1330,110 @@ test('a write chunk takes rows only for its row budget, counted from its first r
   world.spinPerRow = 70;
   chunk = context.insert('P1', items(3), 'poll');
   assert.equal(chunk.consumed, 1);
+});
+
+// ---------- PR-6: #374 findings on the lane, and split progress in memory ----------
+
+test('#374 Fable M2: stopping a project\'s polling also stops a read kept running after a package wait', async () => {
+  const { lane } = loadLane();
+  const poll = lane.openFigmaReadOwner('P1', 'session');
+  const gate = deferred();
+  const background = laneRead(lane, poll, { gate: gate.promise });
+  background.promise.catch(() => {});
+  const prePackage = lane.openFigmaReadOwner('P1', 'pre-package');
+  const joined = laneRead(lane, prePackage, { gate: gate.promise, options: { deadlineAt: Date.now() + 20, keepOnTimeout: true } });
+  await assert.rejects(joined.promise);
+  lane.closeFigmaReadOwner(prePackage);
+  assert.deepEqual([...lane.figmaReadOwners.get('P1')].map(owner => owner.kind).sort(), ['keeper', 'session']);
+  // stopFigmaPolling closes these kinds.
+  lane.closeFigmaReadOwners('P1', ['session', 'keeper']);
+  assert.equal(background.signal().aborted, true, 'the read stops');
+  assert.equal(lane.figmaReadRegistry.size, 0);
+  // A package scan's own owner is not a keeper and is left alone.
+  const own = lane.openFigmaReadOwner('P1', 'pre-package');
+  lane.closeFigmaReadOwners('P1', ['session', 'keeper']);
+  assert.equal(own.closed, false);
+  assert.equal(lane.openFigmaReadOwner('P1', 'other').kind, 'session', 'an unknown kind is a session owner');
+});
+
+test('#374 Fable L3: nothing is kept from a read that was stopped; Neon L3: an older read never replaces a newer one', async () => {
+  const stopped = loadLane();
+  const owner = stopped.lane.openFigmaReadOwner('P1', 'session');
+  const gate = deferred();
+  const read = laneRead(stopped.lane, owner, { gate: gate.promise });
+  read.promise.catch(() => {});
+  await settleTurns();
+  stopped.lane.closeFigmaReadOwner(owner);
+  gate.resolve();
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+  assert.equal(stopped.lane.figmaDocumentSummaries.size, 0, 'the aborted read keeps no summary');
+
+  const { lane } = loadLane();
+  const slow = deferred();
+  const older = laneRead(lane, lane.openFigmaReadOwner('P1', 'session'), { changeToken: TOKEN_V7, gate: slow.promise });
+  await settleTurns();
+  await laneRead(lane, lane.openFigmaReadOwner('P1', 'session'), { changeToken: TOKEN_V8 }).promise;
+  slow.resolve();
+  await older.promise;
+  const query = { primaryKey: 'K', scopeKey: 'scope:current-page', fileKey: 'K', scopeMode: 'current-page' };
+  assert.ok(lane.getReusableFigmaDocumentSummary('P1', { ...query, changeToken: TOKEN_V8 }), 'the newer read is kept');
+  assert.equal(lane.getReusableFigmaDocumentSummary('P1', { ...query, changeToken: TOKEN_V7 }), null);
+});
+
+test('#374 nit: a summary read under another Figma connection is not kept', async () => {
+  const { lane, context } = loadLane();
+  const gate = deferred();
+  const read = laneRead(lane, lane.openFigmaReadOwner('P1', 'session'), { gate: gate.promise });
+  await settleTurns();
+  context.figmaConnectionGeneration = 5;
+  gate.resolve();
+  await read.promise;
+  assert.equal(lane.figmaDocumentSummaries.size, 0);
+});
+
+test('PR-6: a split read\'s progress is kept in memory, fenced, newest first, and forgotten with the summaries', async () => {
+  const { lane, world, context } = loadLane();
+  const cursor = {
+    v: 1, token: TOKEN_V7, scopeMode: 'entire-file', pageId: null, pageName: null, restarts: 0, needsRecheck: false,
+    queue: [{ t: 'nodes', ids: ['3:1'], d: 0 }],
+    acc: { refs: ['ref-a'], nodes: [], missing: [], defined: [], remote: [], containsNode: false, parts: 2, refNames: { 'ref-a': 'Hero' }, nodeNames: {} },
+  };
+  const splitRead = (owner, state, gate = null, changeToken = TOKEN_V7) => lane.createFigmaLaneReadFile(owner)({
+    fileKey: 'K', primaryKey: 'K', scopeEntry: { scopeMode: 'entire-file' }, changeToken,
+    run: async () => { if (gate) await gate; return { extractResult: { scope: { fileFetchStatus: 'failed' }, splitState: state } }; },
+  });
+  const state = { splitMode: 'split', splitModeSetAt: 100, splitRefusals: 2, cursor };
+  await splitRead(lane.openFigmaReadOwner('P1', 'session'), state);
+  const kept = plain(lane.getRememberedFigmaSplitState('P1', 'K', 'scope:entire-file'));
+  assert.equal(kept.hint, 'split');
+  assert.equal(kept.refusals, 2);
+  assert.equal(kept.cursor.acc.refNames['ref-a'], 'Hero', 'names stay in memory');
+  // An older read that ends later does not replace it.
+  const slow = deferred();
+  const older = splitRead(lane.openFigmaReadOwner('P1', 'session'), { ...state, cursor: null }, slow.promise);
+  await settleTurns();
+  // (Another version, so it is a read of its own, not a join.)
+  await splitRead(lane.openFigmaReadOwner('P1', 'session'), { ...state, splitRefusals: 3 }, null, TOKEN_V8);
+  slow.resolve();
+  await older;
+  assert.equal(lane.getRememberedFigmaSplitState('P1', 'K', 'scope:entire-file').refusals, 3);
+  // Fenced: another link or scope, or another connection, sees nothing.
+  world.scopeRevision.set('P1', 1);
+  assert.equal(lane.getRememberedFigmaSplitState('P1', 'K', 'scope:entire-file'), null);
+  world.scopeRevision.set('P1', 0);
+  context.figmaConnectionGeneration = 2;
+  assert.equal(lane.getRememberedFigmaSplitState('P1', 'K', 'scope:entire-file'), null);
+  context.figmaConnectionGeneration = 0;
+  // Forgotten with the kept summaries (link, scope, connection, delete, quit).
+  lane.closeFigmaReadOwners('P1');
+  assert.equal(lane.figmaSplitStates.size, 0);
+  // Kept from every lane read: a poll and a package scan alike.
+  assert.match(extractTopLevelFunction('createFigmaLaneReadFile'), /rememberFigmaSplitState\(owner\.projectId, identity, fence, extractResult\.splitState, startedSeq\)/);
+});
+
+test('PR-6: a poll carries the split states of its read to its tail, which stores them with the row', () => {
+  const read = MAIN.slice(MAIN.indexOf('async function readFigmaScanOutcome('));
+  assert.match(read, /splitStates: scanResult\.splitStates && typeof scanResult\.splitStates === 'object' \? scanResult\.splitStates : null,/);
+  assert.match(extractTopLevelFunction('commitFigmaImportJob'), /recordFigmaScanStateAfterRead\(\{[\s\S]{0,300}?splitStates: scanResult\.splitStates \|\| null,/);
+  assert.match(extractTopLevelFunction('recordFigmaScanStateAfterRead'), /\.\.\.figmaSplitRowFields\(splitStates && typeof splitStates === 'object' \? splitStates\[entry\.fileKey\] : null\)/);
 });

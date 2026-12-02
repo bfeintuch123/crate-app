@@ -94,12 +94,19 @@ function readerScopeEntry(scopeEntry) {
     warning: typeof scopeEntry.warning === 'string' ? scopeEntry.warning : null,
     // PR-3b-3: confirm a node is on its page, or summarize a /nodes envelope.
     confirmNode: scopeEntry.confirmNode === true,
-    envelope: scopeEntry.envelope === 'nodes' ? 'nodes' : null,
+    envelope: FIGMA_READER_ENVELOPES.has(scopeEntry.envelope) ? scopeEntry.envelope : null,
     lookupIds: scopeEntry.envelope === 'nodes' && Array.isArray(scopeEntry.lookupIds)
       ? scopeEntry.lookupIds.filter(id => typeof id === 'string').slice(0, FIGMA_LOOKUP_BATCH_IDS)
       : null,
+    // PR-6: the ids of one split part, and a node whose place is confirmed.
+    ids: Array.isArray(scopeEntry.ids)
+      ? scopeEntry.ids.filter(id => typeof id === 'string').slice(0, FIGMA_LOOKUP_BATCH_IDS)
+      : null,
+    confirmNodeId: typeof scopeEntry.confirmNodeId === 'string' ? scopeEntry.confirmNodeId : null,
   };
 }
+
+const FIGMA_READER_ENVELOPES = new Set(['nodes', 'page-list', 'page-set', 'container', 'subtrees']);
 
 // PR-3b-3 component lookups (plan §5.3).
 const FIGMA_LOOKUP_BATCH_IDS = 200;
@@ -107,24 +114,248 @@ const FIGMA_LOOKUP_BATCH_CHARS = 4000;
 const FIGMA_LOOKUP_MAX_ROUNDS = 8;
 const FIGMA_LOOKUP_FULL_READ_THRESHOLD = 100;
 
-// Batches of ids for /files/{key}/nodes?ids=: at most 200 ids and 4,000
-// characters of encoded ids each.
-function figmaLookupBatches(ids) {
+// Batches of ids for an `ids=` request: at most 200 ids, and at most 4,000
+// characters for the whole URL (PR-6: the base, path and other parameters
+// count too, `fixedLength`).
+function figmaLookupBatches(ids, fixedLength = 0) {
   const batches = [];
   let batch = [];
-  let length = 0;
+  let length = Math.max(0, fixedLength);
   for (const id of ids) {
     const encodedLength = encodeURIComponent(id).length + 1;
     if (batch.length > 0 && (batch.length >= FIGMA_LOOKUP_BATCH_IDS || length + encodedLength > FIGMA_LOOKUP_BATCH_CHARS)) {
       batches.push(batch);
       batch = [];
-      length = 0;
+      length = Math.max(0, fixedLength);
     }
     batch.push(id);
     length += encodedLength;
   }
   if (batch.length > 0) batches.push(batch);
   return batches;
+}
+
+// The length of a URL around its ids (the base and the path).
+function figmaIdsUrlFixedLength(endpointBeforeIds, endpointAfterIds = '') {
+  return `${FIGMA_API_BASE}${endpointBeforeIds}`.length + endpointAfterIds.length;
+}
+
+// ---------- PR-6: split what Figma refuses ----------
+// A file (or page) Figma will not send whole is read in parts: pages, then
+// frames, halving refused batches and recursing into a refused frame.  The
+// parts are summarized by the reader and merged in document order.  The
+// work left is a cursor (ids only on disk) that resumes on the next read.
+const FIGMA_SPLIT_MAX_DEPTH = 4;
+const FIGMA_SPLIT_DEFAULT_SHARD_CAP = 40;
+const FIGMA_SPLIT_LOW_SEAT_SHARD_CAP = 4;
+const FIGMA_SPLIT_MAX_RESTARTS = 2;
+const FIGMA_SPLIT_HINT_REPROBE_MS = 24 * 60 * 60 * 1000;
+const FIGMA_SPLIT_MAX_CURSOR_ITEMS = 1_500_000;
+const FIGMA_SPLIT_ID_PATTERN = /^[A-Za-z0-9:;_.-]{1,256}$/;
+// Answers that mean "too big to send whole".  A 404, 403, 401, 429 or 5xx is
+// not a size answer and never splits.
+const FIGMA_SPLIT_TRIGGER_REASONS = new Set(['too-large', 'response-too-large', 'figma-busy', 'status-400', 'timeout']);
+const FIGMA_SPLIT_ITEM_TYPES = new Set(['list-pages', 'pages', 'list', 'nodes', 'lookups']);
+
+function isFigmaSplitTrigger(error, signal = null) {
+  if (signal && signal.aborted) return false;
+  return !!(error && error._crateFigmaParserSafe && FIGMA_SPLIT_TRIGGER_REASONS.has(error._crateFigmaApiFailureReason));
+}
+
+function figmaSplitIds(value, max = FIGMA_SPLIT_MAX_CURSOR_ITEMS) {
+  if (!Array.isArray(value)) return null;
+  const ids = [];
+  for (const id of value) {
+    if (typeof id !== 'string' || !FIGMA_SPLIT_ID_PATTERN.test(id)) return null;
+    if (ids.length >= max) return null;
+    ids.push(id);
+  }
+  return ids;
+}
+
+function figmaSplitNames(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  const names = {};
+  for (const [id, name] of Object.entries(value)) {
+    if (typeof name === 'string' && FIGMA_SPLIT_ID_PATTERN.test(id)) {
+      Object.defineProperty(names, id, { value: name, writable: true, enumerable: true, configurable: true });
+    }
+  }
+  return names;
+}
+
+// The one shape of a split cursor, in memory and on disk.  `withNames`
+// keeps the layer names (memory only); the stored form never has them.
+// Anything malformed is no cursor (a new pass starts).
+function normalizeFigmaSplitCursor(value, { withNames = false } = {}) {
+  if (!value || typeof value !== 'object' || value.v !== 1) return null;
+  const token = normalizeFigmaChangeToken(value.token);
+  const scopeMode = value.scopeMode === 'current-page' ? 'current-page' : (value.scopeMode === 'entire-file' ? 'entire-file' : null);
+  if (!scopeMode) return null;
+  const pageId = value.pageId === null || value.pageId === undefined ? null : (figmaSplitIds([value.pageId], 1) || [])[0];
+  if (scopeMode === 'current-page' && !pageId) return null;
+  const restarts = Number.isSafeInteger(value.restarts) && value.restarts >= 0 && value.restarts <= FIGMA_SPLIT_MAX_RESTARTS
+    ? value.restarts : null;
+  if (restarts === null || !Array.isArray(value.queue) || !value.acc || typeof value.acc !== 'object') return null;
+  let items = 0;
+  const queue = [];
+  for (const item of value.queue) {
+    if (!item || typeof item !== 'object' || !FIGMA_SPLIT_ITEM_TYPES.has(item.t)) return null;
+    const depth = Number.isSafeInteger(item.d) && item.d >= 0 && item.d <= FIGMA_SPLIT_MAX_DEPTH ? item.d : null;
+    if (depth === null) return null;
+    const ids = item.t === 'list-pages' || item.t === 'lookups' ? [] : figmaSplitIds(item.ids, FIGMA_LOOKUP_BATCH_IDS);
+    if (!ids || ((item.t === 'pages' || item.t === 'nodes') && ids.length === 0) || (item.t === 'list' && ids.length !== 1)) return null;
+    items += ids.length + 1;
+    queue.push({ t: item.t, ids, d: depth, ...(item.page === true ? { page: true } : {}) });
+  }
+  const acc = {};
+  for (const field of ['refs', 'nodes', 'missing', 'defined', 'remote']) {
+    const ids = figmaSplitIds(value.acc[field] || []);
+    if (!ids) return null;
+    items += ids.length;
+    acc[field] = ids;
+  }
+  if (items > FIGMA_SPLIT_MAX_CURSOR_ITEMS) return null;
+  acc.containsNode = value.acc.containsNode === true;
+  acc.parts = Number.isSafeInteger(value.acc.parts) && value.acc.parts >= 0 ? value.acc.parts : 0;
+  if (withNames) {
+    acc.refNames = figmaSplitNames(value.acc.refNames);
+    acc.nodeNames = figmaSplitNames(value.acc.nodeNames);
+  }
+  const pageName = typeof value.pageName === 'string' && value.pageName.trim()
+    ? value.pageName.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 200)
+    : null;
+  return {
+    v: 1,
+    token,
+    scopeMode,
+    pageId,
+    pageName,
+    restarts,
+    needsRecheck: value.needsRecheck === true,
+    queue,
+    acc,
+  };
+}
+
+function figmaSplitCursorForStorage(cursor) {
+  return normalizeFigmaSplitCursor(cursor, { withNames: false });
+}
+
+function figmaChangeTokensEqual(a, b) {
+  const left = normalizeFigmaChangeToken(a);
+  const right = normalizeFigmaChangeToken(b);
+  return !!(left && right && left.source === right.source && left.version === right.version && left.touchedAt === right.touchedAt);
+}
+
+function figmaSplitError(reason, message) {
+  return safeFigmaParserError(message, { reason, endpointCategory: 'file' });
+}
+
+// What one read knows and decides about splitting.  `input` comes from main
+// (the stored hint and cursor, and the pass's request cap); `output()` goes
+// back to main to keep and store.
+function createFigmaSplitContext(input, { changeToken = null, now = Date.now() } = {}) {
+  if (!input || typeof input !== 'object') return null;
+  const token = normalizeFigmaChangeToken(changeToken);
+  const shardCap = Number.isSafeInteger(input.shardCap) && input.shardCap > 0
+    ? Math.min(input.shardCap, 1000)
+    : FIGMA_SPLIT_DEFAULT_SHARD_CAP;
+  const state = {
+    hint: input.hint === 'split' ? 'split' : null,
+    hintSetAt: Number.isSafeInteger(input.hintSetAt) && input.hintSetAt >= 0 ? input.hintSetAt : null,
+    refusals: Number.isSafeInteger(input.refusals) && input.refusals >= 0 ? Math.min(input.refusals, 10) : 0,
+    cursor: normalizeFigmaSplitCursor(input.cursor, { withNames: true }),
+  };
+  const context = {
+    token,
+    shardCap,
+    used: 0,
+    // Splitting goes straight to the parts while the hint is fresh; once a
+    // day one whole read is tried again (the re-probe).
+    get useHint() {
+      return state.hint === 'split' && !(Number.isSafeInteger(state.hintSetAt) && now - state.hintSetAt >= FIGMA_SPLIT_HINT_REPROBE_MS);
+    },
+    // Whether this target resumes a cursor of this version and scope.
+    hasCursorFor(target) {
+      const cursor = state.cursor;
+      return !!(cursor && cursor.scopeMode === target.scopeMode &&
+        (target.scopeMode !== 'current-page' || cursor.pageId === target.pageId) &&
+        figmaChangeTokensEqual(cursor.token, token));
+    },
+    shouldSplit(target) {
+      return context.hasCursorFor(target) || context.useHint;
+    },
+    take() {
+      if (context.used >= shardCap) return false;
+      context.used += 1;
+      return true;
+    },
+    // A whole read (of the file, or of the page) answered or refused.
+    noteWholeRead(error) {
+      if (!error) {
+        state.hint = null;
+        state.hintSetAt = null;
+        state.refusals = 0;
+        return;
+      }
+      if (error._crateFigmaApiFailureReason === 'response-too-large') {
+        // The byte fuse: never stream that far again before splitting.
+        state.hint = 'split';
+        state.hintSetAt = now;
+        return;
+      }
+      state.refusals = Math.min(10, state.refusals + 1);
+      if (state.refusals >= 2 || state.hint === 'split') {
+        state.hint = 'split';
+        state.hintSetAt = now;
+      }
+    },
+    // The cursor for this target: the stored one, or a new pass.  A version
+    // change after a pass had read parts counts as a restart.
+    cursorFor(target) {
+      if (context.hasCursorFor(target)) return state.cursor;
+      const previous = state.cursor;
+      const sameScope = previous && previous.scopeMode === target.scopeMode &&
+        (target.scopeMode !== 'current-page' || previous.pageId === target.pageId);
+      let restarts = 0;
+      if (sameScope && previous.acc.parts > 0) {
+        if (previous.restarts >= FIGMA_SPLIT_MAX_RESTARTS) {
+          state.cursor = null;
+          return null;
+        }
+        restarts = previous.restarts + 1;
+      }
+      state.cursor = context.freshCursor(target, restarts, token);
+      return state.cursor;
+    },
+    freshCursor(target, restarts, cursorToken) {
+      return {
+        v: 1,
+        token: cursorToken,
+        scopeMode: target.scopeMode,
+        pageId: target.scopeMode === 'current-page' ? target.pageId : null,
+        pageName: null,
+        restarts,
+        needsRecheck: false,
+        queue: target.scopeMode === 'current-page'
+          ? [{ t: 'list', ids: [target.pageId], d: 0, page: true }]
+          : [{ t: 'list-pages', ids: [], d: 0 }],
+        acc: { refs: [], nodes: [], missing: [], defined: [], remote: [], containsNode: false, parts: 0, refNames: {}, nodeNames: {} },
+      };
+    },
+    save(cursor) { state.cursor = cursor; },
+    output() {
+      return {
+        splitMode: state.hint,
+        splitModeSetAt: state.hint ? state.hintSetAt : null,
+        splitRefusals: state.refusals,
+        cursor: state.cursor,
+        restartCount: state.cursor ? state.cursor.restarts : 0,
+      };
+    },
+  };
+  return context;
 }
 
 // A 404, or a 400 without a size or timeout keyword, on a scoped request.
@@ -526,6 +757,16 @@ function figmaFileFetchFailureWarning(isCurrentPage, failureReason) {
   if (failureReason === 'status-400') {
     return `Figma declined to send this file. Very large files can cause this. ${tail}`;
   }
+  // PR-6: a file read in parts.
+  if (failureReason === 'split-incomplete') {
+    return `Crate is reading this large Figma file in parts and continues on the next scan. ${tail}`;
+  }
+  if (failureReason === 'split-restart') {
+    return `This Figma file changed while Crate was reading it in parts. Crate will read it again shortly. ${tail}`;
+  }
+  if (failureReason === 'file-changed') {
+    return 'File changed during scan — Crate will retry when edits pause.';
+  }
   return null;
 }
 
@@ -769,6 +1010,14 @@ class FigmaParser extends BaseParser {
   constructor(options = {}) {
     super();
     this.credentialStore = options.credentialStore || configuredCredentialStore;
+    // Stream limits can only be LOWERED (a test seam for the byte fuse).
+    const lower = options && options.streamLimits && typeof options.streamLimits === 'object' ? options.streamLimits : null;
+    this.streamLimits = lower
+      ? Object.freeze(Object.fromEntries(Object.entries(FIGMA_STREAM_LIMITS).map(([key, value]) => [
+        key,
+        Number.isSafeInteger(lower[key]) && lower[key] > 0 ? Math.min(value, lower[key]) : value,
+      ])))
+      : FIGMA_STREAM_LIMITS;
   }
 
   static configureCredentialStore(credentialStore) {
@@ -1261,6 +1510,20 @@ class FigmaParser extends BaseParser {
 
     const candidates = FigmaParser._figmaFileKeyCandidates(url);
     return candidates.length > 0 ? candidates[0] : null;
+  }
+
+  // PR-6: the split cursor's one shape (memory and disk), and the per-pass
+  // request caps.  Static, so main reaches them through FigmaParser alone.
+  static normalizeSplitCursor(value, options = {}) {
+    return normalizeFigmaSplitCursor(value, options);
+  }
+
+  static splitCursorForStorage(value) {
+    return figmaSplitCursorForStorage(value);
+  }
+
+  static get SPLIT_SHARD_CAPS() {
+    return { default: FIGMA_SPLIT_DEFAULT_SHARD_CAP, lowSeat: FIGMA_SPLIT_LOW_SEAT_SHARD_CAP };
   }
 
   static _normalizeFigmaFileKey(value) {
@@ -2113,7 +2376,10 @@ class FigmaParser extends BaseParser {
    */
   async _readScopedDocumentSummary(fileKey, token, scopeEntry, apiBudget, options = {}) {
     const isCurrentPage = scopeEntry && scopeEntry.scopeMode === 'current-page';
-    if (!isCurrentPage || this._fetchAPI !== FigmaParser.prototype._fetchAPI) {
+    const testSeam = this._fetchAPI !== FigmaParser.prototype._fetchAPI;
+    const split = options && options.split && !testSeam ? options.split : null;
+    if (!isCurrentPage || testSeam) {
+      if (!isCurrentPage && split) return this._readEntireFileSummary(fileKey, token, scopeEntry, apiBudget, options);
       return this._readFigmaDocumentSummary(fileKey, token, scopeEntry, apiBudget, options);
     }
     const requestedPageId = FigmaParser.normalizeNodeId(scopeEntry.requestedPageId);
@@ -2135,16 +2401,69 @@ class FigmaParser extends BaseParser {
       apiBudget,
       options
     );
+    // PR-6: a page Figma refuses to send whole is read in parts (frames).
+    // `confirmNodeId` asks the parts whether they hold the node.
+    const readPageOrSplit = async (pageId, extra = {}) => {
+      if (!split) return readPage(pageId, extra);
+      const target = {
+        scopeMode: 'current-page',
+        pageId,
+        confirmNodeId: extra.confirmNode ? requestedNodeId : null,
+        warning,
+      };
+      if (split.shouldSplit(target)) return this._runFigmaSplitPass(fileKey, token, target, apiBudget, options);
+      try {
+        const summary = await readPage(pageId, extra);
+        split.noteWholeRead(null);
+        split.save(null);
+        return summary;
+      } catch (error) {
+        if (!isFigmaSplitTrigger(error, options && options.signal)) throw error;
+        split.noteWholeRead(error);
+        return this._runFigmaSplitPass(fileKey, token, target, apiBudget, options);
+      }
+    };
+    const nodeNotFound = (summary) => ({
+      ...summary,
+      scope: {
+        ...summary.scope,
+        lockStatus: 'unresolved',
+        lockedPageId: null,
+        lockedPageName: null,
+        statusReason: FIGMA_SCOPE_REASONS.REQUESTED_NODE_NOT_FOUND,
+        warning: warning || currentPageScopeWarning(FIGMA_SCOPE_REASONS.REQUESTED_NODE_NOT_FOUND),
+      },
+      imageRefs: [],
+      refNames: {},
+      imageNodeIds: [],
+      nodeNames: {},
+      missingNodeIds: [],
+    });
     try {
       let pageSummary = null;
       if (knownPageId) {
+        const fromLink = !!requestedPageId;
         const confirmNode = !requestedPageId && !!requestedNodeId;
-        const summary = await readPage(knownPageId, confirmNode ? { requestedNodeId, confirmNode: true } : {});
-        // A page from the link stands as answered (found or not found).  A
-        // page from stored state must still hold the node; if not, the
-        // node's page is resolved again.
-        if (requestedPageId) pageSummary = summary;
-        else if (summary.scope.lockStatus === 'locked' && summary.nodeOnPage === true) pageSummary = summary;
+        let summary = null;
+        try {
+          summary = await readPageOrSplit(knownPageId, confirmNode ? { requestedNodeId, confirmNode: true } : {});
+        } catch (error) {
+          // #374 Neon L4: a STORED page Figma rejects (404, or a bare 400)
+          // means the node is found again, not a whole-document read.
+          if (fromLink || !requestedNodeId || !isFigmaScopedRequestRejected(error)) throw error;
+        }
+        if (summary) {
+          if (fromLink) {
+            // #374 Neon M1 / Fable L4: a link page that is not there falls
+            // back to the node's page, as the whole-document walk does.
+            if (summary.scope.lockStatus === 'locked' || !requestedNodeId) pageSummary = summary;
+          } else if (summary.scope.lockStatus === 'locked' && summary.nodeOnPage === true &&
+              summary.scope.lockedPageId === knownPageId) {
+            // A stored page stands only if it still holds the node (#374 Neon L1:
+            // and it is the page that was asked for).
+            pageSummary = summary;
+          }
+        }
       }
       if (!pageSummary) {
         const nodeSummary = await this._streamFigmaSummary(
@@ -2158,21 +2477,19 @@ class FigmaParser extends BaseParser {
           // Not found (today's reason), or the node is the page itself.
           pageSummary = nodeSummary;
         } else {
-          pageSummary = await readPage(nodeSummary.scope.lockedPageId);
-          if (pageSummary.scope.lockStatus !== 'locked') {
-            // The page went away between the two reads: the node is not found.
-            pageSummary = {
-              ...pageSummary,
-              scope: {
-                ...pageSummary.scope,
-                statusReason: FIGMA_SCOPE_REASONS.REQUESTED_NODE_NOT_FOUND,
-                warning: warning || currentPageScopeWarning(FIGMA_SCOPE_REASONS.REQUESTED_NODE_NOT_FOUND),
-              },
-            };
+          const resolvedPageId = nodeSummary.scope.lockedPageId;
+          // #374 Fable L2: the page read confirms the node is still there.
+          pageSummary = await readPageOrSplit(resolvedPageId, { requestedNodeId, confirmNode: true });
+          if (pageSummary.scope.lockStatus !== 'locked' || pageSummary.nodeOnPage !== true ||
+              pageSummary.scope.lockedPageId !== resolvedPageId) {
+            // The page went away, or the node moved, between the two reads.
+            pageSummary = nodeNotFound(pageSummary);
           }
         }
       }
       if (pageSummary.scope.lockStatus !== 'locked') return pageSummary;
+      // A split pass looked up its components itself.
+      if (pageSummary.readStrategy === 'split') return pageSummary;
       return await this._resolveComponentLookups(fileKey, token, pageSummary, scopeEntry, apiBudget, options);
     } catch (error) {
       if (isFigmaScopedRequestRejected(error)) {
@@ -2194,7 +2511,10 @@ class FigmaParser extends BaseParser {
     let missing = new Set((Array.isArray(pageSummary.missingNodeIds) ? pageSummary.missingNodeIds : []).filter(id => !remote.has(id)));
     if (missing.size === 0) return pageSummary;
     const lockedPageId = pageSummary.scope.lockedPageId;
-    if (missing.size > FIGMA_LOOKUP_FULL_READ_THRESHOLD) {
+    const split = options && options.split ? options.split : null;
+    // Not in split mode (§5.3): a file read in parts, or one whose split hint
+    // is set, is never read whole for its lookups.
+    if (missing.size > FIGMA_LOOKUP_FULL_READ_THRESHOLD && !(options && options.splitMode) && !(split && split.useHint)) {
       try {
         const full = await this._readFigmaDocumentSummary(fileKey, token, {
           scopeMode: 'current-page',
@@ -2202,10 +2522,14 @@ class FigmaParser extends BaseParser {
           requestedNodeId: null,
           warning: typeof scopeEntry.warning === 'string' ? scopeEntry.warning : null,
         }, apiBudget, options);
+        if (split) split.noteWholeRead(null);
         return { ...full, readStrategy: 'full-for-lookups' };
       } catch (error) {
-        // A refused or fused full read falls back to batched lookups.
-        if (!isFigmaRefusal(error)) throw error;
+        // A refused or fused full read falls back to batched lookups.  So
+        // does a 404 or a bare 400 (#374 Fable L5: one request, not two), and
+        // the refusal is remembered through the split hint.
+        if (!isFigmaRefusal(error) && !isFigmaScopedRequestRejected(error) && !isFigmaSplitTrigger(error, options && options.signal)) throw error;
+        if (split && isFigmaSplitTrigger(error, options && options.signal)) split.noteWholeRead(error);
       }
     }
     const imageRefs = Array.isArray(pageSummary.imageRefs) ? pageSummary.imageRefs.slice() : [];
@@ -2213,12 +2537,16 @@ class FigmaParser extends BaseParser {
     const refNames = { ...(pageSummary.refNames || {}) };
     const asked = new Set();
     let lookupFailure = null;
+    // #374 Fable M1: an id Figma rejects is absent only while other /nodes
+    // requests of this read succeed.
+    const answers = { succeeded: options && options.nodesAnswered === true, rejected: 0 };
+    const lookupOptions = { ...options, lookupAnswers: answers };
     for (let round = 0; round < FIGMA_LOOKUP_MAX_ROUNDS && missing.size > 0 && !lookupFailure; round++) {
       const ids = [...missing].filter(id => !asked.has(id) && !remote.has(id));
       missing = new Set();
       for (const id of ids) asked.add(id);
-      for (const batch of figmaLookupBatches(ids)) {
-        const answer = await this._lookupFigmaNodes(fileKey, token, batch, apiBudget, options);
+      for (const batch of figmaLookupBatches(ids, figmaIdsUrlFixedLength(`/files/${fileKey}/nodes?ids=`))) {
+        const answer = await this._lookupFigmaNodes(fileKey, token, batch, apiBudget, lookupOptions);
         if (answer.failure) {
           lookupFailure = answer.failure;
           break;
@@ -2237,6 +2565,7 @@ class FigmaParser extends BaseParser {
     }
     for (const id of [...missing]) if (asked.has(id) || remote.has(id)) missing.delete(id);
     if (!lookupFailure && missing.size > 0) lookupFailure = { reason: 'incomplete', retryAfterMs: null };
+    if (!lookupFailure && answers.rejected > 0 && !answers.succeeded) lookupFailure = { reason: 'lookups-refused', retryAfterMs: null };
     return {
       ...pageSummary,
       imageRefs,
@@ -2254,8 +2583,14 @@ class FigmaParser extends BaseParser {
    */
   async _lookupFigmaNodes(fileKey, token, ids, apiBudget, options = {}) {
     const endpoint = `/files/${fileKey}/nodes?ids=${ids.map(id => encodeURIComponent(id)).join(',')}`;
+    const answers = options && options.lookupAnswers ? options.lookupAnswers : null;
+    // A split pass spends its request cap on lookups too.
+    if (options && typeof options.takeRequest === 'function' && !options.takeRequest()) {
+      return { failure: { reason: 'split-incomplete', retryAfterMs: null } };
+    }
     try {
       const summary = await this._streamFigmaSummary(endpoint, token, { envelope: 'nodes', lookupIds: ids }, apiBudget, options);
+      if (answers) answers.succeeded = true;
       return {
         imageRefs: Array.isArray(summary.imageRefs) ? summary.imageRefs : [],
         refNames: summary.refNames || {},
@@ -2264,7 +2599,10 @@ class FigmaParser extends BaseParser {
       };
     } catch (error) {
       if (isFigmaScopedRequestRejected(error)) {
-        if (ids.length === 1) return { imageRefs: [], refNames: {}, remoteIds: [], missingNodeIds: [] };
+        if (ids.length === 1) {
+          if (answers) answers.rejected += 1;
+          return { imageRefs: [], refNames: {}, remoteIds: [], missingNodeIds: [] };
+        }
         const middle = Math.ceil(ids.length / 2);
         const first = await this._lookupFigmaNodes(fileKey, token, ids.slice(0, middle), apiBudget, options);
         if (first.failure) return first;
@@ -2285,6 +2623,297 @@ class FigmaParser extends BaseParser {
         },
       };
     }
+  }
+
+  /**
+   * Entire File with splitting (PR-6): the whole read first, unless a cursor
+   * of this version or the split hint says to read in parts.  A whole read
+   * Figma refuses as too big continues as a split pass in the same call.
+   * @private
+   */
+  async _readEntireFileSummary(fileKey, token, scopeEntry, apiBudget, options = {}) {
+    const split = options.split;
+    const target = { scopeMode: 'entire-file', warning: typeof (scopeEntry && scopeEntry.warning) === 'string' ? scopeEntry.warning : null };
+    if (split.shouldSplit(target)) return this._runFigmaSplitPass(fileKey, token, target, apiBudget, options);
+    try {
+      const summary = await this._readFigmaDocumentSummary(fileKey, token, scopeEntry, apiBudget, options);
+      split.noteWholeRead(null);
+      split.save(null);
+      return summary;
+    } catch (error) {
+      if (!isFigmaSplitTrigger(error, options.signal)) throw error;
+      split.noteWholeRead(error);
+      return this._runFigmaSplitPass(fileKey, token, target, apiBudget, options);
+    }
+  }
+
+  /**
+   * One split pass (PR-6): the cursor's work queue, front first, in document
+   * order.  A refused part is replaced, in place, by its parts, so results
+   * are merged in document order.  The pass stops at the request cap, at a
+   * rate limit or failure (the cursor keeps the rest), and checks the change
+   * token again at the end (unpinned reads, §5.1).
+   * Returns a document summary, or throws a safe error (INCOMPLETE).
+   * @private
+   */
+  async _runFigmaSplitPass(fileKey, token, target, apiBudget, options = {}) {
+    const split = options.split;
+    const signal = options && options.signal ? options.signal : null;
+    const streamOptions = { signal, onProgress: options && options.onProgress };
+    if (!split.token) {
+      throw figmaSplitError('incomplete', 'Crate could not read this Figma file in parts: no version to check it against.');
+    }
+    const cursor = split.cursorFor(target);
+    if (!cursor) {
+      throw figmaSplitError('file-changed', 'The Figma file changed during the scan.');
+    }
+    const acc = cursor.acc;
+    const refSet = new Set(acc.refs);
+    const nodeSet = new Set(acc.nodes);
+    const missingSet = new Set(acc.missing);
+    const definedSet = new Set(acc.defined);
+    const remoteSet = new Set(acc.remote);
+    const addAll = (list, set, values) => {
+      for (const value of values || []) {
+        if (typeof value !== 'string' || set.has(value)) continue;
+        set.add(value);
+        list.push(value);
+      }
+    };
+    const addNames = (names, values) => {
+      if (!values || typeof values !== 'object') return;
+      for (const [id, name] of Object.entries(values)) {
+        if (!Object.prototype.hasOwnProperty.call(names, id) && typeof name === 'string') {
+          Object.defineProperty(names, id, { value: name, writable: true, enumerable: true, configurable: true });
+        }
+      }
+    };
+    const merge = (summary) => {
+      addAll(acc.refs, refSet, summary.imageRefs);
+      addNames(acc.refNames, summary.refNames);
+      addAll(acc.nodes, nodeSet, summary.imageNodeIds);
+      addNames(acc.nodeNames, summary.nodeNames);
+      if (target.scopeMode === 'current-page') {
+        addAll(acc.missing, missingSet, summary.missingNodeIds || summary.referencedIds);
+        addAll(acc.defined, definedSet, summary.definedIds);
+        addAll(acc.remote, remoteSet, summary.remoteIds);
+        if (summary.containsNode === true) acc.containsNode = true;
+      }
+      if (refSet.size > FIGMA_SPLIT_MAX_CURSOR_ITEMS / 3 || nodeSet.size > FIGMA_SPLIT_MAX_CURSOR_ITEMS / 3) {
+        throw figmaSplitError('too-large', 'This Figma file has more images than Crate can read.');
+      }
+    };
+    // The file changed under the pass (a part it listed is gone): start again
+    // with a new pass, at most twice, then report it.
+    const restart = (liveToken) => {
+      if (cursor.restarts >= FIGMA_SPLIT_MAX_RESTARTS) {
+        split.save(null);
+        return figmaSplitError('file-changed', 'The Figma file changed during the scan.');
+      }
+      split.save(split.freshCursor(target, cursor.restarts + 1, liveToken || cursor.token));
+      return figmaSplitError('split-restart', 'The Figma file changed while Crate was reading it in parts.');
+    };
+    const pagesFixed = figmaIdsUrlFixedLength(`/files/${fileKey}?ids=`);
+    const nodesFixed = figmaIdsUrlFixedLength(`/files/${fileKey}/nodes?ids=`);
+    const halves = (item) => {
+      const middle = Math.ceil(item.ids.length / 2);
+      return [{ ...item, ids: item.ids.slice(0, middle) }, { ...item, ids: item.ids.slice(middle) }];
+    };
+    // The parts a refused item becomes, or null when it cannot be split.
+    const partsOf = (item) => {
+      if (item.t === 'pages') {
+        return item.ids.length > 1 ? halves(item) : [{ t: 'list', ids: item.ids, d: 0, page: true }];
+      }
+      if (item.t === 'nodes') {
+        if (item.ids.length > 1) return halves(item);
+        return item.d < FIGMA_SPLIT_MAX_DEPTH ? [{ t: 'list', ids: item.ids, d: item.d + 1 }] : null;
+      }
+      return null;
+    };
+    split.save(cursor);
+    let nodesAnswered = false;
+    while (cursor.queue.length > 0) {
+      if (signal && signal.aborted) {
+        throw safeFigmaParserError(figmaApiFailureMessage(`/files/${fileKey}`), { reason: 'timeout', endpointCategory: 'file' });
+      }
+      const item = cursor.queue[0];
+      if (item.t === 'lookups') {
+        const lookedUp = await this._resolveSplitLookups(fileKey, token, cursor, target, apiBudget, options, nodesAnswered);
+        if (lookedUp.lookupFailure) return this._splitPassSummary(cursor, target, lookedUp.lookupFailure);
+        addAll(acc.refs, refSet, lookedUp.imageRefs);
+        addNames(acc.refNames, lookedUp.refNames);
+        cursor.queue.shift();
+        split.save(cursor);
+        continue;
+      }
+      if (!split.take()) {
+        throw figmaSplitError('split-incomplete', 'Crate read part of this large Figma file and continues on the next scan.');
+      }
+      let summary;
+      try {
+        if (item.t === 'list-pages') {
+          summary = await this._streamFigmaSummary(`/files/${fileKey}?depth=1`, token, { envelope: 'page-list' }, apiBudget, streamOptions);
+        } else if (item.t === 'pages') {
+          summary = await this._streamFigmaSummary(`/files/${fileKey}?ids=${item.ids.map(id => encodeURIComponent(id)).join(',')}`,
+            token, { envelope: 'page-set', ids: item.ids }, apiBudget, streamOptions);
+        } else if (item.t === 'list') {
+          summary = await this._streamFigmaSummary(`/files/${fileKey}/nodes?ids=${encodeURIComponent(item.ids[0])}&depth=1`,
+            token, { envelope: 'container', ids: item.ids, confirmNodeId: target.confirmNodeId || null }, apiBudget, streamOptions);
+        } else {
+          summary = await this._streamFigmaSummary(`/files/${fileKey}/nodes?ids=${item.ids.map(id => encodeURIComponent(id)).join(',')}`,
+            token, { envelope: 'subtrees', ids: item.ids, scopeMode: target.scopeMode, confirmNodeId: target.confirmNodeId || null },
+            apiBudget, streamOptions);
+        }
+      } catch (error) {
+        if (!isFigmaSplitTrigger(error, signal)) throw error;
+        const parts = partsOf(item);
+        if (!parts) {
+          throw figmaSplitError('too-large', 'Figma refused to send one part of this file, even on its own.');
+        }
+        cursor.queue.splice(0, 1, ...parts);
+        split.save(cursor);
+        continue;
+      }
+      if (item.t === 'list-pages') {
+        const pageIds = (Array.isArray(summary.pages) ? summary.pages : []).map(page => page && page.id).filter(id => typeof id === 'string');
+        const batches = figmaLookupBatches(pageIds, pagesFixed).map(ids => ({ t: 'pages', ids, d: 0 }));
+        cursor.queue.splice(0, 1, ...batches);
+      } else if (item.t === 'pages' || item.t === 'nodes') {
+        if (Array.isArray(summary.absentIds) && summary.absentIds.length > 0) throw restart(null);
+        if (item.t === 'nodes') nodesAnswered = true;
+        merge(summary);
+        cursor.queue.shift();
+      } else {
+        if (!summary.found) {
+          // The page itself: not found is today's answer for a page link.
+          if (item.page && target.scopeMode === 'current-page') {
+            split.save(null);
+            return this._splitPageNotFound(target);
+          }
+          throw restart(null);
+        }
+        if (item.page && target.scopeMode === 'current-page' && summary.type !== 'CANVAS') {
+          split.save(null);
+          return this._splitPageNotFound(target);
+        }
+        if (!summary.ownFieldsPresent) {
+          throw figmaSplitError('incomplete', 'Figma did not return all of one frame\'s own fields.');
+        }
+        nodesAnswered = true;
+        if (item.page) cursor.pageName = typeof summary.name === 'string' ? summary.name : cursor.pageName;
+        merge(summary);
+        const children = figmaLookupBatches(Array.isArray(summary.childIds) ? summary.childIds : [], nodesFixed)
+          .map(ids => ({ t: 'nodes', ids, d: item.d }));
+        cursor.queue.splice(0, 1, ...children);
+      }
+      acc.parts += 1;
+      // Current Page: component references not defined on the page are
+      // looked up once every part is read (§5.3).
+      if (cursor.queue.length === 0 && target.scopeMode === 'current-page' &&
+          acc.missing.some(id => !definedSet.has(id) && !remoteSet.has(id))) {
+        cursor.queue.push({ t: 'lookups', ids: [], d: 0 });
+      }
+      split.save(cursor);
+    }
+    // Every part is read: the version must still be the one the pass began
+    // with.  A failed check is retried by the next pass, alone.
+    cursor.needsRecheck = true;
+    split.save(cursor);
+    if (cursor.token.source === 'depth1' && !split.take()) {
+      throw figmaSplitError('split-incomplete', 'Crate read part of this large Figma file and continues on the next scan.');
+    }
+    const live = await this._rereadFigmaChangeToken(fileKey, token, cursor.token.source, apiBudget, signal);
+    if (!figmaChangeTokensEqual(live, cursor.token)) throw restart(live);
+    split.save(null);
+    return this._splitPassSummary(cursor, target, null);
+  }
+
+  // The document summary of a finished pass (or one whose lookups failed).
+  _splitPassSummary(cursor, target, lookupFailure) {
+    const acc = cursor.acc;
+    const isCurrentPage = target.scopeMode === 'current-page';
+    const refNames = {};
+    for (const ref of acc.refs) {
+      Object.defineProperty(refNames, ref, {
+        value: acc.refNames && Object.prototype.hasOwnProperty.call(acc.refNames, ref) ? acc.refNames[ref] : ref,
+        writable: true, enumerable: true, configurable: true,
+      });
+    }
+    const nodeNames = {};
+    for (const id of acc.nodes) {
+      Object.defineProperty(nodeNames, id, {
+        value: acc.nodeNames && Object.prototype.hasOwnProperty.call(acc.nodeNames, id) ? acc.nodeNames[id] : id,
+        writable: true, enumerable: true, configurable: true,
+      });
+    }
+    return {
+      scope: {
+        scopeMode: target.scopeMode,
+        lockStatus: isCurrentPage ? 'locked' : 'entire-file',
+        lockedPageId: isCurrentPage ? cursor.pageId : null,
+        lockedPageName: isCurrentPage ? cursor.pageName : null,
+        warning: target.warning || null,
+        statusReason: null,
+      },
+      version: null,
+      imageRefs: acc.refs.slice(),
+      refNames,
+      imageNodeIds: acc.nodes.slice(),
+      nodeNames,
+      missingNodeIds: [],
+      remoteIds: acc.remote.slice(),
+      requestedNodeIsPage: !!(target.confirmNodeId && target.confirmNodeId === cursor.pageId),
+      nodeOnPage: target.confirmNodeId ? (acc.containsNode || target.confirmNodeId === cursor.pageId) : null,
+      readStrategy: 'split',
+      splitParts: acc.parts,
+      ...(lookupFailure ? { lookupFailure } : {}),
+    };
+  }
+
+  // A page link whose page is not there: today's not-found answer.
+  _splitPageNotFound(target) {
+    const scope = this._resolveScopeRoot(null, {
+      scopeMode: 'current-page',
+      requestedPageId: target.pageId,
+      requestedNodeId: null,
+      warning: target.warning || null,
+    });
+    delete scope.rootNode;
+    return { scope, version: null, imageRefs: [], refNames: {}, imageNodeIds: [], nodeNames: {}, missingNodeIds: [], remoteIds: [], readStrategy: 'split' };
+  }
+
+  // §5.3 lookups for a split Current Page pass, inside its request cap.
+  async _resolveSplitLookups(fileKey, token, cursor, target, apiBudget, options, nodesAnswered) {
+    const defined = new Set(cursor.acc.defined);
+    const remote = new Set(cursor.acc.remote);
+    const pageSummary = {
+      scope: { scopeMode: 'current-page', lockStatus: 'locked', lockedPageId: cursor.pageId, lockedPageName: cursor.pageName },
+      imageRefs: cursor.acc.refs.slice(),
+      refNames: { ...(cursor.acc.refNames || {}) },
+      missingNodeIds: cursor.acc.missing.filter(id => !defined.has(id) && !remote.has(id)),
+      remoteIds: cursor.acc.remote.slice(),
+    };
+    return this._resolveComponentLookups(fileKey, token, pageSummary, { warning: target.warning || null }, apiBudget, {
+      ...options,
+      splitMode: true,
+      takeRequest: () => options.split.take(),
+      nodesAnswered,
+    });
+  }
+
+  /**
+   * The change token again, from the SAME source the scan used (§5.1).
+   * @private
+   */
+  async _rereadFigmaChangeToken(fileKey, token, source, apiBudget, signal = null) {
+    const requestOptions = signal ? { signal } : {};
+    if (source === 'meta') {
+      const data = await this._fetchAPI(`/files/${fileKey}/meta`, token, apiBudget, requestOptions);
+      const file = data && typeof data.file === 'object' && data.file ? data.file : {};
+      return normalizeFigmaChangeToken({ source: 'meta', version: file.version, touchedAt: file.last_touched_at });
+    }
+    const data = await this._fetchAPI(`/files/${fileKey}?depth=1`, token, apiBudget, requestOptions);
+    return normalizeFigmaChangeToken({ source: 'depth1', version: data && data.version, touchedAt: data && data.lastModified });
   }
 
   /**
@@ -2353,9 +2982,9 @@ class FigmaParser extends BaseParser {
           url: `${FIGMA_API_BASE}${endpoint}`,
           headers: { 'X-Figma-Token': token },
           signal: signal || undefined,
-          firstByteTimeoutMs: FIGMA_STREAM_LIMITS.firstByteTimeoutMs,
-          stallTimeoutMs: FIGMA_STREAM_LIMITS.stallTimeoutMs,
-          maxDecodedBytes: FIGMA_STREAM_LIMITS.maxDecodedBytes,
+          firstByteTimeoutMs: (this.streamLimits || FIGMA_STREAM_LIMITS).firstByteTimeoutMs,
+          stallTimeoutMs: (this.streamLimits || FIGMA_STREAM_LIMITS).stallTimeoutMs,
+          maxDecodedBytes: (this.streamLimits || FIGMA_STREAM_LIMITS).maxDecodedBytes,
           deadlineAt,
           errorBodyBytes: FIGMA_ERROR_BODY_BYTES,
           onChunk: (chunk) => {
@@ -2426,22 +3055,31 @@ class FigmaParser extends BaseParser {
       });
     }
 
+    // PR-6: what this read knows about splitting (from main), and what it
+    // learned (back to main, which keeps and stores it).
+    const split = createFigmaSplitContext(options && options.splitInput, { changeToken: options && options.changeToken });
+    const withSplitState = (result) => {
+      if (split) {
+        Object.defineProperty(result, 'splitState', { value: split.output(), enumerable: true, configurable: true, writable: true });
+      }
+      return result;
+    };
     try {
       // Stream the file through the reader; only its summary comes back.
       // Current Page reads only its page (PR-3b-3), with component lookups.
       const signal = options && options.signal ? options.signal : null;
       const onProgress = options && typeof options.onProgress === 'function' ? options.onProgress : null;
-      const documentSummary = await this._readScopedDocumentSummary(fileKey, token, scopeEntry, apiBudget, { signal, onProgress });
+      const documentSummary = await this._readScopedDocumentSummary(fileKey, token, scopeEntry, apiBudget, { signal, onProgress, split });
       const result = await this._extractAssetsFromSummary(fileKey, documentSummary, apiBudget, token, signal);
       // The summary goes back to the caller (main keeps it for reuse); it is
       // never part of a scan result.
       if (result.scope && result.scope.fileFetchStatus === 'success' && !documentSummary.lookupFailure) {
         Object.defineProperty(result, 'documentSummary', { value: documentSummary, enumerable: true, configurable: true, writable: true });
       }
-      return result;
+      return withSplitState(result);
     } catch (e) {
       console.error('[crate][figma] extractAssetsFromFileKey error:', redactFigmaParserText(e.message));
-      return this._figmaFileReadFailureResult(scopeEntry, e);
+      return withSplitState(this._figmaFileReadFailureResult(scopeEntry, e));
     }
   }
 
@@ -2850,8 +3488,9 @@ class FigmaParser extends BaseParser {
   // for (an abort, or a bounded wait that ran out) is a failed read: the
   // file stays INCOMPLETE.
   async _readTrackedFileForScan(fileKey, scopeEntry, apiBudget, token, options = {}, changeToken = null) {
+    const splitInput = scopeEntry && scopeEntry.split && typeof scopeEntry.split === 'object' ? scopeEntry.split : null;
     if (typeof options.readFile !== 'function') {
-      return this.extractAssetsFromFileKey(fileKey, scopeEntry, apiBudget, { token, signal: options.signal || null });
+      return this.extractAssetsFromFileKey(fileKey, scopeEntry, apiBudget, { token, signal: options.signal || null, splitInput, changeToken });
     }
     const endpoint = `/files/${fileKey}`;
     const run = async (signal, onProgress = null) => {
@@ -2859,7 +3498,7 @@ class FigmaParser extends BaseParser {
         FIGMA_NETWORK_LIMITS.apiOperationBytes,
         FIGMA_NETWORK_LIMITS.apiOperationTimeoutMs
       );
-      const extractResult = await this.extractAssetsFromFileKey(fileKey, scopeEntry, readBudget, { token, signal, onProgress });
+      const extractResult = await this.extractAssetsFromFileKey(fileKey, scopeEntry, readBudget, { token, signal, onProgress, splitInput, changeToken });
       return { extractResult, rateLimit: figmaReadRateLimitFacts(readBudget) };
     };
     let outcome;
@@ -3111,6 +3750,13 @@ class FigmaParser extends BaseParser {
           ? await this._extractAssetsFromKeptSummary(file.key, scopeEntry, reuseSummary, token, options.signal || null, apiBudget)
           : await this._readTrackedFileForScan(file.key, scopeEntry, apiBudget, token, options, normalizeFigmaChangeToken(file.changeToken));
         const readDurationMs = Math.max(0, Date.now() - readStartedAt);
+        // PR-6: the split state goes back to main (to keep and store), never
+        // into the scope entries.
+        if (extractResult.splitState) {
+          if (!result.splitStates) result.splitStates = {};
+          result.splitStates[file.key] = extractResult.splitState;
+          delete extractResult.splitState;
+        }
         if (extractResult.errors && extractResult.errors.length > 0) { result.errors.push(...redactFigmaParserIssues(extractResult.errors)); }
         if (extractResult.warnings && extractResult.warnings.length > 0) { result.warnings.push(...redactFigmaParserIssues(extractResult.warnings)); }
         if (extractResult.scope) {
@@ -3202,4 +3848,13 @@ class FigmaParser extends BaseParser {
   }
 }
 
-module.exports = { FigmaParser, parseFigmaRetryAfterMs, configureFigmaStreamReaderLauncher };
+module.exports = {
+  FigmaParser,
+  parseFigmaRetryAfterMs,
+  configureFigmaStreamReaderLauncher,
+  normalizeFigmaSplitCursor,
+  figmaSplitCursorForStorage,
+  FIGMA_SPLIT_DEFAULT_SHARD_CAP,
+  FIGMA_SPLIT_LOW_SEAT_SHARD_CAP,
+  FIGMA_SPLIT_HINT_REPROBE_MS,
+};

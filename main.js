@@ -3408,6 +3408,11 @@ function normalizeFigmaScanStateRow(row) {
     refusedAt: safeInt(row.refusedAt),
     restartCount: safeInt(row.restartCount) || 0,
     splitMode: typeof row.splitMode === 'string' && /^[a-z-]{1,24}$/.test(row.splitMode) ? row.splitMode : null,
+    // PR-6: when the hint was set, how many whole reads were refused in a
+    // row, and the cursor of a split pass (ids only, never names or URLs).
+    splitModeSetAt: safeInt(row.splitModeSetAt),
+    splitRefusals: Math.min(safeInt(row.splitRefusals) || 0, 10),
+    splitCursor: FigmaParser.splitCursorForStorage(row.splitCursor),
     manifest: normalizeFigmaScanManifest(row.manifest),
     updatedAt: safeInt(row.updatedAt) || 0,
   };
@@ -3441,7 +3446,11 @@ function readFigmaScanStateRow(projectId, primaryKey, scopeKey) {
 
 function figmaReadPaceMs(row) {
   const duration = row && Number.isSafeInteger(row.lastReadDurationMs) ? row.lastReadDurationMs : 0;
-  return Math.min(FIGMA_SCAN_STATE_MAX_PACE_MS, Math.max(FIGMA_SCAN_STATE_MIN_PACE_MS, duration * 5));
+  const pace = Math.min(FIGMA_SCAN_STATE_MAX_PACE_MS, Math.max(FIGMA_SCAN_STATE_MIN_PACE_MS, duration * 5));
+  // PR-6: a split pass the file kept changing under backs off further with
+  // each restart (at most two).
+  const restarts = row && Number.isSafeInteger(row.restartCount) ? Math.min(Math.max(row.restartCount, 0), 2) : 0;
+  return pace * (1 + restarts);
 }
 
 function getFigmaRequestState() {
@@ -3658,6 +3667,7 @@ function recordFigmaScanStateAfterRead({
   ingestionComplete,
   manifests = null,
   readSequence = null,
+  splitStates = null,
   now = Date.now(),
 }) {
   const byPrimaryKey = new Map();
@@ -3714,6 +3724,9 @@ function recordFigmaScanStateAfterRead({
       manifest: documentComplete && manifests && typeof manifests === 'object'
         ? { items: Array.isArray(manifests[entry.fileKey]) ? manifests[entry.fileKey] : [] }
         : null,
+      // PR-6: the split hint and the cursor this read left (kept as stored
+      // when the read reported none).
+      ...figmaSplitRowFields(splitStates && typeof splitStates === 'object' ? splitStates[entry.fileKey] : null),
       updatedAt: Math.max(now, (existing && existing.updatedAt ? existing.updatedAt + 1 : 0)),
     });
     if (!row) continue;
@@ -3728,6 +3741,20 @@ function recordFigmaScanStateAfterRead({
     }
   }
   return written;
+}
+
+// The row fields of a split state a read reported (PR-6), or none.
+function figmaSplitRowFields(splitState) {
+  if (!splitState || typeof splitState !== 'object') return {};
+  const { FigmaParser } = require('./parsers/figma');
+  const cursor = FigmaParser.splitCursorForStorage(splitState.cursor);
+  return {
+    splitMode: splitState.splitMode === 'split' ? 'split' : null,
+    splitModeSetAt: splitState.splitMode === 'split' && Number.isSafeInteger(splitState.splitModeSetAt) ? splitState.splitModeSetAt : null,
+    splitRefusals: Number.isSafeInteger(splitState.splitRefusals) ? splitState.splitRefusals : 0,
+    splitCursor: cursor,
+    restartCount: cursor ? cursor.restarts : 0,
+  };
 }
 
 // Removing a figma-auto file means that file's assets are no longer complete.
@@ -13601,8 +13628,9 @@ const SAFE_FIGMA_ASSET_FORMATS = new Set([
 // long read never starves the local watchers or the package drain.  One
 // read runs per (project, tracked file, scope, candidate key); a second
 // caller joins it.  Each caller is an owner, and a read stops (socket and
-// reader) when its last owner leaves before it ends.  Reads are never kept
-// after they end; only a commit waiting for its turn is kept.
+// reader) when its last owner leaves before it ends.  A read a package scan
+// stopped waiting for is kept running by a keeper owner (3b-3), and what a
+// read learned is kept in memory (its summary, its split progress).
 const FIGMA_PREPACKAGE_READ_WAIT_MS = 120_000;
 const figmaReadRegistry = new Map(); // key -> { key, projectId, controller, owners, promise }
 const figmaReadOwners = new Map(); // projectId -> Set<owner>
@@ -13616,6 +13644,9 @@ function figmaReadLaneError(reason) {
 
 // kind 'session': a poll, the initial scan, a link-change rescan or Scan Now
 // (stopped with the project's polling).  kind 'pre-package': a package scan.
+// kind 'keeper': holds a read a package scan stopped waiting for; stopped
+// with the project's polling too (PR-6, #374 Fable M2).
+const FIGMA_READ_OWNER_KINDS = new Set(['session', 'pre-package', 'keeper']);
 function openFigmaReadOwner(projectId, kind = 'session') {
   const controller = new AbortController();
   let rejectAborted;
@@ -13624,7 +13655,7 @@ function openFigmaReadOwner(projectId, kind = 'session') {
   const owner = {
     id: ++figmaReadOwnerSequence,
     projectId,
-    kind: kind === 'pre-package' ? 'pre-package' : 'session',
+    kind: FIGMA_READ_OWNER_KINDS.has(kind) ? kind : 'session',
     closed: false,
     signal: controller.signal,
     aborted,
@@ -13724,7 +13755,7 @@ async function joinFigmaRead(owner, {
           // (held by a keeper owner until it ends), so its result is kept
           // for the next package.
           if (keepOnTimeout && figmaReadRegistry.get(entry.key) === entry) {
-            const keeper = openFigmaReadOwner(entry.projectId, 'pre-package');
+            const keeper = openFigmaReadOwner(entry.projectId, 'keeper');
             entry.owners.add(keeper);
             keeper.reads.add(entry);
             entry.promise.then(() => closeFigmaReadOwner(keeper), () => closeFigmaReadOwner(keeper));
@@ -13755,15 +13786,28 @@ function createFigmaLaneReadFile(owner, options = {}) {
       changeToken: figmaChangeTokenKey(changeToken),
     };
     const fence = { scopeRevision: getFigmaScopeRevision(owner.projectId), connectionGeneration: figmaConnectionGeneration };
-    const keptRun = (signal, onProgress) => Promise.resolve(run(signal, onProgress)).then((outcome) => {
-      const extractResult = outcome && outcome.extractResult;
-      if (extractResult && extractResult.documentSummary) {
-        rememberFigmaDocumentSummary(owner.projectId, identity, normalizeFigmaChangeTokenForState(changeToken), fence,
-          extractResult.documentSummary);
-        delete extractResult.documentSummary;
-      }
-      return outcome;
-    });
+    const keptRun = (signal, onProgress) => {
+      // Reads are ordered by when they start (#374 Neon L3): a slower, older
+      // read never replaces what a newer one kept.
+      const startedSeq = ++figmaKeptReadSequence;
+      return Promise.resolve(run(signal, onProgress)).then((outcome) => {
+        const extractResult = outcome && outcome.extractResult;
+        if (extractResult && extractResult.documentSummary) {
+          // Nothing is kept from a read that was stopped (#374 Fable L3).
+          if (!(signal && signal.aborted)) {
+            rememberFigmaDocumentSummary(owner.projectId, identity, normalizeFigmaChangeTokenForState(changeToken), fence,
+              extractResult.documentSummary, startedSeq);
+          }
+          delete extractResult.documentSummary;
+        }
+        // PR-6: a split read's progress (and hint) is kept in memory for the
+        // next read of this file; a poll also stores it with its row.
+        if (extractResult && extractResult.splitState) {
+          rememberFigmaSplitState(owner.projectId, identity, fence, extractResult.splitState, startedSeq);
+        }
+        return outcome;
+      });
+    };
     return joinFigmaRead(owner, identity, keptRun, options);
   };
 }
@@ -13773,16 +13817,22 @@ function createFigmaLaneReadFile(owner, options = {}) {
 // project, tracked file, scope, candidate key and Figma connection.  A
 // package scan reuses it only when Figma's live version still equals it.
 const figmaDocumentSummaries = new Map(); // JSON [projectId, primaryKey, scopeKey] -> record
+const figmaSplitStates = new Map(); // PR-6: JSON [projectId, primaryKey, scopeKey] -> split record
+let figmaKeptReadSequence = 0; // reads that keep state, in the order they start
 
 function figmaChangeTokenKey(changeToken) {
   const token = normalizeFigmaChangeTokenForState(changeToken);
   return token ? JSON.stringify([token.source, token.version, token.touchedAt]) : null;
 }
 
-function rememberFigmaDocumentSummary(projectId, identity, changeToken, fence, summary) {
+function rememberFigmaDocumentSummary(projectId, identity, changeToken, fence, summary, startedSeq = 0) {
   if (!changeToken || !summary || !summary.scope) return;
   if (getFigmaScopeRevision(projectId) !== fence.scopeRevision || figmaConnectionGeneration !== fence.connectionGeneration) return;
-  figmaDocumentSummaries.set(JSON.stringify([projectId, identity.primaryKey, identity.scopeKey]), {
+  const key = JSON.stringify([projectId, identity.primaryKey, identity.scopeKey]);
+  const existing = figmaDocumentSummaries.get(key);
+  if (existing && Number.isSafeInteger(existing.startedSeq) && existing.startedSeq > startedSeq) return;
+  figmaDocumentSummaries.set(key, {
+    startedSeq,
     fileKey: identity.fileKey,
     changeToken,
     scopeRevision: fence.scopeRevision,
@@ -13802,13 +13852,51 @@ function getReusableFigmaDocumentSummary(projectId, { primaryKey, scopeKey, file
 }
 
 function forgetFigmaDocumentSummaries(projectId = null) {
-  if (projectId === null) {
-    figmaDocumentSummaries.clear();
-    return;
+  for (const map of [figmaDocumentSummaries, figmaSplitStates]) {
+    if (projectId === null) {
+      map.clear();
+      continue;
+    }
+    for (const key of [...map.keys()]) {
+      if (JSON.parse(key)[0] === projectId) map.delete(key);
+    }
   }
-  for (const key of [...figmaDocumentSummaries.keys()]) {
-    if (JSON.parse(key)[0] === projectId) figmaDocumentSummaries.delete(key);
-  }
+}
+
+// --- Split progress (PR-6) ---
+// The latest split state of a (project, tracked file, scope): the hint, the
+// refusal count and the cursor (with layer names, in memory only).  Fenced
+// like the kept summaries; the row on disk holds the same without names.
+
+function rememberFigmaSplitState(projectId, identity, fence, splitState, startedSeq = 0) {
+  if (!splitState || typeof splitState !== 'object') return;
+  if (getFigmaScopeRevision(projectId) !== fence.scopeRevision || figmaConnectionGeneration !== fence.connectionGeneration) return;
+  const key = JSON.stringify([projectId, identity.primaryKey, identity.scopeKey]);
+  const existing = figmaSplitStates.get(key);
+  if (existing && existing.startedSeq > startedSeq) return;
+  figmaSplitStates.set(key, {
+    startedSeq,
+    scopeRevision: fence.scopeRevision,
+    connectionGeneration: fence.connectionGeneration,
+    state: normalizeFigmaSplitStateForMemory(splitState),
+  });
+}
+
+function getRememberedFigmaSplitState(projectId, primaryKey, scopeKey) {
+  const record = figmaSplitStates.get(JSON.stringify([projectId, primaryKey, scopeKey]));
+  if (!record || record.scopeRevision !== getFigmaScopeRevision(projectId) ||
+      record.connectionGeneration !== figmaConnectionGeneration) return null;
+  return record.state;
+}
+
+function normalizeFigmaSplitStateForMemory(splitState) {
+  const { FigmaParser } = require('./parsers/figma');
+  return {
+    hint: splitState.splitMode === 'split' ? 'split' : null,
+    hintSetAt: Number.isSafeInteger(splitState.splitModeSetAt) && splitState.splitModeSetAt >= 0 ? splitState.splitModeSetAt : null,
+    refusals: Number.isSafeInteger(splitState.splitRefusals) && splitState.splitRefusals >= 0 ? Math.min(splitState.splitRefusals, 10) : 0,
+    cursor: FigmaParser.normalizeSplitCursor(splitState.cursor, { withNames: true }),
+  };
 }
 
 // --- Figma commits (PR-3b-2) ---
@@ -15801,12 +15889,29 @@ function relabelFigmaAutoRows(projectId, labels, isCurrent = () => true) {
 
 // The page a Current Page tracked file was last locked to, from its stored
 // scan state (any version): the page a page-scoped read starts with.
+// PR-6: also what the read needs to split: the hint, the refusal count, the
+// cursor (memory first, else the row) and its request cap (4 for a low seat).
 function withFigmaKnownPages(projectId, scanTrackedFiles) {
+  const caps = require('./parsers/figma').FigmaParser.SPLIT_SHARD_CAPS;
+  const shardCap = getFigmaRequestState().rateLimitType === 'low' ? caps.lowSeat : caps.default;
   return (Array.isArray(scanTrackedFiles) ? scanTrackedFiles : []).map((entry) => {
-    if (!entry || entry.scopeMode === FIGMA_SCOPE_ENTIRE_FILE) return entry;
+    if (!entry) return entry;
     const primaryKey = typeof entry.primaryKey === 'string' && entry.primaryKey ? entry.primaryKey : entry.key;
-    const row = primaryKey ? readFigmaScanStateRow(projectId, primaryKey, getFigmaScopeKey(entry)) : null;
-    return row && row.lockedPageId ? { ...entry, knownPageId: row.lockedPageId } : entry;
+    const scopeKey = getFigmaScopeKey(entry);
+    const row = primaryKey ? readFigmaScanStateRow(projectId, primaryKey, scopeKey) : null;
+    const remembered = primaryKey ? getRememberedFigmaSplitState(projectId, primaryKey, scopeKey) : null;
+    const split = remembered
+      ? { ...remembered, shardCap }
+      : {
+        hint: row && row.splitMode === 'split' ? 'split' : null,
+        hintSetAt: row ? row.splitModeSetAt : null,
+        refusals: row ? row.splitRefusals : 0,
+        cursor: row ? row.splitCursor : null,
+        shardCap,
+      };
+    const withSplit = { ...entry, split };
+    if (entry.scopeMode === FIGMA_SCOPE_ENTIRE_FILE) return withSplit;
+    return row && row.lockedPageId ? { ...withSplit, knownPageId: row.lockedPageId } : withSplit;
   });
 }
 
@@ -16511,6 +16616,8 @@ async function readFigmaScanOutcome({
         errors: scanResult.errors,
         warnings: scanResult.warnings,
         scopeEntries: scanResult.scopeEntries,
+        // PR-6: stored with the row at the tail (memory already has them).
+        splitStates: scanResult.splitStates && typeof scanResult.splitStates === 'object' ? scanResult.splitStates : null,
       },
       assetsFound,
       decisions: readDecider.decisions,
@@ -16740,6 +16847,7 @@ function commitFigmaImportJob(projectId, outcome, isCurrent) {
     ingestionComplete: ingestionComplete && !isRateLimited,
     manifests: outcome.manifests || null,
     readSequence: outcome.readSequence,
+    splitStates: scanResult.splitStates || null,
   });
   if (outcome.canEstablishFigmaBaseline && ingestionComplete) {
     completeFigmaAssetBaselineScan(projectId, scanStartedAt, isCurrent, outcome.baselinePendingAt);
@@ -16918,8 +17026,10 @@ async function startFigmaPolling(projectId, activationToken = null) {
  */
 function stopFigmaPolling(projectId) {
   figmaRescanAfterLinkChange.delete(projectId);
-  // This project's session reads stop; a package scan's read does not.
-  closeFigmaReadOwners(projectId, ['session']);
+  // This project's session reads stop, and so does a read kept running after
+  // a package scan stopped waiting for it (#374 Fable M2).  A package scan's
+  // own read does not.
+  closeFigmaReadOwners(projectId, ['session', 'keeper']);
   const intervalId = figmaPollers.get(projectId);
   if (intervalId) {
     clearInterval(intervalId);
@@ -26457,6 +26567,8 @@ end if`;
           figmaIngestionComplete
         ) {
           figmaPackageTransferBlocks.delete(projectId);
+          // A later scan that succeeded replaces any "still reading" figure (#374 nit).
+          figmaStillReadingProgress.delete(projectId);
           const clearedRateLimit = clearFigmaRateLimitState(projectId);
           if (clearedRateLimit) sendToRenderer('project:updated', { projectId });
         } else if (figmaStillReadingBytes !== null) {
