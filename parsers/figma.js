@@ -134,6 +134,11 @@ function isFigmaScopedRequestRejected(error) {
     (error._crateFigmaApiStatus === 400 && error._crateFigmaApiFailureReason === 'status-400');
 }
 
+// A 429 or a 401 during a URL refresh (PR-4 fix round 1, Neon M3).
+function isFigmaRefreshRejection(error) {
+  return !!(error && error._crateFigmaParserSafe && (error._crateFigmaApiStatus === 429 || error._crateFigmaApiStatus === 401));
+}
+
 function isFigmaRefusal(error) {
   const reason = error && error._crateFigmaApiFailureReason;
   return reason === 'too-large' || reason === 'response-too-large';
@@ -2808,14 +2813,19 @@ class FigmaParser extends BaseParser {
           const data = await this._fetchAPI(`/files/${fileKey}/images`, token, budget, requestOptions);
           const map = (data && data.meta && data.meta.images) || (data && data.images) || {};
           for (const ref of wanted.refs) if (typeof map[ref] === 'string' && map[ref]) fresh.refs[ref] = map[ref];
-        } catch (_) {}
+        } catch (error) {
+          // PR-4 fix round 1 (Neon M3): a 429 or a rejected token is the
+          // caller's to handle (rate-limit or auth path), never swallowed.
+          if (isFigmaRefreshRejection(error)) throw error;
+        }
       }
       for (const batch of this._chunkArray([...wanted.nodes], 500)) {
         try {
           const data = await this._fetchAPI(`/images/${fileKey}?ids=${batch.join(',')}&format=png&scale=2`, token, budget, requestOptions);
           const images = (data && data.images) || {};
           for (const id of batch) if (typeof images[id] === 'string' && images[id]) fresh.nodes[id] = images[id];
-        } catch (_) {
+        } catch (error) {
+          if (isFigmaRefreshRejection(error)) throw error;
           break;
         }
       }
@@ -3099,6 +3109,16 @@ class FigmaParser extends BaseParser {
             changeToken: normalizeFigmaChangeToken(file.changeToken),
             readDecision: typeof decision.reason === 'string' ? decision.reason : 'skipped'
           });
+          // PR-4 fix round 1 (Fable F2, Neon M2): a stored answer that
+          // resolves the tracked file (a complete reuse) ends its candidate
+          // keys exactly as a read does: a fallback key is never read.
+          if (
+            candidatePrimaryKey &&
+            stored.fileFetchStatus === 'success' &&
+            (stored.scopeMode !== 'current-page' || stored.lockStatus === 'locked')
+          ) {
+            resolvedPrimaryKeys.add(candidatePrimaryKey);
+          }
           continue;
         }
         const readStartedAt = Date.now();

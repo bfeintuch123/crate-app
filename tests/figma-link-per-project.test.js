@@ -5922,7 +5922,7 @@ test('a low-seat timer deferral never replaces a held Scan Now read: its asset l
   }
 });
 
-test('a timer result decided before a package scan\'s own pass does not land after it (Fable L1, by the read order)', async () => {
+test('a timer result decided before a package scan\'s own pass lands its note, never its stored lock (Fable L1; fix round 1)', async () => {
   const project = await createConnectedFigmaProject('Figma Stale Order');
   const poller = await waitForFigmaPollTimer();
   const apiRequests = [];
@@ -5954,8 +5954,12 @@ test('a timer result decided before a package scan\'s own pass does not land aft
     const after = await projectById(project.id);
     assert.equal(figmaAutoCount(after), 2, 'the package scan imported the new asset');
     const tracked = after.figmaSession.trackedFiles[0];
-    assert.equal(tracked.readDeferredReason || null, null, 'the older timer deferral did not land');
-    assert.equal(tracked.assetFetchStatus, 'success');
+    // Fix round 1 (Neon B1, Fable F1): read order never drops a seat note.
+    // The low-seat timer's note lands (the package scan wrote no row, so the
+    // next timer poll would say the same), but not its stored lock.
+    assert.equal(tracked.readDeferredReason, 'low-seat', 'the timer\'s note lands');
+    assert.equal(tracked.lockStatus, 'locked');
+    assert.equal(tracked.lockedPageId, '1:1', 'the lock the package scan wrote stays');
   } finally {
     releaseMeta();
     releaseImages();
@@ -5983,8 +5987,9 @@ test('a package scan reuses a completed read of the same version: no document re
   assert.deepEqual(apiRequests, ['/v1/files/FIG22/meta'],
     'only the live version check: no document, no image map, no download');
 
-  // With one asset's cache file gone, 3b-3's reuse runs: the image map and
-  // the download again, but still no document read.
+  // With one asset's cache file gone, 3b-3's reuse runs: the image map
+  // again, but still no document read.  (The row is still in the project,
+  // so its download is skipped as before PR-4: Neon L1, pre-existing.)
   const imported = (await projectById(project.id)).files.find(file => file.source === 'figma-auto');
   fs.rmSync(imported.path, { force: true });
   apiRequests.length = 0;
@@ -6108,7 +6113,7 @@ function bulkAsset(index) {
   };
 }
 
-test('10,000 assets import in batches, resume after a forced interruption with zero re-downloads, within the stall bound', { timeout: 900000 }, async () => {
+test('10,000 assets import in batches, resume after a forced interruption with zero re-downloads; each write\'s row work stays in its budget (the per-write floor is measured, not bounded)', { timeout: 900000 }, async () => {
   const COUNT = Number(process.env.CRATE_FIGMA_BULK_COUNT || 10000);
   recordFakeStoreHistory = false;
   const fetchCounts = new Map();
@@ -6344,4 +6349,268 @@ test('a cached image is reused only when verified and non-empty; a rendered node
   assert.equal(fs.readFileSync(path.join(projectCacheDir('figma-assets', third.id), nodeName), 'utf8'),
     'bytes https://cdn.figma.example/render-node.png');
   assert.equal(figmaAutoCount(await projectById(third.id)), 3);
+});
+
+// ---------- PR-4 fix round 1: the reviewers' probes ----------
+
+// Neon B1 / Fable F1: after a package scan, a poll that reads nothing (or
+// is refused) still lands.  Read order guards a stale result's document
+// state only.
+for (const withPackageScan of [false, true]) {
+  const label = withPackageScan ? 'after a package scan' : 'control';
+
+  test(`fix round 1 (Fable A, ${label}): an unchanged poll sends scan-complete, and a changed file shows as waiting`, async () => {
+    const apiRequests = [];
+    const state = { version: '7', images: ['img-a'], metaGate: null, imagesGate: null };
+    useRealFigmaAutoTrackScan = true;
+    fetchHandler = lowSeatFigmaFetch(apiRequests, state);
+    const project = await createConnectedFigmaProject(`Fix1 A ${label}`);
+    await waitForFigmaPollTimer();
+    assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+    await waitForProject(project.id, item => figmaAutoCount(item) === 1, 'the first read imports its asset');
+    if (withPackageScan) assert.equal((await callIpc('projects:pre-package-scan', project.id)).error, undefined);
+
+    const before = rendererMessages.length;
+    await fireFigmaPollTimerAndSettle(apiRequests);
+    await new Promise(resolve => originalSetTimeout(resolve, 150));
+    const unchangedLanded = rendererMessages.slice(before).some(message => message.channel === 'figma:scan-complete');
+
+    state.version = '8';
+    await fireFigmaPollTimerAndSettle(apiRequests);
+    await new Promise(resolve => originalSetTimeout(resolve, 150));
+    const fresh = await projectById(project.id);
+    const workspace = await callIpc('projects:get-asset-workspace', project.id);
+    assert.deepEqual({
+      unchangedLanded,
+      deferred: fresh.figmaSession.trackedFiles[0].readDeferredReason || null,
+      status: workspace.trackedFigmaFiles[0].figmaScanStatus,
+    }, { unchangedLanded: true, deferred: 'paced', status: 'waiting' });
+  });
+
+  test(`fix round 1 (Fable B, ${label}): a low-seat timer poll tells the user to use Scan Now for a changed file`, async () => {
+    const apiRequests = [];
+    const state = { version: '7', images: ['img-a'], metaGate: null, imagesGate: null };
+    useRealFigmaAutoTrackScan = true;
+    fetchHandler = lowSeatFigmaFetch(apiRequests, state);
+    try {
+      const project = await createConnectedFigmaProject(`Fix1 B ${label}`);
+      await waitForFigmaPollTimer();
+      assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+      await waitForProject(project.id, item => figmaAutoCount(item) === 1, 'the first read imports its asset');
+      if (withPackageScan) assert.equal((await callIpc('projects:pre-package-scan', project.id)).error, undefined);
+      fakeStoreInstance.set('figmaRequestState', { rateLimitType: 'low', noMetaAt: null, noMetaCheckedAt: null });
+      state.version = '8';
+      state.images = ['img-a', 'img-b'];
+      await fireFigmaPollTimerAndSettle(apiRequests);
+      await new Promise(resolve => originalSetTimeout(resolve, 150));
+      const tracked = (await projectById(project.id)).figmaSession.trackedFiles[0];
+      assert.equal(tracked.readDeferredReason, 'low-seat');
+      assert.match(String(tracked.warning || ''), /Scan Now/);
+    } finally {
+      fakeStoreInstance.delete('figmaRequestState');
+    }
+  });
+
+  test(`fix round 1 (Fable C, ${label}): a token rejected on a timer poll is reported to the renderer`, async () => {
+    const apiRequests = [];
+    const state = { version: '7', images: ['img-a'], metaGate: null, imagesGate: null };
+    useRealFigmaAutoTrackScan = true;
+    fetchHandler = lowSeatFigmaFetch(apiRequests, state);
+    const project = await createConnectedFigmaProject(`Fix1 C ${label}`);
+    const poller = await waitForFigmaPollTimer();
+    assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+    await waitForProject(project.id, item => figmaAutoCount(item) === 1, 'the first read imports its asset');
+    if (withPackageScan) assert.equal((await callIpc('projects:pre-package-scan', project.id)).error, undefined);
+    fetchHandler = recordingFetch(apiRequests, async () => figmaApiResponse(401, {}));
+    rendererMessages.length = 0;
+    poller.fn(...poller.args);
+    await new Promise(resolve => originalSetTimeout(resolve, 400));
+    assert.deepEqual({
+      authErrorSent: rendererMessages.some(message => message.channel === 'figma:auth-error'),
+      pollingStopped: [...activeIntervalCallbacks.values()].filter(entry => entry.delay === 60000).length === 0,
+    }, { authErrorSent: true, pollingStopped: true });
+  });
+
+  test(`fix round 1 (Neon P1C, ${label}): a rate-limited timer poll still records its backoff and tells the renderer`, async () => {
+    const apiRequests = [];
+    const state = { version: '7', images: ['img-a'], metaGate: null, imagesGate: null };
+    useRealFigmaAutoTrackScan = true;
+    fetchHandler = lowSeatFigmaFetch(apiRequests, state);
+    const project = await createConnectedFigmaProject(`Fix1 429 ${label}`);
+    const poller = await waitForFigmaPollTimer();
+    assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+    await waitForProject(project.id, item => figmaAutoCount(item) === 1, 'the first read imports its asset');
+    if (withPackageScan) assert.equal((await callIpc('projects:pre-package-scan', project.id)).error, undefined);
+    fetchHandler = recordingFetch(apiRequests, async () => figmaApiResponse(429, {}, { 'Retry-After': '120' }));
+    rendererMessages.length = 0;
+    poller.fn(...poller.args);
+    await new Promise(resolve => originalSetTimeout(resolve, 400));
+    const complete = rendererMessages.filter(message => message.channel === 'figma:scan-complete').pop();
+    assert.ok(complete, 'the rate-limited poll lands');
+    assert.equal(complete.data.rateLimited, true);
+    assert.ok(complete.data.retryAt > Date.now());
+  });
+
+  test(`fix round 1 (Neon P1D, ${label}): watching again after a pause, the first unchanged poll lands`, async () => {
+    const apiRequests = [];
+    const state = { version: '7', images: ['img-a'], metaGate: null, imagesGate: null };
+    useRealFigmaAutoTrackScan = true;
+    fetchHandler = lowSeatFigmaFetch(apiRequests, state);
+    const project = await createConnectedFigmaProject(`Fix1 Rewatch ${label}`);
+    await waitForFigmaPollTimer();
+    assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+    await waitForProject(project.id, item => figmaAutoCount(item) === 1, 'the first read imports its asset');
+    if (withPackageScan) assert.equal((await callIpc('projects:pre-package-scan', project.id)).error, undefined);
+    await callIpc('projects:pause', project.id);
+    rendererMessages.length = 0;
+    await callIpc('projects:start-watching', project.id);
+    await waitForRendererMessage('figma:scan-complete', message => message.data && message.data.projectId === project.id, 3000);
+  });
+}
+
+async function waitForRendererMessage(channel, predicate = () => true, timeoutMs = 3000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (rendererMessages.some(message => message.channel === channel && predicate(message))) return;
+    await new Promise(resolve => originalSetTimeout(resolve, 10));
+  }
+  assert.fail(`${channel} was sent`);
+}
+
+// Fable F2 / Neon M2: with everything imported, a package scan neither reads
+// nor imports a link's fallback candidate key.
+function twoCandidateFetch(apiRequests, documents) {
+  return async (rawUrl) => {
+    const url = new URL(rawUrl);
+    if (url.hostname === 'cdn.figma.test') {
+      return { ok: true, status: 200, buffer: async () => Buffer.from(`bytes ${url.pathname}`), json: async () => ({}) };
+    }
+    apiRequests.push(`${url.pathname}${url.search}`);
+    for (const [key, ref] of Object.entries(documents)) {
+      if (!ref) {
+        if (url.pathname.startsWith(`/v1/files/${key}`)) return figmaApiResponse(404, {});
+        continue;
+      }
+      if (url.pathname === `/v1/files/${key}/meta`) {
+        return figmaApiResponse(200, { file: { name: `Doc ${key}`, version: '7', last_touched_at: '2026-12-01T10:00:00Z' } });
+      }
+      if (url.pathname === `/v1/files/${key}`) {
+        return figmaApiResponse(200, { version: '7', document: { id: '0:0', type: 'DOCUMENT', children: [{ id: '1:1', type: 'CANVAS', name: 'Page One',
+          children: [{ id: '2:1', type: 'RECTANGLE', name: `Photo ${ref}`, fills: [{ type: 'IMAGE', imageRef: ref }] }] }] } });
+      }
+      if (url.pathname === `/v1/files/${key}/images`) {
+        return figmaApiResponse(200, { meta: { images: { [ref]: `https://cdn.figma.test/${ref}.png` } } });
+      }
+    }
+    throw new Error(`Unexpected Figma API request: ${url.pathname}`);
+  };
+}
+
+for (const fallbackReadable of [true, false]) {
+  test(`fix round 1 (Fable D/E/F, fallback ${fallbackReadable ? 'readable' : '404'}): a package scan never reads or imports the fallback key`, async () => {
+    storedFigmaToken = 'test-token';
+    const apiRequests = [];
+    useRealFigmaAutoTrackScan = true;
+    fetchHandler = twoCandidateFetch(apiRequests, { CanonicalKey: 'img-canonical', PrototypeKey: fallbackReadable ? 'img-prototype' : null });
+    const project = await callIpc('projects:create', `Fix1 Fallback ${fallbackReadable}`, 'branding', 'entire-file',
+      'https://www.figma.com/proto/PrototypeKey/Preview?node-id=2-1&file-key=CanonicalKey');
+    assert.ok(project && project.id);
+    await new Promise(resolve => originalSetTimeout(resolve, 20));
+    await waitForFigmaPollTimer();
+    assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+    await waitForProject(project.id, item => figmaAutoCount(item) === 1, 'the primary key imports its asset');
+    apiRequests.length = 0;
+    const scan = await callIpc('projects:pre-package-scan', project.id);
+    assert.equal(scan.error, undefined);
+    await new Promise(resolve => originalSetTimeout(resolve, 100));
+    // (Discovery's version checks of both keys, as on base, are not reads.)
+    assert.equal(apiRequests.includes('/v1/files/PrototypeKey'), false, `no read of the fallback key: ${JSON.stringify(apiRequests)}`);
+    const after = await projectById(project.id);
+    assert.equal(figmaAutoCount(after), 1);
+    assert.deepEqual([...new Set(after.files.filter(file => file.source === 'figma-auto').map(file => file.figmaFileKey))], ['CanonicalKey']);
+    await callIpc('projects:set-existing-assets-decision', project.id, 'include');
+    const review = await callIpcRaw('projects:prepare-package-review', project.id);
+    assert.equal((review.files || []).length, 1, 'the review lists the resolved key\'s asset only');
+  });
+}
+
+// Fix round 1 (Neon M3): a package scan refreshes an expired CDN URL with
+// its own token and abort signal; a 429 there takes the rate-limit path and
+// a 401 the auth path, never swallowed.  A poll's refresh 401 too.
+function expiringUrlFetch(apiRequests, refreshAnswer) {
+  let imageMaps = 0;
+  return async (rawUrl, options = {}) => {
+    const url = new URL(rawUrl);
+    if (url.hostname === 'cdn.figma.test') {
+      apiRequests.push(url.pathname);
+      if (url.pathname === '/old-a.png') return figmaApiResponse(403, {});
+      return { ok: true, status: 200, buffer: async () => Buffer.from(`bytes ${url.pathname}`), json: async () => ({}) };
+    }
+    const endpoint = figmaTestEndpoint(url);
+    apiRequests.push(endpoint);
+    // Every API request must carry the scan's token.
+    const headers = options && options.headers ? options.headers : {};
+    const sent = typeof headers.get === 'function' ? headers.get('X-Figma-Token') : headers['X-Figma-Token'];
+    if (sent !== 'test-token') return figmaApiResponse(401, {});
+    if (endpoint === '/v1/files/FIG22/meta') {
+      return figmaApiResponse(200, { file: { name: 'Brand Cloud', version: '7', last_touched_at: '2026-12-01T10:00:00Z' } });
+    }
+    if (endpoint === '/v1/files/FIG22') {
+      return figmaApiResponse(200, { version: '7', document: { id: '0:0', type: 'DOCUMENT', children: [{ id: '1:1', type: 'CANVAS', name: 'Page One',
+        children: [{ id: '2:1', type: 'RECTANGLE', name: 'Photo', fills: [{ type: 'IMAGE', imageRef: 'img-a' }] }] }] } });
+    }
+    if (endpoint === '/v1/files/FIG22/images') {
+      imageMaps += 1;
+      if (imageMaps === 1) return figmaApiResponse(200, { meta: { images: { 'img-a': 'https://cdn.figma.test/old-a.png' } } });
+      return refreshAnswer();
+    }
+    throw new Error(`Unexpected Figma API request: ${endpoint}`);
+  };
+}
+
+for (const [label, refreshAnswer] of [
+  ['answered', () => figmaApiResponse(200, { meta: { images: { 'img-a': 'https://cdn.figma.test/new-a.png' } } })],
+  ['rate limited', () => figmaApiResponse(429, {}, { 'Retry-After': '120' })],
+  ['token rejected', () => figmaApiResponse(401, {})],
+]) {
+  test(`fix round 1 (Neon M3): a package scan's URL refresh, ${label}`, async () => {
+    const apiRequests = [];
+    useRealFigmaAutoTrackScan = true;
+    fetchHandler = expiringUrlFetch(apiRequests, refreshAnswer);
+    // No token at creation: no initial scan imports first; the package scan is the first read.
+    storedFigmaToken = null;
+    const project = await createLinkedFigmaProject(`Fix1 Refresh ${label}`);
+    await callIpc('projects:set-existing-assets-decision', project.id, 'include');
+    apiRequests.length = 0;
+    rendererMessages.length = 0;
+    const scan = await callIpc('projects:pre-package-scan', project.id);
+    const fresh = await projectById(project.id);
+    assert.equal(apiRequests.filter(endpoint => endpoint === '/v1/files/FIG22/images').length, 2, 'the read, then one refresh');
+    if (label === 'answered') {
+      assert.equal(scan.error, undefined);
+      assert.equal(figmaAutoCount(fresh), 1);
+      assert.ok(apiRequests.includes('/new-a.png'));
+    } else if (label === 'rate limited') {
+      assert.equal(typeof scan.error, 'string', 'the package is blocked');
+      assert.ok(fresh.figmaSession.rateLimitRetryAt > Date.now(), 'the backoff is recorded');
+      assert.equal(fresh.figmaSession.trackedFiles[0].failureCategory, 'rate-limited');
+    } else {
+      assert.equal(typeof scan.error, 'string', 'the package is blocked');
+      assert.ok(rendererMessages.some(message => message.channel === 'figma:auth-error'), 'the renderer is told');
+      assert.equal(fresh.figmaSession.trackedFiles[0].failureCategory, 'connection');
+    }
+  });
+}
+
+test('fix round 1 (Neon M3): a poll\'s URL refresh answered 401 stops polling and tells the renderer', async () => {
+  const apiRequests = [];
+  useRealFigmaAutoTrackScan = true;
+  fetchHandler = expiringUrlFetch(apiRequests, () => figmaApiResponse(401, {}));
+  storedFigmaToken = null;
+  const project = await createLinkedFigmaProject('Fix1 Poll Refresh 401');
+  rendererMessages.length = 0;
+  await callIpc('figma:scan-project', project.id);
+  await waitForRendererMessage('figma:auth-error', message => message.data && message.data.projectId === project.id, 3000);
+  assert.equal(figmaAutoCount(await projectById(project.id)), 0);
+  assert.equal((await projectById(project.id)).figmaSession.trackedFiles[0].failureCategory, 'connection');
 });

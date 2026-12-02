@@ -966,11 +966,15 @@ async function getMdlsLastUsedMs(filePath) {
   }
 }
 
-// PR-4: within ONE synchronous turn that touches no files (a Figma import
-// write, or the file-state refresh's source membership), each path is
-// canonicalized once: these read the same rows many times.  The memo is
-// dropped when that turn's function returns.  It lives on the function, so
-// code that copies normalizeTrackedFilePath alone simply runs without it.
+// PR-4: within ONE Figma import write (insertDownloadedFigmaAssetChunk, its
+// only caller), each path is canonicalized once: the write and the project
+// normalization after it read the same rows many times.  The memo is dropped
+// when that write returns.  It lives on the function, so code that copies
+// normalizeTrackedFilePath alone simply runs without it.
+// RULE: no filesystem change, child process or awaited work may run inside a
+// memo call; a path changed there would keep its first answer until the call
+// returns (fix round 1: reviewers' stale-path tests).  A test pins the one
+// call site and that it touches no files.
 function withRealpathTurnMemo(fn) {
   const outer = normalizeTrackedFilePath.turnMemo;
   if (!outer) normalizeTrackedFilePath.turnMemo = new Map();
@@ -12493,12 +12497,6 @@ function getWorkingSourceWatchCoverage(project, file, membership, pending = fals
 }
 
 function syncAcceptedSourceWatchSubscriptions(projectId) {
-  // One synchronous pass over every row's source membership, which reads
-  // each row's path several times (PR-4: seconds at 10k rows otherwise).
-  return withRealpathTurnMemo(() => syncAcceptedSourceWatchSubscriptionsInTurn(projectId));
-}
-
-function syncAcceptedSourceWatchSubscriptionsInTurn(projectId) {
   const subscription = acceptedSourceWatchSubscriptions.get(projectId);
   if (!isAcceptedSourceWatchSubscriptionCurrent(projectId, subscription)) return;
   const project = getFreshActiveWatchingProject(projectId, subscription.activationToken);
@@ -13905,6 +13903,74 @@ function isFigmaReadSuperseded(projectId, readKeys, readSequence, readKeySequenc
   ));
 }
 
+// PR-4 fix round 1 (Neon B1, Fable F1): read order guards a stale result's
+// DOCUMENT state per tracked file, never the whole outcome.  The primary
+// keys of this outcome that a newer read has written since.
+function getSupersededFigmaPrimaryKeys(projectId, outcome) {
+  const superseded = new Set();
+  if (!outcome || !Number.isSafeInteger(outcome.readSequence) || !Array.isArray(outcome.readKeys)) return superseded;
+  for (const [primaryKey, scopeKey] of outcome.readKeys) {
+    const written = figmaWrittenReadSequences.get(JSON.stringify([projectId, primaryKey, scopeKey])) || 0;
+    if (written > figmaKeyReadSequence(outcome.readKeySequences, primaryKey, scopeKey, outcome.readSequence)) superseded.add(primaryKey);
+  }
+  return superseded;
+}
+
+const FIGMA_LOCK_FIELDS = ['lockStatus', 'lockedPageId', 'lockedPageName', 'statusReason'];
+
+// Applies read order to a scan outcome, in place, before each of its writes:
+// - a file this outcome READ, which a newer read has written since, is taken
+//   out (its scope entry, its assets, its manifest, its labels, its row);
+// - a file it did not read (a stored or deferred entry) keeps its status
+//   but not its stored lock, which is older than the newer write's;
+// - auth, rate-limit and seat results, notices, and every other file stay.
+// Returns 'drop' only when the outcome read files and all of them are stale,
+// with nothing else to say (the whole result is then stale, as before).
+function applyFigmaReadOrder(projectId, outcome) {
+  if (!outcome || outcome.kind !== 'scan') return 'apply';
+  const superseded = getSupersededFigmaPrimaryKeys(projectId, outcome);
+  if (superseded.size === 0) return 'apply';
+  const scanResult = outcome.scanResult || {};
+  const entries = Array.isArray(scanResult.scopeEntries) ? scanResult.scopeEntries : [];
+  const staleFileKeys = new Set();
+  let readEntries = 0;
+  const kept = [];
+  // Only an entry the decider answered from stored state (it names its
+  // reason) was not read; anything else came from a read.
+  const wasRead = entry => typeof entry.readDecision !== 'string' || entry.readDecision === 'read' || entry.readDecision === 'reused';
+  for (const entry of entries) {
+    if (!entry) continue;
+    const isStale = typeof entry.primaryKey === 'string' && superseded.has(entry.primaryKey);
+    if (wasRead(entry)) readEntries += 1;
+    if (!isStale) {
+      kept.push(entry);
+    } else if (wasRead(entry)) {
+      if (typeof entry.fileKey === 'string') staleFileKeys.add(entry.fileKey);
+    } else {
+      const withoutLock = { ...entry };
+      for (const field of FIGMA_LOCK_FIELDS) delete withoutLock[field];
+      kept.push(withoutLock);
+    }
+  }
+  scanResult.scopeEntries = kept;
+  if (staleFileKeys.size > 0) {
+    const fresh = asset => !(asset && staleFileKeys.has(asset.figmaFileKey || asset.fileKey));
+    if (Array.isArray(outcome.pendingAssets)) outcome.pendingAssets = outcome.pendingAssets.filter(fresh);
+    if (Array.isArray(outcome.importItems)) outcome.importItems = outcome.importItems.filter(item => fresh(item && item.asset ? { figmaFileKey: item.figmaFileKey } : item));
+    if (outcome.manifests && typeof outcome.manifests === 'object') for (const key of staleFileKeys) delete outcome.manifests[key];
+    if (Array.isArray(outcome.assetLabels)) {
+      outcome.assetLabels = outcome.assetLabels.filter(label => ![...staleFileKeys].some(key => String(label.dedupKey).startsWith(`${key}:`)));
+    }
+    // A baseline is never completed from a stale read.
+    outcome.canEstablishFigmaBaseline = false;
+  }
+  const stillReads = kept.some(wasRead);
+  if (readEntries > 0 && !stillReads && kept.length === 0 && outcome.authFailed !== true && outcome.isRateLimited !== true) {
+    return 'drop';
+  }
+  return 'apply';
+}
+
 function noteFigmaReadWritten(projectId, readKeys, readSequence, readKeySequences = null) {
   if (!Number.isSafeInteger(readSequence) || !Array.isArray(readKeys)) return;
   for (const [primaryKey, scopeKey] of readKeys) {
@@ -13939,9 +14005,18 @@ function figmaOutcomeCarriesRead(outcome) {
   return entries.some(entry => entry && entry.readDecision === 'read');
 }
 
+// A held read every one of whose read files a newer read has written.
+function isFigmaOutcomeWhollyStale(projectId, outcome) {
+  if (!figmaOutcomeCarriesRead(outcome)) return false;
+  const superseded = getSupersededFigmaPrimaryKeys(projectId, outcome);
+  const entries = outcome.scanResult && Array.isArray(outcome.scanResult.scopeEntries) ? outcome.scanResult.scopeEntries : [];
+  return entries.filter(entry => entry && entry.readDecision === 'read')
+    .every(entry => typeof entry.primaryKey === 'string' && superseded.has(entry.primaryKey));
+}
+
 function figmaOutcomeReplacesHeld(outcome, held) {
   if (!held || !figmaOutcomeCarriesRead(held) || !isFigmaCommitFenceCurrent(held) ||
-      isFigmaReadSuperseded(held.projectId, held.readKeys, held.readSequence, held.readKeySequences)) return true;
+      isFigmaOutcomeWhollyStale(held.projectId, held)) return true;
   if (outcome && outcome.authFailed === true) return true;
   return figmaOutcomeCarriesRead(outcome) &&
     Number.isSafeInteger(outcome.readSequence) && outcome.readSequence > held.readSequence;
@@ -14044,6 +14119,17 @@ function figmaNoticeFromOutcome(outcome) {
   return null;
 }
 
+// A notice kept behind a read that is then dropped is not left behind (fix
+// round 1, Neon L2): it is submitted on its own, after this turn.
+function releaseHeldFigmaNotice(projectId) {
+  const notice = figmaPendingNotices.get(projectId);
+  if (!notice) return;
+  figmaPendingNotices.delete(projectId);
+  setImmediate(() => {
+    void submitFigmaCommit(projectId, notice).catch(() => {});
+  });
+}
+
 // Applies a notice kept behind a read, once that read has landed.
 // Called only from inside commitFigmaScanResult's turn.
 function applyHeldFigmaNotice(projectId) {
@@ -14058,8 +14144,9 @@ function applyHeldFigmaNotice(projectId) {
 async function attemptFigmaCommit(projectId) {
   const pending = figmaPendingCommits.get(projectId);
   if (!pending) return { skipped: true, reason: 'no-pending-commit' };
-  if (!isFigmaCommitFenceCurrent(pending) || isFigmaReadSuperseded(projectId, pending.readKeys, pending.readSequence, pending.readKeySequences)) {
+  if (!isFigmaCommitFenceCurrent(pending) || applyFigmaReadOrder(projectId, pending) === 'drop') {
     figmaPendingCommits.delete(projectId);
+    releaseHeldFigmaNotice(projectId);
     return { skipped: true, reason: 'figma-commit-superseded' };
   }
   if (isFigmaCommitBlockedByPackage(projectId)) {
@@ -15529,8 +15616,15 @@ async function downloadFigmaAssetResult(
     writeOwnerOnlyCacheFileSync(localPath, buffer, projectDir, FIGMA_ASSET_FILE_MODE, { replace: true });
     return { localPath };
   } catch (e) {
-    const budgetSpent = budget.usedBytes >= budget.maxBytes ||
-      (Number.isSafeInteger(budget.deadlineAt) && Date.now() >= budget.deadlineAt);
+    // Fix round 1 (Neon B2): the batch budget stops a transfer by throwing
+    // `aggregate-limit` BEFORE counting it, so the reason itself says the
+    // budget is spent.  A timeout at the batch deadline is the budget too.
+    // A single response over its own limit (`response-too-large`) is not.
+    const reason = e && e._crateFigmaNetworkSafe ? e.reason : null;
+    const deadlineReached = Number.isSafeInteger(budget.deadlineAt) && Date.now() >= budget.deadlineAt - 50;
+    const budgetSpent = reason === 'aggregate-limit' ||
+      budget.usedBytes >= budget.maxBytes ||
+      (deadlineReached && (reason === 'timeout' || Date.now() >= budget.deadlineAt));
     if (budgetSpent && !(signal && signal.aborted)) return { failure: 'budget' };
     console.error('[crate][figma] downloadFigmaAsset error:', redactFigmaLogText(e.message));
     return { failure: 'failed' };
@@ -15689,6 +15783,50 @@ function getFigmaAssetLabels(assets, scopeMode) {
     });
   }
   return labels;
+}
+
+// PR-4 fix round 1 (Neon M3): a URL refresh Figma answers 429 takes the
+// rate-limit path (the backoff, and its notice); 401 takes the auth path
+// (polling stops, the connection is marked, the renderer is told).  Any
+// other failure only leaves those assets out (the import is incomplete).
+// A poll's notices go through the commit (held behind its own job); a
+// package scan writes its own, inside its scan.
+function noteFigmaRefreshRejection(projectId, error, { activationToken = null, packageScan = false } = {}) {
+  const status = error && error._crateFigmaParserSafe ? error._crateFigmaApiStatus : null;
+  if (status === 429) {
+    const retryAfterMs = Number.isSafeInteger(error._crateFigmaApiRetryAfterMs) ? error._crateFigmaApiRetryAfterMs : null;
+    const retryAt = setFigmaRateLimitBackoff(projectId, retryAfterMs);
+    if (packageScan) {
+      updateFigmaSessionRateLimitWarning(projectId, retryAt);
+      sendToRenderer('project:updated', { projectId });
+      return 'rate-limited';
+    }
+    void submitFigmaCommit(projectId, {
+      ...captureFigmaCommitFence(projectId, activationToken),
+      kind: 'rate-limit-backoff',
+      retryAt,
+      scanStartedAt: Date.now(),
+      warning: figmaRateLimitWarning(),
+    }).catch(() => {});
+    return 'rate-limited';
+  }
+  if (status === 401) {
+    console.error('[crate][figma] Token rejected during a URL refresh — stopping Figma polling for project', projectId);
+    stopFigmaPolling(projectId);
+    if (packageScan) {
+      if (markProjectFigmaConnectionUnavailable(projectId)) sendToRenderer('project:updated', { projectId });
+      sendToRenderer('figma:auth-error', { projectId, error: 'Figma token expired or invalid — reconnect in Settings' });
+      return 'auth';
+    }
+    void submitFigmaCommit(projectId, {
+      ...captureFigmaCommitFence(projectId, activationToken),
+      kind: 'scan-error',
+      authFailed: true,
+      safeError: 'Figma token expired or invalid — reconnect in Settings',
+    }).catch(() => {});
+    return 'auth';
+  }
+  return null;
 }
 
 // Maps fresh URLs ({ refs, nodes }) from the parser onto import identities.
@@ -16265,7 +16403,11 @@ async function pollFigmaForProjectCore(projectId, isInitialScan = false, activat
           {
             signal: readOwner.signal,
             refreshUrls: assets => parser.refreshFigmaAssetUrls(assets, token, { signal: readOwner.signal })
-              .then(urls => figmaRefreshedUrlsByDedupKey(assets, urls)),
+              .then(urls => figmaRefreshedUrlsByDedupKey(assets, urls))
+              .catch((error) => {
+                noteFigmaRefreshRejection(projectId, error, { activationToken, packageScan: false });
+                throw error;
+              }),
             onBatch: (items) => {
               if (!isJobCurrent()) return false;
               job.importItems.push(...items);
@@ -16582,8 +16724,10 @@ async function readFigmaScanOutcome({
 function commitFigmaScanResult(projectId) {
   const outcome = figmaPendingCommits.get(projectId);
   if (!outcome) return { skipped: true, reason: 'no-pending-commit' };
-  if (!isFigmaCommitFenceCurrent(outcome) || isFigmaReadSuperseded(projectId, outcome.readKeys, outcome.readSequence, outcome.readKeySequences)) {
+  // Read order is applied per file in this same turn (fix round 1).
+  if (!isFigmaCommitFenceCurrent(outcome) || applyFigmaReadOrder(projectId, outcome) === 'drop') {
     figmaPendingCommits.delete(projectId);
+    releaseHeldFigmaNotice(projectId);
     return { skipped: true, reason: 'figma-commit-superseded' };
   }
   if (isFigmaCommitBlockedByPackage(projectId)) {
@@ -16707,6 +16851,13 @@ function commitFigmaImportJob(projectId, outcome, isCurrent) {
   if (Array.isArray(outcome.importItems) && outcome.importItems.length > 0) {
     const chunk = insertDownloadedFigmaAssetChunk(projectId, outcome.importItems, 'poll', isCurrent);
     outcome.lastWriteMs = chunk.elapsedMs;
+    if (chunk.consumed === 0) {
+      // Nothing could be written (the project is gone, or the write was not
+      // current): the rest is not retried chunk after chunk (fix round 1,
+      // Neon L2).  The import is incomplete.
+      outcome.importItems = [];
+      outcome.insertComplete = false;
+    }
     outcome.importItems.splice(0, chunk.consumed);
     outcome.addedCount = (outcome.addedCount || 0) + chunk.addedCount;
     if (!chunk.complete) outcome.insertComplete = false;
@@ -26302,6 +26453,9 @@ end if`;
         // this package fails closed as "still reading".
         let figmaStillReadingBytes = null;
         let figmaScanResult;
+        // The token is read once for the whole package scan (fix round 1,
+        // Neon M3): the read, and any URL refresh of its downloads.
+        const prePackageToken = await parser.getStoredToken();
         figmaPrePackageReadOwners.set(projectId, prePackageReadOwner);
         try {
           figmaScanResult = await parser.autoTrackScan({
@@ -26311,6 +26465,7 @@ end if`;
             teamIds,
             fileKeys,
             scopeEntries: scanTrackedFiles,
+            ...(prePackageToken ? { token: prePackageToken } : {}),
             signal: prePackageReadOwner.signal,
             decideFileRead: ({ fileKey, primaryKey, scopeEntry, changeToken }) => {
               if (!scopeEntry) return null;
@@ -26399,21 +26554,33 @@ end if`;
             ...asset,
             figmaScopeMode: getProjectFigmaScopeMode(latestProject)
           }));
-          const ingestion = await ingestFigmaAssetsIntoProject(
-            projectId,
-            project,
-            scopedAssets,
-            'pre-package',
-            operation.activationToken,
-            () => operationCurrent() && isFigmaScopeCurrent(),
-            {
-              // An expired CDN URL is refreshed once per batch (PR-4).
-              refreshUrls: async assets => figmaRefreshedUrlsByDedupKey(
-                assets,
-                await parser.refreshFigmaAssetUrls(assets, await parser.getStoredToken())
-              ),
-            }
-          );
+          // The downloads have an owner of their own (fix round 1, Neon M3):
+          // a link, scope or connection change, a delete or quit stops them,
+          // and their URL refresh, at the socket.
+          const downloadOwner = openFigmaReadOwner(projectId, 'pre-package');
+          let ingestion;
+          try {
+            ingestion = await ingestFigmaAssetsIntoProject(
+              projectId,
+              project,
+              scopedAssets,
+              'pre-package',
+              operation.activationToken,
+              () => operationCurrent() && isFigmaScopeCurrent(),
+              {
+                signal: downloadOwner.signal,
+                // An expired CDN URL is refreshed once per batch (PR-4).
+                refreshUrls: assets => parser.refreshFigmaAssetUrls(assets, prePackageToken, { signal: downloadOwner.signal })
+                  .then(urls => figmaRefreshedUrlsByDedupKey(assets, urls))
+                  .catch((error) => {
+                    noteFigmaRefreshRejection(projectId, error, { activationToken: operation.activationToken, packageScan: true });
+                    throw error;
+                  }),
+              }
+            );
+          } finally {
+            closeFigmaReadOwner(downloadOwner);
+          }
           if (!operationCurrent()) return null;
           figmaIngestionComplete = ingestion.complete;
           // PR-3.11: rows already in the project that this scan found move
