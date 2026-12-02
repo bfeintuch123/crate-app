@@ -707,6 +707,109 @@ test('main.js behavioral IPC coalescing: preserves valid caller over later stale
   assert.equal(nonElectronEmitted[1].payload.delta.changed, true);
 });
 
+test('main.js behavioral project write: mutateProject through the per-project SQLite store resolves each project row once and stores the same rows (write cost)', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'crate-fe-write-cost-'));
+  let store = null;
+  t.after(() => {
+    if (store) store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const realDir = fs.realpathSync.native(dir);
+  const assets = path.join(realDir, 'Assets');
+  fs.mkdirSync(assets);
+  store = new CrateSqliteStore({ userDataRealPath: realDir, defaults: { projects: [] } });
+
+  // The real write path and the real row-key functions, over the real per-project store. Only fs.realpathSync.native
+  // is wrapped, to count path lookups. Every other step of a write is a no-op here, so the counts below are exact.
+  let lookups = 0;
+  const realpathSync = Object.assign((...args) => fs.realpathSync(...args), {
+    native: (...args) => { lookups += 1; return fs.realpathSync.native(...args); },
+  });
+  const ctx = {
+    fs: { ...fs, realpathSync },
+    path,
+    crypto,
+    URL,
+    store,
+    getProjects: () => { throw new Error('a per-project write must not read the whole project list'); },
+    migrateProjectFigmaLinkPrivacy: () => false,
+    clearPersistedCurrentSessionFilesystemEvidence: () => false,
+    normalizeProjectAssetReviewState: () => false,
+    clearFileVisualProjectCache: () => {},
+    capturePsdReceiptHeldMembers: () => null,
+    createLiveObservedFileStageContext: () => null,
+    safelyEnsureProjectProvenance: () => {},
+    retireRemovedPsdReceiptHolds: () => {},
+    scheduleNeedsSaveNotificationSync: () => {},
+    pruneExcludedAutoCapturedFiles: () => false,
+    cleanupBroadObserverProjectState: () => false,
+    pruneShadowedExcludedPendingRecords: () => false,
+    shouldKeepPendingFileForSession: () => true,
+    isWeakBroadObserverFile: () => false,
+    getFileCaptureSource: file => file.source,
+    pruneLiveEvidenceLedger: () => {},
+    sanitizeEmbeddedPsdAssetName: name => `${name || ''}`,
+  };
+  vm.runInNewContext([
+    sliceMain('function normalizeTrackedFilePath(', '// L1: Cache stat results'),
+    sliceMain('function deduplicateFiles(', 'const LIVE_CAPTURE_DECISIONS'),
+    sliceMain('function getTrackedFileKeySet(', '// Request-local indexes'),
+    sliceMain('function normalizeAutoCaptureProjectState(', 'function buildAutoCaptureFileEntry('),
+    sliceMain('function getEmbeddedPsdDedupKey(', '// --- lsof Polling'),
+    sliceMain('function mutateProject(', '// FIX 2 (C2): Track in-flight pre-package scans'),
+  ].join('\n'), ctx);
+
+  const at = name => path.join(assets, name);
+  const rowsOf = {
+    linked: index => ({ path: at(`Linked_${index}.png`), name: `Linked_${index}.png`, ext: '.png', addedAt: 1, source: 'indd-linked', projectRole: 'asset' }),
+    figma: index => ({ path: at(`Figma_${index}.png`), name: `Figma_${index}.png`, ext: '.png', addedAt: 1, source: 'figma-auto',
+      figmaFileKey: 'SYNTHETICKEY', figmaAssetDedupKey: `SYNTHETICKEY:ref-${index}` }),
+    embedded: index => ({ path: at(`Art_${index % 4}.psd`), name: `Layer_${index}.png`, ext: '.png', addedAt: 1, source: 'scan-on-save-embedded',
+      embedded: true, parentPsd: at(`Art_${index % 4}.psd`), embeddedOriginalName: `Layer_${index}.png`, embeddedIndex: index }),
+  };
+  const write = (files, pendingFiles = []) => {
+    store.upsertProject({ id: 'proj-write-cost', name: 'Write cost', status: 'paused', files, pendingFiles });
+    lookups = 0;
+    ctx.mutateProject('proj-write-cost', () => ({}));
+    return { lookups, stored: store.getProjectById('proj-write-cost') };
+  };
+
+  // 1. One lookup per project row, at two sizes, for linked, Figma and logical embedded Photoshop rows. Every row is
+  //    read back from SQLite as a new object, as in the app, and every row is stored again unchanged.
+  for (const [kind, rowOf] of Object.entries(rowsOf)) {
+    for (const count of [60, 240]) {
+      const files = Array.from({ length: count }, (_, index) => rowOf(index));
+      for (const file of files) fs.writeFileSync(file.path, 'x');
+      const result = write(files);
+      assert.equal(result.lookups, count, `${kind}: ${count} project rows must cost ${count} path lookups in one write`);
+      assert.deepEqual(result.stored.files, files, `${kind}: the stored rows are unchanged`);
+      assert.deepEqual(result.stored.pendingFiles, []);
+    }
+  }
+
+  // 2. The keys carried from the dedup pass are the keys the rest of the write needs: a second spelling of a project
+  //    file is still dropped, a waiting row that is already a project file is still dropped, and each waiting row
+  //    still costs its own single lookup.
+  fs.symlinkSync(at('Linked_0.png'), at('Alias_0.png'));
+  fs.symlinkSync(at('Linked_2.png'), at('Alias_2.png'));
+  const files = [
+    rowsOf.linked(0),
+    { ...rowsOf.linked(0), path: at('Alias_0.png'), name: 'Alias_0.png' },
+    rowsOf.linked(1),
+    rowsOf.embedded(0),
+    rowsOf.embedded(0),
+  ];
+  const pendingFiles = [
+    { ...rowsOf.linked(1), path: path.join(assets, '..', 'Assets', 'Linked_1.png') },
+    rowsOf.linked(2),
+    { ...rowsOf.linked(2), path: at('Alias_2.png'), name: 'Alias_2.png' },
+  ];
+  const mixed = write(files, pendingFiles);
+  assert.equal(mixed.lookups, files.length + pendingFiles.length, 'one lookup per project row and one per waiting row');
+  assert.deepEqual(mixed.stored.files, [rowsOf.linked(0), rowsOf.linked(1), rowsOf.embedded(0)]);
+  assert.deepEqual(mixed.stored.pendingFiles, [rowsOf.linked(2)]);
+});
+
 test('Keynote (.key) & PPTX: safely reject colliding non-UTF-8 ZIP media entry names while preserving unambiguous legacy entries (A8)', async t => {
   const { openZipArchive } = require('../parsers/zip-reader');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'crate-keynote-a8-'));

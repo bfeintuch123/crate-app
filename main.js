@@ -1216,9 +1216,11 @@ function getNormalizedPathSet(files) {
     .filter(Boolean));
 }
 
-function getTrackedFileKeySet(files) {
+// `dedupKeyOf` lets a caller that has just computed these rows' keys in the same synchronous pass hand them over
+// (normalizeAutoCaptureProjectState does). Without it every row is resolved here.
+function getTrackedFileKeySet(files, dedupKeyOf = getTrackedFileDedupKey) {
   return new Set((Array.isArray(files) ? files : [])
-    .map(file => getTrackedFileDedupKey(file))
+    .map(file => dedupKeyOf(file))
     .filter(Boolean));
 }
 
@@ -1741,6 +1743,12 @@ function normalizeAutoCaptureProjectState(project, stageContext = null) {
   if (!project || typeof project !== 'object') return false;
   const context = stageContext?.project === project ? stageContext : null;
   let changed = clearPersistedCurrentSessionFilesystemEvidence(project);
+  // One path lookup per project row for this call. The key deduplicateFiles computes for a row is the key the
+  // accepted-key set below needs for that same row, and no call runs between the two. A key is reused only for
+  // the same row object with the same raw path, and nothing here is kept after this function returns.
+  const rowKeys = new Map();
+  const rememberRowKey = file => { const key = getTrackedFileDedupKey(file); rowKeys.set(file, { rawPath: file.path, key }); return key; };
+  const rowKeyOf = file => { const known = rowKeys.get(file); return known && known.rawPath === file.path ? known.key : getTrackedFileDedupKey(file); };
 
   if (!Array.isArray(project.files)) {
     project.files = [];
@@ -1749,7 +1757,7 @@ function normalizeAutoCaptureProjectState(project, stageContext = null) {
     const beforeLength = project.files.length;
     if (pruneExcludedAutoCapturedFiles(project)) changed = true;
     if (cleanupBroadObserverProjectState(project)) changed = true;
-    project.files = deduplicateFiles(project.files);
+    project.files = deduplicateFiles(project.files, rememberRowKey);
     if (project.files.length !== beforeLength) changed = true;
   }
 
@@ -1758,7 +1766,7 @@ function normalizeAutoCaptureProjectState(project, stageContext = null) {
     changed = true;
   } else {
     const beforeLength = project.pendingFiles.length;
-    const acceptedKeys = getTrackedFileKeySet(project.files);
+    const acceptedKeys = getTrackedFileKeySet(project.files, rowKeyOf);
     // Same key set: retire remembered exclusions whose file is a project file again.
     if (pruneShadowedExcludedPendingRecords(project, acceptedKeys)) changed = true;
     const seenPendingKeys = new Set();

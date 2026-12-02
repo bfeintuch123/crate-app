@@ -422,6 +422,41 @@ function excludedCases() {
     assert.deepEqual(f.current().excludedPendingFiles.map(record => record.name), ['Remembered.png'], 'the unshadowed record is kept');
   });
 
+  // One project write resolves each project row once: the dedup pass and the accepted-key set that follows it
+  // share the lookup. Counted, not timed. Linked rows, and logical embedded Photoshop rows whose key is built
+  // from their parent's path, as the app writes them.
+  excludedTest('one project write resolves each project file once (100, 200 and 400 linked and embedded rows)', { timeout: 120000 }, async () => {
+    const f = await fixture('write-lookups', { sources: [] });
+    const folder = desk('Write lookups');
+    fs.mkdirSync(folder, { recursive: true });
+    const lookupsOf = run => {
+      const original = fs.realpathSync.native;
+      let calls = 0;
+      fs.realpathSync.native = function (...args) { calls += 1; return original.apply(this, args); };
+      try { run(); return calls; } finally { fs.realpathSync.native = original; }
+    };
+    const rowsOf = {
+      linked: index => ({ path: path.join(folder, `Linked_${index}.png`), name: `Linked_${index}.png`, ext: '.png', source: 'indd-linked',
+        projectRole: 'asset', addedAt: Date.now() }),
+      embedded: index => ({ path: path.join(folder, `Art_${index % 4}.psd`), name: `Layer_${index}.png`, ext: '.png', addedAt: Date.now(),
+        source: 'scan-on-save-embedded', embedded: true, parentPsd: path.join(folder, `Art_${index % 4}.psd`),
+        embeddedOriginalName: `Layer_${index}.png`, embeddedIndex: index, fileId: `embedded-${index}` }),
+    };
+    const measurements = [];
+    for (const [kind, rowOf] of Object.entries(rowsOf)) for (const count of [100, 200, 400]) {
+      f.current().files = Array.from({ length: count }, (_, index) => rowOf(index));
+      f.current().pendingFiles = [];
+      roundTripFakeStore();
+      metadataTestHooks.mutateProjectForTest(f.id, () => ({}));                      // any one-time normalization of the new rows
+      const write = lookupsOf(() => metadataTestHooks.mutateProjectForTest(f.id, () => ({})));
+      assert.equal(f.current().files.length, count, `${kind}: every row is kept`);
+      measurements.push({ kind, count, write });
+    }
+    console.log('# WRITE_LOOKUP_COST ' + JSON.stringify(measurements));
+    // Measured: exactly one lookup per row. Resolving every row a second time for the key set gave two per row.
+    for (const { count, write } of measurements) assert.ok(write <= count + 16, JSON.stringify(measurements));
+  });
+
   excludedTest('a row that would make an invalid record is refused alone; remembered rows stay valid', { timeout: 30000 }, async () => {
     const good = pendingRow('Good.png');
     const bad = pendingRow('Nameless.png', { name: null });

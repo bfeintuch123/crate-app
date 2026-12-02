@@ -12156,8 +12156,8 @@ test('Review Assets measurement isolates a cancelled startup refresh without hid
     });
     assert.equal(contaminated.responses.kind, 'icon');
     // Negative control: all native calls are counted, including the unrelated
-    // project's three status mutations, each normalizing its one file twice.
-    assert.equal(contaminated.realpathSync, 3 + (3 * 2));
+    // project's three status mutations, each normalizing its one file once.
+    assert.equal(contaminated.realpathSync, 3 + 3);
 
     await callIpcRaw('projects:start-watching', otherProject.id);
     const pendingStartup = metadataTestHooks.getWatcherStartupTimer(otherProject.id, 'live-app');
@@ -12280,8 +12280,8 @@ for (const appActive of [true, false]) {
           await metadataTestHooks.waitForWatcherIdle(project.id);
         });
         // Initial app-not-running breadcrumbs are three real store mutations.
-        // Each normalizes N files twice: linear 6*N work, NOT a fixed preview bound.
-        assert.equal(startup.realpathSync, 6 * assetCount);
+        // Each normalizes N files once: linear 3*N work, NOT a fixed preview bound.
+        assert.equal(startup.realpathSync, 3 * assetCount);
         assert.equal(storeInstance.projectSetCount - beforeWrites, 3);
         for (const api of ['open', 'lstat', 'realpath', 'lstatSync']) assert.equal(startup[api], 0);
         for (const appFamily of ['illustrator', 'photoshop', 'indesign']) {
