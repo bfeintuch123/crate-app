@@ -3274,13 +3274,16 @@ function startFigmaConnectPreflights() {
       if (!isCurrent()) return;
       const project = getProjects().find(item => item.id === projectId);
       if (!project || !projectHasFigmaTrackedFiles(project)) return;
-      // The link and scope the check is about (Neon B2): an edit made while
-      // it runs makes its result stale.
-      const scopeRevision = getFigmaScopeRevision(projectId);
-      if (isFigmaScopeUpdatePending(projectId)) return;
+      // The link the check is about (Neon B2, Fable N1): a result applies
+      // only to that same committed link.  An edit still in flight decides
+      // first; a failed edit leaves the link, and so the result, standing.
+      const linkSignature = getFigmaLinkSignature(project);
       const preflight = await preflightProjectFigmaConnection(project, { signal: controller.signal });
       if (!isCurrent()) return;
-      if (getFigmaScopeRevision(projectId) !== scopeRevision || isFigmaScopeUpdatePending(projectId)) return;
+      await waitForFigmaScopeUpdatesIdle(projectId, controller.signal);
+      if (!isCurrent()) return;
+      const committed = getProjects().find(item => item.id === projectId);
+      if (!committed || getFigmaLinkSignature(committed) !== linkSignature) return;
       const latest = getProjects().find(item => item.id === projectId);
       if (!latest || !projectHasFigmaTrackedFiles(latest)) return;
       if (!preflight.success) {
@@ -12455,7 +12458,40 @@ function finishFigmaScopeUpdate(projectId, revision) {
   pendingUpdates.delete(revision);
   if (pendingUpdates.size > 0) return false;
   pendingFigmaScopeUpdates.delete(projectId);
+  const waiters = figmaScopeUpdateIdleWaiters.get(projectId);
+  figmaScopeUpdateIdleWaiters.delete(projectId);
+  if (waiters) for (const resolve of waiters) resolve();
   return true;
+}
+
+// Resolves once no link or scope edit of the project is in flight (or the
+// signal aborts).  PR-5 fix round 2 (Fable N1).
+const figmaScopeUpdateIdleWaiters = new Map();
+function waitForFigmaScopeUpdatesIdle(projectId, signal = null) {
+  if (!isFigmaScopeUpdatePending(projectId) || (signal && signal.aborted)) return Promise.resolve();
+  return new Promise(resolve => {
+    let waiters = figmaScopeUpdateIdleWaiters.get(projectId);
+    if (!waiters) {
+      waiters = new Set();
+      figmaScopeUpdateIdleWaiters.set(projectId, waiters);
+    }
+    const done = () => {
+      waiters.delete(done);
+      if (signal) signal.removeEventListener('abort', done);
+      resolve();
+    };
+    waiters.add(done);
+    if (signal) signal.addEventListener('abort', done, { once: true });
+  });
+}
+
+// The committed Figma link of a project: its tracked files and scope mode.
+function getFigmaLinkSignature(project) {
+  const trackedFiles = normalizeTrackedFigmaFiles((project && project.figmaTrackedFiles) || []);
+  return JSON.stringify([
+    getProjectFigmaScopeMode(project),
+    trackedFiles.map(file => [file.key, file.requestedPageId || null, file.requestedNodeId || null]),
+  ]);
 }
 function restoreFigmaPackageTransferBlock(projectId, previousBlock) {
   if (previousBlock === undefined) figmaPackageTransferBlocks.delete(projectId);
@@ -16087,7 +16123,10 @@ async function pollFigmaForProjectCore(projectId, isInitialScan = false, activat
     closeFigmaReadOwner(readOwner);
     // The read is over: the row's progress line clears, unless the read
     // ended waiting for Figma (a rate limit), which the row keeps showing.
-    if (progressPhase !== null && progressPhase !== 'waiting') emitFigmaScanProgress(projectId, { phase: 'idle' });
+    // Not after a stop already cleared the row (Neon r2 low 3).
+    if (progressPhase !== null && progressPhase !== 'waiting' && figmaScanProgressState.has(projectId)) {
+      emitFigmaScanProgress(projectId, { phase: 'idle' });
+    }
     // The read is over: its in-progress flag is released whether or not its
     // commit can land now.
     if (activationToken === null || watchingActivationTokens.get(projectId) === activationToken) {
@@ -16168,6 +16207,9 @@ async function readFigmaScanOutcome({
     let baselineBeginDeferred = false;
     if (teamIds.length > 0 || fileKeys.length > 0) {
       baselineBeginDeferred = runAfterFigmaInitialSnapshot(projectId, activationToken, () => {
+        // Neon r2 low 2: not for a link, scope or connection that changed
+        // while the snapshot ran.
+        if (!isFigmaCommitFenceCurrent(fence)) return;
         baselineScan = beginFigmaAssetBaselineScan(projectId, scanStartedAt);
       }) === 'deferred';
     }
@@ -31851,6 +31893,9 @@ registerTrustedIpcHandler('projects:delete', (event, id) => {
   illustratorVerificationIncompleteByProject.delete(id);
   figmaScopeRevisions.delete(id);
   pendingFigmaScopeUpdates.delete(id);
+  // Release a connect check waiting on this project's edit (N1).
+  for (const resolve of [...(figmaScopeUpdateIdleWaiters.get(id) || [])]) resolve();
+  figmaScopeUpdateIdleWaiters.delete(id);
   figmaPollingRestartAfterScopeUpdate.delete(id);
   figmaPackageTransferBlocks.delete(id);
   figmaStillReadingProgress.delete(id);
@@ -31912,9 +31957,16 @@ registerTrustedIpcHandler('projects:delete-all', () => {
   figmaRescanAfterLinkChange.clear();
   figmaScopeRevisions.clear();
   pendingFigmaScopeUpdates.clear();
+  // No edit is pending any more: release anything waiting for one (N1).
+  for (const waiters of figmaScopeUpdateIdleWaiters.values()) for (const resolve of [...waiters]) resolve();
+  figmaScopeUpdateIdleWaiters.clear();
   figmaPollingRestartAfterScopeUpdate.clear();
   figmaScanTimestamps.clear();
   figmaRateLimitBackoffs.clear();
+  // Neon r2 low 1: as projects:delete does, no trailing progress message and
+  // no queued snapshot completion outlives the deleted projects.
+  clearAllFigmaScanProgress({ notify: true });
+  for (const projectId of [...figmaInitialSnapshotGates.keys()]) dropFigmaInitialSnapshotGate(projectId);
   // Clean up PS/InDesign pollers (v2.3.0)
   for (const [, intervalId] of psPollers) {
     clearInterval(intervalId);
