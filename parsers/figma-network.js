@@ -41,6 +41,21 @@ function trackFigmaNetworkOperation(signal) {
   return settlement;
 }
 
+// A child signal (for example one a request makes to stop itself early)
+// counts its requests against its parent's tracker (PR-5 fix round 1,
+// Neon B1): every request a tracked caller causes is tracked.
+const trackedSignalParents = new WeakMap();
+
+function linkTrackedFigmaNetworkSignal(childSignal, parentSignal) {
+  if (!childSignal || typeof childSignal !== 'object' || !parentSignal || typeof parentSignal !== 'object') return;
+  if (childSignal === parentSignal) return;
+  trackedSignalParents.set(childSignal, trackedSignalParents.get(parentSignal) || parentSignal);
+}
+
+function trackedSignalKey(signal) {
+  return (signal && trackedSignalParents.get(signal)) || signal;
+}
+
 function resolveTrackedFigmaNetworkOperationIfDone(signal, tracker) {
   if (!tracker.finalized || tracker.pending > 0) return;
   tracker.resolveSettlement();
@@ -57,7 +72,8 @@ function finalizeFigmaNetworkOperationTracking(signal) {
 }
 
 // Registers one request; returns its settle function (a no-op when untracked).
-function beginTrackedFigmaNetworkRequest(signal) {
+function beginTrackedFigmaNetworkRequest(requestSignal) {
+  const signal = trackedSignalKey(requestSignal);
   const tracker = signal == null ? null : trackedOperationBySignal.get(signal);
   if (!tracker) return () => {};
   tracker.pending += 1;
@@ -612,6 +628,7 @@ module.exports = {
   FigmaNetworkError,
   createByteBudget,
   finalizeFigmaNetworkOperationTracking,
+  linkTrackedFigmaNetworkSignal,
   fetchBufferWithLimits,
   trackFigmaNetworkOperation,
 };

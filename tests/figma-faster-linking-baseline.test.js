@@ -21,12 +21,18 @@ function replaceExactlyOnce(before, after) {
 }
 replaceExactlyOnce("const test = require('node:test');",
   "const baselineTest = require('node:test'); const test = new Proxy(baselineTest, { apply() {} });");
-// Test-only hooks into the gate (the harness already exposes main's
-// internals this way; nothing is added to production code).
-replaceExactlyOnce('  captureProjectOperation,\n  runScanOnOpen',
-  '  openFigmaInitialSnapshotGate, settleFigmaInitialSnapshotGate, runAfterFigmaInitialSnapshot, dropFigmaInitialSnapshotGate,\n' +
-  '  markFigmaTestScanInFlight(projectId, active) { if (active) scanInFlight.add(projectId); else scanInFlight.delete(projectId); },\n' +
-  '  captureProjectOperation,\n  runScanOnOpen');
+// Test-only hooks into the gate and the scan-state row (the harness already
+// exposes main's internals this way; nothing is added to production code).
+// A base-reference run (CRATE_PR5_BASE_REFERENCE=1, at 11550bd) has none of
+// these functions and runs only the scenario cases.
+const BASE_REFERENCE = process.env.CRATE_PR5_BASE_REFERENCE === '1';
+if (!BASE_REFERENCE) {
+  replaceExactlyOnce('  captureProjectOperation,\n  runScanOnOpen',
+    '  openFigmaInitialSnapshotGate, settleFigmaInitialSnapshotGate, runAfterFigmaInitialSnapshot, dropFigmaInitialSnapshotGate,\n' +
+    '  markFigmaTestScanInFlight(projectId, active) { if (active) scanInFlight.add(projectId); else scanInFlight.delete(projectId); },\n' +
+    '  readFigmaScanStateRow, getFigmaScopeKey, advanceFigmaConnectionGeneration,\n' +
+    '  captureProjectOperation,\n  runScanOnOpen');
+}
 const compiled = new Module(harnessPath, module);
 compiled.filename = harnessPath;
 compiled.paths = Module._nodeModulePaths(__dirname);
@@ -34,11 +40,15 @@ compiled._compile(harness + '\n(' + fasterLinkingCases.toString() + ')();\n', ha
 
 function fasterLinkingCases() {
   const FILE_KEY = 'FASTLINK22';
+  // This function is compiled into the harness, so it reads the switch itself.
+  const BASE_REFERENCE = process.env.CRATE_PR5_BASE_REFERENCE === '1';
 
   // Runs Start Watching for a linked project whose design file is open.
   // figmaFirst holds the snapshot's lsof answer until the first Figma poll
   // has imported its assets and finished.
-  async function runScenario({ name, figmaFirst, seed }) {
+  // firstScan: 'ok' (two assets), 'failed' (the document read failed) or
+  // 'rate-limited' (Figma answered 429).
+  async function runScenario({ name, figmaFirst, seed, firstScan = 'ok' }) {
     resetTestHomeWorkspace();
     const work = path.join(TEST_HOME, 'Desktop', 'Work');
     fs.mkdirSync(work, { recursive: true });
@@ -76,6 +86,23 @@ function fasterLinkingCases() {
       async getStoredToken() { return 'synthetic-figma-token'; }
       async autoTrackScan() {
         scans += 1;
+        if (firstScan === 'failed') {
+          const failed = makeSyntheticFigmaScan(FILE_KEY, []);
+          failed.scopeEntries[0] = {
+            ...failed.scopeEntries[0],
+            fileFetchStatus: 'failed',
+            fileFetchFailureReason: 'request-failed',
+            assetFetchStatus: 'not-attempted',
+            lockStatus: 'unresolved',
+            lockedPageId: null,
+            lockedPageName: null,
+          };
+          failed.errors = ['Figma file request failed.'];
+          return failed;
+        }
+        if (firstScan === 'rate-limited') {
+          return { ...makeSyntheticFigmaScan(FILE_KEY, []), rateLimited: true, retryAfterMs: 60_000 };
+        }
         return makeSyntheticFigmaScan(FILE_KEY, assets);
       }
     }
@@ -92,8 +119,8 @@ function fasterLinkingCases() {
       if (figmaFirst) {
         // The first Figma poll reads the file and downloads both assets while
         // the snapshot's lsof answer is held.
-        await waitForCondition(() => assetDownloads === 2,
-          'the first Figma poll should read and download while the snapshot waits', 5000);
+        await waitForCondition(() => (firstScan === 'ok' ? assetDownloads === 2 : scans === 1),
+          'the first Figma poll should read (and download) while the snapshot waits', 5000);
         await new Promise(resolve => originalSetTimeout(resolve, 100));
         const current = storeInstance.data.projects.find(item => item.id === created.id);
         assert.equal(lsofCalls, 1, 'the snapshot must still be waiting on lsof');
@@ -105,17 +132,27 @@ function fasterLinkingCases() {
           'the Figma import waits for the snapshot');
         assert.equal(current.figmaAssetBaselineEstablishedAt, undefined,
           'the Figma baseline must wait for the initial snapshot');
-        assert.equal(Number.isSafeInteger(current.figmaAssetBaselinePendingAt), true);
+        // D-F1: during the initial snapshot even the pending lock waits, as
+        // at base (where the first Figma poll began after the snapshot).
+        assert.equal(Number.isSafeInteger(current.figmaAssetBaselinePendingAt), false,
+          'the Figma pending lock waits for the initial snapshot');
         assert.equal(current.assetBaseline.status, 'awaiting-first-scan',
           'the existing-assets reconcile must wait for the initial snapshot');
         releaseSnapshot();
       }
       await starting;
-      await waitForCondition(() => {
-        const current = storeInstance.data.projects.find(item => item.id === created.id);
-        return !!current && Number.isSafeInteger(current.figmaAssetBaselineEstablishedAt) &&
-          current.files.filter(file => file.source === 'figma-auto').length === 2;
-      }, 'the Figma baseline should complete', 5000);
+      if (firstScan === 'ok') {
+        await waitForCondition(() => {
+          const current = storeInstance.data.projects.find(item => item.id === created.id);
+          return !!current && Number.isSafeInteger(current.figmaAssetBaselineEstablishedAt) &&
+            current.files.filter(file => file.source === 'figma-auto').length === 2;
+        }, 'the Figma baseline should complete', 5000);
+      } else {
+        await waitForCondition(() => testRendererEvents.some(event => (
+          event.channel === 'figma:scan-complete' && event.data && event.data.projectId === created.id
+        )), 'the failed first Figma poll should report', 5000);
+        await new Promise(resolve => originalSetTimeout(resolve, 100));
+      }
       const current = storeInstance.data.projects.find(item => item.id === created.id);
       const isSourceRow = file => ['.ai', '.psd', '.indd', '.fig'].includes(
         String(file.ext || path.extname(file.path || '')).toLowerCase()
@@ -126,6 +163,9 @@ function fasterLinkingCases() {
         added: assetRows.filter(file => file.assetOrigin === 'added').map(file => file.name).sort(),
         needsReview: (current.pendingFiles || []).map(file => file.name).sort(),
         baselineStatus: current.assetBaseline && current.assetBaseline.status,
+        ...(firstScan === 'ok' ? {} : {
+          figmaBaselineEstablished: Number.isSafeInteger(current.figmaAssetBaselineEstablishedAt),
+        }),
       };
       if (process.env.CRATE_PR5_DEBUG) console.log('PR5-SUMMARY', name, JSON.stringify(summary));
       return { scans, summary };
@@ -202,12 +242,21 @@ function fasterLinkingCases() {
       needsReview: [],
       baselineStatus: 'decision-required',
     },
+    // Recorded at base 11550bd (CRATE_PR5_BASE_REFERENCE=1) for both the
+    // failed and the rate-limited first poll.
+    failedFirstPoll: {
+      existing: ['fast-linking-linked-asset.png'],
+      added: [],
+      needsReview: [],
+      baselineStatus: 'decision-required',
+      figmaBaselineEstablished: false,
+    },
   });
 
   // The baseline deferral gate itself.  Since #372 the Figma import commit
   // also waits for the snapshot's slot, so the end-to-end cases above cannot
   // reach a commit before the snapshot settles; these cases pin the gate.
-  baselineTest('PR-5 gate: a completion waits for the snapshot of its own activation only, and obeys the package gate', () => {
+  if (!BASE_REFERENCE) baselineTest('PR-5 gate: a completion waits for the snapshot of its own activation only, and obeys the package gate', () => {
     const hooks = metadataTestHooks;
     const projectId = 'pr5-gate-project';
     const ran = [];
@@ -242,7 +291,89 @@ function fasterLinkingCases() {
     assert.equal(ran.includes('dropped'), false);
   });
 
-  const orders = process.env.CRATE_PR5_BASE_REFERENCE === '1' ? [false] : [false, true];
+  // Fable F3: the scan-state row a link check writes (create and
+  // set-figma-link): it exists, both completion flags are false, and it is
+  // fenced by the Figma connection the check ran under.
+  async function withLinkCheckParser(validate, work) {
+    const previousFigmaStub = STUBS.get('./parsers/figma');
+    const { FigmaParser } = require('../parsers/figma');
+    class LinkCheckParser extends FigmaParser {
+      // No token: the first scan stops at once and writes no scan state, so
+      // the row seen is the link check's own.
+      async getStoredToken() { return null; }
+      async validateTrackedFileScope(fileKey, scopeEntry) { return validate(fileKey, scopeEntry); }
+    }
+    setStub('./parsers/figma', () => ({ FigmaParser: LinkCheckParser }));
+    try {
+      return await work();
+    } finally {
+      if (previousFigmaStub) STUBS.set('./parsers/figma', previousFigmaStub);
+      else STUBS.delete('./parsers/figma');
+    }
+  }
+  const checkResult = (pageId, version) => ({
+    valid: true,
+    scope: { scopeMode: 'current-page', lockStatus: 'locked', lockedPageId: pageId, lockedPageName: 'Checked Page', statusReason: null },
+    changeToken: { source: 'depth1', version, touchedAt: '2026-12-01T10:00:00Z' },
+  });
+  const rowFor = (projectId, key, pageId) => metadataTestHooks.readFigmaScanStateRow(
+    projectId, key, metadataTestHooks.getFigmaScopeKey({ scopeMode: 'current-page', requestedPageId: pageId, requestedNodeId: null })
+  );
+
+  if (!BASE_REFERENCE) baselineTest('PR-5 F3: create and set-figma-link store the checked page and version with both flags false', { timeout: 20000 }, async () => {
+    await withLinkCheckParser(() => checkResult('1:1', '41'), async () => {
+      const created = await callIpc('projects:create', 'PR5 row create', 'branding', 'current-page',
+        'https://www.figma.com/file/ROWKEY1/Row?page-id=1%3A1');
+      assert.ok(created && created.id, JSON.stringify(created));
+      const row = rowFor(created.id, 'ROWKEY1', '1:1');
+      assert.ok(row, 'create stores the row');
+      assert.equal(row.documentComplete, false);
+      assert.equal(row.assetsComplete, false);
+      assert.deepEqual(row.changeToken, { source: 'depth1', version: '41', touchedAt: '2026-12-01T10:00:00Z' });
+      assert.equal(row.lockStatus, 'locked');
+      assert.equal(row.lockedPageId, '1:1');
+      assert.equal(row.lockedPageName, 'Checked Page');
+      assert.equal(row.resolvedKey, 'ROWKEY1');
+      assert.equal(row.lastReadEndedAt, null);
+    });
+    await withLinkCheckParser(() => checkResult('2:2', '42'), async () => {
+      const project = storeInstance.data.projects.find(item => item.name === 'PR5 row create');
+      const relinked = await callIpc('projects:set-figma-link', project.id, {
+        action: 'replace', url: 'https://www.figma.com/file/ROWKEY2/Row?page-id=2%3A2', scopeMode: 'current-page',
+      });
+      assert.equal(relinked.success, true, JSON.stringify(relinked));
+      assert.equal(rowFor(project.id, 'ROWKEY1', '1:1'), null, 'the old link\'s row is purged');
+      const row = rowFor(project.id, 'ROWKEY2', '2:2');
+      assert.ok(row, 'set-figma-link stores the new link\'s row');
+      assert.equal(row.documentComplete, false);
+      assert.equal(row.assetsComplete, false);
+      assert.equal(row.changeToken.version, '42');
+      assert.equal(row.lockedPageId, '2:2');
+    });
+  });
+
+  if (!BASE_REFERENCE) baselineTest('PR-5 F3: a link check that ends under a newer Figma connection stores no row', { timeout: 20000 }, async () => {
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    let started = false;
+    await withLinkCheckParser(async () => {
+      started = true;
+      await gate;
+      return checkResult('1:1', '43');
+    }, async () => {
+      const creating = callIpc('projects:create', 'PR5 row stale', 'branding', 'current-page',
+        'https://www.figma.com/file/ROWKEY3/Row?page-id=1%3A1');
+      await waitForCondition(() => started, 'the link check starts');
+      // Disconnect, connect, sign-out or an account switch while it runs.
+      metadataTestHooks.advanceFigmaConnectionGeneration();
+      release();
+      const created = await creating;
+      assert.ok(created && created.id, JSON.stringify(created));
+      assert.equal(rowFor(created.id, 'ROWKEY3', '1:1'), null, 'a stale check stores nothing');
+    });
+  });
+
+  const orders = BASE_REFERENCE ? [false] : [false, true];
   for (const figmaFirst of orders) {
     const label = figmaFirst ? 'a Figma poll that finishes first' : 'natural order';
     baselineTest(`PR-5 acceptance A (new-project lsof guard), ${label}: today's Existing, Added and Needs Review`, { timeout: 20000 }, async () => {
@@ -255,5 +386,16 @@ function fasterLinkingCases() {
       assert.equal(result.scans, 1);
       assert.deepEqual(result.summary, EXPECTED.openSource);
     });
+    // Bryant D-F1: a first Figma poll that fails or is rate-limited leaves
+    // the project's baseline where base leaves it.
+    for (const firstScan of ['failed', 'rate-limited']) {
+      baselineTest(`PR-5 D-F1: a ${firstScan} first Figma poll, ${label}, reaches base's baseline state`, { timeout: 20000 }, async () => {
+        const result = await withLinkedAssetPresent(() => runScenario({
+          name: `Fast linking D-F1 ${firstScan} ${figmaFirst}`, figmaFirst, seed: seedOpenSource, firstScan,
+        }));
+        assert.equal(result.scans, 1);
+        assert.deepEqual(result.summary, EXPECTED.failedFirstPoll);
+      });
+    }
   }
 }

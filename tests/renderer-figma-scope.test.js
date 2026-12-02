@@ -676,13 +676,19 @@ test('Figma link preflight deadline stays below the renderer project-creation bo
   // PR-5: the whole link check (quick requests plus a nested node's streamed
   // read, 30 s to its first byte) stays below the creation boundary.
   const mainMatch = mainSource.match(/const FIGMA_LINK_PREFLIGHT_DEADLINE_MS = ([\d_]+);/);
-  const rendererMatch = rendererSource.match(/const PROJECT_CREATION_REQUEST_TIMEOUT_MS = ([\d_]+);/);
+  // Bryant D-timeout: the longer boundary applies only when a Figma link is
+  // supplied; creation without one keeps today's 30 s.
+  const rendererMatch = rendererSource.match(/const PROJECT_CREATION_FIGMA_REQUEST_TIMEOUT_MS = ([\d_]+);/);
+  const plainMatch = rendererSource.match(/const PROJECT_CREATION_REQUEST_TIMEOUT_MS = ([\d_]+);/);
   assert.ok(mainMatch);
   assert.ok(rendererMatch);
+  assert.ok(plainMatch);
   const preflightMs = Number(mainMatch[1].replace(/_/g, ''));
   const creationMs = Number(rendererMatch[1].replace(/_/g, ''));
   assert.ok(preflightMs >= 30_000, 'the check covers the 30 s first-byte limit');
   assert.ok(preflightMs < creationMs);
+  assert.equal(creationMs, 60_000);
+  assert.equal(Number(plainMatch[1].replace(/_/g, '')), 30_000);
 });
 
 test('Edit Figma Link keeps the saved URL out of the renderer and preserves it when blank', async () => {
@@ -5924,7 +5930,7 @@ test('never-settling project creation fails closed with restart guidance and ign
 
   const createPromise = renderer.createProject();
   await Promise.resolve();
-  const watchdog = timers.find(timer => timer.delay === 90000);
+  const watchdog = timers.find(timer => timer.delay === 30000);
   assert.ok(watchdog);
   assert.equal(createCalls, 1);
   watchdog.callback();
@@ -7992,7 +7998,7 @@ for (const outcome of ['transport', 'unknown-typed', 'deadline']) test(`recovery
   const f = settledRecoveryFixture(t); const creating = f.start();
   if (outcome === 'transport') f.reject(new Error('transport disappeared'));
   else if (outcome === 'unknown-typed') f.settle({ error: 'unknown_persistence' });
-  else f.fire(90000);
+  else f.fire(30000);
   await creating; f.assertLocked('unresolved'); f.expire(true); f.allow(2);
   f.reads[0].resolve(f.list()); if (outcome === 'deadline') f.persist();
   await recoveryTurn(); f.assertLocked('unresolved'); await f.start(); assert.equal(f.creates(), 1);
@@ -9778,4 +9784,99 @@ test('PR-5: the preload exposes figma:scan-progress and the busy style replaces 
   const css = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'styles.css'), 'utf8');
   assert.match(css, /\.app-btn\.is-figma-checking:disabled,[\s\S]*?background: var\(--black\);[\s\S]*?cursor: progress;/);
   assert.match(css, /\.app-btn\.is-figma-checking::before,[\s\S]*?animation: figma-check-spin/);
+});
+
+// ---------- PR-5 fix round 1 ----------
+
+test('PR-5 fix: creation waits 60 s with a Figma link and 30 s without (D-timeout)', async () => {
+  for (const [figmaUrl, expectedDelay] of [['https://www.figma.com/design/ABC123/File?node-id=2-1', 60000], [null, 30000]]) {
+    const { document } = createInteractiveRendererDom();
+    const timers = [];
+    const delayed = createDeferred();
+    const renderer = loadRendererHelpers(document, {
+      crate: { createProject: async () => delayed.promise, getProjects: async () => [] },
+    }, {
+      setTimeout: (callback, delay) => { timers.push({ callback, delay }); return timers.length; },
+      clearTimeout: () => {},
+    });
+    renderer.setupEventListeners();
+    document.getElementById('input-project-name').value = 'Boundary';
+    if (figmaUrl) {
+      vm.runInContext('state.figmaSectionExpanded = true', renderer);
+      document.getElementById('input-figma-url').value = figmaUrl;
+    }
+    const creating = renderer.createProject();
+    await Promise.resolve();
+    assert.ok(timers.some(timer => timer.delay === expectedDelay), `watchdog ${expectedDelay} ms`);
+    assert.equal(timers.some(timer => timer.delay === (expectedDelay === 60000 ? 30000 : 60000)), false);
+    delayed.resolve({ error: 'max_projects_reached' });
+    await creating;
+  }
+});
+
+test('PR-5 fix: a reopened Edit Figma Link never shows an earlier Save as busy (D-save)', async () => {
+  const { document } = createInteractiveRendererDom();
+  const firstSave = createDeferred();
+  const calls = [];
+  const projects = ['project-a', 'project-b'].map(id => ({
+    id, name: id, status: 'watching', files: [], pendingFiles: [],
+    figmaScopeMode: 'current-page', figmaTrackedFiles: [], figmaSession: { trackedFiles: [] },
+  }));
+  const renderer = loadRendererHelpers(document, {
+    crate: {
+      setProjectFigmaLink: async (projectId) => {
+        calls.push(projectId);
+        return calls.length === 1 ? firstSave.promise : { success: false, error: 'figma_file_unavailable' };
+      },
+      getProjects: async () => projects,
+    },
+  });
+  renderer.testProjects = projects;
+  vm.runInContext('state.projects = testProjects', renderer);
+  const save = document.getElementById('btn-edit-figma-save');
+  save.textContent = 'Save';
+  renderer.openEditFigmaLinkModal('project-a');
+  document.getElementById('edit-figma-url').value = 'https://www.figma.com/design/ABC123/File?node-id=2-1';
+  const pending = renderer.saveEditFigmaLinkModal();
+  await Promise.resolve();
+  assert.equal(save.getAttribute('aria-busy'), 'true');
+  // Close while the check runs, then open the modal for another project.
+  renderer.closeEditFigmaLinkModal();
+  renderer.openEditFigmaLinkModal('project-b');
+  assert.equal(save.getAttribute('aria-busy'), 'false', 'the reopened modal starts clean');
+  assert.equal(save.disabled, false);
+  assert.equal(save.textContent, 'Save');
+  document.getElementById('edit-figma-url').value = 'https://www.figma.com/design/DEF456/File?node-id=2-1';
+  await renderer.saveEditFigmaLinkModal();
+  assert.deepEqual(calls, ['project-a', 'project-b'], 'the new opening can save at once');
+  assert.equal(save.getAttribute('aria-busy'), 'false');
+  // The old request ending later does not touch the current opening.
+  firstSave.resolve({ success: false, error: 'figma_slow_response' });
+  await pending;
+  assert.equal(save.getAttribute('aria-busy'), 'false');
+  assert.equal(save.textContent, 'Save');
+});
+
+test('PR-5 fix: the progress line clears on scan end and account change, and a multi-day wait shows its date', () => {
+  const { document } = createInteractiveRendererDom();
+  const renderer = loadRendererHelpers(document, { crate: {} });
+  const now = new Date(2026, 11, 2, 16, 0, 0).getTime();
+  const later = now + 3 * 24 * 60 * 60 * 1000;
+  const text = renderer.getFigmaScanProgressText({ phase: 'waiting', retryAt: later }, now);
+  assert.equal(text, `Waiting for Figma until ${new Date(later).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}`);
+  assert.notEqual(text, `Waiting for Figma until ${new Date(later).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`);
+
+  const line = createElementStub('div');
+  line.setAttribute('data-project-id', 'p1');
+  const originalQuery = document.querySelectorAll.bind(document);
+  document.querySelectorAll = selector => (selector === '.figma-scan-progress' ? [line] : originalQuery(selector));
+  renderer.applyFigmaScanProgress({ projectId: 'p1', phase: 'reading', current: null, total: null, retryAt: null, timestamp: now });
+  assert.equal(line.textContent, 'Reading Figma file\u2026');
+  renderer.clearFigmaScanProgressRow('p1', { keepWaiting: true });
+  assert.equal(line.textContent, '', 'a finished scan clears its reading line at once');
+  renderer.applyFigmaScanProgress({ projectId: 'p1', phase: 'waiting', current: null, total: null, retryAt: Date.now() + 60_000, timestamp: now });
+  renderer.clearFigmaScanProgressRow('p1', { keepWaiting: true });
+  assert.notEqual(line.textContent, '', 'a wait for Figma survives the scan-complete message');
+  renderer.clearFigmaScanProgressRow('p1');
+  assert.equal(line.textContent, '');
 });

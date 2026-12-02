@@ -6,9 +6,11 @@ try {
 
 // ===== Constants =====
 const MAX_PROJECTS = 7;
-// Above main's whole Figma link check (45 s; a nested layer's streamed read
-// may wait 30 s for Figma's first byte) plus starting the watch session.
-const PROJECT_CREATION_REQUEST_TIMEOUT_MS = 90000;
+const PROJECT_CREATION_REQUEST_TIMEOUT_MS = 30000;
+// With a Figma link, creation first waits for main's link check (at most
+// 45 s; a nested layer's streamed read may wait 30 s for Figma's first byte),
+// so the boundary is longer only then (PR-5, Bryant decision D-timeout).
+const PROJECT_CREATION_FIGMA_REQUEST_TIMEOUT_MS = 60000;
 const ADD_FILES_RENDER_RECONCILE_TIMEOUT_MS = 12000;
 const PRESENTATION_FILE_EXTS = new Set(['.ppt', '.pptx', '.key']);
 const PRIMARY_WORKING_FILE_EXTS = new Set([
@@ -214,7 +216,12 @@ function getFigmaScanProgressText(progress, now = Date.now()) {
     }
     case 'waiting': {
       if (!Number.isSafeInteger(progress.retryAt) || progress.retryAt <= now) return '';
-      const time = new Date(progress.retryAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+      // A wait that ends on another day shows the date too (Fable F4).
+      const end = new Date(progress.retryAt);
+      const sameDay = end.toDateString() === new Date(now).toDateString();
+      const time = sameDay
+        ? end.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+        : end.toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
       return `Waiting for Figma until ${time}`;
     }
     default:
@@ -1453,7 +1460,10 @@ async function createProject() {
     const createOutcome = await Promise.race([
       createRequest,
       new Promise(resolve => {
-        createRequestTimer = setTimeout(() => resolve(timeoutResult), PROJECT_CREATION_REQUEST_TIMEOUT_MS);
+        createRequestTimer = setTimeout(
+          () => resolve(timeoutResult),
+          figmaUrl ? PROJECT_CREATION_FIGMA_REQUEST_TIMEOUT_MS : PROJECT_CREATION_REQUEST_TIMEOUT_MS
+        );
       }),
     ]);
     if (createOutcome === timeoutResult) {
@@ -4649,6 +4659,8 @@ function acceptAccountSnapshot(snapshot) {
   accountStatus = snapshot;
   if (!snapshot.canUseWorkspace || previousId !== snapshot.identity?.id) {
     accountWorkspaceEpoch++;
+    // No Figma progress line outlives the account it belonged to.
+    for (const projectId of Object.keys(state.figmaScanProgress)) clearFigmaScanProgressRow(projectId);
     projectCreationFollowUpRead?.detach();
     detachProjectCreationRecoveryRead();
   }
@@ -7199,6 +7211,8 @@ function openEditFigmaLinkModal(projectId) {
   const lease = claimModalLease('modal-edit-figma-link');
   if (!lease) return false;
   state.editFigmaProjectId = projectId;
+  // A new opening never inherits an earlier Save's busy state.
+  resetFigmaLinkSaveBusy();
 
   const urlInput = $('#edit-figma-url');
   const scopeInput = $('#edit-figma-scope');
@@ -7255,6 +7269,19 @@ function setFigmaLinkSaveBusy(button, busy, busyLabel = 'Checking Figma link\u20
   if (button.dataset) delete button.dataset.figmaIdleLabel;
 }
 
+// The Save request that owns the busy state, scoped to one opening of the
+// modal: a reopened modal never shows an older request's busy state
+// (PR-5 fix round 1, Bryant D-save).
+let figmaLinkSaveOwner = null;
+
+function resetFigmaLinkSaveBusy() {
+  figmaLinkSaveOwner = null;
+  const saveButton = $('#btn-edit-figma-save');
+  if (saveButton && typeof saveButton.getAttribute === 'function' && saveButton.getAttribute('aria-busy') === 'true') {
+    setFigmaLinkSaveBusy(saveButton, false);
+  }
+}
+
 async function persistFigmaLinkEdit(payload, successMessage) {
   const projectId = state.editFigmaProjectId;
   if (!projectId) return false;
@@ -7272,32 +7299,40 @@ async function persistFigmaLinkEdit(payload, successMessage) {
 
   const errorEl = $('#edit-figma-error');
   const saveButton = $('#btn-edit-figma-save');
-  if (saveButton && typeof saveButton.getAttribute === 'function' && saveButton.getAttribute('aria-busy') === 'true') return false;
+  // One request per opening of the modal.
+  if (figmaLinkSaveOwner && figmaLinkSaveOwner.sessionId === editModalSessionId) return false;
+  const owner = { sessionId: editModalSessionId };
+  figmaLinkSaveOwner = owner;
   setFigmaLinkSaveBusy(saveButton, true, payload && payload.action === 'remove' ? 'Saving\u2026' : 'Checking Figma link\u2026');
-  let result;
+  // The button stays busy until this request is fully handled, including the
+  // project refresh before the modal closes (Neon low 6).
   try {
-    result = await window.crate.setProjectFigmaLink(projectId, payload);
-  } finally {
-    setFigmaLinkSaveBusy(saveButton, false);
-  }
+    const result = await window.crate.setProjectFigmaLink(projectId, payload);
 
-  if (!result || !result.success) {
-    if (isCurrentEditModal() && errorEl) {
-      errorEl.textContent = getFigmaLinkErrorMessage(result && result.error) || 'Failed to save Figma link.';
-      errorEl.style.display = 'block';
+    if (!result || !result.success) {
+      if (isCurrentEditModal() && errorEl) {
+        errorEl.textContent = getFigmaLinkErrorMessage(result && result.error) || 'Failed to save Figma link.';
+        errorEl.style.display = 'block';
+      }
+      return false;
     }
-    return false;
-  }
 
-  if (!isCurrentEditModal()) return false;
-  const projects = await getAccountCurrentProjects();
-  if (!isCurrentEditModal()) return false;
-  state.projects = projects;
-  closeEditFigmaLinkModal();
-  renderFiles();
-  renderProjects();
-  showToast(successMessage);
-  return true;
+    if (!isCurrentEditModal()) return false;
+    const projects = await getAccountCurrentProjects();
+    if (!isCurrentEditModal()) return false;
+    state.projects = projects;
+    closeEditFigmaLinkModal();
+    renderFiles();
+    renderProjects();
+    showToast(successMessage);
+    return true;
+  } finally {
+    // Only the owner clears it; a reopened modal already started clean.
+    if (figmaLinkSaveOwner === owner) {
+      figmaLinkSaveOwner = null;
+      setFigmaLinkSaveBusy(saveButton, false);
+    }
+  }
 }
 
 async function saveEditFigmaLinkModal() {
@@ -7529,6 +7564,7 @@ function setupMainProcessListeners() {
 
   // Figma auth error notification
   window.crate.onFigmaAuthError((data) => {
+    if (data && typeof data.projectId === 'string') clearFigmaScanProgressRow(data.projectId);
     showToast(data.error || 'Figma token expired — reconnect in Settings');
     renderFigmaSettings();
   });
@@ -7543,6 +7579,9 @@ function setupMainProcessListeners() {
   // Figma scan complete notification
   window.crate.onFigmaScanComplete((data) => {
     state.figmaScanStartedAt = null;
+    // The scan is over: its reading or import line goes at once, without
+    // waiting for the throttled "idle" (a wait for Figma stays).
+    if (data && typeof data.projectId === 'string') clearFigmaScanProgressRow(data.projectId, { keepWaiting: true });
     const displayWarning = getFigmaWarningDisplayText(data.warning, data.retryAt);
     if (displayWarning) {
       state.lastFigmaWarning = displayWarning;
@@ -7567,6 +7606,7 @@ function setupMainProcessListeners() {
   // Figma scan error notification
   window.crate.onFigmaScanError((data) => {
     state.figmaScanStartedAt = null;
+    if (data && typeof data.projectId === 'string') clearFigmaScanProgressRow(data.projectId, { keepWaiting: true });
     updateFigmaScanStatus({
       errors: [data.error || 'Unknown error'],
       timestamp: Date.now(),
@@ -7590,6 +7630,13 @@ function applyFigmaScanProgress(data) {
     return;
   }
   updateFigmaScanProgressRows(data.projectId);
+}
+
+function clearFigmaScanProgressRow(projectId, { keepWaiting = false } = {}) {
+  const progress = state.figmaScanProgress[projectId];
+  if (!progress || (keepWaiting && progress.phase === 'waiting')) return;
+  delete state.figmaScanProgress[projectId];
+  updateFigmaScanProgressRows(projectId);
 }
 
 function updateFigmaScanProgressRows(projectId) {

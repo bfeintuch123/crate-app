@@ -3220,8 +3220,10 @@ const figmaNoMetaCheckedAt = new Map();
 function advanceFigmaConnectionGeneration() {
   figmaConnectionGeneration += 1;
   figmaNoMetaCheckedAt.clear();
-  // Link checks started for the previous connection stop and write nothing.
+  // Link checks started for the previous connection stop and write nothing,
+  // and no progress row of the old connection stays on screen.
   cancelFigmaConnectPreflights();
+  clearAllFigmaScanProgress({ notify: true });
   // Reads made with the old connection stop (socket and reader).
   closeFigmaReadOwners(null);
   return figmaConnectionGeneration;
@@ -3270,8 +3272,13 @@ function startFigmaConnectPreflights() {
       if (!isCurrent()) return;
       const project = getProjects().find(item => item.id === projectId);
       if (!project || !projectHasFigmaTrackedFiles(project)) return;
+      // The link and scope the check is about (Neon B2): an edit made while
+      // it runs makes its result stale.
+      const scopeRevision = getFigmaScopeRevision(projectId);
+      if (isFigmaScopeUpdatePending(projectId)) return;
       const preflight = await preflightProjectFigmaConnection(project, { signal: controller.signal });
       if (!isCurrent()) return;
+      if (getFigmaScopeRevision(projectId) !== scopeRevision || isFigmaScopeUpdatePending(projectId)) return;
       const latest = getProjects().find(item => item.id === projectId);
       if (!latest || !projectHasFigmaTrackedFiles(latest)) return;
       if (!preflight.success) {
@@ -3894,7 +3901,9 @@ function figmaLinkPreflightErrorForReason(reason) {
   if (reason === 'not-connected') return 'figma_not_connected';
   if (reason === 'invalid-token') return 'figma_invalid_token';
   if (reason === 'rate-limited') return 'figma_rate_limited';
-  if (reason === 'timeout') return 'figma_slow_response';
+  // Our own timeouts and Figma's "busy, try again" answer (PR-1's
+  // figma-busy) are both slowness (Neon low 7).
+  if (reason === 'timeout' || reason === 'figma-busy') return 'figma_slow_response';
   if (reason === 'access-denied' || reason === 'file-not-found') return 'figma_file_unavailable';
   if (
     reason === 'figma-current-page-no-page-or-node-param' ||
@@ -4011,6 +4020,7 @@ async function preflightTrackedFigmaLocator(locator, scopeMode, { signal = null 
   const noMeta = getFigmaRequestState().noMetaAt !== null;
 
   for (const candidate of figmaTrackedFileKeyDetails(locator)) {
+    if (signal && signal.aborted) return { success: false, error: 'figma_check_cancelled' };
     const remainingMs = deadlineAt - Date.now();
     if (remainingMs <= 0) return { success: false, error: 'figma_slow_response' };
     const validationKey = figmaLinkValidationKey(candidate.key, effectiveScopeMode, locator);
@@ -15944,10 +15954,19 @@ async function readFigmaScanOutcome({
       fileKeys.filter(key => typeof key === 'string' && key.trim())
     ).size;
     // The pending lock only: it keeps a local baseline from closing while
-    // the first Figma snapshot is still being read.
-    const baselineScan = teamIds.length > 0 || fileKeys.length > 0
-      ? beginFigmaAssetBaselineScan(projectId, scanStartedAt)
-      : null;
+    // the first Figma snapshot is still being read.  During this watch
+    // session's initial ps/lsof snapshot it is set only once that snapshot
+    // has settled (PR-5 fix round 1, Bryant D-F1): as at base, where the
+    // first Figma poll began after the snapshot, the snapshot's own scan can
+    // close the local baseline first, so a failed or rate-limited first poll
+    // leaves the project where base left it.
+    let baselineScan = null;
+    let baselineBeginDeferred = false;
+    if (teamIds.length > 0 || fileKeys.length > 0) {
+      baselineBeginDeferred = runAfterFigmaInitialSnapshot(projectId, activationToken, () => {
+        baselineScan = beginFigmaAssetBaselineScan(projectId, scanStartedAt);
+      }) === 'deferred';
+    }
 
     // Determine time window for scanning
     const lastScanMs = figmaScanTimestamps.get(projectId) || project.watchStartedAt || scanStartedAt;
@@ -16041,7 +16060,7 @@ async function readFigmaScanOutcome({
       hasFigmaRateLimitDiagnostic(candidateDiagnostics) ||
       retryAfterMs !== null;
     const canEstablishFigmaBaseline = !isRateLimited &&
-      !!baselineScan &&
+      (!!baselineScan || baselineBeginDeferred) &&
       isCompleteFigmaAssetBaselineSnapshot(scanResult, rawTrackedFiles);
     let rateLimitRetryAt = 0;
     if (isRateLimited) {
@@ -16118,6 +16137,7 @@ async function readFigmaScanOutcome({
       rateLimitRetryAt,
       canEstablishFigmaBaseline,
       baselinePendingAt: baselineScan ? baselineScan.pendingAt : null,
+      baselineBeginDeferred: baselineBeginDeferred && !baselineScan,
       downloads,
     };
     const pendingResult = authFailed
@@ -16171,6 +16191,16 @@ async function readFigmaScanOutcome({
  * watcher slot and never awaits, so the package check below is made in the
  * same synchronous turn as every write.  A skipped commit keeps its result.
  */
+// The pending time a commit completes the Figma baseline against.  A read
+// that started during the initial snapshot set its pending lock only when
+// the snapshot settled (D-F1), so it is read (or set) now; beginning again
+// is idempotent and returns the existing lock.
+function resolveFigmaBaselinePendingAt(projectId, outcome) {
+  if (!outcome.baselineBeginDeferred) return outcome.baselinePendingAt;
+  const begun = beginFigmaAssetBaselineScan(projectId, outcome.scanStartedAt);
+  return begun && Number.isSafeInteger(begun.pendingAt) ? begun.pendingAt : null;
+}
+
 function commitFigmaScanResult(projectId) {
   const outcome = figmaPendingCommits.get(projectId);
   if (!outcome) return { skipped: true, reason: 'no-pending-commit' };
@@ -16265,7 +16295,7 @@ function commitFigmaScanResult(projectId) {
       if (outcome.canEstablishFigmaBaseline) {
         // PR-5.3: waits for the initial snapshot of this watch session.
         runAfterFigmaInitialSnapshot(projectId, outcome.activationToken, () => (
-          completeFigmaAssetBaselineScan(projectId, scanStartedAt, isCurrent, outcome.baselinePendingAt)
+          completeFigmaAssetBaselineScan(projectId, scanStartedAt, isCurrent, resolveFigmaBaselinePendingAt(projectId, outcome))
         ));
       }
       // Notify renderer even when no assets found
@@ -16338,7 +16368,7 @@ function commitFigmaScanResult(projectId) {
     if (outcome.canEstablishFigmaBaseline && ingestionComplete) {
       // PR-5.3: waits for the initial snapshot of this watch session.
       runAfterFigmaInitialSnapshot(projectId, outcome.activationToken, () => (
-        completeFigmaAssetBaselineScan(projectId, scanStartedAt, isCurrent, outcome.baselinePendingAt)
+        completeFigmaAssetBaselineScan(projectId, scanStartedAt, isCurrent, resolveFigmaBaselinePendingAt(projectId, outcome))
       ));
     }
     const addedCount = inserted.addedCount;
@@ -16431,6 +16461,7 @@ function buildFigmaScanProgressPayload(projectId, progress = {}) {
 
 function sendFigmaScanProgressNow(state, payload) {
   state.lastSentAt = Date.now();
+  state.lastPhase = payload.phase;
   sendToRenderer('figma:scan-progress', { ...payload, timestamp: state.lastSentAt });
 }
 
@@ -16442,7 +16473,7 @@ function emitFigmaScanProgress(projectId, progress) {
   if (!payload) return;
   let state = figmaScanProgressState.get(projectId);
   if (!state) {
-    state = { lastSentAt: 0, pending: null, timer: null };
+    state = { lastSentAt: 0, lastPhase: null, pending: null, timer: null };
     figmaScanProgressState.set(projectId, state);
   }
   const waitMs = state.lastSentAt + FIGMA_SCAN_PROGRESS_INTERVAL_MS - Date.now();
@@ -16461,11 +16492,27 @@ function emitFigmaScanProgress(projectId, progress) {
   if (state.timer && typeof state.timer.unref === 'function') state.timer.unref();
 }
 
-function clearAllFigmaScanProgress() {
-  for (const state of figmaScanProgressState.values()) {
-    if (state.timer) clearTimeout(state.timer);
+// Ends a project's progress (PR-5 fix round 1, Neon medium): the pending
+// trailing message is cancelled, and a row that still shows progress is
+// cleared with one final "idle".  Used when polling stops (pause, delete,
+// a lost token) and when the Figma connection or account changes.
+function clearFigmaScanProgress(projectId, { notify = true } = {}) {
+  const state = figmaScanProgressState.get(projectId);
+  if (!state) return;
+  if (state.timer) clearTimeout(state.timer);
+  state.timer = null;
+  const showing = (state.pending && state.pending.phase !== 'idle') ||
+    (state.lastPhase !== null && state.lastPhase !== 'idle');
+  figmaScanProgressState.delete(projectId);
+  if (notify && showing) {
+    sendToRenderer('figma:scan-progress', {
+      projectId, phase: 'idle', current: null, total: null, retryAt: null, timestamp: Date.now(),
+    });
   }
-  figmaScanProgressState.clear();
+}
+
+function clearAllFigmaScanProgress({ notify = false } = {}) {
+  for (const projectId of [...figmaScanProgressState.keys()]) clearFigmaScanProgress(projectId, { notify });
 }
 
 // ---------- Initial snapshot gate (plan PR-5.3) ----------
@@ -16612,6 +16659,7 @@ function stopFigmaPolling(projectId) {
   figmaManualScanInFlight.delete(projectId);
   figmaScanTimestamps.delete(projectId);
   figmaRateLimitBackoffs.delete(projectId);
+  clearFigmaScanProgress(projectId);
 }
 
 // --- Photoshop + InDesign Polling (v2.3.0) ---

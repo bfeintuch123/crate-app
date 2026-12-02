@@ -28,6 +28,7 @@ const {
   createByteBudget,
   fetchBufferWithLimits,
   fetchStreamWithLimits,
+  linkTrackedFigmaNetworkSignal,
 } = require('./figma-network');
 const fs = require('fs');
 const path = require('path');
@@ -1730,7 +1731,10 @@ class FigmaParser extends BaseParser {
             try {
               await this._fetchAPI('/me', token, apiBudget, { signal });
             } catch (meError) {
-              if (classifyFigmaParserFailure(meError) === 'invalid-token') {
+              // As autoTrackScan and figma:connect: /me answering 401 or 403
+              // means the token itself is rejected (Neon B3).
+              const meReason = classifyFigmaParserFailure(meError);
+              if (meReason === 'invalid-token' || meReason === 'access-denied') {
                 return { valid: false, reason: 'invalid-token', retryAfterMs: null };
               }
             }
@@ -1808,6 +1812,9 @@ class FigmaParser extends BaseParser {
     const scopeEntry = { scopeMode: 'current-page', requestedPageId: null, requestedNodeId: nodeId };
     let located = null;
     const local = new AbortController();
+    // The early stop aborts this child signal; the caller's tracker still
+    // counts the request, so identical checks never overlap (Neon B1).
+    linkTrackedFigmaNetworkSignal(local.signal, signal);
     const onCallerAbort = () => local.abort();
     if (signal) {
       if (signal.aborted) local.abort();

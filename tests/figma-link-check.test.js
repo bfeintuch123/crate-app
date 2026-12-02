@@ -135,7 +135,9 @@ test('Entire File: a token known to lack /meta goes straight to ?depth=1', async
 });
 
 test('Entire File: 403 on both version requests asks /me once (Bryant decision)', async () => {
-  for (const [meStatus, expectedReason] of [[401, 'invalid-token'], [200, 'access-denied']]) {
+  // /me answering 401 or 403 means the token itself is rejected, as in
+  // autoTrackScan and figma:connect (Neon B3).
+  for (const [meStatus, expectedReason] of [[401, 'invalid-token'], [403, 'invalid-token'], [200, 'access-denied']]) {
     const { parser, requests } = loadParserWithFetch(endpoint => {
       if (endpoint === `/files/${K}/meta` || endpoint === `/files/${K}?depth=1`) return figmaError(403);
       if (endpoint === '/me') return meStatus === 200 ? jsonResponse({ id: 'u' }) : figmaError(meStatus);
@@ -402,4 +404,66 @@ test('early locate stays off when an ancestor is not fully known, or inside an e
   // A node that is itself a page (decided at its type, before its name).
   assert.deepEqual(locate('{"document":{"id":"0:0","type":"DOCUMENT","children":[{"id":"1:1","type":"CANVAS","name":"P","children":[]}]}}', '1:1'),
     { pageId: '1:1', pageName: null });
+});
+
+test('a nested-node check counts its streamed request on the caller\'s tracker, even after stopping early (Neon B1)', async () => {
+  // The repro: a check aborted by its caller while the streamed ?ids= fetch
+  // ignores the abort.  The caller's settlement must wait for that fetch, so
+  // an identical check cannot start beside it.
+  let releaseStream;
+  let streamStarted;
+  const streamStartedPromise = new Promise(resolve => { streamStarted = resolve; });
+  const { parser } = loadParserWithFetch(endpoint => {
+    if (endpoint === `/files/${K}?depth=1`) return jsonResponse(PAGE_LIST);
+    if (endpoint === `/files/${K}?ids=5%3A2`) {
+      streamStarted();
+      return new Promise(resolve => { releaseStream = () => resolve(jsonResponse(NODE_DOCUMENT)); });
+    }
+    throw new Error(`unexpected ${endpoint}`);
+  });
+  const controller = new AbortController();
+  const settlement = trackFigmaNetworkOperation(controller.signal);
+  let settled = false;
+  settlement.then(() => { settled = true; });
+  const pending = parser.validateTrackedFileScope(K, { scopeMode: 'current-page', requestedNodeId: '5:2' }, { signal: controller.signal });
+  await streamStartedPromise;
+  controller.abort();
+  const result = await pending;
+  assert.equal(result.valid, false);
+  finalizeFigmaNetworkOperationTracking(controller.signal);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(settled, false, 'the streamed fetch that ignored the abort is still counted');
+  releaseStream();
+  for (let attempt = 0; attempt < 20 && !settled; attempt++) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(settled, true);
+});
+
+test('the early stop of a located node also keeps its request counted until it settles', async () => {
+  let releaseTail;
+  const head = '{"document":{"id":"0:0","type":"DOCUMENT","children":[{"id":"1:2","type":"CANVAS","name":"Page Two","children":[' +
+    '{"id":"5:2","type":"FRAME","name":"Layer","children":[';
+  // The tail never comes until released, and the body ignores destroy.
+  async function* body() {
+    yield Buffer.from(head);
+    await new Promise(resolve => { releaseTail = resolve; });
+    yield Buffer.from(']}]}]}}');
+  }
+  let fetchSettled = false;
+  const { parser } = loadParserWithFetch(endpoint => {
+    if (endpoint === `/files/${K}?depth=1`) return jsonResponse(PAGE_LIST);
+    const response = streamResponse({ body: Readable.from(body()) });
+    return new Promise(resolve => setImmediate(() => { fetchSettled = true; resolve(response); }));
+  });
+  const controller = new AbortController();
+  const settlement = trackFigmaNetworkOperation(controller.signal);
+  let settled = false;
+  settlement.then(() => { settled = true; });
+  const result = await parser.validateTrackedFileScope(K, { scopeMode: 'current-page', requestedNodeId: '5:2' }, { signal: controller.signal });
+  assert.equal(result.valid, true);
+  assert.equal(result.scope.lockedPageId, '1:2');
+  finalizeFigmaNetworkOperationTracking(controller.signal);
+  for (let attempt = 0; attempt < 20 && !settled; attempt++) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(fetchSettled, true);
+  assert.equal(settled, true, 'once the located read has settled, the check is free');
+  if (releaseTail) releaseTail();
 });

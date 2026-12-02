@@ -2060,8 +2060,10 @@ for (const [reason, expectedError] of [
   ['access-denied', 'figma_file_unavailable'],
   ['file-not-found', 'figma_file_unavailable'],
   ['rate-limited', 'figma_rate_limited'],
-  // PR-5: slowness has its own honest message.
+  // PR-5: slowness has its own honest message, for our own timeouts and for
+  // Figma's "busy, try again" answer (fix round 1, Neon low 7).
   ['timeout', 'figma_slow_response'],
+  ['figma-busy', 'figma_slow_response'],
 ]) {
   test(`projects:create rejects Figma preflight ${reason} without persisting a project`, async () => {
     nextFigmaLinkValidation = { valid: false, reason };
@@ -6256,5 +6258,51 @@ test('figma:scan-progress carries counts only, at most once a second, and ends i
   for (const payload of importing) {
     assert.equal(payload.total, 3);
     assert.ok(payload.current >= 0 && payload.current < 3);
+  }
+});
+
+// ---------- PR-5 fix round 1 ----------
+
+test('a background check for an old link changes nothing after the link was edited (Neon B2)', async () => {
+  const [project] = await createLinkedProjectsWithoutToken(1);
+  const gate = gatedFigmaLinkValidations();
+  assert.equal((await callIpc('figma:connect', 'test-token')).success, true);
+  await waitForCondition(() => gate.pending.length === 1, 'the background check of the old link starts');
+  // The user replaces the link while that check runs; this check passes.
+  nextFigmaLinkValidation = JSON.parse(JSON.stringify(VERIFIED_PAGE_ONE));
+  const relinked = await callIpc('projects:set-figma-link', project.id, {
+    action: 'replace', url: 'https://www.figma.com/file/NEWLINK5/Brand-Cloud?page-id=1%3A1', scopeMode: 'current-page',
+  });
+  assert.equal(relinked.success, true);
+  await waitForActiveFigmaPollerCount(1);
+  // The old link's check now fails: it must neither mark the new link nor
+  // stop its polling.
+  gate.pending[0].resolve({ valid: false, reason: 'access-denied' });
+  await waitForFigmaLinkChecksSettled();
+  await new Promise(resolve => originalSetTimeout(resolve, 20));
+  assert.equal(await getActiveFigmaPollerCount(), 1, 'the new link keeps polling');
+  const tracked = (await callIpc('projects:get-all')).find(item => item.id === project.id).figmaSession.trackedFiles[0];
+  assert.notEqual(tracked.statusReason, 'figma-connection-invalid', 'the new link is not marked "not connected"');
+});
+
+test('stopping polling or disconnecting clears a project\'s progress line (Neon medium)', async () => {
+  const progressFor = (projectId) => rendererMessages
+    .filter(message => message.channel === 'figma:scan-progress' && message.data.projectId === projectId)
+    .map(message => message.data.phase);
+  for (const ending of ['pause', 'disconnect']) {
+    const project = await createConnectedFigmaProject(`PR5 progress cleared on ${ending}`);
+    nextFigmaScanResult = figmaRateLimitedScanResult(60_000, []);
+    rendererMessages.length = 0;
+    await callIpc('figma:scan-project', project.id);
+    await waitForCondition(() => progressFor(project.id).includes('waiting'), 'the row shows a wait for Figma');
+    assert.equal(progressFor(project.id).includes('idle'), false, 'a wait is not cleared by the scan ending');
+    if (ending === 'pause') await callIpc('projects:pause', project.id);
+    else await callIpc('figma:disconnect');
+    await waitForCondition(() => progressFor(project.id).at(-1) === 'idle', `${ending} clears the row`);
+    // No trailing message arrives afterwards.
+    const count = progressFor(project.id).length;
+    await new Promise(resolve => originalSetTimeout(resolve, 1200));
+    assert.equal(progressFor(project.id).length, count, 'no progress timer outlives the stop');
+    await callIpc('projects:delete-all');
   }
 });
