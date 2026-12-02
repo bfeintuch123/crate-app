@@ -255,7 +255,8 @@ function loadMainStatusRules() {
       'getFigmaFailureCategory', 'normalizeFigmaFetchStatus', 'getFigmaTrackedFileScanStatus',
       'isValidFigmaCurrentPagePackageScope', 'didFigmaPrePackageScanSucceed',
     ].map(name => extractTopLevelFunction(source, name)),
-    'globalThis.rules = { getFigmaFailureCategory, getFigmaTrackedFileScanStatus, didFigmaPrePackageScanSucceed };',
+    'globalThis.rules = { getFigmaFailureCategory, getFigmaTrackedFileScanStatus, didFigmaPrePackageScanSucceed, '
+      + 'isValidFigmaCurrentPagePackageScope, FIGMA_FETCH_STATUS_VALUES };',
   ].join('\n');
   const context = {
     getFigmaScanRetryAfterMs: () => null,
@@ -323,4 +324,48 @@ test('row status is ready only for a complete read; failures are categorized hon
   assert.equal(getFigmaFailureCategory({ fileFetchStatus: 'success', assetFetchStatus: 'failed', assetFetchFailureReason: 'incomplete' }), 'unknown');
   assert.equal(getFigmaFailureCategory({ fileFetchStatus: 'success', assetFetchStatus: 'failed', assetFetchFailureReason: 'rate-limited' }), 'rate-limited');
   assert.equal(getFigmaFailureCategory({ fileFetchStatus: 'success', assetFetchStatus: 'success' }), null);
+});
+
+test('the fetch status values are pinned and the Current Page check rejects every non-success image status', () => {
+  const { isValidFigmaCurrentPagePackageScope, FIGMA_FETCH_STATUS_VALUES } = loadMainStatusRules();
+  assert.deepEqual([...FIGMA_FETCH_STATUS_VALUES].sort(), ['failed', 'not-attempted', 'success', 'unknown']);
+  const tracked = { key: 'KEY2', scopeMode: 'current-page', requestedPageId: '1:1' };
+  const entry = assetFetchStatus => ({
+    scopeMode: 'current-page', lockStatus: 'locked', lockedPageId: '1:1', fileFetchStatus: 'success', assetFetchStatus,
+  });
+  assert.equal(isValidFigmaCurrentPagePackageScope(tracked, entry('success')), true);
+  for (const status of ['failed', 'not-attempted', 'unknown', undefined, null]) {
+    assert.equal(isValidFigmaCurrentPagePackageScope(tracked, entry(status)), false, String(status));
+  }
+});
+
+test('a prototype link keeps its own copy for any read failure', async () => {
+  const { parser } = loadParserWithFetch(() => streamResponse({ chunks: ['{}'], headers: { 'content-length': String(200 * MB) } }));
+  const result = await quietly(() => parser.extractAssetsFromFileKey('KEY1', { ...CURRENT_PAGE, candidateSource: 'prototype-route' }));
+  assert.equal(result.scope.fileFetchFailureReason, 'response-too-large');
+  assert.match(result.scope.warning, /prototype link/);
+});
+
+test('a failed image map is not reported as "no exportable assets"', async () => {
+  // The page's only image comes from a component defined on another page, so
+  // there is an image ref but no image node on the locked page.
+  const document = {
+    document: {
+      id: '0:0', type: 'DOCUMENT', children: [
+        { id: '1:1', type: 'CANVAS', name: 'Page One', children: [{ id: '2:1', type: 'INSTANCE', name: 'Card', componentId: '9:1' }] },
+        { id: '1:2', type: 'CANVAS', name: 'Components', children: [
+          { id: '9:1', type: 'COMPONENT', name: 'Card', children: [
+            { id: '9:2', type: 'RECTANGLE', name: 'Photo', fills: [{ type: 'IMAGE', imageRef: 'ref-component' }] },
+          ] },
+        ] },
+      ],
+    },
+  };
+  const { parser } = loadParserWithFetch(endpoint => (
+    endpoint === '/files/KEY1' ? jsonResponse(document) : jsonResponse({ err: 'down' }, 503)
+  ));
+  const result = await quietly(() => parser.extractAssetsFromFileKey('KEY1', CURRENT_PAGE));
+  assert.equal(result.scope.assetFetchStatus, 'failed');
+  assert.notEqual(result.scope.statusReason, 'figma-current-page-zero-image-refs');
+  assert.match(result.scope.warning, /did not return every image|could not get every image/);
 });

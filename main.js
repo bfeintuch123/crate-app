@@ -3940,6 +3940,12 @@ function migrateProjectFigmaLinkPrivacy(project) {
         ? normalizedResolvedKey
         : null;
       if (rebuiltSession.scopeMode === FIGMA_SCOPE_ENTIRE_FILE) {
+        const staleRateLimit = !persistedRateLimitRetryAt && (
+          normalizeFigmaFailureCategory(rawSessionEntry.failureCategory) === 'rate-limited' ||
+          rawSessionEntry.statusReason === 'figma-current-page-rate-limited'
+        );
+        // An expired cooldown is not a failure to keep showing.
+        if (rawSessionEntry.lockStatus === 'unresolved' && staleRateLimit) return rebuiltEntry;
         if (rawSessionEntry.lockStatus === 'unresolved') {
           // A failed Entire File read stays visible after restart.
           return {
@@ -4104,8 +4110,19 @@ function clearProjectFigmaConnectionUnavailable(projectId, verifiedPreflights = 
         statusReason: verified.scope.statusReason,
         failureCategory: getFigmaFailureCategory(verified.scope),
         warning: null,
+        // A reconnect starts over: no earlier read result carries across.
+        fileFetchStatus: null,
+        fileFetchFailureReason: null,
+        assetFetchStatus: null,
+        assetFetchFailureReason: null,
+        readDeferredReason: null,
+        readDeferredUntil: null,
       };
-      for (const field of ['resolvedKey', 'lockStatus', 'lockedPageId', 'lockedPageName', 'statusReason', 'failureCategory', 'warning']) {
+      for (const field of [
+        'resolvedKey', 'lockStatus', 'lockedPageId', 'lockedPageName', 'statusReason', 'failureCategory', 'warning',
+        'fileFetchStatus', 'fileFetchFailureReason', 'assetFetchStatus', 'assetFetchFailureReason',
+        'readDeferredReason', 'readDeferredUntil',
+      ]) {
         if (trackedFile[field] === replacement[field]) continue;
         trackedFile[field] = replacement[field];
         changed = true;
@@ -15285,8 +15302,10 @@ async function pollFigmaForProjectCore(projectId, isInitialScan = false, activat
 
     // Added assets do not hide a partial result: if any file's images were
     // not all returned, its errors and warning stay visible.
+    // Any file that was not read completely keeps the scan's errors visible,
+    // even when another file added assets.
     const hasAssetFetchFailure = (scanResult.scopeEntries || []).some(entry => (
-      entry && entry.fileFetchStatus === 'success' && entry.assetFetchStatus === 'failed'
+      entry && (entry.fileFetchStatus !== 'success' || entry.assetFetchStatus !== 'success')
     ));
     const keepScanIssues = addedCount === 0 || hasAssetFetchFailure;
     const errors = keepScanIssues ? sanitizeFigmaRendererIssues(scanResult.errors) : [];

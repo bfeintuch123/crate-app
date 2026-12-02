@@ -1677,7 +1677,7 @@ function getFigmaFailureAction(category, retryAt = null) {
       return 'This page has no exportable image assets.';
     case 'unknown':
     default:
-      return 'Check your Figma connection and try again.';
+      return 'Use Scan Now in Settings to try again. If it keeps failing, check the Figma link.';
   }
 }
 
@@ -6351,8 +6351,14 @@ function getFigmaPackageRecoveryMessage(project) {
       return 'Check access or replace the Figma link, then try packaging again.';
     case 'scope':
       return 'Use the exact Figma page or layer link, or replace the Figma link, then try packaging again.';
+    case 'too-large':
+      return 'This Figma file is too large for Crate to read yet. Remove the Figma link or use a smaller file, then try packaging again.';
+    case 'figma-busy':
+      return 'Figma did not respond in time. Try packaging again in a moment.';
+    case 'figma-changed':
+      return 'The Figma file changed. Try packaging again to read the latest version.';
     case 'unknown':
-      return 'Check your Figma connection and try again.';
+      return 'Use Scan Now in Settings to try again. If it keeps failing, check the Figma link.';
     default:
       return PACKAGE_REVIEW_RECOVERY_MESSAGE;
   }

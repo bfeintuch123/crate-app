@@ -1970,7 +1970,8 @@ class FigmaParser extends BaseParser {
       const nodeNames = {};
       this._findImageNodes(scopedRoot, imageNodeIds, nodeNames);
       if (imageNodeIds.length === 0) {
-        if (scope.scopeMode === 'current-page') {
+        // A failed or partial image map is not "no exportable assets".
+        if (scope.scopeMode === 'current-page' && !assetFetchFailed) {
           scope.statusReason = FIGMA_SCOPE_REASONS.ZERO_IMAGE_REFS;
           scope.warning = scope.warning || currentPageScopeWarning(scope.statusReason);
           warnings.push(redactFigmaParserText(scope.warning));
@@ -2075,7 +2076,10 @@ class FigmaParser extends BaseParser {
       // Rate limits keep their existing cooldown copy.  Otherwise a known
       // size or timing reason gets honest copy in both scopes; Current Page
       // keeps its scope-specific text for every other reason.
-      const reasonWarning = fileFetchFailureReason === 'rate-limited'
+      // A prototype link keeps its own copy: it tells the user to paste a
+      // design link, which is the fix whatever the transport reason was.
+      const reasonWarning = fileFetchFailureReason === 'rate-limited' ||
+        statusReason === FIGMA_SCOPE_REASONS.PROTOTYPE_FILE_FETCH_FAILED
         ? null
         : figmaFileFetchFailureWarning(isCurrentPage, fileFetchFailureReason);
       const warning = reasonWarning

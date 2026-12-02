@@ -5237,3 +5237,54 @@ test('replacing the Figma link purges stored scan state so the new link is read'
   }
   assert.equal(apiRequests.includes('/v1/files/FIG22'), true, 'the link change reads at once, without waiting for the poller');
 });
+
+// ---------- PR-1 review follow-ups ----------
+
+test('added assets do not hide a scan whose images were incomplete', async () => {
+  const project = await createConnectedFigmaProject('Figma Partial Images Stay Visible');
+  setFigmaDownloadResponse('partial image bytes');
+  const warning = 'Crate read this Figma file, but could not get every image from Figma. Do not package until a scan gets them all.';
+  nextFigmaScanResult = {
+    ...figmaScanResult([{
+      url: 'https://cdn.figma.example/partial.png',
+      nodeId: 'node-partial',
+      imageRef: 'img-partial',
+      name: 'Partial Image',
+      format: 'png',
+      figmaFileKey: 'FIG22',
+      figmaFileName: 'Brand Cloud',
+      figmaPageId: '1:1',
+      figmaPageName: 'Page One',
+    }], [honestStatusScopeEntry({ assetFetchStatus: 'failed', assetFetchFailureReason: 'incomplete', warning })]),
+    errors: ['Image-fill recovery did not return every tracked Figma asset.'],
+    warnings: [warning],
+  };
+  rendererMessages.length = 0;
+  assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+  const complete = rendererMessages.filter(message => message.channel === 'figma:scan-complete').pop();
+  assert.ok(complete, 'figma:scan-complete is sent');
+  assert.equal(complete.data.addedCount, 1);
+  assert.equal(complete.data.errors.length, 1, 'errors stay visible although an asset was added');
+  assert.equal(complete.data.warning, warning);
+});
+
+test('an expired Entire File rate limit is not kept as a failure after a restart', async () => {
+  const project = await createConnectedFigmaProject('Figma Entire File Cooldown Ends', 'entire-file');
+  const projects = fakeStoreInstance.get('projects');
+  const stored = projects.find(item => item.id === project.id);
+  const rateLimitWarning = 'Figma is temporarily rate limiting this scan. Crate will retry after a cooldown; no Figma assets will be captured for this file in this session until Figma allows the request.';
+  Object.assign(stored.figmaSession.trackedFiles[0], {
+    lockStatus: 'unresolved',
+    statusReason: 'figma-current-page-rate-limited',
+    failureCategory: 'rate-limited',
+    warning: rateLimitWarning,
+  });
+  stored.figmaSession.warnings = [rateLimitWarning];
+  delete stored.figmaSession.rateLimitRetryAt;
+  fakeStoreInstance.set('projects', projects);
+
+  const fresh = (await callIpc('projects:get-all')).find(item => item.id === project.id);
+  assert.equal(fresh.figmaSession.trackedFiles[0].lockStatus, 'entire-file');
+  assert.equal(fresh.figmaSession.trackedFiles[0].failureCategory ?? null, null);
+  assert.deepEqual(fresh.figmaSession.warnings, []);
+});
