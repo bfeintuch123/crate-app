@@ -140,7 +140,6 @@ class ByteCollector {
     if (end <= start) return;
     this.length += end - start;
     if (this.length > this.limit) throw new FigmaReaderError('too-large');
-    this.charge(end - start);
     // Copy: the source chunk is not kept.
     this.parts.push(Buffer.from(buffer.subarray(start, end)));
   }
@@ -148,7 +147,6 @@ class ByteCollector {
   pushByte(byte) {
     this.length += 1;
     if (this.length > this.limit) throw new FigmaReaderError('too-large');
-    this.charge(1);
     this.parts.push(Buffer.from([byte]));
   }
 
@@ -165,6 +163,10 @@ function createFigmaDocumentTokenizer(limits = FIGMA_READER_LIMITS) {
   let nodeCount = 0;
   let keptEntries = 0;
   const keptStringBudget = { used: 0, limit: limits.maxTotalKeptStringBytes };
+  const chargeKeptString = (bytes) => {
+    keptStringBudget.used += bytes;
+    if (keptStringBudget.used > keptStringBudget.limit) throw new FigmaReaderError('too-large');
+  };
   const countKept = () => {
     keptEntries += 1;
     if (keptEntries > limits.maxKeptEntries) throw new FigmaReaderError('too-large');
@@ -192,7 +194,12 @@ function createFigmaDocumentTokenizer(limits = FIGMA_READER_LIMITS) {
       return;
     }
     const frame = top();
-    if (keep) countKept();
+    if (keep) {
+      countKept();
+      // Only strings the slim copy actually keeps count against the budget
+      // (keys and skipped values are transient).
+      if (typeof value === 'string') chargeKeptString(Buffer.byteLength(value));
+    }
     if (frame.kind === 'object') {
       if (keep && frame.target && frame.pendingKey !== null) {
         // An own data property, as JSON.parse creates, even for "__proto__".
@@ -254,7 +261,7 @@ function createFigmaDocumentTokenizer(limits = FIGMA_READER_LIMITS) {
       frameRole = ROLE.COUNT;
     } else if (
       role === ROLE.NODE || role === ROLE.ROOT || role === ROLE.SCALAR ||
-      role === ROLE.PROP_MAP || role === ROLE.PROP_DEF_MAP
+      role === ROLE.PROP_MAP || role === ROLE.PROP_DEF_MAP || role === ROLE.PROP || role === ROLE.PROP_DEF
     ) {
       // An array where a node, a scalar or a property map is expected
       // cannot be attributed.
@@ -280,6 +287,9 @@ function createFigmaDocumentTokenizer(limits = FIGMA_READER_LIMITS) {
     // The walks only use IMAGE paints; other paints are not kept.  The fills
     // array itself is kept, so "has fills" stays the same.
     if (frame.role === ROLE.PAINT && value && value.type !== 'IMAGE') {
+      for (const field of Object.values(value)) {
+        if (typeof field === 'string') keptStringBudget.used -= Buffer.byteLength(field);
+      }
       placeValue(null, false);
       return;
     }
@@ -316,7 +326,7 @@ function createFigmaDocumentTokenizer(limits = FIGMA_READER_LIMITS) {
       if (kept === 'array-slot') throw new FigmaReaderError('invalid-shape');
       stringKeep = kept === true;
     }
-    stringCollector = stringKeep ? new ByteCollector(limits.maxKeptStringBytes, keptStringBudget) : null;
+    stringCollector = stringKeep ? new ByteCollector(limits.maxKeptStringBytes) : null;
     state = S.STRING;
   }
 
@@ -524,7 +534,8 @@ function summarizeFigmaDocument(slimRoot, scopeEntry = null, limits = FIGMA_READ
   // exactly what _findNodeById's depth-first search returns.  Without it a
   // Current Page walk is one full-document search per component reference.
   const index = new Map();
-  const stack = [document];
+  // Only Current Page looks nodes up by id; Entire File needs no index.
+  const stack = scopeEntry && scopeEntry.scopeMode === 'current-page' ? [document] : [];
   while (stack.length > 0) {
     const node = stack.pop();
     if (!node || typeof node !== 'object') continue;
@@ -534,10 +545,12 @@ function summarizeFigmaDocument(slimRoot, scopeEntry = null, limits = FIGMA_READ
     }
   }
   const findInSubtree = FigmaParser.prototype._findNodeById;
-  walker._findNodeById = function findNodeByIndex(root, targetId) {
-    if (root === document) return (targetId && index.get(targetId)) || null;
-    return findInSubtree.call(this, root, targetId);
-  };
+  if (scopeEntry && scopeEntry.scopeMode === 'current-page') {
+    walker._findNodeById = function findNodeByIndex(root, targetId) {
+      if (root === document) return (targetId && index.get(targetId)) || null;
+      return findInSubtree.call(this, root, targetId);
+    };
+  }
   const scope = walker._resolveScopeRoot(document, scopeEntry);
   const scopedRoot = scope.rootNode || document;
   const summary = {
@@ -614,8 +627,13 @@ function startFigmaStreamWorkerProcess(port = getParentPort(), { exitWhenDone = 
   if (!port) return false;
   let reader = null;
   let finished = false;
-  // One document per process: exit once the result is sent.
-  const exitSoon = () => { if (exitWhenDone) setImmediate(() => process.exit(0)); };
+  // The parent ends the process after the result.  A forked reader whose
+  // parent goes away exits on disconnect; it never exits on its own before
+  // its result has been delivered.
+  if (exitWhenDone && typeof process.on === 'function' && typeof process.send === 'function') {
+    process.on('disconnect', () => process.exit(0));
+  }
+  const exitSoon = () => {};
   const fail = (reason) => {
     if (finished) return;
     finished = true;

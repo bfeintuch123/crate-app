@@ -3479,6 +3479,11 @@ function createFigmaReadDecider({ projectId, scanTrackedFiles, trigger, rateLimi
     // there is no evidence of a change.
     const changed = !!(row && normalizeFigmaChangeTokenForState(resolvedToken) &&
       !figmaChangeTokensMatch(row.changeToken, resolvedToken));
+    // A refusal is remembered first: its honest too-large status stays.
+    // A refusal time in the future (a clock change) cannot extend the wait.
+    if (row && Number.isSafeInteger(row.refusedAt) && row.refusedAt <= now && now - row.refusedAt < FIGMA_REFUSAL_COOLDOWN_MS) {
+      return { reason: 'refused-cooldown', scopeEntry: figmaRetryScopeEntry(row) };
+    }
     // A View/Collab ("low") seat never spends Tier 1 reads on a timer, even
     // before the first read.  Scan Now and pre-package still read.
     if (rateLimitType === 'low' && (trigger === 'timer' || trigger === 'initial')) {
@@ -3502,9 +3507,6 @@ function createFigmaReadDecider({ projectId, scanTrackedFiles, trigger, rateLimi
       };
     }
     if (!row) return null;
-    if (Number.isSafeInteger(row.refusedAt) && now - row.refusedAt < FIGMA_REFUSAL_COOLDOWN_MS) {
-      return { reason: 'refused-cooldown', scopeEntry: figmaRetryScopeEntry(row) };
-    }
     const complete = row.documentComplete && row.assetsComplete;
     if (complete && figmaChangeTokensMatch(row.changeToken, resolvedToken)) {
       return { reason: 'unchanged', scopeEntry: figmaStoredScopeEntryFromRow(row) };

@@ -543,7 +543,8 @@ async function fetchStreamWithLimits({
         throw new FigmaNetworkError('response-too-large', { sizeFacts: responseSizeFacts(response, 'read') });
       }
       if (callerAborted) throw new FigmaNetworkError('timeout');
-      await onChunk(chunk);
+      // An abort also interrupts a consumer that is applying backpressure.
+      await Promise.race([onChunk(chunk), abortRace]);
       if (callerAborted) throw new FigmaNetworkError('timeout');
     }
     // A body destroyed by an abort can end "cleanly"; it is still an abort.

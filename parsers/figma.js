@@ -169,9 +169,13 @@ function startFigmaReader(scopeEntry, { deadlineAt = null } = {}) {
     post({ type: 'start', scopeEntry: readerScopeEntry(scopeEntry) });
   };
   // A reader that stops answering is a failed read, never a hang.
+  // A wait cut short by the scan deadline is a timeout, not a reader failure.
+  const timeoutReason = () => (
+    Number.isSafeInteger(deadlineAt) && Date.now() >= deadlineAt - 5 ? 'deadline' : 'reader-failed'
+  );
   const waitWithTimeout = (timeoutMs) => new Promise((resolve) => {
     const timer = setTimeout(() => {
-      fail(figmaReaderFailure('reader-failed'));
+      fail(figmaReaderFailure(timeoutReason()));
       resolve();
     }, boundedWait(timeoutMs));
     waiters.push(() => { clearTimeout(timer); resolve(); });
@@ -202,7 +206,7 @@ function startFigmaReader(scopeEntry, { deadlineAt = null } = {}) {
       ensureStarted();
       if (!settled) {
         post({ type: 'end' });
-        const timer = setTimeout(() => fail(figmaReaderFailure('reader-failed')), boundedWait(FIGMA_READER_RESULT_TIMEOUT_MS));
+        const timer = setTimeout(() => fail(figmaReaderFailure(timeoutReason())), boundedWait(FIGMA_READER_RESULT_TIMEOUT_MS));
         result.then(() => clearTimeout(timer), () => clearTimeout(timer));
       }
       return result;
@@ -2055,7 +2059,9 @@ class FigmaParser extends BaseParser {
         if (error && error._crateFigmaParserSafe) throw error;
         if (error && error._crateFigmaReaderSafe) {
           throw safeFigmaParserError(figmaApiFailureMessage(endpoint), {
-            reason: error.reason === 'too-large' ? 'too-large' : (error.reason === 'aborted' ? 'timeout' : 'reader-failed'),
+            reason: error.reason === 'too-large'
+              ? 'too-large'
+              : (error.reason === 'aborted' || error.reason === 'deadline' ? 'timeout' : 'reader-failed'),
             endpointCategory: figmaEndpointCategory(endpoint)
           });
         }

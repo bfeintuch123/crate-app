@@ -5568,3 +5568,19 @@ test('a 401 on the document read stops polling even when /meta failed for anothe
   assert.equal(rendererMessages.some(message => message.channel === 'figma:auth-error'), true);
   assert.equal([...activeIntervalCallbacks.values()].filter(entry => entry.delay === 60000).length, 0, 'polling stopped');
 });
+
+test('a low-seat initial scan does not run the depth=1 check once no /meta is known', async () => {
+  const apiRequests = [];
+  useRealFigmaAutoTrackScan = true;
+  fakeStoreInstance.set('figmaRequestState', { rateLimitType: 'low', noMetaAt: Date.now(), noMetaCheckedAt: null });
+  fetchHandler = metaAndDocument(apiRequests, { '/v1/files/FIG22/meta': () => figmaApiResponse(403, {}) });
+  try {
+    const project = await createConnectedFigmaProject('Figma Low Seat Initial No Meta');
+    await new Promise(resolve => originalSetTimeout(resolve, 200));
+    assert.equal(apiRequests.includes('/v1/files/FIG22?depth=1'), false);
+    assert.equal(apiRequests.includes('/v1/files/FIG22'), false);
+    void project;
+  } finally {
+    fakeStoreInstance.delete('figmaRequestState');
+  }
+});
