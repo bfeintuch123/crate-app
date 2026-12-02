@@ -194,6 +194,7 @@ test('packaged-content policy accepts the required runtime and dependencies', ()
   assert.equal(REQUIRED_ASAR_ENTRIES.includes('/parsers/working-source-recovery-core.js'), true);
   assert.equal(REQUIRED_ASAR_ENTRIES.includes('/parsers/figma-credential-store.js'), true);
   assert.equal(REQUIRED_ASAR_ENTRIES.includes('/parsers/figma-redaction.js'), true);
+  assert.equal(REQUIRED_ASAR_ENTRIES.includes('/parsers/figma-stream-worker.js'), true);
   const result = inspectAsarEntries([
     '/assets',
     '/renderer',

@@ -8,7 +8,7 @@ const assert = require('./bounded-assert');
 const Module = require('module');
 const crypto = require('crypto');
 const { EventEmitter } = require('events');
-const { spawnSync } = require('child_process');
+const { spawnSync, fork: realChildProcessFork } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -505,6 +505,8 @@ setStub('child_process', () => ({
   execFileSync: () => '',
   exec: execStub,
   execFile: execFileStub,
+  // PR-3a: Figma documents are read in a reader process (parsers/figma-stream-worker.js).
+  fork: realChildProcessFork,
 }));
 
 let fetchHandler = async () => ({ ok: false, status: 500, json: async () => ({}) });
@@ -5140,7 +5142,13 @@ test('an Entire File read failure is visible and survives the persisted rebuild'
 // ---------- PR-2 change detection (end to end through main.js) ----------
 
 async function fireFigmaPollTimerAndSettle(apiRequests) {
-  const pollers = [...activeIntervalCallbacks.values()].filter(entry => entry.delay === 60000);
+  // The poller starts after the project's first scan finishes.
+  let pollers = [];
+  for (let attempt = 0; attempt < 500; attempt++) {
+    pollers = [...activeIntervalCallbacks.values()].filter(entry => entry.delay === 60000);
+    if (pollers.length > 0) break;
+    await new Promise(resolve => originalSetTimeout(resolve, 10));
+  }
   assert.equal(pollers.length, 1, 'one 60 s Figma poller is running');
   const before = apiRequests.length;
   pollers[0].fn(...pollers[0].args);

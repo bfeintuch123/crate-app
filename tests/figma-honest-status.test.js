@@ -135,15 +135,17 @@ async function quietly(fn) {
 }
 
 test('a file over the size limit is reported as too large in BOTH scopes, with size facts', async () => {
+  // PR-3a streams documents up to the 2 GB decoded fuse; a larger declared
+  // length is refused before any byte is read.
   for (const scopeEntry of [null, CURRENT_PAGE]) {
-    const { parser } = loadParserWithFetch(() => streamResponse({ chunks: ['{}'], headers: { 'content-length': String(200 * MB) } }));
+    const { parser } = loadParserWithFetch(() => streamResponse({ chunks: ['{}'], headers: { 'content-length': String(3 * 1024 * MB) } }));
     const result = await quietly(() => parser.extractAssetsFromFileKey('KEY1', scopeEntry));
     assert.equal(result.scope.fileFetchStatus, 'failed');
     assert.equal(result.scope.fileFetchFailureReason, 'response-too-large');
     assert.match(result.scope.warning, /too large for Crate to read/);
     assert.equal(result.warnings.length, 1);
     assert.equal(result.scope.fileFetchSizeFacts.limitSource, 'declared');
-    assert.equal(result.scope.fileFetchSizeFacts.declaredBucket, 'over-128mb');
+    assert.equal(result.scope.fileFetchSizeFacts.declaredBucket, 'over-2gb');
     assert.equal(result.scope.scopeMode, scopeEntry ? 'current-page' : 'entire-file');
   }
 });
@@ -340,7 +342,7 @@ test('the fetch status values are pinned and the Current Page check rejects ever
 });
 
 test('a prototype link keeps its own copy for any read failure', async () => {
-  const { parser } = loadParserWithFetch(() => streamResponse({ chunks: ['{}'], headers: { 'content-length': String(200 * MB) } }));
+  const { parser } = loadParserWithFetch(() => streamResponse({ chunks: ['{}'], headers: { 'content-length': String(3 * 1024 * MB) } }));
   const result = await quietly(() => parser.extractAssetsFromFileKey('KEY1', { ...CURRENT_PAGE, candidateSource: 'prototype-route' }));
   assert.equal(result.scope.fileFetchFailureReason, 'response-too-large');
   assert.match(result.scope.warning, /prototype link/);

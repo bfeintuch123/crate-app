@@ -128,6 +128,7 @@ const TEMP_SCRIPT_FILE_MODE = 0o600;
 const OWNER_ONLY_DIR_MODE = 0o700;
 const OWNER_ONLY_FILE_MODE = 0o600;
 const PACKAGE_TRANSACTION_WORKER_PATH = path.join(__dirname, 'parsers', 'package-transaction-worker.js');
+const FIGMA_STREAM_WORKER_PATH = path.join(__dirname, 'parsers', 'figma-stream-worker.js');
 const ADD_FILES_PSD_WORKER_PATH = path.join(__dirname, 'parsers', 'add-files-psd-worker.js');
 const ADD_FILES_REGEX_WORKER_PATH = path.join(__dirname, 'parsers', 'add-files-regex-worker.js');
 const PACKAGE_TRANSACTION_CHUNK_BYTES = 1024 * 1024;
@@ -10429,7 +10430,42 @@ function migratePackageOutputLayoutMode(settings = store.get('settings') || {}) 
   return packageOutputLayoutMode;
 }
 
+// Figma documents are read in a utility process: the main process streams
+// the bytes there and receives only a bounded summary.
+function launchFigmaStreamReaderProcess() {
+  const child = utilityProcess.fork(FIGMA_STREAM_WORKER_PATH, [], {
+    env: {},
+    execArgv: [],
+    stdio: 'ignore',
+    serviceName: 'Crate Figma Reader',
+    allowLoadingUnsignedLibraries: false,
+    disclaim: false,
+  });
+  return {
+    postMessage(message) { child.postMessage(message); },
+    onMessage(handler) { child.on('message', handler); },
+    onExit(handler) {
+      child.once('exit', code => handler(code));
+      child.on('error', () => handler(-1));
+    },
+    kill() { try { child.kill(); } catch (_) {} },
+  };
+}
+
+function configureFigmaStreamReader() {
+  if (!utilityProcess || typeof utilityProcess.fork !== 'function') return false;
+  try {
+    const { configureFigmaStreamReaderLauncher } = require('./parsers/figma');
+    configureFigmaStreamReaderLauncher(launchFigmaStreamReaderProcess);
+    return true;
+  } catch (_) {
+    console.warn('[crate][figma] streaming reader could not be configured');
+    return false;
+  }
+}
+
 function configureFigmaCredentialStorage() {
+  configureFigmaStreamReader();
   try {
     const { safeStorage } = require('electron');
     const { FigmaParser } = require('./parsers/figma');
