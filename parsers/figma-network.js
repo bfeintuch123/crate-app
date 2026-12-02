@@ -53,12 +53,38 @@ function settleTrackedFigmaNetworkOperation(signal, tracker) {
   }
 }
 
+const SIZE_BUCKETS = Object.freeze([
+  [2 * 1024 * 1024 * 1024, 'over-2gb'],
+  [512 * 1024 * 1024, 'over-512mb'],
+  [128 * 1024 * 1024, 'over-128mb'],
+]);
+
+function declaredSizeBucket(bytes) {
+  if (!Number.isSafeInteger(bytes)) return null;
+  for (const [threshold, bucket] of SIZE_BUCKETS) {
+    if (bytes > threshold) return bucket;
+  }
+  return null;
+}
+
+// Counts-only facts about why a size limit fired.  They never include a URL,
+// a header value or any part of the body.
+function responseSizeFacts(response, limitSource) {
+  const encoding = getHeader(response, 'content-encoding');
+  return Object.freeze({
+    limitSource: limitSource === 'declared' ? 'declared' : 'read',
+    declaredBucket: declaredSizeBucket(parseContentLength(response)),
+    compressed: typeof encoding === 'string' && encoding.trim() !== '' && encoding.trim().toLowerCase() !== 'identity',
+  });
+}
+
 class FigmaNetworkError extends Error {
-  constructor(reason) {
+  constructor(reason, details = null) {
     super(SAFE_MESSAGES[reason] || 'Figma transfer failed.');
     this.name = 'FigmaNetworkError';
     this.reason = reason || 'request-failed';
     this._crateFigmaNetworkSafe = true;
+    if (details && details.sizeFacts) this.sizeFacts = details.sizeFacts;
   }
 }
 
@@ -148,16 +174,26 @@ function assertBudgetAvailable(budget) {
   return remainingMs;
 }
 
+function withSizeFacts(error, response, limitSource) {
+  if (
+    error && error._crateFigmaNetworkSafe && !error.sizeFacts &&
+    (error.reason === 'response-too-large' || error.reason === 'aggregate-limit')
+  ) {
+    error.sizeFacts = responseSizeFacts(response, limitSource);
+  }
+  return error;
+}
+
 async function readBoundedBody(response, maxBytes, budget) {
   const contentLength = parseContentLength(response);
   if (contentLength != null) {
     if (contentLength > maxBytes) {
       destroyResponseBody(response);
-      throw new FigmaNetworkError('response-too-large');
+      throw new FigmaNetworkError('response-too-large', { sizeFacts: responseSizeFacts(response, 'declared') });
     }
     if (budget.usedBytes + contentLength > budget.maxBytes) {
       destroyResponseBody(response);
-      throw new FigmaNetworkError('aggregate-limit');
+      throw new FigmaNetworkError('aggregate-limit', { sizeFacts: responseSizeFacts(response, 'declared') });
     }
   }
 
@@ -174,7 +210,7 @@ async function readBoundedBody(response, maxBytes, budget) {
       return Buffer.concat(chunks, responseBytes);
     } catch (error) {
       destroyResponseBody(response);
-      throw error;
+      throw withSizeFacts(error, response, 'read');
     }
   }
 
@@ -188,8 +224,40 @@ async function readBoundedBody(response, maxBytes, budget) {
   }
 
   if (!Buffer.isBuffer(buffer)) buffer = Buffer.from(buffer);
-  accountChunk(buffer.length, 0, maxBytes, budget);
+  try {
+    accountChunk(buffer.length, 0, maxBytes, budget);
+  } catch (error) {
+    throw withSizeFacts(error, response, 'read');
+  }
   return buffer;
+}
+
+// Reads at most maxBytes of a non-success body, then releases the response.
+// The caller only keyword-matches it; it is never logged or stored.
+async function readBoundedErrorBody(response, maxBytes) {
+  const body = response && response.body;
+  if (!body || typeof body[Symbol.asyncIterator] !== 'function') {
+    destroyResponseBody(response);
+    return null;
+  }
+  const chunks = [];
+  let total = 0;
+  try {
+    for await (const value of body) {
+      const chunk = Buffer.isBuffer(value) ? value : Buffer.from(value);
+      const room = maxBytes - total;
+      if (room <= 0) break;
+      const kept = chunk.length > room ? chunk.subarray(0, room) : chunk;
+      chunks.push(kept);
+      total += kept.length;
+      if (total >= maxBytes) break;
+    }
+  } catch (_) {
+    // A failed error body is treated as no body.
+  } finally {
+    destroyResponseBody(response);
+  }
+  return Buffer.concat(chunks, total);
 }
 
 async function fetchBufferWithLimits({
@@ -201,11 +269,15 @@ async function fetchBufferWithLimits({
   maxBytes,
   budget = null,
   maxRedirects = 0,
+  errorBodyBytes = 0,
 } = {}) {
   if (typeof fetchImpl !== 'function') throw new TypeError('Figma fetch implementation is required.');
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) throw new TypeError('Figma timeout is invalid.');
   if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) throw new TypeError('Figma response limit is invalid.');
   if (!Number.isSafeInteger(maxRedirects) || maxRedirects < 0) throw new TypeError('Figma redirect limit is invalid.');
+  if (!Number.isSafeInteger(errorBodyBytes) || errorBodyBytes < 0 || errorBodyBytes > 64 * 1024) {
+    throw new TypeError('Figma error body limit is invalid.');
+  }
 
   const byteBudget = ensureBudget(budget, maxBytes);
   const remainingMs = assertBudgetAvailable(byteBudget);
@@ -277,6 +349,11 @@ async function fetchBufferWithLimits({
       }
 
       if (!response.ok) {
+        if (errorBodyBytes > 0 && response.status === 400) {
+          const errorBody = await readBoundedErrorBody(response, errorBodyBytes);
+          activeResponse = null;
+          return { response, buffer: null, errorBody };
+        }
         destroyResponseBody(response);
         return { response, buffer: null };
       }

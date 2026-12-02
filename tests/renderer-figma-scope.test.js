@@ -4578,6 +4578,8 @@ test('Figma warning cards use source-backed recovery actions and keep zero-image
   const cases = [
     ['file-access', 'Figma file access required', 'Check access or replace the Figma link, then try again.', 'Blocked'],
     ['scope', 'Figma page or layer link required', 'Use the exact Figma page or layer link, or replace the Figma link, then try again.', 'Blocked'],
+    ['too-large', 'Figma file too large to read', 'Crate cannot read Figma files this large yet. Remove this Figma link before packaging, or use a smaller file.', 'Blocked'],
+    ['figma-busy', 'Figma did not respond in time', 'Crate will try again on the next scan. You can also use Scan Now in Settings.', 'Blocked'],
     ['unknown', 'Figma scan needs attention', 'Check your Figma connection and try again.', 'Blocked'],
     ['informational', 'No exportable Figma assets', 'This page has no exportable image assets.', 'Info'],
   ];
@@ -9554,4 +9556,85 @@ test('Package Review font rows say Exclude for the package decision, and an excl
   }
   const found = renderer.createPackageReviewFontRow({ ...base, outcome: 'not-included', reason: 'found', canRemove: true, canInclude: true }, 'font-project');
   assert.equal(status(found), 'Not included', 'a found-only font keeps its existing status');
+});
+
+test('Figma source rows show Ready only for a complete read, in both projection paths', () => {
+  const { document, elements } = createInteractiveRendererDom();
+  const project = {
+    id: 'figma-scan-status-rows',
+    figmaScopeMode: 'entire-file',
+    figmaTrackedFiles: [{ key: 'PRIVATE_A' }, { key: 'PRIVATE_B' }, { key: 'PRIVATE_C' }, { key: 'PRIVATE_D' }, { key: 'PRIVATE_E' }],
+    files: [],
+    pendingFiles: [],
+    excludedAssetKeys: [],
+  };
+  const renderer = loadRendererHelpers(document, { crate: {} });
+  renderer.renderAssetWorkspace(project, {
+    trackedFigmaFiles: [
+      { displayName: 'Ready File', figmaSourceIdentity: 'opaque-a', figmaScanStatus: 'ready' },
+      { displayName: 'Partial File', figmaSourceIdentity: 'opaque-b', figmaScanStatus: 'incomplete' },
+      { displayName: 'Huge File', figmaSourceIdentity: 'opaque-c', figmaScanStatus: 'blocked' },
+      { displayName: 'Waiting File', figmaSourceIdentity: 'opaque-d', figmaScanStatus: 'pending' },
+      { displayName: 'Busy File', figmaSourceIdentity: 'opaque-e', figmaScanStatus: 'scanning' },
+    ],
+  }, [{
+    // A materialized asset row creates the source row through the first loop.
+    name: 'Huge_Asset.png', ext: '.png', appFamily: 'figma', sourceName: 'Huge File',
+    figmaSourceIdentity: 'opaque-c', projectRole: 'asset', assetOrigin: 'added',
+    visualIdentity: 'figma-asset-c', visualRevision: 'figma-c-r1',
+  }]);
+
+  const rows = [...elements['project-file-list'].children];
+  const badgeFor = name => {
+    const row = rows.find(item => getElementTreeText(item).includes(name));
+    assert.ok(row, `${name} row is rendered`);
+    const text = getElementTreeText(row);
+    return ['Ready', 'Incomplete', 'Blocked', 'Not scanned', 'Scanning'].filter(label => text.includes(label));
+  };
+  assert.deepEqual(badgeFor('Ready File'), ['Ready']);
+  assert.deepEqual(badgeFor('Partial File'), ['Incomplete']);
+  assert.deepEqual(badgeFor('Huge File'), ['Blocked']);
+  assert.deepEqual(badgeFor('Waiting File'), ['Not scanned']);
+  assert.deepEqual(badgeFor('Busy File'), ['Scanning']);
+  assert.equal(rows.every(row => !String(row.dataset.renderKey).includes('PRIVATE_')), true);
+});
+
+test('Figma status line adds counts-only size facts and image results', () => {
+  const elements = { 'figma-scan-status': createElementStub() };
+  const renderer = loadRendererHelpers(createDocumentStub(elements));
+  renderer.updateFigmaScanStatus({
+    filesFound: 2,
+    assetsFound: 0,
+    errors: [],
+    warning: 'This Figma file is too large for Crate to read right now. No Figma assets from this file will be captured in this scan.',
+    candidateDiagnostics: {
+      candidateCount: 2,
+      parsedScopeCounts: { withPageOrNode: 0, withoutPageOrNode: 2 },
+      metadataStatusCounts: { success: 2 },
+      fileFetchStatusCounts: { failed: 1, success: 1 },
+      fileFetchFailureReasonCounts: { 'response-too-large': 1 },
+      fileFetchSizeLimitSourceCounts: { read: 1 },
+      fileFetchDeclaredSizeCounts: {},
+      fileFetchCompressionCounts: { uncompressed: 1 },
+      assetFetchStatusCounts: { failed: 1 },
+      assetFetchFailureReasonCounts: { timeout: 1 },
+    },
+    timestamp: Date.UTC(2026, 11, 1, 12, 0, 0),
+  });
+  const text = elements['figma-scan-status'].textContent;
+  assert.match(text, /too large for Crate to read/);
+  assert.match(text, /file reasons response-too-large 1/);
+  assert.match(text, /size limit on declared length 0\/bytes read 1/);
+  assert.match(text, /compressed 0\/uncompressed 1/);
+  assert.match(text, /images ok 0\/failed 1/);
+  assert.match(text, /image reasons timeout 1/);
+  assert.equal(/declared size/.test(text), false, 'no declared length, no bucket');
+});
+
+test('a warning that mentions Crate is not mistaken for a rate limit', () => {
+  const renderer = loadRendererHelpers();
+  assert.equal(renderer.getFigmaFailureCategoryFromWarning('This Figma file is too large for Crate to read right now.'), 'too-large');
+  assert.equal(renderer.getFigmaFailureCategoryFromWarning('Crate could not read this Figma file.'), null);
+  assert.equal(renderer.getFigmaFailureCategoryFromWarning('Figma is temporarily rate limiting this scan.'), 'rate-limited');
+  assert.equal(renderer.getFigmaFailureCategoryFromWarning('Figma rate limit reached (429).'), 'rate-limited');
 });

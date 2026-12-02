@@ -5012,3 +5012,131 @@ test('turning off Existing Assets notices leaves package completion notification
     fs.rmSync(tmpRoot, {recursive:true,force:true});
   }
 });
+
+// ---------- PR-1 honest Figma status (end to end through main.js) ----------
+
+function honestStatusScopeEntry(overrides = {}) {
+  return {
+    fileKey: 'FIG22',
+    primaryKey: 'FIG22',
+    fileName: 'Brand Cloud',
+    scopeMode: 'current-page',
+    lockStatus: 'locked',
+    lockedPageId: '1:1',
+    lockedPageName: 'Page One',
+    statusReason: null,
+    warning: null,
+    fileFetchStatus: 'success',
+    fileFetchFailureReason: null,
+    assetFetchStatus: 'success',
+    assetFetchFailureReason: null,
+    ...overrides,
+  };
+}
+
+async function scanWithScopeEntry(projectId, scopeEntry) {
+  storedFigmaToken = 'test-token';
+  nextFigmaScanResult = figmaScanResult([], [scopeEntry]);
+  await callIpc('figma:scan-project', projectId);
+  const fresh = (await callIpc('projects:get-all')).find(item => item.id === projectId);
+  const workspace = await callIpc('projects:get-asset-workspace', projectId);
+  return { session: fresh.figmaSession, entry: fresh.figmaSession.trackedFiles[0], workspace };
+}
+
+async function createConnectedFigmaProject(name, scopeMode = 'current-page') {
+  storedFigmaToken = 'test-token';
+  const project = await callIpc(
+    'projects:create',
+    name,
+    'branding',
+    scopeMode,
+    'https://www.figma.com/file/FIG22/Brand-Cloud?page-id=1%3A1'
+  );
+  await new Promise(resolve => originalSetTimeout(resolve, 20));
+  return project;
+}
+
+test('a failed scan clears an old page lock, and a clean scan clears an old warning', async () => {
+  const project = await createConnectedFigmaProject('Figma Two Way Merge');
+  const tooLargeWarning = 'This Figma file is too large for Crate to read right now. No Figma assets will be captured for this file in this session.';
+
+  let state = await scanWithScopeEntry(project.id, honestStatusScopeEntry());
+  assert.equal(state.entry.lockedPageName, 'Page One');
+  assert.equal(state.workspace.trackedFigmaFiles[0].figmaScanStatus, 'ready');
+
+  state = await scanWithScopeEntry(project.id, honestStatusScopeEntry({
+    lockStatus: 'unresolved',
+    lockedPageId: null,
+    lockedPageName: null,
+    statusReason: 'figma-current-page-file-fetch-failed',
+    warning: tooLargeWarning,
+    fileFetchStatus: 'failed',
+    fileFetchFailureReason: 'response-too-large',
+    assetFetchStatus: 'not-attempted',
+  }));
+  assert.equal(state.entry.lockStatus, 'unresolved');
+  assert.equal(state.entry.lockedPageId, null, 'a failed scan must not keep the old page lock');
+  assert.equal(state.entry.lockedPageName, null);
+  assert.equal(state.entry.failureCategory, 'too-large');
+  assert.equal(state.entry.fileFetchFailureReason, 'response-too-large');
+  assert.equal(state.entry.warning, tooLargeWarning);
+  assert.deepEqual(state.session.warnings, [tooLargeWarning]);
+  assert.equal(state.workspace.trackedFigmaFiles[0].figmaScanStatus, 'blocked');
+  assert.equal(JSON.stringify(state.workspace.trackedFigmaFiles).includes('FIG22'), false, 'the key stays opaque');
+
+  state = await scanWithScopeEntry(project.id, honestStatusScopeEntry());
+  assert.equal(state.entry.warning, null, 'a clean scan must clear the old warning');
+  assert.equal(state.entry.failureCategory, null);
+  assert.deepEqual(state.session.warnings, []);
+  assert.equal(state.workspace.trackedFigmaFiles[0].figmaScanStatus, 'ready');
+});
+
+test('a read with missing images is Incomplete, categorized, and never Ready', async () => {
+  const project = await createConnectedFigmaProject('Figma Incomplete Images');
+  const warning = 'Crate read this Figma file, but Figma did not return every image in time. Do not package until a scan gets them all.';
+  const state = await scanWithScopeEntry(project.id, honestStatusScopeEntry({
+    assetFetchStatus: 'failed',
+    assetFetchFailureReason: 'timeout',
+    warning,
+  }));
+  assert.equal(state.entry.assetFetchStatus, 'failed');
+  assert.equal(state.entry.failureCategory, 'figma-busy');
+  assert.equal(state.entry.warning, warning);
+  assert.equal(state.workspace.trackedFigmaFiles[0].figmaScanStatus, 'incomplete');
+});
+
+test('an Entire File read failure is visible and survives the persisted rebuild', async () => {
+  const project = await createConnectedFigmaProject('Figma Entire File Too Large', 'entire-file');
+  const warning = 'This Figma file is too large for Crate to read right now. No Figma assets from this file will be captured in this scan.';
+  const state = await scanWithScopeEntry(project.id, honestStatusScopeEntry({
+    scopeMode: 'entire-file',
+    lockStatus: 'unresolved',
+    lockedPageId: null,
+    lockedPageName: null,
+    warning,
+    fileFetchStatus: 'failed',
+    fileFetchFailureReason: 'response-too-large',
+    assetFetchStatus: 'not-attempted',
+  }));
+  assert.equal(state.entry.failureCategory, 'too-large');
+  assert.equal(state.entry.warning, warning);
+  assert.deepEqual(state.session.warnings, [warning]);
+  assert.equal(state.workspace.trackedFigmaFiles[0].figmaScanStatus, 'blocked');
+
+  // Force the persisted-session rebuild to run again on the stored record.
+  const projects = fakeStoreInstance.get('projects');
+  const stored = projects.find(item => item.id === project.id);
+  stored.figmaSession.trackedFiles[0].lockStatus = 'unresolved';
+  stored.figmaSession.trackedFiles[0].note = 'force-rebuild';
+  fakeStoreInstance.set('projects', projects);
+  const rebuilt = (await callIpc('projects:get-all')).find(item => item.id === project.id);
+  const rebuiltEntry = rebuilt.figmaSession.trackedFiles[0];
+  assert.equal(rebuiltEntry.note, undefined, 'the rebuild ran');
+  assert.equal(rebuiltEntry.scopeMode, 'entire-file');
+  assert.equal(rebuiltEntry.lockStatus, 'unresolved');
+  assert.equal(rebuiltEntry.failureCategory, 'too-large');
+  assert.equal(rebuiltEntry.warning, warning);
+  assert.equal(rebuiltEntry.fileFetchStatus, 'failed');
+  assert.equal(rebuiltEntry.fileFetchFailureReason, 'response-too-large');
+  assert.deepEqual(rebuilt.figmaSession.warnings, [warning]);
+});
