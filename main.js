@@ -3203,6 +3203,10 @@ const FIGMA_SCAN_STATE_MIN_PACE_MS = 60 * 1000;
 const FIGMA_SCAN_STATE_MAX_PACE_MS = 15 * 60 * 1000;
 const FIGMA_SCAN_STATE_NO_VERSION_BACKOFF_MS = 5 * 60 * 1000;
 const FIGMA_NO_META_RECHECK_MS = 2 * 60 * 1000;
+// A file Figma refuses as too large is not tried again sooner than this
+// (plan PR-3.3); Scan Now and link changes still read.
+const FIGMA_REFUSAL_COOLDOWN_MS = 15 * 60 * 1000;
+const FIGMA_REFUSAL_REASONS = new Set(['response-too-large', 'too-large']);
 const FIGMA_REQUEST_STATE_KEY = 'figmaRequestState';
 // Bumped by connect, disconnect and sign-out or account switch.  A scan that
 // started under an older generation writes nothing (in memory, never stored).
@@ -3498,6 +3502,9 @@ function createFigmaReadDecider({ projectId, scanTrackedFiles, trigger, rateLimi
       };
     }
     if (!row) return null;
+    if (Number.isSafeInteger(row.refusedAt) && now - row.refusedAt < FIGMA_REFUSAL_COOLDOWN_MS) {
+      return { reason: 'refused-cooldown', scopeEntry: figmaRetryScopeEntry(row) };
+    }
     const complete = row.documentComplete && row.assetsComplete;
     if (complete && figmaChangeTokensMatch(row.changeToken, resolvedToken)) {
       return { reason: 'unchanged', scopeEntry: figmaStoredScopeEntryFromRow(row) };
@@ -3600,6 +3607,7 @@ function recordFigmaScanStateAfterRead({ projectId, scopeEntries, decisions, ing
       assetFetchFailureReason: entry.assetFetchFailureReason || (documentComplete && !assetsComplete && entry.assetFetchStatus === 'success' ? 'incomplete' : null),
       lastReadDurationMs: durationMs,
       lastReadEndedAt: now,
+      refusedAt: entry.fileFetchStatus === 'failed' && FIGMA_REFUSAL_REASONS.has(entry.fileFetchFailureReason) ? now : null,
       updatedAt: Math.max(now, (existing && existing.updatedAt ? existing.updatedAt + 1 : 0)),
     });
     if (!row) continue;

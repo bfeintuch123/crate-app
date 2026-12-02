@@ -192,7 +192,7 @@ function loadMainStateRules() {
     "const FIGMA_CONNECTION_STATUS_REASON = 'figma-connection-invalid';",
     ...['FIGMA_SCAN_STATE_MIN_PACE_MS', 'FIGMA_SCAN_STATE_MAX_PACE_MS', 'FIGMA_SCAN_STATE_NO_VERSION_BACKOFF_MS',
       'FIGMA_FETCH_STATUS_VALUES', 'FIGMA_TOO_LARGE_FAILURE_REASONS', 'FIGMA_BUSY_FAILURE_REASONS',
-      'FIGMA_SCOPE_FAILURE_STATUS_REASONS'].map(constant),
+      'FIGMA_SCOPE_FAILURE_STATUS_REASONS', 'FIGMA_REFUSAL_COOLDOWN_MS', 'FIGMA_REFUSAL_REASONS'].map(constant),
     source.slice(memoryAdapterStart, memoryAdapterEnd),
     ...[
       'getFigmaScanStateStore', 'getFigmaScopeKey', 'normalizeFigmaChangeTokenForState', 'figmaChangeTokensMatch',
@@ -578,4 +578,45 @@ test('a low seat timer never falls back to depth=1, and a 401 reason survives th
   });
   const result = await quietly(() => revoked.parser.autoTrackScan({ fileKeys: ['KEY1'], scopeEntries: SCOPE }));
   assert.deepEqual(result.candidateDiagnostics.fileFetchFailureReasonCounts, { 'invalid-token': 1 });
+});
+
+// ---------- PR-3b: refusal cooldown and candidate keys ----------
+
+test('a file Figma refused as too large is not read again for 15 minutes, except by Scan Now', () => {
+  const rules = loadMainStateRules();
+  const decider = rules.createFigmaReadDecider({ projectId: 'P1', scanTrackedFiles: TRACKED, trigger: 'manual', now: T0 });
+  decider.decide({ fileKey: 'KEY1', primaryKey: 'KEY1', changeToken: TOKEN });
+  rules.recordFigmaScanStateAfterRead({
+    projectId: 'P1', decisions: decider.decisions, ingestionComplete: true, now: T0,
+    scopeEntries: [{ fileKey: 'KEY1', primaryKey: 'KEY1', readDecision: 'read', changeToken: TOKEN, readDurationMs: 200,
+      scopeMode: 'current-page', lockStatus: 'unresolved', fileFetchStatus: 'failed', fileFetchFailureReason: 'too-large',
+      warning: 'This Figma file is too large for Crate to read right now.', assetFetchStatus: 'not-attempted' }],
+  });
+  const at = (now, trigger = 'timer', token = { ...TOKEN, version: '43' }) => rules.createFigmaReadDecider({ projectId: 'P1', scanTrackedFiles: TRACKED, trigger, now })
+    .decide({ fileKey: 'KEY1', primaryKey: 'KEY1', changeToken: token });
+  const waiting = at(T0 + 5 * 60 * 1000);
+  assert.equal(waiting.reason, 'refused-cooldown');
+  assert.equal(waiting.scopeEntry.fileFetchFailureReason, 'too-large', 'the honest too-large status stays');
+  assert.equal(at(T0 + 5 * 60 * 1000, 'manual'), null);
+  assert.equal(at(T0 + 16 * 60 * 1000), null);
+});
+
+test('once a candidate key reads and locks, later candidate keys of the same file are not read', async () => {
+  const doc = { document: { id: '0:0', type: 'DOCUMENT', children: [{ id: '1:1', type: 'CANVAS', name: 'P', children: [] }] } };
+  const scopes = [
+    { key: 'KEY1', primaryKey: 'KEY1', scopeMode: 'current-page', requestedPageId: '1:1' },
+    { key: 'ALT2', primaryKey: 'KEY1', scopeMode: 'current-page', requestedPageId: '1:1' },
+  ];
+  const ok = loadParserWithFetch(endpoint => (endpoint.endsWith('/meta') ? jsonResponse(META) : jsonResponse(doc)));
+  await quietly(() => ok.parser.autoTrackScan({ fileKeys: ['KEY1', 'ALT2'], scopeEntries: scopes }));
+  assert.equal(ok.requests.includes('/files/KEY1'), true);
+  assert.equal(ok.requests.includes('/files/ALT2'), false);
+
+  const fallback = loadParserWithFetch(endpoint => {
+    if (endpoint.endsWith('/meta')) return jsonResponse(META);
+    if (endpoint === '/files/KEY1') return jsonResponse({}, 404);
+    return jsonResponse(doc);
+  });
+  await quietly(() => fallback.parser.autoTrackScan({ fileKeys: ['KEY1', 'ALT2'], scopeEntries: scopes }));
+  assert.equal(fallback.requests.includes('/files/ALT2'), true, 'a failed candidate falls through to the next');
 });

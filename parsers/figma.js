@@ -2563,10 +2563,16 @@ class FigmaParser extends BaseParser {
       if (file && typeof file.key === 'string' && changeToken) allChangeTokens[file.key] = changeToken;
     }
 
+    // Candidate keys of one tracked file are tried in order; once one is
+    // read (and, for Current Page, its page locks), the others are not.
+    const resolvedPrimaryKeys = new Set();
+
     // Extract assets from each file
     for (const file of result.files) {
       try {
         const scopeEntry = scopeEntriesByKey.get(file.key) || null;
+        const candidatePrimaryKey = scopeEntry && typeof scopeEntry.primaryKey === 'string' ? scopeEntry.primaryKey : null;
+        if (candidatePrimaryKey && resolvedPrimaryKeys.has(candidatePrimaryKey)) continue;
         // Main owns the stored scan state.  It may answer with a stored scope
         // entry for a file that has not changed (or must wait), and then this
         // scan reads nothing more for that file.
@@ -2652,6 +2658,13 @@ class FigmaParser extends BaseParser {
             readDecision: 'read',
             readDurationMs
           });
+          if (
+            candidatePrimaryKey &&
+            extractResult.scope.fileFetchStatus === 'success' &&
+            (extractResult.scope.scopeMode !== 'current-page' || extractResult.scope.lockStatus === 'locked')
+          ) {
+            resolvedPrimaryKeys.add(candidatePrimaryKey);
+          }
         }
         const extractionRetryAfterMs = Math.max(
           extractResult.scope && Number.isSafeInteger(extractResult.scope.retryAfterMs)
