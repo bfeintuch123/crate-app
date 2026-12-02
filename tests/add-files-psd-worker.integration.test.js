@@ -124,8 +124,8 @@ function harness(t, options = {}) {
   vm.createContext(context);
   vm.runInContext(production, context);
   let counter = 0;
-  const start = async (sourcePath = path.join(root, 'source.psd'), timeoutMs = 3000, sharedProjectId = null) => {
-    const lease = createAddFilesScanLease({ timeoutMs });
+  const start = async (sourcePath = path.join(root, 'source.psd'), timeoutMs = 3000, sharedProjectId = null, leaseTimers = {}) => {
+    const lease = createAddFilesScanLease({ timeoutMs, ...leaseTimers });
     const release = await context.acquireAddFilesPsdTransferSlot(lease);
     const projectId = sharedProjectId || `test-${counter++}`;
     const transaction = context.createAddFilesPsdTransaction(projectId, lease, () => lease.current(), release);
@@ -640,11 +640,19 @@ for (const mode of ['cancel', 'timeout', 'write-failure', 'zero-write', 'exit'])
         return handle;
       },
     } });
-    const run = await h.start(undefined, mode === 'timeout' ? 50 : 3000);
+    // The lease's own expiry callback is captured instead of armed, and run once the write is in
+    // flight: a 50 ms wall-clock lease can expire before a busy runner reaches the write at all.
+    let expireLease = null;
+    const leaseTimers = mode === 'timeout' ? { setTimeout: expire => { expireLease = expire; return 1; }, clearTimeout() {} } : {};
+    const run = await h.start(undefined, mode === 'timeout' ? 50 : 3000, null, leaseTimers);
     await entered.promise;
     if (mode === 'cancel') run.lease.cancel();
     if (mode === 'exit') [...h.children][0].kill();
-    if (mode === 'timeout') await delay(70);
+    if (mode === 'timeout') {
+      assert.equal(run.lease.state, 'active', 'the lease has not expired before the write');
+      expireLease();
+      assert.equal(run.lease.state, 'timed-out');
+    }
     let retired = false;
     if (['cancel', 'timeout', 'exit'].includes(mode)) {
       await assert.rejects(run.promise);
