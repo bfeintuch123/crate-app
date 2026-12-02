@@ -3093,7 +3093,10 @@ function pruneExcludedAutoCapturedFiles(project) {
 const FIGMA_SCOPE_CURRENT_PAGE = 'current-page';
 const FIGMA_SCOPE_ENTIRE_FILE = 'entire-file';
 const FIGMA_MAX_RATE_LIMIT_BACKOFF_MS = 31 * 24 * 60 * 60 * 1000;
-const FIGMA_LINK_PREFLIGHT_TIMEOUT_MS = 12_000;
+// The whole link check for one caller, across candidate keys.  It covers the
+// quick requests and a nested node's streamed read (30 s to its first byte),
+// and stays below the renderer's project-creation boundary.
+const FIGMA_LINK_PREFLIGHT_DEADLINE_MS = 45_000;
 const FIGMA_CONNECTION_STATUS_REASON = 'figma-connection-invalid';
 const FIGMA_CONNECTION_WARNING = 'Figma is not connected. Reconnect in Settings. No Figma assets will be captured until the connection is restored.';
 const FIGMA_FAILURE_CATEGORIES = new Set([
@@ -3217,9 +3220,109 @@ const figmaNoMetaCheckedAt = new Map();
 function advanceFigmaConnectionGeneration() {
   figmaConnectionGeneration += 1;
   figmaNoMetaCheckedAt.clear();
+  // Link checks started for the previous connection stop and write nothing,
+  // and no progress row of the old connection stays on screen.
+  cancelFigmaConnectPreflights();
+  clearAllFigmaScanProgress({ notify: true });
   // Reads made with the old connection stop (socket and reader).
   closeFigmaReadOwners(null);
   return figmaConnectionGeneration;
+}
+
+// ---------- Connect: background link checks (plan PR-5.1) ----------
+// figma:connect returns once the token is stored.  The linked projects are
+// checked in the background, a few at a time, fenced by the account and the
+// Figma connection generation.  Disconnect, a new connect, sign-out, an
+// account switch and quit cancel them.
+const FIGMA_CONNECT_PREFLIGHT_CONCURRENCY = 3;
+let figmaConnectPreflightRun = null;
+
+function cancelFigmaConnectPreflights() {
+  const run = figmaConnectPreflightRun;
+  if (!run) return;
+  figmaConnectPreflightRun = null;
+  run.controller.abort();
+}
+
+function getFigmaConnectPreflightsPending() {
+  return figmaConnectPreflightRun ? figmaConnectPreflightRun.pending : 0;
+}
+
+function startFigmaConnectPreflights() {
+  cancelFigmaConnectPreflights();
+  const assertAccountCurrent = captureAccountAuthorization();
+  const connectGeneration = figmaConnectionGeneration;
+  const controller = new AbortController();
+  const projectIds = getProjects()
+    .filter(project => projectHasFigmaTrackedFiles(project))
+    .map(project => project.id);
+  const run = { controller, pending: projectIds.length, settled: null };
+  figmaConnectPreflightRun = run;
+  const isCurrent = () => {
+    if (controller.signal.aborted || figmaConnectionGeneration !== connectGeneration) return false;
+    try {
+      assertAccountCurrent();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  };
+  const checkProject = async (projectId) => {
+    try {
+      if (!isCurrent()) return;
+      const project = getProjects().find(item => item.id === projectId);
+      if (!project || !projectHasFigmaTrackedFiles(project)) return;
+      // The link the check is about (Neon B2, Fable N1): a result applies
+      // only to that same committed link.  An edit still in flight decides
+      // first; a failed edit leaves the link, and so the result, standing.
+      const linkSignature = getFigmaLinkSignature(project);
+      const preflight = await preflightProjectFigmaConnection(project, { signal: controller.signal });
+      if (!isCurrent()) return;
+      await waitForFigmaScopeUpdatesIdle(projectId, controller.signal);
+      if (!isCurrent()) return;
+      const committed = getProjects().find(item => item.id === projectId);
+      if (!committed || getFigmaLinkSignature(committed) !== linkSignature) return;
+      const latest = getProjects().find(item => item.id === projectId);
+      if (!latest || !projectHasFigmaTrackedFiles(latest)) return;
+      if (!preflight.success) {
+        if (preflight.error === 'figma_check_cancelled') return;
+        const warningUpdate = markProjectFigmaConnectionUnavailable(projectId);
+        if (warningUpdate) sendToRenderer('project:updated', { projectId });
+        stopFigmaPolling(projectId);
+        return;
+      }
+      for (const result of preflight.preflights) {
+        if (result && result.metaUnavailable === true && getFigmaRequestState().noMetaAt === null) {
+          updateFigmaRequestState({ noMetaAt: Date.now() });
+        }
+      }
+      const warningCleared = clearProjectFigmaConnectionUnavailable(projectId, preflight.preflights);
+      if (warningCleared) sendToRenderer('project:updated', { projectId });
+      const current = getProjects().find(item => item.id === projectId);
+      if (current && current.status === 'watching' && projectHasFigmaTrackedFiles(current) && !figmaPollers.has(projectId)) {
+        const activationToken = getActiveWatchingActivationToken(projectId);
+        if (activationToken !== null) startFigmaPolling(projectId, activationToken);
+      }
+    } catch (error) {
+      console.warn('[crate][figma] background link check failed:', sanitizeFigmaRendererIssue(error));
+    } finally {
+      run.pending = Math.max(0, run.pending - 1);
+    }
+  };
+  let next = 0;
+  const worker = async () => {
+    while (next < projectIds.length) {
+      const projectId = projectIds[next++];
+      await checkProject(projectId);
+    }
+  };
+  const workers = [];
+  for (let i = 0; i < Math.min(FIGMA_CONNECT_PREFLIGHT_CONCURRENCY, projectIds.length); i++) workers.push(worker());
+  run.settled = Promise.allSettled(workers).then(() => {
+    run.pending = 0;
+    if (figmaConnectPreflightRun === run) figmaConnectPreflightRun = null;
+  });
+  return run;
 }
 const figmaScanStateMemoryRows = new Map();
 const figmaScanStateMemoryAdapter = {
@@ -3489,20 +3592,23 @@ function createFigmaReadDecider({ projectId, scanTrackedFiles, trigger, rateLimi
     // A View/Collab ("low") seat never spends Tier 1 reads on a timer, even
     // before the first read.  Scan Now and pre-package still read.
     if (rateLimitType === 'low' && (trigger === 'timer' || trigger === 'initial')) {
-      if (row && row.documentComplete && row.assetsComplete && figmaChangeTokensMatch(row.changeToken, resolvedToken)) {
-        return { reason: 'unchanged', scopeEntry: figmaStoredScopeEntryFromRow(row) };
+      // A row only a link check wrote (never read) is no stored result: the
+      // file still waits for its first read (plan PR-5.2).
+      const readRow = row && Number.isSafeInteger(row.lastReadEndedAt) ? row : null;
+      if (readRow && readRow.documentComplete && readRow.assetsComplete && figmaChangeTokensMatch(readRow.changeToken, resolvedToken)) {
+        return { reason: 'unchanged', scopeEntry: figmaStoredScopeEntryFromRow(readRow) };
       }
       // An unchanged, unfinished file keeps its honest status, unless its only
       // stored result is a rate limit: then the row says to use Scan Now.
-      if (row && !changed && row.fileFetchFailureReason !== 'rate-limited' && row.assetFetchFailureReason !== 'rate-limited') {
-        return { reason: 'retry-paced', scopeEntry: figmaRetryScopeEntry(row) };
+      if (readRow && !changed && readRow.fileFetchFailureReason !== 'rate-limited' && readRow.assetFetchFailureReason !== 'rate-limited') {
+        return { reason: 'retry-paced', scopeEntry: figmaRetryScopeEntry(readRow) };
       }
       return {
         reason: 'low-seat',
-        scopeEntry: figmaDeferredScopeEntry(tracked, row, {
+        scopeEntry: figmaDeferredScopeEntry(tracked, readRow, {
           readDeferredReason: 'low-seat',
           readDeferredUntil: null,
-          warning: row && changed
+          warning: readRow && changed
             ? 'Figma file updated. Use Scan Now in Settings to read it; your Figma seat allows only a few full reads.'
             : 'Use Scan Now in Settings to read this Figma file; your Figma seat allows only a few full reads.',
         }),
@@ -3798,6 +3904,9 @@ function figmaLinkPreflightErrorForReason(reason) {
   if (reason === 'not-connected') return 'figma_not_connected';
   if (reason === 'invalid-token') return 'figma_invalid_token';
   if (reason === 'rate-limited') return 'figma_rate_limited';
+  // Our own timeouts and Figma's "busy, try again" answer (PR-1's
+  // figma-busy) are both slowness (Neon low 7).
+  if (reason === 'timeout' || reason === 'figma-busy') return 'figma_slow_response';
   if (reason === 'access-denied' || reason === 'file-not-found') return 'figma_file_unavailable';
   if (
     reason === 'figma-current-page-no-page-or-node-param' ||
@@ -3809,7 +3918,92 @@ function figmaLinkPreflightErrorForReason(reason) {
   return 'figma_verification_failed';
 }
 
-async function preflightTrackedFigmaLocator(locator, scopeMode) {
+// One link check per (account, Figma connection, candidate key, scope).  A
+// second caller with the same key joins the check in flight; the check is
+// aborted only when every caller has left it (plan PR-5.2).  A check that was
+// aborted but whose request has not settled yet still occupies its key, so
+// identical checks never overlap.
+function figmaLinkValidationKey(candidateKey, scopeMode, locator) {
+  return JSON.stringify([
+    accountSession ? accountSession.generation : null,
+    figmaConnectionGeneration,
+    candidateKey,
+    scopeMode,
+    locator.requestedPageId || null,
+    locator.requestedNodeId || null,
+  ]);
+}
+
+function startFigmaLinkValidation(validationKey, candidateKey, scopeMode, locator, noMeta) {
+  const { FigmaParser } = require('./parsers/figma');
+  const {
+    finalizeFigmaNetworkOperationTracking,
+    trackFigmaNetworkOperation,
+  } = require('./parsers/figma-network');
+  const parser = new FigmaParser();
+  const controller = new AbortController();
+  const underlyingSettlement = trackFigmaNetworkOperation(controller.signal);
+  const entry = {
+    controller,
+    refs: 0,
+    aborted: false,
+    promise: null,
+    underlyingSettled: false,
+    validationSettled: false,
+  };
+  const clearOccupancyIfSettled = () => {
+    if (
+      entry.underlyingSettled &&
+      entry.validationSettled &&
+      figmaLinkValidationOccupancy.get(validationKey) === entry
+    ) {
+      figmaLinkValidationOccupancy.delete(validationKey);
+    }
+  };
+  underlyingSettlement.then(() => {
+    entry.underlyingSettled = true;
+    clearOccupancyIfSettled();
+  });
+  entry.promise = Promise.resolve().then(() => parser.validateTrackedFileScope(
+    candidateKey,
+    {
+      key: candidateKey,
+      scopeMode,
+      requestedPageId: locator.requestedPageId || null,
+      requestedNodeId: locator.requestedNodeId || null,
+    },
+    {
+      signal: controller.signal,
+      noMeta: noMeta === true,
+      deadlineAt: Date.now() + FIGMA_LINK_PREFLIGHT_DEADLINE_MS,
+    }
+  )).catch(() => ({ valid: false, reason: 'request-failed' })).finally(() => {
+    finalizeFigmaNetworkOperationTracking(controller.signal);
+    entry.validationSettled = true;
+    clearOccupancyIfSettled();
+    if (figmaLinkValidationInFlight.get(validationKey) === entry) {
+      figmaLinkValidationInFlight.delete(validationKey);
+    }
+  });
+  figmaLinkValidationOccupancy.set(validationKey, entry);
+  figmaLinkValidationInFlight.set(validationKey, entry);
+  return entry;
+}
+
+// A caller leaves a joined check; the last one out aborts it.
+function releaseFigmaLinkValidation(validationKey, entry) {
+  entry.refs = Math.max(0, entry.refs - 1);
+  if (entry.refs > 0 || entry.validationSettled) return;
+  entry.aborted = true;
+  entry.controller.abort();
+  if (figmaLinkValidationInFlight.get(validationKey) === entry) {
+    figmaLinkValidationInFlight.delete(validationKey);
+  }
+}
+
+// Options: `signal` (the caller's own cancellation; a cancelled caller gets
+// figma_check_cancelled and never writes anything).
+async function preflightTrackedFigmaLocator(locator, scopeMode, { signal = null } = {}) {
   if (!locator) return { success: false, error: 'invalid_figma_url' };
   const effectiveScopeMode = VALID_FIGMA_SCOPE_MODES.has(scopeMode)
     ? scopeMode
@@ -3821,102 +4015,72 @@ async function preflightTrackedFigmaLocator(locator, scopeMode) {
   ) {
     return { success: false, error: 'figma_scope_unresolved' };
   }
+  if (signal && signal.aborted) return { success: false, error: 'figma_check_cancelled' };
 
-  const { FigmaParser } = require('./parsers/figma');
-  const {
-    finalizeFigmaNetworkOperationTracking,
-    trackFigmaNetworkOperation,
-  } = require('./parsers/figma-network');
-  const parser = new FigmaParser();
   let finalError = 'figma_verification_failed';
-  const deadlineAt = Date.now() + FIGMA_LINK_PREFLIGHT_TIMEOUT_MS;
+  const deadlineAt = Date.now() + FIGMA_LINK_PREFLIGHT_DEADLINE_MS;
+  // A token known to lack /meta goes straight to the depth=1 source.
+  const noMeta = getFigmaRequestState().noMetaAt !== null;
 
   for (const candidate of figmaTrackedFileKeyDetails(locator)) {
+    if (signal && signal.aborted) return { success: false, error: 'figma_check_cancelled' };
     const remainingMs = deadlineAt - Date.now();
-    if (remainingMs <= 0) return { success: false, error: 'figma_verification_failed' };
-    const validationKey = JSON.stringify([
-      candidate.key,
-      effectiveScopeMode,
-      locator.requestedPageId || null,
-      locator.requestedNodeId || null,
-    ]);
-    if (
-      figmaLinkValidationInFlight.has(validationKey) ||
-      figmaLinkValidationOccupancy.has(validationKey)
-    ) {
-      return { success: false, error: 'figma_verification_failed' };
+    if (remainingMs <= 0) return { success: false, error: 'figma_slow_response' };
+    const validationKey = figmaLinkValidationKey(candidate.key, effectiveScopeMode, locator);
+    let entry = figmaLinkValidationInFlight.get(validationKey);
+    if (!entry || entry.aborted) {
+      // An aborted check whose request has not settled still holds its key.
+      if (figmaLinkValidationOccupancy.has(validationKey)) {
+        return { success: false, error: 'figma_verification_failed' };
+      }
+      entry = startFigmaLinkValidation(validationKey, candidate.key, effectiveScopeMode, locator, noMeta);
     }
-    const controller = new AbortController();
-    const underlyingSettlement = trackFigmaNetworkOperation(controller.signal);
-    const occupancy = {
-      underlyingSettled: false,
-      validationSettled: false,
-    };
-    const clearOccupancyIfSettled = () => {
-      if (
-        occupancy.underlyingSettled &&
-        occupancy.validationSettled &&
-        figmaLinkValidationOccupancy.get(validationKey) === occupancy
-      ) {
-        figmaLinkValidationOccupancy.delete(validationKey);
-      }
-    };
-    underlyingSettlement.then(() => {
-      occupancy.underlyingSettled = true;
-      clearOccupancyIfSettled();
-    });
+    entry.refs += 1;
     let timeoutId = null;
+    let onAbort = null;
     const timeoutResult = { valid: false, reason: 'timeout' };
-    let validationPromise = Promise.resolve().then(() => parser.validateTrackedFileScope(
-      candidate.key,
-      {
-        key: candidate.key,
-        scopeMode: effectiveScopeMode,
-        requestedPageId: locator.requestedPageId || null,
-        requestedNodeId: locator.requestedNodeId || null,
-      },
-      { signal: controller.signal }
-    )).catch(() => ({ valid: false, reason: 'request-failed' }));
-    validationPromise = validationPromise.finally(() => {
-      finalizeFigmaNetworkOperationTracking(controller.signal);
-      occupancy.validationSettled = true;
-      clearOccupancyIfSettled();
-      if (figmaLinkValidationInFlight.get(validationKey) === validationPromise) {
-        figmaLinkValidationInFlight.delete(validationKey);
-      }
-    });
-    figmaLinkValidationOccupancy.set(validationKey, occupancy);
-    figmaLinkValidationInFlight.set(validationKey, validationPromise);
+    const cancelledResult = { valid: false, reason: 'cancelled' };
     let validation = null;
     try {
       validation = await Promise.race([
-        validationPromise,
+        entry.promise,
         new Promise(resolve => {
           timeoutId = setTimeout(() => resolve(timeoutResult), remainingMs);
+        }),
+        new Promise(resolve => {
+          if (!signal) return;
+          onAbort = () => resolve(cancelledResult);
+          signal.addEventListener('abort', onAbort, { once: true });
         }),
       ]);
     } catch (_) {
       validation = { valid: false, reason: 'request-failed' };
     } finally {
       if (timeoutId) clearTimeout(timeoutId);
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+      releaseFigmaLinkValidation(validationKey, entry);
     }
-    if (Date.now() >= deadlineAt || validation === timeoutResult) {
-      controller.abort();
-      if (figmaLinkValidationInFlight.get(validationKey) === validationPromise) {
-        figmaLinkValidationInFlight.delete(validationKey);
-      }
-      return { success: false, error: 'figma_verification_failed' };
+    if (validation === cancelledResult) return { success: false, error: 'figma_check_cancelled' };
+    if (validation === timeoutResult || Date.now() >= deadlineAt) {
+      return { success: false, error: 'figma_slow_response' };
     }
     if (validation && validation.valid) {
       return {
         success: true,
         resolvedKey: candidate.key,
         scope: validation.scope || null,
+        changeToken: validation.changeToken || null,
+        metaUnavailable: validation.metaUnavailable === true,
       };
     }
 
     const error = figmaLinkPreflightErrorForReason(validation && validation.reason);
-    if (error === 'figma_not_connected' || error === 'figma_invalid_token' || error === 'figma_rate_limited') {
+    if (
+      error === 'figma_not_connected' ||
+      error === 'figma_invalid_token' ||
+      error === 'figma_rate_limited' ||
+      error === 'figma_slow_response'
+    ) {
       return { success: false, error };
     }
     if (error === 'figma_scope_unresolved') finalError = error;
@@ -3926,16 +4090,74 @@ async function preflightTrackedFigmaLocator(locator, scopeMode) {
   return { success: false, error: finalError };
 }
 
-async function preflightProjectFigmaConnection(project) {
+async function preflightProjectFigmaConnection(project, { signal = null } = {}) {
   const trackedFiles = normalizeTrackedFigmaFiles((project && project.figmaTrackedFiles) || []);
   const scopeMode = getProjectFigmaScopeMode(project);
   const preflights = [];
   for (const trackedFile of trackedFiles) {
-    const preflight = await preflightTrackedFigmaLocator(trackedFile, scopeMode);
+    const preflight = await preflightTrackedFigmaLocator(trackedFile, scopeMode, { signal });
     if (!preflight.success) return { success: false, error: preflight.error };
     preflights.push(preflight);
   }
   return { success: true, preflights };
+}
+
+// Plan PR-5.2: the page and change token a link check resolved are stored
+// with both completion flags false, so the first scan starts from them.  It
+// writes only for the Figma connection the check ran under, and only when no
+// row exists yet (a scan's result is never overwritten).
+function recordFigmaScanStateFromPreflight(projectId, locator, scopeMode, preflight, connectionGeneration) {
+  if (!projectId || !locator || !preflight || preflight.success !== true) return false;
+  if (figmaConnectionGeneration !== connectionGeneration) return false;
+  if (preflight.metaUnavailable === true) {
+    const requestState = getFigmaRequestState();
+    if (requestState.noMetaAt === null) updateFigmaRequestState({ noMetaAt: Date.now() });
+  }
+  const effectiveScopeMode = scopeMode === FIGMA_SCOPE_ENTIRE_FILE ? FIGMA_SCOPE_ENTIRE_FILE : FIGMA_SCOPE_CURRENT_PAGE;
+  const scopeKey = getFigmaScopeKey({
+    scopeMode: effectiveScopeMode,
+    requestedPageId: locator.requestedPageId,
+    requestedNodeId: locator.requestedNodeId,
+  });
+  const scope = preflight.scope || {};
+  const lockStatus = effectiveScopeMode === FIGMA_SCOPE_ENTIRE_FILE
+    ? 'entire-file'
+    : (scope.lockStatus === 'locked' && scope.lockedPageId ? 'locked' : null);
+  if (!lockStatus) return false;
+  try {
+    if (readFigmaScanStateRow(projectId, locator.key, scopeKey)) return false;
+    const row = normalizeFigmaScanStateRow({
+      projectId,
+      primaryKey: locator.key,
+      scopeKey,
+      changeToken: preflight.changeToken,
+      scopeMode: effectiveScopeMode,
+      lockStatus,
+      lockedPageId: lockStatus === 'locked' ? scope.lockedPageId : null,
+      lockedPageName: lockStatus === 'locked' ? scope.lockedPageName : null,
+      documentComplete: false,
+      assetsComplete: false,
+      resolvedKey: preflight.resolvedKey,
+      statusReason: null,
+      warning: null,
+      fileFetchStatus: 'not-attempted',
+      fileFetchFailureReason: null,
+      assetFetchStatus: 'not-attempted',
+      assetFetchFailureReason: null,
+      lastReadDurationMs: null,
+      lastReadEndedAt: null,
+      refusedAt: null,
+      restartCount: 0,
+      splitMode: null,
+      updatedAt: Date.now(),
+    });
+    if (!row) return false;
+    getFigmaScanStateStore().putFigmaScanState(row);
+    return true;
+  } catch (error) {
+    console.warn('[crate][figma] scan state write failed:', sanitizeFigmaRendererIssue(error));
+    return false;
+  }
 }
 
 function figmaLocatorMatches(left, right) {
@@ -12207,7 +12429,40 @@ function finishFigmaScopeUpdate(projectId, revision) {
   pendingUpdates.delete(revision);
   if (pendingUpdates.size > 0) return false;
   pendingFigmaScopeUpdates.delete(projectId);
+  const waiters = figmaScopeUpdateIdleWaiters.get(projectId);
+  figmaScopeUpdateIdleWaiters.delete(projectId);
+  if (waiters) for (const resolve of waiters) resolve();
   return true;
+}
+
+// Resolves once no link or scope edit of the project is in flight (or the
+// signal aborts).  PR-5 fix round 2 (Fable N1).
+const figmaScopeUpdateIdleWaiters = new Map();
+function waitForFigmaScopeUpdatesIdle(projectId, signal = null) {
+  if (!isFigmaScopeUpdatePending(projectId) || (signal && signal.aborted)) return Promise.resolve();
+  return new Promise(resolve => {
+    let waiters = figmaScopeUpdateIdleWaiters.get(projectId);
+    if (!waiters) {
+      waiters = new Set();
+      figmaScopeUpdateIdleWaiters.set(projectId, waiters);
+    }
+    const done = () => {
+      waiters.delete(done);
+      if (signal) signal.removeEventListener('abort', done);
+      resolve();
+    };
+    waiters.add(done);
+    if (signal) signal.addEventListener('abort', done, { once: true });
+  });
+}
+
+// The committed Figma link of a project: its tracked files and scope mode.
+function getFigmaLinkSignature(project) {
+  const trackedFiles = normalizeTrackedFigmaFiles((project && project.figmaTrackedFiles) || []);
+  return JSON.stringify([
+    getProjectFigmaScopeMode(project),
+    trackedFiles.map(file => [file.key, file.requestedPageId || null, file.requestedNodeId || null]),
+  ]);
 }
 function restoreFigmaPackageTransferBlock(projectId, previousBlock) {
   if (previousBlock === undefined) figmaPackageTransferBlocks.delete(projectId);
@@ -15531,19 +15786,27 @@ async function downloadFigmaAssetsForIngest(
   contextLabel = 'scan',
   activationToken = null,
   operationGuard = null,
-  { signal = null, onItem = null } = {}
+  { signal = null, onItem = null, onProgress = null } = {}
 ) {
   const isCurrent = () => isBoundWatchingActivationCurrent(projectId, activationToken) &&
     (!operationGuard || operationGuard()) && !(signal && signal.aborted);
+  // Counts only (plan PR-5.5): how many of this batch have been handled.
+  const reportProgress = (current) => {
+    if (typeof onProgress !== 'function') return;
+    try { onProgress(current, Array.isArray(assets) ? assets.length : 0); } catch (_) {}
+  };
   const assetBudget = createByteBudget(
     FIGMA_NETWORK_LIMITS.assetOperationBytes,
     FIGMA_NETWORK_LIMITS.assetOperationTimeoutMs
   );
   const items = [];
   let complete = true;
+  let handled = 0;
 
   for (const asset of assets) {
     if (!isCurrent()) return { items, complete: false, aborted: true };
+    reportProgress(handled);
+    handled += 1;
     const { figmaFileKey, figmaAssetIdentity, figmaAssetDedupKey } = getFigmaScanAssetIdentity(asset);
     if (!figmaFileKey || !figmaAssetIdentity || !figmaAssetDedupKey) {
       complete = false;
@@ -15763,6 +16026,9 @@ async function pollFigmaForProjectCore(projectId, isInitialScan = false, activat
   const rateLimitRetryAt = getFigmaRateLimitRetryAt(projectId, project);
   if (rateLimitRetryAt > scanStartedAt) {
     const warning = figmaRateLimitWarning();
+    // Progress (plan PR-5.5) is a renderer message only, never a project
+    // write, so it is not held by the commit gate.
+    emitFigmaScanProgress(projectId, { phase: 'waiting', retryAt: rateLimitRetryAt });
     await submitFigmaCommit(projectId, {
       ...captureFigmaCommitFence(projectId, activationToken),
       kind: 'rate-limit-backoff',
@@ -15801,6 +16067,13 @@ async function pollFigmaForProjectCore(projectId, isInitialScan = false, activat
   if (figmaInProgress.has(projectId)) return { skipped: true, reason: 'in-progress' };
 
   figmaInProgress.add(projectId);
+  // What this poll last told the renderer; it ends with "idle" unless it
+  // ends waiting for Figma (a rate limit).
+  let progressPhase = null;
+  const reportScanProgress = (progress) => {
+    progressPhase = progress.phase;
+    emitFigmaScanProgress(projectId, progress);
+  };
   const readOwner = openFigmaReadOwner(projectId, 'session');
   let read;
   try {
@@ -15815,9 +16088,16 @@ async function pollFigmaForProjectCore(projectId, isInitialScan = false, activat
       trigger,
       scanStartedAt,
       readOwner,
+      reportScanProgress,
     });
   } finally {
     closeFigmaReadOwner(readOwner);
+    // The read is over: the row's progress line clears, unless the read
+    // ended waiting for Figma (a rate limit), which the row keeps showing.
+    // Not after a stop already cleared the row (Neon r2 low 3).
+    if (progressPhase !== null && progressPhase !== 'waiting' && figmaScanProgressState.has(projectId)) {
+      emitFigmaScanProgress(projectId, { phase: 'idle' });
+    }
     // The read is over: its in-progress flag is released whether or not its
     // commit can land now.
     if (activationToken === null || watchingActivationTokens.get(projectId) === activationToken) {
@@ -15866,6 +16146,7 @@ async function readFigmaScanOutcome({
   trigger,
   scanStartedAt,
   readOwner,
+  reportScanProgress = () => {},
 }) {
   const fence = captureFigmaCommitFence(projectId, activationToken);
   const readSequence = nextFigmaReadSequence();
@@ -15887,10 +16168,22 @@ async function readFigmaScanOutcome({
       fileKeys.filter(key => typeof key === 'string' && key.trim())
     ).size;
     // The pending lock only: it keeps a local baseline from closing while
-    // the first Figma snapshot is still being read.
-    const baselineScan = teamIds.length > 0 || fileKeys.length > 0
-      ? beginFigmaAssetBaselineScan(projectId, scanStartedAt)
-      : null;
+    // the first Figma snapshot is still being read.  During this watch
+    // session's initial ps/lsof snapshot it is set only once that snapshot
+    // has settled (PR-5 fix round 1, Bryant D-F1): as at base, where the
+    // first Figma poll began after the snapshot, the snapshot's own scan can
+    // close the local baseline first, so a failed or rate-limited first poll
+    // leaves the project where base left it.
+    let baselineScan = null;
+    let baselineBeginDeferred = false;
+    if (teamIds.length > 0 || fileKeys.length > 0) {
+      baselineBeginDeferred = runAfterFigmaInitialSnapshot(projectId, activationToken, () => {
+        // Neon r2 low 2: not for a link, scope or connection that changed
+        // while the snapshot ran.
+        if (!isFigmaCommitFenceCurrent(fence)) return;
+        baselineScan = beginFigmaAssetBaselineScan(projectId, scanStartedAt);
+      }) === 'deferred';
+    }
 
     // Determine time window for scanning
     const lastScanMs = figmaScanTimestamps.get(projectId) || project.watchStartedAt || scanStartedAt;
@@ -15931,6 +16224,7 @@ async function readFigmaScanOutcome({
       rateLimitType: requestState.rateLimitType,
       now: scanStartedAt,
     });
+    let readingReported = false;
 
     // Run auto-track scan.  Each file's read joins or starts a read on the
     // lane, and stops when this poll's owner is closed.
@@ -15941,7 +16235,15 @@ async function readFigmaScanOutcome({
       teamIds,
       fileKeys,
       scopeEntries: scanTrackedFiles,
-      decideFileRead: readDecider.decide,
+      decideFileRead: (request) => {
+        const decision = readDecider.decide(request);
+        // A document read is about to start.
+        if (!decision && !readingReported) {
+          readingReported = true;
+          reportScanProgress({ phase: 'reading' });
+        }
+        return decision;
+      },
       noMeta,
       noDepthFallback: requestState.rateLimitType === 'low' && (trigger === 'timer' || trigger === 'initial'),
       token,
@@ -15975,12 +16277,13 @@ async function readFigmaScanOutcome({
       hasFigmaRateLimitDiagnostic(candidateDiagnostics) ||
       retryAfterMs !== null;
     const canEstablishFigmaBaseline = !isRateLimited &&
-      !!baselineScan &&
+      (!!baselineScan || baselineBeginDeferred) &&
       isCompleteFigmaAssetBaselineSnapshot(scanResult, rawTrackedFiles);
     let rateLimitRetryAt = 0;
     if (isRateLimited) {
       scanResult.assets = [];
       rateLimitRetryAt = setFigmaRateLimitBackoff(projectId, retryAfterMs);
+      reportScanProgress({ phase: 'waiting', retryAt: rateLimitRetryAt });
     }
 
     let authFailed = false;
@@ -16012,7 +16315,10 @@ async function readFigmaScanOutcome({
         'poll',
         activationToken,
         isFigmaScopeCurrent,
-        { signal: readOwner.signal }
+        {
+          signal: readOwner.signal,
+          onProgress: (current, total) => reportScanProgress({ phase: 'importing', current, total }),
+        }
       );
       if (
         !isActiveWatchingProject(projectId, activationToken) ||
@@ -16049,6 +16355,7 @@ async function readFigmaScanOutcome({
       rateLimitRetryAt,
       canEstablishFigmaBaseline,
       baselinePendingAt: baselineScan ? baselineScan.pendingAt : null,
+      baselineBeginDeferred: baselineBeginDeferred && !baselineScan,
       downloads,
     };
     const pendingResult = authFailed
@@ -16102,6 +16409,16 @@ async function readFigmaScanOutcome({
  * watcher slot and never awaits, so the package check below is made in the
  * same synchronous turn as every write.  A skipped commit keeps its result.
  */
+// The pending time a commit completes the Figma baseline against.  A read
+// that started during the initial snapshot set its pending lock only when
+// the snapshot settled (D-F1), so it is read (or set) now; beginning again
+// is idempotent and returns the existing lock.
+function resolveFigmaBaselinePendingAt(projectId, outcome) {
+  if (!outcome.baselineBeginDeferred) return outcome.baselinePendingAt;
+  const begun = beginFigmaAssetBaselineScan(projectId, outcome.scanStartedAt);
+  return begun && Number.isSafeInteger(begun.pendingAt) ? begun.pendingAt : null;
+}
+
 function commitFigmaScanResult(projectId) {
   const outcome = figmaPendingCommits.get(projectId);
   if (!outcome) return { skipped: true, reason: 'no-pending-commit' };
@@ -16194,7 +16511,10 @@ function commitFigmaScanResult(projectId) {
         ingestionComplete: !isRateLimited,
       });
       if (outcome.canEstablishFigmaBaseline) {
-        completeFigmaAssetBaselineScan(projectId, scanStartedAt, isCurrent, outcome.baselinePendingAt);
+        // PR-5.3: waits for the initial snapshot of this watch session.
+        runAfterFigmaInitialSnapshot(projectId, outcome.activationToken, () => (
+          completeFigmaAssetBaselineScan(projectId, scanStartedAt, isCurrent, resolveFigmaBaselinePendingAt(projectId, outcome))
+        ));
       }
       // Notify renderer even when no assets found
       const scanErrors = sanitizeFigmaRendererIssues(scanResult.errors);
@@ -16264,7 +16584,10 @@ function commitFigmaScanResult(projectId) {
       ingestionComplete: ingestionComplete && !isRateLimited,
     });
     if (outcome.canEstablishFigmaBaseline && ingestionComplete) {
-      completeFigmaAssetBaselineScan(projectId, scanStartedAt, isCurrent, outcome.baselinePendingAt);
+      // PR-5.3: waits for the initial snapshot of this watch session.
+      runAfterFigmaInitialSnapshot(projectId, outcome.activationToken, () => (
+        completeFigmaAssetBaselineScan(projectId, scanStartedAt, isCurrent, resolveFigmaBaselinePendingAt(projectId, outcome))
+      ));
     }
     const addedCount = inserted.addedCount;
     // PR-3.11: rows already in the project that this scan found again move
@@ -16332,6 +16655,142 @@ function commitFigmaScanResult(projectId) {
     // leaves a review standing.
     if (currentPackageReviewTokenByProject.has(projectId)) invalidatePackageReviewForProject(projectId);
   }
+}
+
+// ---------- Figma scan progress (plan PR-5.5) ----------
+// figma:scan-progress tells the renderer what a Figma scan is doing, at most
+// once a second per project.  The payload is counts and times only: never a
+// file key, node id, name or URL.
+const FIGMA_SCAN_PROGRESS_INTERVAL_MS = 1000;
+const FIGMA_SCAN_PROGRESS_PHASES = new Set(['reading', 'waiting', 'importing', 'idle']);
+const figmaScanProgressState = new Map();
+
+function buildFigmaScanProgressPayload(projectId, progress = {}) {
+  if (typeof projectId !== 'string' || !projectId) return null;
+  const phase = progress && progress.phase;
+  if (!FIGMA_SCAN_PROGRESS_PHASES.has(phase)) return null;
+  const count = value => (Number.isSafeInteger(value) && value >= 0 ? value : null);
+  const retryAt = Number.isSafeInteger(progress.retryAt) && progress.retryAt > 0 ? progress.retryAt : null;
+  return {
+    projectId,
+    phase,
+    current: phase === 'importing' ? count(progress.current) : null,
+    total: phase === 'importing' ? count(progress.total) : null,
+    retryAt: phase === 'waiting' ? retryAt : null,
+    timestamp: Date.now(),
+  };
+}
+
+function sendFigmaScanProgressNow(state, payload) {
+  state.lastSentAt = Date.now();
+  state.lastPhase = payload.phase;
+  sendToRenderer('figma:scan-progress', { ...payload, timestamp: state.lastSentAt });
+}
+
+// Throttled, trailing: the first message goes out at once, later ones no
+// sooner than a second after the previous one, and the latest one always
+// arrives (an "idle" is never dropped).
+function emitFigmaScanProgress(projectId, progress) {
+  const payload = buildFigmaScanProgressPayload(projectId, progress);
+  if (!payload) return;
+  let state = figmaScanProgressState.get(projectId);
+  if (!state) {
+    state = { lastSentAt: 0, lastPhase: null, pending: null, timer: null };
+    figmaScanProgressState.set(projectId, state);
+  }
+  const waitMs = state.lastSentAt + FIGMA_SCAN_PROGRESS_INTERVAL_MS - Date.now();
+  if (!state.timer && waitMs <= 0) {
+    sendFigmaScanProgressNow(state, payload);
+    return;
+  }
+  state.pending = payload;
+  if (state.timer) return;
+  state.timer = setTimeout(() => {
+    state.timer = null;
+    const next = state.pending;
+    state.pending = null;
+    if (next) sendFigmaScanProgressNow(state, next);
+  }, Math.max(1, waitMs));
+  if (state.timer && typeof state.timer.unref === 'function') state.timer.unref();
+}
+
+// Ends a project's progress (PR-5 fix round 1, Neon medium): the pending
+// trailing message is cancelled, and a row that still shows progress is
+// cleared with one final "idle".  Used when polling stops (pause, delete,
+// a lost token) and when the Figma connection or account changes.
+function clearFigmaScanProgress(projectId, { notify = true } = {}) {
+  const state = figmaScanProgressState.get(projectId);
+  if (!state) return;
+  if (state.timer) clearTimeout(state.timer);
+  state.timer = null;
+  const showing = (state.pending && state.pending.phase !== 'idle') ||
+    (state.lastPhase !== null && state.lastPhase !== 'idle');
+  figmaScanProgressState.delete(projectId);
+  if (notify && showing) {
+    sendToRenderer('figma:scan-progress', {
+      projectId, phase: 'idle', current: null, total: null, retryAt: null, timestamp: Date.now(),
+    });
+  }
+}
+
+function clearAllFigmaScanProgress({ notify = false } = {}) {
+  for (const projectId of [...figmaScanProgressState.keys()]) clearFigmaScanProgress(projectId, { notify });
+}
+
+// ---------- Initial snapshot gate (plan PR-5.3) ----------
+// The first Figma poll of a watch session may run while the initial ps/lsof
+// snapshot is still in progress.  Until that snapshot has settled, a Figma
+// poll does not complete the Figma asset baseline (which also runs the
+// existing-assets reconcile): the completion waits here and runs, under its
+// own currency check, right after the snapshot.
+const figmaInitialSnapshotGates = new Map();
+
+function openFigmaInitialSnapshotGate(projectId, activationToken) {
+  const previous = figmaInitialSnapshotGates.get(projectId);
+  const pending = previous && !previous.settled && previous.activationToken === activationToken
+    ? previous.pending
+    : [];
+  figmaInitialSnapshotGates.set(projectId, { activationToken, settled: false, pending });
+}
+
+function settleFigmaInitialSnapshotGate(projectId, activationToken) {
+  const gate = figmaInitialSnapshotGates.get(projectId);
+  if (!gate || gate.activationToken !== activationToken || gate.settled) return;
+  gate.settled = true;
+  figmaInitialSnapshotGates.delete(projectId);
+  for (const run of gate.pending.splice(0)) {
+    try {
+      run();
+    } catch (error) {
+      console.warn('[crate][figma] deferred baseline completion failed:', sanitizeFigmaRendererIssue(error));
+    }
+  }
+}
+
+function dropFigmaInitialSnapshotGate(projectId) {
+  const gate = figmaInitialSnapshotGates.get(projectId);
+  if (!gate) return;
+  gate.settled = true;
+  gate.pending.length = 0;
+  figmaInitialSnapshotGates.delete(projectId);
+}
+
+// Runs `completion` now (inside the Figma commit), or after the initial
+// snapshot of the same watch activation has settled.  A deferred completion
+// is a Figma write outside the commit, so it obeys the same package gate
+// (#372): while a package scan, review or packaging is active it is dropped,
+// and the next complete scan completes the baseline instead.
+function runAfterFigmaInitialSnapshot(projectId, activationToken, completion) {
+  const gate = figmaInitialSnapshotGates.get(projectId);
+  if (gate && !gate.settled && gate.activationToken === activationToken) {
+    gate.pending.push(() => {
+      if (isFigmaCommitBlockedByPackage(projectId)) return;
+      completion();
+    });
+    return 'deferred';
+  }
+  completion();
+  return 'ran';
 }
 
 const figmaRescanAfterLinkChange = new Map();
@@ -16422,6 +16881,7 @@ function stopFigmaPolling(projectId) {
   figmaManualScanInFlight.delete(projectId);
   figmaScanTimestamps.delete(projectId);
   figmaRateLimitBackoffs.delete(projectId);
+  clearFigmaScanProgress(projectId);
 }
 
 // --- Photoshop + InDesign Polling (v2.3.0) ---
@@ -23366,6 +23826,19 @@ async function startWatching(projectId, { preserveWatchStartedAt = false } = {})
   if (!isActiveWatchingProject(projectId, activationToken)) return null;
   activateWatcherCoordinator(projectId);
 
+  // Plan PR-5.3: the first Figma poll runs alongside the initial snapshot.
+  // The new-project lsof guard keeps today's result from a value taken
+  // before Figma can import anything, and Figma does not complete its asset
+  // baseline until the snapshot has settled.
+  const activatedProject = getProjects().find(project => project.id === projectId);
+  const newProjectAtActivation = !!activatedProject &&
+    (!Array.isArray(activatedProject.files) || activatedProject.files.length === 0);
+  openFigmaInitialSnapshotGate(projectId, activationToken);
+  if (projectHasFigmaTrackedFiles(projectSnapshot)) {
+    startFigmaPolling(projectId, activationToken); // begin Figma auto-tracking (if token is configured)
+  }
+
+  try {
   await runBackgroundWatcherOperation(projectId, 'lsof', async (watcherGeneration) => {
   const initialSnapshotParserScans = [];
   const capturedInitialOperation = captureProjectOperation(projectId);
@@ -23431,6 +23904,14 @@ async function startWatching(projectId, { preserveWatchStartedAt = false } = {})
           const LINKABLE_EXTS_SNAPSHOT = new Set(['.ai', '.indd', '.idml', '.psd', '.pdf', '.afdesign', '.afpub', '.afphoto']);
           const linkableForParse = [];
           const snapshotMembership = isExclusionRuleActive(project) ? getWorkingSourceMembership(project) : null;
+          // Figma rows a concurrent first poll imported do not count toward
+          // "new project"; a direct add by this loop still does, as before.
+          const figmaRowsAtSnapshot = newProjectAtActivation
+            ? project.files.filter(file => file && file.source === 'figma-auto').length
+            : 0;
+          const isNewProjectForSnapshot = () => (newProjectAtActivation
+            ? project.files.length === figmaRowsAtSnapshot
+            : project.files.length === 0);
 
           for (const line of lsofOut.trim().split('\n')) {
             if (line.length === 0) continue;
@@ -23473,7 +23954,7 @@ async function startWatching(projectId, { preserveWatchStartedAt = false } = {})
             // New project guard: for an empty project, the initial snapshot should
             // only seed with primary source files (.fig/.psd/.ai/etc.), not old
             // image/font/pdf handles that an app may still have open.
-            if (project.files.length === 0 && !PRIMARY_DESIGN_EXTENSIONS.has(ext)) continue;
+            if (isNewProjectForSnapshot() && !PRIMARY_DESIGN_EXTENSIONS.has(ext)) continue;
 
             const normalizedFilePath = normalizeTrackedFilePath(filePath);
             const sourceAcceptedBefore = existingPaths.has(normalizedFilePath);
@@ -23622,6 +24103,9 @@ async function startWatching(projectId, { preserveWatchStartedAt = false } = {})
     capturedInitialOperation.close();
   }
   });
+  } finally {
+    settleFigmaInitialSnapshotGate(projectId, activationToken);
+  }
 
   if (!isActiveWatchingProject(projectId, activationToken)) return null;
 
@@ -23902,9 +24386,6 @@ async function startWatching(projectId, { preserveWatchStartedAt = false } = {})
   watchers.set(projectId, watcher);
   syncAcceptedSourceWatchSubscriptions(projectId);
   startLsofPolling(projectId, activationToken); // begin lsof polling for linked assets
-  if (projectHasFigmaTrackedFiles(projectSnapshot)) {
-    startFigmaPolling(projectId, activationToken); // begin Figma auto-tracking (if token is configured)
-  }
   startPsPolling(projectId, activationToken);    // begin live app evidence refresh
   startLastUsedPolling(projectId, activationToken); // begin real-time kMDItemLastUsedDate polling (v2.3.3)
   return getIllustratorScopedProjectView(getProjects().find(project => project.id === projectId) || null);
@@ -23913,7 +24394,10 @@ async function startWatching(projectId, { preserveWatchStartedAt = false } = {})
 function stopWatching(projectId, { invalidateActivation = true } = {}) {
   closeExistingAssetsNotifications(projectId);
   closeNeedsSaveNotifications(projectId, { forgetSeen: false });
-  if (invalidateActivation) watchingActivationTokens.delete(projectId);
+  if (invalidateActivation) {
+    watchingActivationTokens.delete(projectId);
+    dropFigmaInitialSnapshotGate(projectId);
+  }
   cancelWatcherCoordinator(projectId);
   acceptedSourceWatchSubscriptions.delete(projectId);
   const watcher = watchers.get(projectId);
@@ -24111,13 +24595,15 @@ registerTrustedIpcHandler('projects:create', async (event, name, projectType = '
       ? figmaScopeMode
       : FIGMA_SCOPE_CURRENT_PAGE;
     let figmaTrackedFiles = [];
+    let figmaPreflight = null;
+    const preflightConnectionGeneration = figmaConnectionGeneration;
     if (typeof figmaUrl === 'string' && figmaUrl.trim()) {
       const locator = createTrackedFigmaLocator(figmaUrl);
       if (!locator) {
         return { error: 'invalid_figma_url' };
       }
-      const preflight = await preflightTrackedFigmaLocator(locator, scopeMode);
-      if (!preflight.success) return { error: preflight.error };
+      figmaPreflight = await preflightTrackedFigmaLocator(locator, scopeMode);
+      if (!figmaPreflight.success) return { error: figmaPreflight.error };
       figmaTrackedFiles = [locator];
     }
 
@@ -24141,6 +24627,16 @@ registerTrustedIpcHandler('projects:create', async (event, name, projectType = '
     projects.push(newProject);
     clearFileVisualProjectCache();
     store.set('projects', projects);
+    // The project id exists only now: store what the link check resolved.
+    if (figmaPreflight) {
+      recordFigmaScanStateFromPreflight(
+        newProject.id,
+        figmaTrackedFiles[0],
+        scopeMode,
+        figmaPreflight,
+        preflightConnectionGeneration
+      );
+    }
     return await startWatching(newProject.id);
   })();
 
@@ -24182,9 +24678,11 @@ registerTrustedIpcHandler('projects:set-figma-link', async (event, projectId, pa
       figmaTrackedFiles = [locator];
     }
 
+    let figmaPreflight = null;
+    const preflightConnectionGeneration = figmaConnectionGeneration;
     if (action !== 'remove' && figmaTrackedFiles.length > 0) {
-      const preflight = await preflightTrackedFigmaLocator(figmaTrackedFiles[0], scopeMode);
-      if (!preflight.success) return { success: false, error: preflight.error };
+      figmaPreflight = await preflightTrackedFigmaLocator(figmaTrackedFiles[0], scopeMode);
+      if (!figmaPreflight.success) return { success: false, error: figmaPreflight.error };
     }
 
     assertAccountCurrent();
@@ -24201,7 +24699,19 @@ registerTrustedIpcHandler('projects:set-figma-link', async (event, projectId, pa
         proj.figmaSession = buildFigmaSessionSnapshot(proj, settings);
         return proj;
       });
-      if (changed) purgeFigmaScanStateForProject(projectId);
+      if (changed) {
+        purgeFigmaScanStateForProject(projectId);
+        // After the purge, in the same transaction: what the check resolved.
+        if (figmaPreflight) {
+          recordFigmaScanStateFromPreflight(
+            projectId,
+            figmaTrackedFiles[0],
+            scopeMode,
+            figmaPreflight,
+            preflightConnectionGeneration
+          );
+        }
+      }
       return changed;
     });
     figmaPackageTransferBlocks.delete(projectId);
@@ -31141,6 +31651,9 @@ registerTrustedIpcHandler('projects:delete', (event, id) => {
   illustratorVerificationIncompleteByProject.delete(id);
   figmaScopeRevisions.delete(id);
   pendingFigmaScopeUpdates.delete(id);
+  // Release a connect check waiting on this project's edit (N1).
+  for (const resolve of [...(figmaScopeUpdateIdleWaiters.get(id) || [])]) resolve();
+  figmaScopeUpdateIdleWaiters.delete(id);
   figmaPollingRestartAfterScopeUpdate.delete(id);
   figmaPackageTransferBlocks.delete(id);
   figmaStillReadingProgress.delete(id);
@@ -31204,9 +31717,16 @@ registerTrustedIpcHandler('projects:delete-all', () => {
   figmaRescanAfterLinkChange.clear();
   figmaScopeRevisions.clear();
   pendingFigmaScopeUpdates.clear();
+  // No edit is pending any more: release anything waiting for one (N1).
+  for (const waiters of figmaScopeUpdateIdleWaiters.values()) for (const resolve of [...waiters]) resolve();
+  figmaScopeUpdateIdleWaiters.clear();
   figmaPollingRestartAfterScopeUpdate.clear();
   figmaScanTimestamps.clear();
   figmaRateLimitBackoffs.clear();
+  // Neon r2 low 1: as projects:delete does, no trailing progress message and
+  // no queued snapshot completion outlives the deleted projects.
+  clearAllFigmaScanProgress({ notify: true });
+  for (const projectId of [...figmaInitialSnapshotGates.keys()]) dropFigmaInitialSnapshotGate(projectId);
   // Clean up PS/InDesign pollers (v2.3.0)
   for (const [, intervalId] of psPollers) {
     clearInterval(intervalId);
@@ -31353,6 +31873,9 @@ registerTrustedIpcHandler('figma:status', async () => {
     autoTracking: !!token && trackingProjects.length > 0,
     activeProjectCount: trackingProjects.length,
     activePollerCount: getActiveFigmaPollerProjectCount(),
+    // Linked projects whose background link check (after connect) is still
+    // running.  A count only.
+    linkChecksPending: getFigmaConnectPreflightsPending(),
     totalFigmaAssets
   };
 });
@@ -31379,29 +31902,14 @@ registerTrustedIpcHandler('figma:connect', async (event, token) => {
 
   figmaRateLimitBackoffs.clear();
   // A new token gets a fresh /meta and seat-type check, and nothing read
-  // with the previous token is reused.
+  // with the previous token is reused.  Advancing the generation also stops
+  // link checks a previous connect started.
   advanceFigmaConnectionGeneration();
   purgeAllFigmaScanState();
   clearFigmaRequestState();
-  // Start Figma polling for any currently watching projects
-  const projects = getProjects();
-  for (const project of projects) {
-    if (!projectHasFigmaTrackedFiles(project)) continue;
-    const preflight = await preflightProjectFigmaConnection(project);
-    assertAccountCurrent();
-    if (!preflight.success) {
-      const warningUpdate = markProjectFigmaConnectionUnavailable(project.id);
-      if (warningUpdate) sendToRenderer('project:updated', { projectId: project.id });
-      stopFigmaPolling(project.id);
-      continue;
-    }
-    const warningCleared = clearProjectFigmaConnectionUnavailable(project.id, preflight.preflights);
-    if (warningCleared) sendToRenderer('project:updated', { projectId: project.id });
-    if (project.status === 'watching' && projectHasFigmaTrackedFiles(project) && !figmaPollers.has(project.id)) {
-      const activationToken = getActiveWatchingActivationToken(project.id);
-      if (activationToken !== null) startFigmaPolling(project.id, activationToken);
-    }
-  }
+  // Connect returns now; linked projects are checked in the background and
+  // start Figma polling as their checks pass (plan PR-5.1).
+  startFigmaConnectPreflights();
 
   return { success: true };
 });
@@ -31750,6 +32258,8 @@ app.on('before-quit', () => {
   startupPhaseJournal.close();
   isQuitting = true;
   mainWindowVisibleSinceStartup = true;
+  cancelFigmaConnectPreflights();
+  clearAllFigmaScanProgress();
   // Every Figma read stops (socket and reader); nothing waits to commit.
   closeFigmaReadOwners(null);
   clearPendingFigmaCommits(null);
