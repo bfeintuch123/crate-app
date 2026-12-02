@@ -3203,6 +3203,10 @@ const FIGMA_SCAN_STATE_MIN_PACE_MS = 60 * 1000;
 const FIGMA_SCAN_STATE_MAX_PACE_MS = 15 * 60 * 1000;
 const FIGMA_SCAN_STATE_NO_VERSION_BACKOFF_MS = 5 * 60 * 1000;
 const FIGMA_NO_META_RECHECK_MS = 2 * 60 * 1000;
+// A file Figma refuses as too large is not tried again sooner than this
+// (plan PR-3.3); Scan Now and link changes still read.
+const FIGMA_REFUSAL_COOLDOWN_MS = 15 * 60 * 1000;
+const FIGMA_REFUSAL_REASONS = new Set(['response-too-large', 'too-large']);
 const FIGMA_REQUEST_STATE_KEY = 'figmaRequestState';
 // Bumped by connect, disconnect and sign-out or account switch.  A scan that
 // started under an older generation writes nothing (in memory, never stored).
@@ -3475,6 +3479,11 @@ function createFigmaReadDecider({ projectId, scanTrackedFiles, trigger, rateLimi
     // there is no evidence of a change.
     const changed = !!(row && normalizeFigmaChangeTokenForState(resolvedToken) &&
       !figmaChangeTokensMatch(row.changeToken, resolvedToken));
+    // A refusal is remembered first: its honest too-large status stays.
+    // A refusal time in the future (a clock change) cannot extend the wait.
+    if (row && Number.isSafeInteger(row.refusedAt) && row.refusedAt <= now && now - row.refusedAt < FIGMA_REFUSAL_COOLDOWN_MS) {
+      return { reason: 'refused-cooldown', scopeEntry: figmaRetryScopeEntry(row) };
+    }
     // A View/Collab ("low") seat never spends Tier 1 reads on a timer, even
     // before the first read.  Scan Now and pre-package still read.
     if (rateLimitType === 'low' && (trigger === 'timer' || trigger === 'initial')) {
@@ -3491,7 +3500,7 @@ function createFigmaReadDecider({ projectId, scanTrackedFiles, trigger, rateLimi
         scopeEntry: figmaDeferredScopeEntry(tracked, row, {
           readDeferredReason: 'low-seat',
           readDeferredUntil: null,
-          warning: row
+          warning: row && changed
             ? 'Figma file updated. Use Scan Now in Settings to read it; your Figma seat allows only a few full reads.'
             : 'Use Scan Now in Settings to read this Figma file; your Figma seat allows only a few full reads.',
         }),
@@ -3600,6 +3609,7 @@ function recordFigmaScanStateAfterRead({ projectId, scopeEntries, decisions, ing
       assetFetchFailureReason: entry.assetFetchFailureReason || (documentComplete && !assetsComplete && entry.assetFetchStatus === 'success' ? 'incomplete' : null),
       lastReadDurationMs: durationMs,
       lastReadEndedAt: now,
+      refusedAt: entry.fileFetchStatus === 'failed' && FIGMA_REFUSAL_REASONS.has(entry.fileFetchFailureReason) ? now : null,
       updatedAt: Math.max(now, (existing && existing.updatedAt ? existing.updatedAt + 1 : 0)),
     });
     if (!row) continue;
@@ -15246,9 +15256,11 @@ async function pollFigmaForProjectCore(projectId, isInitialScan = false, activat
     const noMeta = requestState.noMetaAt !== null;
     const lastNoMetaCheckAt = figmaNoMetaCheckedAt.get(projectId);
     if (
-      noMeta && trigger === 'timer' &&
-      (requestState.rateLimitType === 'low' ||
-        (Number.isSafeInteger(lastNoMetaCheckAt) && scanStartedAt - lastNoMetaCheckAt < FIGMA_NO_META_RECHECK_MS))
+      noMeta && (
+        // A low seat's background scans never run the Tier 1 version check.
+        (requestState.rateLimitType === 'low' && (trigger === 'timer' || trigger === 'initial')) ||
+        (trigger === 'timer' && Number.isSafeInteger(lastNoMetaCheckAt) && scanStartedAt - lastNoMetaCheckAt < FIGMA_NO_META_RECHECK_MS)
+      )
     ) {
       return { skipped: true, reason: 'version-source-paced' };
     }

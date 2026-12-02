@@ -218,7 +218,7 @@ test('the slim document keeps only the fields the walks read', () => {
   const { document } = tokenizer.end();
   const hero = document.document.children[0].children[0];
   assert.deepEqual(Object.keys(hero).sort(), ['exportSettings', 'fills', 'id', 'name', 'type']);
-  assert.deepEqual(hero.fills[1], { imageRef: 'ref-a', type: 'IMAGE' });
+  assert.deepEqual(hero.fills, [{ imageRef: 'ref-a', type: 'IMAGE' }], 'only IMAGE paints are kept');
   assert.equal(hero.exportSettings.length, 1);
   assert.equal(Object.prototype.hasOwnProperty.call(document, 'huge'), false);
   const card = document.document.children[0].children[1];
@@ -411,6 +411,9 @@ test('at most 4 MB is in flight to the reader', async () => {
       : jsonResponse({}, 404)),
     fakeLauncher((message, proc, handlers) => {
       if (message.type === 'chunk') {
+        assert.equal(message.data.byteOffset, 0, 'each chunk is a fresh copy');
+        assert.equal(message.data.byteLength, message.data.buffer.byteLength, 'no shared backing store');
+        assert.ok(message.data.byteLength <= MB);
         inFlight += message.data.length;
         maxInFlight = Math.max(maxInFlight, inFlight);
         reader.write(message.data);
@@ -422,7 +425,7 @@ test('at most 4 MB is in flight to the reader', async () => {
   );
   const result = await quietly(() => parser.extractAssetsFromFileKey('K', null));
   assert.equal(result.scope.fileFetchStatus, 'success');
-  assert.ok(maxInFlight <= 4 * MB + MB, `max in flight ${maxInFlight}`);
+  assert.ok(maxInFlight <= 4 * MB, `max in flight ${maxInFlight}`);
 });
 
 // ---------- image map branches ----------
@@ -473,4 +476,212 @@ test('image map: four branches, and a failed map never falls back to renders', a
   ({ result, requests } = await run(ONE_IMAGE_DOCUMENT, () => jsonResponse({ meta: { images: {} } })));
   assert.equal(requests.some(endpoint => endpoint.startsWith('/images/K?')), true);
   assert.equal(result.assets.length, 2);
+});
+
+// ---------- PR-3a review follow-ups ----------
+
+test('past the scan deadline no request is sent and nothing rejects unhandled', async () => {
+  const unhandled = [];
+  const onUnhandled = reason => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    const { parser, requests } = loadParserWithFetch(() => streamResponse({ chunks: ['{}'] }));
+    const budget = { maxBytes: 512 * MB, usedBytes: 0, deadlineAt: Date.now() - 5000 };
+    await assert.rejects(quietly(() => parser._readFigmaDocumentSummary('K', 'token', null, budget)),
+      error => error._crateFigmaApiFailureReason === 'timeout');
+    assert.deepEqual(requests, []);
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert.deepEqual(unhandled, []);
+  } finally {
+    process.removeListener('unhandledRejection', onUnhandled);
+  }
+});
+
+test('a dropped connection is retried once and never counts as too large; an HTTP error is not retried', async () => {
+  let calls = 0;
+  const { parser, requests } = loadParserWithFetch((endpoint) => {
+    calls += 1;
+    if (calls === 1) throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+    return jsonResponse({ document: { id: '0:0', type: 'DOCUMENT', children: [] } });
+  });
+  const summary = await quietly(() => parser._readFigmaDocumentSummary('K', 'token', null, null));
+  assert.equal(summary.scope.lockStatus, 'entire-file');
+  assert.equal(requests.length, 2);
+
+  const notFound = loadParserWithFetch(() => jsonResponse({}, 404));
+  await assert.rejects(quietly(() => notFound.parser._readFigmaDocumentSummary('K', 'token', null, null)),
+    error => error._crateFigmaApiFailureReason === 'file-not-found');
+  assert.equal(notFound.requests.length, 1);
+});
+
+test('an error response never starts a reader process, and a crash is reported at once', async () => {
+  let launches = 0;
+  const { parser } = loadParserWithFetch(() => jsonResponse({}, 403), () => { launches += 1; return fakeLauncher(() => {})(); });
+  await assert.rejects(quietly(() => parser._readFigmaDocumentSummary('K', 'token', null, null)));
+  assert.equal(launches, 0);
+
+  const started = Date.now();
+  const crashing = loadParserWithFetch(
+    endpoint => (endpoint === '/files/K' ? streamResponse({ chunks: ['{"document":', '{}}'] }) : jsonResponse({}, 404)),
+    fakeLauncher((message, proc, handlers) => { if (message.type === 'chunk') setImmediate(() => handlers.exit(1)); })
+  );
+  const result = await quietly(() => crashing.parser.extractAssetsFromFileKey('K', null));
+  assert.equal(result.scope.fileFetchFailureReason, 'reader-failed');
+  assert.ok(Date.now() - started < 5000, 'a crash is not left to the result timeout');
+});
+
+test('an abort that reaches the request ends the stream promptly', async () => {
+  const controller = new AbortController();
+  const fetchImpl = (url, options) => new Promise((resolve, reject) => {
+    options.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true });
+  });
+  const started = Date.now();
+  const pending = fetchStreamWithLimits({ fetchImpl, url: 'https://api.figma.test/v1/files/K', signal: controller.signal, onChunk() {} });
+  setTimeout(() => controller.abort(), 20);
+  await assert.rejects(pending, error => error.aborted === true);
+  assert.ok(Date.now() - started < 1000);
+});
+
+test('the tokenizer rejects what JSON.parse rejects, and unattributable shapes fail closed', () => {
+  const read = text => { const r = createFigmaDocumentReader(); r.write(Buffer.from(text, 'latin1')); return r.end(); };
+  for (const bad of ['{"document":{"name":"a\u0001b"}}', '{"document":{"x":01}}', '{"document":{"x":1.}}', '{"document":{"x":-}}']) {
+    assert.throws(() => JSON.parse(bad));
+    assert.throws(() => read(bad), error => error.reason === 'invalid-json', bad);
+  }
+  for (const shape of [
+    '{"document":{"children":{"a":1}}}',
+    '{"document":{"fills":{"type":"IMAGE"}}}',
+    '{"document":{"exportSettings":{"length":2}}}',
+    '{"document":{"name":{"x":1}}}',
+    '{"document":{"name":"Good","name":{"x":1}}}',
+    '{"document":{"componentProperties":[{"value":"9:1"}]}}',
+    '{"document":{"fills":[{"type":"IMAGE","imageRef":{"x":1}}]}}',
+  ]) {
+    assert.throws(() => read(shape), error => error.reason === 'invalid-shape', shape);
+  }
+});
+
+test('summary and memory bounds refuse as too-large instead of running out of memory', () => {
+  const tokenizer = createFigmaDocumentTokenizer();
+  tokenizer.write(Buffer.from(GOLDEN));
+  const { document } = tokenizer.end();
+  assert.throws(() => summarizeFigmaDocument(document, null, { ...FIGMA_READER_LIMITS, maxImageRefs: 1 }), error => error.reason === 'too-large');
+  assert.throws(() => summarizeFigmaDocument(document, null, { ...FIGMA_READER_LIMITS, maxImageNodes: 1 }), error => error.reason === 'too-large');
+  const strings = createFigmaDocumentTokenizer({ ...FIGMA_READER_LIMITS, maxTotalKeptStringBytes: 64 });
+  assert.throws(() => strings.write(Buffer.from(JSON.stringify({ document: { children: Array.from({ length: 20 }, (_, i) => ({ id: `1:${i}`, name: 'nnnnnnnn' })) } }))),
+    error => error.reason === 'too-large');
+  const entries = createFigmaDocumentTokenizer({ ...FIGMA_READER_LIMITS, maxKeptEntries: 10 });
+  assert.throws(() => entries.write(Buffer.from(JSON.stringify({ document: { fills: Array.from({ length: 50 }, () => ({ type: 'IMAGE', imageRef: 'r' })) } }))),
+    error => error.reason === 'too-large');
+  // Non-image paints are not kept; the fills array is.
+  const slim = createFigmaDocumentTokenizer();
+  slim.write(Buffer.from(JSON.stringify({ document: { id: '0:0', fills: [{ type: 'SOLID', color: { r: 1 } }, { type: 'IMAGE', imageRef: 'r' }] } })));
+  assert.deepEqual(slim.end().document.document.fills, [{ type: 'IMAGE', imageRef: 'r' }]);
+});
+
+test('a Current Page walk with thousands of component references stays fast (id index)', () => {
+  const components = Array.from({ length: 16000 }, (_, i) => ({ id: `9:${i}`, type: 'COMPONENT', name: `C${i}`,
+    fills: i % 100 === 0 ? [{ type: 'IMAGE', imageRef: `ref-${i}` }] : [] }));
+  const instances = Array.from({ length: 16000 }, (_, i) => ({ id: `2:${i}`, type: 'INSTANCE', name: `I${i}`, componentId: `9:${i}` }));
+  const json = JSON.stringify({ document: { id: '0:0', type: 'DOCUMENT', children: [
+    { id: '1:1', type: 'CANVAS', name: 'Page', children: instances },
+    { id: '1:2', type: 'CANVAS', name: 'Components', children: components },
+  ] } });
+  const scopeEntry = { scopeMode: 'current-page', requestedPageId: '1:1' };
+  const started = Date.now();
+  const streamed = streamedWalk(json, scopeEntry, 1, 65536);
+  const elapsed = Date.now() - started;
+  assert.equal(streamed, fullWalk(json, scopeEntry));
+  assert.equal(JSON.parse(streamed).refs.length, 160);
+  assert.ok(elapsed < 10000, `walk took ${elapsed} ms`);
+});
+
+// ---------- PR-3b part 1, correction round (Neon B1, B2, M1, M2, L1, L2) ----------
+
+test('a forked reader delivers a large summary (thousands of assets) before it exits', { timeout: 60000 }, async () => {
+  const children = Array.from({ length: 3000 }, (_, i) => ({ id: `2:${i}`, type: 'RECTANGLE', name: `Image ${i} ${'n'.repeat(40)}`,
+    fills: [{ type: 'IMAGE', imageRef: `ref-${i}-${'r'.repeat(30)}` }] }));
+  const doc = { document: { id: '0:0', type: 'DOCUMENT', children: [{ id: '1:1', type: 'CANVAS', name: 'P', children }] } };
+  const { parser } = loadParserWithFetch(endpoint => (endpoint === '/files/BIGSUM' ? jsonResponse(doc) : jsonResponse({}, 404)), null);
+  for (let run = 0; run < 3; run++) {
+    const summary = await quietly(() => parser._readFigmaDocumentSummary('BIGSUM', 'token', null, null));
+    assert.equal(summary.imageRefs.length, 3000, `run ${run}`);
+  }
+});
+
+test('the kept-string budget counts only strings the slim copy keeps', () => {
+  const nodes = Array.from({ length: 200 }, (_, i) => ({
+    id: `2:${i}`, type: 'VECTOR', name: 'n',
+    [`unusedKeyNumber${i}WithAVeryLongName`]: 'x'.repeat(50),
+    fills: [{ type: 'SOLID', blendMode: 'NORMAL', color: { r: 1 } }],
+  }));
+  const json = JSON.stringify({ document: { id: '0:0', type: 'DOCUMENT', children: nodes } });
+  // Kept strings: ids, types, names ("n") -- well under 4 KB; keys, skipped
+  // values and dropped SOLID paints are far more.
+  const tokenizer = createFigmaDocumentTokenizer({ ...FIGMA_READER_LIMITS, maxTotalKeptStringBytes: 4096 });
+  tokenizer.write(Buffer.from(json));
+  assert.equal(tokenizer.end().document.document.children.length, 200);
+});
+
+test('an abort interrupts a reader that is applying backpressure, and a deadline inside the reader is a timeout', async () => {
+  const controller = new AbortController();
+  const started = Date.now();
+  const pending = fetchStreamWithLimits({
+    fetchImpl: async () => streamResponse({ chunks: ['ab', 'cd'] }), url: 'https://api.figma.test/v1/files/K',
+    signal: controller.signal, onChunk: () => new Promise(resolve => setTimeout(resolve, 5000)),
+  });
+  setTimeout(() => controller.abort(), 30);
+  await assert.rejects(pending, error => error.aborted === true);
+  assert.ok(Date.now() - started < 1000, 'the abort did not wait for the consumer');
+
+  const slow = loadParserWithFetch(
+    endpoint => (endpoint === '/files/K' ? streamResponse({ chunks: ['{"document":{}}'] }) : jsonResponse({}, 404)),
+    fakeLauncher(() => {})
+  );
+  const budget = { maxBytes: 512 * MB, usedBytes: 0, deadlineAt: Date.now() + 200 };
+  await assert.rejects(quietly(() => slow.parser._readFigmaDocumentSummary('K', 'token', null, budget)),
+    error => error._crateFigmaApiFailureReason === 'timeout');
+});
+
+test('a closed reader channel is a reader failure (not retried), and a reader error aborts the request', async () => {
+  let signal = null;
+  let requests = 0;
+  const { parser } = loadParserWithFetch((endpoint) => {
+    requests += 1;
+    return streamResponse({ chunks: ['{"document":', '{}}'] });
+  }, () => ({
+    postMessage(message) { if (message.type === 'chunk') throw Object.assign(new Error('closed'), { code: 'ERR_IPC_CHANNEL_CLOSED' }); },
+    onMessage() {}, onExit() {}, kill() {},
+  }));
+  await assert.rejects(quietly(() => parser._readFigmaDocumentSummary('K', 'token', null, null)),
+    error => error._crateFigmaApiFailureReason === 'reader-failed');
+  assert.equal(requests, 1, 'a reader failure is not retried as a network failure');
+
+  const captured = loadParserWithFetch(() => streamResponse({ chunks: ['{"document":', '{}}'] }));
+  const fetchImpl = async (url, options) => { signal = options.signal; return streamResponse({ chunks: ['ab', 'cd'] }); };
+  await assert.rejects(fetchStreamWithLimits({ fetchImpl, url: 'https://api.figma.test/v1/files/K',
+    onChunk: () => { throw Object.assign(new Error('reader stopped'), { _crateFigmaReaderSafe: true, reason: 'reader-failed' }); } }));
+  assert.equal(signal.aborted, true, 'the connection is closed, not just the body');
+  void captured;
+});
+
+test('an array in a component property slot fails closed, including duplicate keys', () => {
+  const read = text => { const r = createFigmaDocumentReader(); r.write(Buffer.from(text)); return r.end(); };
+  for (const shape of [
+    '{"document":{"componentProperties":{"a":{"value":"9:1"},"a":[]}}}',
+    '{"document":{"componentPropertyDefinitions":{"a":{"defaultValue":"9:1"},"a":[1]}}}',
+  ]) {
+    assert.throws(() => read(shape), error => error.reason === 'invalid-shape', shape);
+  }
+});
+
+test('the id index returns the first node in document order when ids repeat', () => {
+  const json = JSON.stringify({ document: { id: '0:0', type: 'DOCUMENT', children: [
+    { id: '1:1', type: 'CANVAS', name: 'Page', children: [{ id: '2:1', type: 'INSTANCE', name: 'I', componentId: '9:1' }] },
+    { id: '1:2', type: 'CANVAS', name: 'A', children: [{ id: '9:1', type: 'COMPONENT', name: 'First', fills: [{ type: 'IMAGE', imageRef: 'first' }] }] },
+    { id: '1:3', type: 'CANVAS', name: 'B', children: [{ id: '9:1', type: 'COMPONENT', name: 'Second', fills: [{ type: 'IMAGE', imageRef: 'second' }] }] },
+  ] } });
+  const scopeEntry = { scopeMode: 'current-page', requestedPageId: '1:1' };
+  assert.equal(streamedWalk(json, scopeEntry), fullWalk(json, scopeEntry));
+  assert.deepEqual(JSON.parse(streamedWalk(json, scopeEntry)).refs, ['first']);
 });

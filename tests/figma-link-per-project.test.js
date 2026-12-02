@@ -5520,3 +5520,67 @@ test('a failed image download keeps the file from being skipped as unchanged', a
   assert.ok(complete, 'the timer poll completed');
   assert.equal(complete.data.candidateDiagnostics.readDecisionCounts.unchanged ?? 0, 0, 'an incomplete download is never skipped as unchanged');
 });
+
+// ---------- PR-2 follow-up wiring (Fable #369 L6) ----------
+
+test('a low-seat timer never sends the Tier 1 depth=1 version request', async () => {
+  const project = await createConnectedFigmaProject('Figma Low Seat No Depth');
+  fakeStoreInstance.set('figmaRequestState', { rateLimitType: 'low', noMetaAt: null, noMetaCheckedAt: null });
+  const apiRequests = [];
+  useRealFigmaAutoTrackScan = true;
+  fetchHandler = metaAndDocument(apiRequests, { '/v1/files/FIG22/meta': () => figmaApiResponse(403, {}) });
+  try {
+    await fireFigmaPollTimerAndSettle(apiRequests);
+    assert.equal(apiRequests.includes('/v1/files/FIG22?depth=1'), false);
+    assert.equal(apiRequests.includes('/v1/files/FIG22'), false);
+  } finally {
+    fakeStoreInstance.delete('figmaRequestState');
+  }
+  void project;
+});
+
+test('an account error with no identity purges stored scan state', async () => {
+  const project = await createConnectedFigmaProject('Figma Account Error Purge');
+  const apiRequests = [];
+  useRealFigmaAutoTrackScan = true;
+  fetchHandler = metaAndDocument(apiRequests);
+  assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+  apiRequests.length = 0;
+  testAccountSession.publish('error', 'Saved sign-in could not be opened securely.', null);
+  restoreTestAccount();
+  if (!(await waitForRequest(apiRequests, '/v1/files/FIG22'))) {
+    await callIpc('projects:start-watching', project.id);
+    await waitForRequest(apiRequests, '/v1/files/FIG22');
+  }
+  assert.equal(apiRequests.includes('/v1/files/FIG22'), true, 'the purge makes the next scan read again');
+});
+
+test('a 401 on the document read stops polling even when /meta failed for another reason', async () => {
+  const project = await createConnectedFigmaProject('Figma Document 401 Stops');
+  const apiRequests = [];
+  useRealFigmaAutoTrackScan = true;
+  fetchHandler = metaAndDocument(apiRequests, {
+    '/v1/files/FIG22/meta': () => figmaApiResponse(500, {}),
+    '/v1/files/FIG22': () => figmaApiResponse(401, {}),
+  });
+  rendererMessages.length = 0;
+  await callIpc('figma:scan-project', project.id);
+  assert.equal(rendererMessages.some(message => message.channel === 'figma:auth-error'), true);
+  assert.equal([...activeIntervalCallbacks.values()].filter(entry => entry.delay === 60000).length, 0, 'polling stopped');
+});
+
+test('a low-seat initial scan does not run the depth=1 check once no /meta is known', async () => {
+  const apiRequests = [];
+  useRealFigmaAutoTrackScan = true;
+  fakeStoreInstance.set('figmaRequestState', { rateLimitType: 'low', noMetaAt: Date.now(), noMetaCheckedAt: null });
+  fetchHandler = metaAndDocument(apiRequests, { '/v1/files/FIG22/meta': () => figmaApiResponse(403, {}) });
+  try {
+    const project = await createConnectedFigmaProject('Figma Low Seat Initial No Meta');
+    await new Promise(resolve => originalSetTimeout(resolve, 200));
+    assert.equal(apiRequests.includes('/v1/files/FIG22?depth=1'), false);
+    assert.equal(apiRequests.includes('/v1/files/FIG22'), false);
+    void project;
+  } finally {
+    fakeStoreInstance.delete('figmaRequestState');
+  }
+});
