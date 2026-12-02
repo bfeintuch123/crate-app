@@ -392,8 +392,193 @@ async function fetchBufferWithLimits({
   }
 }
 
+const FIGMA_STREAM_LIMITS = Object.freeze({
+  firstByteTimeoutMs: 60_000,
+  stallTimeoutMs: 30_000,
+  maxDecodedBytes: 2 * 1024 * 1024 * 1024,
+});
+
+// Streams a response body to onChunk without buffering it.  Limits: the
+// first byte within firstByteTimeoutMs, no gap longer than stallTimeoutMs,
+// and at most maxDecodedBytes of decoded body (the fuse).  Time spent in
+// onChunk (the reader applying backpressure) is not counted as a stall.
+// Non-success responses are returned like fetchBufferWithLimits, with an
+// optional bounded 400 body.
+async function fetchStreamWithLimits({
+  fetchImpl,
+  url,
+  headers = undefined,
+  signal = undefined,
+  firstByteTimeoutMs = FIGMA_STREAM_LIMITS.firstByteTimeoutMs,
+  stallTimeoutMs = FIGMA_STREAM_LIMITS.stallTimeoutMs,
+  maxDecodedBytes = FIGMA_STREAM_LIMITS.maxDecodedBytes,
+  deadlineAt = null,
+  errorBodyBytes = 0,
+  onChunk,
+} = {}) {
+  if (typeof fetchImpl !== 'function') throw new TypeError('Figma fetch implementation is required.');
+  if (typeof onChunk !== 'function') throw new TypeError('Figma stream consumer is required.');
+  for (const value of [firstByteTimeoutMs, stallTimeoutMs, maxDecodedBytes]) {
+    if (!Number.isSafeInteger(value) || value <= 0) throw new TypeError('Figma stream limit is invalid.');
+  }
+  if (deadlineAt != null && !Number.isSafeInteger(deadlineAt)) throw new TypeError('Figma stream deadline is invalid.');
+  if (!Number.isSafeInteger(errorBodyBytes) || errorBodyBytes < 0 || errorBodyBytes > 64 * 1024) {
+    throw new TypeError('Figma error body limit is invalid.');
+  }
+
+  const controller = new AbortController();
+  let activeResponse = null;
+  let callerAborted = false;
+  let rejectOnAbort;
+  // Every wait also races the caller's abort, so an abort is never left to
+  // a first-byte or stall timer.
+  const abortRace = new Promise((_, reject) => { rejectOnAbort = reject; });
+  abortRace.catch(() => {});
+  const onCallerAbort = () => {
+    callerAborted = true;
+    controller.abort();
+    destroyResponseBody(activeResponse);
+    rejectOnAbort(new FigmaNetworkError('timeout'));
+  };
+  if (signal != null) {
+    if (typeof signal !== 'object' || typeof signal.addEventListener !== 'function' || typeof signal.aborted !== 'boolean') {
+      throw new TypeError('Figma abort signal is invalid.');
+    }
+    if (signal.aborted) onCallerAbort();
+    else signal.addEventListener('abort', onCallerAbort, { once: true });
+  }
+
+  // Races one step against a timer; a timeout aborts the transfer.
+  const withTimer = (promise, timeoutMs) => {
+    // The raced promise may reject after the timer wins (for example with
+    // AbortError); that rejection is expected and must not go unhandled.
+    if (promise && typeof promise.catch === 'function') promise.catch(() => {});
+    let timer;
+    const remaining = deadlineAt == null ? timeoutMs : Math.min(timeoutMs, deadlineAt - Date.now());
+    if (remaining <= 0) {
+      controller.abort();
+      destroyResponseBody(activeResponse);
+      return Promise.reject(new FigmaNetworkError('timeout'));
+    }
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        destroyResponseBody(activeResponse);
+        reject(new FigmaNetworkError('timeout'));
+      }, remaining);
+    });
+    return Promise.race([promise, timeout, abortRace]).finally(() => clearTimeout(timer));
+  };
+
+  try {
+    if (callerAborted) throw new FigmaNetworkError('timeout');
+    if (deadlineAt != null && Date.now() >= deadlineAt) throw new FigmaNetworkError('timeout');
+    const currentUrl = assertHttpsUrl(url);
+    const firstByteStartedAt = Date.now();
+    const response = await withTimer(fetchImpl(currentUrl, {
+      headers,
+      redirect: 'manual',
+      signal: controller.signal,
+    }), firstByteTimeoutMs);
+    activeResponse = response;
+    if (!response || !Number.isInteger(response.status)) throw new FigmaNetworkError('invalid-response');
+    if (REDIRECT_STATUSES.has(response.status)) {
+      destroyResponseBody(response);
+      throw new FigmaNetworkError('redirect-limit');
+    }
+    if (!response.ok) {
+      if (errorBodyBytes > 0 && response.status === 400) {
+        const errorBody = await withTimer(readBoundedErrorBody(response, errorBodyBytes), stallTimeoutMs);
+        activeResponse = null;
+        return { response, bytes: 0, errorBody };
+      }
+      destroyResponseBody(response);
+      return { response, bytes: 0 };
+    }
+
+    const contentLength = parseContentLength(response);
+    if (contentLength != null && contentLength > maxDecodedBytes && !getHeader(response, 'content-encoding')) {
+      destroyResponseBody(response);
+      throw new FigmaNetworkError('response-too-large', { sizeFacts: responseSizeFacts(response, 'declared') });
+    }
+    const body = response.body;
+    if (!body || typeof body[Symbol.asyncIterator] !== 'function') {
+      // A response without a readable body stream is read whole, under the
+      // same first-byte limit and fuse, and handed over as one chunk.
+      // Without a stream the whole body is in memory at once, so the
+      // buffered response cap applies, not the streaming fuse.
+      const wholeLimit = Math.min(maxDecodedBytes, FIGMA_NETWORK_LIMITS.apiResponseBytes);
+      const declared = parseContentLength(response);
+      if (declared != null && declared > wholeLimit) {
+        destroyResponseBody(response);
+        throw new FigmaNetworkError('response-too-large', { sizeFacts: responseSizeFacts(response, 'declared') });
+      }
+      let whole;
+      if (typeof response.buffer === 'function') whole = await withTimer(response.buffer(), firstByteTimeoutMs);
+      else if (typeof response.arrayBuffer === 'function') whole = Buffer.from(await withTimer(response.arrayBuffer(), firstByteTimeoutMs));
+      else throw new FigmaNetworkError('invalid-response');
+      if (!Buffer.isBuffer(whole)) whole = Buffer.from(whole);
+      if (whole.length > wholeLimit) {
+        throw new FigmaNetworkError('response-too-large', { sizeFacts: responseSizeFacts(response, 'read') });
+      }
+      if (whole.length > 0) {
+        if (callerAborted) throw new FigmaNetworkError('timeout');
+        // An abort also interrupts a consumer that is applying backpressure.
+        await Promise.race([onChunk(whole), abortRace]);
+        if (callerAborted) throw new FigmaNetworkError('timeout');
+      }
+      activeResponse = null;
+      return { response, bytes: whole.length };
+    }
+    const iterator = body[Symbol.asyncIterator]();
+    let bytes = 0;
+    let first = true;
+    for (;;) {
+      const waitMs = first
+        ? Math.max(1, firstByteTimeoutMs - (Date.now() - firstByteStartedAt))
+        : stallTimeoutMs;
+      const next = await withTimer(iterator.next(), waitMs);
+      first = false;
+      if (next.done) break;
+      const chunk = Buffer.isBuffer(next.value) ? next.value : Buffer.from(next.value);
+      bytes += chunk.length;
+      if (bytes > maxDecodedBytes) {
+        controller.abort();
+        destroyResponseBody(response);
+        throw new FigmaNetworkError('response-too-large', { sizeFacts: responseSizeFacts(response, 'read') });
+      }
+      if (callerAborted) throw new FigmaNetworkError('timeout');
+      // An abort also interrupts a consumer that is applying backpressure.
+      await Promise.race([onChunk(chunk), abortRace]);
+      if (callerAborted) throw new FigmaNetworkError('timeout');
+    }
+    // A body destroyed by an abort can end "cleanly"; it is still an abort.
+    if (callerAborted) throw new FigmaNetworkError('timeout');
+    activeResponse = null;
+    return { response, bytes };
+  } catch (error) {
+    // Any failure (a reader error from onChunk, the fuse, a timeout) closes
+    // the connection, not just the body.
+    controller.abort();
+    destroyResponseBody(activeResponse);
+    if (callerAborted) {
+      const aborted = new FigmaNetworkError('timeout');
+      aborted.aborted = true;
+      throw aborted;
+    }
+    if (error && error._crateFigmaNetworkSafe) throw error;
+    if (error && error.name === 'AbortError') throw new FigmaNetworkError('timeout');
+    if (error && error._crateFigmaReaderSafe) throw error;
+    throw new FigmaNetworkError('request-failed');
+  } finally {
+    if (signal != null) signal.removeEventListener('abort', onCallerAbort);
+  }
+}
+
 module.exports = {
   FIGMA_NETWORK_LIMITS,
+  FIGMA_STREAM_LIMITS,
+  fetchStreamWithLimits,
   FigmaNetworkError,
   createByteBudget,
   finalizeFigmaNetworkOperationTracking,

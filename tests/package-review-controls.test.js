@@ -852,3 +852,60 @@ for (const entry of ['choose', 'confirmation']) {
     f.assertStable();
   });
 }
+
+// ---------- PR-3b-2: the review-closed signal ----------
+
+function trackReviewClosures(renderer) {
+  const closed = [];
+  renderer.window.crate.packageReviewClosed = async (...args) => { closed.push(args); return { closed: true }; };
+  return closed;
+}
+
+test('cancel and change selection tell main the review closed, once, with its project and token', () => {
+  for (const action of ['cancel', 'change-selection']) {
+    const { renderer, project, review } = setup();
+    const closed = trackReviewClosures(renderer);
+    if (action === 'cancel') renderer.cancelPackageReview();
+    else renderer.changePackageReviewSelection();
+    assert.equal(JSON.stringify(closed), JSON.stringify([[project.id, review.token]]), action);
+    assert.equal(vm.runInContext('state.packageReviewToken', renderer), null);
+  }
+});
+
+test('a project switch closes the previous project review; a stale review answer is closed when discarded', async () => {
+  const { renderer, project, review } = setup();
+  const closed = trackReviewClosures(renderer);
+  renderer.setSelectedProject('other-project');
+  assert.equal(JSON.stringify(closed), JSON.stringify([[project.id, review.token]]), 'the previous (project, token)');
+  renderer.setSelectedProject(project.id);
+  assert.equal(closed.length, 1, 'no token, nothing to close');
+
+  // A review answer that arrives after its request went stale.
+  const gate = deferred();
+  renderer.window.crate.preparePackageReview = () => gate.promise;
+  const pending = renderer.showPackageModal({ runPreScan: false });
+  await new Promise(resolve => setImmediate(resolve));
+  renderer.setSelectedProject(project.id, { invalidate: true });
+  gate.resolve({ ...review, token: 'stale-token' });
+  assert.equal(await pending, false);
+  assert.equal(JSON.stringify(closed), JSON.stringify([[project.id, review.token], [project.id, 'stale-token']]));
+});
+
+test('confirmPackage never closes its review: not on hide, a picker cancel, or packaging', async () => {
+  const { renderer, elements, project, review } = setup();
+  const closed = trackReviewClosures(renderer);
+  vm.runInContext('state.packageOutputPath = null;', renderer);
+  renderer.window.crate.selectOutputFolder = async () => null;
+  await renderer.confirmPackage();
+  assert.equal(elements['modal-package'].classList.contains('hidden'), false, 'the picker cancel reopens the review');
+  assert.equal(vm.runInContext('state.packageReviewToken', renderer), review.token, 'with the same token');
+  const packageCalls = [];
+  renderer.window.crate.selectOutputFolder = async () => '/synthetic/selected-output';
+  renderer.window.crate.packageProject = async (...args) => {
+    packageCalls.push(args);
+    return { error: 'package_failed' };
+  };
+  await renderer.confirmPackage();
+  assert.equal(JSON.stringify(packageCalls), JSON.stringify([[project.id, '/synthetic/selected-output', review.token]]));
+  assert.equal(closed.length, 0);
+});

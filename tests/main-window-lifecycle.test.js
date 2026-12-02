@@ -453,6 +453,7 @@ test('main window uses normal macOS app lifecycle', async () => {
       'projects:get-file-visual',
       'projects:get-files',
       'projects:package',
+      'projects:package-review-closed',
       'projects:pause',
       'projects:pre-package-scan',
       'projects:prepare-package-review',
