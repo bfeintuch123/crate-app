@@ -156,6 +156,10 @@ contextBridge.exposeInMainWorld('crate', {
   onFigmaScanError: (callback) => {
     ipcRenderer.on('figma:scan-error', (event, data) => callback(data));
   },
+  // Counts and times only: { projectId, phase, current, total, retryAt, timestamp }.
+  onFigmaScanProgress: (callback) => {
+    ipcRenderer.on('figma:scan-progress', (event, data) => callback(data));
+  },
 });
 
 try {

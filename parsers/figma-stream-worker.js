@@ -169,8 +169,14 @@ class ByteCollector {
   }
 }
 
-function createFigmaDocumentTokenizer(limits = FIGMA_READER_LIMITS) {
+// `locateNodeId` (optional): watch for the page that encloses this node while
+// the document streams in, so a link check can stop reading early.  See
+// observeLocateField for the exact rule.
+function createFigmaDocumentTokenizer(limits = FIGMA_READER_LIMITS, { locateNodeId = null } = {}) {
   const stack = [];
+  // Early locate result: { pageId, pageName } once decided, else null.
+  let located = null;
+  let locateDisabled = typeof locateNodeId !== 'string' || locateNodeId.length === 0;
   let state = S.VALUE;
   let root;
   let rootSet = false;
@@ -225,6 +231,10 @@ function createFigmaDocumentTokenizer(limits = FIGMA_READER_LIMITS) {
         Object.defineProperty(frame.target, frame.pendingKey, {
           value, writable: true, enumerable: true, configurable: true,
         });
+        if (!locateDisabled && !located && frame.role === ROLE.NODE &&
+            (frame.pendingKey === 'id' || frame.pendingKey === 'type')) {
+          observeLocateField(stack.length - 1);
+        }
       }
       frame.pendingKey = null;
       state = S.OBJECT_NEXT;
@@ -299,12 +309,55 @@ function createFigmaDocumentTokenizer(limits = FIGMA_READER_LIMITS) {
       pendingKey: null,
       pendingRole: ROLE.SKIP,
       count: 0,
+      locateDecided: false,
     });
     state = kind === 'object' ? S.OBJECT_FIRST_KEY : S.ARRAY_FIRST_VALUE;
   }
 
+  // Early locate, matching FigmaParser._findEnclosingPage exactly: the walk
+  // takes the FIRST node in pre-order whose id matches and that has a CANVAS
+  // on its path (itself included), and it never looks inside a matching
+  // node.  A match is decided only when its own type and every ancestor's id
+  // and type are already known.  Anything that cannot be decided that way
+  // turns early locate off, and the end-of-document summary decides instead.
+  // Figma never repeats a key inside one object; early locate takes the first
+  // id and type it sees (the summary keeps JSON.parse's last-key-wins).
+  function observeLocateField(frameIndex) {
+    const frame = stack[frameIndex];
+    const target = frame.target;
+    if (target.id !== locateNodeId || frame.locateDecided) return;
+    let page = null;
+    for (let i = 0; i < frameIndex; i++) {
+      const ancestor = stack[i];
+      if (ancestor.role !== ROLE.NODE) continue;
+      // Inside an earlier match: the walk never reaches this node.
+      if (ancestor.locateDecided) { frame.locateDecided = true; return; }
+      const ancestorNode = ancestor.target;
+      if (ancestorNode.id === undefined || typeof ancestorNode.type !== 'string' || ancestorNode.id === locateNodeId) {
+        locateDisabled = true;
+        return;
+      }
+      if (ancestorNode.type === 'CANVAS') page = ancestorNode;
+    }
+    // Wait for the node's own type (checked again when it arrives).
+    if (typeof target.type !== 'string') return;
+    frame.locateDecided = true;
+    if (target.type === 'CANVAS') page = target;
+    if (page) {
+      located = {
+        pageId: typeof page.id === 'string' ? page.id : String(page.id),
+        pageName: typeof page.name === 'string' ? page.name : null,
+      };
+    }
+  }
+
   function closeContainer(kind) {
     const frame = stack.pop();
+    // A matching node that ends undecided makes early locate unsafe.
+    if (!locateDisabled && !located && frame && frame.role === ROLE.NODE && frame.target &&
+        frame.target.id === locateNodeId && !frame.locateDecided) {
+      locateDisabled = true;
+    }
     if (!frame || frame.kind !== kind) throw new FigmaReaderError('invalid-json');
     let value = frame.target;
     if (frame.role === ROLE.COUNT) value = { length: frame.count };
@@ -546,7 +599,13 @@ function createFigmaDocumentTokenizer(limits = FIGMA_READER_LIMITS) {
     return { document: root, nodeCount, bytesSeen };
   }
 
-  return { write, end, get nodeCount() { return nodeCount; }, get bytesSeen() { return bytesSeen; } };
+  return {
+    write,
+    end,
+    get nodeCount() { return nodeCount; },
+    get bytesSeen() { return bytesSeen; },
+    get located() { return located; },
+  };
 }
 
 // Runs today's walks on the slim document.  Returns a bounded summary.
@@ -717,10 +776,11 @@ function summarizeFigmaNodesEnvelope(slimRoot, lookupIds, limits = FIGMA_READER_
 }
 
 // In-process reader: write(chunk) synchronously, end() returns the summary.
-function createFigmaDocumentReader({ scopeEntry = null, limits = FIGMA_READER_LIMITS } = {}) {
-  const tokenizer = createFigmaDocumentTokenizer(limits);
+function createFigmaDocumentReader({ scopeEntry = null, limits = FIGMA_READER_LIMITS, locateNodeId = null } = {}) {
+  const tokenizer = createFigmaDocumentTokenizer(limits, { locateNodeId });
   return {
     write(chunk) { tokenizer.write(chunk); },
+    get located() { return tokenizer.located; },
     end() {
       const { document } = tokenizer.end();
       if (scopeEntry && scopeEntry.envelope === 'nodes') {
@@ -751,12 +811,14 @@ function getParentPort() {
 }
 
 // Process protocol (one document per process):
-//   parent -> { type: 'start', scopeEntry } | { type: 'chunk', data } | { type: 'end' }
-//   worker -> { type: 'ack', bytes } | { type: 'done', summary } | { type: 'error', reason }
+//   parent -> { type: 'start', scopeEntry, locateNodeId? } | { type: 'chunk', data } | { type: 'end' }
+//   worker -> { type: 'ack', bytes } | { type: 'located', pageId, pageName } (once, before
+//              that chunk's ack) | { type: 'done', summary } | { type: 'error', reason }
 function startFigmaStreamWorkerProcess(port = getParentPort(), { exitWhenDone = false } = {}) {
   if (!port) return false;
   let reader = null;
   let finished = false;
+  let locatedSent = false;
   // The parent ends the process after the result.  A forked reader whose
   // parent goes away exits on disconnect; it never exits on its own before
   // its result has been delivered.
@@ -778,7 +840,11 @@ function startFigmaStreamWorkerProcess(port = getParentPort(), { exitWhenDone = 
       if (!message || typeof message !== 'object') throw new FigmaReaderError('invalid-message');
       if (message.type === 'start') {
         if (reader) throw new FigmaReaderError('invalid-message');
-        reader = createFigmaDocumentReader({ scopeEntry: message.scopeEntry || null });
+        const locateNodeId = typeof message.locateNodeId === 'string' &&
+          message.locateNodeId.length > 0 && message.locateNodeId.length <= 256
+          ? message.locateNodeId
+          : null;
+        reader = createFigmaDocumentReader({ scopeEntry: message.scopeEntry || null, locateNodeId });
         return;
       }
       if (!reader) throw new FigmaReaderError('invalid-message');
@@ -786,6 +852,11 @@ function startFigmaStreamWorkerProcess(port = getParentPort(), { exitWhenDone = 
         const data = message.data;
         if (!data || typeof data.byteLength !== 'number') throw new FigmaReaderError('invalid-message');
         reader.write(Buffer.isBuffer(data) ? data : Buffer.from(data.buffer, data.byteOffset, data.byteLength));
+        const located = reader.located;
+        if (located && !locatedSent) {
+          locatedSent = true;
+          port.postMessage({ type: 'located', pageId: located.pageId, pageName: located.pageName });
+        }
         port.postMessage({ type: 'ack', bytes: data.byteLength });
         return;
       }

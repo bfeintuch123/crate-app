@@ -709,6 +709,22 @@ async function getActiveFigmaPollerCount() {
   return status.activePollerCount || 0;
 }
 
+// PR-5: figma:connect returns once the token is stored; linked projects are
+// checked in the background.  Waits until those checks have settled.
+async function waitForFigmaLinkChecksSettled(message = 'background Figma link checks should settle') {
+  const deadline = Date.now() + 1500;
+  while (Date.now() < deadline) {
+    const status = await callIpc('figma:status');
+    if ((status.linkChecksPending || 0) === 0) {
+      // Let the last check's follow-up (warnings, polling start) finish.
+      await new Promise(resolve => originalSetTimeout(resolve, 0));
+      return;
+    }
+    await new Promise(resolve => originalSetTimeout(resolve, 5));
+  }
+  assert.equal((await callIpc('figma:status')).linkChecksPending || 0, 0, message);
+}
+
 async function waitForActiveFigmaPollerCount(expected) {
   const deadline = Date.now() + 1000;
   while (Date.now() < deadline) {
@@ -2046,7 +2062,10 @@ for (const [reason, expectedError] of [
   ['access-denied', 'figma_file_unavailable'],
   ['file-not-found', 'figma_file_unavailable'],
   ['rate-limited', 'figma_rate_limited'],
-  ['timeout', 'figma_verification_failed'],
+  // PR-5: slowness has its own honest message, for our own timeouts and for
+  // Figma's "busy, try again" answer (fix round 1, Neon low 7).
+  ['timeout', 'figma_slow_response'],
+  ['figma-busy', 'figma_slow_response'],
 ]) {
   test(`projects:create rejects Figma preflight ${reason} without persisting a project`, async () => {
     nextFigmaLinkValidation = { valid: false, reason };
@@ -2081,7 +2100,7 @@ test('projects:create aborts a slow Figma preflight before returning and can ret
   const previousSetTimeout = global.setTimeout;
   global.setTimeout = (callback, delay, ...args) => originalSetTimeout(
     callback,
-    delay === 12_000 ? 5 : delay,
+    delay === 45_000 ? 5 : delay,
     ...args
   );
   try {
@@ -2092,7 +2111,7 @@ test('projects:create aborts a slow Figma preflight before returning and can ret
       'current-page',
       'https://www.figma.com/file/FIG22/Brand-Cloud?page-id=1%3A1'
     );
-    assert.deepEqual(result, { error: 'figma_verification_failed' });
+    assert.deepEqual(result, { error: 'figma_slow_response' });
     assert.deepEqual(await callIpc('projects:get-all'), before);
     await waitForCondition(() => abortCount === 1 && activeValidations === 0, 'timed-out preflight should abort and settle');
 
@@ -2134,7 +2153,7 @@ test('projects:create can retry cleanly after a transient Figma preflight failur
     'current-page',
     'https://www.figma.com/file/FIG22/Brand-Cloud?page-id=1%3A1'
   );
-  assert.deepEqual(failed, { error: 'figma_verification_failed' });
+  assert.deepEqual(failed, { error: 'figma_slow_response' });
   assert.equal((await callIpc('projects:get-all')).length, 0);
 
   nextFigmaLinkValidation = { valid: true, scope: {
@@ -2188,7 +2207,7 @@ test('Figma preflight settles on caller abort when fetch ignores AbortSignal and
   const previousSetTimeout = global.setTimeout;
   global.setTimeout = (callback, delay, ...args) => originalSetTimeout(
     callback,
-    delay === 12_000 ? 5 : delay,
+    delay === 45_000 ? 5 : delay,
     ...args
   );
   const linkRequest = {
@@ -2201,7 +2220,7 @@ test('Figma preflight settles on caller abort when fetch ignores AbortSignal and
     const firstValidation = callIpc('projects:set-figma-link', project.id, linkRequest);
     await firstFetchStarted;
 
-    assert.deepEqual(await firstValidation, { success: false, error: 'figma_verification_failed' });
+    assert.deepEqual(await firstValidation, { success: false, error: 'figma_slow_response' });
     const immediateRetry = await callIpc('projects:set-figma-link', project.id, linkRequest);
     assert.deepEqual(immediateRetry, { success: false, error: 'figma_verification_failed' });
     assert.equal(fetchCalls, 1, 'identical retry must wait for the ignored-abort fetch to settle');
@@ -2984,6 +3003,7 @@ test('a valid-at-creation Figma link records a persistent warning if the connect
   nextFigmaLinkValidation = { valid: false, reason: 'access-denied' };
   const inaccessibleReconnect = await callIpc('figma:connect', 'replacement-without-file-access');
   assert.equal(inaccessibleReconnect.success, true);
+  await waitForFigmaLinkChecksSettled();
   const stillBlocked = (await callIpc('projects:get-all')).find(item => item.id === project.id);
   assert.equal(stillBlocked.figmaSession.trackedFiles[0].lockStatus, 'unresolved');
   assert.equal(stillBlocked.figmaSession.trackedFiles[0].statusReason, 'figma-connection-invalid');
@@ -3015,6 +3035,7 @@ test('a valid-at-creation Figma link records a persistent warning if the connect
   }]);
   const reconnected = await callIpc('figma:connect', 'replacement-valid-token');
   assert.equal(reconnected.success, true);
+  await waitForFigmaLinkChecksSettled();
   const recovered = (await callIpc('projects:get-all')).find(item => item.id === project.id);
   assert.equal(recovered.figmaSession.sessionWarnings.includes(
     'Figma is not connected. Reconnect in Settings. No Figma assets will be captured until the connection is restored.'
@@ -6056,7 +6077,13 @@ test('after Entire File → Current Page, and page A → page B, only the new pa
       action: 'replace', url: 'https://www.figma.com/file/FIG22/Brand-Cloud?page-id=1%3A2', scopeMode: 'current-page',
     })).success, true);
     assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
-    fresh = await projectById(project.id);
+    // (Merged with PR-5: the link change's own rescan may still be running
+    // when Scan Now arrives, which then returns at once; the relabel lands
+    // with that rescan.)
+    fresh = await waitForProject(project.id, item => {
+      const row = item.files.find(file => /page[-_]b/i.test(file.name));
+      return !!row && row.figmaPageId === '1:2';
+    }, 'B moves onto page 1:2');
     assert.equal(fresh.files.find(file => file === fresh.files.find(row => /page[-_]b/i.test(row.name))).figmaPageId, '1:2');
     result = await callIpc('projects:package', project.id, path.join(tmpRoot, 'out-b'));
     assert.equal(result.success, true);
@@ -6613,4 +6640,374 @@ test('fix round 1 (Neon M3): a poll\'s URL refresh answered 401 stops polling an
   await waitForRendererMessage('figma:auth-error', message => message.data && message.data.projectId === project.id, 3000);
   assert.equal(figmaAutoCount(await projectById(project.id)), 0);
   assert.equal((await projectById(project.id)).figmaSession.trackedFiles[0].failureCategory, 'connection');
+});
+
+// ---------- PR-5 "Faster linking and loading feedback" ----------
+
+function gatedFigmaLinkValidations() {
+  const pending = [];
+  let active = 0;
+  let maxActive = 0;
+  nextFigmaLinkValidation = (fileKey, scopeEntry, options) => new Promise((resolve, reject) => {
+    active += 1;
+    maxActive = Math.max(maxActive, active);
+    const entry = {
+      fileKey,
+      signal: options && options.signal,
+      resolve: (value) => { active -= 1; resolve(value); },
+      reject: (error) => { active -= 1; reject(error); },
+    };
+    pending.push(entry);
+  });
+  return {
+    pending,
+    get active() { return active; },
+    get maxActive() { return maxActive; },
+  };
+}
+
+const VERIFIED_PAGE_ONE = Object.freeze({
+  valid: true,
+  scope: { scopeMode: 'current-page', lockStatus: 'locked', lockedPageId: '1:1', lockedPageName: 'Page One', statusReason: null },
+});
+
+// Each project links a different file, so their checks do not join.
+async function createLinkedProjectsWithoutToken(count) {
+  storedFigmaToken = null;
+  const projects = [];
+  for (let index = 0; index < count; index++) {
+    nextFigmaLinkValidation = VERIFIED_PAGE_ONE;
+    const url = `https://www.figma.com/file/PRFIVE${index}/Brand-Cloud?page-id=1%3A1`;
+    projects.push(await callIpc('projects:create', `PR5 linked ${index}`, 'branding', 'current-page', url));
+  }
+  // The first scan finds no token and marks each project.
+  await new Promise(resolve => originalSetTimeout(resolve, 30));
+  figmaLinkValidationCalls = [];
+  return projects;
+}
+
+test('figma:connect returns once the token is stored; linked projects are checked in the background', async () => {
+  const projects = await createLinkedProjectsWithoutToken(2);
+  const gate = gatedFigmaLinkValidations();
+  const connected = await callIpc('figma:connect', 'test-token');
+  assert.equal(connected.success, true);
+  await waitForCondition(() => gate.pending.length === 2, 'both background checks start');
+  assert.equal(storedFigmaToken, 'test-token', 'the token is stored before any check finishes');
+  assert.equal((await callIpc('figma:status')).linkChecksPending, 2);
+  assert.equal(await getActiveFigmaPollerCount(), 0, 'polling waits for each check');
+  for (const entry of gate.pending) entry.resolve(JSON.parse(JSON.stringify(VERIFIED_PAGE_ONE)));
+  await waitForFigmaLinkChecksSettled();
+  // Only one project watches at a time: the last one created.
+  const watching = (await callIpc('projects:get-all')).filter(item => item.status === 'watching');
+  assert.equal(watching.length, 1);
+  assert.equal(watching[0].id, projects.at(-1).id);
+  await waitForActiveFigmaPollerCount(1);
+});
+
+test('after connect at most three link checks run at once, and a failing check never rejects unhandled', async () => {
+  await createLinkedProjectsWithoutToken(5);
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    const gate = gatedFigmaLinkValidations();
+    assert.equal((await callIpc('figma:connect', 'test-token')).success, true);
+    await waitForCondition(() => gate.pending.length === 3, 'three checks start at once');
+    await new Promise(resolve => originalSetTimeout(resolve, 20));
+    assert.equal(gate.pending.length, 3, 'the fourth waits for a free slot');
+    gate.pending[0].reject(new Error('synthetic validation crash'));
+    await waitForCondition(() => gate.pending.length === 4, 'a finished check frees a slot');
+    for (let index = 1; index < 5; index++) {
+      await waitForCondition(() => gate.pending.length > index, `check ${index} starts`);
+      gate.pending[index].resolve(JSON.parse(JSON.stringify(VERIFIED_PAGE_ONE)));
+    }
+    await waitForFigmaLinkChecksSettled();
+    assert.equal(gate.maxActive, 3);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(unhandled, []);
+  } finally {
+    process.removeListener('unhandledRejection', onUnhandled);
+  }
+});
+
+test('disconnect or a new connect during background checks cancels them, and they write nothing', async () => {
+  const [project] = await createLinkedProjectsWithoutToken(1);
+  const warningOf = async () => (await callIpc('projects:get-all')).find(item => item.id === project.id).figmaSession.sessionWarnings;
+  assert.equal((await warningOf()).some(text => /Reconnect in Settings/.test(text)), true);
+
+  // Disconnect while the check runs.
+  let gate = gatedFigmaLinkValidations();
+  assert.equal((await callIpc('figma:connect', 'first-token')).success, true);
+  await waitForCondition(() => gate.pending.length === 1, 'the check starts');
+  assert.equal((await callIpc('figma:disconnect')).success, true);
+  assert.equal(gate.pending[0].signal.aborted, true, 'the cancel reaches the running check');
+  gate.pending[0].resolve(JSON.parse(JSON.stringify(VERIFIED_PAGE_ONE)));
+  await waitForFigmaLinkChecksSettled();
+  await new Promise(resolve => originalSetTimeout(resolve, 20));
+  assert.equal((await warningOf()).some(text => /Reconnect in Settings/.test(text)), true, 'a cancelled check clears nothing');
+  assert.equal(await getActiveFigmaPollerCount(), 0, 'a cancelled check starts no polling');
+
+  // A second connect while the first one's check runs: the old check is
+  // cancelled and only the new one counts.
+  gate = gatedFigmaLinkValidations();
+  assert.equal((await callIpc('figma:connect', 'second-token')).success, true);
+  await waitForCondition(() => gate.pending.length === 1, 'the second connect check starts');
+  assert.equal((await callIpc('figma:connect', 'third-token')).success, true);
+  await waitForCondition(() => gate.pending.length === 2, 'the third connect check starts');
+  assert.equal(gate.pending[0].signal.aborted, true);
+  assert.equal(gate.pending[1].signal.aborted, false);
+  gate.pending[0].resolve({ valid: false, reason: 'access-denied' });
+  await new Promise(resolve => originalSetTimeout(resolve, 20));
+  assert.equal(await getActiveFigmaPollerCount(), 0);
+  gate.pending[1].resolve(JSON.parse(JSON.stringify(VERIFIED_PAGE_ONE)));
+  await waitForFigmaLinkChecksSettled();
+  await waitForActiveFigmaPollerCount(1);
+  assert.equal((await warningOf()).some(text => /Reconnect in Settings/.test(text)), false);
+});
+
+test('a background link check that ends after the account session changed writes nothing', async () => {
+  await createLinkedProjectsWithoutToken(1);
+  const gate = gatedFigmaLinkValidations();
+  try {
+    assert.equal((await callIpc('figma:connect', 'test-token')).success, true);
+    await waitForCondition(() => gate.pending.length === 1, 'the check starts');
+    // Cancelling a sign-in retires the account generation but keeps the
+    // workspace (and the Figma connection) usable; watching resumes and its
+    // own first scan starts Figma polling.
+    await callIpcRaw('account:cancel');
+    assert.equal(gate.pending[0].signal.aborted, false, 'the Figma connection itself did not change');
+    await waitForActiveFigmaPollerCount(1);
+    // The stale check now fails: under the old account generation it must
+    // neither mark the project nor stop the current session's polling.
+    gate.pending[0].resolve({ valid: false, reason: 'access-denied' });
+    await waitForFigmaLinkChecksSettled();
+    await new Promise(resolve => originalSetTimeout(resolve, 20));
+    assert.equal(await getActiveFigmaPollerCount(), 1, 'a check from the previous account generation changes nothing');
+  } finally {
+    restoreTestAccount();
+  }
+});
+
+test('identical link checks join one request, which is aborted only when every caller has left', async () => {
+  storedFigmaToken = 'test-token';
+  const first = await callIpc('projects:create', 'PR5 join A', 'branding');
+  const second = await callIpc('projects:create', 'PR5 join B', 'branding');
+  const link = { action: 'replace', url: 'https://www.figma.com/file/FIG22/Brand-Cloud?page-id=1%3A1', scopeMode: 'current-page' };
+  figmaLinkValidationCalls = [];
+
+  // Two callers, one request.
+  let gate = gatedFigmaLinkValidations();
+  const joinedA = callIpc('projects:set-figma-link', first.id, link);
+  const joinedB = callIpc('projects:set-figma-link', second.id, link);
+  await waitForCondition(() => gate.pending.length === 1, 'one check starts');
+  await new Promise(resolve => originalSetTimeout(resolve, 20));
+  assert.equal(figmaLinkValidationCalls.length, 1, 'the second caller joins the first check');
+  gate.pending[0].resolve(JSON.parse(JSON.stringify(VERIFIED_PAGE_ONE)));
+  assert.equal((await joinedA).success, true);
+  assert.equal((await joinedB).success, true);
+
+  // One caller times out: the check keeps running for the other.
+  const previousSetTimeout = global.setTimeout;
+  // The first caller's deadline fires only when the test says so.
+  let firstDeadline = null;
+  global.setTimeout = (callback, delay, ...args) => {
+    const isDeadline = delay > 44_000 && delay <= 45_000;
+    if (isDeadline && !firstDeadline) {
+      firstDeadline = () => callback(...args);
+      return originalSetTimeout(() => {}, delay);
+    }
+    return originalSetTimeout(callback, delay, ...args);
+  };
+  try {
+    gate = gatedFigmaLinkValidations();
+    figmaLinkValidationCalls = [];
+    const leaving = callIpc('projects:set-figma-link', first.id, { ...link, scopeMode: 'current-page', url: `${link.url}&node-id=1-1` });
+    await waitForCondition(() => gate.pending.length === 1, 'the check starts');
+    const staying = callIpc('projects:set-figma-link', second.id, { ...link, scopeMode: 'current-page', url: `${link.url}&node-id=1-1` });
+    await new Promise(resolve => originalSetTimeout(resolve, 20));
+    assert.equal(figmaLinkValidationCalls.length, 1, 'the second caller joined');
+    firstDeadline();
+    assert.deepEqual(await leaving, { success: false, error: 'figma_slow_response' });
+    assert.equal(gate.pending.length, 1, 'still one request');
+    assert.equal(gate.pending[0].signal.aborted, false, 'a caller still waits, so the check runs on');
+    gate.pending[0].resolve(JSON.parse(JSON.stringify(VERIFIED_PAGE_ONE)));
+    assert.equal((await staying).success, true);
+
+    // Both callers leave: the check is aborted.
+    global.setTimeout = (callback, delay, ...args) => originalSetTimeout(
+      callback,
+      delay > 44_000 && delay <= 45_000 ? 5 : delay,
+      ...args
+    );
+    gate = gatedFigmaLinkValidations();
+    const leaveA = callIpc('projects:set-figma-link', first.id, { ...link, url: `${link.url}&node-id=1-2` });
+    const leaveB = callIpc('projects:set-figma-link', second.id, { ...link, url: `${link.url}&node-id=1-2` });
+    assert.deepEqual(await leaveA, { success: false, error: 'figma_slow_response' });
+    assert.deepEqual(await leaveB, { success: false, error: 'figma_slow_response' });
+    assert.equal(gate.pending.length, 1);
+    assert.equal(gate.pending[0].signal.aborted, true, 'the last caller out aborts the check');
+    gate.pending[0].resolve({ valid: false, reason: 'timeout' });
+  } finally {
+    global.setTimeout = previousSetTimeout;
+  }
+});
+
+test('a link check stores the page and version it resolved; a low seat still waits for Scan Now', async () => {
+  // A low seat: a timer or the first scan never reads.  The row the link
+  // check wrote (never read, a depth=1 version) must not turn that into a
+  // silent retry or a "file updated" note.
+  fakeStoreInstance.set('figmaRequestState', { rateLimitType: 'low', noMetaAt: null, noMetaCheckedAt: null });
+  const apiRequests = [];
+  useRealFigmaAutoTrackScan = true;
+  fetchHandler = metaAndDocument(apiRequests);
+  nextFigmaLinkValidation = {
+    ...JSON.parse(JSON.stringify(VERIFIED_PAGE_ONE)),
+    changeToken: { source: 'depth1', version: '6', touchedAt: '2026-12-01T09:00:00Z' },
+  };
+  try {
+    const project = await createConnectedFigmaProject('PR5 Low Seat Preflight Row');
+    await new Promise(resolve => originalSetTimeout(resolve, 60));
+    assert.equal(apiRequests.includes('/v1/files/FIG22'), false, 'a low seat never reads on the first scan');
+    const tracked = (await callIpc('projects:get-all')).find(item => item.id === project.id).figmaSession.trackedFiles[0];
+    assert.equal(tracked.readDeferredReason, 'low-seat');
+    assert.match(tracked.warning, /^Use Scan Now in Settings to read this Figma file/);
+    // Scan Now still reads (and a link change would too).
+    apiRequests.length = 0;
+    assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+    assert.equal(apiRequests.includes('/v1/files/FIG22'), true);
+  } finally {
+    fakeStoreInstance.delete('figmaRequestState');
+  }
+});
+
+test('figma:scan-progress carries counts only, at most once a second, and ends idle', async () => {
+  const project = await createConnectedFigmaProject('PR5 Progress Payload');
+  const apiRequests = [];
+  useRealFigmaAutoTrackScan = true;
+  const children = ['a', 'b', 'c'].map((suffix, index) => ({
+    id: `2:${index}`, type: 'RECTANGLE', name: `Private Layer ${suffix}`, fills: [{ type: 'IMAGE', imageRef: `img-private-${suffix}` }],
+  }));
+  fetchHandler = metaAndDocument(apiRequests, {
+    '/v1/files/FIG22': () => figmaApiResponse(200, { version: '7', document: { id: '0:0', type: 'DOCUMENT', children: [
+      { id: '1:1', type: 'CANVAS', name: 'Private Page', children },
+    ] } }),
+    '/v1/files/FIG22/images': () => figmaApiResponse(200, { meta: { images: {
+      'img-private-a': 'https://cdn.figma.example/a.png',
+      'img-private-b': 'https://cdn.figma.example/b.png',
+      'img-private-c': 'https://cdn.figma.example/c.png',
+    } } }),
+    // Slow downloads, so the throttled import counts are sent.  (Merged with
+    // PR-4: downloads run four at a time, so each takes longer than one
+    // throttle window instead of the three together.)
+    '/a.png': () => new Promise(resolve => originalSetTimeout(() => resolve(figmaApiResponse(200, {})), 1600)),
+    '/b.png': () => new Promise(resolve => originalSetTimeout(() => resolve(figmaApiResponse(200, {})), 1600)),
+    '/c.png': () => new Promise(resolve => originalSetTimeout(() => resolve(figmaApiResponse(200, {})), 1600)),
+  });
+  await new Promise(resolve => originalSetTimeout(resolve, 1100));
+  rendererMessages.length = 0;
+  assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+  await waitForCondition(() => rendererMessages.some(message => (
+    message.channel === 'figma:scan-progress' && message.data.phase === 'idle'
+  )), 'the scan ends with idle', 6000);
+  const progress = rendererMessages.filter(message => message.channel === 'figma:scan-progress').map(message => message.data);
+  assert.ok(progress.length >= 2, JSON.stringify(progress));
+  for (const payload of progress) {
+    assert.deepEqual(Object.keys(payload).sort(), ['current', 'phase', 'projectId', 'retryAt', 'timestamp', 'total']);
+    assert.equal(payload.projectId, project.id);
+    assert.ok(['reading', 'importing', 'waiting', 'idle'].includes(payload.phase));
+    for (const key of ['current', 'total', 'retryAt', 'timestamp']) {
+      assert.ok(payload[key] === null || Number.isSafeInteger(payload[key]), `${key} is a count or a time`);
+    }
+  }
+  const serialized = JSON.stringify(progress);
+  for (const secret of ['FIG22', 'img-private', 'Private', 'https', 'figma.example', '2:0', '1:1', 'test-token']) {
+    assert.equal(serialized.includes(secret), false, `progress must not carry ${secret}`);
+  }
+  assert.equal(progress[0].phase, 'reading');
+  assert.equal(progress.at(-1).phase, 'idle');
+  for (let index = 1; index < progress.length; index++) {
+    assert.ok(progress[index].timestamp - progress[index - 1].timestamp >= 990,
+      `messages are at least a second apart (${progress[index].timestamp - progress[index - 1].timestamp} ms)`);
+  }
+  const importing = progress.filter(payload => payload.phase === 'importing');
+  assert.ok(importing.length >= 1, 'the import counts are sent');
+  for (const payload of importing) {
+    assert.equal(payload.total, 3);
+    assert.ok(payload.current >= 0 && payload.current < 3);
+  }
+});
+
+// ---------- PR-5 fix round 1 ----------
+
+test('a background check for an old link changes nothing after the link was edited (Neon B2)', async () => {
+  const [project] = await createLinkedProjectsWithoutToken(1);
+  const gate = gatedFigmaLinkValidations();
+  assert.equal((await callIpc('figma:connect', 'test-token')).success, true);
+  await waitForCondition(() => gate.pending.length === 1, 'the background check of the old link starts');
+  // The user replaces the link while that check runs; this check passes.
+  nextFigmaLinkValidation = JSON.parse(JSON.stringify(VERIFIED_PAGE_ONE));
+  const relinked = await callIpc('projects:set-figma-link', project.id, {
+    action: 'replace', url: 'https://www.figma.com/file/NEWLINK5/Brand-Cloud?page-id=1%3A1', scopeMode: 'current-page',
+  });
+  assert.equal(relinked.success, true);
+  await waitForActiveFigmaPollerCount(1);
+  // The old link's check now fails: it must neither mark the new link nor
+  // stop its polling.
+  gate.pending[0].resolve({ valid: false, reason: 'access-denied' });
+  await waitForFigmaLinkChecksSettled();
+  await new Promise(resolve => originalSetTimeout(resolve, 20));
+  assert.equal(await getActiveFigmaPollerCount(), 1, 'the new link keeps polling');
+  const tracked = (await callIpc('projects:get-all')).find(item => item.id === project.id).figmaSession.trackedFiles[0];
+  assert.notEqual(tracked.statusReason, 'figma-connection-invalid', 'the new link is not marked "not connected"');
+});
+
+test('stopping polling or disconnecting clears a project\'s progress line (Neon medium)', async () => {
+  const progressFor = (projectId) => rendererMessages
+    .filter(message => message.channel === 'figma:scan-progress' && message.data.projectId === projectId)
+    .map(message => message.data.phase);
+  for (const ending of ['pause', 'disconnect', 'delete-all']) {
+    const project = await createConnectedFigmaProject(`PR5 progress cleared on ${ending}`);
+    nextFigmaScanResult = figmaRateLimitedScanResult(60_000, []);
+    rendererMessages.length = 0;
+    await callIpc('figma:scan-project', project.id);
+    await waitForCondition(() => progressFor(project.id).includes('waiting'), 'the row shows a wait for Figma');
+    assert.equal(progressFor(project.id).includes('idle'), false, 'a wait is not cleared by the scan ending');
+    if (ending === 'pause') await callIpc('projects:pause', project.id);
+    else if (ending === 'delete-all') await callIpc('projects:delete-all');
+    else await callIpc('figma:disconnect');
+    await waitForCondition(() => progressFor(project.id).at(-1) === 'idle', `${ending} clears the row`);
+    // No trailing message arrives afterwards.
+    const count = progressFor(project.id).length;
+    await new Promise(resolve => originalSetTimeout(resolve, 1200));
+    assert.equal(progressFor(project.id).length, count, 'no progress timer outlives the stop');
+    await callIpc('projects:delete-all');
+  }
+});
+
+// ---------- PR-5 fix round 2 ----------
+
+test('a link edit that fails during a connect check does not throw away the check of the unchanged link (Fable N1)', async () => {
+  const [project] = await createLinkedProjectsWithoutToken(1);
+  const gate = gatedFigmaLinkValidations();
+  assert.equal((await callIpc('figma:connect', 'test-token')).success, true);
+  await waitForCondition(() => gate.pending.length === 1, 'the background check starts');
+  const editing = callIpc('projects:set-figma-link', project.id, {
+    action: 'replace', url: 'https://www.figma.com/file/NEWLINK6/Brand-Cloud?page-id=1%3A1', scopeMode: 'current-page',
+  });
+  await waitForCondition(() => gate.pending.length === 2, 'the edit check starts');
+  // The connect check passes while the edit is still being checked: it
+  // waits for the edit to decide.
+  gate.pending[0].resolve(JSON.parse(JSON.stringify(VERIFIED_PAGE_ONE)));
+  await new Promise(resolve => originalSetTimeout(resolve, 30));
+  assert.equal((await callIpc('figma:status')).linkChecksPending, 1, 'the connect check waits for the edit');
+  gate.pending[1].resolve({ valid: false, reason: 'access-denied' });
+  const edited = await editing;
+  assert.equal(edited.error, 'figma_file_unavailable');
+  await waitForFigmaLinkChecksSettled();
+  await new Promise(resolve => originalSetTimeout(resolve, 50));
+  const stored = (await callIpc('projects:get-all')).find(item => item.id === project.id);
+  assert.equal(stored.figmaTrackedFiles[0].key, 'PRFIVE0', 'the link is unchanged');
+  const tracked = stored.figmaSession.trackedFiles[0];
+  assert.notEqual(tracked.statusReason, 'figma-connection-invalid', 'the passing check clears "not connected"');
+  await waitForActiveFigmaPollerCount(1);
 });

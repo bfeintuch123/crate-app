@@ -949,6 +949,50 @@ function scopeCases() {
     assert.equal(packaged.result.totalFiles, 6);
   });
 
+  scopeCase('failed-reading 36: a live poll in flight across the recovery package scan still leaves the newly linked asset for review (#376)', async () => {
+    const c = await setup('recovery_poll_overlap');
+    const docRow = stored(c.id).files.find(item => item.path === c.f.doc);
+    docRow.captureEvidence = { ...(docRow.captureEvidence || {}), appFamily: 'illustrator' };
+    await restart(c, { fail: 'osascript-timeout' });
+    assert.equal(status(c.id), 'failed-closed');
+    writeSyntheticAiFile(c.f.doc, [...c.f.swatches, c.f.fresh].join('\n'));
+
+    // Illustrator answers again. A background live poll takes the first reading and is held inside it;
+    // the package scan starts while it is in flight and drains it; then the poll's reading completes.
+    c.app.fail = null;
+    c.app.docs = [{ path: c.f.doc, links: [...c.f.swatches, c.f.fresh] }];
+    const held = gate();
+    c.app.hold = held;
+    await metadataTestHooks.waitForWatcherIdle(c.id);
+    const polling = metadataTestHooks.pollPsForProject(c.id, metadataTestHooks.getActiveWatchingActivationToken(c.id));
+    await waitForCondition(() => held.reached, 'the live poll is in its Illustrator reading');
+    const scanning = callIpcRaw('projects:pre-package-scan', c.id);
+    await waitForCondition(() => metadataTestHooks.getWatcherCoordinatorSnapshot(c.id).packageScanActive, 'the package scan drains the poll');
+    held.open();
+    await polling;
+    await scanning;
+    await metadataTestHooks.waitForWatcherIdle(c.id);
+    assert.deepEqual([status(c.id), flag(c.id)], ['ready', 'recovered']);
+    assert.ok(pendingNames(c).includes('Fresh1.png') || projectFileNames(c).includes('Fresh1.png'),
+      'the package scan leaves Fresh1.png for review: ' + JSON.stringify({ files: projectFileNames(c), pending: pendingNames(c) }));
+
+    // Package Review straight after, as the renderer asks for it: no approval while Fresh1.png is
+    // neither packaged nor offered for review (a needs-save row is offered as in the normal order).
+    const review = await packageStep(c, { scan: false });
+    assert.ok(review.materializable !== true || (review.files || []).includes('Fresh1.png') || pendingNames(c).includes('Fresh1.png'),
+      'no approval while Fresh1.png is neither packaged nor offered for review: ' + JSON.stringify(review));
+    if (pendingNames(c).includes('Fresh1.png')) {
+      assert.ok(await callIpcRaw('projects:accept-pending', c.id, c.f.fresh), 'Fresh1.png accepted');
+      await metadataTestHooks.waitForWatcherIdle(c.id);
+    }
+    const recoveredPkg = await packageStep(c, { scan: false });
+    assert.equal(recoveredPkg.materializable, true, JSON.stringify(recoveredPkg));
+    assert.deepEqual(recoveredPkg.files, [...FULL, 'Fresh1.png'].sort());
+    const packaged = await runPackage(c, recoveredPkg.token, 'recovery_poll_overlap');
+    assert.equal(packaged.result?.success, true, JSON.stringify(packaged.result));
+    assert.equal(packaged.result.totalFiles, 6);
+  });
+
   scopeCase('failed-reading 30: legacy unowned and overflow-owned ai-linked assets cannot produce a complete approval while failed-closed, then recover to full package', async () => {
     const c = await setup('incomplete_owner_inventory');
     const rows = stored(c.id).files;

@@ -1145,7 +1145,7 @@ test('a package scan skips the downloads only when every manifest asset is impor
 
 // ---------- PR-4: downloads and the progress hook ----------
 
-test('downloads run at most four at a time; progress goes to an internal hook only, never its own IPC channel', async () => {
+test('downloads run at most four at a time; batches go to the internal hook, and started assets to PR-5\'s progress channel', async () => {
   const context = { Set, Array, Math, Promise };
   vm.createContext(context);
   vm.runInContext([
@@ -1174,9 +1174,13 @@ test('downloads run at most four at a time; progress goes to an internal hook on
   off();
   notifyFigmaImportProgress('P1', 50, 100);
   assert.deepEqual(seen, [{ projectId: 'P1', done: 25, total: 100 }]);
-  // The downloader reports after each batch; there is no progress channel yet (PR-5 owns it).
-  assert.match(extractTopLevelFunction('downloadFigmaAssetsForIngest'), /notifyFigmaImportProgress\(projectId, done, total\);/);
-  assert.doesNotMatch(MAIN, /figma:scan-progress|figma:import-progress/);
+  // The downloader reports each batch to the internal hook, and each started
+  // asset to the poll's figma:scan-progress (PR-5, merged): no other channel.
+  const downloader = extractTopLevelFunction('downloadFigmaAssetsForIngest');
+  assert.match(downloader, /notifyFigmaImportProgress\(projectId, done, total\);/);
+  assert.match(downloader, /onProgress\(started\.size, total\)/);
+  assert.match(MAIN, /onProgress: \(current, total\) => reportScanProgress\(\{ phase: 'importing', current, total \}\)/);
+  assert.doesNotMatch(MAIN, /figma:import-progress/);
 });
 
 function loadDownloader(world) {
