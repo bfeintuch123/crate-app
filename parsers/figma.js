@@ -1828,6 +1828,8 @@ class FigmaParser extends BaseParser {
       const reason = Number.isInteger(error && error._crateFigmaApiStatus)
         ? figmaApiFailureReasonFromStatus(error._crateFigmaApiStatus)
         : classifyFigmaParserFailure(error);
+      // A 429 carries how long Figma asked Crate to wait (PR-7 fix round 4).
+      if (reason === 'rate-limited') return { valid: false, reason, retryAfterMs: getFigmaParserRetryAfterMs(error) || null };
       return { valid: false, reason };
     }
   }
@@ -1894,6 +1896,12 @@ class FigmaParser extends BaseParser {
             metaUnavailable = true;
             metaRefused = metaReason === 'access-denied';
           }
+        }
+        // PR-7 fix round 4: a caller that may not spend tier 1 (a connect
+        // check of a file that is not open) gets no depth=1 fallback; the
+        // file stays unverified until a scan the user asks for.
+        if (options && options.noDepthFallback === true) {
+          return { valid: true, unverified: true, scope: entireFileLinkScope(), changeToken: null, metaUnavailable };
         }
         try {
           ({ changeToken } = await depthOne());

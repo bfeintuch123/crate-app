@@ -44,7 +44,7 @@ replaceExactlyOnce('  captureProjectOperation,\n  runScanOnOpen',
   '  hasFigmaIdentityReadFile, getFigmaMonthlyTier1Used,\n' +
   '  simulateFigmaRestartForTest() { figmaRateLimitBackoffs.clear(); figmaQuotaKeyerCache = null; figmaRequestScheduler.resetBudget(); },\n' +
   '  resetFigmaIdentityLearningForTest() { figmaIdentityLearnFailedAt = 0; },\n' +
-  '  getFigmaMonthlyEstimateNote, getFigmaPlanCooldownUntil, getFigmaSeat, formatFigmaWaitEnd,\n' +
+  '  markFigmaFilesReadByIdentity, getFigmaPlanCooldownUntil, getFigmaSeat, formatFigmaWaitEnd,\n' +
   '  beginFigmaUserInitiatedRead, updateFigmaRequestState, clearFigmaRequestState,\n' +
   '  figmaUserReadsInFlightForTest() { return figmaUserInitiatedReads; },\n' +
   '  getFigmaRequestSchedulerForTest() { return figmaRequestScheduler; },\n' +
@@ -330,19 +330,21 @@ function schedulerCases() {
     for (let round = 0; round < 4; round++) await h.advance(5 * MINUTE + 10_000);
     const stranded = h.now + 10 * DAY;
     assert.ok(h.scheduler.entry('p1').intervalMs > 60_000, 'backed off before the reconnect');
-    h.scheduler.onConnectionChange({ keepBudget: true, dueAtFor: () => stranded });
+    h.scheduler.onConnectionChange({ dueAtFor: () => stranded });
     for (const id of ['p1', 'p2']) {
       assert.equal(h.scheduler.entry(id).intervalMs, 60_000);
       assert.ok(h.scheduler.entry(id).nextDueAt >= stranded, 'the same identity keeps the server cooldown');
     }
-    // Another identity: no cooldown, due at the base interval, new budget.
-    h.scheduler.charge(3, 100);
-    h.scheduler.onConnectionChange({ keepBudget: false, dueAtFor: () => cooldownUntil });
+    // Another identity: no cooldown, due at the base interval.  A connect
+    // resets no budget (C9; Fable Z12): buckets belong to their identity.
+    h.scheduler.charge(3, 2);
+    const before = h.scheduler.available(3);
+    h.scheduler.onConnectionChange({ dueAtFor: () => cooldownUntil });
     for (const id of ['p1', 'p2']) {
       const due = h.scheduler.entry(id).nextDueAt - h.now;
       assert.ok(due >= 54_000 && due <= 66_000, `due in ${due} ms`);
     }
-    assert.ok(h.scheduler.available(3) > 0, 'another identity starts a new budget');
+    assert.ok(Math.abs(h.scheduler.available(3) - before) < 0.01, 'no budget is reset by a connection change');
     assert.equal(h.timers.size, 1, 're-armed');
     await h.advance(70_000);
     assert.ok(h.polls.length >= 2, 'both poll again at the base interval');
@@ -879,21 +881,25 @@ function schedulerCases() {
     }
   });
 
-  schedulerTest('F7/M3: the monthly note is Crate\'s estimate; at 0 Scan Now still tries; a note is added to another warning', { timeout: 20000 }, async () => {
-    await withRealParserProject('PR-7 r2 estimate', {}, async ({ projectId, activationToken, key, requests, api }) => {
-      learnPolicy({ plans: { [key]: 'starter' }, files: { [key]: 4 } });
-      await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
-      assert.equal(trackedRow(projectId).warning,
-        "About 1 full Figma read is left this month for files on this Figma plan (Crate's estimate; Figma may allow fewer).");
-      learnPolicy({ files: { [key]: FIGMA_RATE_LIMITS.monthlyTier1.starter } });
-      api.version = '9';
-      requests.length = 0;
-      await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
-      assert.equal(apiOnly(requests).includes(`/v1/files/${key}`), true, 'Scan Now still tries at Crate\'s estimate of 0');
-      assert.equal(trackedRow(projectId).warning,
-        "Crate's estimate of Figma's monthly limit for full reads of files on this plan is used up. Scan Now can still try; Figma will refuse if the limit is reached.");
-      assert.equal(metadataTestHooks.getFigmaMonthlyEstimateNote('NOPLANKEY'), null, 'no note without a monthly estimate');
-    });
+  schedulerTest('Round 4 item 5: no estimate on screen; a successful read stays a success at 3 left and at 0; Scan Now still tries at 0', { timeout: 20000 }, async () => {
+    for (const plans of [true, false]) {
+      await withRealParserProject(`PR-7 r4 no estimate ${plans}`, {}, async ({ projectId, activationToken, key, requests, api }) => {
+        if (plans) learnPolicy({ plans: { [key]: 'starter' } });
+        for (const [used, label] of [[2, '3 left'], [FIGMA_RATE_LIMITS.monthlyTier1.starter, '0 left']]) {
+          learnPolicy({ files: { [key]: used } });
+          api.version = String(Number(api.version) + 1);
+          requests.length = 0;
+          await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
+          assert.equal(apiOnly(requests).includes(`/v1/files/${key}`), true, `${label}: Scan Now reads`);
+          const row = trackedRow(projectId);
+          assert.equal(row.warning ?? null, null, `${label}: no estimate note (${plans ? 'Starter' : 'unknown plan'})`);
+          assert.equal(row.fileFetchStatus, 'success');
+          const workspace = await callIpcRaw('projects:get-asset-workspace', projectId);
+          assert.equal(workspace.trackedFigmaFiles[0].figmaScanStatus, 'ready', `${label}: the row shows success`);
+        }
+        assert.ok(metadataTestHooks.getFigmaMonthlyTier1Left(key) === 0, 'the estimate is still kept internally');
+      });
+    }
   });
 
   schedulerTest('X6: a 429 that names no plan holds a file of a known plan too; F5: no cooldown for another plan', () => {
@@ -1181,7 +1187,7 @@ function schedulerCases() {
   });
 
   schedulerTest('B-R4 / D2 / C6: a dropped document stream is retried only for an open file; otherwise one request and "use Scan Now"', { timeout: 30000 }, async () => {
-    for (const open of [false, true]) {
+    for (const open of ['unknown', false, true]) {
       let documentRequests = 0;
       await withRealParserProject(`PR-7 r3 dropped ${open}`, {
         respond: (endpoint, { key }) => {
@@ -1190,11 +1196,11 @@ function schedulerCases() {
           throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
         },
       }, async ({ projectId, activationToken, key }) => {
-        if (open) learnPolicy({ seat: 'high', plans: { [key]: 'pro' } });
-        else learnPolicy({ plans: { [key]: 'starter' }, files: { [key]: FIGMA_RATE_LIMITS.monthlyTier1.starter } });
+        if (open === true) learnPolicy({ seat: 'high', plans: { [key]: 'pro' } });
+        else if (open === false) learnPolicy({ plans: { [key]: 'starter' }, files: { [key]: FIGMA_RATE_LIMITS.monthlyTier1.starter } });
         await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
-        assert.equal(documentRequests, open ? 2 : 1, open ? 'an open file is retried once' : 'one read pass, no retry');
-        if (!open) {
+        assert.equal(documentRequests, open === true ? 2 : 1, open === true ? 'an open file is retried once' : `one read pass, no retry (${open})`);
+        if (open !== true) {
           assert.match(trackedRow(projectId).warning || '', /Use Scan Now in Settings to try again\./);
           assert.doesNotMatch(trackedRow(projectId).warning || '', /try again on the next scan/);
         }
@@ -1220,6 +1226,261 @@ function schedulerCases() {
       await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'initial');
       assert.deepEqual(apiOnly(requests), [`/v1/files/${key}/meta`], 'the first read is not sent (Y12)');
     });
+  });
+
+  // ---------- PR-7 fix round 4 ----------
+
+  const figmaDocumentPayload = (version = '1') => ({ version, lastModified: '2026-12-01T10:00:00Z', document: { id: '0:0', type: 'DOCUMENT', children: [
+    { id: '1:1', type: 'CANVAS', name: 'Page', children: [{ id: '2:1', type: 'RECTANGLE', name: 'Hero', fills: [{ type: 'IMAGE', imageRef: 'img-hero' }] }] },
+  ] } });
+  // Answers for one extra file key the test links itself.
+  const answerFor = (fileKey, { meta = 200 } = {}) => (endpoint) => {
+    if (!endpoint.startsWith(`/v1/files/${fileKey}`)) return null;
+    if (endpoint.startsWith(`/v1/files/${fileKey}/meta`)) {
+      return meta === 200
+        ? apiResponse(200, { file: { name: 'F', version: '1', last_touched_at: '2026-12-01T10:00:00Z' } })
+        : apiResponse(meta, {});
+    }
+    if (endpoint.startsWith(`/v1/files/${fileKey}/images`)) return apiResponse(200, { meta: { images: { 'img-hero': 'https://cdn.figma.test/hero.png' } } });
+    return apiResponse(200, figmaDocumentPayload());
+  };
+  const tier1For = (requests, fileKey) => apiOnly(requests).filter(endpoint => endpoint.startsWith(`/v1/files/${fileKey}`) &&
+    !endpoint.startsWith(`/v1/files/${fileKey}/meta`) && !endpoint.startsWith(`/v1/files/${fileKey}/images`));
+  async function waitFor(predicate, timeoutMs = 3000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (await predicate()) return true;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    return !!(await predicate());
+  }
+
+  schedulerTest('Round 4 item 1 (Neon B1): a new Current Page project created with a link reads on its first scan', { timeout: 30000 }, async () => {
+    await withRealParserProject('PR-7 r4 host', { respond: answerFor('NEWPAGEKEY1') }, async ({ requests }) => {
+      const created = await callIpcRaw('projects:create', 'PR-7 r4 new page', 'branding', 'current-page',
+        'https://www.figma.com/file/NEWPAGEKEY1/New-Design?page-id=1%3A1');
+      assert.ok(created && created.id, JSON.stringify(created));
+      const row = () => {
+        const project = storeInstance.data.projects.find(item => item.id === created.id);
+        return project && project.figmaSession && project.figmaSession.trackedFiles[0];
+      };
+      assert.ok(await waitFor(() => row() && row().fileFetchStatus === 'success'), `the first scan read it: ${JSON.stringify(row())}`);
+      assert.equal(row().assetFetchStatus, 'success');
+      assert.ok(tier1For(requests, 'NEWPAGEKEY1').length >= 2, 'the link check, then the read');
+      assert.equal(metadataTestHooks.hasFigmaIdentityReadFile('NEWPAGEKEY1'), true, 'noted as read by the scan');
+      await callIpcRaw('projects:delete', created.id);
+    });
+  });
+
+  schedulerTest('Round 4 item 1: a link check alone does not mark a file as read; a scan does', () => {
+    try {
+      resetPolicyState();
+      metadataTestHooks.handleFigmaApiRequest({ tier: 1, fileKey: 'LINKCHECKED', status: 200 });
+      assert.equal(metadataTestHooks.hasFigmaIdentityReadFile('LINKCHECKED'), false);
+      assert.equal(metadataTestHooks.getFigmaMonthlyTier1Used('unknown'), 1, 'but it is counted');
+      metadataTestHooks.markFigmaFilesReadByIdentity(['LINKCHECKED']);
+      assert.equal(metadataTestHooks.hasFigmaIdentityReadFile('LINKCHECKED'), true);
+      // EM8: a read time in the future is not a read.
+      const records = JSON.parse(JSON.stringify(storeInstance.get('figmaQuotaRecords')));
+      records.identities[testIdentity].files[fileHash('LINKCHECKED')].readAt = Date.now() + DAY;
+      storeInstance.set('figmaQuotaRecords', records);
+      assert.equal(metadataTestHooks.hasFigmaIdentityReadFile('LINKCHECKED'), false);
+    } finally {
+      resetPolicyState();
+    }
+  });
+
+  schedulerTest('Round 4 item 2 (Neon B2, Fable B2): a connect whose /meta is refused (403 or 404) sends no tier 1 for unknown or capped files', { timeout: 30000 }, async () => {
+    for (const status of [403, 404]) {
+      for (const capped of [false, true]) {
+        await withRealParserProject(`PR-7 r4 connect ${status} ${capped}`, {
+          respond: (endpoint) => {
+            if (endpoint === '/v1/me') return apiResponse(200, { id: 'r4-connect-user' });
+            if (/^\/v1\/files\/[^/?]+\/meta/.test(endpoint)) return apiResponse(status, {});
+            return null;
+          },
+        }, async ({ projectId, key, requests }) => {
+          await callIpcRaw('projects:pause', projectId);
+          const adopted = metadataTestHooks.getFigmaQuotaKeyer().identity('r4-connect-user');
+          metadataTestHooks.adoptFigmaIdentity(adopted);
+          if (capped) learnPolicy({ plans: { [key]: 'starter' }, files: { [key]: FIGMA_RATE_LIMITS.monthlyTier1.starter } });
+          requests.length = 0;
+          assert.equal((await callIpcRaw('figma:connect', 'figd_r4-connect-token')).success, true);
+          assert.ok(await waitFor(async () => (await callIpcRaw('figma:status')).linkChecksPending === 0));
+          // The check asked /meta, or (once a refused /meta was recorded
+          // for this token) nothing at all.
+          const metaRequests = apiOnly(requests).filter(endpoint => endpoint.endsWith('/meta'));
+          assert.ok(metaRequests.length >= 1, 'the connect checked with /meta');
+          const tier1 = apiOnly(requests).filter(endpoint => /^\/v1\/files\/[^/?]+(\?|$|\/nodes)/.test(endpoint));
+          assert.deepEqual(tier1, [], `${status}, ${capped ? 'capped at 0' : 'unknown'}: no tier 1`);
+          if (capped) assert.equal(metadataTestHooks.getFigmaMonthlyTier1Left(key), 0, 'the count did not move');
+          await callIpcRaw('figma:disconnect');
+        });
+      }
+    }
+  });
+
+  schedulerTest('Round 4 item 3 (Fable M1, Neon L1): a 429 on the upgrader\'s /me is a real wait: nothing else is sent, anywhere', { timeout: 30000 }, async () => {
+    for (const retryAfter of ['120', null]) {
+      let meRequests = 0;
+      await withRealParserProject(`PR-7 r4 upgrader 429 ${retryAfter}`, {
+        respond: (endpoint) => {
+          if (endpoint !== '/v1/me') return null;
+          meRequests += 1;
+          return apiResponse(429, {}, retryAfter ? { 'Retry-After': retryAfter } : {});
+        },
+      }, async ({ projectId, activationToken, requests }) => {
+        metadataTestHooks.adoptFigmaIdentity(null);
+        await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
+        assert.deepEqual(apiOnly(requests), ['/v1/me'], 'only the /me');
+        const wait = storeInstance.get('figmaQuotaRecords').unkeyed.cooldowns.unknown;
+        const expected = retryAfter ? 120_000 : 10 * MINUTE;
+        assert.ok(wait > Date.now() + expected - 5000 && wait <= Date.now() + expected, 'recorded as a wait');
+        await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
+        const scan = await callIpcRaw('projects:pre-package-scan', projectId);
+        assert.ok(scan && scan.error, 'the package scan fails closed');
+        const created = await callIpcRaw('projects:create', 'PR-7 r4 during wait', 'branding', 'entire-file',
+          'https://www.figma.com/file/WAITKEYNEW1/Wait');
+        assert.equal(created && created.error, 'figma_rate_limited');
+        assert.deepEqual(apiOnly(requests), ['/v1/me'], 'nothing more, not even another /me');
+        assert.equal(meRequests, 1);
+      });
+    }
+  });
+
+  schedulerTest('Round 4 items 1 and 3: a package scan\'s read is noted; with a key but no identity nothing is read on its own; no /me is sent during a wait', { timeout: 30000 }, async () => {
+    let meRequests = 0;
+    await withRealParserProject('PR-7 r4 notes and waits', {
+      respond: (endpoint) => {
+        if (endpoint !== '/v1/me') return null;
+        meRequests += 1;
+        return apiResponse(500, {});
+      },
+    }, async ({ projectId, activationToken, key, requests }) => {
+      // A package scan that reads the file notes it as read.
+      assert.equal(metadataTestHooks.hasFigmaIdentityReadFile(key), false);
+      await callIpcRaw('projects:pre-package-scan', projectId);
+      assert.ok(apiOnly(requests).includes(`/v1/files/${key}`), 'the package scan read it');
+      assert.equal(metadataTestHooks.hasFigmaIdentityReadFile(key), true);
+      // With a key but no identity, a never-read file is not read on its own.
+      resetPolicyState();
+      metadataTestHooks.adoptFigmaIdentity(null);
+      const fresh = await createSyntheticFigmaScanProject('PR-7 r4 no identity', 'entire-file');
+      requests.length = 0;
+      await metadataTestHooks.runFigmaPollWithTrigger(fresh.projectId, fresh.activationToken, 'initial');
+      assert.equal(apiOnly(requests).includes(`/v1/files/${fresh.fileKey}`), false, 'no automatic first read without an identity');
+      // During a wait nothing is sent, not even the upgrader's /me.
+      resetPolicyState();
+      metadataTestHooks.adoptFigmaIdentity(null);
+      learnPolicy({ cooldowns: { unknown: Date.now() + 10 * MINUTE } });
+      metadataTestHooks.resetFigmaIdentityLearningForTest();
+      meRequests = 0;
+      requests.length = 0;
+      const scan = await callIpcRaw('projects:pre-package-scan', fresh.projectId);
+      assert.ok(scan && scan.error);
+      metadataTestHooks.resetFigmaIdentityLearningForTest();
+      const created = await callIpcRaw('projects:create', 'PR-7 r4 link during wait', 'branding', 'entire-file',
+        'https://www.figma.com/file/WAITLINKKEY/Wait');
+      assert.equal(created && created.error, 'figma_rate_limited');
+      assert.deepEqual(apiOnly(requests), [], 'nothing, not even /me');
+      assert.equal(meRequests, 0);
+      void activationToken;
+    });
+  });
+
+  schedulerTest('Round 4 C5 sites (Fable Z13/Z14, Neon EM5/EM6/EM7): the upgrader\'s /me runs before a package scan and a link check, and a failed one waits 10 min', { timeout: 30000 }, async () => {
+    let meStatus = 200;
+    let meRequests = 0;
+    await withRealParserProject('PR-7 r4 C5 sites', {
+      respond: (endpoint) => {
+        if (endpoint === '/v1/me') {
+          meRequests += 1;
+          return meStatus === 200 ? apiResponse(200, { id: 'upgrader-r4' }) : apiResponse(meStatus, {});
+        }
+        return answerFor('C5LINKKEY1')(endpoint);
+      },
+    }, async ({ projectId, activationToken, requests }) => {
+      // A failed /me is retried at most every 10 minutes.
+      metadataTestHooks.adoptFigmaIdentity(null);
+      metadataTestHooks.resetFigmaIdentityLearningForTest();
+      meStatus = 500;
+      meRequests = 0;
+      await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
+      await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
+      assert.equal(meRequests, 1, 'once in 10 minutes');
+      await atLaterTime(11 * MINUTE, () => metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual'));
+      assert.equal(meRequests, 2, 'again after 10 minutes');
+      // Before a package scan.
+      meStatus = 200;
+      metadataTestHooks.adoptFigmaIdentity(null);
+      metadataTestHooks.resetFigmaIdentityLearningForTest();
+      requests.length = 0;
+      await callIpcRaw('projects:pre-package-scan', projectId);
+      assert.equal(apiOnly(requests)[0], '/v1/me', 'before the package scan\'s first request');
+      assert.ok(metadataTestHooks.getFigmaRateLimitPolicy().identity);
+      // Before a link check.
+      metadataTestHooks.adoptFigmaIdentity(null);
+      requests.length = 0;
+      const created = await callIpcRaw('projects:create', 'PR-7 r4 C5 link', 'branding', 'entire-file',
+        'https://www.figma.com/file/C5LINKKEY1/Link');
+      assert.equal(apiOnly(requests)[0], '/v1/me', 'before the link check');
+      if (created && created.id) await callIpcRaw('projects:delete', created.id);
+    });
+  });
+
+  schedulerTest('Round 4 item 4 (Fable M2, Neon M1, Fable Z15/Z4/Z6, Neon EM1-EM4): counts are never dropped; a wait with no identity holds a known one', () => {
+    const { handleFigmaApiRequest, getFigmaMonthlyTier1Used, adoptFigmaIdentity, getFigmaPlanCooldownUntil } = metadataTestHooks;
+    try {
+      // A key but no identity: counts are kept across reads (Z15, Neon M1).
+      resetPolicyState();
+      adoptFigmaIdentity(null);
+      for (let index = 0; index < 4; index++) handleFigmaApiRequest({ tier: 1, fileKey: 'NOIDKEY', status: 200 });
+      assert.equal(getFigmaMonthlyTier1Used('unknown'), 4);
+      assert.equal(storeInstance.get('figmaQuotaRecords').unkeyed.monthly.files[fileHash('NOIDKEY')], 4);
+      // A wait recorded with no identity holds a known identity's files (Z4, EM1).
+      handleFigmaApiRequest({ tier: 3, fileKey: null, status: 429, retryAfterMs: 5 * MINUTE });
+      adoptFigmaIdentity('aaaaaaaaaaaaaaa9');
+      assert.ok(getFigmaPlanCooldownUntil('ANYKEY') > Date.now());
+      // Per-identity files are bounded and an evicted file's count is folded (EM3, EM4).
+      resetPolicyState();
+      const many = JSON.parse(JSON.stringify(storeInstance.get('figmaQuotaRecords')));
+      const record = many.identities[testIdentity];
+      for (let index = 0; index < 600; index++) {
+        const hash = `b${index.toString(16).padStart(15, '0')}`;
+        record.files[hash] = { seat: null, seatAt: null, readAt: Date.now() };
+        record.monthly.files[hash] = 1;
+      }
+      storeInstance.set('figmaQuotaRecords', many);
+      handleFigmaApiRequest({ tier: 1, fileKey: 'ONEMORE', status: 200 });
+      const bounded = storeInstance.get('figmaQuotaRecords').identities[testIdentity];
+      assert.ok(Object.keys(bounded.files).length <= 500, `${Object.keys(bounded.files).length} files`);
+      assert.ok(Object.keys(bounded.monthly.files).length <= 500);
+      assert.equal(getFigmaMonthlyTier1Used('unknown'), 601, 'every count kept');
+      // An identity with counts this month, or the current one, is never evicted (Z6, Fable L2).
+      resetPolicyState();
+      const oldest = testIdentity;
+      handleFigmaApiRequest({ tier: 1, fileKey: 'COUNTEDKEY', status: 200 });
+      const aged = JSON.parse(JSON.stringify(storeInstance.get('figmaQuotaRecords')));
+      aged.identities[oldest].usedAt = 1;
+      storeInstance.set('figmaQuotaRecords', aged);
+      for (let index = 0; index < 20; index++) adoptFigmaIdentity(index.toString(16).padStart(16, 'c'));
+      assert.ok(storeInstance.get('figmaQuotaRecords').identities[oldest], 'its counts are kept');
+      // The current identity is never evicted, even as the oldest (Z6).
+      const currentFirst = JSON.parse(JSON.stringify(storeInstance.get('figmaQuotaRecords')));
+      const current = currentFirst.current;
+      for (let index = 0; index < 20; index++) {
+        currentFirst.identities[index.toString(16).padStart(16, 'f')] = { usedAt: 10 + index, cooldowns: {}, files: {}, monthly: { month: currentFirst.identities[current].monthly.month, files: {}, planTotals: {} } };
+      }
+      currentFirst.identities[current].usedAt = 0;
+      storeInstance.set('figmaQuotaRecords', currentFirst);
+      metadataTestHooks.markFigmaFilesReadByIdentity(['EVICTWRITE']);
+      assert.ok(storeInstance.get('figmaQuotaRecords').identities[current], 'the current identity is never evicted');
+      // EM2: identities and files are keyed apart.
+      const keyer = metadataTestHooks.getFigmaQuotaKeyer();
+      assert.notEqual(keyer.identity('SAMEVALUE'), keyer.file('SAMEVALUE'));
+    } finally {
+      resetPolicyState();
+    }
   });
 
   schedulerTest('M3: a wait end is "in about N min/hours" or "after <date>", on any day of the month', () => {
@@ -1319,16 +1580,15 @@ function schedulerCases() {
     }
   });
 
-  schedulerTest('Fable F7: the monthly note is added to a note the row already has', { timeout: 20000 }, async () => {
+  schedulerTest('Round 4 item 5: a row keeps its own note and gains no estimate note', { timeout: 20000 }, async () => {
     await withDecidingFigmaParser(async ({ setReadWarning }) => {
-      const { projectId, activationToken, fileKey } = await createSyntheticFigmaScanProject('PR-7 r2 two notes');
+      const { projectId, activationToken, fileKey } = await createSyntheticFigmaScanProject('PR-7 r4 own note');
       resetPolicyState();
       try {
-        learnPolicy({ plans: { [fileKey]: 'starter' }, files: { [fileKey]: 4 } });
+        learnPolicy({ plans: { [fileKey]: 'starter' }, files: { [fileKey]: 6 } });
         setReadWarning('Crate found no exportable image assets on that page.');
         await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
-        assert.equal(trackedRow(projectId).warning,
-          "Crate found no exportable image assets on that page. About 2 full Figma reads are left this month for files on this Figma plan (Crate's estimate; Figma may allow fewer).");
+        assert.equal(trackedRow(projectId).warning, 'Crate found no exportable image assets on that page.');
       } finally {
         resetPolicyState();
       }

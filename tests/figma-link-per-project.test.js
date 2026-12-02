@@ -5515,7 +5515,10 @@ test('a scan still running when Figma is disconnected writes no Figma state afte
   assert.notEqual(fresh.figmaSession.trackedFiles[0].fileFetchStatus, 'success');
 });
 
-test('disconnecting and connecting a token purges stored scan state, so the file is read again', async () => {
+// PR-7 fix round 4 (Fable r4 L3, Z2): a connect by ANOTHER Figma identity
+// purges the stored scan state, so that identity reads the file itself; the
+// same identity reuses it (D3, tested below).
+test('connecting another Figma identity purges stored scan state, so the file is read again', async () => {
   const project = await createConnectedFigmaProject('Figma Reconnect Purge');
   const apiRequests = [];
   useRealFigmaAutoTrackScan = true;
@@ -5533,9 +5536,10 @@ test('disconnecting and connecting a token purges stored scan state, so the file
 
   await callIpc('figma:disconnect');
   apiRequests.length = 0;
+  nextFigmaTokenVerification = { valid: true, identity: crypto.randomBytes(8).toString('hex') };
   const connected = await callIpc('figma:connect', 'figd_synthetic_test_token');
   assert.equal(connected.success, true);
-  assert.equal(await waitForRequest(apiRequests, '/v1/files/FIG22'), true, 'the new token reads the file again');
+  assert.equal(await waitForRequest(apiRequests, '/v1/files/FIG22'), true, 'the other identity reads the file itself');
 });
 
 test('changing the scope purges stored scan state and reads at once', async () => {
