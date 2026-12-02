@@ -4580,7 +4580,7 @@ test('Figma warning cards use source-backed recovery actions and keep zero-image
     ['scope', 'Figma page or layer link required', 'Use the exact Figma page or layer link, or replace the Figma link, then try again.', 'Blocked'],
     ['too-large', 'Figma file too large to read', 'Crate cannot read Figma files this large yet. Remove this Figma link before packaging, or use a smaller file.', 'Blocked'],
     ['figma-busy', 'Figma did not respond in time', 'Crate will try again on the next scan. You can also use Scan Now in Settings.', 'Blocked'],
-    ['unknown', 'Figma scan needs attention', 'Check your Figma connection and try again.', 'Blocked'],
+    ['unknown', 'Figma scan needs attention', 'Use Scan Now in Settings to try again. If it keeps failing, check the Figma link.', 'Blocked'],
     ['informational', 'No exportable Figma assets', 'This page has no exportable image assets.', 'Info'],
   ];
 
@@ -4621,7 +4621,15 @@ test('Package Review recovery uses the persisted Figma failure category without 
   );
   assert.equal(
     renderer.getPackageReviewRecoveryMessage(error, null, project('unknown')),
-    'Check your Figma connection and try again.'
+    'Use Scan Now in Settings to try again. If it keeps failing, check the Figma link.'
+  );
+  assert.equal(
+    renderer.getPackageReviewRecoveryMessage(error, null, project('too-large')),
+    'This Figma file is too large for Crate to read yet. Remove the Figma link or use a smaller file, then try packaging again.'
+  );
+  assert.equal(
+    renderer.getPackageReviewRecoveryMessage(error, null, project('figma-busy')),
+    'Figma did not respond in time. Try packaging again in a moment.'
   );
 });
 
@@ -4631,7 +4639,7 @@ test('first Package Now failure uses the refreshed Figma category recovery copy'
     ['file-access', 'Check access or replace the Figma link, then try packaging again.'],
     ['scope', 'Use the exact Figma page or layer link, or replace the Figma link, then try packaging again.'],
     ['rate-limited', 'Wait for the Figma cooldown, then try packaging again.'],
-    ['unknown', 'Check your Figma connection and try again.'],
+    ['unknown', 'Use Scan Now in Settings to try again. If it keeps failing, check the Figma link.'],
   ];
 
   for (const [caseIndex, [category, expectedMessage]] of cases.entries()) {

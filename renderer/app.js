@@ -181,6 +181,7 @@ const FIGMA_FAILURE_CATEGORIES = new Set([
   'file-access',
   'too-large',
   'figma-busy',
+  'figma-changed',
   'scope',
   'unknown',
   'informational',
@@ -191,6 +192,7 @@ const FIGMA_SCAN_STATUS_BADGES = Object.freeze({
   blocked: { label: 'Blocked', className: 'recovery figma-scan-blocked', title: 'Crate could not read this Figma file. See the Figma note for this project.' },
   scanning: { label: 'Scanning', className: 'protected figma-scan-scanning', title: 'Crate is reading this Figma file' },
   pending: { label: 'Not scanned', className: 'protected figma-scan-pending', title: 'Crate has not read this Figma file yet' },
+  waiting: { label: 'Changed', className: 'protected figma-scan-waiting', title: 'This Figma file changed. Crate reads it again soon, or use Scan Now.' },
 });
 const FIGMA_SCOPE_FAILURE_STATUS_REASONS = new Set([
   'figma-current-page-no-page-or-node-param',
@@ -1614,7 +1616,7 @@ function getProjectFigmaFailureCategory(project) {
   const categories = trackedFiles
     .map(file => normalizeFigmaFailureCategory(file && file.failureCategory) || getFigmaFailureCategoryFromScope(file))
     .filter(Boolean);
-  for (const category of ['connection', 'rate-limited', 'file-access', 'too-large', 'figma-busy', 'scope', 'unknown', 'informational']) {
+  for (const category of ['connection', 'rate-limited', 'file-access', 'too-large', 'figma-busy', 'scope', 'unknown', 'figma-changed', 'informational']) {
     if (categories.includes(category)) return category;
   }
   return getFigmaFailureCategoryFromWarning(getProjectFigmaWarning(project));
@@ -1669,11 +1671,13 @@ function getFigmaFailureAction(category, retryAt = null) {
       return 'Crate cannot read Figma files this large yet. Remove this Figma link before packaging, or use a smaller file.';
     case 'figma-busy':
       return 'Crate will try again on the next scan. You can also use Scan Now in Settings.';
+    case 'figma-changed':
+      return 'Use Scan Now in Settings to read the latest version now.';
     case 'informational':
       return 'This page has no exportable image assets.';
     case 'unknown':
     default:
-      return 'Check your Figma connection and try again.';
+      return 'Use Scan Now in Settings to try again. If it keeps failing, check the Figma link.';
   }
 }
 
@@ -1685,6 +1689,7 @@ function getFigmaFailureTitle(category) {
     case 'scope': return 'Figma page or layer link required';
     case 'too-large': return 'Figma file too large to read';
     case 'figma-busy': return 'Figma did not respond in time';
+    case 'figma-changed': return 'Figma file changed';
     case 'informational': return 'No exportable Figma assets';
     case 'unknown':
     default: return 'Figma scan needs attention';
@@ -1703,7 +1708,7 @@ function renderFigmaWarningCard(container, warning, retryAt = null, failureCateg
   const category = normalizeFigmaFailureCategory(failureCategory)
     || getFigmaFailureCategoryFromWarning(message)
     || 'unknown';
-  const isInformational = category === 'informational';
+  const isInformational = category === 'informational' || category === 'figma-changed';
   const title = getFigmaFailureTitle(category);
   const action = getFigmaFailureAction(category, retryAt);
 
@@ -4731,6 +4736,8 @@ async function renderFigmaSettings() {
     if (assetCountEl) {
       assetCountEl.textContent = status.totalFigmaAssets || 0;
     }
+    const scopeHintEl = $('#figma-scope-hint');
+    if (scopeHintEl) scopeHintEl.classList.toggle('hidden', status.metaScopeMissing !== true);
   } else {
     connected.classList.add('hidden');
     disconnected.classList.remove('hidden');
@@ -6346,8 +6353,14 @@ function getFigmaPackageRecoveryMessage(project) {
       return 'Check access or replace the Figma link, then try packaging again.';
     case 'scope':
       return 'Use the exact Figma page or layer link, or replace the Figma link, then try packaging again.';
+    case 'too-large':
+      return 'This Figma file is too large for Crate to read yet. Remove the Figma link or use a smaller file, then try packaging again.';
+    case 'figma-busy':
+      return 'Figma did not respond in time. Try packaging again in a moment.';
+    case 'figma-changed':
+      return 'The Figma file changed. Try packaging again to read the latest version.';
     case 'unknown':
-      return 'Check your Figma connection and try again.';
+      return 'Use Scan Now in Settings to try again. If it keeps failing, check the Figma link.';
     default:
       return PACKAGE_REVIEW_RECOVERY_MESSAGE;
   }
@@ -7540,6 +7553,10 @@ function formatFigmaCandidateDiagnostics(summary) {
   }
   if (assetFetchSucceeded + assetFetchFailed > 0) parts.push(`images ok ${assetFetchSucceeded}/failed ${assetFetchFailed}`);
   if (assetFetchReasonParts.length > 0) parts.push(`image reasons ${assetFetchReasonParts.join(', ')}`);
+  const versionSourceParts = safeCountParts(summary.versionSourceCounts);
+  if (versionSourceParts.length > 0) parts.push(`version source ${versionSourceParts.join(', ')}`);
+  const readDecisionParts = safeCountParts(summary.readDecisionCounts);
+  if (readDecisionParts.length > 0) parts.push(`reads ${readDecisionParts.join(', ')}`);
   return `(${parts.join('; ')})`;
 }
 

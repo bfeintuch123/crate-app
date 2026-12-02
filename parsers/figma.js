@@ -63,9 +63,21 @@ function getFigmaParserRetryAfterMs(value) {
     : null;
 }
 
-function markFigmaScanRateLimited(apiBudget, retryAfterMs = null) {
+function normalizeFigmaRateLimitType(value) {
+  const text = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  return text === 'low' || text === 'high' ? text : null;
+}
+
+function getFigmaScanRateLimitType(apiBudget) {
+  const state = apiBudget && apiBudget[FIGMA_RATE_LIMIT_STATE];
+  return state ? normalizeFigmaRateLimitType(state.rateLimitType) : null;
+}
+
+function markFigmaScanRateLimited(apiBudget, retryAfterMs = null, rateLimitType = null) {
   if (!apiBudget || typeof apiBudget !== 'object') return;
   const current = apiBudget[FIGMA_RATE_LIMIT_STATE] || { active: false, retryAfterMs: null };
+  const safeRateLimitType = normalizeFigmaRateLimitType(rateLimitType);
+  if (safeRateLimitType) current.rateLimitType = safeRateLimitType;
   const safeRetryAfterMs = Number.isSafeInteger(retryAfterMs) && retryAfterMs > 0
     ? Math.min(retryAfterMs, FIGMA_MAX_RETRY_AFTER_MS)
     : null;
@@ -142,7 +154,7 @@ function redactFigmaParserIssues(values) {
 function figmaEndpointCategory(endpoint) {
   const pathOnly = String(endpoint || '').split('?')[0];
   if (pathOnly === '/me') return 'user profile';
-  if (/^\/files\/[^/]+\/metadata$/.test(pathOnly)) return 'file metadata';
+  if (/^\/files\/[^/]+\/(metadata|meta)$/.test(pathOnly)) return 'file metadata';
   if (/^\/files\/[^/]+\/images$/.test(pathOnly)) return 'file images';
   if (/^\/files\/[^/]+$/.test(pathOnly)) return 'file';
   if (/^\/images\/[^/]+$/.test(pathOnly)) return 'rendered images';
@@ -205,6 +217,22 @@ function getFigmaParserSizeFacts(value) {
 
 // A 400 from Figma's file endpoint carries a short explanation.  Only these
 // keywords are read from it; the body itself is never logged or stored.
+// The change token is compared only with a token from the SAME source.
+function normalizeFigmaChangeToken(value) {
+  if (!value || typeof value !== 'object') return null;
+  const source = value.source === 'meta' || value.source === 'depth1' ? value.source : null;
+  if (!source) return null;
+  const clean = (part) => {
+    if (part === null || part === undefined) return null;
+    const text = String(part).trim();
+    return text && text.length <= 64 && /^[\w:.+-]+$/.test(text) ? text : null;
+  };
+  const version = clean(value.version);
+  const touchedAt = clean(value.touchedAt);
+  if (!version && !touchedAt) return null;
+  return { source, version, touchedAt };
+}
+
 function figmaBadRequestReason(errorBody) {
   if (!errorBody || errorBody.length === 0) return 'status-400';
   const text = errorBody.toString('utf8').toLowerCase();
@@ -236,7 +264,18 @@ function figmaAssetFetchFailureWarning(failureReason) {
   return 'Crate read this Figma file, but could not get every image from Figma. Do not package until a scan gets them all.';
 }
 
+// A 401 is checked on the raw status: the generic classifier's safe-text
+// filter treats the word "token" as sensitive and would hide this reason.
+function isFigmaInvalidTokenFailure(value) {
+  return !!(value && typeof value === 'object' && (
+    value._crateFigmaApiStatus === 401 || value._crateFigmaApiFailureReason === 'invalid-token'
+  ));
+}
+
 function classifyFigmaParserFailure(value) {
+  // Without /me on scans, a 401 on any request must still read as a rejected
+  // token so polling stops.
+  if (isFigmaInvalidTokenFailure(value)) return 'invalid-token';
   if (value && typeof value === 'object') {
     if (typeof value._crateFigmaApiFailureReason === 'string' && value._crateFigmaApiFailureReason.trim()) {
       return formatFigmaParserScalar(value._crateFigmaApiFailureReason, 'request-failed');
@@ -345,6 +384,8 @@ function summarizeFigmaCandidateDiagnostics({
     fileFetchSizeLimitSourceCounts: {},
     fileFetchDeclaredSizeCounts: {},
     fileFetchCompressionCounts: {},
+    versionSourceCounts: {},
+    readDecisionCounts: {},
     assetResultCounts: {
       withAssets: 0,
       withoutAssets: 0
@@ -387,6 +428,12 @@ function summarizeFigmaCandidateDiagnostics({
       if (diagnostic.assetFetchStatus === 'failed') {
         incrementCount(summary.assetFetchFailureReasonCounts, diagnostic.assetFetchFailureReason || 'unknown');
       }
+    }
+    if (diagnostic && typeof diagnostic.changeSource === 'string') {
+      incrementCount(summary.versionSourceCounts, diagnostic.changeSource);
+    }
+    if (diagnostic && typeof diagnostic.readDecision === 'string') {
+      incrementCount(summary.readDecisionCounts, diagnostic.readDecision);
     }
     const sizeFacts = normalizeFigmaSizeFacts(diagnostic && diagnostic.fileFetchSizeFacts);
     if (sizeFacts) {
@@ -678,7 +725,13 @@ class FigmaParser extends BaseParser {
               ? response.headers.get('retry-after')
               : null
           );
-          markFigmaScanRateLimited(apiBudget, retryAfterMs);
+          markFigmaScanRateLimited(
+            apiBudget,
+            retryAfterMs,
+            response.headers && typeof response.headers.get === 'function'
+              ? response.headers.get('x-figma-rate-limit-type')
+              : null
+          );
           throw safeFigmaParserError('Rate limit exceeded. Please wait a moment and try again.', {
             status,
             reason,
@@ -1431,61 +1484,97 @@ class FigmaParser extends BaseParser {
    * @param {string} fileKey - Figma file key
    * @returns {Promise<{key: string, name: string, lastModified: string, lastModifiedMs: number}|null>}
    */
-  async getFileMetadata(fileKey, diagnostic = null, apiBudget = null) {
-    const token = await this.getStoredToken();
+  async getFileMetadata(fileKey, diagnostic = null, apiBudget = null, options = {}) {
+    const token = options && typeof options.token === 'string' ? options.token : await this.getStoredToken();
     if (!token || !fetch) return null;
 
+    const fromFile = (data, changeToken, extra = {}) => ({
+      key: fileKey,
+      name: data && data.name,
+      lastModified: data && data.lastModified,
+      lastModifiedMs: new Date(data && data.lastModified).getTime(),
+      thumbnailUrl: (data && data.thumbnailUrl) || null,
+      projectName: 'Tracked File',
+      teamName: 'Manual',
+      changeToken,
+      ...extra
+    });
+    const depthOneMetadata = async (metaUnavailable) => {
+      const data = await this._fetchAPI(`/files/${fileKey}?depth=1`, token, apiBudget);
+      return fromFile(data, normalizeFigmaChangeToken({
+        source: 'depth1',
+        version: data && data.version,
+        touchedAt: data && data.lastModified
+      }), metaUnavailable ? { metaUnavailable: true } : {});
+    };
+    const recordFailure = (error, priorError = null) => {
+      console.error(
+        `[crate][figma] getFileMetadata error identifierPresent=${!!fileKey}:`,
+        redactFigmaParserText(error && error.message)
+      );
+      if (diagnostic && typeof diagnostic === 'object') {
+        diagnostic.metadataFailureReason = isFigmaInvalidTokenFailure(error)
+          ? 'invalid-token'
+          : classifyFigmaParserFailure(error);
+        diagnostic.retryAfterMs = Math.max(
+          getFigmaParserRetryAfterMs(priorError) || 0,
+          getFigmaParserRetryAfterMs(error) || 0,
+          getFigmaScanRetryAfterMs(apiBudget) || 0
+        ) || null;
+      }
+      return null;
+    };
+
+    // A token known to lack /meta goes straight to the (paced) depth=1 source.
+    if (options && options.noMeta === true) {
+      try {
+        return await depthOneMetadata(true);
+      } catch (e) {
+        return recordFailure(e);
+      }
+    }
+
     try {
-      // Use the lightweight metadata endpoint (doesn't download full file tree)
-      const data = await this._fetchAPI(`/files/${fileKey}/metadata`, token, apiBudget);
+      // /meta is Tier 3: version and last-touched time without the document.
+      const data = await this._fetchAPI(`/files/${fileKey}/meta`, token, apiBudget);
+      const file = data && typeof data.file === 'object' && data.file ? data.file : {};
       return {
         key: fileKey,
-        name: data.name,
-        lastModified: data.lastModified,
-        lastModifiedMs: new Date(data.lastModified).getTime(),
-        thumbnailUrl: data.thumbnailUrl || null,
+        name: file.name,
+        lastModified: file.last_touched_at || null,
+        lastModifiedMs: new Date(file.last_touched_at).getTime(),
+        thumbnailUrl: file.thumbnail_url || null,
         projectName: 'Tracked File',
-        teamName: 'Manual'
+        teamName: 'Manual',
+        changeToken: normalizeFigmaChangeToken({
+          source: 'meta',
+          version: file.version,
+          touchedAt: file.last_touched_at
+        })
       };
     } catch (metaErr) {
-      if (getFigmaParserRetryAfterMs(metaErr) || isFigmaScanRateLimited(apiBudget)) {
-        if (diagnostic && typeof diagnostic === 'object') {
-          diagnostic.metadataFailureReason = 'rate-limited';
-          diagnostic.retryAfterMs = Math.max(
-            getFigmaParserRetryAfterMs(metaErr) || 0,
-            getFigmaScanRetryAfterMs(apiBudget) || 0
-          ) || null;
-        }
-        return null;
+      const metaReason = isFigmaInvalidTokenFailure(metaErr) ? 'invalid-token' : classifyFigmaParserFailure(metaErr);
+      // 401 and 429 never fall back: the token is bad or Figma is pacing us.
+      if (
+        metaReason === 'invalid-token' ||
+        metaReason === 'rate-limited' ||
+        getFigmaParserRetryAfterMs(metaErr) ||
+        isFigmaScanRateLimited(apiBudget)
+      ) {
+        return recordFailure(metaErr);
       }
-      // Fallback: /files/{key} with minimal depth (metadata endpoint may not exist on older API)
+      if (metaReason !== 'access-denied' && metaReason !== 'file-not-found') {
+        return recordFailure(metaErr);
+      }
+      // 403/404 on /meta: try the Tier 1 depth=1 source once.
       try {
-        const data = await this._fetchAPI(`/files/${fileKey}?depth=1`, token, apiBudget);
-        return {
-          key: fileKey,
-          name: data.name,
-          lastModified: data.lastModified,
-          lastModifiedMs: new Date(data.lastModified).getTime(),
-          thumbnailUrl: data.thumbnailUrl || null,
-          projectName: 'Tracked File',
-          teamName: 'Manual'
-        };
+        return await depthOneMetadata(true);
       } catch (e) {
-        if (diagnostic && typeof diagnostic === 'object') {
-          diagnostic.metadataFailureReason = classifyFigmaParserFailure(e);
-          diagnostic.retryAfterMs = Math.max(
-            getFigmaParserRetryAfterMs(metaErr) || 0,
-            getFigmaParserRetryAfterMs(e) || 0
-          ) || null;
-        }
-        console.error(
-          `[crate][figma] getFileMetadata error identifierPresent=${!!fileKey}:`,
-          redactFigmaParserText(e.message)
-        );
-        return null;
+        return recordFailure(e, metaErr);
       }
     }
   }
+
 
   /**
    * Discover Figma files the user has access to.
@@ -1506,7 +1595,7 @@ class FigmaParser extends BaseParser {
    * @returns {Promise<Array<{key: string, name: string, lastModified: string, projectName: string, teamName: string}>>}
    */
   async discoverRecentFiles(options = {}) {
-    const token = await this.getStoredToken();
+    const token = typeof options.token === 'string' ? options.token : await this.getStoredToken();
     if (!token || !fetch) return { recentFiles: [], errors: ['No token or fetch available'] };
 
     const sinceMs = options.sinceMs || (Date.now() - (options.maxAgeDays || 7) * 24 * 60 * 60 * 1000);
@@ -1547,6 +1636,8 @@ class FigmaParser extends BaseParser {
         if (!existing.projectName && fileRecord.projectName) existing.projectName = fileRecord.projectName;
         if (!existing.teamId && fileRecord.teamId) existing.teamId = fileRecord.teamId;
         if (!existing.teamName && fileRecord.teamName) existing.teamName = fileRecord.teamName;
+        if (!existing.changeToken && fileRecord.changeToken) existing.changeToken = fileRecord.changeToken;
+        if (fileRecord.metaUnavailable === true) existing.metaUnavailable = true;
         if (existing.trackedIndex == null && fileRecord.trackedIndex != null) existing.trackedIndex = fileRecord.trackedIndex;
         existing.isTracked = existing.isTracked || isTracked;
         existing.discoverySource = mergeDiscoverySources(existing.discoverySource, discoverySource);
@@ -1572,6 +1663,12 @@ class FigmaParser extends BaseParser {
           const teamData = await this._fetchAPI(`/teams/${teamId}`, token, apiBudget);
           teamName = teamData.name || teamName;
         } catch (e) {
+          // A rejected token fails every team the same way.
+          if (isFigmaInvalidTokenFailure(e)) {
+            candidateDiagnostics.push({ metadataStatus: 'failed', metadataFailureReason: 'invalid-token' });
+            errors.push({ type: 'auth', message: 'Figma token invalid or not set' });
+            break;
+          }
           const safeMessage = redactFigmaParserText(e.message);
           const hint = figmaParserText(e).toLowerCase().includes('not found')
             ? 'Team not found or not accessible via API. If this is a personal workspace, paste a direct Figma file URL instead.'
@@ -1634,7 +1731,10 @@ class FigmaParser extends BaseParser {
         const candidateDiagnostic = {
           metadataStatus: 'not-attempted'
         };
-        const meta = await this.getFileMetadata(fileKey, candidateDiagnostic, apiBudget);
+        const meta = await this.getFileMetadata(fileKey, candidateDiagnostic, apiBudget, {
+          token,
+          noMeta: options.noMeta === true
+        });
         if (meta) {
           candidateDiagnostic.metadataStatus = 'success';
           candidateDiagnostics.push(candidateDiagnostic);
@@ -1671,6 +1771,8 @@ class FigmaParser extends BaseParser {
           `[crate][figma] tracked file identifierPresent=${!!fileKey}: lastModifiedMs=unknown included=yes reason=metadata unavailable; forcing scan`
         );
         if (candidateDiagnostic.retryAfterMs || isFigmaScanRateLimited(apiBudget)) break;
+        // A rejected token fails every file the same way; stop here.
+        if (candidateDiagnostic.metadataFailureReason === 'invalid-token') break;
       }
 
       // Sort tracked files first (authoritative), then most-recent non-tracked files.
@@ -1709,8 +1811,8 @@ class FigmaParser extends BaseParser {
    * @param {string} fileKey - Figma file key
    * @returns {Promise<Array<{url: string, nodeId: string, name: string}>>}
    */
-  async extractAssetsFromFileKey(fileKey, scopeEntry = null, apiBudget = null) {
-    const token = await this.getStoredToken();
+  async extractAssetsFromFileKey(fileKey, scopeEntry = null, apiBudget = null, options = {}) {
+    const token = options && typeof options.token === 'string' ? options.token : await this.getStoredToken();
     if (!token || !fetch) {
       return this._figmaExtractionResult({
         assets: [],
@@ -1879,7 +1981,8 @@ class FigmaParser extends BaseParser {
       const nodeNames = {};
       this._findImageNodes(scopedRoot, imageNodeIds, nodeNames);
       if (imageNodeIds.length === 0) {
-        if (scope.scopeMode === 'current-page') {
+        // A failed or partial image map is not "no exportable assets".
+        if (scope.scopeMode === 'current-page' && !assetFetchFailed) {
           scope.statusReason = FIGMA_SCOPE_REASONS.ZERO_IMAGE_REFS;
           scope.warning = scope.warning || currentPageScopeWarning(scope.statusReason);
           warnings.push(redactFigmaParserText(scope.warning));
@@ -1984,7 +2087,10 @@ class FigmaParser extends BaseParser {
       // Rate limits keep their existing cooldown copy.  Otherwise a known
       // size or timing reason gets honest copy in both scopes; Current Page
       // keeps its scope-specific text for every other reason.
-      const reasonWarning = fileFetchFailureReason === 'rate-limited'
+      // A prototype link keeps its own copy: it tells the user to paste a
+      // design link, which is the fix whatever the transport reason was.
+      const reasonWarning = fileFetchFailureReason === 'rate-limited' ||
+        statusReason === FIGMA_SCOPE_REASONS.PROTOTYPE_FILE_FETCH_FAILED
         ? null
         : figmaFileFetchFailureWarning(isCurrentPage, fileFetchFailureReason);
       const warning = reasonWarning
@@ -2033,8 +2139,12 @@ class FigmaParser extends BaseParser {
       FIGMA_NETWORK_LIMITS.apiOperationTimeoutMs
     );
 
-    // Verify token first
-    const tokenStatus = await this.verifyToken(apiBudget);
+    // Read the token once per scan.  /me is not called: a rejected token is
+    // seen on the first /meta request instead (one fewer request per scan).
+    const token = typeof options.token === 'string' && options.token ? options.token : await this.getStoredToken();
+    const tokenStatus = token && fetch
+      ? { valid: true }
+      : { valid: false, reason: 'invalid-token' };
     if (!tokenStatus.valid) {
       const failureReason = tokenStatus.reason || 'invalid-token';
       if (failureReason === 'rate-limited' || isFigmaScanRateLimited(apiBudget)) {
@@ -2079,7 +2189,9 @@ class FigmaParser extends BaseParser {
       maxAgeDays: options.maxAgeDays || 7,
       teamIds,
       fileKeys,
-      apiBudget
+      apiBudget,
+      token,
+      noMeta: options.noMeta === true
     });
 
     // Handle both old array format and new {recentFiles, errors} format
@@ -2090,6 +2202,37 @@ class FigmaParser extends BaseParser {
     const extractionDiagnostics = [];
     if (discovery.errors && discovery.errors.length > 0) {
       result.errors.push(...redactFigmaParserIssues(discovery.errors));
+    }
+    result.metaUnavailable = files.some(file => file && file.metaUnavailable === true);
+    result.rateLimitType = getFigmaScanRateLimitType(apiBudget);
+
+    // When every tracked file refused both version requests (403/404), ask
+    // /me once whether the token itself was rejected, as scans did before.
+    const trackedMetadataFailures = metadataDiagnostics.filter(diagnostic => diagnostic && diagnostic.metadataStatus === 'failed');
+    if (
+      fileKeys.length > 0 &&
+      trackedMetadataFailures.length === metadataDiagnostics.length &&
+      trackedMetadataFailures.length > 0 &&
+      trackedMetadataFailures.every(diagnostic => diagnostic.metadataFailureReason === 'access-denied')
+    ) {
+      const tokenCheck = await this.verifyToken(apiBudget);
+      if (!tokenCheck.valid && !isFigmaScanRateLimited(apiBudget) && tokenCheck.reason !== 'request-failed' &&
+          tokenCheck.reason !== 'timeout' && tokenCheck.reason !== 'server-error') {
+        metadataDiagnostics.push({ metadataStatus: 'failed', metadataFailureReason: 'invalid-token' });
+      }
+    }
+
+    // A token Figma rejects on /meta stops the scan with the same auth error
+    // the old /me check produced, so polling stops instead of retrying.
+    if (metadataDiagnostics.some(diagnostic => diagnostic && diagnostic.metadataFailureReason === 'invalid-token')) {
+      result.files = [];
+      result.errors = [{ type: 'auth', message: 'Figma token invalid or not set' }];
+      result.candidateDiagnostics = summarizeFigmaCandidateDiagnostics({
+        fileKeys,
+        scopeEntries,
+        metadataDiagnostics
+      });
+      return result;
     }
 
     const trackedFiles = files.filter(file => file.isTracked);
@@ -2123,11 +2266,62 @@ class FigmaParser extends BaseParser {
       return result;
     }
 
+    const allChangeTokens = {};
+    for (const file of result.files) {
+      const changeToken = normalizeFigmaChangeToken(file && file.changeToken);
+      if (file && typeof file.key === 'string' && changeToken) allChangeTokens[file.key] = changeToken;
+    }
+
     // Extract assets from each file
     for (const file of result.files) {
       try {
         const scopeEntry = scopeEntriesByKey.get(file.key) || null;
-        const extractResult = await this.extractAssetsFromFileKey(file.key, scopeEntry, apiBudget);
+        // Main owns the stored scan state.  It may answer with a stored scope
+        // entry for a file that has not changed (or must wait), and then this
+        // scan reads nothing more for that file.
+        const decision = typeof options.decideFileRead === 'function'
+          ? options.decideFileRead({
+            fileKey: file.key,
+            primaryKey: scopeEntry && typeof scopeEntry.primaryKey === 'string' ? scopeEntry.primaryKey : null,
+            scopeEntry,
+            changeToken: normalizeFigmaChangeToken(file.changeToken),
+            allChangeTokens,
+            metaUnavailable: file.metaUnavailable === true
+          })
+          : null;
+        if (decision && decision.omit === true) continue;
+        if (decision && decision.scopeEntry && typeof decision.scopeEntry === 'object') {
+          const stored = decision.scopeEntry;
+          // A stored result is reported, but its failure reasons are not
+          // counted as fresh answers from Figma (a stored 429 must never
+          // start a new cooldown).
+          extractionDiagnostics.push({
+            fileFetchStatus: stored.fileFetchStatus || 'unknown',
+            fileFetchFailureReason: null,
+            lockStatus: stored.lockStatus || 'unknown',
+            statusReason: stored.statusReason || null,
+            candidateSource: scopeEntry && scopeEntry.candidateSource,
+            assetFetchStatus: stored.assetFetchStatus || 'unknown',
+            assetFetchFailureReason: null,
+            assetCount: 0,
+            readDecision: typeof decision.reason === 'string' ? decision.reason : 'skipped',
+            changeSource: file.changeToken && file.changeToken.source ? file.changeToken.source : 'none',
+            retryAfterMs: null
+          });
+          result.scopeEntries.push({
+            ...stored,
+            fileKey: file.key,
+            primaryKey: scopeEntry && typeof scopeEntry.primaryKey === 'string' ? scopeEntry.primaryKey : null,
+            fileName: file.name,
+            candidateSource: scopeEntry && scopeEntry.candidateSource,
+            changeToken: normalizeFigmaChangeToken(file.changeToken),
+            readDecision: typeof decision.reason === 'string' ? decision.reason : 'skipped'
+          });
+          continue;
+        }
+        const readStartedAt = Date.now();
+        const extractResult = await this.extractAssetsFromFileKey(file.key, scopeEntry, apiBudget, { token });
+        const readDurationMs = Math.max(0, Date.now() - readStartedAt);
         if (extractResult.errors && extractResult.errors.length > 0) { result.errors.push(...redactFigmaParserIssues(extractResult.errors)); }
         if (extractResult.warnings && extractResult.warnings.length > 0) { result.warnings.push(...redactFigmaParserIssues(extractResult.warnings)); }
         if (extractResult.scope) {
@@ -2141,6 +2335,8 @@ class FigmaParser extends BaseParser {
             assetFetchFailureReason: extractResult.scope.assetFetchFailureReason || null,
             fileFetchSizeFacts: normalizeFigmaSizeFacts(extractResult.scope.fileFetchSizeFacts),
             assetCount: Array.isArray(extractResult.assets) ? extractResult.assets.length : 0,
+            readDecision: 'read',
+            changeSource: file.changeToken && file.changeToken.source ? file.changeToken.source : 'none',
             retryAfterMs: extractResult.scope.retryAfterMs || null
           });
           result.scopeEntries.push({
@@ -2160,7 +2356,10 @@ class FigmaParser extends BaseParser {
             fileFetchFailureReason: extractResult.scope.fileFetchFailureReason || null,
             assetFetchStatus: extractResult.scope.assetFetchStatus || null,
             assetFetchFailureReason: extractResult.scope.assetFetchFailureReason || null,
-            retryAfterMs: extractResult.scope.retryAfterMs || null
+            retryAfterMs: extractResult.scope.retryAfterMs || null,
+            changeToken: normalizeFigmaChangeToken(file.changeToken),
+            readDecision: 'read',
+            readDurationMs
           });
         }
         const extractionRetryAfterMs = Math.max(
@@ -2191,6 +2390,7 @@ class FigmaParser extends BaseParser {
       metadataDiagnostics,
       extractionDiagnostics
     });
+    result.rateLimitType = getFigmaScanRateLimitType(apiBudget) || result.rateLimitType || null;
     result.retryAfterMs = Math.max(
       result.retryAfterMs || 0,
       result.candidateDiagnostics.retryAfterMs || 0,

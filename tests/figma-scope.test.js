@@ -271,7 +271,7 @@ class MetadataFailureFigmaParser extends FigmaParser {
 
   async _fetchAPI(endpoint) {
     if (
-      endpoint === `/files/${MODERN_FILE_KEY}/metadata` ||
+      endpoint === `/files/${MODERN_FILE_KEY}/meta` ||
       endpoint === `/files/${MODERN_FILE_KEY}?depth=1`
     ) {
       throw new Error('metadata unavailable for https://figma.example/SHOULD_NOT_APPEAR');
@@ -472,7 +472,7 @@ test('tracked-link preflight distinguishes a missing connection from a rejected 
 
 test('metadata rate limiting skips the depth fallback request', async () => {
   const { parser, requests } = createRequestRecordingParser((endpoint) => {
-    if (endpoint === `/v1/files/${FILE_KEY}/metadata`) {
+    if (endpoint === `/v1/files/${FILE_KEY}/meta`) {
       return figmaApiResponse(429, {}, { 'retry-after': '120' });
     }
     if (endpoint === `/v1/files/${FILE_KEY}?depth=1`) {
@@ -489,7 +489,7 @@ test('metadata rate limiting skips the depth fallback request', async () => {
   const result = await parser.getFileMetadata(FILE_KEY, diagnostic, apiBudget);
 
   assert.equal(result, null);
-  assert.deepEqual(requests, [`/v1/files/${FILE_KEY}/metadata`]);
+  assert.deepEqual(requests, [`/v1/files/${FILE_KEY}/meta`]);
   assert.equal(diagnostic.metadataFailureReason, 'rate-limited');
   assert.equal(diagnostic.retryAfterMs, 120_000);
 });
@@ -544,13 +544,9 @@ test('rendered-export rate limiting stops later batches and discards partial ass
   };
   let renderedBatchCount = 0;
   const { parser, requests } = createRequestRecordingParser((endpoint) => {
-    if (endpoint === '/v1/me') {
-      return figmaApiResponse(200, { id: 'tester', handle: 'tester', email: 'tester@example.com' });
-    }
-    if (endpoint === `/v1/files/${fileKey}/metadata`) {
+    if (endpoint === `/v1/files/${fileKey}/meta`) {
       return figmaApiResponse(200, {
-        name: 'Batch Fixture',
-        lastModified: new Date().toISOString(),
+        file: { name: 'Batch Fixture', version: '1', last_touched_at: new Date().toISOString() },
       });
     }
     if (endpoint === `/v1/files/${fileKey}`) {
@@ -595,14 +591,10 @@ test('rendered-export rate limiting stops later batches and discards partial ass
 test('multi-candidate scan stops after the first rate limit and discards partial assets', async () => {
   const fileKeys = ['SUCCESS_FIRST', 'RATE_SECOND', 'MUST_NOT_RUN'];
   const { parser, requests } = createRequestRecordingParser((endpoint) => {
-    if (endpoint === '/v1/me') {
-      return figmaApiResponse(200, { id: 'tester', handle: 'tester', email: 'tester@example.com' });
-    }
-    const metadataMatch = endpoint.match(/^\/v1\/files\/([^/?]+)\/metadata$/);
+    const metadataMatch = endpoint.match(/^\/v1\/files\/([^/?]+)\/meta$/);
     if (metadataMatch) {
       return figmaApiResponse(200, {
-        name: `Tracked ${metadataMatch[1]}`,
-        lastModified: new Date().toISOString(),
+        file: { name: `Tracked ${metadataMatch[1]}`, version: '1', last_touched_at: new Date().toISOString() },
       });
     }
     if (endpoint === '/v1/files/SUCCESS_FIRST') {
@@ -651,7 +643,7 @@ class AllCandidateFailureFigmaParser extends FigmaParser {
   }
 
   async _fetchAPI(endpoint) {
-    if (endpoint.includes('/metadata') || endpoint.includes('depth=1')) {
+    if (endpoint.includes('/meta') || endpoint.includes('depth=1')) {
       throw new Error('metadata denied for https://figma.example/SHOULD_NOT_APPEAR?token=SHOULD_NOT_APPEAR');
     }
     if (/^\/files\/[^/?]+$/.test(endpoint)) {

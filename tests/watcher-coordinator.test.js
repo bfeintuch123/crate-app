@@ -411,14 +411,15 @@ test('one-time and manual scans preserve execution while recurring scans use the
     main.indexOf("registerTrustedIpcHandler('figma:scan-project'"),
     main.indexOf("registerTrustedIpcHandler('figma:project-assets'")
   );
-  assert.match(manualProject, /pollFigmaForProjectCore\(projectId, true, activationToken, null\)/);
+  // PR-2: manual scans pass trigger 'manual' so they always read the file.
+  assert.match(manualProject, /pollFigmaForProjectCore\(projectId, true, activationToken, null, \{ trigger: 'manual' \}\)/);
   assert.doesNotMatch(manualProject, /pollFigmaForProject\(/);
 
   const manualAll = main.slice(
     main.indexOf("registerTrustedIpcHandler('figma:scan-now'"),
     main.indexOf("registerTrustedIpcHandler('settings:get'")
   );
-  assert.match(manualAll, /pollFigmaForProjectCore\(project\.id, false, activationToken, null\)/);
+  assert.match(manualAll, /pollFigmaForProjectCore\(project\.id, false, activationToken, null, \{ trigger: 'manual' \}\)/);
   assert.doesNotMatch(manualAll, /pollFigmaForProject\(/);
 
   const illustratorAdmission = main.slice(

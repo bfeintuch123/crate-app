@@ -168,6 +168,14 @@ class CrateSqliteStore {
         PRIMARY KEY (namespace, cache_key)
       );
       CREATE INDEX IF NOT EXISTS idx_file_stat_cache_accessed ON file_stat_cache(accessed_at);
+      CREATE TABLE IF NOT EXISTS figma_scan_state (
+        project_id TEXT NOT NULL,
+        primary_key TEXT NOT NULL,
+        scope_key TEXT NOT NULL,
+        row_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (project_id, primary_key, scope_key)
+      );
     `);
 
     for (const candidate of [this.path, `${this.path}-wal`, `${this.path}-shm`]) {
@@ -213,6 +221,22 @@ class CrateSqliteStore {
       ),
       clearStatCacheNamespace: this.db.prepare('DELETE FROM file_stat_cache WHERE namespace = ?'),
       clearAllStatCache: this.db.prepare('DELETE FROM file_stat_cache'),
+      selectFigmaScanState: this.db.prepare(
+        'SELECT row_json FROM figma_scan_state WHERE project_id = ? AND primary_key = ? AND scope_key = ?'
+      ),
+      selectFigmaScanStateForProject: this.db.prepare(
+        'SELECT row_json FROM figma_scan_state WHERE project_id = ? ORDER BY primary_key, scope_key'
+      ),
+      upsertFigmaScanState: this.db.prepare(
+        'INSERT INTO figma_scan_state (project_id, primary_key, scope_key, row_json, updated_at) VALUES (?, ?, ?, ?, ?) '
+        + 'ON CONFLICT(project_id, primary_key, scope_key) DO UPDATE SET '
+        + 'row_json = excluded.row_json, updated_at = excluded.updated_at'
+      ),
+      deleteFigmaScanStateRow: this.db.prepare(
+        'DELETE FROM figma_scan_state WHERE project_id = ? AND primary_key = ? AND scope_key = ?'
+      ),
+      deleteFigmaScanStateForProject: this.db.prepare('DELETE FROM figma_scan_state WHERE project_id = ?'),
+      deleteAllFigmaScanState: this.db.prepare('DELETE FROM figma_scan_state'),
     };
 
     // In-memory write-through mirror of raw JSON strings & parsed templates.
@@ -579,6 +603,55 @@ class CrateSqliteStore {
     } catch (_) {
       return false;
     }
+  }
+
+  // Figma scan state: one row per (project, tracked file, scope).  The row is
+  // opaque JSON owned by main.js, which sanitizes it before every write.
+  getFigmaScanState(projectId, primaryKey, scopeKey) {
+    if (this.closed) return null;
+    if (![projectId, primaryKey, scopeKey].every(value => typeof value === 'string' && value)) return null;
+    const row = this.stmts.selectFigmaScanState.get(projectId, primaryKey, scopeKey);
+    if (!row) return null;
+    try { return JSON.parse(row.row_json); } catch (_) { return null; }
+  }
+
+  listFigmaScanState(projectId) {
+    if (this.closed || typeof projectId !== 'string' || !projectId) return [];
+    const rows = [];
+    for (const row of this.stmts.selectFigmaScanStateForProject.all(projectId)) {
+      try { rows.push(JSON.parse(row.row_json)); } catch (_) {}
+    }
+    return rows;
+  }
+
+  putFigmaScanState(row) {
+    if (this.closed) throw new Error('SQLite store is closed.');
+    if (!row || ![row.projectId, row.primaryKey, row.scopeKey].every(value => typeof value === 'string' && value)) {
+      throw new TypeError('Figma scan state needs a project, tracked file and scope.');
+    }
+    this.stmts.upsertFigmaScanState.run(
+      row.projectId,
+      row.primaryKey,
+      row.scopeKey,
+      JSON.stringify(row),
+      Number.isSafeInteger(row.updatedAt) ? row.updatedAt : Date.now()
+    );
+    return true;
+  }
+
+  deleteFigmaScanState(projectId, primaryKey, scopeKey) {
+    if (this.closed) return 0;
+    return Number(this.stmts.deleteFigmaScanStateRow.run(projectId, primaryKey, scopeKey).changes || 0);
+  }
+
+  deleteFigmaScanStateForProject(projectId) {
+    if (this.closed || typeof projectId !== 'string' || !projectId) return 0;
+    return Number(this.stmts.deleteFigmaScanStateForProject.run(projectId).changes || 0);
+  }
+
+  deleteAllFigmaScanState() {
+    if (this.closed) return 0;
+    return Number(this.stmts.deleteAllFigmaScanState.run().changes || 0);
   }
 
   clearStatCache(namespace = null) {
