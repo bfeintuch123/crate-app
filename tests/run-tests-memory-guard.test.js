@@ -453,6 +453,23 @@ test('a process of the run that is exiting is let through for a second, counted 
   assert.equal(owned.get(102).megabytes, 120);
 });
 
+test('an exiting row the guard may not count leaves the exiting figures alone: a process outside the run read in full, and one it never saw before', () => {
+  const clock = { now: 0 };
+  const ownership = newOwnership(clock);
+  applied(ownership, [...tree(full102), ...stranger], true);
+  // 200 was read in full but is outside the run; 106 was never seen before and is listed only as exiting.
+  clock.now += 55;
+  applied(ownership, [...tree(full102), exitingRow(200, 1, 200, { start: 'started-200' }), stranger[1], exitingRow(106, 101, RUNNER, { start: 'started-106' })], true);
+  clock.now += 55;
+  applied(ownership, [...tree(full102), stranger[1]], true);
+  assert.equal(ownership.readFailure(), null);
+  assert.deepEqual(ownership.exitingStats, { processes: 0, longestMilliseconds: 0, largest: null });
+  // The run's own process, read in full and then exiting, is counted.
+  clock.now += 55;
+  applied(ownership, tree(exitingRow(102, 101, RUNNER, { start: 'started-102' })), true);
+  assert.equal(ownership.exitingStats.processes, 1);
+});
+
 test('the exiting second ends exactly at 1000 ms: not stopped at 1000, stopped at 1000.25, with the figure as measured', () => {
   const clock = { now: 0 };
   const ownership = newOwnership(clock);
@@ -1515,8 +1532,10 @@ function assertReport(result, pid, { scans, exiting }) {
 // that a scan showed exiting: the fault's target, and any process of the fixture's tree that a real
 // scan caught in the moment it ended by itself (`short-lived` at 400 ms, the test file's own process
 // at the end of a run). Those catches are rare and real, so the count is held between the target's
-// own count and that plus what faulty-guard reports it handed the guard as exiting besides the
-// target. With nothing else shown exiting, that is the exact count.
+// own count and that plus the processes of the fixture's tree (its pid file) that faulty-guard
+// reports it handed the guard as exiting besides the target. A process outside the run never
+// raises that bound, as the guard may never count one (see the ownership test above). With no
+// other tree process shown exiting, the bound is the exact count.
 const REPORT_EXITING = { CRATE_GUARD_REPORT_EXITING: '1' };
 function assertLetThrough(result, target) {
   const summary = /^run-tests: memory guard: (\d+) processes were let through while exiting/m.exec(result.stderr);

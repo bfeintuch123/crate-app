@@ -72,12 +72,14 @@
 // With CRATE_GUARD_DESCRIBE=stall, die or throw, the sampler's describe request
 // never answers, finds the sampler ended, or throws.
 //
-// With CRATE_GUARD_REPORT_EXITING=1, it prints at exit how many processes other
-// than <role> it handed the guard as exiting:
+// With CRATE_GUARD_REPORT_EXITING=1, it prints at exit how many processes of the
+// fixture's own tree (the pids in its pid file), other than <role>, it handed the
+// guard as exiting:
 //   faulty-guard: shown exiting besides <role>: <n>
 // A process of the tree that ends by itself (`short-lived`, or the test file's
 // own process at the end of a run) can be caught by a real scan in the moment
-// it is exiting, and the guard counts it like any other.
+// it is exiting, and the guard counts it like any other. Processes outside the
+// tree are never counted here: the guard may not count them either.
 //
 // Everything else goes to the real sampler untouched.
 const fs = require('node:fs');
@@ -126,15 +128,17 @@ if (kind === 'exiting-at-exit') {
   });
 }
 const deadSamplers = new Set();
-// Every process, other than the fault's target, that a scan handed to the guard
-// showed exiting as the sampler reports it, by pid and start time.
+// Every process of the fixture's tree, other than the fault's target, that a scan
+// handed to the guard showed exiting as the sampler reports it, by pid and start time.
 const exitingBesides = new Set();
 const reportExiting = process.env.CRATE_GUARD_REPORT_EXITING === '1';
 function noteExiting(rows) {
   if (!reportExiting || !Array.isArray(rows)) return rows;
-  const target = recorded().get(role);
+  const pids = recorded();
+  const target = pids.get(role);
+  const tree = new Set(pids.values());
   for (const row of rows) {
-    if (row.pid !== target && row.exiting === true && row.infoError === ESRCH && row.usageError === 0) {
+    if (row.pid !== target && tree.has(row.pid) && row.exiting === true && row.infoError === ESRCH && row.usageError === 0) {
       exitingBesides.add(`${row.pid}:${row.start}`);
     }
   }
