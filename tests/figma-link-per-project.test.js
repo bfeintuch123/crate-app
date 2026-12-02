@@ -6414,7 +6414,7 @@ test('stopping polling or disconnecting clears a project\'s progress line (Neon 
   const progressFor = (projectId) => rendererMessages
     .filter(message => message.channel === 'figma:scan-progress' && message.data.projectId === projectId)
     .map(message => message.data.phase);
-  for (const ending of ['pause', 'disconnect']) {
+  for (const ending of ['pause', 'disconnect', 'delete-all']) {
     const project = await createConnectedFigmaProject(`PR5 progress cleared on ${ending}`);
     nextFigmaScanResult = figmaRateLimitedScanResult(60_000, []);
     rendererMessages.length = 0;
@@ -6422,6 +6422,7 @@ test('stopping polling or disconnecting clears a project\'s progress line (Neon 
     await waitForCondition(() => progressFor(project.id).includes('waiting'), 'the row shows a wait for Figma');
     assert.equal(progressFor(project.id).includes('idle'), false, 'a wait is not cleared by the scan ending');
     if (ending === 'pause') await callIpc('projects:pause', project.id);
+    else if (ending === 'delete-all') await callIpc('projects:delete-all');
     else await callIpc('figma:disconnect');
     await waitForCondition(() => progressFor(project.id).at(-1) === 'idle', `${ending} clears the row`);
     // No trailing message arrives afterwards.
@@ -6430,4 +6431,32 @@ test('stopping polling or disconnecting clears a project\'s progress line (Neon 
     assert.equal(progressFor(project.id).length, count, 'no progress timer outlives the stop');
     await callIpc('projects:delete-all');
   }
+});
+
+// ---------- PR-5 fix round 2 ----------
+
+test('a link edit that fails during a connect check does not throw away the check of the unchanged link (Fable N1)', async () => {
+  const [project] = await createLinkedProjectsWithoutToken(1);
+  const gate = gatedFigmaLinkValidations();
+  assert.equal((await callIpc('figma:connect', 'test-token')).success, true);
+  await waitForCondition(() => gate.pending.length === 1, 'the background check starts');
+  const editing = callIpc('projects:set-figma-link', project.id, {
+    action: 'replace', url: 'https://www.figma.com/file/NEWLINK6/Brand-Cloud?page-id=1%3A1', scopeMode: 'current-page',
+  });
+  await waitForCondition(() => gate.pending.length === 2, 'the edit check starts');
+  // The connect check passes while the edit is still being checked: it
+  // waits for the edit to decide.
+  gate.pending[0].resolve(JSON.parse(JSON.stringify(VERIFIED_PAGE_ONE)));
+  await new Promise(resolve => originalSetTimeout(resolve, 30));
+  assert.equal((await callIpc('figma:status')).linkChecksPending, 1, 'the connect check waits for the edit');
+  gate.pending[1].resolve({ valid: false, reason: 'access-denied' });
+  const edited = await editing;
+  assert.equal(edited.error, 'figma_file_unavailable');
+  await waitForFigmaLinkChecksSettled();
+  await new Promise(resolve => originalSetTimeout(resolve, 50));
+  const stored = (await callIpc('projects:get-all')).find(item => item.id === project.id);
+  assert.equal(stored.figmaTrackedFiles[0].key, 'PRFIVE0', 'the link is unchanged');
+  const tracked = stored.figmaSession.trackedFiles[0];
+  assert.notEqual(tracked.statusReason, 'figma-connection-invalid', 'the passing check clears "not connected"');
+  await waitForActiveFigmaPollerCount(1);
 });
