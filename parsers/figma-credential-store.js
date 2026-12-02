@@ -326,9 +326,114 @@ class FigmaCredentialStore {
   }
 }
 
+// PR-7 (Bryant D5): the per-install secret that keys Crate's local Figma
+// rate-limit records (HMACs of the Figma user id and of file keys).  It is
+// protected as the Figma token is: encrypted with safeStorage, owner-only,
+// in userData.  A missing secret is created; one that exists but cannot be
+// read is never replaced (that would silently reset the records): the
+// caller then behaves conservatively.
+const QUOTA_SECRET_RELATIVE_PATH = path.join('secrets', 'figma-quota-key.bin');
+const QUOTA_SECRET_BYTES = 32;
+
+class FigmaQuotaSecretStore {
+  constructor({ safeStorage, userDataPath, logger = console } = {}) {
+    this.safeStorage = safeStorage || null;
+    this.userDataPath = typeof userDataPath === 'string' ? path.resolve(userDataPath) : null;
+    this.logger = logger || console;
+    this.secretPath = this.userDataPath ? path.join(this.userDataPath, QUOTA_SECRET_RELATIVE_PATH) : null;
+  }
+
+  _warn(category) {
+    if (this.logger && typeof this.logger.warn === 'function') {
+      this.logger.warn(`[crate][figma] rate-limit key ${category}`);
+    }
+  }
+
+  _encryptionAvailable() {
+    try {
+      return !!(
+        this.safeStorage &&
+        typeof this.safeStorage.isEncryptionAvailable === 'function' &&
+        this.safeStorage.isEncryptionAvailable()
+      );
+    } catch (_) {
+      return false;
+    }
+  }
+
+  // The secret as a Buffer, or null when it cannot be used.
+  readOrCreate() {
+    if (!this.secretPath || !this._encryptionAvailable()) return null;
+    const directory = path.dirname(this.secretPath);
+    let stat = null;
+    try {
+      stat = fs.lstatSync(this.secretPath);
+    } catch (error) {
+      if (!error || error.code !== 'ENOENT') {
+        this._warn('unreadable');
+        return null;
+      }
+    }
+    if (stat) {
+      try {
+        if (!isValidEncryptedFile(stat) || !isSafeDirectory(this.userDataPath) || !isSafeDirectory(directory)) {
+          this._warn('rejected');
+          return null;
+        }
+        const hex = this.safeStorage.decryptString(fs.readFileSync(this.secretPath));
+        if (typeof hex !== 'string' || !/^[0-9a-f]{64}$/.test(hex)) {
+          this._warn('rejected');
+          return null;
+        }
+        return Buffer.from(hex, 'hex');
+      } catch (_) {
+        this._warn('unreadable');
+        return null;
+      }
+    }
+    let temporaryPath = null;
+    try {
+      fs.mkdirSync(this.userDataPath, { recursive: true, mode: OWNER_ONLY_DIR_MODE });
+      fs.mkdirSync(directory, { recursive: true, mode: OWNER_ONLY_DIR_MODE });
+      if (!isSafeDirectory(this.userDataPath) || !isSafeDirectory(directory)) {
+        this._warn('directory rejected');
+        return null;
+      }
+      fs.chmodSync(directory, OWNER_ONLY_DIR_MODE);
+      const hex = crypto.randomBytes(QUOTA_SECRET_BYTES).toString('hex');
+      const encrypted = this.safeStorage.encryptString(hex);
+      if (!Buffer.isBuffer(encrypted) || encrypted.length <= 0 || encrypted.length > MAX_ENCRYPTED_BYTES) {
+        this._warn('encryption rejected');
+        return null;
+      }
+      temporaryPath = path.join(directory, `.figma-quota-key.${process.pid}.${crypto.randomBytes(8).toString('hex')}.tmp`);
+      fs.writeFileSync(temporaryPath, encrypted, { flag: 'wx', mode: OWNER_ONLY_FILE_MODE });
+      fs.chmodSync(temporaryPath, OWNER_ONLY_FILE_MODE);
+      if (this.safeStorage.decryptString(fs.readFileSync(temporaryPath)) !== hex) {
+        this._warn('round-trip verification failed');
+        return null;
+      }
+      // Never replaces a secret another writer created meanwhile.
+      fs.linkSync(temporaryPath, this.secretPath);
+      return Buffer.from(hex, 'hex');
+    } catch (_) {
+      this._warn('write failed');
+      return null;
+    } finally {
+      if (temporaryPath) {
+        try {
+          fs.unlinkSync(temporaryPath);
+        } catch (_) {}
+      }
+    }
+  }
+}
+
 module.exports = {
   ENCRYPTED_CREDENTIAL_RELATIVE_PATH,
   FigmaCredentialStore,
+  FigmaQuotaSecretStore,
+  QUOTA_SECRET_RELATIVE_PATH,
   MAX_ENCRYPTED_BYTES,
   MAX_TOKEN_BYTES,
   normalizeToken,

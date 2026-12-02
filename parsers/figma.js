@@ -55,6 +55,18 @@ const FIGMA_API_BASE = 'https://api.figma.com/v1';
 // headers.  Nothing else (no token, no URL, no body).
 const FIGMA_PLAN_TIERS = new Set(['enterprise', 'org', 'pro', 'starter', 'student']);
 let configuredFigmaRequestObserver = null;
+let configuredFigmaStreamRetryPolicy = null;
+
+function figmaStreamRetryAllowed(endpoint) {
+  const policy = configuredFigmaStreamRetryPolicy;
+  if (typeof policy !== 'function') return true;
+  const info = classifyFigmaApiRequest(`${FIGMA_API_BASE}${endpoint}`);
+  try {
+    return !!(info && info.fileKey && policy(info.fileKey));
+  } catch (_) {
+    return false;
+  }
+}
 
 // Tier by endpoint, from Figma's rate-limit page: tier 1 GET file (any
 // query), file nodes and rendered images; tier 2 image fills; tier 3 file
@@ -920,6 +932,15 @@ class FigmaParser extends BaseParser {
   }
 
   // Main's request observer (PR-7): see classifyFigmaApiRequest.
+  // PR-7 fix round 3 (Bryant D2): whether a dropped or stalled document
+  // stream of a file may be retried once.  Without a policy it may.
+  static configureStreamRetryPolicy(policy) {
+    if (policy !== null && typeof policy !== 'function') {
+      throw new TypeError('Figma stream retry policy must be a function.');
+    }
+    configuredFigmaStreamRetryPolicy = policy;
+  }
+
   static configureRequestObserver(observer) {
     if (observer !== null && typeof observer !== 'function') {
       throw new TypeError('Figma request observer must be a function.');
@@ -1778,7 +1799,7 @@ class FigmaParser extends BaseParser {
    * Verify a candidate token before replacing the stored credential.
    * Returns only a privacy-safe result category.
    */
-  async verifyTokenCandidate(token) {
+  async verifyTokenCandidate(token, options = {}) {
     const candidate = normalizeToken(token);
     if (!candidate) {
       return { valid: false, reason: 'invalid-token' };
@@ -1789,12 +1810,19 @@ class FigmaParser extends BaseParser {
       // Not reported to the request observer: a candidate that fails, or
       // belongs to another Figma account, changes nothing (Neon B3).
       const me = await this._fetchAPI('/me', candidate, null, { observe: false });
-      // Whose rate limits these are (PR-7 P4): only a one-way digest of the
-      // Figma user id leaves the parser, never the id itself.
+      // Whose rate limits these are (PR-7 P4): the caller's keyer turns the
+      // Figma user id into a keyed digest (an HMAC with a per-install secret,
+      // fix round 3).  Only that digest leaves the parser, never the id.
       const userId = me && (typeof me.id === 'string' || typeof me.id === 'number') ? String(me.id) : '';
-      const identity = userId && userId.length <= 128
-        ? crypto.createHash('sha256').update(`crate-figma-identity:${userId}`).digest('hex').slice(0, 16)
-        : null;
+      let identity = null;
+      if (userId && userId.length <= 128 && options && typeof options.identityKey === 'function') {
+        try {
+          const keyed = options.identityKey(userId);
+          identity = typeof keyed === 'string' && /^[0-9a-f]{16}$/.test(keyed) ? keyed : null;
+        } catch (_) {
+          identity = null;
+        }
+      }
       return identity ? { valid: true, identity } : { valid: true };
     } catch (error) {
       const reason = Number.isInteger(error && error._crateFigmaApiStatus)
@@ -2706,9 +2734,10 @@ class FigmaParser extends BaseParser {
             endpointCategory: figmaEndpointCategory(endpoint),
             sizeFacts: error.sizeFacts
           });
-          // A stall or a dropped connection is retried once; it never counts
-          // as "too large".
-          if ((error.reason === 'timeout' || error.reason === 'request-failed') && !error.aborted) {
+          // A stall or a dropped connection is retried once, only where the
+          // retry policy allows it (PR-7 D2); it never counts as "too large".
+          if ((error.reason === 'timeout' || error.reason === 'request-failed') && !error.aborted &&
+              attempt === 0 && figmaStreamRetryAllowed(endpoint)) {
             lastError = parserError;
             continue;
           }

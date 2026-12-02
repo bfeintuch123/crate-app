@@ -22,10 +22,28 @@ function replaceExactlyOnce(before, after) {
 }
 replaceExactlyOnce("const test = require('node:test');",
   "const schedulerTest = require('node:test'); const test = new Proxy(schedulerTest, { apply() {} });");
+// PR-7 fix round 3 (D5): the harness's Electron gains a reversible
+// stand-in for safeStorage, so the records' key can be created and read.
+replaceExactlyOnce("setStub('electron', () => ({\n  app: {",
+  "setStub('electron', () => ({\n  safeStorage: globalThis.__crateFakeSafeStorage,\n  app: {");
+globalThis.__crateFakeSafeStorage = {
+  available: true,
+  isEncryptionAvailable() { return this.available; },
+  encryptString: (text) => Buffer.from(`fake-safe:${text}`, 'utf8'),
+  decryptString(buffer) {
+    const text = Buffer.from(buffer).toString('utf8');
+    if (!text.startsWith('fake-safe:')) throw new Error('undecryptable');
+    return text.slice('fake-safe:'.length);
+  },
+};
 replaceExactlyOnce('  captureProjectOperation,\n  runScanOnOpen',
   '  createFigmaRequestScheduler, isFigmaPollResultActive, FIGMA_RATE_LIMITS, getFigmaRatesPerMinute,\n' +
   '  getFigmaRateLimitPolicy, setFigmaRateLimitPolicy, handleFigmaApiRequest, adoptFigmaIdentity,\n' +
   '  getFigmaMonthlyTier1Left, getFigmaTier1Mode, getFigmaPollVersionCost, getFigmaRateLimitRetryAt,\n' +
+  '  getFigmaQuotaKeyer, configureFigmaQuotaSecretStore, readFigmaQuotaRecords, getFigmaFileSeat, getFigmaFilePlan,\n' +
+  '  hasFigmaIdentityReadFile, getFigmaMonthlyTier1Used,\n' +
+  '  simulateFigmaRestartForTest() { figmaRateLimitBackoffs.clear(); figmaQuotaKeyerCache = null; figmaRequestScheduler.resetBudget(); },\n' +
+  '  resetFigmaIdentityLearningForTest() { figmaIdentityLearnFailedAt = 0; },\n' +
   '  getFigmaMonthlyEstimateNote, getFigmaPlanCooldownUntil, getFigmaSeat, formatFigmaWaitEnd,\n' +
   '  beginFigmaUserInitiatedRead, updateFigmaRequestState, clearFigmaRequestState,\n' +
   '  figmaUserReadsInFlightForTest() { return figmaUserInitiatedReads; },\n' +
@@ -479,24 +497,47 @@ function schedulerCases() {
     };
   }
 
-  // The policy as a genuine 429 would have left it (tests set it directly).
-  function learnPolicy({ seat = null, plans = {}, cooldowns = {}, files = {} } = {}) {
+  // Fix round 3: records are keyed by HMACs; tests key files the same way.
+  const fileHash = (fileKey) => metadataTestHooks.getFigmaQuotaKeyer().file(fileKey);
+  let testIdentity = null;
+
+  // The records as genuine 429s would have left them for the current
+  // identity (tests set them directly).  A seat applies to `seatFiles`
+  // (default: the files given a plan).
+  function learnPolicy({ seat = null, seatFiles = null, plans = {}, cooldowns = {}, files = {}, readFiles = [] } = {}) {
     const policy = metadataTestHooks.getFigmaRateLimitPolicy();
     const now = Date.now();
-    if (seat) {
-      policy.seat = seat;
-      policy.seatLearnedAt = now;
+    const record = policy.identity ? policy.records.identities[policy.identity] : policy.records.unkeyed;
+    for (const [fileKey, plan] of Object.entries(plans)) policy.records.files[fileHash(fileKey)] = { plan, at: now };
+    for (const fileKey of seat ? (seatFiles || Object.keys(plans)) : []) {
+      record.files[fileHash(fileKey)] = { ...(record.files[fileHash(fileKey)] || { readAt: null }), seat, seatAt: now };
     }
-    for (const [fileKey, plan] of Object.entries(plans)) policy.filePlans[fileKey] = { plan, at: now };
-    Object.assign(policy.cooldowns, cooldowns);
-    Object.assign(policy.monthly.files, files);
+    for (const fileKey of readFiles) {
+      record.files[fileHash(fileKey)] = { ...(record.files[fileHash(fileKey)] || { seat: null, seatAt: null }), readAt: now };
+    }
+    Object.assign(record.cooldowns, cooldowns);
+    for (const [fileKey, count] of Object.entries(files)) record.monthly.files[fileHash(fileKey)] = count;
     metadataTestHooks.setFigmaRateLimitPolicy(policy);
   }
 
+  // The current identity's record, as stored.
+  function storedRecord(identity = testIdentity) {
+    const records = storeInstance.get('figmaQuotaRecords', null);
+    return records && records.identities ? records.identities[identity] || null : null;
+  }
+
+  // Each test starts with no records, as a Figma identity of its own.
   function resetPolicyState(scheduler = metadataTestHooks.getFigmaRequestSchedulerForTest()) {
-    if (storeInstance.delete) storeInstance.delete('figmaRateLimitPolicy');
+    if (storeInstance.delete) {
+      storeInstance.delete('figmaRateLimitPolicy');
+      storeInstance.delete('figmaQuotaRecords');
+    }
+    globalThis.__crateFakeSafeStorage.available = true;
     metadataTestHooks.clearFigmaRequestState();
+    metadataTestHooks.resetFigmaIdentityLearningForTest();
     scheduler.resetBudget();
+    testIdentity = require('crypto').randomBytes(8).toString('hex');
+    metadataTestHooks.adoptFigmaIdentity(testIdentity);
   }
 
   // A synthetic project read by the real parser against a mocked Figma API.
@@ -565,14 +606,14 @@ function schedulerCases() {
       await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
       assert.deepEqual(apiOnly(requests), [`/v1/files/${key}/meta`, `/v1/files/${key}`, `/v1/files/${key}/images`]);
       const policy = metadataTestHooks.getFigmaRateLimitPolicy();
-      assert.deepEqual(policy.filePlans, {}, 'no plan is learned from a successful response');
-      assert.equal(policy.seat, null, 'no seat is learned from a successful response or a file role');
+      assert.deepEqual(policy.records.files, {}, 'no plan is learned from a successful response');
+      assert.equal(metadataTestHooks.getFigmaFileSeat(key), null, 'no seat is learned from a successful response or a file role');
       assert.equal(metadataTestHooks.getFigmaTier1Mode(key), 'unknown');
       const fallback = getFigmaRatesPerMinute(null, null);
       assert.ok(fallback[1] - scheduler.available(1, null) > 0.9, 'the document read is charged to tier 1 (Fable R2/R4)');
       assert.ok(fallback[2] - scheduler.available(2, null) > 1.9, 'the image map and /meta are charged to tier 2');
       assert.ok(fallback[3] - scheduler.available(3, null) > 0.9, '/meta is charged to tier 3');
-      assert.equal(policy.monthly.files[key], 1, 'one tier 1 request this month, for this file');
+      assert.equal(policy.record.monthly.files[fileHash(key)], 1, 'one tier 1 request this month, for this file');
       assert.deepEqual(metadataTestHooks.getFigmaPollVersionCost(projectId),
         { costs: [{ tier: 3, count: 1 }, { tier: 2, count: 1 }], plan: null }, 'version cost (Fable R7)');
     });
@@ -585,12 +626,12 @@ function schedulerCases() {
     }, async ({ projectId, activationToken, key }) => {
       await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
       const policy = metadataTestHooks.getFigmaRateLimitPolicy();
-      assert.equal(policy.filePlans[key] && policy.filePlans[key].plan, 'starter');
-      assert.equal(policy.seat, 'low');
-      assert.equal(metadataTestHooks.getFigmaSeat(), 'low', 'the seat Crate paces by (Fable R9)');
-      assert.ok(policy.cooldowns.starter > Date.now() + 100_000 && policy.cooldowns.starter <= Date.now() + 121_000);
-      assert.equal(policy.monthly.files[key], undefined, 'a refused request is not counted');
-      assert.equal(metadataTestHooks.getFigmaTier1Mode(key), 'capped');
+      assert.equal(metadataTestHooks.getFigmaFilePlan(key), 'starter');
+      assert.equal(metadataTestHooks.getFigmaFileSeat(key), 'low', 'the seat, for this file (C1)');
+      assert.equal(metadataTestHooks.getFigmaSeat(policy, 'starter'), 'low', 'the seat Crate paces the plan by (Fable R9)');
+      assert.ok(policy.record.cooldowns.starter > Date.now() + 100_000 && policy.record.cooldowns.starter <= Date.now() + 121_000);
+      assert.equal(policy.record.monthly.files[fileHash(key)], undefined, 'a refused request is not counted');
+      assert.equal(metadataTestHooks.getFigmaTier1Mode(key), 'capped-seat');
       const project = storeInstance.data.projects.find(item => item.id === projectId);
       assert.ok(metadataTestHooks.getFigmaRateLimitRetryAt(projectId, project) > Date.now() + 100_000, 'Fable R8');
     });
@@ -633,7 +674,7 @@ function schedulerCases() {
       assert.equal(apiOnly(requests).includes(`/v1/files/${key}`), false, 'a later initial scan is background');
     });
     await withRealParserProject('PR-7 r2 initial low', {}, async ({ projectId, activationToken, key, requests }) => {
-      learnPolicy({ seat: 'low' });
+      learnPolicy({ seat: 'low', seatFiles: [key] });
       await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'initial');
       assert.equal(apiOnly(requests).includes(`/v1/files/${key}`), false, 'PR-2: a low seat waits for Scan Now');
     });
@@ -662,32 +703,177 @@ function schedulerCases() {
     });
   });
 
-  schedulerTest('B4 + PAT scope: per plan of the file, the tighter monthly estimate; counts move with a plan learned later', () => {
+  schedulerTest('BUDGET SCOPE: two files of one identity and plan share ONE allowance; so do two unknown-plan files and two View-seat files', () => {
     const { handleFigmaApiRequest, getFigmaMonthlyTier1Left } = metadataTestHooks;
     try {
+      // Starter: file A spends the shared 6; file B is exhausted too.
       resetPolicyState();
-      learnPolicy({ seat: 'low', plans: { STARTERKEY: 'starter', PROKEY: 'pro' } });
-      for (let index = 0; index < 4; index++) handleFigmaApiRequest({ tier: 1, fileKey: 'STARTERKEY', status: 200 });
-      assert.equal(getFigmaMonthlyTier1Left('STARTERKEY'), 2, 'a View seat on a Starter file: 6, not 20 (Neon B4)');
-      assert.equal(getFigmaMonthlyTier1Left('PROKEY'), 20, 'another plan has its own budget');
-      for (let index = 0; index < 3; index++) handleFigmaApiRequest({ tier: 1, fileKey: 'PROKEY', status: 200 });
-      assert.equal(getFigmaMonthlyTier1Left('PROKEY'), 17);
-      assert.equal(getFigmaMonthlyTier1Left('STARTERKEY'), 2);
+      learnPolicy({ plans: { STARTERA: 'starter', STARTERB: 'starter' } });
+      for (let index = 0; index < 6; index++) handleFigmaApiRequest({ tier: 1, fileKey: 'STARTERA', status: 200 });
+      assert.equal(getFigmaMonthlyTier1Left('STARTERA'), 0);
+      assert.equal(getFigmaMonthlyTier1Left('STARTERB'), 0, 'per-file records never multiply the Starter allowance');
+      // Unknown plans: one shared, most conservative allowance (6).
+      resetPolicyState();
+      for (let index = 0; index < 4; index++) handleFigmaApiRequest({ tier: 1, fileKey: 'UNKNOWNA', status: 200 });
+      handleFigmaApiRequest({ tier: 1, fileKey: 'UNKNOWNB', status: 200 });
+      assert.equal(getFigmaMonthlyTier1Left('UNKNOWNA'), 1);
+      assert.equal(getFigmaMonthlyTier1Left('UNKNOWNB'), 1, 'unknown-plan files share one bucket');
+      // A View seat on two Professional files: one 20 for the label.
+      resetPolicyState();
+      learnPolicy({ seat: 'low', seatFiles: ['PROA'], plans: { PROA: 'pro', PROB: 'pro', ORGC: 'org' } });
+      for (let index = 0; index < 15; index++) handleFigmaApiRequest({ tier: 1, fileKey: 'PROA', status: 200 });
+      for (let index = 0; index < 5; index++) handleFigmaApiRequest({ tier: 1, fileKey: 'PROB', status: 200 });
+      assert.equal(getFigmaMonthlyTier1Left('PROA'), 0);
+      assert.equal(getFigmaMonthlyTier1Left('PROB'), 0, 'the View seat caps every file of the label, shared');
+      assert.equal(getFigmaMonthlyTier1Left('ORGC'), null, 'another label has its own scope');
+      // A View seat on a Starter file: the stricter cap, 6 (Neon B4).
+      resetPolicyState();
+      learnPolicy({ seat: 'low', plans: { STARTERV: 'starter' } });
+      for (let index = 0; index < 4; index++) handleFigmaApiRequest({ tier: 1, fileKey: 'STARTERV', status: 200 });
+      assert.equal(getFigmaMonthlyTier1Left('STARTERV'), 2);
       // Requests before a plan is known count once it is (Neon M4).
       resetPolicyState();
       for (let index = 0; index < 5; index++) handleFigmaApiRequest({ tier: 1, fileKey: 'LATERKEY', status: 200 });
-      assert.equal(getFigmaMonthlyTier1Left('LATERKEY'), null, 'no estimate applies yet');
       handleFigmaApiRequest({ tier: 1, fileKey: 'LATERKEY', status: 429, planTier: 'starter', retryAfterMs: 1000 });
       assert.equal(getFigmaMonthlyTier1Left('LATERKEY'), 1);
-      // A request that never reached Figma is not counted.
+      // A request that never reached Figma, or a 429, is not counted.
       handleFigmaApiRequest({ tier: 1, fileKey: 'OFFLINEKEY', status: 0 });
-      assert.equal(metadataTestHooks.getFigmaRateLimitPolicy().monthly.files.OFFLINEKEY, undefined);
+      assert.equal(storedRecord().monthly.files[fileHash('OFFLINEKEY')], undefined);
       // Persisted, and last month's count does not carry over.
-      const stored = JSON.parse(JSON.stringify(storeInstance.get('figmaRateLimitPolicy')));
-      assert.equal(stored.monthly.files.LATERKEY, 5);
-      stored.monthly.month = '2000-01';
-      storeInstance.set('figmaRateLimitPolicy', stored);
+      const stored = JSON.parse(JSON.stringify(storeInstance.get('figmaQuotaRecords')));
+      assert.equal(stored.identities[testIdentity].monthly.files[fileHash('LATERKEY')], 5);
+      stored.identities[testIdentity].monthly.month = '2000-01';
+      storeInstance.set('figmaQuotaRecords', stored);
       assert.equal(getFigmaMonthlyTier1Left('LATERKEY'), 6);
+    } finally {
+      resetPolicyState();
+    }
+  });
+
+  schedulerTest('B-R3 / Neon M1 / C1: a seat belongs to the file its 429 was for, in either order; a View seat caps its whole label', () => {
+    const { handleFigmaApiRequest, getFigmaTier1Mode } = metadataTestHooks;
+    const view = { status: 429, retryAfterMs: 1000, rateLimitType: 'low' };
+    const full = { status: 429, retryAfterMs: 1000, rateLimitType: 'high' };
+    try {
+      for (const order of [['ORGB', 'PROA'], ['PROA', 'ORGB']]) {
+        resetPolicyState();
+        for (const fileKey of order) {
+          handleFigmaApiRequest(fileKey === 'ORGB'
+            ? { tier: 1, fileKey, planTier: 'org', ...view }
+            : { tier: 1, fileKey, planTier: 'pro', ...full });
+        }
+        assert.equal(getFigmaTier1Mode('ORGB'), 'capped-seat', `${order}: the View-seat file stays capped`);
+        assert.equal(getFigmaTier1Mode('PROA'), 'open', `${order}: the Full-seat file is open`);
+      }
+      // Two workspaces on the same tier: the View seat caps both files.
+      resetPolicyState();
+      handleFigmaApiRequest({ tier: 1, fileKey: 'ORGFULL', planTier: 'org', ...full });
+      assert.equal(getFigmaTier1Mode('ORGFULL'), 'open');
+      handleFigmaApiRequest({ tier: 1, fileKey: 'ORGVIEW', planTier: 'org', ...view });
+      assert.equal(getFigmaTier1Mode('ORGVIEW'), 'capped-seat');
+      assert.equal(getFigmaTier1Mode('ORGFULL'), 'capped-seat', 'Crate cannot tell two Organization workspaces apart');
+      // A file of the plan that no 429 named is not open.
+      resetPolicyState();
+      handleFigmaApiRequest({ tier: 1, fileKey: 'PROA', planTier: 'pro', ...full });
+      learnPolicy({ plans: { PROB: 'pro' } });
+      assert.equal(getFigmaTier1Mode('PROB'), 'unknown', 'open is proven per file');
+    } finally {
+      resetPolicyState();
+    }
+  });
+
+  schedulerTest('C9 / Y1 / Y8: per-minute buckets belong to one identity; another never uses them; a sign-out does not reset them', () => {
+    const scheduler = metadataTestHooks.getFigmaRequestSchedulerForTest();
+    try {
+      resetPolicyState(scheduler);
+      const identityA = testIdentity;
+      scheduler.charge(3, 9, null);
+      const afterA = scheduler.available(3, null);
+      assert.ok(afterA < 2);
+      metadataTestHooks.adoptFigmaIdentity('bbbbbbbbbbbbbbb2');
+      assert.ok(scheduler.available(3, null) > 9, 'B starts with its own full budget (Y8)');
+      metadataTestHooks.adoptFigmaIdentity(identityA);
+      assert.ok(scheduler.available(3, null) < 2.5, 'A still has its spent budget');
+      testAccountSession.publish('signed_out', '', null);
+      testAccountSession.record = { identity: { id: 'test-account' } };
+      testAccountSession.accessToken = 'synthetic-access';
+      testAccountSession.accessExpiresAt = Date.now() + 3600000;
+      testAccountSession.publish('signed_in', '', { id: 'test-account' });
+      assert.ok(scheduler.available(3, null) < 2.5, 'a sign-out does not reset it (Y1)');
+    } finally {
+      resetPolicyState(scheduler);
+    }
+  });
+
+  schedulerTest('Y6 / Y7 / Y9 / C3: waits are clamped and never shortened; a future learned time is not fresh; a plan outlives 30 days while any identity waits on it', () => {
+    const { handleFigmaApiRequest, getFigmaPlanCooldownUntil, getFigmaFilePlan } = metadataTestHooks;
+    try {
+      resetPolicyState();
+      handleFigmaApiRequest({ tier: 1, fileKey: 'WAITKEY', status: 429, planTier: 'pro', retryAfterMs: 60 * DAY });
+      assert.ok(storedRecord().cooldowns.pro <= Date.now() + 31 * DAY, 'clamped to 31 days (Y6)');
+      handleFigmaApiRequest({ tier: 1, fileKey: 'WAITKEY', status: 429, planTier: 'pro', retryAfterMs: MINUTE });
+      assert.ok(getFigmaPlanCooldownUntil('WAITKEY') > Date.now() + 30 * DAY, 'a later, shorter wait does not shorten it (Y7)');
+      // A learned time in the future is not fresh (Y9).
+      learnPolicy({ seat: 'high', plans: { FUTUREKEY: 'org' } });
+      const future = JSON.parse(JSON.stringify(storeInstance.get('figmaQuotaRecords')));
+      future.files[fileHash('FUTUREKEY')].at = Date.now() + DAY;
+      future.identities[testIdentity].files[fileHash('FUTUREKEY')].seatAt = Date.now() + DAY;
+      storeInstance.set('figmaQuotaRecords', future);
+      assert.equal(getFigmaFilePlan('FUTUREKEY'), null);
+      assert.equal(metadataTestHooks.getFigmaFileSeat('FUTUREKEY'), null);
+      // C3: a plan older than 30 days stays while ANOTHER identity waits on it.
+      resetPolicyState();
+      const owner = testIdentity;
+      learnPolicy({ plans: { OLDKEY: 'starter' } });
+      metadataTestHooks.adoptFigmaIdentity('ccccccccccccccc3');
+      handleFigmaApiRequest({ tier: 3, fileKey: null, status: 429, retryAfterMs: 5 * MINUTE, planTier: 'starter' });
+      metadataTestHooks.adoptFigmaIdentity(owner);
+      const old = JSON.parse(JSON.stringify(storeInstance.get('figmaQuotaRecords')));
+      old.files[fileHash('OLDKEY')].at -= FIGMA_RATE_LIMITS.learnedStateMaxAgeMs;
+      storeInstance.set('figmaQuotaRecords', old);
+      assert.equal(getFigmaFilePlan('OLDKEY'), 'starter', 'kept while any identity waits on Starter');
+      delete old.identities.ccccccccccccccc3;
+      storeInstance.set('figmaQuotaRecords', old);
+      assert.equal(getFigmaFilePlan('OLDKEY'), null, 'then it expires');
+    } finally {
+      resetPolicyState();
+    }
+  });
+
+  schedulerTest('Y2 / Y3 / C10: another format version is not read; stores are bounded, and an eviction never drops a live wait', () => {
+    const { adoptFigmaIdentity, handleFigmaApiRequest, getFigmaRateLimitPolicy } = metadataTestHooks;
+    try {
+      resetPolicyState();
+      learnPolicy({ cooldowns: { unknown: Date.now() + 10 * MINUTE } });
+      for (const version of [2, 4]) {
+        const other = JSON.parse(JSON.stringify(storeInstance.get('figmaQuotaRecords')));
+        other.version = version;
+        storeInstance.set('figmaQuotaRecords', other);
+        assert.equal(getFigmaRateLimitPolicy().records.current, null, `version ${version} is ignored`);
+      }
+      // Round 2's single-identity key held raw file keys: it is removed.
+      storeInstance.set('figmaRateLimitPolicy', { version: 2, filePlans: { RAWKEY: { plan: 'pro', at: Date.now() } } });
+      getFigmaRateLimitPolicy();
+      assert.equal(storeInstance.get('figmaRateLimitPolicy', null), null);
+      // Identities: at most 16, the oldest without a live wait goes first.
+      resetPolicyState();
+      const waiting = testIdentity;
+      handleFigmaApiRequest({ tier: 3, fileKey: null, status: 429, retryAfterMs: 10 * MINUTE });
+      for (let index = 0; index < 20; index++) adoptFigmaIdentity(index.toString(16).padStart(16, 'd'));
+      const records = storeInstance.get('figmaQuotaRecords');
+      assert.ok(Object.keys(records.identities).length <= 17, `${Object.keys(records.identities).length} identities`);
+      assert.ok(records.identities[waiting] && records.identities[waiting].cooldowns.unknown > Date.now(), 'the waiting identity is kept');
+      // Files: at most 1000 plans; a plan with a live wait is kept.
+      resetPolicyState();
+      handleFigmaApiRequest({ tier: 1, fileKey: 'FIRSTPLAN', status: 429, planTier: 'starter', retryAfterMs: 10 * MINUTE });
+      const bulk = JSON.parse(JSON.stringify(storeInstance.get('figmaQuotaRecords')));
+      // The waited-on plan is the oldest entry: eviction must skip it.
+      for (let index = 0; index < 1005; index++) bulk.files[`f${index.toString(16).padStart(15, '0')}`.replace('f', 'e')] = { plan: 'pro', at: Date.now() };
+      storeInstance.set('figmaQuotaRecords', bulk);
+      handleFigmaApiRequest({ tier: 1, fileKey: 'LASTPLAN', status: 429, planTier: 'org', retryAfterMs: 1000 });
+      const bounded = storeInstance.get('figmaQuotaRecords');
+      assert.ok(Object.keys(bounded.files).length <= 1001, `${Object.keys(bounded.files).length} plans`);
+      assert.equal(bounded.files[fileHash('FIRSTPLAN')].plan, 'starter', 'a plan with a live wait is not evicted');
     } finally {
       resetPolicyState();
     }
@@ -801,58 +987,239 @@ function schedulerCases() {
     try {
       resetPolicyState(scheduler);
       learnPolicy({ seat: 'high', plans: { PROKEY: 'pro' } });
-      const before = JSON.stringify(storeInstance.get('figmaRateLimitPolicy'));
+      const before = JSON.stringify(storeInstance.get('figmaQuotaRecords'));
       const tier3 = scheduler.available(3, null);
       testFetchHandler = async () => apiResponse(429, {}, { 'Retry-After': '3600', 'X-Figma-Rate-Limit-Type': 'low', 'X-Figma-Plan-Tier': 'starter' });
       const refused = await new FigmaParser().verifyTokenCandidate('candidate-token');
       assert.equal(refused.valid, false);
-      assert.equal(JSON.stringify(storeInstance.get('figmaRateLimitPolicy')), before, 'no seat, plan or cooldown from a candidate');
+      assert.equal(JSON.stringify(storeInstance.get('figmaQuotaRecords')), before, 'no seat, plan or cooldown from a candidate');
       assert.ok(Math.abs(scheduler.available(3, null) - tier3) < 0.01, 'and nothing charged');
       testFetchHandler = async () => apiResponse(200, { id: '123456789' }, { 'X-Figma-Rate-Limit-Type': 'low' });
-      const accepted = await new FigmaParser().verifyTokenCandidate('candidate-token');
+      const accepted = await new FigmaParser().verifyTokenCandidate('candidate-token', { identityKey: metadataTestHooks.getFigmaQuotaKeyer().identity });
       assert.match(accepted.identity, /^[0-9a-f]{16}$/);
-      assert.equal(JSON.stringify(storeInstance.get('figmaRateLimitPolicy')), before);
+      assert.equal(JSON.stringify(storeInstance.get('figmaQuotaRecords')), before);
     } finally {
       testFetchHandler = previousFetchHandler;
       resetPolicyState(scheduler);
     }
   });
 
-  schedulerTest('P4 + F2/F3: the same identity keeps everything it learned; another starts with nothing; nothing stays for an unknown one', () => {
+  schedulerTest('P4 / B-R1: every identity keeps its own record; switching only points at another; nothing is deleted', () => {
     const { adoptFigmaIdentity, handleFigmaApiRequest, getFigmaRateLimitPolicy } = metadataTestHooks;
     try {
       resetPolicyState();
-      assert.equal(adoptFigmaIdentity('aaaaaaaaaaaaaaa1').same, false);
+      const identityA = testIdentity;
       handleFigmaApiRequest({ tier: 1, fileKey: 'IDKEY', status: 200 });
       handleFigmaApiRequest({ tier: 1, fileKey: 'IDKEY', status: 429, retryAfterMs: 5 * MINUTE, planTier: 'starter', rateLimitType: 'low' });
-      assert.equal(adoptFigmaIdentity('aaaaaaaaaaaaaaa1').same, true);
+      assert.equal(adoptFigmaIdentity(identityA).same, true);
       let policy = getFigmaRateLimitPolicy();
-      assert.equal(metadataTestHooks.getFigmaSeat(), 'low', 'the seat is kept (X4)');
-      assert.equal(policy.filePlans.IDKEY.plan, 'starter');
-      assert.ok(policy.cooldowns.starter > Date.now(), 'the cooldown is kept');
-      assert.equal(policy.monthly.files.IDKEY, 1);
-      assert.match(storeInstance.get('figmaRateLimitPolicy').identity, /^[0-9a-f]{16}$/, 'only a digest is stored');
+      assert.equal(metadataTestHooks.getFigmaFileSeat('IDKEY'), 'low', 'the seat is kept (X4)');
+      assert.equal(metadataTestHooks.getFigmaFilePlan('IDKEY'), 'starter');
+      assert.ok(policy.record.cooldowns.starter > Date.now());
+      assert.equal(policy.record.monthly.files[fileHash('IDKEY')], 1);
+      // Another identity: its own empty record; A's stays.
       assert.equal(adoptFigmaIdentity('aaaaaaaaaaaaaaa2').same, false);
       policy = getFigmaRateLimitPolicy();
-      assert.deepEqual([policy.seat, policy.filePlans, policy.cooldowns, policy.monthly.files], [null, {}, {}, {}],
-        'the capped state belongs to the identity that received the 429');
+      assert.deepEqual([policy.record.cooldowns, policy.record.files, policy.record.monthly.files], [{}, {}, {}]);
+      assert.equal(metadataTestHooks.getFigmaPlanCooldownUntil('IDKEY'), 0, 'B is not held by A\'s wait');
+      assert.ok(storedRecord(identityA).cooldowns.starter > Date.now(), 'B does not clear A');
+      // A again: everything is there.
+      assert.equal(adoptFigmaIdentity(identityA).same, false);
+      assert.ok(metadataTestHooks.getFigmaPlanCooldownUntil('IDKEY') > Date.now());
+      assert.equal(getFigmaRateLimitPolicy().record.monthly.files[fileHash('IDKEY')], 1);
+      // An unknown identity points at nothing; with no identity every
+      // record's waits hold every file (conservative).
       assert.equal(adoptFigmaIdentity(null).same, false);
-      assert.equal(storeInstance.get('figmaRateLimitPolicy', null), null, 'nothing is stored for an unknown identity');
-      // F3: a learned seat and plan expire after 30 days (unless a cooldown for the plan still runs).
-      learnPolicy({ seat: 'low', plans: { OLDKEY: 'starter' } });
-      const old = JSON.parse(JSON.stringify(storeInstance.get('figmaRateLimitPolicy')));
-      old.seatLearnedAt -= FIGMA_RATE_LIMITS.learnedStateMaxAgeMs;
-      old.filePlans.OLDKEY.at -= FIGMA_RATE_LIMITS.learnedStateMaxAgeMs;
-      storeInstance.set('figmaRateLimitPolicy', old);
-      policy = getFigmaRateLimitPolicy();
-      assert.equal(policy.seat, null);
-      assert.deepEqual(policy.filePlans, {});
-      old.cooldowns = { starter: Date.now() + MINUTE };
-      storeInstance.set('figmaRateLimitPolicy', old);
-      assert.equal(getFigmaRateLimitPolicy().filePlans.OLDKEY.plan, 'starter', 'kept while its cooldown runs');
+      assert.ok(storedRecord(identityA), 'nothing is deleted');
+      assert.ok(metadataTestHooks.getFigmaPlanCooldownUntil('IDKEY') > Date.now());
     } finally {
       resetPolicyState();
     }
+  });
+
+  schedulerTest('B-R1 (f): a restart (memory dropped, records reloaded) and a launch that finds the Crate session expired keep the waits and counts', { timeout: 20000 }, async () => {
+    await withRealParserProject('PR-7 r3 restart', {}, async ({ projectId, activationToken, key, requests }) => {
+      learnPolicy({ plans: { [key]: 'starter' }, files: { [key]: 4 }, cooldowns: { starter: Date.now() + 20 * MINUTE } });
+      metadataTestHooks.simulateFigmaRestartForTest();
+      testAccountSession.publish('expired', '', null);
+      testAccountSession.record = { identity: { id: 'test-account' } };
+      testAccountSession.accessToken = 'synthetic-access';
+      testAccountSession.accessExpiresAt = Date.now() + 3600000;
+      testAccountSession.publish('signed_in', '', { id: 'test-account' });
+      requests.length = 0;
+      await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
+      assert.deepEqual(apiOnly(requests), [], 'nothing is sent during the kept wait');
+      assert.equal(metadataTestHooks.getFigmaMonthlyTier1Left(key), 2, 'the count is kept');
+    });
+  });
+
+  schedulerTest('D5: an unreadable key is never replaced, and Crate is conservative: no open file, no first read, every wait holds', { timeout: 20000 }, async () => {
+    const { FigmaQuotaSecretStore } = require('../parsers/figma-credential-store');
+    const userData = path.join(require('os').tmpdir(), `crate-pr7-quota-key-${process.pid}-${Date.now()}`);
+    fs.mkdirSync(userData, { recursive: true, mode: 0o700 });
+    try {
+      const secretStore = new FigmaQuotaSecretStore({ safeStorage: globalThis.__crateFakeSafeStorage, userDataPath: userData, logger: { warn() {} } });
+      const secret = secretStore.readOrCreate();
+      assert.equal(secret.length, 32, 'created once');
+      assert.deepEqual(secretStore.readOrCreate(), secret, 'and read back');
+      const secretPath = path.join(userData, 'secrets', 'figma-quota-key.bin');
+      assert.equal(fs.statSync(secretPath).mode & 0o777, 0o600);
+      assert.match(fs.readFileSync(secretPath, 'utf8'), /^fake-safe:/, 'stored through safeStorage.encryptString');
+      fs.writeFileSync(secretPath, 'not-decryptable');
+      assert.equal(secretStore.readOrCreate(), null, 'unreadable: unavailable');
+      assert.equal(fs.readFileSync(secretPath, 'utf8'), 'not-decryptable', 'and never replaced');
+      globalThis.__crateFakeSafeStorage.available = false;
+      assert.equal(new FigmaQuotaSecretStore({ safeStorage: globalThis.__crateFakeSafeStorage, userDataPath: path.join(userData, 'x') }).readOrCreate(), null);
+      globalThis.__crateFakeSafeStorage.available = true;
+    } finally {
+      fs.rmSync(userData, { recursive: true, force: true });
+    }
+    await withRealParserProject('PR-7 r3 no key', {}, async ({ projectId, activationToken, key, requests, api }) => {
+      // An open file and a wait under ANOTHER identity, then the key is lost.
+      learnPolicy({ seat: 'high', plans: { [key]: 'pro' } });
+      const other = 'ddddddddddddddd4';
+      const records = JSON.parse(JSON.stringify(storeInstance.get('figmaQuotaRecords')));
+      records.identities[other] = { usedAt: Date.now(), cooldowns: { org: Date.now() + 10 * MINUTE }, files: {}, monthly: { month: records.identities[testIdentity].monthly.month, files: {}, planTotals: {} } };
+      storeInstance.set('figmaQuotaRecords', records);
+      assert.equal(metadataTestHooks.getFigmaPlanCooldownUntil(key), 0, 'with the key, another identity\'s wait does not hold this one');
+      metadataTestHooks.configureFigmaQuotaSecretStore({ readOrCreate: () => null });
+      try {
+        assert.equal(metadataTestHooks.getFigmaTier1Mode(key), 'unknown', 'no open file without the key');
+        // No wait yet: the first scan of this never-read file reads nothing.
+        const withoutWait = JSON.parse(JSON.stringify(records));
+        delete withoutWait.identities[other];
+        storeInstance.set('figmaQuotaRecords', withoutWait);
+        requests.length = 0;
+        await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'initial');
+        assert.ok(apiOnly(requests).includes(`/v1/files/${key}/meta`), 'the first scan checked the version');
+        assert.equal(apiOnly(requests).includes(`/v1/files/${key}`), false, 'no automatic first read without the key');
+        // Another identity's wait now holds this file too.
+        storeInstance.set('figmaQuotaRecords', records);
+        assert.ok(metadataTestHooks.getFigmaPlanCooldownUntil(key) > Date.now(), 'every recorded wait holds every file');
+        requests.length = 0;
+        await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'initial');
+        assert.deepEqual(apiOnly(requests), [], 'nothing is sent during a wait, even without the key');
+      } finally {
+        metadataTestHooks.configureFigmaQuotaSecretStore(new FigmaQuotaSecretStore({
+          safeStorage: globalThis.__crateFakeSafeStorage, userDataPath: path.join(TEST_HOME, 'user-data'),
+        }));
+      }
+      void api;
+    });
+  });
+
+  schedulerTest('D5 / privacy: the stored records hold no Figma user id, email or file key; deleting the app data (store and key) leaves nothing that applies', { timeout: 20000 }, async () => {
+    const { FigmaParser } = require('../parsers/figma');
+    const previousFetchHandler = testFetchHandler;
+    try {
+      resetPolicyState();
+      testFetchHandler = async () => apiResponse(200, { id: '987654321', email: 'synthetic-user@example.invalid', handle: 'Synthetic' });
+      const keyer = metadataTestHooks.getFigmaQuotaKeyer();
+      const verified = await new FigmaParser().verifyTokenCandidate('candidate-token', { identityKey: keyer.identity });
+      assert.equal(verified.identity, keyer.identity('987654321'));
+      metadataTestHooks.adoptFigmaIdentity(verified.identity);
+      metadataTestHooks.handleFigmaApiRequest({ tier: 1, fileKey: 'PRIVATEFILEKEY', status: 200 });
+      metadataTestHooks.handleFigmaApiRequest({ tier: 1, fileKey: 'PRIVATEFILEKEY', status: 429, planTier: 'pro', rateLimitType: 'high', retryAfterMs: 1000 });
+      const persisted = JSON.stringify(storeInstance.get('figmaQuotaRecords'));
+      for (const raw of ['987654321', 'synthetic-user', 'example.invalid', 'PRIVATEFILEKEY', 'candidate-token']) {
+        assert.equal(persisted.includes(raw), false, `no ${raw} in the records`);
+      }
+      assert.ok(persisted.includes(verified.identity) && persisted.includes(fileHash('PRIVATEFILEKEY')), 'only keyed hashes');
+      const oldFileHash = fileHash('PRIVATEFILEKEY');
+      // Full app-data deletion removes the store and the key: nothing applies.
+      storeInstance.delete('figmaQuotaRecords');
+      const { FigmaQuotaSecretStore } = require('../parsers/figma-credential-store');
+      fs.rmSync(path.join(TEST_HOME, 'user-data', 'secrets', 'figma-quota-key.bin'), { force: true });
+      metadataTestHooks.configureFigmaQuotaSecretStore(new FigmaQuotaSecretStore({
+        safeStorage: globalThis.__crateFakeSafeStorage, userDataPath: path.join(TEST_HOME, 'user-data'),
+      }));
+      assert.equal(metadataTestHooks.getFigmaPlanCooldownUntil('PRIVATEFILEKEY'), 0);
+      assert.notEqual(metadataTestHooks.getFigmaQuotaKeyer().identity('987654321'), verified.identity, 'a new key');
+      assert.notEqual(metadataTestHooks.getFigmaQuotaKeyer().file('PRIVATEFILEKEY'), oldFileHash, 'file hashes depend on the key');
+    } finally {
+      testFetchHandler = previousFetchHandler;
+      resetPolicyState();
+    }
+  });
+
+  schedulerTest('C5: a stored token with no known identity is identified with one /me before its first request', { timeout: 20000 }, async () => {
+    let meRequests = 0;
+    await withRealParserProject('PR-7 r3 upgrader', {
+      respond: (endpoint) => {
+        if (endpoint !== '/v1/me') return null;
+        meRequests += 1;
+        return apiResponse(200, { id: 'upgrader-user' });
+      },
+    }, async ({ projectId, activationToken, requests }) => {
+      metadataTestHooks.adoptFigmaIdentity(null);
+      await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
+      assert.equal(meRequests, 1);
+      assert.equal(apiOnly(requests)[0], '/v1/me', 'before the first Figma request');
+      const expected = metadataTestHooks.getFigmaQuotaKeyer().identity('upgrader-user');
+      assert.equal(metadataTestHooks.getFigmaRateLimitPolicy().identity, expected);
+      await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
+      assert.equal(meRequests, 1, 'once');
+    });
+  });
+
+  schedulerTest('Y5: the connect\'s /me is charged to the adopted identity', { timeout: 20000 }, async () => {
+    const scheduler = metadataTestHooks.getFigmaRequestSchedulerForTest();
+    const previousFetchHandler = testFetchHandler;
+    try {
+      resetPolicyState(scheduler);
+      testFetchHandler = async () => apiResponse(200, { id: 'connect-user' });
+      const result = await callIpcRaw('figma:connect', 'figd_synthetic-connect-token');
+      assert.equal(result.success, true);
+      const adopted = metadataTestHooks.getFigmaQuotaKeyer().identity('connect-user');
+      assert.equal(metadataTestHooks.getFigmaRateLimitPolicy().identity, adopted);
+      assert.ok(getFigmaRatesPerMinute(null, null)[3] - scheduler.available(3, null) > 0.9, 'its tier 3 budget paid for /me');
+      await callIpcRaw('figma:disconnect');
+    } finally {
+      testFetchHandler = previousFetchHandler;
+      resetPolicyState(scheduler);
+    }
+  });
+
+  schedulerTest('B-R4 / D2 / C6: a dropped document stream is retried only for an open file; otherwise one request and "use Scan Now"', { timeout: 30000 }, async () => {
+    for (const open of [false, true]) {
+      let documentRequests = 0;
+      await withRealParserProject(`PR-7 r3 dropped ${open}`, {
+        respond: (endpoint, { key }) => {
+          if (endpoint !== `/v1/files/${key}`) return null;
+          documentRequests += 1;
+          throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+        },
+      }, async ({ projectId, activationToken, key }) => {
+        if (open) learnPolicy({ seat: 'high', plans: { [key]: 'pro' } });
+        else learnPolicy({ plans: { [key]: 'starter' }, files: { [key]: FIGMA_RATE_LIMITS.monthlyTier1.starter } });
+        await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
+        assert.equal(documentRequests, open ? 2 : 1, open ? 'an open file is retried once' : 'one read pass, no retry');
+        if (!open) {
+          assert.match(trackedRow(projectId).warning || '', /Use Scan Now in Settings to try again\./);
+          assert.doesNotMatch(trackedRow(projectId).warning || '', /try again on the next scan/);
+        }
+      });
+    }
+  });
+
+  schedulerTest('Y4 / Y12: a first scan of a file this identity already read sends no tier 1; a first scan respects a wait that starts during it', { timeout: 30000 }, async () => {
+    await withRealParserProject('PR-7 r3 first scan read before', {}, async ({ projectId, activationToken, key, requests }) => {
+      metadataTestHooks.updateFigmaRequestState({ noMetaAt: Date.now() });
+      learnPolicy({ readFiles: [key] });
+      await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'initial');
+      assert.deepEqual(apiOnly(requests), [], 'no depth=1 and no read (Y4, C8)');
+    });
+    let armed = false;
+    await withRealParserProject('PR-7 r3 first scan wait', {
+      respond: (endpoint, { key }) => {
+        if (armed && endpoint === `/v1/files/${key}/meta`) learnPolicy({ cooldowns: { unknown: Date.now() + 10 * MINUTE } });
+        return null;
+      },
+    }, async ({ projectId, activationToken, key, requests }) => {
+      armed = true;
+      await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'initial');
+      assert.deepEqual(apiOnly(requests), [`/v1/files/${key}/meta`], 'the first read is not sent (Y12)');
+    });
   });
 
   schedulerTest('M3: a wait end is "in about N min/hours" or "after <date>", on any day of the month', () => {

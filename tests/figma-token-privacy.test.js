@@ -298,12 +298,22 @@ test('verifyTokenCandidate validates before storage and returns only privacy-saf
     const FigmaParser = loadFigmaParser({ fetchImpl });
     const parser = new FigmaParser();
 
-    // PR-7 P4: besides validity, only a one-way digest of the Figma user id
-    // (whose rate limits these are) comes back; never the id or the email.
-    const verified = await parser.verifyTokenCandidate(candidateToken);
+    // PR-7 P4 and fix round 3: besides validity, only the caller's keyed
+    // digest of the Figma user id (whose rate limits these are) comes back;
+    // never the id or the email.  Without a keyer, no identity at all.
+    const keyed = [];
+    const identityKey = (userId) => {
+      keyed.push(userId);
+      return 'abcdef0123456789';
+    };
+    const verified = await parser.verifyTokenCandidate(candidateToken, { identityKey });
     assert.deepEqual(Object.keys(verified).sort(), ['identity', 'valid']);
     assert.equal(verified.valid, true);
-    assert.match(verified.identity, /^[0-9a-f]{16}$/);
+    assert.equal(verified.identity, 'abcdef0123456789');
+    assert.deepEqual(keyed, ['user-id'], 'the keyer gets the id; the result does not');
+    assert.deepEqual(await parser.verifyTokenCandidate(candidateToken), { valid: true });
+    const unsafe = await parser.verifyTokenCandidate(candidateToken, { identityKey: () => 'user-id' });
+    assert.deepEqual(unsafe, { valid: true }, 'a keyer result that is not a 16-hex digest is dropped');
     assert.equal(JSON.stringify(verified).includes('user-id'), false);
     assert.equal(JSON.stringify(verified).includes('private@example.test'), false);
 
