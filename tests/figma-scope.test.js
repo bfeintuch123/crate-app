@@ -519,7 +519,8 @@ test('metadata rate limiting skips the depth fallback request', async () => {
 
 test('image-map rate limiting skips rendered-image fallback requests', async () => {
   const { parser, requests } = createRequestRecordingParser((endpoint) => {
-    if (endpoint === `/v1/files/${FILE_KEY}`) {
+    // PR-3b-3: a node link reads the node's page (?ids=), then the page.
+    if (endpoint === `/v1/files/${FILE_KEY}` || endpoint.startsWith(`/v1/files/${FILE_KEY}?ids=`)) {
       return figmaApiResponse(200, { document: DOCUMENT_FIXTURE });
     }
     if (endpoint === `/v1/files/${FILE_KEY}/images`) {
@@ -540,7 +541,11 @@ test('image-map rate limiting skips rendered-image fallback requests', async () 
     requestedNodeId: '2:1'
   }, apiBudget);
 
-  assert.deepEqual(requests, [`/v1/files/${FILE_KEY}`, `/v1/files/${FILE_KEY}/images`]);
+  assert.deepEqual(requests, [
+    `/v1/files/${FILE_KEY}?ids=2%3A1`,
+    `/v1/files/${FILE_KEY}?ids=1%3A1`,
+    `/v1/files/${FILE_KEY}/images`,
+  ]);
   assert.equal(result.assets.length, 0);
   assert.equal(result.scope.assetFetchStatus, 'failed');
   assert.equal(result.scope.retryAfterMs, 180_000);
@@ -620,7 +625,7 @@ test('multi-candidate scan stops after the first rate limit and discards partial
         file: { name: `Tracked ${metadataMatch[1]}`, version: '1', last_touched_at: new Date().toISOString() },
       });
     }
-    if (endpoint === '/v1/files/SUCCESS_FIRST') {
+    if (endpoint === '/v1/files/SUCCESS_FIRST?ids=1%3A1') {
       return figmaApiResponse(200, { document: DOCUMENT_FIXTURE });
     }
     if (endpoint === '/v1/files/SUCCESS_FIRST/images') {
@@ -630,7 +635,7 @@ test('multi-candidate scan stops after the first rate limit and discards partial
         },
       });
     }
-    if (endpoint === '/v1/files/RATE_SECOND') {
+    if (endpoint === '/v1/files/RATE_SECOND?ids=1%3A1') {
       return figmaApiResponse(429, {}, { 'retry-after': '240' });
     }
     throw new Error(`Unexpected endpoint: ${endpoint}`);
@@ -646,10 +651,10 @@ test('multi-candidate scan stops after the first rate limit and discards partial
     }))
   });
 
-  const rateLimitRequestIndex = requests.indexOf('/v1/files/RATE_SECOND');
+  const rateLimitRequestIndex = requests.indexOf('/v1/files/RATE_SECOND?ids=1%3A1');
   assert.ok(rateLimitRequestIndex >= 0);
   assert.deepEqual(requests.slice(rateLimitRequestIndex + 1), []);
-  assert.equal(requests.includes('/v1/files/MUST_NOT_RUN'), false);
+  assert.equal(requests.some(endpoint => endpoint.startsWith('/v1/files/MUST_NOT_RUN?') || endpoint === '/v1/files/MUST_NOT_RUN'), false);
   assert.equal(result.rateLimited, true);
   assert.equal(result.retryAfterMs, 240_000);
   assert.equal(result.assets.length, 0);

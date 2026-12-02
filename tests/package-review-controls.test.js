@@ -909,3 +909,16 @@ test('confirmPackage never closes its review: not on hide, a picker cancel, or p
   assert.equal(JSON.stringify(packageCalls), JSON.stringify([[project.id, '/synthetic/selected-output', review.token]]));
   assert.equal(closed.length, 0);
 });
+
+// ---------- PR-3b-3: the "still reading" copy ----------
+
+test('a Figma read still running gives its own recovery message, with progress', () => {
+  const { renderer } = setup();
+  assert.equal(renderer.getPackageReviewRecoveryMessage('figma_still_reading', { figmaReadMegabytes: 45 }),
+    'Crate is still reading this Figma file (45 MB read so far). No package was written. Try again in a moment.');
+  for (const diagnostics of [{ figmaReadMegabytes: 0 }, {}, null]) {
+    assert.equal(renderer.getPackageReviewRecoveryMessage('figma_still_reading', diagnostics),
+      'Crate is still reading this Figma file (just started). No package was written. Try again in a moment.');
+  }
+  assert.notEqual(renderer.getPackageReviewRecoveryMessage('package_scan_in_flight', null), renderer.getPackageReviewRecoveryMessage('figma_still_reading', null));
+});
