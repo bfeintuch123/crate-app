@@ -3325,7 +3325,7 @@ test('live scan stops real Figma API requests after an image-map rate limit', as
   useRealFigmaAutoTrackScan = true;
   fetchHandler = async (rawUrl) => {
     const url = new URL(rawUrl);
-    const endpoint = `${url.pathname}${url.search}`;
+    const endpoint = figmaTestEndpoint(url);
     apiRequests.push(endpoint);
     if (endpoint === '/v1/files/FIG22/meta') {
       return figmaApiResponse(200, { file: { name: 'Brand Cloud', version: '7', last_touched_at: new Date().toISOString() } });
@@ -4243,7 +4243,7 @@ test('pre-package scan stops real Figma API requests after a metadata rate limit
   useRealFigmaAutoTrackScan = true;
   fetchHandler = async (rawUrl) => {
     const url = new URL(rawUrl);
-    const endpoint = `${url.pathname}${url.search}`;
+    const endpoint = figmaTestEndpoint(url);
     apiRequests.push(endpoint);
     if (endpoint === '/v1/files/FIG22/meta') {
       return figmaApiResponse(429, {}, { 'retry-after': '75' });
@@ -5227,7 +5227,7 @@ test('an unchanged, completely read Figma file is polled with /meta only: no Tie
   useRealFigmaAutoTrackScan = true;
   fetchHandler = async (rawUrl) => {
     const url = new URL(rawUrl);
-    const endpoint = `${url.pathname}${url.search}`;
+    const endpoint = figmaTestEndpoint(url);
     apiRequests.push(endpoint);
     if (endpoint === '/v1/files/FIG22/meta') {
       return figmaApiResponse(200, { file: { name: 'Brand Cloud', version: '7', last_touched_at: lastTouchedAt } });
@@ -5280,7 +5280,7 @@ test('replacing the Figma link purges stored scan state so the new link is read'
   useRealFigmaAutoTrackScan = true;
   fetchHandler = async (rawUrl) => {
     const url = new URL(rawUrl);
-    const endpoint = `${url.pathname}${url.search}`;
+    const endpoint = figmaTestEndpoint(url);
     apiRequests.push(endpoint);
     if (endpoint === '/v1/files/FIG22/meta') {
       return figmaApiResponse(200, { file: { name: 'Brand Cloud', version: '7', last_touched_at: '2026-12-01T10:00:00Z' } });
@@ -5368,10 +5368,18 @@ const EMPTY_PAGE_DOCUMENT = {
   document: { id: '0:0', type: 'DOCUMENT', children: [{ id: '1:1', type: 'CANVAS', name: 'Page One', children: [] }] },
 };
 
+// PR-3b-3: a Current Page scan reads only the tracked page (?ids=<page>).
+// The tests here are about other rules; they count the read of page 1:1 as
+// the document read.  tests/figma-page-reads.test.js covers the page reads.
+function figmaTestEndpoint(url) {
+  const endpoint = `${url.pathname}${url.search}`;
+  return endpoint === '/v1/files/FIG22?ids=1%3A1' ? '/v1/files/FIG22' : endpoint;
+}
+
 function recordingFetch(apiRequests, handler) {
   return async (rawUrl) => {
     const url = new URL(rawUrl);
-    const endpoint = `${url.pathname}${url.search}`;
+    const endpoint = figmaTestEndpoint(url);
     apiRequests.push(endpoint);
     return handler(endpoint);
   };
@@ -5671,7 +5679,7 @@ function abortableFigmaFetch(apiRequests, aborted, { holdDocument = () => null }
     if (url.hostname === 'cdn.figma.test') {
       return { ok: true, status: 200, buffer: async () => Buffer.from('lane asset bytes'), json: async () => ({}) };
     }
-    const endpoint = `${url.pathname}${url.search}`;
+    const endpoint = figmaTestEndpoint(url);
     apiRequests.push(endpoint);
     if (endpoint === '/v1/files/FIG22/meta') {
       return figmaApiResponse(200, { file: { name: 'Brand Cloud', version: '7', last_touched_at: '2026-12-01T10:00:00Z' } });
@@ -5886,7 +5894,7 @@ function lowSeatFigmaFetch(apiRequests, state) {
     if (url.hostname === 'cdn.figma.test') {
       return { ok: true, status: 200, buffer: async () => Buffer.from(`bytes ${url.pathname}`), json: async () => ({}) };
     }
-    const endpoint = `${url.pathname}${url.search}`;
+    const endpoint = figmaTestEndpoint(url);
     apiRequests.push(endpoint);
     if (endpoint === '/v1/files/FIG22/meta') {
       if (state.metaGate) {
@@ -5979,6 +5987,123 @@ test('a timer result decided before a package scan\'s own pass does not land aft
     releaseImages();
     fakeStoreInstance.delete('figmaRequestState');
   }
+});
+
+// ---------- PR-3b-3: pre-package reuse (D3) and page labels (PR-3.11) ----------
+
+test('a package scan reuses a completed read of the same version: no document read, only the image map (D3)', async () => {
+  const project = await createConnectedFigmaProject('Figma Reuse');
+  await waitForFigmaPollTimer();
+  const apiRequests = [];
+  const state = { version: '7', images: ['img-a'], metaGate: null, imagesGate: null };
+  useRealFigmaAutoTrackScan = true;
+  fetchHandler = lowSeatFigmaFetch(apiRequests, state);
+  assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+  await waitForProject(project.id, item => figmaAutoCount(item) === 1, 'the first read imports its asset');
+
+  apiRequests.length = 0;
+  const reused = await callIpc('projects:pre-package-scan', project.id);
+  assert.equal(reused.error, undefined);
+  assert.deepEqual(apiRequests, ['/v1/files/FIG22/meta', '/v1/files/FIG22/images'],
+    'the live version check, then the image map: the document is not read again');
+
+  // After an edit the version differs: the package scan reads the file.
+  state.version = '8';
+  state.images = ['img-a', 'img-b'];
+  apiRequests.length = 0;
+  const reread = await callIpc('projects:pre-package-scan', project.id);
+  assert.equal(reread.error, undefined);
+  assert.equal(apiRequests.includes('/v1/files/FIG22'), true, 'a package right after an edit never reuses the earlier read');
+  assert.equal(figmaAutoCount(await projectById(project.id)), 2);
+
+  // A failed live version check fails closed: no reuse, no package.
+  fetchHandler = recordingFetch(apiRequests, async (endpoint) => {
+    if (endpoint === '/v1/files/FIG22/meta') return figmaApiResponse(500, {});
+    if (endpoint === '/v1/files/FIG22?depth=1') return figmaApiResponse(500, {});
+    throw new Error(`Unexpected Figma API request: ${endpoint}`);
+  });
+  const failed = await callIpc('projects:pre-package-scan', project.id);
+  assert.equal(typeof failed.error, 'string');
+});
+
+test('after Entire File → Current Page, and page A → page B, only the new page\'s assets are packaged (PR-3.11)', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'crate-figma-relabel-'));
+  try {
+    storedFigmaToken = 'test-token';
+    const project = await callIpc('projects:create', 'Figma Relabel', 'branding', 'entire-file',
+      'https://www.figma.com/file/FIG22/Brand-Cloud?page-id=1%3A1');
+    await new Promise(resolve => originalSetTimeout(resolve, 20));
+    setFigmaDownloadResponse('relabel bytes');
+    const asset = (name, pageId, pageName) => ({ ...laneAsset(name), name: `Asset ${name}`, figmaPageId: pageId, figmaPageName: pageName });
+    // An Entire File scan imports A (on page 1:1) and B (on page 1:2) with no page.
+    nextFigmaScanResult = figmaScanResult([asset('page-a', null, null), asset('page-b', null, null)], [{
+      ...LANE_SCOPE_ENTRY, scopeMode: 'entire-file', lockStatus: 'entire-file', lockedPageId: null, lockedPageName: null,
+    }]);
+    assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+    await callIpc('projects:set-existing-assets-decision', project.id, 'include');
+    assert.equal(figmaAutoCount(await projectById(project.id)), 2);
+
+    // Switch to Current Page (page 1:1).  The scan finds A again, on page 1:1.
+    nextFigmaScanResult = figmaScanResult([asset('page-a', '1:1', 'Page One')], [LANE_SCOPE_ENTRY]);
+    assert.equal((await callIpc('projects:set-figma-link', project.id, { action: 'preserve', scopeMode: 'current-page' })).success, true);
+    assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+    let fresh = await projectById(project.id);
+    const rowA = fresh.files.find(file => /page-a/.test(file.figmaAssetIdentity || '') || /page[-_]a/i.test(file.name));
+    const rowB = fresh.files.find(file => /page-b/.test(file.figmaAssetIdentity || '') || /page[-_]b/i.test(file.name));
+    assert.equal(rowA.figmaPageId, '1:1', 'A moves onto the locked page');
+    assert.equal(rowA.figmaScopeMode, 'current-page');
+    assert.equal(rowB.figmaPageId, null, 'B, not in this page\'s result, keeps its label');
+    let result = await callIpc('projects:package', project.id, path.join(tmpRoot, 'out-a'));
+    assert.equal(result.success, true);
+    assert.equal(result.copiedCount, 1, 'only page A\'s asset is packaged');
+    assert.equal(fs.readdirSync(path.join(packageFolder(path.join(tmpRoot, 'out-a'), 'Figma Relabel'), 'PNG')).some(name => /page[-_]a/i.test(name)), true);
+
+    // Page A → page B: the scan of page 1:2 finds B; A keeps page 1:1.
+    await callIpc('projects:start-watching', project.id);
+    nextFigmaScanResult = figmaScanResult([asset('page-b', '1:2', 'Page Two')], [{ ...LANE_SCOPE_ENTRY, lockedPageId: '1:2', lockedPageName: 'Page Two' }]);
+    assert.equal((await callIpc('projects:set-figma-link', project.id, {
+      action: 'replace', url: 'https://www.figma.com/file/FIG22/Brand-Cloud?page-id=1%3A2', scopeMode: 'current-page',
+    })).success, true);
+    assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+    fresh = await projectById(project.id);
+    assert.equal(fresh.files.find(file => file === fresh.files.find(row => /page[-_]b/i.test(row.name))).figmaPageId, '1:2');
+    result = await callIpc('projects:package', project.id, path.join(tmpRoot, 'out-b'));
+    assert.equal(result.success, true);
+    assert.equal(result.copiedCount, 1, 'only page B\'s asset is packaged');
+    assert.equal(fs.readdirSync(path.join(packageFolder(path.join(tmpRoot, 'out-b'), 'Figma Relabel'), 'PNG')).some(name => /page[-_]b/i.test(name)), true);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('a package scan relabels the rows it finds on its page, inside its own scan (PR-3.11)', async () => {
+  storedFigmaToken = 'test-token';
+  const project = await callIpc('projects:create', 'Figma Relabel Prescan', 'branding', 'entire-file',
+    'https://www.figma.com/file/FIG22/Brand-Cloud?page-id=1%3A1');
+  await new Promise(resolve => originalSetTimeout(resolve, 20));
+  setFigmaDownloadResponse('relabel bytes');
+  const asset = (name, pageId, pageName) => ({ ...laneAsset(name), name: `Asset ${name}`, figmaPageId: pageId, figmaPageName: pageName });
+  nextFigmaScanResult = figmaScanResult([asset('page-a', null, null), asset('page-b', null, null)], [{
+    ...LANE_SCOPE_ENTRY, scopeMode: 'entire-file', lockStatus: 'entire-file', lockedPageId: null, lockedPageName: null,
+  }]);
+  assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+  await callIpc('projects:set-existing-assets-decision', project.id, 'include');
+  // The link change's own rescan finds nothing, so only the package scan can relabel.
+  nextFigmaScanResult = figmaScanResult([], [LANE_SCOPE_ENTRY]);
+  const scansBefore = figmaScanInvocationCount;
+  assert.equal((await callIpc('projects:set-figma-link', project.id, { action: 'preserve', scopeMode: 'current-page' })).success, true);
+  await waitForCondition(() => figmaScanInvocationCount > scansBefore, 'the link change rescans', 3000);
+  await new Promise(resolve => originalSetTimeout(resolve, 100));
+  assert.equal((await projectById(project.id)).files.find(file => /page[-_]a/i.test(file.name)).figmaPageId, null);
+  nextFigmaScanResult = figmaScanResult([asset('page-a', '1:1', 'Page One')], [LANE_SCOPE_ENTRY]);
+  const preScan = await callIpc('projects:pre-package-scan', project.id);
+  assert.equal(preScan.error, undefined);
+  const fresh = await projectById(project.id);
+  const rowA = fresh.files.find(file => /page[-_]a/i.test(file.name));
+  const rowB = fresh.files.find(file => /page[-_]b/i.test(file.name));
+  assert.equal(rowA.figmaPageId, '1:1');
+  assert.equal(rowA.figmaScopeMode, 'current-page');
+  assert.equal(rowB.figmaPageId, null);
 });
 
 // ---------- PR-5 "Faster linking and loading feedback" ----------

@@ -50,6 +50,12 @@ const ROLE = Object.freeze({
   PROP: 9,
   PROP_DEF_MAP: 10,
   PROP_DEF: 11,
+  // PR-3b-3: the file's components map (for remote ids) and the /nodes
+  // envelope (id -> { document, components } | null).
+  COMPONENT_MAP: 12,
+  COMPONENT: 13,
+  NODE_ENTRY_MAP: 14,
+  NODE_ENTRY: 15,
 });
 
 const ROOT_KEYS = new Map([
@@ -57,6 +63,8 @@ const ROOT_KEYS = new Map([
   ['name', ROLE.SCALAR],
   ['version', ROLE.SCALAR],
   ['lastModified', ROLE.SCALAR],
+  ['components', ROLE.COMPONENT_MAP],
+  ['nodes', ROLE.NODE_ENTRY_MAP],
 ]);
 const NODE_KEYS = new Map([
   ['id', ROLE.SCALAR],
@@ -72,6 +80,16 @@ const NODE_KEYS = new Map([
 const PAINT_KEYS = new Map([['type', ROLE.SCALAR], ['imageRef', ROLE.SCALAR]]);
 const PROP_KEYS = new Map([['value', ROLE.SCALAR], ['defaultValue', ROLE.SCALAR]]);
 const PROP_DEF_KEYS = new Map([['defaultValue', ROLE.SCALAR]]);
+const COMPONENT_KEYS = new Map([['remote', ROLE.SCALAR]]);
+const NODE_ENTRY_KEYS = new Map([['document', ROLE.NODE], ['components', ROLE.COMPONENT_MAP]]);
+// Maps keyed by document data (ids or property names), and the role of
+// their values.
+const MAP_VALUE_ROLES = new Map([
+  [ROLE.PROP_MAP, ROLE.PROP],
+  [ROLE.PROP_DEF_MAP, ROLE.PROP_DEF],
+  [ROLE.COMPONENT_MAP, ROLE.COMPONENT],
+  [ROLE.NODE_ENTRY_MAP, ROLE.NODE_ENTRY],
+]);
 
 function keysForObjectRole(role) {
   switch (role) {
@@ -80,6 +98,8 @@ function keysForObjectRole(role) {
     case ROLE.PAINT: return PAINT_KEYS;
     case ROLE.PROP: return PROP_KEYS;
     case ROLE.PROP_DEF: return PROP_DEF_KEYS;
+    case ROLE.COMPONENT: return COMPONENT_KEYS;
+    case ROLE.NODE_ENTRY: return NODE_ENTRY_KEYS;
     default: return null;
   }
 }
@@ -204,7 +224,7 @@ function createFigmaDocumentTokenizer(limits = FIGMA_READER_LIMITS, { locateNode
       if (keep && frame.target && frame.pendingKey !== null) {
         // Names inside the two property maps are document data the slim copy
         // keeps, so they count like kept strings.
-        if (frame.role === ROLE.PROP_MAP || frame.role === ROLE.PROP_DEF_MAP) {
+        if (MAP_VALUE_ROLES.has(frame.role)) {
           chargeKeptString(Buffer.byteLength(frame.pendingKey));
         }
         // An own data property, as JSON.parse creates, even for "__proto__".
@@ -247,14 +267,15 @@ function createFigmaDocumentTokenizer(limits = FIGMA_READER_LIMITS, { locateNode
     let target = null;
     let frameRole = ROLE.SKIP;
     if (kind === 'object') {
-      if (role === ROLE.ROOT || role === ROLE.NODE || role === ROLE.PAINT || role === ROLE.PROP || role === ROLE.PROP_DEF) {
+      if (role === ROLE.ROOT || role === ROLE.NODE || role === ROLE.PAINT || role === ROLE.PROP || role === ROLE.PROP_DEF ||
+          role === ROLE.COMPONENT || role === ROLE.NODE_ENTRY) {
         target = {};
         frameRole = role;
         if (role === ROLE.NODE) {
           nodeCount += 1;
           if (nodeCount > limits.maxNodes) throw new FigmaReaderError('too-large');
         }
-      } else if (role === ROLE.PROP_MAP || role === ROLE.PROP_DEF_MAP) {
+      } else if (MAP_VALUE_ROLES.has(role)) {
         target = {};
         frameRole = role;
       } else if (role === ROLE.COUNT || role === ROLE.SCALAR || role === ROLE.NODES || role === ROLE.PAINTS) {
@@ -268,7 +289,11 @@ function createFigmaDocumentTokenizer(limits = FIGMA_READER_LIMITS, { locateNode
     } else if (role === ROLE.COUNT) {
       target = [];
       frameRole = ROLE.COUNT;
+    } else if (role === ROLE.COMPONENT_MAP || role === ROLE.COMPONENT) {
+      // The components map only names remote ids; an odd shape there is
+      // skipped, never kept.
     } else if (
+      role === ROLE.NODE_ENTRY_MAP || role === ROLE.NODE_ENTRY ||
       role === ROLE.NODE || role === ROLE.ROOT || role === ROLE.SCALAR ||
       role === ROLE.PROP_MAP || role === ROLE.PROP_DEF_MAP || role === ROLE.PROP || role === ROLE.PROP_DEF
     ) {
@@ -402,10 +427,8 @@ function createFigmaDocumentTokenizer(limits = FIGMA_READER_LIMITS, { locateNode
         const keys = keysForObjectRole(frame.role);
         if (keys) {
           frame.pendingRole = keys.get(text) || ROLE.SKIP;
-        } else if (frame.role === ROLE.PROP_MAP) {
-          frame.pendingRole = ROLE.PROP;
-        } else if (frame.role === ROLE.PROP_DEF_MAP) {
-          frame.pendingRole = ROLE.PROP_DEF;
+        } else if (MAP_VALUE_ROLES.has(frame.role)) {
+          frame.pendingRole = MAP_VALUE_ROLES.get(frame.role);
         } else {
           frame.pendingRole = ROLE.SKIP;
         }
@@ -606,14 +629,22 @@ function summarizeFigmaDocument(slimRoot, scopeEntry = null, limits = FIGMA_READ
     }
   }
   const findInSubtree = FigmaParser.prototype._findNodeById;
+  // Ids a Current Page walk looked up in the whole response and did not find
+  // (PR-3b-3): on a page-scoped read they are candidates for /nodes lookups.
+  let missingNodeIds = null;
   if (scopeEntry && scopeEntry.scopeMode === 'current-page') {
     walker._findNodeById = function findNodeByIndex(root, targetId) {
-      if (root === document) return (targetId && index.get(targetId)) || null;
+      if (root === document) {
+        const found = (targetId && index.get(targetId)) || null;
+        if (!found && missingNodeIds && targetId) missingNodeIds.add(targetId);
+        return found;
+      }
       return findInSubtree.call(this, root, targetId);
     };
   }
   const scope = walker._resolveScopeRoot(document, scopeEntry);
   const scopedRoot = scope.rootNode || document;
+  const requestedNodeId = scopeEntry && typeof scopeEntry.requestedNodeId === 'string' ? scopeEntry.requestedNodeId : null;
   const summary = {
     scope: {
       scopeMode: scope.scopeMode,
@@ -628,13 +659,25 @@ function summarizeFigmaDocument(slimRoot, scopeEntry = null, limits = FIGMA_READ
     refNames: {},
     imageNodeIds: [],
     nodeNames: {},
+    missingNodeIds: [],
+    remoteIds: collectRemoteComponentIds(slimRoot.components),
+    // For a node link: whether the requested node is itself the page, and
+    // whether it lies on the resolved page.
+    requestedNodeIsPage: !!(requestedNodeId && index.has(requestedNodeId) && index.get(requestedNodeId).type === 'CANVAS'),
+    nodeOnPage: null,
   };
+  if (scope.scopeMode === 'current-page' && scope.lockStatus === 'locked' && requestedNodeId && scopeEntry.confirmNode === true) {
+    summary.nodeOnPage = !!findInSubtree.call(walker, scopedRoot, requestedNodeId);
+  }
   if (scope.scopeMode === 'current-page' && scope.lockStatus !== 'locked') return summary;
 
   const imageRefs = new Set();
   const refNames = {};
   if (scope.scopeMode === 'current-page') {
+    missingNodeIds = new Set();
     walker._findScopedImageFillRefs(scopedRoot, document, imageRefs, refNames);
+    summary.missingNodeIds = Array.from(missingNodeIds);
+    missingNodeIds = null;
   } else {
     walker._findImageFillRefs(scopedRoot, imageRefs, refNames);
   }
@@ -650,6 +693,88 @@ function summarizeFigmaDocument(slimRoot, scopeEntry = null, limits = FIGMA_READ
   return summary;
 }
 
+function collectRemoteComponentIds(components) {
+  if (!components || typeof components !== 'object' || Array.isArray(components)) return [];
+  const remote = [];
+  for (const [id, component] of Object.entries(components)) {
+    if (component && typeof component === 'object' && component.remote === true) remote.push(id);
+  }
+  return remote;
+}
+
+// The summary of a /files/{key}/nodes response (PR-3b-3 component lookups):
+// which requested ids Figma answered, and the image fills reachable from the
+// answered nodes, following references that resolve inside the response.
+// References that do not resolve here are reported as missing.
+function summarizeFigmaNodesEnvelope(slimRoot, lookupIds, limits = FIGMA_READER_LIMITS) {
+  const { FigmaParser } = require('./figma');
+  const walker = Object.create(FigmaParser.prototype);
+  const nodes = slimRoot && slimRoot.nodes && typeof slimRoot.nodes === 'object' && !Array.isArray(slimRoot.nodes)
+    ? slimRoot.nodes
+    : null;
+  if (!nodes) throw new FigmaReaderError('invalid-shape');
+  const ids = Array.isArray(lookupIds) ? lookupIds.filter(id => typeof id === 'string') : [];
+  const foundIds = [];
+  const absentIds = [];
+  const remoteIds = new Set();
+  const index = new Map();
+  const roots = [];
+  for (const id of ids) {
+    const entry = Object.prototype.hasOwnProperty.call(nodes, id) ? nodes[id] : null;
+    if (!entry || typeof entry !== 'object' || !entry.document || typeof entry.document !== 'object') {
+      absentIds.push(id);
+      continue;
+    }
+    foundIds.push(id);
+    roots.push(entry.document);
+    for (const remoteId of collectRemoteComponentIds(entry.components)) remoteIds.add(remoteId);
+    const stack = [entry.document];
+    while (stack.length > 0) {
+      const node = stack.pop();
+      if (!node || typeof node !== 'object') continue;
+      if (node.id !== undefined && !index.has(node.id)) index.set(node.id, node);
+      if (Array.isArray(node.children)) {
+        for (let i = node.children.length - 1; i >= 0; i--) stack.push(node.children[i]);
+      }
+    }
+  }
+  const imageRefs = new Set();
+  const refNames = {};
+  const missingNodeIds = new Set();
+  const visited = new Set(foundIds);
+  const pending = [];
+  for (const root of roots) {
+    walker._findImageFillRefs(root, imageRefs, refNames);
+    const referenced = new Set();
+    walker._findReferencedNodeIds(root, referenced);
+    pending.push(...referenced);
+  }
+  while (pending.length > 0) {
+    const id = pending.shift();
+    if (visited.has(id)) continue;
+    visited.add(id);
+    const node = index.get(id);
+    if (!node) {
+      missingNodeIds.add(id);
+      continue;
+    }
+    walker._findImageFillRefs(node, imageRefs, refNames);
+    const referenced = new Set();
+    walker._findReferencedNodeIds(node, referenced);
+    pending.push(...referenced);
+  }
+  if (imageRefs.size > limits.maxImageRefs) throw new FigmaReaderError('too-large');
+  return {
+    envelope: 'nodes',
+    foundIds,
+    absentIds,
+    remoteIds: Array.from(remoteIds),
+    imageRefs: Array.from(imageRefs),
+    refNames,
+    missingNodeIds: Array.from(missingNodeIds),
+  };
+}
+
 // In-process reader: write(chunk) synchronously, end() returns the summary.
 function createFigmaDocumentReader({ scopeEntry = null, limits = FIGMA_READER_LIMITS, locateNodeId = null } = {}) {
   const tokenizer = createFigmaDocumentTokenizer(limits, { locateNodeId });
@@ -658,6 +783,9 @@ function createFigmaDocumentReader({ scopeEntry = null, limits = FIGMA_READER_LI
     get located() { return tokenizer.located; },
     end() {
       const { document } = tokenizer.end();
+      if (scopeEntry && scopeEntry.envelope === 'nodes') {
+        return summarizeFigmaNodesEnvelope(document, scopeEntry.lookupIds, limits);
+      }
       return summarizeFigmaDocument(document, scopeEntry, limits);
     },
   };
@@ -759,4 +887,5 @@ module.exports = {
   createFigmaDocumentTokenizer,
   startFigmaStreamWorkerProcess,
   summarizeFigmaDocument,
+  summarizeFigmaNodesEnvelope,
 };
