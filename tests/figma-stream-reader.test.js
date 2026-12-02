@@ -347,7 +347,8 @@ test('a document over 128 MB is read in both scopes through a reader process, wi
   for (const scopeEntry of [null, { scopeMode: 'current-page', requestedPageId: '1:1' }]) {
     let streamedBytes = 0;
     const { parser, requests } = loadParserWithFetch((endpoint) => {
-      if (endpoint === '/files/BIG') {
+      // PR-3b-3: Current Page reads its page with ?ids=.
+      if (endpoint === '/files/BIG' || endpoint === '/files/BIG?ids=1%3A1') {
         const body = largeDocumentBody();
         body.on('data', chunk => { streamedBytes += chunk.length; });
         return streamResponse({ body });
@@ -362,7 +363,7 @@ test('a document over 128 MB is read in both scopes through a reader process, wi
     const result = await quietly(() => parser.extractAssetsFromFileKey('BIG', scopeEntry));
     const heapGrowth = process.memoryUsage().heapUsed - heapBefore;
     assert.ok(streamedBytes > 128 * MB, `streamed ${streamedBytes} bytes`);
-    assert.deepEqual(requests, ['/files/BIG', '/files/BIG/images']);
+    assert.deepEqual(requests, [scopeEntry ? '/files/BIG?ids=1%3A1' : '/files/BIG', '/files/BIG/images']);
     assert.equal(result.scope.fileFetchStatus, 'success', JSON.stringify(result.scope));
     assert.equal(result.scope.assetFetchStatus, 'success');
     assert.equal(result.assets.length, scopeEntry ? 50 : 150);

@@ -6382,7 +6382,17 @@ function getFigmaPackageRecoveryMessage(project) {
   }
 }
 
+// PR-3b-3: a package scan whose Figma read did not finish in its wait.  The
+// read goes on in the background, so trying again soon can succeed.
+const FIGMA_STILL_READING_ERROR_CODE = 'figma_still_reading';
+function formatFigmaStillReadingMessage(diagnostics) {
+  const megabytes = getSafePackageReviewDiagnosticInteger(diagnostics && diagnostics.figmaReadMegabytes);
+  const progress = megabytes !== null && megabytes >= 1 ? `${megabytes} MB read so far` : 'just started';
+  return `Crate is still reading this Figma file (${progress}). No package was written. Try again in a moment.`;
+}
+
 function getPackageReviewRecoveryMessage(error, diagnostics = null, project = null) {
+  if (error === FIGMA_STILL_READING_ERROR_CODE) return formatFigmaStillReadingMessage(diagnostics);
   let message = PACKAGE_REVIEW_RECOVERY_MESSAGE;
   if (error === 'package_review_changed') message = PACKAGE_REVIEW_CHANGED_MESSAGE;
   else if (error === 'package_review_unavailable') message = PACKAGE_REVIEW_UNAVAILABLE_MESSAGE;
