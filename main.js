@@ -12173,7 +12173,28 @@ const PACKAGE_REVIEW_DIAGNOSTIC_PHASES = new Set([
   'prepare-package-review',
 ]);
 const FIGMA_PACKAGE_TRANSFER_ERROR = 'Crate could not securely retrieve all Figma assets. No package was written. Try again.';
+// PR-3b-3 (D3): a package scan whose Figma read did not finish in its wait.
+// The renderer shows "Crate is still reading this Figma file (…)".
+const FIGMA_STILL_READING_ERROR = 'figma_still_reading';
 const figmaPackageTransferBlocks = new Map();
+const figmaStillReadingProgress = new Map(); // projectId -> bytes read when the wait ended
+const figmaPrePackageReadOwners = new Map(); // projectId -> the package scan's read owner, while it reads
+
+// A package scan still waiting on a Figma read: the bytes read so far.
+function getFigmaPrePackageReadProgress(projectId) {
+  const owner = figmaPrePackageReadOwners.get(projectId);
+  if (!owner || owner.closed || owner.reads.size === 0) return null;
+  let bytes = 0;
+  for (const entry of owner.reads) bytes += Number.isSafeInteger(entry.bytesRead) ? entry.bytesRead : 0;
+  return bytes;
+}
+
+function figmaStillReadingResult(bytes) {
+  return {
+    error: FIGMA_STILL_READING_ERROR,
+    diagnostics: { figmaReadMegabytes: Math.max(0, Math.floor((Number.isSafeInteger(bytes) ? bytes : 0) / (1024 * 1024))) },
+  };
+}
 const figmaScopeRevisions = new Map();
 const pendingFigmaScopeUpdates = new Map();
 const figmaPollingRestartAfterScopeUpdate = new Set();
@@ -13562,6 +13583,9 @@ function closeFigmaReadOwner(owner) {
 // Closes the owners of one project (or of every project), optionally only
 // those of the given kinds.  Reads no other owner waits on stop.
 function closeFigmaReadOwners(projectId = null, kinds = null) {
+  // A link, scope or connection change, a delete or quit also forgets the
+  // kept summaries (PR-3b-3).
+  if (!Array.isArray(kinds)) forgetFigmaDocumentSummaries(projectId);
   const projectIds = projectId === null ? [...figmaReadOwners.keys()] : [projectId];
   let closed = 0;
   for (const id of projectIds) {
@@ -13577,16 +13601,26 @@ function closeFigmaReadOwners(projectId = null, kinds = null) {
 // Joins the read for this identity, or starts it with run(signal).  The wait
 // ends with the read, with the owner's close, or at deadlineAt (a bounded
 // wait); the read itself has no whole-read deadline.
-async function joinFigmaRead(owner, { primaryKey = null, scopeKey = null, fileKey = null } = {}, run, { deadlineAt = null } = {}) {
+async function joinFigmaRead(owner, {
+  primaryKey = null,
+  scopeKey = null,
+  fileKey = null,
+  changeToken = null,
+} = {}, run, { deadlineAt = null, keepOnTimeout = false, onTimeout = null } = {}) {
   if (!owner || owner.closed) throw figmaReadLaneError('aborted');
-  const key = JSON.stringify([owner.projectId, primaryKey || null, scopeKey || null, fileKey || null]);
+  // The version is part of the key (PR-3b-3): a caller that saw another
+  // version never joins this read.
+  const key = JSON.stringify([owner.projectId, primaryKey || null, scopeKey || null, fileKey || null, changeToken || null]);
   let entry = figmaReadRegistry.get(key);
   if (!entry) {
     const controller = new AbortController();
-    const started = { key, projectId: owner.projectId, controller, owners: new Set(), promise: null };
+    const started = { key, projectId: owner.projectId, controller, owners: new Set(), promise: null, bytesRead: 0 };
     figmaReadRegistry.set(key, started);
+    const onProgress = (bytes) => {
+      if (Number.isSafeInteger(bytes) && bytes > 0) started.bytesRead += bytes;
+    };
     started.promise = Promise.resolve()
-      .then(() => run(controller.signal))
+      .then(() => run(controller.signal, onProgress))
       .finally(() => {
         if (figmaReadRegistry.get(key) === started) figmaReadRegistry.delete(key);
       });
@@ -13600,7 +13634,21 @@ async function joinFigmaRead(owner, { primaryKey = null, scopeKey = null, fileKe
     const waits = [entry.promise, owner.aborted];
     if (Number.isSafeInteger(deadlineAt)) {
       waits.push(new Promise((_, reject) => {
-        timer = setTimeout(() => reject(figmaReadLaneError('timeout')), Math.max(0, deadlineAt - Date.now()));
+        timer = setTimeout(() => {
+          // D3: a package scan that stops waiting leaves the read running
+          // (held by a keeper owner until it ends), so its result is kept
+          // for the next package.
+          if (keepOnTimeout && figmaReadRegistry.get(entry.key) === entry) {
+            const keeper = openFigmaReadOwner(entry.projectId, 'pre-package');
+            entry.owners.add(keeper);
+            keeper.reads.add(entry);
+            entry.promise.then(() => closeFigmaReadOwner(keeper), () => closeFigmaReadOwner(keeper));
+          }
+          const error = figmaReadLaneError('timeout');
+          error.bytesRead = entry.bytesRead;
+          if (typeof onTimeout === 'function') onTimeout(entry.bytesRead);
+          reject(error);
+        }, Math.max(0, deadlineAt - Date.now()));
       }));
     }
     return await Promise.race(waits);
@@ -13610,13 +13658,72 @@ async function joinFigmaRead(owner, { primaryKey = null, scopeKey = null, fileKe
   }
 }
 
-// The parser's readFile hook for one owner.
+// The parser's readFile hook for one owner.  A read that completes its
+// document keeps its summary in memory for D3 reuse; the summary itself is
+// never handed to the scan.
 function createFigmaLaneReadFile(owner, options = {}) {
-  return ({ fileKey, primaryKey, scopeEntry, run }) => joinFigmaRead(owner, {
-    primaryKey: primaryKey || fileKey,
-    scopeKey: getFigmaScopeKey(scopeEntry),
-    fileKey,
-  }, run, options);
+  return ({ fileKey, primaryKey, scopeEntry, changeToken, run }) => {
+    const identity = {
+      primaryKey: primaryKey || fileKey,
+      scopeKey: getFigmaScopeKey(scopeEntry),
+      fileKey,
+      changeToken: figmaChangeTokenKey(changeToken),
+    };
+    const fence = { scopeRevision: getFigmaScopeRevision(owner.projectId), connectionGeneration: figmaConnectionGeneration };
+    const keptRun = (signal, onProgress) => Promise.resolve(run(signal, onProgress)).then((outcome) => {
+      const extractResult = outcome && outcome.extractResult;
+      if (extractResult && extractResult.documentSummary) {
+        rememberFigmaDocumentSummary(owner.projectId, identity, normalizeFigmaChangeTokenForState(changeToken), fence,
+          extractResult.documentSummary);
+        delete extractResult.documentSummary;
+      }
+      return outcome;
+    });
+    return joinFigmaRead(owner, identity, keptRun, options);
+  };
+}
+
+// --- Kept document summaries (PR-3b-3, D3) ---
+// A completed document read of one version, kept in memory for the same
+// project, tracked file, scope, candidate key and Figma connection.  A
+// package scan reuses it only when Figma's live version still equals it.
+const figmaDocumentSummaries = new Map(); // JSON [projectId, primaryKey, scopeKey] -> record
+
+function figmaChangeTokenKey(changeToken) {
+  const token = normalizeFigmaChangeTokenForState(changeToken);
+  return token ? JSON.stringify([token.source, token.version, token.touchedAt]) : null;
+}
+
+function rememberFigmaDocumentSummary(projectId, identity, changeToken, fence, summary) {
+  if (!changeToken || !summary || !summary.scope) return;
+  if (getFigmaScopeRevision(projectId) !== fence.scopeRevision || figmaConnectionGeneration !== fence.connectionGeneration) return;
+  figmaDocumentSummaries.set(JSON.stringify([projectId, identity.primaryKey, identity.scopeKey]), {
+    fileKey: identity.fileKey,
+    changeToken,
+    scopeRevision: fence.scopeRevision,
+    connectionGeneration: fence.connectionGeneration,
+    documentComplete: true,
+    summary,
+  });
+}
+
+function getReusableFigmaDocumentSummary(projectId, { primaryKey, scopeKey, fileKey, changeToken, scopeMode }) {
+  const record = figmaDocumentSummaries.get(JSON.stringify([projectId, primaryKey, scopeKey]));
+  if (!record || record.documentComplete !== true || record.fileKey !== fileKey) return null;
+  if (record.scopeRevision !== getFigmaScopeRevision(projectId) || record.connectionGeneration !== figmaConnectionGeneration) return null;
+  if (!figmaChangeTokensMatch(record.changeToken, changeToken)) return null;
+  if (scopeMode === FIGMA_SCOPE_CURRENT_PAGE && record.summary.scope.lockStatus !== 'locked') return null;
+  return record.summary;
+}
+
+function forgetFigmaDocumentSummaries(projectId = null) {
+  if (projectId === null) {
+    figmaDocumentSummaries.clear();
+    return;
+  }
+  for (const key of [...figmaDocumentSummaries.keys()]) {
+    if (JSON.parse(key)[0] === projectId) figmaDocumentSummaries.delete(key);
+  }
 }
 
 // --- Figma commits (PR-3b-2) ---
@@ -15344,6 +15451,89 @@ function isCompleteFigmaAssetBaselineSnapshot(scanResult, trackedFiles) {
     didFigmaPrePackageScanSucceed(scanResult, trackedFiles);
 }
 
+// The identity a scanned Figma asset is stored and deduplicated by.
+function getFigmaScanAssetIdentity(asset) {
+  const figmaFileKey = typeof asset.figmaFileKey === 'string' && asset.figmaFileKey.trim()
+    ? asset.figmaFileKey.trim()
+    : (typeof asset.fileKey === 'string' && asset.fileKey.trim() ? asset.fileKey.trim() : null);
+  const figmaAssetIdentity = typeof asset.imageRef === 'string' && asset.imageRef.trim()
+    ? asset.imageRef.trim()
+    : (typeof asset.nodeId === 'string' && asset.nodeId.trim()
+      ? asset.nodeId.trim()
+      : (typeof asset.url === 'string' && asset.url.trim() ? asset.url.trim().split('?')[0] : null));
+  const figmaAssetDedupKey = getFigmaAssetDedupKey({
+    figmaFileKey,
+    fileKey: asset.fileKey,
+    figmaAssetIdentity,
+    imageRef: asset.imageRef,
+    nodeId: asset.nodeId,
+    url: asset.url
+  });
+  return { figmaFileKey, figmaAssetIdentity, figmaAssetDedupKey };
+}
+
+// PR-3.11 (PR-3b-3): the page labels a Current Page scan gives every asset
+// it found, including assets already in the project.
+function getFigmaAssetLabels(assets, scopeMode) {
+  if (scopeMode !== FIGMA_SCOPE_CURRENT_PAGE || !Array.isArray(assets)) return [];
+  const labels = [];
+  for (const asset of assets) {
+    if (!asset || typeof asset !== 'object') continue;
+    const { figmaAssetDedupKey } = getFigmaScanAssetIdentity(asset);
+    const figmaPageId = typeof asset.figmaPageId === 'string' && asset.figmaPageId ? asset.figmaPageId : null;
+    if (!figmaAssetDedupKey || !figmaPageId) continue;
+    labels.push({
+      dedupKey: figmaAssetDedupKey,
+      figmaPageId,
+      figmaPageName: typeof asset.figmaPageName === 'string' ? asset.figmaPageName : null,
+      figmaScopeMode: FIGMA_SCOPE_CURRENT_PAGE,
+    });
+  }
+  return labels;
+}
+
+// Moves every figma-auto row of the scan's result onto the scan's page, in
+// one write.  Rows not in the result keep their labels, so package-time
+// scope still leaves them out.  Synchronous.
+function relabelFigmaAutoRows(projectId, labels, isCurrent = () => true) {
+  if (!Array.isArray(labels) || labels.length === 0 || !isCurrent()) return false;
+  const byKey = new Map(labels.map(label => [label.dedupKey, label]));
+  const result = mutateProject(projectId, (project) => {
+    if (!isCurrent()) return null;
+    let changed = false;
+    for (const collection of [project.files, project.pendingFiles]) {
+      if (!Array.isArray(collection)) continue;
+      for (const file of collection) {
+        if (!file || file.source !== 'figma-auto') continue;
+        const label = byKey.get(getFigmaAssetDedupKey(file));
+        if (!label) continue;
+        if (file.figmaPageId !== label.figmaPageId || (file.figmaPageName || null) !== label.figmaPageName ||
+            file.figmaScopeMode !== label.figmaScopeMode) {
+          file.figmaPageId = label.figmaPageId;
+          file.figmaPageName = label.figmaPageName;
+          file.figmaScopeMode = label.figmaScopeMode;
+          changed = true;
+        }
+      }
+    }
+    return { changed };
+  }, { persistIfChanged: true, trustResultChanged: true });
+  const changed = !!(result && result.changed);
+  if (changed) clearFileVisualProjectCache(projectId);
+  return changed;
+}
+
+// The page a Current Page tracked file was last locked to, from its stored
+// scan state (any version): the page a page-scoped read starts with.
+function withFigmaKnownPages(projectId, scanTrackedFiles) {
+  return (Array.isArray(scanTrackedFiles) ? scanTrackedFiles : []).map((entry) => {
+    if (!entry || entry.scopeMode === FIGMA_SCOPE_ENTIRE_FILE) return entry;
+    const primaryKey = typeof entry.primaryKey === 'string' && entry.primaryKey ? entry.primaryKey : entry.key;
+    const row = primaryKey ? readFigmaScanStateRow(projectId, primaryKey, getFigmaScopeKey(entry)) : null;
+    return row && row.lockedPageId ? { ...entry, knownPageId: row.lockedPageId } : entry;
+  });
+}
+
 function createFigmaIngestContext(project) {
   return {
     existingPaths: new Set((project.files || []).map(f => normalizeTrackedFilePath(f.path))),
@@ -15377,22 +15567,7 @@ async function downloadFigmaAssetsForIngest(
 
   for (const asset of assets) {
     if (!isCurrent()) return { items, complete: false, aborted: true };
-    const figmaFileKey = typeof asset.figmaFileKey === 'string' && asset.figmaFileKey.trim()
-      ? asset.figmaFileKey.trim()
-      : (typeof asset.fileKey === 'string' && asset.fileKey.trim() ? asset.fileKey.trim() : null);
-    const figmaAssetIdentity = typeof asset.imageRef === 'string' && asset.imageRef.trim()
-      ? asset.imageRef.trim()
-      : (typeof asset.nodeId === 'string' && asset.nodeId.trim()
-        ? asset.nodeId.trim()
-        : (typeof asset.url === 'string' && asset.url.trim() ? asset.url.trim().split('?')[0] : null));
-    const figmaAssetDedupKey = getFigmaAssetDedupKey({
-      figmaFileKey,
-      fileKey: asset.fileKey,
-      figmaAssetIdentity,
-      imageRef: asset.imageRef,
-      nodeId: asset.nodeId,
-      url: asset.url
-    });
+    const { figmaFileKey, figmaAssetIdentity, figmaAssetDedupKey } = getFigmaScanAssetIdentity(asset);
     if (!figmaFileKey || !figmaAssetIdentity || !figmaAssetDedupKey) {
       complete = false;
       console.log(
@@ -15727,7 +15902,7 @@ async function readFigmaScanOutcome({
     const latestProject = getProjects().find(p => p.id === projectId) || project;
     const figmaSession = getFigmaSessionForRead(latestProject);
     const rawTrackedFiles = (figmaSession && Array.isArray(figmaSession.trackedFiles)) ? figmaSession.trackedFiles : [];
-    const scanTrackedFiles = expandFigmaTrackedFilesForScan(rawTrackedFiles);
+    const scanTrackedFiles = withFigmaKnownPages(projectId, expandFigmaTrackedFilesForScan(rawTrackedFiles));
     const teamIds = (figmaSession && Array.isArray(figmaSession.teamIds)) ? figmaSession.teamIds : [];
     const fileKeys = scanTrackedFiles.map(entry => entry.key);
     const safeTrackedFileSummaries = summarizeTrackedFigmaFilesForLog(rawTrackedFiles);
@@ -15879,6 +16054,7 @@ async function readFigmaScanOutcome({
       kind: 'scan',
       readSequence,
       readKeys: getFigmaReadOrderKeys(scanTrackedFiles),
+      assetLabels: isRateLimited ? [] : getFigmaAssetLabels(scanResult.assets, getProjectFigmaScopeMode(latestProject)),
       authFailed,
       scanStartedAt,
       teamIds,
@@ -16114,6 +16290,10 @@ function commitFigmaScanResult(projectId) {
       completeFigmaAssetBaselineScan(projectId, scanStartedAt, isCurrent, outcome.baselinePendingAt);
     }
     const addedCount = inserted.addedCount;
+    // PR-3.11: rows already in the project that this scan found again move
+    // onto its page, in one write.
+    const relabeled = relabelFigmaAutoRows(projectId, outcome.assetLabels, isCurrent);
+    if (relabeled && addedCount === 0) sendProjectFileStateToRenderer(projectId, outcome.activationToken);
 
     if (addedCount > 0) {
       // Update activity timestamp
@@ -25586,7 +25766,7 @@ end if`;
     const latestProject = getProjects().find(p => p.id === projectId) || project;
     const figmaSession = latestProject.figmaSession || ensuredSession || null;
     const rawTrackedFiles = (figmaSession && Array.isArray(figmaSession.trackedFiles)) ? figmaSession.trackedFiles : [];
-    const scanTrackedFiles = expandFigmaTrackedFilesForScan(rawTrackedFiles);
+    const scanTrackedFiles = withFigmaKnownPages(projectId, expandFigmaTrackedFilesForScan(rawTrackedFiles));
     const teamIds = (figmaSession && Array.isArray(figmaSession.teamIds)) ? figmaSession.teamIds : [];
     const fileKeys = scanTrackedFiles.map(entry => entry.key);
     const trackedCandidateCount = new Set(
@@ -25635,7 +25815,13 @@ end if`;
         // not finish is a failed read, so packaging stays blocked.
         const prePackageReadOwner = openFigmaReadOwner(projectId, 'pre-package');
         const prePackageReadSequence = nextFigmaReadSequence();
+        // D3 (PR-3b-3): after the live version check, a completed read of
+        // that exact version is reused (image map and downloads only).  A
+        // read that does not finish in its wait keeps running for next time;
+        // this package fails closed as "still reading".
+        let figmaStillReadingBytes = null;
         let figmaScanResult;
+        figmaPrePackageReadOwners.set(projectId, prePackageReadOwner);
         try {
           figmaScanResult = await parser.autoTrackScan({
             sinceMs: watchStart,
@@ -25645,11 +25831,27 @@ end if`;
             fileKeys,
             scopeEntries: scanTrackedFiles,
             signal: prePackageReadOwner.signal,
+            decideFileRead: ({ fileKey, primaryKey, scopeEntry, changeToken }) => {
+              if (!scopeEntry) return null;
+              const reuseSummary = getReusableFigmaDocumentSummary(projectId, {
+                primaryKey: primaryKey || fileKey,
+                scopeKey: getFigmaScopeKey(scopeEntry),
+                fileKey,
+                changeToken,
+                scopeMode: scopeEntry.scopeMode === FIGMA_SCOPE_ENTIRE_FILE ? FIGMA_SCOPE_ENTIRE_FILE : FIGMA_SCOPE_CURRENT_PAGE,
+              });
+              return reuseSummary ? { reason: 'reused', reuseSummary } : null;
+            },
             readFile: createFigmaLaneReadFile(prePackageReadOwner, {
               deadlineAt: Date.now() + FIGMA_PREPACKAGE_READ_WAIT_MS,
+              keepOnTimeout: true,
+              onTimeout: (bytes) => {
+                figmaStillReadingBytes = Math.max(figmaStillReadingBytes || 0, Number.isSafeInteger(bytes) ? bytes : 0);
+              },
             }),
           });
         } finally {
+          if (figmaPrePackageReadOwners.get(projectId) === prePackageReadOwner) figmaPrePackageReadOwners.delete(projectId);
           closeFigmaReadOwner(prePackageReadOwner);
         }
         if (!operationCurrent()) return null;
@@ -25715,6 +25917,13 @@ end if`;
           );
           if (!operationCurrent()) return null;
           figmaIngestionComplete = ingestion.complete;
+          // PR-3.11: rows already in the project that this scan found move
+          // onto its page (a package scan's own write, like its import).
+          relabelFigmaAutoRows(
+            projectId,
+            getFigmaAssetLabels(scopedAssets, getProjectFigmaScopeMode(latestProject)),
+            () => operationCurrent() && isFigmaScopeCurrent()
+          );
           if (!isFigmaScopeCurrent()) {
             figmaPackageError = FIGMA_PACKAGE_TRANSFER_ERROR;
             figmaPackageTransferBlocks.set(projectId, figmaPackageError);
@@ -25751,6 +25960,10 @@ end if`;
           figmaPackageTransferBlocks.delete(projectId);
           const clearedRateLimit = clearFigmaRateLimitState(projectId);
           if (clearedRateLimit) sendToRenderer('project:updated', { projectId });
+        } else if (figmaStillReadingBytes !== null) {
+          figmaPackageError = FIGMA_STILL_READING_ERROR;
+          figmaPackageTransferBlocks.set(projectId, figmaPackageError);
+          figmaStillReadingProgress.set(projectId, figmaStillReadingBytes);
         } else {
           figmaPackageError = FIGMA_PACKAGE_TRANSFER_ERROR;
           figmaPackageTransferBlocks.set(projectId, figmaPackageError);
@@ -28576,6 +28789,9 @@ registerTrustedIpcHandler('projects:prepare-package-review', async (event, proje
   const scanWaitStartedAt = Date.now();
   if (!await waitForPackageInputScans(projectId)) {
     if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(projectId, preScanProofToken);
+    // A package scan still waiting on a long Figma read says so.
+    const figmaReadBytes = getFigmaPrePackageReadProgress(projectId);
+    if (figmaReadBytes !== null) return figmaStillReadingResult(figmaReadBytes);
     return createPackageReviewErrorResult(projectId, 'package_scan_in_flight', {
       failurePhase: 'package-input-scan-wait',
       phaseElapsedMs: Math.max(0, Date.now() - scanWaitStartedAt),
@@ -30375,6 +30591,8 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
   const scanWaitStartedAt = Date.now();
   if (!await waitForPackageInputScans(id)) {
     if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(id, preScanProofToken);
+    const figmaReadBytes = getFigmaPrePackageReadProgress(id);
+    if (figmaReadBytes !== null) return figmaStillReadingResult(figmaReadBytes);
     return createPackageReviewErrorResult(id, 'package_scan_in_flight', {
       failurePhase: 'package-input-scan-wait',
       phaseElapsedMs: Math.max(0, Date.now() - scanWaitStartedAt),
@@ -30392,6 +30610,7 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
   const figmaPackageError = figmaPackageTransferBlocks.get(id);
   if (figmaPackageError) {
     if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(id, preScanProofToken);
+    if (figmaPackageError === FIGMA_STILL_READING_ERROR) return figmaStillReadingResult(figmaStillReadingProgress.get(id));
     return { error: figmaPackageError };
   }
 
@@ -30938,6 +31157,7 @@ registerTrustedIpcHandler('projects:delete', (event, id) => {
   pendingFigmaScopeUpdates.delete(id);
   figmaPollingRestartAfterScopeUpdate.delete(id);
   figmaPackageTransferBlocks.delete(id);
+  figmaStillReadingProgress.delete(id);
   let removed = false;
   const result = withFigmaScanStateTransaction(() => {
     const deleted = mutateProject(id, (project, projects) => {
@@ -30994,6 +31214,7 @@ registerTrustedIpcHandler('projects:delete-all', () => {
   figmaInProgress.clear();
   figmaManualScanInFlight.clear();
   figmaPackageTransferBlocks.clear();
+  figmaStillReadingProgress.clear();
   figmaRescanAfterLinkChange.clear();
   figmaScopeRevisions.clear();
   pendingFigmaScopeUpdates.clear();
