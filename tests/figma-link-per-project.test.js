@@ -3743,45 +3743,73 @@ test('parser-shaped Figma assets retain fileKey for Current Page Only packaging'
   }
 });
 
-test('package waits for in-flight Figma scan downloads before selecting package files', async () => {
+function laneAsset(name) {
+  return {
+    url: `https://cdn.figma.example/${name}.png?token=SHOULD_NOT_APPEAR_TOKEN`,
+    nodeId: `node-${name}`,
+    imageRef: `img-${name}`,
+    name: `Asset ${name}`,
+    format: 'png',
+    figmaFileKey: 'FIG22',
+    figmaFileName: 'Brand Cloud',
+    figmaPageId: '1:1',
+    figmaPageName: 'Page One',
+  };
+}
+
+const LANE_SCOPE_ENTRY = {
+  fileKey: 'FIG22',
+  primaryKey: 'FIG22',
+  fileName: 'Brand Cloud',
+  scopeMode: 'current-page',
+  lockStatus: 'locked',
+  lockedPageId: '1:1',
+  lockedPageName: 'Page One',
+  warning: null,
+  fileFetchStatus: 'success',
+  assetFetchStatus: 'success',
+};
+
+function figmaAutoCount(project) {
+  return (project.files || []).filter(file => file.source === 'figma-auto').length;
+}
+
+async function projectById(projectId) {
+  return (await callIpc('projects:get-all')).find(item => item.id === projectId);
+}
+
+// PR-3b-2 (plan §5.2): packaging waits only for a Figma commit, never for a
+// read or its downloads (the renderer's pre-package scan joins or repeats the
+// read).  A successful package ends the watch session, so a read still
+// downloading then writes nothing.
+test('packaging does not wait for a Figma read in progress, and the read writes nothing after packaging ends the session', async () => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'crate-figma-package-wait-'));
   try {
     const project = await createLinkedFigmaProject('Figma Package Waits For Scan');
-    const downloadStarted = setDelayedFigmaDownloadResponse('delayed figma asset', 60);
-    nextFigmaScanResult = figmaScanResult([{
-      url: 'https://cdn.figma.example/delayed.png?token=SHOULD_NOT_APPEAR_TOKEN',
-      nodeId: 'node-delayed',
-      imageRef: 'img-delayed',
-      name: 'Delayed Asset',
-      format: 'png',
-      figmaFileKey: 'FIG22',
-      figmaFileName: 'Brand Cloud',
-      figmaPageId: '1:1',
-      figmaPageName: 'Page One',
-    }], [{
-      fileKey: 'FIG22',
-      fileName: 'Brand Cloud',
-      scopeMode: 'current-page',
-      lockStatus: 'locked',
-      lockedPageId: '1:1',
-      lockedPageName: 'Page One',
-      warning: null,
-    }]);
+    setFigmaDownloadResponse('first figma asset');
+    nextFigmaScanResult = figmaScanResult([laneAsset('first')], [LANE_SCOPE_ENTRY]);
+    assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+    assert.equal(figmaAutoCount(await projectById(project.id)), 1);
+    await callIpc('projects:set-existing-assets-decision', project.id, 'include');
 
+    const download = setGatedFigmaDownloadResponse('second figma asset');
+    nextFigmaScanResult = figmaScanResult([laneAsset('first'), laneAsset('second')], [LANE_SCOPE_ENTRY]);
     const scanPromise = callIpc('figma:scan-project', project.id);
-    await downloadStarted;
+    await download.started;
 
     const outputDir = path.join(tmpRoot, 'out');
     const result = await callIpc('projects:package', project.id, outputDir);
     assert.equal(result.success, true);
-    assert.equal(result.copiedCount, 1);
-    assert.equal(result.totalFiles, 1);
-    assert.deepEqual(result.errors, []);
+    assert.equal(result.copiedCount, 1, 'only the asset already in the project is packaged');
+    assert.equal(figmaAutoCount(await projectById(project.id)), 1, 'nothing landed during packaging');
 
+    download.release();
     const scan = await scanPromise;
     assert.equal(scan.success, true);
-    const packagedFolder = packageFolder(outputDir, 'Figma Package Waits For Scan');
-    assert.equal(fs.readFileSync(path.join(packagedFolder, 'PNG', 'Brand_Cloud_Delayed_Asset.png'), 'utf8'), 'delayed figma asset');
+    await new Promise(resolve => originalSetTimeout(resolve, 50));
+    const after = await projectById(project.id);
+    assert.notEqual(after.status, 'watching', 'packaging stopped watching');
+    assert.equal(figmaAutoCount(after), 1, 'the read of the ended session writes nothing');
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
@@ -5584,3 +5612,183 @@ test('a low-seat initial scan does not run the depth=1 check once no /meta is kn
     fakeStoreInstance.delete('figmaRequestState');
   }
 });
+
+// ---------- PR-3b-2: Figma reads off the watcher slot ----------
+
+async function waitForFigmaPollTimer() {
+  for (let attempt = 0; attempt < 500; attempt++) {
+    const pollers = [...activeIntervalCallbacks.values()].filter(entry => entry.delay === 60000);
+    if (pollers.length > 0) return pollers[0];
+    await new Promise(resolve => originalSetTimeout(resolve, 10));
+  }
+  assert.fail('a 60 s Figma poller is running');
+}
+
+const LANE_DOCUMENT = {
+  version: '7',
+  document: { id: '0:0', type: 'DOCUMENT', children: [{ id: '1:1', type: 'CANVAS', name: 'Page One', children: [
+    { id: '2:1', type: 'RECTANGLE', name: 'Lane Photo', fills: [{ type: 'IMAGE', imageRef: 'img-lane' }] },
+  ] }] },
+};
+
+function abortableFigmaFetch(apiRequests, aborted, { holdDocument = () => null } = {}) {
+  return async (rawUrl, options = {}) => {
+    const url = new URL(rawUrl);
+    if (url.hostname === 'cdn.figma.test') {
+      return { ok: true, status: 200, buffer: async () => Buffer.from('lane asset bytes'), json: async () => ({}) };
+    }
+    const endpoint = `${url.pathname}${url.search}`;
+    apiRequests.push(endpoint);
+    if (endpoint === '/v1/files/FIG22/meta') {
+      return figmaApiResponse(200, { file: { name: 'Brand Cloud', version: '7', last_touched_at: '2026-12-01T10:00:00Z' } });
+    }
+    if (endpoint === '/v1/files/FIG22') {
+      const hold = holdDocument();
+      const signal = options.signal;
+      return new Promise((resolve, reject) => {
+        if (signal) {
+          signal.addEventListener('abort', () => {
+            aborted.push(endpoint);
+            reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+          }, { once: true });
+        }
+        if (hold) hold.then(() => resolve(figmaApiResponse(200, LANE_DOCUMENT)));
+        else if (hold === null) resolve(figmaApiResponse(200, LANE_DOCUMENT));
+      });
+    }
+    if (endpoint === '/v1/files/FIG22/images') {
+      return figmaApiResponse(200, { meta: { images: { 'img-lane': 'https://cdn.figma.test/lane.png' } } });
+    }
+    throw new Error(`Unexpected Figma API request: ${endpoint}`);
+  };
+}
+
+test('a timer read runs off the watcher slot: a package scan drains during it, joins it, and the file is read once', async () => {
+  const project = await createConnectedFigmaProject('Figma Lane Join');
+  const poller = await waitForFigmaPollTimer();
+  const apiRequests = [];
+  const aborted = [];
+  let releaseDocument;
+  const documentGate = new Promise(resolve => { releaseDocument = resolve; });
+  useRealFigmaAutoTrackScan = true;
+  fetchHandler = abortableFigmaFetch(apiRequests, aborted, { holdDocument: () => documentGate });
+
+  poller.fn(...poller.args);
+  assert.equal(await waitForRequest(apiRequests, '/v1/files/FIG22'), true, 'the timer read is streaming');
+  const packageScan = callIpc('projects:pre-package-scan', project.id);
+  // The package scan's own version check proves its watcher drain finished
+  // while the timer read was still running (it used to wait for the slot).
+  await waitForCondition(
+    () => apiRequests.filter(endpoint => endpoint === '/v1/files/FIG22/meta').length >= 2,
+    'the package scan passed its drain during the read',
+    5000
+  );
+  assert.equal(apiRequests.filter(endpoint => endpoint === '/v1/files/FIG22').length, 1);
+  releaseDocument();
+  const result = await packageScan;
+  assert.equal(result.error, undefined);
+  assert.equal(apiRequests.filter(endpoint => endpoint === '/v1/files/FIG22').length, 1, 'the package scan joined the read');
+  assert.equal(apiRequests.filter(endpoint => endpoint === '/v1/files/FIG22/images').length, 1);
+  assert.deepEqual(aborted, []);
+  await waitForProject(project.id, item => figmaAutoCount(item) === 1, 'the asset is imported once');
+  await new Promise(resolve => originalSetTimeout(resolve, 100));
+  assert.equal(figmaAutoCount(await projectById(project.id)), 1, 'the timer read commit does not duplicate it');
+});
+
+test('Scan Now during an open review writes nothing until the review is closed; an older or foreign close changes nothing', async () => {
+  const project = await createLinkedFigmaProject('Figma Review Hold');
+  setFigmaDownloadResponse('held asset');
+  nextFigmaScanResult = figmaScanResult([laneAsset('first')], [LANE_SCOPE_ENTRY]);
+  assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+  await callIpc('projects:set-existing-assets-decision', project.id, 'include');
+  const older = await callIpcRaw('projects:prepare-package-review', project.id);
+  const review = await callIpcRaw('projects:prepare-package-review', project.id);
+  assert.equal(typeof older.token, 'string');
+  assert.equal(typeof review.token, 'string');
+  assert.notEqual(older.token, review.token);
+
+  nextFigmaScanResult = figmaScanResult([laneAsset('first'), laneAsset('second')], [LANE_SCOPE_ENTRY]);
+  const eventsBefore = rendererMessages.length;
+  const started = Date.now();
+  const held = await callIpc('figma:scan-project', project.id);
+  assert.equal(held.success, true, 'Scan Now returns at once');
+  assert.ok(Date.now() - started < 5000);
+  assert.equal(figmaAutoCount(await projectById(project.id)), 1, 'no write during the review');
+  assert.equal(rendererMessages.slice(eventsBefore).some(message => message.channel === 'figma:scan-complete'), false);
+
+  assert.deepEqual(await callIpcRaw('projects:package-review-closed', project.id, older.token), { closed: false });
+  assert.deepEqual(await callIpcRaw('projects:package-review-closed', 'another-project', review.token), { closed: false });
+  await new Promise(resolve => originalSetTimeout(resolve, 50));
+  assert.equal(figmaAutoCount(await projectById(project.id)), 1, 'a late or foreign close releases nothing');
+
+  assert.deepEqual(await callIpcRaw('projects:package-review-closed', project.id, review.token), { closed: true });
+  await waitForProject(project.id, item => figmaAutoCount(item) === 2, 'the held read lands when the review closes');
+  assert.equal(rendererMessages.slice(eventsBefore).some(message => message.channel === 'figma:scan-complete'), true);
+});
+
+test('a review prepared during a Figma download is not held by it, and packaging with that review consumes its token', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'crate-figma-lane-review-'));
+  try {
+    const project = await createLinkedFigmaProject('Figma Review During Read');
+    setFigmaDownloadResponse('first asset');
+    nextFigmaScanResult = figmaScanResult([laneAsset('first')], [LANE_SCOPE_ENTRY]);
+    assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+    await callIpc('projects:set-existing-assets-decision', project.id, 'include');
+
+    const download = setGatedFigmaDownloadResponse('second asset');
+    nextFigmaScanResult = figmaScanResult([laneAsset('first'), laneAsset('second')], [LANE_SCOPE_ENTRY]);
+    const scanPromise = callIpc('figma:scan-project', project.id);
+    await download.started;
+    const started = Date.now();
+    const review = await callIpcRaw('projects:prepare-package-review', project.id);
+    assert.equal(typeof review.token, 'string', 'no package_scan_in_flight while the read downloads');
+    assert.ok(Date.now() - started < 5000);
+
+    // The read ends while the review is open: its in-progress flag is
+    // released and Scan Now returns, but nothing is written.
+    download.release();
+    assert.equal((await scanPromise).success, true);
+    assert.equal(figmaAutoCount(await projectById(project.id)), 1);
+
+    // Packaging with the open review's token (as confirmPackage does) works
+    // and packages exactly the reviewed file.  It ends the watch session, so
+    // the held read is dropped rather than written afterwards.
+    const outputDir = path.join(tmpRoot, 'out');
+    const result = await callIpcRaw('projects:package', project.id, outputDir, review.token);
+    assert.equal(result.success, true);
+    assert.equal(result.copiedCount, 1);
+    await new Promise(resolve => originalSetTimeout(resolve, 50));
+    assert.equal(figmaAutoCount(await projectById(project.id)), 1);
+    assert.deepEqual(await callIpcRaw('projects:package-review-closed', project.id, review.token), { closed: false },
+      'a consumed token cannot be closed');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+for (const action of ['pause', 'scope-change', 'disconnect', 'delete']) {
+  test(`${action} during a streamed Figma read aborts the request at once and writes nothing`, async () => {
+    const project = await createConnectedFigmaProject(`Figma Lane Abort ${action}`);
+    await waitForFigmaPollTimer();
+    const apiRequests = [];
+    const aborted = [];
+    useRealFigmaAutoTrackScan = true;
+    // The document never arrives unless the request is aborted.
+    fetchHandler = abortableFigmaFetch(apiRequests, aborted, { holdDocument: () => new Promise(() => {}) });
+    const scan = callIpc('figma:scan-project', project.id);
+    assert.equal(await waitForRequest(apiRequests, '/v1/files/FIG22'), true);
+    const started = Date.now();
+    if (action === 'pause') await callIpc('projects:pause', project.id);
+    if (action === 'scope-change') {
+      const changed = await callIpc('projects:set-figma-link', project.id, { action: 'preserve', scopeMode: 'entire-file' });
+      assert.equal(changed.success, true);
+    }
+    if (action === 'disconnect') await callIpc('figma:disconnect');
+    if (action === 'delete') await callIpc('projects:delete', project.id);
+    await waitForCondition(() => aborted.includes('/v1/files/FIG22'), 'the document request is aborted', 3000);
+    assert.ok(Date.now() - started < 3000);
+    const settled = await Promise.race([scan.then(() => true), new Promise(resolve => originalSetTimeout(() => resolve(false), 3000))]);
+    assert.equal(settled, true, 'Scan Now settles after the abort');
+    if (action !== 'delete') assert.equal(figmaAutoCount(await projectById(project.id)), 0);
+  });
+}

@@ -335,7 +335,9 @@ test('main-process integration points remain scoped to lag-only coordinator', ()
   assert.match(main, /waitForLsofIdle\(projectId\)/);
   assert.match(main, /runBackgroundWatcherOperation\(projectId, 'live-app'/);
   assert.match(main, /runBackgroundWatcherOperation\(projectId, 'last-used'/);
-  assert.match(main, /runBackgroundWatcherOperation\(projectId, 'figma'/);
+  // PR-3b-2: Figma reads run on their own lane; only the commit uses the slot.
+  assert.match(main, /runBackgroundWatcherOperation\(projectId, 'figma-commit'/);
+  assert.doesNotMatch(main, /runBackgroundWatcherOperation\(projectId, 'figma',/);
   assert.match(main, /const watcherDeferredOperations = new Map\(\)/);
   assert.match(main, /function deferWatcherOperation\(/);
   assert.match(main, /function scheduleDeferredWatcherOperation\(/);
@@ -406,6 +408,12 @@ test('one-time and manual scans preserve execution while recurring scans use the
   );
   assert.match(figmaStart, /initialResult = await pollFigmaForProjectCore\(projectId, true, activationToken, null\)/);
   assert.match(figmaStart, /setInterval\(\(\) => \{[\s\S]*?pollFigmaForProject\(projectId, false, activationToken\)/);
+  // PR-3b-2: the recurring poll skips during a package scan, like lsof, and
+  // reads outside the watcher slot.
+  const recurringFigma = extractNamedFunction(main, 'pollFigmaForProject');
+  assert.match(recurringFigma, /snapshot\.cancelled \|\| snapshot\.packageScanActive/);
+  assert.match(recurringFigma, /pollFigmaForProjectCore\(projectId, isInitialScan, activationToken, null\)/);
+  assert.doesNotMatch(recurringFigma, /runBackgroundWatcherOperation/);
 
   const manualProject = main.slice(
     main.indexOf("registerTrustedIpcHandler('figma:scan-project'"),
