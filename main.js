@@ -3217,6 +3217,8 @@ const figmaNoMetaCheckedAt = new Map();
 function advanceFigmaConnectionGeneration() {
   figmaConnectionGeneration += 1;
   figmaNoMetaCheckedAt.clear();
+  // Reads made with the old connection stop (socket and reader).
+  closeFigmaReadOwners(null);
   return figmaConnectionGeneration;
 }
 const figmaScanStateMemoryRows = new Map();
@@ -3570,8 +3572,13 @@ function createFigmaReadDecider({ projectId, scanTrackedFiles, trigger, rateLimi
 // watch/scope fence first).
 function recordFigmaScanStateAfterRead({ projectId, scopeEntries, decisions, ingestionComplete, now = Date.now() }) {
   const byPrimaryKey = new Map();
+  const refusedByPrimaryKey = new Map();
   for (const entry of Array.isArray(scopeEntries) ? scopeEntries : []) {
     if (!entry || entry.readDecision !== 'read' || typeof entry.primaryKey !== 'string') continue;
+    if (entry.fileFetchStatus === 'failed' && FIGMA_REFUSAL_REASONS.has(entry.fileFetchFailureReason) &&
+        !refusedByPrimaryKey.has(entry.primaryKey)) {
+      refusedByPrimaryKey.set(entry.primaryKey, entry);
+    }
     const current = byPrimaryKey.get(entry.primaryKey);
     if (!current || figmaScopeRank(entry) > figmaScopeRank(current) ||
         (entry.fileFetchStatus === 'success' && current.fileFetchStatus !== 'success')) {
@@ -3580,7 +3587,11 @@ function recordFigmaScanStateAfterRead({ projectId, scopeEntries, decisions, ing
   }
   const stateStore = getFigmaScanStateStore();
   let written = 0;
-  for (const [primaryKey, entry] of byPrimaryKey) {
+  for (const [primaryKey, chosenEntry] of byPrimaryKey) {
+    // When no candidate read the file, a refusal on any candidate is what is
+    // stored and remembered, even if an earlier candidate failed otherwise.
+    const refusedEntry = refusedByPrimaryKey.get(primaryKey);
+    const entry = refusedEntry && chosenEntry.fileFetchStatus !== 'success' ? refusedEntry : chosenEntry;
     const decision = decisions.get(`${primaryKey}\0${entry.fileKey}`);
     if (!decision) continue;
     const existing = readFigmaScanStateRow(projectId, primaryKey, decision.scopeKey);
@@ -12152,6 +12163,8 @@ function getFigmaScopeRevision(projectId) {
 function advanceFigmaScopeRevision(projectId) {
   const revision = getFigmaScopeRevision(projectId) + 1;
   figmaScopeRevisions.set(projectId, revision);
+  // A link or scope change stops every read of the old link or scope.
+  closeFigmaReadOwners(projectId);
   return revision;
 }
 function isFigmaScopeUpdatePending(projectId) {
@@ -13452,6 +13465,348 @@ const SAFE_FIGMA_ASSET_FORMATS = new Set([
   'png', 'jpg', 'jpeg', 'gif', 'webp', 'tif', 'tiff', 'heic',
   'svg', 'pdf', 'bmp', 'avif',
 ]);
+
+// --- Figma read lane (PR-3b-2) ---
+// Figma reads (version check, the streamed document, the image map and the
+// downloads) run here, outside the watcher coordinator's single slot, so a
+// long read never starves the local watchers or the package drain.  One
+// read runs per (project, tracked file, scope, candidate key); a second
+// caller joins it.  Each caller is an owner, and a read stops (socket and
+// reader) when its last owner leaves before it ends.  Reads are never kept
+// after they end; only a commit waiting for its turn is kept.
+const FIGMA_PREPACKAGE_READ_WAIT_MS = 120_000;
+const figmaReadRegistry = new Map(); // key -> { key, projectId, controller, owners, promise }
+const figmaReadOwners = new Map(); // projectId -> Set<owner>
+let figmaReadOwnerSequence = 0;
+
+function figmaReadLaneError(reason) {
+  const error = new Error(`Figma read stopped (${reason}).`);
+  error._crateFigmaLaneReason = reason;
+  return error;
+}
+
+// kind 'session': a poll, the initial scan, a link-change rescan or Scan Now
+// (stopped with the project's polling).  kind 'pre-package': a package scan.
+function openFigmaReadOwner(projectId, kind = 'session') {
+  const controller = new AbortController();
+  let rejectAborted;
+  const aborted = new Promise((_, reject) => { rejectAborted = reject; });
+  aborted.catch(() => {});
+  const owner = {
+    id: ++figmaReadOwnerSequence,
+    projectId,
+    kind: kind === 'pre-package' ? 'pre-package' : 'session',
+    closed: false,
+    signal: controller.signal,
+    aborted,
+    reads: new Set(),
+    abort() {
+      controller.abort();
+      rejectAborted(figmaReadLaneError('aborted'));
+    },
+  };
+  let owners = figmaReadOwners.get(projectId);
+  if (!owners) {
+    owners = new Set();
+    figmaReadOwners.set(projectId, owners);
+  }
+  owners.add(owner);
+  return owner;
+}
+
+function leaveFigmaRead(owner, entry) {
+  entry.owners.delete(owner);
+  owner.reads.delete(entry);
+  // The last owner of an unfinished read stops it.
+  if (entry.owners.size === 0 && figmaReadRegistry.get(entry.key) === entry) {
+    figmaReadRegistry.delete(entry.key);
+    entry.controller.abort();
+  }
+}
+
+function closeFigmaReadOwner(owner) {
+  if (!owner || owner.closed) return;
+  owner.closed = true;
+  const owners = figmaReadOwners.get(owner.projectId);
+  if (owners) {
+    owners.delete(owner);
+    if (owners.size === 0) figmaReadOwners.delete(owner.projectId);
+  }
+  for (const entry of [...owner.reads]) leaveFigmaRead(owner, entry);
+  owner.abort();
+}
+
+// Closes the owners of one project (or of every project), optionally only
+// those of the given kinds.  Reads no other owner waits on stop.
+function closeFigmaReadOwners(projectId = null, kinds = null) {
+  const projectIds = projectId === null ? [...figmaReadOwners.keys()] : [projectId];
+  let closed = 0;
+  for (const id of projectIds) {
+    for (const owner of [...(figmaReadOwners.get(id) || [])]) {
+      if (Array.isArray(kinds) && !kinds.includes(owner.kind)) continue;
+      closeFigmaReadOwner(owner);
+      closed += 1;
+    }
+  }
+  return closed;
+}
+
+// Joins the read for this identity, or starts it with run(signal).  The wait
+// ends with the read, with the owner's close, or at deadlineAt (a bounded
+// wait); the read itself has no whole-read deadline.
+async function joinFigmaRead(owner, { primaryKey = null, scopeKey = null, fileKey = null } = {}, run, { deadlineAt = null } = {}) {
+  if (!owner || owner.closed) throw figmaReadLaneError('aborted');
+  const key = JSON.stringify([owner.projectId, primaryKey || null, scopeKey || null, fileKey || null]);
+  let entry = figmaReadRegistry.get(key);
+  if (!entry) {
+    const controller = new AbortController();
+    const started = { key, projectId: owner.projectId, controller, owners: new Set(), promise: null };
+    figmaReadRegistry.set(key, started);
+    started.promise = Promise.resolve()
+      .then(() => run(controller.signal))
+      .finally(() => {
+        if (figmaReadRegistry.get(key) === started) figmaReadRegistry.delete(key);
+      });
+    started.promise.catch(() => {});
+    entry = started;
+  }
+  entry.owners.add(owner);
+  owner.reads.add(entry);
+  let timer = null;
+  try {
+    const waits = [entry.promise, owner.aborted];
+    if (Number.isSafeInteger(deadlineAt)) {
+      waits.push(new Promise((_, reject) => {
+        timer = setTimeout(() => reject(figmaReadLaneError('timeout')), Math.max(0, deadlineAt - Date.now()));
+      }));
+    }
+    return await Promise.race(waits);
+  } finally {
+    if (timer) clearTimeout(timer);
+    leaveFigmaRead(owner, entry);
+  }
+}
+
+// The parser's readFile hook for one owner.
+function createFigmaLaneReadFile(owner, options = {}) {
+  return ({ fileKey, primaryKey, scopeEntry, run }) => joinFigmaRead(owner, {
+    primaryKey: primaryKey || fileKey,
+    scopeKey: getFigmaScopeKey(scopeEntry),
+    fileKey,
+  }, run, options);
+}
+
+// --- Figma commits (PR-3b-2) ---
+// Every Figma write after a read goes through commitFigmaScanResult, in the
+// watcher slot, in one synchronous turn.  A commit never waits: while a
+// package scan, review preparation, an open review or packaging is active it
+// is skipped and kept (the latest result per project), then retried when
+// that ends, when the review closes, or at the review's expiry.
+const FIGMA_COMMIT_RETRY_BACKOFF_MS = 1000;
+const figmaPendingCommits = new Map(); // projectId -> outcome
+const figmaCommitInProgress = new Set();
+const figmaCommitRetryTimers = new Map(); // projectId -> { timerId, at }
+const packageReviewPreparing = new Map(); // projectId -> depth
+
+function beginPackageReviewPreparing(projectId) {
+  packageReviewPreparing.set(projectId, (packageReviewPreparing.get(projectId) || 0) + 1);
+}
+
+function endPackageReviewPreparing(projectId) {
+  const depth = (packageReviewPreparing.get(projectId) || 0) - 1;
+  if (depth > 0) packageReviewPreparing.set(projectId, depth);
+  else packageReviewPreparing.delete(projectId);
+  retryPendingFigmaCommits(projectId);
+}
+
+// The open review for a project, compared with its own expiry (expired
+// entries are swept only lazily elsewhere).
+function getOpenPackageReviewSnapshot(projectId, now = Date.now()) {
+  const token = currentPackageReviewTokenByProject.get(projectId);
+  if (!token) return null;
+  const snapshot = packageReviewSnapshots.get(token);
+  return snapshot && snapshot.projectId === projectId && snapshot.expiresAt > now ? snapshot : null;
+}
+
+// "Package scan or review active", checked in the same synchronous turn as
+// the commit's writes.
+function isFigmaCommitBlockedByPackage(projectId, now = Date.now()) {
+  if (scanInFlight.has(projectId) || packageInFlight) return true;
+  if ((packageReviewPreparing.get(projectId) || 0) > 0) return true;
+  const coordinator = watcherCoordinators.get(projectId);
+  if (coordinator && coordinator.snapshot(projectId).packageScanActive) return true;
+  return !!getOpenPackageReviewSnapshot(projectId, now);
+}
+
+function captureFigmaCommitFence(projectId, activationToken) {
+  return {
+    projectId,
+    activationToken,
+    scopeRevision: getFigmaScopeRevision(projectId),
+    connectionGeneration: figmaConnectionGeneration,
+  };
+}
+
+// Read ordering (PR-3b-2 fix round 1, Neon B1).  Every read of a tracked
+// file takes a number when it starts; a write records the number of the read
+// it came from, per (project, tracked file, scope).  A held or late result
+// whose read started before the last written read of any of its files is
+// dropped, so it never overwrites state from a newer read (the package
+// scan's own pass, Scan Now or a later poll).
+let figmaReadSequence = 0;
+const figmaWrittenReadSequences = new Map(); // JSON [projectId, primaryKey, scopeKey] -> read number
+
+function nextFigmaReadSequence() {
+  figmaReadSequence += 1;
+  return figmaReadSequence;
+}
+
+function getFigmaReadOrderKeys(scanTrackedFiles) {
+  const keys = new Map();
+  for (const entry of Array.isArray(scanTrackedFiles) ? scanTrackedFiles : []) {
+    if (!entry) continue;
+    const primaryKey = typeof entry.primaryKey === 'string' && entry.primaryKey ? entry.primaryKey : entry.key;
+    if (typeof primaryKey !== 'string' || !primaryKey) continue;
+    const scopeKey = getFigmaScopeKey(entry);
+    keys.set(`${primaryKey}\0${scopeKey}`, [primaryKey, scopeKey]);
+  }
+  return [...keys.values()];
+}
+
+function isFigmaReadSuperseded(projectId, readKeys, readSequence) {
+  if (!Number.isSafeInteger(readSequence) || !Array.isArray(readKeys)) return false;
+  return readKeys.some(([primaryKey, scopeKey]) => (
+    (figmaWrittenReadSequences.get(JSON.stringify([projectId, primaryKey, scopeKey])) || 0) > readSequence
+  ));
+}
+
+function noteFigmaReadWritten(projectId, readKeys, readSequence) {
+  if (!Number.isSafeInteger(readSequence) || !Array.isArray(readKeys)) return;
+  for (const [primaryKey, scopeKey] of readKeys) {
+    const key = JSON.stringify([projectId, primaryKey, scopeKey]);
+    figmaWrittenReadSequences.set(key, Math.max(figmaWrittenReadSequences.get(key) || 0, readSequence));
+  }
+}
+
+function clearFigmaWrittenReadSequences(projectId = null) {
+  if (projectId === null) {
+    figmaWrittenReadSequences.clear();
+    return;
+  }
+  for (const key of [...figmaWrittenReadSequences.keys()]) {
+    if (JSON.parse(key)[0] === projectId) figmaWrittenReadSequences.delete(key);
+  }
+}
+
+// An outcome that came from reading a document (or that reports a rejected
+// token).  A held one of these is replaced only by a newer one (Fable M1):
+// a deferral, skip or notice never replaces it.
+function figmaOutcomeCarriesRead(outcome) {
+  if (!outcome || outcome.kind !== 'scan') return false;
+  const entries = outcome.scanResult && Array.isArray(outcome.scanResult.scopeEntries) ? outcome.scanResult.scopeEntries : [];
+  return entries.some(entry => entry && entry.readDecision === 'read');
+}
+
+function figmaOutcomeReplacesHeld(outcome, held) {
+  if (!held || !figmaOutcomeCarriesRead(held) || !isFigmaCommitFenceCurrent(held) ||
+      isFigmaReadSuperseded(held.projectId, held.readKeys, held.readSequence)) return true;
+  if (outcome && outcome.authFailed === true) return true;
+  return figmaOutcomeCarriesRead(outcome) &&
+    Number.isSafeInteger(outcome.readSequence) && outcome.readSequence > held.readSequence;
+}
+
+// The link, scope, Figma connection and watch session a result was read
+// under must all still be current.
+function isFigmaCommitFenceCurrent(fence) {
+  return !!fence &&
+    getFigmaScopeRevision(fence.projectId) === fence.scopeRevision &&
+    figmaConnectionGeneration === fence.connectionGeneration &&
+    isActiveWatchingProject(fence.projectId, fence.activationToken);
+}
+
+function clearFigmaCommitRetryTimer(projectId) {
+  const pending = figmaCommitRetryTimers.get(projectId);
+  if (pending) clearTimeout(pending.timerId);
+  figmaCommitRetryTimers.delete(projectId);
+}
+
+function scheduleFigmaCommitRetry(projectId, delayMs) {
+  const at = Date.now() + Math.max(0, delayMs);
+  const existing = figmaCommitRetryTimers.get(projectId);
+  if (existing && existing.at <= at) return;
+  clearFigmaCommitRetryTimer(projectId);
+  const timerId = setTimeout(() => {
+    if (figmaCommitRetryTimers.get(projectId)?.timerId === timerId) figmaCommitRetryTimers.delete(projectId);
+    retryPendingFigmaCommits(projectId);
+  }, Math.max(0, delayMs));
+  if (typeof timerId.unref === 'function') timerId.unref();
+  figmaCommitRetryTimers.set(projectId, { timerId, at });
+}
+
+// A commit held by an open review is retried no later than its expiry.
+function scheduleFigmaCommitReviewExpiryRetry(projectId) {
+  const snapshot = getOpenPackageReviewSnapshot(projectId);
+  if (snapshot) scheduleFigmaCommitRetry(projectId, snapshot.expiresAt - Date.now() + 5);
+}
+
+function clearPendingFigmaCommits(projectId = null) {
+  if (projectId === null) {
+    figmaPendingCommits.clear();
+    for (const id of [...figmaCommitRetryTimers.keys()]) clearFigmaCommitRetryTimer(id);
+    return;
+  }
+  figmaPendingCommits.delete(projectId);
+  clearFigmaCommitRetryTimer(projectId);
+}
+
+function retryPendingFigmaCommits(projectId = null) {
+  const projectIds = projectId === null ? [...figmaPendingCommits.keys()] : [projectId];
+  for (const id of projectIds) {
+    if (!figmaPendingCommits.has(id)) continue;
+    if (isFigmaCommitBlockedByPackage(id)) {
+      // Held by a review that opened after the hold began (or a newer one):
+      // retry no later than its expiry.
+      scheduleFigmaCommitReviewExpiryRetry(id);
+      continue;
+    }
+    void attemptFigmaCommit(id).catch(() => {});
+  }
+}
+
+// Keeps the result and tries to commit it.  A held result that came from a
+// read is replaced only by a newer read (or a rejected token); any other
+// later outcome is dropped instead.
+function submitFigmaCommit(projectId, outcome) {
+  if (figmaOutcomeReplacesHeld(outcome, figmaPendingCommits.get(projectId))) {
+    figmaPendingCommits.set(projectId, outcome);
+  }
+  return attemptFigmaCommit(projectId);
+}
+
+async function attemptFigmaCommit(projectId) {
+  const pending = figmaPendingCommits.get(projectId);
+  if (!pending) return { skipped: true, reason: 'no-pending-commit' };
+  if (!isFigmaCommitFenceCurrent(pending) || isFigmaReadSuperseded(projectId, pending.readKeys, pending.readSequence)) {
+    figmaPendingCommits.delete(projectId);
+    return { skipped: true, reason: 'figma-commit-superseded' };
+  }
+  if (isFigmaCommitBlockedByPackage(projectId)) {
+    scheduleFigmaCommitReviewExpiryRetry(projectId);
+    return { skipped: true, reason: 'package-active', commitPending: true };
+  }
+  const result = await runBackgroundWatcherOperation(projectId, 'figma-commit', () => (
+    commitFigmaScanResult(projectId)
+  ), { awaitDeferred: true });
+  // Any skip means not committed: the result stays and is retried.
+  if (figmaPendingCommits.get(projectId) === pending) {
+    if (result && result.reason === 'package-active') scheduleFigmaCommitReviewExpiryRetry(projectId);
+    else scheduleFigmaCommitRetry(projectId, FIGMA_COMMIT_RETRY_BACKOFF_MS);
+    return result && result.skipped
+      ? { ...result, commitPending: true }
+      : { skipped: true, reason: 'figma-commit-pending', commitPending: true };
+  }
+  return result;
+}
 
 // --- Live app evidence refresh (Illustrator, Photoshop, InDesign) ---
 const psPollers = new Map();          // projectId -> setInterval id
@@ -14816,13 +15171,16 @@ async function downloadFigmaAsset(
   assetBudget = null,
   activationToken = null,
   operationGuard = null,
-  identityKey = null
+  identityKey = null,
+  signal = null
 ) {
-  const isCurrent = () => isBoundWatchingActivationCurrent(projectId, activationToken) && (!operationGuard || operationGuard());
+  const isCurrent = () => isBoundWatchingActivationCurrent(projectId, activationToken) &&
+    (!operationGuard || operationGuard()) && !(signal && signal.aborted);
   try {
     const { response, buffer } = await fetchBufferWithLimits({
       fetchImpl: fetch,
       url,
+      ...(signal ? { signal } : {}),
       timeoutMs: FIGMA_NETWORK_LIMITS.requestTimeoutMs,
       maxBytes: FIGMA_NETWORK_LIMITS.assetResponseBytes,
       budget: assetBudget || createByteBudget(
@@ -14963,34 +15321,39 @@ function isCompleteFigmaAssetBaselineSnapshot(scanResult, trackedFiles) {
     didFigmaPrePackageScanSucceed(scanResult, trackedFiles);
 }
 
+function createFigmaIngestContext(project) {
+  return {
+    existingPaths: new Set((project.files || []).map(f => normalizeTrackedFilePath(f.path))),
+    existingFigmaAssetKeys: new Set((project.files || []).map(getFigmaAssetDedupKey).filter(Boolean)),
+  };
+}
+
 /**
- * Download Figma scan assets and insert them into project state.
- * @returns {Promise<{addedCount: number, complete: boolean}>}
+ * The download half of an import: identity, a dedupe against the project
+ * snapshot, and the download.  It writes only cache files, never the
+ * project.  onItem (optional) receives each downloaded asset at once.
+ * @returns {Promise<{items: Array, complete: boolean, aborted: boolean}>}
  */
-async function ingestFigmaAssetsIntoProject(
+async function downloadFigmaAssetsForIngest(
   projectId,
-  project,
+  context,
   assets,
   contextLabel = 'scan',
   activationToken = null,
-  operationGuard = null
+  operationGuard = null,
+  { signal = null, onItem = null } = {}
 ) {
-  const isCurrent = () => isBoundWatchingActivationCurrent(projectId, activationToken) && (!operationGuard || operationGuard());
-  if (!Array.isArray(assets)) return { addedCount: 0, complete: false };
-  if (assets.length === 0) return { addedCount: 0, complete: isCurrent() };
-  if (!isCurrent()) return { addedCount: 0, complete: false };
-
-  const existingPaths = new Set((project.files || []).map(f => normalizeTrackedFilePath(f.path)));
-  const existingFigmaAssetKeys = new Set((project.files || []).map(getFigmaAssetDedupKey).filter(Boolean));
+  const isCurrent = () => isBoundWatchingActivationCurrent(projectId, activationToken) &&
+    (!operationGuard || operationGuard()) && !(signal && signal.aborted);
   const assetBudget = createByteBudget(
     FIGMA_NETWORK_LIMITS.assetOperationBytes,
     FIGMA_NETWORK_LIMITS.assetOperationTimeoutMs
   );
-  let addedCount = 0;
+  const items = [];
   let complete = true;
 
   for (const asset of assets) {
-    if (!isCurrent()) return { addedCount, complete: false };
+    if (!isCurrent()) return { items, complete: false, aborted: true };
     const figmaFileKey = typeof asset.figmaFileKey === 'string' && asset.figmaFileKey.trim()
       ? asset.figmaFileKey.trim()
       : (typeof asset.fileKey === 'string' && asset.fileKey.trim() ? asset.fileKey.trim() : null);
@@ -15015,7 +15378,7 @@ async function ingestFigmaAssetsIntoProject(
       );
       continue;
     }
-    if (existingFigmaAssetKeys.has(figmaAssetDedupKey)) {
+    if (context.existingFigmaAssetKeys.has(figmaAssetDedupKey)) {
       console.log(
         `[crate][figma] asset duplicate skip (${contextLabel}): fileKeyPresent=${!!figmaFileKey} ` +
         `assetKeyPresent=true reason=existing_asset_key`
@@ -15033,10 +15396,11 @@ async function ingestFigmaAssetsIntoProject(
       assetBudget,
       activationToken,
       operationGuard,
-      figmaAssetDedupKey
+      figmaAssetDedupKey,
+      signal
     );
 
-    if (!isCurrent()) return { addedCount, complete: false };
+    if (!isCurrent()) return { items, complete: false, aborted: true };
     if (!localPath) {
       complete = false;
       console.log(
@@ -15050,8 +15414,32 @@ async function ingestFigmaAssetsIntoProject(
       }
       continue;
     }
+    const item = { asset, figmaFileKey, figmaAssetIdentity, figmaAssetDedupKey, assetFormat, localPath };
+    items.push(item);
+    if (typeof onItem === 'function') {
+      const accepted = onItem(item);
+      if (accepted === false) return { items, complete: false, aborted: true };
+    } else {
+      // A later asset with the same identity in this batch is not downloaded again.
+      context.existingFigmaAssetKeys.add(figmaAssetDedupKey);
+    }
+  }
+  return { items, complete, aborted: false };
+}
+
+/**
+ * The write half of an import: the per-asset write pair (the row, then its
+ * provenance), checked against the fresh project.  Synchronous.
+ * @returns {{addedCount: number, complete: boolean}}
+ */
+function insertDownloadedFigmaAssets(projectId, project, context, items, contextLabel = 'scan', isCurrent = () => true) {
+  let addedCount = 0;
+  let complete = true;
+  for (const item of items) {
+    if (!isCurrent()) return { addedCount, complete: false };
+    const { asset, figmaFileKey, figmaAssetIdentity, figmaAssetDedupKey, assetFormat, localPath } = item;
     const normalizedLocalPath = normalizeTrackedFilePath(localPath);
-    if (existingPaths.has(normalizedLocalPath)) {
+    if (context.existingPaths.has(normalizedLocalPath)) {
       const existingPathRecord = (project.files || []).find(file => (
         normalizeTrackedFilePath(file && file.path) === normalizedLocalPath &&
         file.source === 'figma-auto' &&
@@ -15127,10 +15515,10 @@ async function ingestFigmaAssetsIntoProject(
         return null;
       });
       addedCount++;
-      existingPaths.add(normalizedLocalPath);
-      if (figmaAssetDedupKey) existingFigmaAssetKeys.add(figmaAssetDedupKey);
+      context.existingPaths.add(normalizedLocalPath);
+      if (figmaAssetDedupKey) context.existingFigmaAssetKeys.add(figmaAssetDedupKey);
     } else {
-      const currentProject = getProjects().find(item => item.id === projectId);
+      const currentProject = getProjects().find(candidate => candidate.id === projectId);
       const currentProjectHasAsset = (currentProject && currentProject.files || []).some(file => (
         getFigmaAssetDedupKey(file) === figmaAssetDedupKey
       ));
@@ -15141,13 +15529,46 @@ async function ingestFigmaAssetsIntoProject(
       );
     }
   }
-
   return { addedCount, complete };
 }
 
 /**
+ * Download Figma scan assets and insert them into project state, each asset
+ * right after its download (the pre-package scan's own import).
+ * @returns {Promise<{addedCount: number, complete: boolean}>}
+ */
+async function ingestFigmaAssetsIntoProject(
+  projectId,
+  project,
+  assets,
+  contextLabel = 'scan',
+  activationToken = null,
+  operationGuard = null
+) {
+  const isCurrent = () => isBoundWatchingActivationCurrent(projectId, activationToken) && (!operationGuard || operationGuard());
+  if (!Array.isArray(assets)) return { addedCount: 0, complete: false };
+  if (assets.length === 0) return { addedCount: 0, complete: isCurrent() };
+  if (!isCurrent()) return { addedCount: 0, complete: false };
+
+  const context = createFigmaIngestContext(project);
+  let addedCount = 0;
+  let complete = true;
+  const downloaded = await downloadFigmaAssetsForIngest(projectId, context, assets, contextLabel, activationToken, operationGuard, {
+    onItem: (item) => {
+      const inserted = insertDownloadedFigmaAssets(projectId, project, context, [item], contextLabel, isCurrent);
+      addedCount += inserted.addedCount;
+      if (!inserted.complete) complete = false;
+      return isCurrent();
+    },
+  });
+  return { addedCount, complete: complete && downloaded.complete && !downloaded.aborted };
+}
+
+/**
  * Poll Figma API for recent files and extract assets.
- * Runs on watch session start and every 60 seconds.
+ * Runs on watch session start and every 60 seconds.  The read runs on the
+ * Figma read lane, outside the watcher slot; what it found is written only
+ * by commitFigmaScanResult.
  */
 async function pollFigmaForProjectCore(projectId, isInitialScan = false, activationToken = null, watcherGeneration = null, pollOptions = {}) {
   const trigger = ['initial', 'timer', 'manual', 'link-change'].includes(pollOptions && pollOptions.trigger)
@@ -15167,17 +15588,12 @@ async function pollFigmaForProjectCore(projectId, isInitialScan = false, activat
   const rateLimitRetryAt = getFigmaRateLimitRetryAt(projectId, project);
   if (rateLimitRetryAt > scanStartedAt) {
     const warning = figmaRateLimitWarning();
-    updateFigmaSessionRateLimitWarning(projectId, rateLimitRetryAt);
-    sendToRenderer('figma:scan-complete', {
-      projectId,
-      filesFound: 0,
-      assetsFound: 0,
-      addedCount: 0,
-      errors: [],
-      timestamp: Date.now(),
-      warning,
+    await submitFigmaCommit(projectId, {
+      ...captureFigmaCommitFence(projectId, activationToken),
+      kind: 'rate-limit-backoff',
       retryAt: rateLimitRetryAt,
-      retryAfterMs: rateLimitRetryAt - scanStartedAt
+      scanStartedAt,
+      warning,
     });
     return {
       skipped: true,
@@ -15201,18 +15617,92 @@ async function pollFigmaForProjectCore(projectId, isInitialScan = false, activat
   }
   if (!token) {
     stopFigmaPolling(projectId);
-    const warningUpdate = markProjectFigmaConnectionUnavailable(projectId);
-    if (warningUpdate) sendToRenderer('project:updated', { projectId });
-    sendToRenderer('figma:auth-error', { projectId, error: 'Figma is not connected — reconnect in Settings' });
+    await submitFigmaCommit(projectId, {
+      ...captureFigmaCommitFence(projectId, activationToken),
+      kind: 'not-connected',
+    });
     return { skipped: true, reason: 'not-connected' }; // Figma not connected
   }
+  if (figmaInProgress.has(projectId)) return { skipped: true, reason: 'in-progress' };
 
   figmaInProgress.add(projectId);
-
+  const readOwner = openFigmaReadOwner(projectId, 'session');
+  let read;
   try {
-    const ensuredSession = ensureProjectFigmaSession(projectId);
+    read = await readFigmaScanOutcome({
+      projectId,
+      project,
+      parser,
+      token,
+      isInitialScan,
+      activationToken,
+      watcherGeneration,
+      trigger,
+      scanStartedAt,
+      readOwner,
+    });
+  } finally {
+    closeFigmaReadOwner(readOwner);
+    // The read is over: its in-progress flag is released whether or not its
+    // commit can land now.
+    if (activationToken === null || watchingActivationTokens.get(projectId) === activationToken) {
+      figmaInProgress.delete(projectId);
+    }
+    scheduleDeletedProjectCacheCleanup(projectId);
+    if (figmaRescanAfterLinkChange.has(projectId) && !figmaInProgress.has(projectId)) {
+      const rescanToken = figmaRescanAfterLinkChange.get(projectId);
+      figmaRescanAfterLinkChange.delete(projectId);
+      if (isActiveWatchingProject(projectId, rescanToken)) requestFigmaRescanAfterLinkChange(projectId, rescanToken);
+    }
+  }
+  if (!read.outcome) return read.result;
+  const commit = await submitFigmaCommit(projectId, read.outcome);
+  if (commit && commit.committed === true) return commit.result;
+  if (commit && commit.commitPending === true) return read.pendingResult;
+  return { skipped: true, reason: (commit && commit.reason) || 'figma-commit-superseded' };
+}
+
+// The session a read uses: the stored one, or (when it is stale) the same
+// snapshot built in memory.  The commit stores it.
+function getFigmaSessionForRead(project) {
+  const existingSession = project && project.figmaSession;
+  if (
+    existingSession &&
+    existingSession.startedAt === project.watchStartedAt &&
+    existingSession.scopeMode === getProjectFigmaScopeMode(project)
+  ) {
+    return existingSession;
+  }
+  return project ? buildFigmaSessionSnapshot(project, store.get('settings') || {}) : null;
+}
+
+// The READ half of a poll: version check, decide, the streamed read through
+// the lane, the image map and the downloads.  It writes no project state
+// except the baseline's pending lock.  Returns { result } when there is
+// nothing to commit, or { outcome, pendingResult }.
+async function readFigmaScanOutcome({
+  projectId,
+  project,
+  parser,
+  token,
+  isInitialScan,
+  activationToken,
+  watcherGeneration,
+  trigger,
+  scanStartedAt,
+  readOwner,
+}) {
+  const fence = captureFigmaCommitFence(projectId, activationToken);
+  const readSequence = nextFigmaReadSequence();
+  // A scan is current only for the same link, scope and Figma connection.
+  const isFigmaScopeCurrent = () => (
+    getFigmaScopeRevision(projectId) === fence.scopeRevision &&
+    figmaConnectionGeneration === fence.connectionGeneration &&
+    !readOwner.closed
+  );
+  try {
     const latestProject = getProjects().find(p => p.id === projectId) || project;
-    const figmaSession = latestProject.figmaSession || ensuredSession || null;
+    const figmaSession = getFigmaSessionForRead(latestProject);
     const rawTrackedFiles = (figmaSession && Array.isArray(figmaSession.trackedFiles)) ? figmaSession.trackedFiles : [];
     const scanTrackedFiles = expandFigmaTrackedFilesForScan(rawTrackedFiles);
     const teamIds = (figmaSession && Array.isArray(figmaSession.teamIds)) ? figmaSession.teamIds : [];
@@ -15221,13 +15711,8 @@ async function pollFigmaForProjectCore(projectId, isInitialScan = false, activat
     const trackedCandidateCount = new Set(
       fileKeys.filter(key => typeof key === 'string' && key.trim())
     ).size;
-    const figmaScopeRevision = getFigmaScopeRevision(projectId);
-    const scanConnectionGeneration = figmaConnectionGeneration;
-    // A scan is current only for the same link, scope and Figma connection.
-    const isFigmaScopeCurrent = () => (
-      getFigmaScopeRevision(projectId) === figmaScopeRevision &&
-      figmaConnectionGeneration === scanConnectionGeneration
-    );
+    // The pending lock only: it keeps a local baseline from closing while
+    // the first Figma snapshot is still being read.
     const baselineScan = teamIds.length > 0 || fileKeys.length > 0
       ? beginFigmaAssetBaselineScan(projectId, scanStartedAt)
       : null;
@@ -15262,7 +15747,7 @@ async function pollFigmaForProjectCore(projectId, isInitialScan = false, activat
         (trigger === 'timer' && Number.isSafeInteger(lastNoMetaCheckAt) && scanStartedAt - lastNoMetaCheckAt < FIGMA_NO_META_RECHECK_MS)
       )
     ) {
-      return { skipped: true, reason: 'version-source-paced' };
+      return { result: { skipped: true, reason: 'version-source-paced' } };
     }
     const readDecider = createFigmaReadDecider({
       projectId,
@@ -15272,7 +15757,8 @@ async function pollFigmaForProjectCore(projectId, isInitialScan = false, activat
       now: scanStartedAt,
     });
 
-    // Run auto-track scan
+    // Run auto-track scan.  Each file's read joins or starts a read on the
+    // lane, and stops when this poll's owner is closed.
     const scanResult = await parser.autoTrackScan({
       sinceMs,
       maxAgeDays: isInitialScan ? 30 : 7,
@@ -15283,17 +15769,19 @@ async function pollFigmaForProjectCore(projectId, isInitialScan = false, activat
       decideFileRead: readDecider.decide,
       noMeta,
       noDepthFallback: requestState.rateLimitType === 'low' && (trigger === 'timer' || trigger === 'initial'),
-      token
+      token,
+      signal: readOwner.signal,
+      readFile: createFigmaLaneReadFile(readOwner),
     });
     if (!isActiveWatchingProject(projectId, activationToken)) {
-      return { skipped: true, reason: 'watch-session-superseded' };
+      return { result: { skipped: true, reason: 'watch-session-superseded' } };
     }
 
     if (watcherGeneration !== null && !getWatcherCoordinator(projectId).isCurrent(projectId, watcherGeneration)) {
-      return { skipped: true, reason: 'watch-session-superseded' };
+      return { result: { skipped: true, reason: 'watch-session-superseded' } };
     }
     if (!isFigmaScopeCurrent()) {
-      return { skipped: true, reason: 'figma-scope-superseded' };
+      return { result: { skipped: true, reason: 'figma-scope-superseded' } };
     }
     // Only a current scan may record what it learned about the token.
     const requestStatePatch = {};
@@ -15303,9 +15791,6 @@ async function pollFigmaForProjectCore(projectId, isInitialScan = false, activat
       requestStatePatch.rateLimitType = scanResult.rateLimitType;
     }
     if (Object.keys(requestStatePatch).length > 0) updateFigmaRequestState(requestStatePatch);
-    const scopeStateResult = mergeFigmaScopeEntriesIntoSession(projectId, scanResult.scopeEntries || []);
-    const activeProject = getProjects().find(p => p.id === projectId) || latestProject;
-    let activeWarnings = (((activeProject || {}).figmaSession || {}).warnings) || [];
     const candidateDiagnostics = summarizeFigmaCandidateDiagnosticsForLog(scanResult.candidateDiagnostics);
     if (candidateDiagnostics) {
       console.log(`[crate][figma] candidate diagnostics: ${JSON.stringify(candidateDiagnostics)}`);
@@ -15321,6 +15806,182 @@ async function pollFigmaForProjectCore(projectId, isInitialScan = false, activat
     if (isRateLimited) {
       scanResult.assets = [];
       rateLimitRetryAt = setFigmaRateLimitBackoff(projectId, retryAfterMs);
+    }
+
+    let authFailed = false;
+    if (scanResult.errors.length > 0) {
+      console.warn('[crate][figma] Scan errors:', summarizeFigmaErrorsForLog(scanResult.errors));
+      // Detect token expiry / auth failures — stop polling instead of retrying every 60s
+      const hasInvalidTokenDiagnostic = hasFigmaInvalidTokenDiagnostic(candidateDiagnostics);
+      if (hasFigmaAuthError(scanResult.errors) || hasInvalidTokenDiagnostic) {
+        console.error('[crate][figma] Token appears expired or revoked — stopping Figma polling for project', projectId);
+        stopFigmaPolling(projectId);
+        authFailed = true;
+      }
+    }
+
+    let downloads = null;
+    const assetsFound = scanResult.assets.length;
+    if (!authFailed && assetsFound > 0) {
+      console.log(`[crate][figma] Found ${scanResult.files.length} files, ${assetsFound} assets`);
+      // Downloads run here, outside the watcher slot; only the commit writes
+      // the rows.
+      const scopedAssets = scanResult.assets.map((asset) => ({
+        ...asset,
+        figmaScopeMode: getProjectFigmaScopeMode(latestProject)
+      }));
+      downloads = await downloadFigmaAssetsForIngest(
+        projectId,
+        createFigmaIngestContext(project),
+        scopedAssets,
+        'poll',
+        activationToken,
+        isFigmaScopeCurrent,
+        { signal: readOwner.signal }
+      );
+      if (
+        !isActiveWatchingProject(projectId, activationToken) ||
+        (watcherGeneration !== null && !getWatcherCoordinator(projectId).isCurrent(projectId, watcherGeneration))
+      ) {
+        return { result: { skipped: true, reason: 'watch-session-superseded' } };
+      }
+      if (!isFigmaScopeCurrent()) {
+        return { result: { skipped: true, reason: 'figma-scope-superseded' } };
+      }
+    }
+
+    const scanErrors = sanitizeFigmaRendererIssues(scanResult.errors);
+    const outcome = {
+      ...fence,
+      kind: 'scan',
+      readSequence,
+      readKeys: getFigmaReadOrderKeys(scanTrackedFiles),
+      authFailed,
+      scanStartedAt,
+      teamIds,
+      fileKeys,
+      scanResult: {
+        files: scanResult.files,
+        errors: scanResult.errors,
+        warnings: scanResult.warnings,
+        scopeEntries: scanResult.scopeEntries,
+      },
+      assetsFound,
+      decisions: readDecider.decisions,
+      candidateDiagnostics,
+      isRateLimited,
+      rateLimitRetryAt,
+      canEstablishFigmaBaseline,
+      baselinePendingAt: baselineScan ? baselineScan.pendingAt : null,
+      downloads,
+    };
+    const pendingResult = authFailed
+      ? {
+        skipped: true,
+        reason: 'auth-failed',
+        projectId,
+        error: 'Figma token expired or invalid — reconnect in Settings',
+        commitPending: true,
+      }
+      : {
+        projectId,
+        filesFound: scanResult.files.length,
+        assetsFound,
+        addedCount: 0,
+        errors: scanErrors,
+        warning: null,
+        candidateDiagnostics,
+        commitPending: true,
+        ...(isRateLimited ? { rateLimited: true } : {}),
+        ...(rateLimitRetryAt ? { retryAt: rateLimitRetryAt, retryAfterMs: rateLimitRetryAt - Date.now() } : {})
+      };
+    return { outcome, pendingResult };
+  } catch (e) {
+    if (activationToken !== null && !isActiveWatchingProject(projectId, activationToken)) {
+      return { result: { skipped: true, reason: 'watch-session-superseded' } };
+    }
+    const safeError = sanitizeFigmaRendererIssue(e);
+    console.error('[crate][figma] pollFigmaForProject error:', safeError);
+    // Detect token expiry / auth failures at the network level
+    const msg = (e.message || '').toLowerCase();
+    const authFailed = msg.includes('401') || msg.includes('unauthorized') || msg.includes('token invalid') ||
+      msg.includes('invalid figma api token') || msg.includes('personal access token');
+    if (authFailed) {
+      console.error('[crate][figma] Token appears expired or revoked — stopping Figma polling for project', projectId);
+      stopFigmaPolling(projectId);
+    }
+    return {
+      outcome: { ...fence, kind: 'scan-error', safeError, authFailed },
+      pendingResult: authFailed
+        ? { skipped: true, reason: 'auth-failed', projectId, error: safeError, commitPending: true }
+        : { projectId, error: safeError, commitPending: true },
+    };
+  }
+}
+
+/**
+ * The one Figma commit.  Every Figma write that follows a read lands here:
+ * the session merge, rate-limit and connection state, the scan-state row,
+ * the baseline, the asset rows and the renderer events.  It runs in the
+ * watcher slot and never awaits, so the package check below is made in the
+ * same synchronous turn as every write.  A skipped commit keeps its result.
+ */
+function commitFigmaScanResult(projectId) {
+  const outcome = figmaPendingCommits.get(projectId);
+  if (!outcome) return { skipped: true, reason: 'no-pending-commit' };
+  if (!isFigmaCommitFenceCurrent(outcome) || isFigmaReadSuperseded(projectId, outcome.readKeys, outcome.readSequence)) {
+    figmaPendingCommits.delete(projectId);
+    return { skipped: true, reason: 'figma-commit-superseded' };
+  }
+  if (isFigmaCommitBlockedByPackage(projectId)) {
+    return { skipped: true, reason: 'package-active' };
+  }
+  figmaPendingCommits.delete(projectId);
+  clearFigmaCommitRetryTimer(projectId);
+  figmaCommitInProgress.add(projectId);
+  const isCurrent = () => isFigmaCommitFenceCurrent(outcome);
+  try {
+    if (outcome.kind === 'rate-limit-backoff') {
+      updateFigmaSessionRateLimitWarning(projectId, outcome.retryAt);
+      sendToRenderer('figma:scan-complete', {
+        projectId,
+        filesFound: 0,
+        assetsFound: 0,
+        addedCount: 0,
+        errors: [],
+        timestamp: Date.now(),
+        warning: outcome.warning,
+        retryAt: outcome.retryAt,
+        retryAfterMs: outcome.retryAt - outcome.scanStartedAt
+      });
+      return { committed: true, result: null };
+    }
+
+    if (outcome.kind === 'not-connected' || (outcome.kind === 'scan-error' && outcome.authFailed)) {
+      const warningUpdate = markProjectFigmaConnectionUnavailable(projectId);
+      if (warningUpdate) sendToRenderer('project:updated', { projectId });
+      if (outcome.kind === 'scan-error') {
+        sendToRenderer('figma:scan-error', { projectId, error: outcome.safeError });
+        sendToRenderer('figma:auth-error', { projectId, error: 'Figma token expired or invalid — reconnect in Settings' });
+        return { committed: true, result: { skipped: true, reason: 'auth-failed', projectId, error: outcome.safeError } };
+      }
+      sendToRenderer('figma:auth-error', { projectId, error: 'Figma is not connected — reconnect in Settings' });
+      return { committed: true, result: { skipped: true, reason: 'not-connected' } };
+    }
+
+    if (outcome.kind === 'scan-error') {
+      sendToRenderer('figma:scan-error', { projectId, error: outcome.safeError });
+      return { committed: true, result: { projectId, error: outcome.safeError } };
+    }
+
+    // kind 'scan'
+    const { scanResult, candidateDiagnostics, isRateLimited, rateLimitRetryAt, teamIds, fileKeys, scanStartedAt } = outcome;
+    noteFigmaReadWritten(projectId, outcome.readKeys, outcome.readSequence);
+    ensureProjectFigmaSession(projectId);
+    const scopeStateResult = mergeFigmaScopeEntriesIntoSession(projectId, scanResult.scopeEntries || []);
+    const activeProject = getProjects().find(p => p.id === projectId);
+    let activeWarnings = (((activeProject || {}).figmaSession || {}).warnings) || [];
+    if (isRateLimited) {
       const rateLimitScopeUpdate = updateFigmaSessionRateLimitWarning(projectId, rateLimitRetryAt);
       if (rateLimitScopeUpdate) {
         sendToRenderer('project:updated', { projectId });
@@ -15332,40 +15993,32 @@ async function pollFigmaForProjectCore(projectId, isInitialScan = false, activat
       if (clearedRateLimit) sendToRenderer('project:updated', { projectId });
     }
 
-    if (scanResult.errors.length > 0) {
-      console.warn('[crate][figma] Scan errors:', summarizeFigmaErrorsForLog(scanResult.errors));
-      // Detect token expiry / auth failures — stop polling instead of retrying every 60s
-      const hasInvalidTokenDiagnostic = hasFigmaInvalidTokenDiagnostic(candidateDiagnostics);
-      if (hasFigmaAuthError(scanResult.errors) || hasInvalidTokenDiagnostic) {
-        console.error('[crate][figma] Token appears expired or revoked — stopping Figma polling for project', projectId);
-        stopFigmaPolling(projectId);
-        const warningUpdate = markProjectFigmaConnectionUnavailable(projectId);
-        if (warningUpdate) sendToRenderer('project:updated', { projectId });
-        // Notify renderer about auth failure
-        sendToRenderer('figma:auth-error', { projectId, error: 'Figma token expired or invalid — reconnect in Settings' });
-        return {
+    if (outcome.authFailed) {
+      const warningUpdate = markProjectFigmaConnectionUnavailable(projectId);
+      if (warningUpdate) sendToRenderer('project:updated', { projectId });
+      // Notify renderer about auth failure
+      sendToRenderer('figma:auth-error', { projectId, error: 'Figma token expired or invalid — reconnect in Settings' });
+      return {
+        committed: true,
+        result: {
           skipped: true,
           reason: 'auth-failed',
           projectId,
           error: 'Figma token expired or invalid — reconnect in Settings'
-        };
-      }
+        },
+      };
     }
 
-    if (scanResult.assets.length === 0) {
+    if (!outcome.downloads) {
       // Nothing to download: a read is complete unless rate limiting cut it short.
-      if (isFigmaScopeCurrent()) recordFigmaScanStateAfterRead({
+      recordFigmaScanStateAfterRead({
         projectId,
         scopeEntries: scanResult.scopeEntries,
-        decisions: readDecider.decisions,
+        decisions: outcome.decisions,
         ingestionComplete: !isRateLimited,
       });
-      if (canEstablishFigmaBaseline && isFigmaScopeCurrent()) {
-        completeFigmaAssetBaselineScan(projectId, scanStartedAt, () => (
-          isFigmaScopeCurrent() &&
-          isActiveWatchingProject(projectId, activationToken) &&
-          (watcherGeneration === null || getWatcherCoordinator(projectId).isCurrent(projectId, watcherGeneration))
-        ), baselineScan.pendingAt);
+      if (outcome.canEstablishFigmaBaseline) {
+        completeFigmaAssetBaselineScan(projectId, scanStartedAt, isCurrent, outcome.baselinePendingAt);
       }
       // Notify renderer even when no assets found
       const scanErrors = sanitizeFigmaRendererIssues(scanResult.errors);
@@ -15397,57 +16050,47 @@ async function pollFigmaForProjectCore(projectId, isInitialScan = false, activat
       }
       figmaScanTimestamps.set(projectId, scanStartedAt);
       return {
-        projectId,
-        filesFound: scanResult.files.length,
-        assetsFound: 0,
-        addedCount: 0,
-        errors: scanErrors,
-        warning: sessionWarning,
-        candidateDiagnostics,
-        ...(isRateLimited ? { rateLimited: true } : {}),
-        ...(rateLimitRetryAt ? { retryAt: rateLimitRetryAt, retryAfterMs: rateLimitRetryAt - Date.now() } : {})
+        committed: true,
+        result: {
+          projectId,
+          filesFound: scanResult.files.length,
+          assetsFound: 0,
+          addedCount: 0,
+          errors: scanErrors,
+          warning: sessionWarning,
+          candidateDiagnostics,
+          ...(isRateLimited ? { rateLimited: true } : {}),
+          ...(rateLimitRetryAt ? { retryAt: rateLimitRetryAt, retryAfterMs: rateLimitRetryAt - Date.now() } : {})
+        },
       };
     }
 
-    console.log(`[crate][figma] Found ${scanResult.files.length} files, ${scanResult.assets.length} assets`);
+    // The per-asset write pair, against the project as it is now.
+    const freshProject = getProjects().find(p => p.id === projectId);
+    const inserted = freshProject
+      ? insertDownloadedFigmaAssets(
+        projectId,
+        freshProject,
+        createFigmaIngestContext(freshProject),
+        outcome.downloads.items,
+        'poll',
+        isCurrent
+      )
+      : { addedCount: 0, complete: false };
+    const ingestionComplete = outcome.downloads.complete === true &&
+      outcome.downloads.aborted !== true &&
+      inserted.complete === true;
 
-    // Download assets and add to project
-    const scopedAssets = scanResult.assets.map((asset) => ({
-      ...asset,
-      figmaScopeMode: getProjectFigmaScopeMode(latestProject)
-    }));
-    const ingestion = await ingestFigmaAssetsIntoProject(
-      projectId,
-      project,
-      scopedAssets,
-      'poll',
-      activationToken,
-      isFigmaScopeCurrent
-    );
-    if (
-      !isActiveWatchingProject(projectId, activationToken) ||
-      (watcherGeneration !== null && !getWatcherCoordinator(projectId).isCurrent(projectId, watcherGeneration))
-    ) {
-      return { skipped: true, reason: 'watch-session-superseded' };
-    }
-    if (!isFigmaScopeCurrent()) {
-      return { skipped: true, reason: 'figma-scope-superseded' };
-    }
-
-    if (isFigmaScopeCurrent()) recordFigmaScanStateAfterRead({
+    recordFigmaScanStateAfterRead({
       projectId,
       scopeEntries: scanResult.scopeEntries,
-      decisions: readDecider.decisions,
-      ingestionComplete: ingestion.complete === true && !isRateLimited,
+      decisions: outcome.decisions,
+      ingestionComplete: ingestionComplete && !isRateLimited,
     });
-    if (canEstablishFigmaBaseline && ingestion.complete) {
-      completeFigmaAssetBaselineScan(projectId, scanStartedAt, () => (
-        isFigmaScopeCurrent() &&
-        isActiveWatchingProject(projectId, activationToken) &&
-        (watcherGeneration === null || getWatcherCoordinator(projectId).isCurrent(projectId, watcherGeneration))
-      ), baselineScan.pendingAt);
+    if (outcome.canEstablishFigmaBaseline && ingestionComplete) {
+      completeFigmaAssetBaselineScan(projectId, scanStartedAt, isCurrent, outcome.baselinePendingAt);
     }
-    const addedCount = ingestion.addedCount;
+    const addedCount = inserted.addedCount;
 
     if (addedCount > 0) {
       // Update activity timestamp
@@ -15455,7 +16098,7 @@ async function pollFigmaForProjectCore(projectId, isInitialScan = false, activat
       inactivityNotified.delete(projectId);
 
       // Notify renderer
-      sendProjectFileStateToRenderer(projectId, activationToken);
+      sendProjectFileStateToRenderer(projectId, outcome.activationToken);
 
       console.log(`[crate][figma] Added ${addedCount} Figma assets to project ${projectId}`);
     }
@@ -15479,7 +16122,7 @@ async function pollFigmaForProjectCore(projectId, isInitialScan = false, activat
     sendToRenderer('figma:scan-complete', {
       projectId,
       filesFound: scanResult.files.length,
-      assetsFound: scanResult.assets.length,
+      assetsFound: outcome.assetsFound,
       addedCount,
       errors,
       timestamp: Date.now(),
@@ -15490,43 +16133,24 @@ async function pollFigmaForProjectCore(projectId, isInitialScan = false, activat
 
     figmaScanTimestamps.set(projectId, scanStartedAt);
     return {
-      projectId,
-      filesFound: scanResult.files.length,
-      assetsFound: scanResult.assets.length,
-      addedCount,
-      errors,
-      warning,
-      candidateDiagnostics,
-      ...(rateLimitRetryAt ? { retryAt: rateLimitRetryAt, retryAfterMs: rateLimitRetryAt - Date.now() } : {})
+      committed: true,
+      result: {
+        projectId,
+        filesFound: scanResult.files.length,
+        assetsFound: outcome.assetsFound,
+        addedCount,
+        errors,
+        warning,
+        candidateDiagnostics,
+        ...(rateLimitRetryAt ? { retryAt: rateLimitRetryAt, retryAfterMs: rateLimitRetryAt - Date.now() } : {})
+      },
     };
-  } catch (e) {
-    if (activationToken !== null && !isActiveWatchingProject(projectId, activationToken)) {
-      return { skipped: true, reason: 'watch-session-superseded' };
-    }
-    const safeError = sanitizeFigmaRendererIssue(e);
-    console.error('[crate][figma] pollFigmaForProject error:', safeError);
-    sendToRenderer('figma:scan-error', { projectId, error: safeError });
-    // Detect token expiry / auth failures at the network level
-    const msg = (e.message || '').toLowerCase();
-    if (msg.includes('401') || msg.includes('unauthorized') || msg.includes('token invalid') || msg.includes('invalid figma api token') || msg.includes('personal access token')) {
-      console.error('[crate][figma] Token appears expired or revoked — stopping Figma polling for project', projectId);
-      stopFigmaPolling(projectId);
-      const warningUpdate = markProjectFigmaConnectionUnavailable(projectId);
-      if (warningUpdate) sendToRenderer('project:updated', { projectId });
-      sendToRenderer('figma:auth-error', { projectId, error: 'Figma token expired or invalid — reconnect in Settings' });
-      return { skipped: true, reason: 'auth-failed', projectId, error: safeError };
-    }
-    return { projectId, error: safeError };
   } finally {
-    if (activationToken === null || watchingActivationTokens.get(projectId) === activationToken) {
-      figmaInProgress.delete(projectId);
-    }
-    scheduleDeletedProjectCacheCleanup(projectId);
-    if (figmaRescanAfterLinkChange.has(projectId) && !figmaInProgress.has(projectId)) {
-      const rescanToken = figmaRescanAfterLinkChange.get(projectId);
-      figmaRescanAfterLinkChange.delete(projectId);
-      if (isActiveWatchingProject(projectId, rescanToken)) requestFigmaRescanAfterLinkChange(projectId, rescanToken);
-    }
+    figmaCommitInProgress.delete(projectId);
+    // Defensive: the check above admits no commit while a review is open, so
+    // a token left here can only be an expired one.  A Figma write never
+    // leaves a review standing.
+    if (currentPackageReviewTokenByProject.has(projectId)) invalidatePackageReviewForProject(projectId);
   }
 }
 
@@ -15537,15 +16161,19 @@ function requestFigmaRescanAfterLinkChange(projectId, activationToken) {
     figmaRescanAfterLinkChange.set(projectId, activationToken);
     return;
   }
-  void runBackgroundWatcherOperation(projectId, 'figma', (watcherGeneration) => (
-    pollFigmaForProjectCore(projectId, true, activationToken, watcherGeneration, { trigger: 'link-change' })
-  )).catch(() => {});
+  // A link change reads that file once, at once, on the read lane.
+  void Promise.resolve(pollFigmaForProjectCore(projectId, true, activationToken, null, { trigger: 'link-change' }))
+    .catch(() => {});
 }
 
 async function pollFigmaForProject(projectId, isInitialScan = false, activationToken = null) {
-  return runBackgroundWatcherOperation(projectId, 'figma', (watcherGeneration) => (
-    pollFigmaForProjectCore(projectId, isInitialScan, activationToken, watcherGeneration)
-  ));
+  // The read runs on the Figma read lane, never in the watcher slot.  Like
+  // the lsof poll, a recurring poll does not start during a package scan.
+  const snapshot = getWatcherCoordinator(projectId).snapshot(projectId);
+  if (snapshot.cancelled || snapshot.packageScanActive) {
+    return { skipped: true, reason: 'coordinator-paused' };
+  }
+  return pollFigmaForProjectCore(projectId, isInitialScan, activationToken, null);
 }
 
 /**
@@ -15602,6 +16230,8 @@ async function startFigmaPolling(projectId, activationToken = null) {
  */
 function stopFigmaPolling(projectId) {
   figmaRescanAfterLinkChange.delete(projectId);
+  // This project's session reads stop; a package scan's read does not.
+  closeFigmaReadOwners(projectId, ['session']);
   const intervalId = figmaPollers.get(projectId);
   if (intervalId) {
     clearInterval(intervalId);
@@ -24972,14 +25602,29 @@ end if`;
           `teamCount=${teamIds.length} ` +
           `sinceMs=${watchStart} lastScanMs=null watchStart=${watchStart}`
         );
-        const figmaScanResult = await parser.autoTrackScan({
-          sinceMs: watchStart,
-          maxAgeDays: 30,
-          maxFiles: 20,
-          teamIds,
-          fileKeys,
-          scopeEntries: scanTrackedFiles
-        });
+        // The package scan reads on the Figma read lane: it joins a read of
+        // the same file that is already running instead of starting another,
+        // and waits at most FIGMA_PREPACKAGE_READ_WAIT_MS.  A read it could
+        // not finish is a failed read, so packaging stays blocked.
+        const prePackageReadOwner = openFigmaReadOwner(projectId, 'pre-package');
+        const prePackageReadSequence = nextFigmaReadSequence();
+        let figmaScanResult;
+        try {
+          figmaScanResult = await parser.autoTrackScan({
+            sinceMs: watchStart,
+            maxAgeDays: 30,
+            maxFiles: 20,
+            teamIds,
+            fileKeys,
+            scopeEntries: scanTrackedFiles,
+            signal: prePackageReadOwner.signal,
+            readFile: createFigmaLaneReadFile(prePackageReadOwner, {
+              deadlineAt: Date.now() + FIGMA_PREPACKAGE_READ_WAIT_MS,
+            }),
+          });
+        } finally {
+          closeFigmaReadOwner(prePackageReadOwner);
+        }
         if (!operationCurrent()) return null;
         if (!isFigmaScopeCurrent()) {
           figmaPackageError = FIGMA_PACKAGE_TRANSFER_ERROR;
@@ -24997,6 +25642,8 @@ end if`;
           updateFigmaRequestState({ rateLimitType: figmaScanResult.rateLimitType });
         }
         mergeFigmaScopeEntriesIntoSession(projectId, figmaScanResult.scopeEntries || []);
+        // Anything read before this pass may no longer overwrite what it wrote.
+        noteFigmaReadWritten(projectId, getFigmaReadOrderKeys(scanTrackedFiles), prePackageReadSequence);
         const candidateDiagnostics = summarizeFigmaCandidateDiagnosticsForLog(figmaScanResult.candidateDiagnostics);
         const retryAfterMs = getFigmaScanRetryAfterMs(figmaScanResult);
         const isRateLimited = figmaScanResult.rateLimited === true ||
@@ -25148,9 +25795,11 @@ end if`;
         if (packageScanSettlements.get(projectId) !== settlement) return;
         packageScanSettlements.delete(projectId);
         scanInFlight.delete(projectId);
+        retryPendingFigmaCommits(projectId);
       });
     } else {
       scanInFlight.delete(projectId);
+      retryPendingFigmaCommits(projectId);
     }
     scheduleDeletedProjectCacheCleanup(projectId);
   }
@@ -25677,11 +26326,12 @@ function findEmbeddedPsdLinkedFileMatch(file, linkedFiles) {
   return matches.length === 1 ? matches[0] : null;
 }
 
+// A Figma read on the read lane is never counted: only a commit, which is
+// short, holds the package drain.
 function hasInFlightPackageInputScan(projectId) {
   return scanInFlight.has(projectId) ||
     hasInFlightAssetBaselineScan(projectId) ||
-    figmaInProgress.has(projectId) ||
-    figmaManualScanInFlight.has(projectId);
+    figmaCommitInProgress.has(projectId);
 }
 
 async function waitForPackageInputScans(projectId, timeoutMs = PACKAGE_SCAN_WAIT_TIMEOUT_MS) {
@@ -27671,6 +28321,8 @@ function invalidatePackageReviewForProject(projectId) {
   const token = currentPackageReviewTokenByProject.get(projectId);
   if (token) packageReviewSnapshots.delete(token);
   currentPackageReviewTokenByProject.delete(projectId);
+  // A Figma result held for this review is retried (after this turn).
+  if (token && figmaPendingCommits.has(projectId)) scheduleFigmaCommitRetry(projectId, 0);
 }
 
 function invalidateAllPackageReviews() {
@@ -27678,6 +28330,7 @@ function invalidateAllPackageReviews() {
   packageReviewSnapshots.clear();
   currentPackageReviewTokenByProject.clear();
   verifiedPsdProofHandoffs.clear();
+  for (const projectId of figmaPendingCommits.keys()) scheduleFigmaCommitRetry(projectId, 0);
 }
 
 // Consent is private to the issuing account lifetime. The local sequence also
@@ -27885,6 +28538,9 @@ async function refreshedPackageReviewChangedResult(projectId, isCurrent = null, 
 }
 
 registerTrustedIpcHandler('projects:prepare-package-review', async (event, projectId, outputPath, preScanProofToken) => {
+  // While a review is prepared, Figma commits for this project wait.
+  beginPackageReviewPreparing(projectId);
+  try {
   const accountAuthorization = capturePackageReviewAuthorization();
   if (packageInFlight) {
     if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(projectId, preScanProofToken);
@@ -27944,6 +28600,28 @@ registerTrustedIpcHandler('projects:prepare-package-review', async (event, proje
     }
   }
   return await createPackageReviewResponse(projectId, manifest);
+  } finally {
+    endPackageReviewPreparing(projectId);
+  }
+});
+
+// The renderer abandoned a review (cancel, change selection, a project
+// switch, or a stale answer it discarded).  Only the matching current token
+// of that project is closed; it is not marked consumed.  Packaging's own
+// path never calls this: it consumes its token.
+registerTrustedIpcHandler('projects:package-review-closed', (_event, projectId, reviewToken) => {
+  if (typeof projectId !== 'string' || !projectId || projectId.length > 128) return { closed: false };
+  if (typeof reviewToken !== 'string' || reviewToken.length > 64 || !PACKAGE_REVIEW_TOKEN_PATTERN.test(reviewToken)) {
+    return { closed: false };
+  }
+  const snapshot = packageReviewSnapshots.get(reviewToken);
+  if (!snapshot || snapshot.projectId !== projectId || currentPackageReviewTokenByProject.get(projectId) !== reviewToken) {
+    return { closed: false };
+  }
+  packageReviewSnapshots.delete(reviewToken);
+  currentPackageReviewTokenByProject.delete(projectId);
+  retryPendingFigmaCommits(projectId);
+  return { closed: true };
 });
 
 // Font handoff IPC. Every handler re-derives eligibility here; the renderer
@@ -30146,6 +30824,8 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
     if (reviewedPackageSources) await reviewedPackageSources.close();
     if (packageActivation) packageActivation.close();
     packageInFlight = false;
+    // Packaging held every project's Figma commits.
+    retryPendingFigmaCommits(null);
   }
 });
 
@@ -30218,6 +30898,9 @@ registerTrustedIpcHandler('projects:select-output', async (event) => {
 registerTrustedIpcHandler('projects:delete', (event, id) => {
   projectIpcDeltaBridge.clearProject(id);
   invalidatePackageReviewForProject(id);
+  closeFigmaReadOwners(id);
+  clearPendingFigmaCommits(id);
+  clearFigmaWrittenReadSequences(id);
   clearVerifiedPsdProofHandoffsForProject(id);
   incompletePackageScans.delete(id);
   packageScanDiagnosticState.delete(id);
@@ -30256,6 +30939,9 @@ registerTrustedIpcHandler('projects:delete', (event, id) => {
 registerTrustedIpcHandler('projects:delete-all', () => {
   closeExistingAssetsNotifications();
   closeNeedsSaveNotifications();
+  closeFigmaReadOwners(null);
+  clearPendingFigmaCommits(null);
+  clearFigmaWrittenReadSequences(null);
   packageReviewSnapshots.clear();
   currentPackageReviewTokenByProject.clear();
   consumedPackageReviewTokens.clear();
@@ -30398,6 +31084,7 @@ registerTrustedIpcHandler('v2:package-file', async (event, filePath) => {
     }
   } finally {
     packageInFlight = false;
+    retryPendingFigmaCommits(null);
   }
 });
 
@@ -30490,7 +31177,9 @@ registerTrustedIpcHandler('figma:disconnect', async () => {
   const parser = new FigmaParser();
   const deleted = await parser.deleteToken();
 
-  // Stop all Figma polling
+  // Stop all Figma reads and polling
+  closeFigmaReadOwners(null);
+  clearPendingFigmaCommits(null);
   for (const [projectId, intervalId] of figmaPollers) {
     clearInterval(intervalId);
   }
@@ -30827,6 +31516,9 @@ app.on('before-quit', () => {
   startupPhaseJournal.close();
   isQuitting = true;
   mainWindowVisibleSinceStartup = true;
+  // Every Figma read stops (socket and reader); nothing waits to commit.
+  closeFigmaReadOwners(null);
+  clearPendingFigmaCommits(null);
   for (const projectId of watcherCoordinators.keys()) cancelWatcherCoordinator(projectId);
   // Clean up all watchers
   for (const [id, watcher] of watchers) {

@@ -3109,8 +3109,21 @@ async function assertPrePackageAwaitRaceFailsClosed(awaitPoint, race) {
         `${awaitPoint}/${race} must not record stale provenance`
       );
     }
+    let projectEvents = testRendererEvents.filter(entry => entry.data && entry.data.projectId === project.id);
+    if (awaitPoint === 'figma' && race === 'b-a-b') {
+      // PR-3b-2: the NEW watch session's Figma notice (no token here) is a
+      // Figma write, held while any package scan of the project is active,
+      // and lands when the stale scan ends.  Exactly that notice, nothing
+      // from the stale scan.
+      assert.equal(
+        JSON.stringify(projectEvents.map(entry => [entry.channel, entry.data.error || null])),
+        JSON.stringify([['project:updated', null], ['figma:auth-error', 'Figma is not connected — reconnect in Settings']]),
+        'only the current session\'s held Figma notice'
+      );
+      projectEvents = [];
+    }
     assert.equal(
-      testRendererEvents.some(entry => entry.data && entry.data.projectId === project.id),
+      projectEvents.length > 0,
       false,
       `${awaitPoint}/${race} must not emit stale renderer state`
     );
