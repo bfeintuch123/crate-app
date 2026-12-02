@@ -25,8 +25,10 @@ replaceExactlyOnce("const test = require('node:test');",
 replaceExactlyOnce('  captureProjectOperation,\n  runScanOnOpen',
   '  createFigmaRequestScheduler, isFigmaPollResultActive, FIGMA_RATE_LIMITS, getFigmaRatesPerMinute,\n' +
   '  getFigmaRateLimitPolicy, setFigmaRateLimitPolicy, handleFigmaApiRequest, adoptFigmaIdentity,\n' +
-  '  getFigmaMonthlyTier1Left, isFigmaTier1Capped, getFigmaPollVersionCost, getFigmaRateLimitRetryAt,\n' +
+  '  getFigmaMonthlyTier1Left, getFigmaTier1Mode, getFigmaPollVersionCost, getFigmaRateLimitRetryAt,\n' +
+  '  getFigmaMonthlyEstimateNote, getFigmaPlanCooldownUntil, getFigmaSeat, formatFigmaWaitEnd,\n' +
   '  beginFigmaUserInitiatedRead, updateFigmaRequestState, clearFigmaRequestState,\n' +
+  '  figmaUserReadsInFlightForTest() { return figmaUserInitiatedReads; },\n' +
   '  getFigmaRequestSchedulerForTest() { return figmaRequestScheduler; },\n' +
   "  runFigmaPollWithTrigger(projectId, activationToken, trigger) { return pollFigmaForProjectCore(projectId, trigger === 'initial', activationToken, null, { trigger }); },\n" +
   '  captureProjectOperation,\n  runScanOnOpen');
@@ -189,7 +191,7 @@ function schedulerCases() {
     const h = createHarness({ seat: 'low', draws: [0.5], poll: () => new Promise(() => {}) });
     for (let index = 0; index < 7; index++) h.scheduler.register(`p${index}`, index);
     // Leave exactly one tier 3 token.
-    h.scheduler.charge(3, FIGMA_RATE_LIMITS.perMinute.low[3] - 1);
+    h.scheduler.charge(3, FIGMA_RATE_LIMITS.perMinute.viewCollab[3] - 1);
     assert.ok(Math.abs(h.scheduler.available(3) - 1) < 0.01);
     h.scheduler.fire();
     await h.settle();
@@ -210,6 +212,21 @@ function schedulerCases() {
     assert.deepEqual(h.scheduler.entry('p1').reserved, []);
   });
 
+  schedulerTest('Neon M4: a timer poll\'s version check leaves the user-read reserve, unless the bucket is too small for both', async () => {
+    const h = createHarness({ cost: () => ({ costs: [{ tier: 2, count: 1 }], plan: null }) });
+    h.scheduler.register('p1', 1);
+    const reserve = FIGMA_RATE_LIMITS.backgroundReserve;
+    h.scheduler.charge(2, getFigmaRatesPerMinute(null, null)[2] - reserve[2]);
+    h.scheduler.fire();
+    await h.settle();
+    assert.equal(h.polls.length, 0, 'only the reserve is left: the timer poll waits');
+    const tiny = createHarness({ seat: 'low', cost: () => ({ costs: [{ tier: 1, count: 5 }], plan: null }) });
+    tiny.scheduler.register('p1', 1);
+    tiny.scheduler.fire();
+    await tiny.settle();
+    assert.equal(tiny.polls.length, 1, 'a one-token bucket still admits a poll (Fable L1)');
+  });
+
   schedulerTest('PR-7: an idle bucket refills only to one minute\'s worth (no burst after a quiet hour)', async () => {
     const h = createHarness({ seat: 'high' });
     const perMinute = getFigmaRatesPerMinute('high', 'pro')[1];
@@ -221,7 +238,7 @@ function schedulerCases() {
 
   schedulerTest('PR-7: a /meta debt keeps timer polls waiting until it is repaid; a version cost above a bucket still runs (Fable L1)', async () => {
     const h = createHarness({ seat: 'low', poll: (projectId, scheduler) => { scheduler.charge(3, 1); return { addedCount: 1 }; } });
-    const lowRates = FIGMA_RATE_LIMITS.perMinute.low;
+    const lowRates = FIGMA_RATE_LIMITS.perMinute.viewCollab;
     for (let index = 0; index < 7; index++) h.scheduler.register(`p${index}`, index);
     h.scheduler.charge(3, lowRates[3] * 10);
     await h.advance(8 * MINUTE);
@@ -294,10 +311,7 @@ function schedulerCases() {
     // Backed off and behind an old 10-day Retry-After.
     for (let round = 0; round < 4; round++) await h.advance(5 * MINUTE + 10_000);
     const stranded = h.now + 10 * DAY;
-    for (const id of ['p1', 'p2']) {
-      // Simulate the old token's stranding.
-      h.scheduler.entry(id);
-    }
+    assert.ok(h.scheduler.entry('p1').intervalMs > 60_000, 'backed off before the reconnect');
     h.scheduler.onConnectionChange({ keepBudget: true, dueAtFor: () => stranded });
     for (const id of ['p1', 'p2']) {
       assert.equal(h.scheduler.entry(id).intervalMs, 60_000);
@@ -373,22 +387,40 @@ function schedulerCases() {
 
   // ---------- Figma's published limits ----------
 
-  schedulerTest('P1: the rate table is Figma\'s published one, per seat and plan, with a conservative fallback', () => {
+  schedulerTest('F1/B1: the rate table is the one in Figma\'s page HTML: each Starter cell spans both seat rows', () => {
     const table = FIGMA_RATE_LIMITS.perMinute;
-    assert.deepEqual({ ...table.high.starter }, { 1: 10, 2: 25, 3: 50 });
-    assert.deepEqual({ ...table.high.pro }, { 1: 15, 2: 50, 3: 100 });
-    assert.deepEqual({ ...table.high.org }, { 1: 20, 2: 100, 3: 150 });
-    assert.deepEqual({ ...table.high.enterprise }, { 1: 20, 2: 100, 3: 150 });
-    assert.deepEqual({ ...table.low }, { 1: 1, 2: 5, 3: 10 });
-    assert.deepEqual({ ...table.fallback }, { 1: 6, 2: 10, 3: 20 });
-    assert.deepEqual({ ...FIGMA_RATE_LIMITS.monthlyTier1 }, { starter: 6, view: 20 });
-    assert.equal(getFigmaRatesPerMinute('high', 'pro'), table.high.pro);
-    assert.equal(getFigmaRatesPerMinute('high', null), table.fallback, 'a known seat but unknown plan uses the fallback');
-    assert.equal(getFigmaRatesPerMinute(null, 'org'), table.fallback, 'an unknown seat uses the fallback');
-    assert.equal(getFigmaRatesPerMinute('low', 'org'), table.low);
+    // The page's rows as saved on 2026-12-02 (pr7/figma-rate-limits-evidence/
+    // table-cells.txt).  Columns: Starter (rowspan 2), Professional,
+    // Organization, Enterprise.  Tier 1 for View/Collab and for Starter is
+    // monthly; its per-minute bucket is a backstop of 1.
+    const published = {
+      1: { viewCollab: 'monthly', devFull: [10, 15, 20] },
+      2: { viewCollab: 5, devFull: [25, 50, 100] },
+      3: { viewCollab: 10, devFull: [50, 100, 150] },
+    };
+    for (const tier of [1, 2, 3]) {
+      ['pro', 'org', 'enterprise'].forEach((plan, column) => {
+        assert.equal(table.devFull[plan][tier], published[tier].devFull[column], `Dev/Full ${plan} tier ${tier}`);
+      });
+      const viewCollab = published[tier].viewCollab === 'monthly' ? 1 : published[tier].viewCollab;
+      assert.equal(table.viewCollab[tier], viewCollab, `View/Collab tier ${tier}`);
+      assert.equal(table.starter[tier], viewCollab, `Starter (both seats) tier ${tier}`);
+      assert.ok(table.fallback[tier] <= (tier === 1 ? 10 : viewCollab), `the fallback is at or below the lowest rate for tier ${tier}`);
+    }
+    assert.deepEqual({ ...table.fallback }, { 1: 6, 2: 5, 3: 10 });
+    assert.deepEqual({ ...FIGMA_RATE_LIMITS.monthlyTier1 }, { starter: 6, viewCollab: 20 });
+    assert.equal(getFigmaRatesPerMinute('high', 'starter'), table.starter, 'a Starter file has Starter limits with a Full seat');
+    assert.equal(getFigmaRatesPerMinute('low', 'starter'), table.starter);
+    assert.equal(getFigmaRatesPerMinute('low', 'pro'), table.viewCollab);
+    assert.equal(getFigmaRatesPerMinute('high', 'pro'), table.devFull.pro);
+    assert.equal(getFigmaRatesPerMinute('high', 'org'), table.devFull.org);
+    assert.equal(getFigmaRatesPerMinute('high', 'enterprise'), table.devFull.enterprise);
+    assert.equal(getFigmaRatesPerMinute('high', 'student'), table.fallback, 'student is not on the page: unknown');
+    assert.equal(getFigmaRatesPerMinute('high', null), table.fallback);
+    assert.equal(getFigmaRatesPerMinute(null, 'org'), table.fallback);
   });
 
-  schedulerTest('P1: every endpoint maps to its tier (the render fallback /v1/images is tier 1)', () => {
+  schedulerTest('P1: every endpoint maps to its tier (the render fallback /v1/images is tier 1); a bad escape never throws', () => {
     const { classifyFigmaApiRequest } = require('../parsers/figma');
     const cases = [
       ['https://api.figma.com/v1/files/K/meta', 3],
@@ -402,6 +434,18 @@ function schedulerCases() {
     ];
     for (const [url, tier] of cases) assert.equal(classifyFigmaApiRequest(url).tier, tier, url);
     assert.equal(classifyFigmaApiRequest('https://figma-alpha-api.s3.us-west-2.amazonaws.com/images/x'), null, 'CDN downloads are not API requests');
+    assert.equal(classifyFigmaApiRequest('https://api.figma.com/v1/files/%E0%A4%A/meta').tier, 3, 'Neon L2');
+  });
+
+  schedulerTest('X15: every Figma API request site in the parser goes through the request observer', () => {
+    const source = fs.readFileSync(path.join(__dirname, '..', 'parsers', 'figma.js'), 'utf8');
+    const sites = source.match(/fetchImpl:[^\n]*/g) || [];
+    assert.ok(sites.length >= 4, `${sites.length} request sites`);
+    for (const site of sites) assert.match(site, /observedFigmaFetch/, site);
+    // Only the candidate token's check opts out (Neon B3).
+    assert.equal(source.split('{ observe: false }').length - 1, 1);
+    const candidate = source.slice(source.indexOf('async verifyTokenCandidate('), source.indexOf('async verifyTokenCandidate(') + 1500);
+    assert.match(candidate, /\{ observe: false \}/);
   });
 
   // ---------- wiring: the app's scheduler and policy ----------
@@ -435,8 +479,29 @@ function schedulerCases() {
     };
   }
 
+  // The policy as a genuine 429 would have left it (tests set it directly).
+  function learnPolicy({ seat = null, plans = {}, cooldowns = {}, files = {} } = {}) {
+    const policy = metadataTestHooks.getFigmaRateLimitPolicy();
+    const now = Date.now();
+    if (seat) {
+      policy.seat = seat;
+      policy.seatLearnedAt = now;
+    }
+    for (const [fileKey, plan] of Object.entries(plans)) policy.filePlans[fileKey] = { plan, at: now };
+    Object.assign(policy.cooldowns, cooldowns);
+    Object.assign(policy.monthly.files, files);
+    metadataTestHooks.setFigmaRateLimitPolicy(policy);
+  }
+
+  function resetPolicyState(scheduler = metadataTestHooks.getFigmaRequestSchedulerForTest()) {
+    if (storeInstance.delete) storeInstance.delete('figmaRateLimitPolicy');
+    metadataTestHooks.clearFigmaRequestState();
+    scheduler.resetBudget();
+  }
+
   // A synthetic project read by the real parser against a mocked Figma API.
-  async function withRealParserProject(name, apiHeaders, work) {
+  // `respond(endpoint, defaults)` may answer a request itself.
+  async function withRealParserProject(name, { headers = () => ({}), respond = null } = {}, work) {
     const previousFigmaStub = STUBS.get('./parsers/figma');
     const { FigmaParser, configureFigmaStreamReaderLauncher } = require('../parsers/figma');
     configureFigmaStreamReaderLauncher(inProcessFigmaReaderLauncher);
@@ -447,158 +512,362 @@ function schedulerCases() {
     const previousFetchHandler = testFetchHandler;
     const requests = [];
     const api = { version: '7' };
+    const scheduler = metadataTestHooks.getFigmaRequestSchedulerForTest();
+    resetPolicyState(scheduler);
     const synthetic = await createSyntheticFigmaScanProject(name, 'entire-file');
     const key = synthetic.fileKey;
-    const document = { version: '7', document: { id: '0:0', type: 'DOCUMENT', children: [{ id: '1:1', type: 'CANVAS', name: 'Page', children: [
+    const document = () => ({ version: api.version, role: 'viewer', editorType: 'figma', document: { id: '0:0', type: 'DOCUMENT', children: [{ id: '1:1', type: 'CANVAS', name: 'Page', children: [
       { id: '2:1', type: 'RECTANGLE', name: 'Hero', fills: [{ type: 'IMAGE', imageRef: 'img-hero' }] },
-    ] }] } };
+    ] }] } });
     testFetchHandler = async (rawUrl) => {
       const url = new URL(rawUrl);
       const endpoint = `${url.pathname}${url.search}`;
-      requests.push(endpoint);
-      const headers = apiHeaders(endpoint);
       if (url.hostname !== 'api.figma.com') return syntheticFigmaAssetResponse(true);
-      if (endpoint === `/v1/files/${key}/meta`) return apiResponse(200, { file: { name: 'F', version: api.version, last_touched_at: '2026-12-01T10:00:00Z' } }, headers);
-      if (endpoint === `/v1/files/${key}`) return apiResponse(200, document, headers);
-      if (endpoint === `/v1/files/${key}/images`) return apiResponse(200, { meta: { images: { 'img-hero': 'https://cdn.figma.test/hero.png' } } }, headers);
-      return apiResponse(404, {}, headers);
+      requests.push(endpoint);
+      const answer = respond ? await respond(endpoint, { key, api }) : null;
+      if (answer) return answer;
+      const extra = headers(endpoint);
+      if (endpoint === `/v1/files/${key}/meta`) {
+        // A file role is not a seat (Bryant, 2026-12-02): Crate never reads one.
+        return apiResponse(200, { file: { name: 'F', version: api.version, role: 'viewer', last_touched_at: '2026-12-01T10:00:00Z' } }, extra);
+      }
+      if (endpoint === `/v1/files/${key}?depth=1`) return apiResponse(200, { ...document(), lastModified: '2026-12-01T10:00:00Z' }, extra);
+      if (endpoint === `/v1/files/${key}`) return apiResponse(200, document(), extra);
+      if (endpoint === `/v1/files/${key}/images`) return apiResponse(200, { meta: { images: { 'img-hero': 'https://cdn.figma.test/hero.png' } } }, extra);
+      return apiResponse(404, {}, extra);
     };
-    const scheduler = metadataTestHooks.getFigmaRequestSchedulerForTest();
     try {
-      storeInstance.delete && storeInstance.delete('figmaRateLimitPolicy');
-      metadataTestHooks.clearFigmaRequestState();
-      scheduler.resetBudget();
       return await work({ ...synthetic, key, requests, scheduler, api });
     } finally {
       configureFigmaStreamReaderLauncher(null);
       testFetchHandler = previousFetchHandler;
       if (previousFigmaStub) STUBS.set('./parsers/figma', previousFigmaStub);
       else STUBS.delete('./parsers/figma');
-      storeInstance.delete && storeInstance.delete('figmaRateLimitPolicy');
-      metadataTestHooks.clearFigmaRequestState();
-      scheduler.resetBudget();
+      resetPolicyState(scheduler);
     }
   }
 
-  schedulerTest('M2/P1: every request is charged to its tier and plan; the plan and seat are learned from the headers', { timeout: 20000 }, async () => {
-    await withRealParserProject('PR-7 wiring charges', () => ({ 'X-Figma-Plan-Tier': 'pro', 'X-Figma-Rate-Limit-Type': 'high' }), async ({ projectId, activationToken, key, requests, scheduler }) => {
-      await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
-      assert.deepEqual(requests.filter(r => r.startsWith('/v1/')), [`/v1/files/${key}/meta`, `/v1/files/${key}`, `/v1/files/${key}/images`]);
-      const policy = metadataTestHooks.getFigmaRateLimitPolicy();
-      assert.equal(policy.filePlans[key], 'pro', 'the plan of the file is learned (Fable R9 wiring: seat and plan)');
-      assert.equal(policy.seat, 'high');
-      const pro = getFigmaRatesPerMinute('high', 'pro');
-      // The /meta request was made before the plan was known (fallback
-      // bucket); the document and image map count against the pro buckets.
-      assert.ok(pro[1] - scheduler.available(1, 'pro') > 0.9, 'the document read is charged to tier 1 (Fable R2/R4)');
-      assert.ok(pro[2] - scheduler.available(2, 'pro') > 0.9, 'the image map is charged to tier 2');
-      assert.ok(scheduler.capacity(1, 'pro') === pro[1], 'the app scheduler uses the learned seat (Fable R9)');
-      assert.equal(policy.monthly.counts.pro, 1, 'one tier 1 request this month');
-      const cost = metadataTestHooks.getFigmaPollVersionCost(projectId);
-      assert.deepEqual(cost, { tier: 3, count: 1, plan: 'pro' }, 'version cost (Fable R7)');
-    });
-  });
+  const trackedRow = (projectId) => storeInstance.data.projects.find(item => item.id === projectId).figmaSession.trackedFiles[0];
+  const apiOnly = (requests) => requests.filter(request => request.startsWith('/v1/'));
 
-  schedulerTest('P2: a Starter plan header puts the file in monthly-capped mode: timers never read it, the budget warns and fails closed', { timeout: 20000 }, async () => {
-    await withRealParserProject('PR-7 wiring starter', () => ({ 'X-Figma-Plan-Tier': 'starter', 'X-Figma-Rate-Limit-Type': 'high' }), async ({ projectId, activationToken, key, requests, api }) => {
-      // The first read reveals the plan.
-      await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
-      assert.equal(metadataTestHooks.isFigmaTier1Capped(key), true);
-      assert.equal(metadataTestHooks.getFigmaMonthlyTier1Left(key), FIGMA_RATE_LIMITS.monthlyTier1.starter - 1);
-      // A timer poll on a file that changed, past its pace and with budget
-      // left, still sends no tier 1 request: the file is capped.
-      requests.length = 0;
-      const policy = metadataTestHooks.getFigmaRateLimitPolicy();
-      policy.monthly.counts.starter = 3;
-      metadataTestHooks.setFigmaRateLimitPolicy(policy);
-      api.version = '8';
-      const realNow = Date.now;
-      Date.now = () => realNow() + 10 * MINUTE;
-      try {
-        await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'timer');
-      } finally {
-        Date.now = realNow;
-      }
-      assert.equal(requests.includes(`/v1/files/${key}/meta`), true, 'the timer checked the version');
-      assert.equal(requests.includes(`/v1/files/${key}`), false, 'a timer never spends tier 1 on a capped file');
-      api.version = '9';
-      // Scan Now reads, and warns: 6 - 4 = 2 left.
-      requests.length = 0;
-      await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
-      assert.equal(requests.includes(`/v1/files/${key}`), true);
-      let tracked = storeInstance.data.projects.find(item => item.id === projectId).figmaSession.trackedFiles[0];
-      assert.match(tracked.warning || '', /^2 full reads of this Figma file are left this month/);
-      // Used up: Scan Now sends nothing and fails closed with the reset date.
-      const used = metadataTestHooks.getFigmaRateLimitPolicy();
-      used.monthly.counts.starter = FIGMA_RATE_LIMITS.monthlyTier1.starter;
-      metadataTestHooks.setFigmaRateLimitPolicy(used);
-      requests.length = 0;
-      await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
-      assert.equal(requests.includes(`/v1/files/${key}`), false, 'nothing is sent once the monthly budget is used up');
-      tracked = storeInstance.data.projects.find(item => item.id === projectId).figmaSession.trackedFiles[0];
-      assert.equal(tracked.fileFetchStatus, 'failed');
-      assert.match(tracked.warning || '', /monthly limit of full reads for this file is used up\. Crate can read it after [A-Z][a-z]+ \d+\./);
-    });
-  });
-
-  schedulerTest('P2: the monthly count persists (a restart reads it back) and starts over at the month boundary', () => {
+  async function atLaterTime(offsetMs, work) {
+    const realNow = Date.now;
+    Date.now = () => realNow() + offsetMs;
     try {
-      storeInstance.delete('figmaRateLimitPolicy');
-      metadataTestHooks.updateFigmaRequestState({ rateLimitType: 'low' });
-      for (let index = 0; index < 4; index++) metadataTestHooks.handleFigmaApiRequest({ tier: 1, fileKey: 'MONTHKEY', status: 200 });
+      return await work();
+    } finally {
+      Date.now = realNow;
+    }
+  }
+
+  schedulerTest('M2 + Bryant: every request is charged to its tier; a 200 teaches no plan or seat, and a file role is no seat', { timeout: 20000 }, async () => {
+    await withRealParserProject('PR-7 r2 charges', { headers: () => ({ 'X-Figma-Plan-Tier': 'pro', 'X-Figma-Rate-Limit-Type': 'high' }) }, async ({ projectId, activationToken, key, requests, scheduler }) => {
+      await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
+      assert.deepEqual(apiOnly(requests), [`/v1/files/${key}/meta`, `/v1/files/${key}`, `/v1/files/${key}/images`]);
+      const policy = metadataTestHooks.getFigmaRateLimitPolicy();
+      assert.deepEqual(policy.filePlans, {}, 'no plan is learned from a successful response');
+      assert.equal(policy.seat, null, 'no seat is learned from a successful response or a file role');
+      assert.equal(metadataTestHooks.getFigmaTier1Mode(key), 'unknown');
+      const fallback = getFigmaRatesPerMinute(null, null);
+      assert.ok(fallback[1] - scheduler.available(1, null) > 0.9, 'the document read is charged to tier 1 (Fable R2/R4)');
+      assert.ok(fallback[2] - scheduler.available(2, null) > 1.9, 'the image map and /meta are charged to tier 2');
+      assert.ok(fallback[3] - scheduler.available(3, null) > 0.9, '/meta is charged to tier 3');
+      assert.equal(policy.monthly.files[key], 1, 'one tier 1 request this month, for this file');
+      assert.deepEqual(metadataTestHooks.getFigmaPollVersionCost(projectId),
+        { costs: [{ tier: 3, count: 1 }, { tier: 2, count: 1 }], plan: null }, 'version cost (Fable R7)');
+    });
+  });
+
+  schedulerTest('Bryant: a genuine 429 teaches the plan, the seat and Retry-After; it is not counted toward the month', { timeout: 20000 }, async () => {
+    const limited = { 'Retry-After': '120', 'X-Figma-Plan-Tier': 'starter', 'X-Figma-Rate-Limit-Type': 'low' };
+    await withRealParserProject('PR-7 r2 learn from 429', {
+      respond: (endpoint, { key }) => (endpoint === `/v1/files/${key}` ? apiResponse(429, {}, limited) : null),
+    }, async ({ projectId, activationToken, key }) => {
+      await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
+      const policy = metadataTestHooks.getFigmaRateLimitPolicy();
+      assert.equal(policy.filePlans[key] && policy.filePlans[key].plan, 'starter');
+      assert.equal(policy.seat, 'low');
+      assert.equal(metadataTestHooks.getFigmaSeat(), 'low', 'the seat Crate paces by (Fable R9)');
+      assert.ok(policy.cooldowns.starter > Date.now() + 100_000 && policy.cooldowns.starter <= Date.now() + 121_000);
+      assert.equal(policy.monthly.files[key], undefined, 'a refused request is not counted');
+      assert.equal(metadataTestHooks.getFigmaTier1Mode(key), 'capped');
+      const project = storeInstance.data.projects.find(item => item.id === projectId);
+      assert.ok(metadataTestHooks.getFigmaRateLimitRetryAt(projectId, project) > Date.now() + 100_000, 'Fable R8');
+    });
+  });
+
+  schedulerTest('Bryant: with the plan or seat unknown a timer never spends tier 1; a change only says "use Scan Now"', { timeout: 20000 }, async () => {
+    await withRealParserProject('PR-7 r2 unknown timer', {}, async ({ projectId, activationToken, key, requests, api }) => {
+      await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
+      assert.equal(apiOnly(requests).includes(`/v1/files/${key}`), true, 'Scan Now reads');
+      api.version = '8';
+      requests.length = 0;
+      await atLaterTime(10 * MINUTE, () => metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'timer'));
+      assert.deepEqual(apiOnly(requests), [`/v1/files/${key}/meta`], 'only the tier 3 version check');
+      let row = trackedRow(projectId);
+      assert.equal(row.readDeferredReason, 'low-seat');
+      assert.equal(row.warning, 'Figma file updated. Use Scan Now in Settings to read it.');
+      // A Starter plan (capped) says why.
+      learnPolicy({ plans: { [key]: 'starter' } });
+      requests.length = 0;
+      await atLaterTime(20 * MINUTE, () => metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'timer'));
+      assert.equal(apiOnly(requests).includes(`/v1/files/${key}`), false);
+      row = trackedRow(projectId);
+      assert.match(row.warning, /^Figma file updated\. Use Scan Now in Settings to read it; this file's Figma plan allows only a few full reads a month\.$/);
+      // A Dev/Full seat on a Professional file: the timer reads the change.
+      resetPolicyState();
+      learnPolicy({ seat: 'high', plans: { [key]: 'pro' } });
+      requests.length = 0;
+      await atLaterTime(30 * MINUTE, () => metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'timer'));
+      assert.equal(apiOnly(requests).includes(`/v1/files/${key}`), true, 'an open file is read on a timer');
+    });
+  });
+
+  schedulerTest('Bryant: the first scan of a never-read file still runs with the plan unknown; a low seat\'s does not', { timeout: 30000 }, async () => {
+    await withRealParserProject('PR-7 r2 initial', {}, async ({ projectId, activationToken, key, requests, api }) => {
+      await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'initial');
+      assert.equal(apiOnly(requests).includes(`/v1/files/${key}`), true, 'the first scan reads');
+      api.version = '8';
+      requests.length = 0;
+      await atLaterTime(10 * MINUTE, () => metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'initial'));
+      assert.equal(apiOnly(requests).includes(`/v1/files/${key}`), false, 'a later initial scan is background');
+    });
+    await withRealParserProject('PR-7 r2 initial low', {}, async ({ projectId, activationToken, key, requests }) => {
+      learnPolicy({ seat: 'low' });
+      await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'initial');
+      assert.equal(apiOnly(requests).includes(`/v1/files/${key}`), false, 'PR-2: a low seat waits for Scan Now');
+    });
+  });
+
+  schedulerTest('X8/X9: without /meta, a timer on a file not known to be open sends nothing, not even depth=1', { timeout: 30000 }, async () => {
+    await withRealParserProject('PR-7 r2 no meta', {}, async ({ projectId, activationToken, key, requests }) => {
+      metadataTestHooks.updateFigmaRequestState({ noMetaAt: Date.now() });
+      await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
+      assert.deepEqual(apiOnly(requests).slice(0, 2), [`/v1/files/${key}?depth=1`, `/v1/files/${key}`], 'Scan Now uses the depth=1 source');
+      for (const plans of [{}, { [key]: 'starter' }]) {
+        resetPolicyState();
+        metadataTestHooks.updateFigmaRequestState({ noMetaAt: Date.now() });
+        learnPolicy({ plans });
+        requests.length = 0;
+        await atLaterTime(10 * MINUTE, () => metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'timer'));
+        assert.deepEqual(apiOnly(requests), [], `no tier 1 version check (${JSON.stringify(plans)})`);
+      }
+    });
+    // /meta refused (403): no depth=1 fallback on a timer.
+    await withRealParserProject('PR-7 r2 meta 403', {
+      respond: (endpoint, { key }) => (endpoint === `/v1/files/${key}/meta` ? apiResponse(403, {}) : null),
+    }, async ({ projectId, activationToken, key, requests }) => {
+      await atLaterTime(10 * MINUTE, () => metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'timer'));
+      assert.equal(apiOnly(requests).includes(`/v1/files/${key}?depth=1`), false);
+    });
+  });
+
+  schedulerTest('B4 + PAT scope: per plan of the file, the tighter monthly estimate; counts move with a plan learned later', () => {
+    const { handleFigmaApiRequest, getFigmaMonthlyTier1Left } = metadataTestHooks;
+    try {
+      resetPolicyState();
+      learnPolicy({ seat: 'low', plans: { STARTERKEY: 'starter', PROKEY: 'pro' } });
+      for (let index = 0; index < 4; index++) handleFigmaApiRequest({ tier: 1, fileKey: 'STARTERKEY', status: 200 });
+      assert.equal(getFigmaMonthlyTier1Left('STARTERKEY'), 2, 'a View seat on a Starter file: 6, not 20 (Neon B4)');
+      assert.equal(getFigmaMonthlyTier1Left('PROKEY'), 20, 'another plan has its own budget');
+      for (let index = 0; index < 3; index++) handleFigmaApiRequest({ tier: 1, fileKey: 'PROKEY', status: 200 });
+      assert.equal(getFigmaMonthlyTier1Left('PROKEY'), 17);
+      assert.equal(getFigmaMonthlyTier1Left('STARTERKEY'), 2);
+      // Requests before a plan is known count once it is (Neon M4).
+      resetPolicyState();
+      for (let index = 0; index < 5; index++) handleFigmaApiRequest({ tier: 1, fileKey: 'LATERKEY', status: 200 });
+      assert.equal(getFigmaMonthlyTier1Left('LATERKEY'), null, 'no estimate applies yet');
+      handleFigmaApiRequest({ tier: 1, fileKey: 'LATERKEY', status: 429, planTier: 'starter', retryAfterMs: 1000 });
+      assert.equal(getFigmaMonthlyTier1Left('LATERKEY'), 1);
+      // A request that never reached Figma is not counted.
+      handleFigmaApiRequest({ tier: 1, fileKey: 'OFFLINEKEY', status: 0 });
+      assert.equal(metadataTestHooks.getFigmaRateLimitPolicy().monthly.files.OFFLINEKEY, undefined);
+      // Persisted, and last month's count does not carry over.
       const stored = JSON.parse(JSON.stringify(storeInstance.get('figmaRateLimitPolicy')));
-      assert.equal(stored.monthly.counts.view, 4, 'persisted in the store');
-      assert.equal(metadataTestHooks.getFigmaMonthlyTier1Left('MONTHKEY'), FIGMA_RATE_LIMITS.monthlyTier1.view - 4);
-      // Last month's count does not carry over.
+      assert.equal(stored.monthly.files.LATERKEY, 5);
       stored.monthly.month = '2000-01';
       storeInstance.set('figmaRateLimitPolicy', stored);
-      assert.equal(metadataTestHooks.getFigmaMonthlyTier1Left('MONTHKEY'), FIGMA_RATE_LIMITS.monthlyTier1.view);
+      assert.equal(getFigmaMonthlyTier1Left('LATERKEY'), 6);
     } finally {
-      storeInstance.delete('figmaRateLimitPolicy');
-      metadataTestHooks.clearFigmaRequestState();
+      resetPolicyState();
     }
   });
 
-  schedulerTest('P3: a 429 records a cooldown that holds polls and the package scan (fail closed) for that plan', { timeout: 20000 }, async () => {
-    await withRealParserProject('PR-7 wiring cooldown', () => ({ 'X-Figma-Plan-Tier': 'pro' }), async ({ projectId, key }) => {
-      metadataTestHooks.handleFigmaApiRequest({ tier: 1, fileKey: key, status: 200, planTier: 'pro' });
-      metadataTestHooks.handleFigmaApiRequest({ tier: 1, fileKey: key, status: 429, retryAfterMs: 10 * MINUTE });
-      const project = storeInstance.data.projects.find(item => item.id === projectId);
-      const retryAt = metadataTestHooks.getFigmaRateLimitRetryAt(projectId, project);
-      assert.ok(retryAt >= Date.now() + 9 * MINUTE, 'the app\'s retry time includes the plan cooldown (Fable R8)');
-      const scan = await callIpcRaw('projects:pre-package-scan', projectId);
-      assert.ok(scan && scan.error, 'the package scan fails closed during the cooldown');
+  schedulerTest('F7/M3: the monthly note is Crate\'s estimate; at 0 Scan Now still tries; a note is added to another warning', { timeout: 20000 }, async () => {
+    await withRealParserProject('PR-7 r2 estimate', {}, async ({ projectId, activationToken, key, requests, api }) => {
+      learnPolicy({ plans: { [key]: 'starter' }, files: { [key]: 4 } });
+      await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
+      assert.equal(trackedRow(projectId).warning,
+        "About 1 full Figma read is left this month for files on this Figma plan (Crate's estimate; Figma may allow fewer).");
+      learnPolicy({ files: { [key]: FIGMA_RATE_LIMITS.monthlyTier1.starter } });
+      api.version = '9';
+      requests.length = 0;
+      await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
+      assert.equal(apiOnly(requests).includes(`/v1/files/${key}`), true, 'Scan Now still tries at Crate\'s estimate of 0');
+      assert.equal(trackedRow(projectId).warning,
+        "Crate's estimate of Figma's monthly limit for full reads of files on this plan is used up. Scan Now can still try; Figma will refuse if the limit is reached.");
+      assert.equal(metadataTestHooks.getFigmaMonthlyEstimateNote('NOPLANKEY'), null, 'no note without a monthly estimate');
     });
   });
 
-  schedulerTest('P4: the same Figma identity keeps its cooldowns and monthly counts; another identity starts over', () => {
+  schedulerTest('X6: a 429 that names no plan holds a file of a known plan too; F5: no cooldown for another plan', () => {
+    const { handleFigmaApiRequest, getFigmaPlanCooldownUntil } = metadataTestHooks;
     try {
-      storeInstance.delete('figmaRateLimitPolicy');
-      let adopted = metadataTestHooks.adoptFigmaIdentity('aaaaaaaaaaaaaaa1');
-      assert.equal(adopted.same, false);
-      metadataTestHooks.handleFigmaApiRequest({ tier: 1, fileKey: 'IDKEY', status: 200, planTier: 'starter', rateLimitType: 'high' });
-      metadataTestHooks.handleFigmaApiRequest({ tier: 1, fileKey: 'IDKEY', status: 429, retryAfterMs: 5 * MINUTE });
-      adopted = metadataTestHooks.adoptFigmaIdentity('aaaaaaaaaaaaaaa1');
-      assert.equal(adopted.same, true);
-      assert.equal(adopted.seat, 'high');
-      let policy = metadataTestHooks.getFigmaRateLimitPolicy();
-      assert.ok(policy.cooldowns.starter > Date.now(), 'the cooldown is kept');
-      assert.equal(policy.monthly.counts.starter, 2);
-      const stored = JSON.stringify(storeInstance.get('figmaRateLimitPolicy'));
-      assert.match(JSON.parse(stored).identity, /^[0-9a-f]{16}$/, 'only a digest of the user id is stored');
-      adopted = metadataTestHooks.adoptFigmaIdentity('aaaaaaaaaaaaaaa2');
-      assert.equal(adopted.same, false);
-      policy = metadataTestHooks.getFigmaRateLimitPolicy();
-      assert.deepEqual(policy.cooldowns, {});
-      assert.deepEqual(policy.monthly.counts, {});
-      assert.equal(policy.filePlans.IDKEY, 'starter', 'file plans are facts about files and are kept');
-      assert.equal(metadataTestHooks.adoptFigmaIdentity(null).same, false, 'an unknown identity starts over');
+      resetPolicyState();
+      learnPolicy({ plans: { PROKEY: 'pro', ORGKEY: 'org' } });
+      handleFigmaApiRequest({ tier: 1, fileKey: 'PROKEY', status: 429, retryAfterMs: 5 * MINUTE });
+      assert.ok(getFigmaPlanCooldownUntil('PROKEY') > Date.now());
+      assert.equal(getFigmaPlanCooldownUntil('ORGKEY'), 0, 'a cooldown is per plan');
+      handleFigmaApiRequest({ tier: 3, fileKey: null, status: 429, retryAfterMs: 5 * MINUTE });
+      assert.ok(getFigmaPlanCooldownUntil('ORGKEY') > Date.now(), 'a 429 with no plan holds every file');
     } finally {
-      storeInstance.delete('figmaRateLimitPolicy');
-      metadataTestHooks.clearFigmaRequestState();
+      resetPolicyState();
     }
   });
 
+  // A project whose /meta answer runs `onMeta` first (as a 429 on another
+  // request of the same plan would change the policy meanwhile).
+  async function withPolicyChangeAtMeta(name, onMeta, work) {
+    let armed = false;
+    await withRealParserProject(name, {
+      respond: (endpoint, { key }) => {
+        if (armed && endpoint === `/v1/files/${key}/meta`) onMeta(key);
+        return null;
+      },
+    }, async (context) => {
+      learnPolicy({ seat: 'high', plans: { [context.key]: 'pro' } });
+      await metadataTestHooks.runFigmaPollWithTrigger(context.projectId, context.activationToken, 'manual');
+      context.api.version = '8';
+      context.requests.length = 0;
+      armed = true;
+      await work(context);
+    });
+  }
+
+  schedulerTest('X7 + Neon M1: a cooldown that starts during a timer poll stops its read', { timeout: 20000 }, async () => {
+    await withPolicyChangeAtMeta('PR-7 r2 timer cooldown', () => learnPolicy({ cooldowns: { pro: Date.now() + 10 * MINUTE } }), async ({ projectId, activationToken, key, requests }) => {
+      await atLaterTime(10 * MINUTE, () => metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'timer'));
+      assert.deepEqual(apiOnly(requests), [`/v1/files/${key}/meta`], 'the read gate reads the cooldown when it decides');
+      assert.match(trackedRow(projectId).warning || '', /^Figma asked Crate to wait before reading this file again\. Crate can read it in about \d+ min\.$/);
+    });
+  });
+
+  schedulerTest('X1 + P3: a cooldown that starts during the package scan stops its read; it fails closed', { timeout: 20000 }, async () => {
+    await withPolicyChangeAtMeta('PR-7 r2 package cooldown', () => learnPolicy({ cooldowns: { pro: Date.now() + 10 * MINUTE } }), async ({ projectId, key, requests }) => {
+      const scan = await callIpcRaw('projects:pre-package-scan', projectId);
+      assert.deepEqual(apiOnly(requests), [`/v1/files/${key}/meta`], 'the package\'s read is not sent');
+      assert.ok(scan && scan.error, 'and the package scan fails closed');
+    });
+  });
+
+  schedulerTest('Neon M1: a Starter plan learned during a timer poll applies to its decision', { timeout: 20000 }, async () => {
+    await withPolicyChangeAtMeta('PR-7 r2 plan learned', (key) => learnPolicy({ plans: { [key]: 'starter' } }), async ({ projectId, activationToken, key, requests }) => {
+      await atLaterTime(10 * MINUTE, () => metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'timer'));
+      assert.deepEqual(apiOnly(requests), [`/v1/files/${key}/meta`]);
+      // The row says to use Scan Now (capped), not that a budget wait ends
+      // "within 1 min" (Neon M1).
+      const row = trackedRow(projectId);
+      assert.equal(row.readDeferredReason, 'low-seat');
+      assert.match(row.warning, /Use Scan Now in Settings to read it; this file's Figma plan allows only a few full reads a month\.$/);
+    });
+  });
+
+  schedulerTest('Fable F4: Crate\'s monthly estimate at 0 does not block a package scan', { timeout: 20000 }, async () => {
+    await withRealParserProject('PR-7 r2 package at zero', {}, async ({ projectId, activationToken, key, requests }) => {
+      learnPolicy({ plans: { [key]: 'starter' } });
+      await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
+      learnPolicy({ files: { [key]: FIGMA_RATE_LIMITS.monthlyTier1.starter } });
+      assert.equal(metadataTestHooks.getFigmaMonthlyTier1Left(key), 0);
+      requests.length = 0;
+      const scan = await callIpcRaw('projects:pre-package-scan', projectId);
+      assert.equal(scan && scan.error ? scan.error : null, null, 'the package scan is not refused by the estimate');
+      assert.ok(apiOnly(requests).includes(`/v1/files/${key}/meta`), 'it checked the version');
+    });
+  });
+
+  schedulerTest('P3: a cooldown known before the package scan: nothing is sent and it fails closed', { timeout: 20000 }, async () => {
+    await withRealParserProject('PR-7 r2 package held', {}, async ({ projectId, requests }) => {
+      learnPolicy({ cooldowns: { unknown: Date.now() + 10 * MINUTE } });
+      const held = await callIpcRaw('projects:pre-package-scan', projectId);
+      assert.deepEqual(apiOnly(requests), [], 'nothing is sent');
+      assert.ok(held && held.error);
+    });
+  });
+
+  schedulerTest('Neon B3: a candidate token\'s check is not reported: a failed or foreign candidate changes nothing', async () => {
+    const { FigmaParser } = require('../parsers/figma');
+    const previousFetchHandler = testFetchHandler;
+    const scheduler = metadataTestHooks.getFigmaRequestSchedulerForTest();
+    try {
+      resetPolicyState(scheduler);
+      learnPolicy({ seat: 'high', plans: { PROKEY: 'pro' } });
+      const before = JSON.stringify(storeInstance.get('figmaRateLimitPolicy'));
+      const tier3 = scheduler.available(3, null);
+      testFetchHandler = async () => apiResponse(429, {}, { 'Retry-After': '3600', 'X-Figma-Rate-Limit-Type': 'low', 'X-Figma-Plan-Tier': 'starter' });
+      const refused = await new FigmaParser().verifyTokenCandidate('candidate-token');
+      assert.equal(refused.valid, false);
+      assert.equal(JSON.stringify(storeInstance.get('figmaRateLimitPolicy')), before, 'no seat, plan or cooldown from a candidate');
+      assert.ok(Math.abs(scheduler.available(3, null) - tier3) < 0.01, 'and nothing charged');
+      testFetchHandler = async () => apiResponse(200, { id: '123456789' }, { 'X-Figma-Rate-Limit-Type': 'low' });
+      const accepted = await new FigmaParser().verifyTokenCandidate('candidate-token');
+      assert.match(accepted.identity, /^[0-9a-f]{16}$/);
+      assert.equal(JSON.stringify(storeInstance.get('figmaRateLimitPolicy')), before);
+    } finally {
+      testFetchHandler = previousFetchHandler;
+      resetPolicyState(scheduler);
+    }
+  });
+
+  schedulerTest('P4 + F2/F3: the same identity keeps everything it learned; another starts with nothing; nothing stays for an unknown one', () => {
+    const { adoptFigmaIdentity, handleFigmaApiRequest, getFigmaRateLimitPolicy } = metadataTestHooks;
+    try {
+      resetPolicyState();
+      assert.equal(adoptFigmaIdentity('aaaaaaaaaaaaaaa1').same, false);
+      handleFigmaApiRequest({ tier: 1, fileKey: 'IDKEY', status: 200 });
+      handleFigmaApiRequest({ tier: 1, fileKey: 'IDKEY', status: 429, retryAfterMs: 5 * MINUTE, planTier: 'starter', rateLimitType: 'low' });
+      assert.equal(adoptFigmaIdentity('aaaaaaaaaaaaaaa1').same, true);
+      let policy = getFigmaRateLimitPolicy();
+      assert.equal(metadataTestHooks.getFigmaSeat(), 'low', 'the seat is kept (X4)');
+      assert.equal(policy.filePlans.IDKEY.plan, 'starter');
+      assert.ok(policy.cooldowns.starter > Date.now(), 'the cooldown is kept');
+      assert.equal(policy.monthly.files.IDKEY, 1);
+      assert.match(storeInstance.get('figmaRateLimitPolicy').identity, /^[0-9a-f]{16}$/, 'only a digest is stored');
+      assert.equal(adoptFigmaIdentity('aaaaaaaaaaaaaaa2').same, false);
+      policy = getFigmaRateLimitPolicy();
+      assert.deepEqual([policy.seat, policy.filePlans, policy.cooldowns, policy.monthly.files], [null, {}, {}, {}],
+        'the capped state belongs to the identity that received the 429');
+      assert.equal(adoptFigmaIdentity(null).same, false);
+      assert.equal(storeInstance.get('figmaRateLimitPolicy', null), null, 'nothing is stored for an unknown identity');
+      // F3: a learned seat and plan expire after 30 days (unless a cooldown for the plan still runs).
+      learnPolicy({ seat: 'low', plans: { OLDKEY: 'starter' } });
+      const old = JSON.parse(JSON.stringify(storeInstance.get('figmaRateLimitPolicy')));
+      old.seatLearnedAt -= FIGMA_RATE_LIMITS.learnedStateMaxAgeMs;
+      old.filePlans.OLDKEY.at -= FIGMA_RATE_LIMITS.learnedStateMaxAgeMs;
+      storeInstance.set('figmaRateLimitPolicy', old);
+      policy = getFigmaRateLimitPolicy();
+      assert.equal(policy.seat, null);
+      assert.deepEqual(policy.filePlans, {});
+      old.cooldowns = { starter: Date.now() + MINUTE };
+      storeInstance.set('figmaRateLimitPolicy', old);
+      assert.equal(getFigmaRateLimitPolicy().filePlans.OLDKEY.plan, 'starter', 'kept while its cooldown runs');
+    } finally {
+      resetPolicyState();
+    }
+  });
+
+  schedulerTest('M3: a wait end is "in about N min/hours" or "after <date>", on any day of the month', () => {
+    const { formatFigmaWaitEnd } = metadataTestHooks;
+    const dec30 = new Date(2026, 11, 30, 12, 0, 0).getTime();
+    assert.equal(formatFigmaWaitEnd(dec30 + 10 * MINUTE, dec30), 'in about 10 min');
+    assert.equal(formatFigmaWaitEnd(dec30 + 20_000, dec30), 'in about 1 min');
+    assert.equal(formatFigmaWaitEnd(dec30 + 60 * MINUTE, dec30), 'in about 1 hour');
+    assert.equal(formatFigmaWaitEnd(dec30 + 36 * 60 * MINUTE, dec30), 'in about 36 hours');
+    assert.equal(formatFigmaWaitEnd(dec30 + 3 * DAY, dec30), 'after January 2');
+    for (const day of [1, 15, 28, 30, 31]) {
+      const now = new Date(2026, 11, day, 23, 30).getTime();
+      assert.doesNotMatch(formatFigmaWaitEnd(now + 5 * MINUTE, now), /within/);
+    }
+  });
   // The read stage: a timer read reserves tier 1 and tier 2 or waits;
   // Scan Now, a link change and the first scan never wait.
   async function withDecidingFigmaParser(work) {
@@ -606,6 +875,7 @@ function schedulerCases() {
     const { FigmaParser } = require('../parsers/figma');
     const decisions = [];
     let changeVersion = '1';
+    let readWarning = null;
     class DecidingFigmaParser extends FigmaParser {
       async getStoredToken() { return 'synthetic-figma-token'; }
       async autoTrackScan(options = {}) {
@@ -619,14 +889,18 @@ function schedulerCases() {
         if (decision && decision.scopeEntry) {
           scan.scopeEntries = [{ ...decision.scopeEntry, fileKey, primaryKey: fileKey, readDecision: decision.reason }];
         } else {
-          scan.scopeEntries = [{ ...scan.scopeEntries[0], readDecision: 'read', changeToken }];
+          scan.scopeEntries = [{ ...scan.scopeEntries[0], readDecision: 'read', changeToken, warning: readWarning }];
         }
         return scan;
       }
     }
     setStub('./parsers/figma', () => ({ FigmaParser: DecidingFigmaParser }));
     try {
-      return await work({ decisions, setVersion: (version) => { changeVersion = version; } });
+      return await work({
+        decisions,
+        setVersion: (version) => { changeVersion = version; },
+        setReadWarning: (warning) => { readWarning = warning; },
+      });
     } finally {
       if (previousFigmaStub) STUBS.set('./parsers/figma', previousFigmaStub);
       else STUBS.delete('./parsers/figma');
@@ -639,9 +913,11 @@ function schedulerCases() {
     try {
       await withDecidingFigmaParser(async ({ decisions, setVersion }) => {
         const synthetic = await createSyntheticFigmaScanProject('PR-7 budget');
-        const { projectId, activationToken } = synthetic;
-        scheduler.resetBudget();
-        scheduler.charge(1, 50);
+        const { projectId, activationToken, fileKey } = synthetic;
+        // Timer reads happen only on an open file (a Dev/Full seat, Pro plan).
+        resetPolicyState(scheduler);
+        learnPolicy({ seat: 'high', plans: { [fileKey]: 'pro' } });
+        scheduler.charge(1, 50, 'pro');
         await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'timer');
         assert.equal(decisions.at(-1).reason, 'request-budget');
         assert.equal(decisions.at(-1).scopeEntry.fileFetchStatus, 'not-attempted');
@@ -654,7 +930,7 @@ function schedulerCases() {
         // Only the reserve left: a timer read waits (Fable R3: tier 2 too).
         scheduler.resetBudget();
         const reserve = metadataTestHooks.FIGMA_RATE_LIMITS.backgroundReserve;
-        scheduler.charge(2, getFigmaRatesPerMinute(null, null)[2] - reserve[2]);
+        scheduler.charge(2, getFigmaRatesPerMinute('high', 'pro')[2] - reserve[2], 'pro');
         await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'timer');
         const deferred = decisions.at(-1);
         assert.equal(deferred.reason, 'request-budget');
@@ -672,8 +948,99 @@ function schedulerCases() {
       });
     } finally {
       Date.now = realNow;
-      scheduler.resetBudget();
+      resetPolicyState(scheduler);
     }
+  });
+
+  schedulerTest('Fable F7: the monthly note is added to a note the row already has', { timeout: 20000 }, async () => {
+    await withDecidingFigmaParser(async ({ setReadWarning }) => {
+      const { projectId, activationToken, fileKey } = await createSyntheticFigmaScanProject('PR-7 r2 two notes');
+      resetPolicyState();
+      try {
+        learnPolicy({ plans: { [fileKey]: 'starter' }, files: { [fileKey]: 4 } });
+        setReadWarning('Crate found no exportable image assets on that page.');
+        await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
+        assert.equal(trackedRow(projectId).warning,
+          "Crate found no exportable image assets on that page. About 2 full Figma reads are left this month for files on this Figma plan (Crate's estimate; Figma may allow fewer).");
+      } finally {
+        resetPolicyState();
+      }
+    });
+  });
+
+  schedulerTest('X2/X3/X11: Scan Now, a link change and a package scan count as user reads, and the app scheduler yields to them', { timeout: 30000 }, async () => {
+    let release = null;
+    await withRealParserProject('PR-7 r2 priority', {
+      respond: async (endpoint, { key }) => {
+        if (endpoint === `/v1/files/${key}` && release === null) {
+          await new Promise(resolve => { release = resolve; });
+        }
+        return null;
+      },
+    }, async ({ projectId, activationToken, key, requests, scheduler, api }) => {
+      const held = async (start) => {
+        release = null;
+        const running = start();
+        for (let attempt = 0; attempt < 400 && release === null; attempt++) await new Promise(resolve => setTimeout(resolve, 5));
+        assert.equal(typeof release, 'function', 'the read is held');
+        const during = metadataTestHooks.figmaUserReadsInFlightForTest();
+        release();
+        await running;
+        return during;
+      };
+      for (const trigger of ['manual', 'link-change']) {
+        api.version = String(Number(api.version) + 1);
+        assert.equal(await held(() => metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, trigger)), 1, `${trigger} is a user read`);
+      }
+      api.version = String(Number(api.version) + 1);
+      assert.equal(await held(() => callIpcRaw('projects:pre-package-scan', projectId)), 1, 'a package scan is a user read');
+      assert.equal(metadataTestHooks.figmaUserReadsInFlightForTest(), 0, 'every user read ended');
+      // The app's own scheduler yields while one is in flight.
+      requests.length = 0;
+      scheduler.register(projectId, activationToken);
+      const end = metadataTestHooks.beginFigmaUserInitiatedRead();
+      try {
+        scheduler.fire();
+        const entry = scheduler.entry(projectId);
+        assert.equal(entry.running, false, 'no timer poll while a user read is in flight');
+        assert.ok(entry.nextDueAt - Date.now() <= 2500, 'looked at again in about 2 s');
+        assert.deepEqual(apiOnly(requests), []);
+      } finally {
+        end();
+        scheduler.unregister(projectId);
+      }
+      void key;
+    });
+  });
+
+  schedulerTest('X10: the app passes a file\'s pacing wait to the scheduler, so the next poll comes when it ends (M1)', { timeout: 20000 }, async () => {
+    const scheduler = metadataTestHooks.getFigmaRequestSchedulerForTest();
+    await withDecidingFigmaParser(async ({ decisions, setVersion }) => {
+      const synthetic = await createSyntheticFigmaScanProject('PR-7 r2 wait wiring');
+      const { projectId, activationToken, fileKey } = synthetic;
+      resetPolicyState(scheduler);
+      learnPolicy({ seat: 'high', plans: { [fileKey]: 'pro' } });
+      try {
+        await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
+        setVersion('2');
+        await atLaterTime(30_000, async () => {
+          scheduler.register(projectId, activationToken);
+          scheduler.fire();
+          for (let attempt = 0; attempt < 200 && (scheduler.entry(projectId) || {}).running !== false; attempt++) {
+            await new Promise(resolve => setTimeout(resolve, 5));
+          }
+          for (let attempt = 0; attempt < 200 && scheduler.entry(projectId).running; attempt++) {
+            await new Promise(resolve => setTimeout(resolve, 5));
+          }
+          assert.equal(decisions.at(-1).reason, 'paced');
+          const due = scheduler.entry(projectId).nextDueAt - Date.now();
+          assert.ok(due > 0 && due <= 32_000, `due in ${due} ms, when the 60 s pace ends (not the ~60 s interval)`);
+        });
+      } finally {
+        scheduler.unregister(projectId);
+        resetPolicyState(scheduler);
+      }
+    });
   });
 
   schedulerTest('PR-7: the app\'s scheduler is registered by Figma polling and leaves nothing behind', () => {

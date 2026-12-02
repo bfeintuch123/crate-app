@@ -273,6 +273,9 @@ function initializeAccountSession() {
       advanceFigmaConnectionGeneration();
       purgeAllFigmaScanState();
       clearFigmaRequestState();
+      // So does what Crate learned about the Figma identity's limits,
+      // including Figma file keys (PR-7 fix round 2, Neon M2, Fable F6).
+      clearFigmaRateLimitPolicy();
     }
     const allowed = snapshot.canUseWorkspace;
     const identityChanged = accountWorkspaceId !== snapshot.identity?.id;
@@ -3248,6 +3251,16 @@ function getFigmaConnectPreflightsPending() {
   return figmaConnectPreflightRun ? figmaConnectPreflightRun.pending : 0;
 }
 
+// A watching project whose link check passed (or that waits for Figma)
+// polls.
+function startFigmaPollingAfterLinkCheck(projectId) {
+  const current = getProjects().find(item => item.id === projectId);
+  if (current && current.status === 'watching' && projectHasFigmaTrackedFiles(current) && !figmaPollers.has(projectId)) {
+    const activationToken = getActiveWatchingActivationToken(projectId);
+    if (activationToken !== null) startFigmaPolling(projectId, activationToken);
+  }
+}
+
 function startFigmaConnectPreflights() {
   cancelFigmaConnectPreflights();
   const assertAccountCurrent = captureAccountAuthorization();
@@ -3267,11 +3280,26 @@ function startFigmaConnectPreflights() {
       return false;
     }
   };
+  // A project that waits for Figma (a 429) keeps watching: it shows the
+  // wait, and its polls resume when the wait ends (Neon B2).
+  const holdForRateLimit = (projectId, retryAt) => {
+    const until = retryAt > Date.now() ? retryAt : Date.now() + FIGMA_RATE_LIMIT_BACKOFF_MS;
+    figmaRateLimitBackoffs.set(projectId, until);
+    if (updateFigmaSessionRateLimitWarning(projectId, until)) sendToRenderer('project:updated', { projectId });
+    startFigmaPollingAfterLinkCheck(projectId);
+  };
   const checkProject = async (projectId) => {
     try {
       if (!isCurrent()) return;
       const project = getProjects().find(item => item.id === projectId);
       if (!project || !projectHasFigmaTrackedFiles(project)) return;
+      // No link check is sent while Figma asked Crate to wait (Neon B2,
+      // Fable F5).
+      const activeRetryAt = getFigmaRateLimitRetryAt(projectId, project);
+      if (activeRetryAt > Date.now()) {
+        holdForRateLimit(projectId, activeRetryAt);
+        return;
+      }
       // The link the check is about (Neon B2, Fable N1): a result applies
       // only to that same committed link.  An edit still in flight decides
       // first; a failed edit leaves the link, and so the result, standing.
@@ -3286,6 +3314,11 @@ function startFigmaConnectPreflights() {
       if (!latest || !projectHasFigmaTrackedFiles(latest)) return;
       if (!preflight.success) {
         if (preflight.error === 'figma_check_cancelled') return;
+        // A 429 is not a broken connection: the project never stops polling.
+        if (preflight.error === 'figma_rate_limited') {
+          holdForRateLimit(projectId, getFigmaRateLimitRetryAt(projectId, latest));
+          return;
+        }
         const warningUpdate = markProjectFigmaConnectionUnavailable(projectId);
         if (warningUpdate) sendToRenderer('project:updated', { projectId });
         stopFigmaPolling(projectId);
@@ -3298,11 +3331,7 @@ function startFigmaConnectPreflights() {
       }
       const warningCleared = clearProjectFigmaConnectionUnavailable(projectId, preflight.preflights);
       if (warningCleared) sendToRenderer('project:updated', { projectId });
-      const current = getProjects().find(item => item.id === projectId);
-      if (current && current.status === 'watching' && projectHasFigmaTrackedFiles(current) && !figmaPollers.has(projectId)) {
-        const activationToken = getActiveWatchingActivationToken(projectId);
-        if (activationToken !== null) startFigmaPolling(projectId, activationToken);
-      }
+      startFigmaPollingAfterLinkCheck(projectId);
     } catch (error) {
       console.warn('[crate][figma] background link check failed:', sanitizeFigmaRendererIssue(error));
     } finally {
@@ -3570,7 +3599,18 @@ function formatFigmaNextReadDelay(nextReadAt, now) {
 
 // Builds the per-scan decision used by the parser.  Returns null to read the
 // file, or a stored scope entry to report without reading.
-function createFigmaReadDecider({ projectId, scanTrackedFiles, trigger, rateLimitType, now = Date.now(), isTier1Capped = () => false }) {
+// Whether a tracked file has a stored result from a read (not only from a
+// link check).
+function hasFigmaCompletedReadRow(projectId, entry) {
+  if (!entry) return false;
+  const primaryKey = typeof entry.primaryKey === 'string' ? entry.primaryKey : entry.key;
+  const row = primaryKey ? readFigmaScanStateRow(projectId, primaryKey, getFigmaScopeKey(entry)) : null;
+  return !!(row && Number.isSafeInteger(row.lastReadEndedAt));
+}
+
+// `tier1Mode(fileKey)` is 'open', 'capped' or 'unknown' (PR-7; see
+// getFigmaTier1Mode).  Without one, every file is 'open' (PR-2 rules).
+function createFigmaReadDecider({ projectId, scanTrackedFiles, trigger, rateLimitType, now = Date.now(), tier1Mode = () => 'open' }) {
   const decisions = new Map();
   const trackedByPrimaryKey = new Map();
   for (const entry of scanTrackedFiles || []) {
@@ -3579,7 +3619,7 @@ function createFigmaReadDecider({ projectId, scanTrackedFiles, trigger, rateLimi
   }
   // What to do for a tracked file whose resolved candidate has this token.
   // Returns null (read) or { reason, scopeEntry } (skip or defer).
-  const decideResolved = (tracked, row, resolvedToken, capped = false) => {
+  const decideResolved = (tracked, row, resolvedToken, mode = 'open') => {
     // Changed only when a token from the same source says so; with no token
     // there is no evidence of a change.
     const changed = !!(row && normalizeFigmaChangeTokenForState(resolvedToken) &&
@@ -3591,14 +3631,19 @@ function createFigmaReadDecider({ projectId, scanTrackedFiles, trigger, rateLimi
     }
     // A View/Collab ("low") seat never spends Tier 1 reads on a timer, even
     // before the first read.  Neither does a file on a monthly-capped plan
-    // (PR-7 P2, a Starter-plan file).  Scan Now and pre-package still read.
-    if ((rateLimitType === 'low' || capped) && (trigger === 'timer' || trigger === 'initial')) {
-      const fewReads = rateLimitType === 'low'
-        ? 'your Figma seat allows only a few full reads'
-        : "this file's Figma plan allows only a few full reads a month";
+    // (PR-7 P2, a Starter-plan file), nor one whose plan or seat Figma has
+    // not shown yet (Bryant, 2026-12-02).  Scan Now and pre-package still
+    // read.
+    const lowSeat = rateLimitType === 'low';
+    if ((lowSeat || mode !== 'open') && (trigger === 'timer' || trigger === 'initial')) {
       // A row only a link check wrote (never read) is no stored result: the
       // file still waits for its first read (plan PR-5.2).
       const readRow = row && Number.isSafeInteger(row.lastReadEndedAt) ? row : null;
+      // With the plan or seat unknown, the first scan of a file still runs.
+      if (!lowSeat && mode === 'unknown' && trigger === 'initial' && !readRow) return null;
+      const fewReads = lowSeat
+        ? '; your Figma seat allows only a few full reads'
+        : (mode === 'capped' ? "; this file's Figma plan allows only a few full reads a month" : '');
       if (readRow && readRow.documentComplete && readRow.assetsComplete && figmaChangeTokensMatch(readRow.changeToken, resolvedToken)) {
         return { reason: 'unchanged', scopeEntry: figmaStoredScopeEntryFromRow(readRow) };
       }
@@ -3608,13 +3653,13 @@ function createFigmaReadDecider({ projectId, scanTrackedFiles, trigger, rateLimi
         return { reason: 'retry-paced', scopeEntry: figmaRetryScopeEntry(readRow) };
       }
       return {
-        reason: 'low-seat',
+        reason: lowSeat || mode === 'capped' ? 'low-seat' : 'scan-now-only',
         scopeEntry: figmaDeferredScopeEntry(tracked, readRow, {
           readDeferredReason: 'low-seat',
           readDeferredUntil: null,
           warning: readRow && changed
-            ? `Figma file updated. Use Scan Now in Settings to read it; ${fewReads}.`
-            : `Use Scan Now in Settings to read this Figma file; ${fewReads}.`,
+            ? `Figma file updated. Use Scan Now in Settings to read it${fewReads}.`
+            : `Use Scan Now in Settings to read this Figma file${fewReads}.`,
         }),
       };
     }
@@ -3670,7 +3715,7 @@ function createFigmaReadDecider({ projectId, scanTrackedFiles, trigger, rateLimi
     // fallback key can never spend a read or overwrite its row.
     const resolvedKey = (row && row.resolvedKey) || primaryKey;
     const resolvedToken = fileKey === resolvedKey ? changeToken : allChangeTokens[resolvedKey];
-    const resolvedDecision = decideResolved(tracked, row, resolvedToken, isTier1Capped(resolvedKey));
+    const resolvedDecision = decideResolved(tracked, row, resolvedToken, tier1Mode(resolvedKey));
     if (!resolvedDecision) return null;
     if (fileKey !== resolvedKey) return { omit: true, reason: resolvedDecision.reason };
     return resolvedDecision;
@@ -4082,6 +4127,8 @@ async function preflightTrackedFigmaLocator(locator, scopeMode, { signal = null 
 
   for (const candidate of figmaTrackedFileKeyDetails(locator)) {
     if (signal && signal.aborted) return { success: false, error: 'figma_check_cancelled' };
+    // Nothing is sent while Figma asked Crate to wait (PR-7, Neon B2).
+    if (getFigmaPlanCooldownUntil(candidate.key)) return { success: false, error: 'figma_rate_limited' };
     const remainingMs = deadlineAt - Date.now();
     if (remainingMs <= 0) return { success: false, error: 'figma_slow_response' };
     const validationKey = figmaLinkValidationKey(candidate.key, effectiveScopeMode, locator);
@@ -16274,16 +16321,25 @@ async function readFigmaScanOutcome({
     const requestState = getFigmaRequestState();
     const noMeta = requestState.noMetaAt !== null;
     const lastNoMetaCheckAt = figmaNoMetaCheckedAt.get(projectId);
-    // PR-7 P2: a low seat, or a file on a monthly-capped plan, never spends
-    // tier 1 on a timer.
-    const rateLimitPolicy = getFigmaRateLimitPolicy();
-    const isTier1Capped = (fileKey) => isFigmaTier1Capped(fileKey, rateLimitPolicy, requestState.rateLimitType);
-    const tier1CappedProject = requestState.rateLimitType === 'low' ||
-      scanTrackedFiles.some(entry => entry && isTier1Capped(entry.key));
+    // PR-7 (Bryant, 2026-12-02): tier 1 is spent in the background only on
+    // a file a genuine 429 showed to be "open" (a Dev/Full seat on a
+    // Professional, Organization or Enterprise file).  A capped file (a
+    // Starter plan or a View/Collab seat) and a file whose plan or seat is
+    // unknown get no background tier 1 request, not even the depth=1
+    // version check.  The first scan of a never-read file of unknown mode
+    // still runs.
+    const startPolicy = getFigmaRateLimitPolicy();
+    const seat = getFigmaSeat(startPolicy);
+    const restrictedProject = seat === 'low' ||
+      scanTrackedFiles.some(entry => entry && getFigmaTier1Mode(entry.key, startPolicy) !== 'open');
+    const initialFirstRead = trigger === 'initial' && seat !== 'low' &&
+      scanTrackedFiles.some(entry => entry && getFigmaTier1Mode(entry.key, startPolicy) === 'unknown' &&
+        !hasFigmaCompletedReadRow(projectId, entry));
+    const backgroundTier1Blocked = restrictedProject &&
+      (trigger === 'timer' || (trigger === 'initial' && !initialFirstRead));
     if (
       noMeta && (
-        // A low seat's (or capped plan's) background scans never run the Tier 1 version check.
-        (tier1CappedProject && (trigger === 'timer' || trigger === 'initial')) ||
+        backgroundTier1Blocked ||
         (trigger === 'timer' && Number.isSafeInteger(lastNoMetaCheckAt) && scanStartedAt - lastNoMetaCheckAt < FIGMA_NO_META_RECHECK_MS)
       )
     ) {
@@ -16293,9 +16349,10 @@ async function readFigmaScanOutcome({
       projectId,
       scanTrackedFiles,
       trigger,
-      rateLimitType: requestState.rateLimitType,
+      rateLimitType: seat,
       now: scanStartedAt,
-      isTier1Capped,
+      // Read when each file is decided, not from a snapshot (Neon M1).
+      tier1Mode: (fileKey) => getFigmaTier1Mode(fileKey),
     });
     let readingReported = false;
 
@@ -16314,9 +16371,7 @@ async function readFigmaScanOutcome({
         // read may be sent now.
         let decision = readDecider.decide(request);
         if (!decision) {
-          decision = gateFigmaReadForRateLimits({
-            projectId, trigger, request, readDecider, policy: rateLimitPolicy, seat: requestState.rateLimitType,
-          });
+          decision = gateFigmaReadForRateLimits({ projectId, trigger, request, readDecider });
         }
         const waitUntil = decision && (Number.isSafeInteger(decision.waitUntil)
           ? decision.waitUntil
@@ -16330,7 +16385,7 @@ async function readFigmaScanOutcome({
         return decision;
       },
       noMeta,
-      noDepthFallback: tier1CappedProject && (trigger === 'timer' || trigger === 'initial'),
+      noDepthFallback: backgroundTier1Blocked,
       token,
       signal: readOwner.signal,
       readFile: createFigmaLaneReadFile(readOwner),
@@ -16345,29 +16400,21 @@ async function readFigmaScanOutcome({
     if (!isFigmaScopeCurrent()) {
       return { result: { skipped: true, reason: 'figma-scope-superseded' } };
     }
-    // PR-7 P2: a read of a monthly-capped file says honestly when only a few
-    // full reads are left this month.
+    // PR-7 P2: a read of a monthly-capped file says when Crate estimates
+    // that only a few full reads are left this month (Fable F7: added to any
+    // other note the row has).
     {
       const policyAfterRead = getFigmaRateLimitPolicy();
       for (const entry of Array.isArray(scanResult.scopeEntries) ? scanResult.scopeEntries : []) {
-        if (!entry || entry.readDecision !== 'read' || entry.warning) continue;
-        const left = getFigmaMonthlyTier1Left(entry.fileKey, policyAfterRead);
-        if (left !== null && left <= FIGMA_RATE_LIMITS.warnWhenMonthlyLeftAtMost) {
-          entry.warning = left === 0
-            ? "This was the last full read of this Figma file this month under Figma's limits."
-            : (left === 1
-              ? "1 full read of this Figma file is left this month under Figma's limits."
-              : `${left} full reads of this Figma file are left this month under Figma's limits.`);
-        }
+        if (!entry || entry.readDecision !== 'read' || entry.fileFetchStatus !== 'success') continue;
+        const note = getFigmaMonthlyEstimateNote(entry.fileKey, policyAfterRead);
+        if (note) entry.warning = entry.warning ? `${entry.warning} ${note}` : note;
       }
     }
     // Only a current scan may record what it learned about the token.
     const requestStatePatch = {};
     if (scanResult.metaUnavailable === true) requestStatePatch.noMetaAt = requestState.noMetaAt || Date.now();
     if (scanResult.metaUnavailable === true || noMeta) figmaNoMetaCheckedAt.set(projectId, Date.now());
-    if (scanResult.rateLimitType === 'low' || scanResult.rateLimitType === 'high') {
-      requestStatePatch.rateLimitType = scanResult.rateLimitType;
-    }
     if (Object.keys(requestStatePatch).length > 0) updateFigmaRequestState(requestStatePatch);
     const candidateDiagnostics = summarizeFigmaCandidateDiagnosticsForLog(scanResult.candidateDiagnostics);
     if (candidateDiagnostics) {
@@ -16937,58 +16984,85 @@ const FIGMA_SCHEDULER_MAX_TIMER_MS = 24 * 60 * 60_000;
 const FIGMA_SCHEDULER_USER_READ_YIELD_MS = 2_000;
 
 // Figma's published REST API rate limits
-// (developers.figma.com/docs/rest-api/rate-limits, effective 2025-11-17:
-// "Rate limits are per-minute unless otherwise specified").  Every number
-// Crate paces by is here, so it can be changed in one place.
+// (developers.figma.com/docs/rest-api/rate-limits, effective 2025-11-17,
+// read from the page's HTML on 2026-12-02: "Rate limits are per-minute
+// unless otherwise specified").  In the page's table every Starter cell
+// spans both seat rows, so the three Dev/Full rates belong to Professional,
+// Organization and Enterprise (fix round 2, Neon B1, Fable F1).  Every
+// number Crate paces by is here, so it can be changed in one place.
 const FIGMA_RATE_LIMITS = Object.freeze({
   // Requests per minute by tier (bucket capacity is one minute's worth).
   perMinute: Object.freeze({
-    // Full/Dev seats ("high"), by the plan of the file.
-    high: Object.freeze({
-      starter: Object.freeze({ 1: 10, 2: 25, 3: 50 }),
-      student: Object.freeze({ 1: 10, 2: 25, 3: 50 }),
-      pro: Object.freeze({ 1: 15, 2: 50, 3: 100 }),
-      org: Object.freeze({ 1: 20, 2: 100, 3: 150 }),
+    // A file in a Starter plan, any seat: tier 1 is monthly (below); its
+    // per-minute bucket is only a backstop.
+    starter: Object.freeze({ 1: 1, 2: 5, 3: 10 }),
+    // A View or Collab seat ("low") on a file in any other plan: tier 1 is
+    // monthly; its per-minute bucket is only a backstop.
+    viewCollab: Object.freeze({ 1: 1, 2: 5, 3: 10 }),
+    // A Dev or Full seat ("high"), by the plan of the file.
+    devFull: Object.freeze({
+      pro: Object.freeze({ 1: 10, 2: 25, 3: 50 }),
+      org: Object.freeze({ 1: 15, 2: 50, 3: 100 }),
       enterprise: Object.freeze({ 1: 20, 2: 100, 3: 150 }),
     }),
-    // View/Collab seats ("low"): tier 1 is monthly (below); its per-minute
-    // bucket is only a backstop.
-    low: Object.freeze({ 1: 1, 2: 5, 3: 10 }),
-    // Seat or plan not known yet: at or below the lowest published rates.
-    fallback: Object.freeze({ 1: 6, 2: 10, 3: 20 }),
+    // Seat or plan not known (or a plan the page does not list, such as
+    // `student`): tiers 2 and 3 at the lowest published rates.  Tier 1 is
+    // never spent in the background then (Bryant, 2026-12-02).
+    fallback: Object.freeze({ 1: 6, 2: 5, 3: 10 }),
   }),
-  // Tier 1 requests per calendar month in monthly-capped mode (conservative
-  // local budgets: Figma documents "up to 20 per month" for View/Collab and
-  // "up to 6 per month" for Starter files).
-  monthlyTier1: Object.freeze({ starter: 6, view: 20 }),
-  // Tokens per minute that background timer reads leave for user reads.
+  // Crate's local estimates of the monthly tier 1 limits, per Figma
+  // identity and plan of the file: "up to 6 per month" for a file in a
+  // Starter plan, and "Up to 20/month" for View and Collab seats ("the
+  // actual limit may be lower").  The tighter one applies.
+  monthlyTier1: Object.freeze({ starter: 6, viewCollab: 20 }),
+  // Tokens per minute that background timer work leaves for user reads.
   backgroundReserve: Object.freeze({ 1: 1, 2: 2, 3: 0 }),
   warnWhenMonthlyLeftAtMost: 3,
+  // A learned seat or file plan is dropped once it is this old; the next
+  // genuine 429 teaches it again (Fable F3).
+  learnedStateMaxAgeMs: 30 * 24 * 60 * 60_000,
 });
+const FIGMA_DEV_FULL_PLANS = new Set(['pro', 'org', 'enterprise']);
 
 function getFigmaRatesPerMinute(seat, plan) {
-  if (seat === 'low') return FIGMA_RATE_LIMITS.perMinute.low;
-  if (seat === 'high' && plan && FIGMA_RATE_LIMITS.perMinute.high[plan]) return FIGMA_RATE_LIMITS.perMinute.high[plan];
+  if (plan === 'starter') return FIGMA_RATE_LIMITS.perMinute.starter;
+  if (seat === 'low') return FIGMA_RATE_LIMITS.perMinute.viewCollab;
+  if (seat === 'high' && FIGMA_DEV_FULL_PLANS.has(plan)) return FIGMA_RATE_LIMITS.perMinute.devFull[plan];
   return FIGMA_RATE_LIMITS.perMinute.fallback;
 }
 
-// ---------- Rate-limit policy state (P1, P2, P4) ----------
-// Persisted: the Figma identity (a one-way digest of its user id), the
-// learned seat, each file's plan, server cooldowns per plan, and the tier 1
-// count of the current month.  It belongs to the Figma identity: a
-// reconnect by the same identity keeps it; another identity starts over.
+// ---------- Rate-limit policy state (P1, P2, P4; fix round 2) ----------
+// Persisted for one Figma identity (a one-way digest of its user id): the
+// seat and each file's plan, learned only from a genuine 429; server
+// cooldowns per plan; and the tier 1 requests of the current month, per
+// file.  A reconnect by the same identity keeps it; another identity, or a
+// Crate sign-out, starts over.
 const FIGMA_RATE_LIMIT_POLICY_KEY = 'figmaRateLimitPolicy';
+const FIGMA_RATE_LIMIT_POLICY_VERSION = 2;
 const FIGMA_PLAN_TIER_VALUES = new Set(['enterprise', 'org', 'pro', 'starter', 'student']);
-const FIGMA_POLICY_MAX_FILE_PLANS = 200;
+const FIGMA_MONTHLY_LABELS = new Set(['unknown', ...FIGMA_PLAN_TIER_VALUES]);
+const FIGMA_POLICY_MAX_FILE_KEYS = 200;
+const FIGMA_POLICY_FILE_KEY_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 
 function getFigmaCalendarMonth(now = Date.now()) {
   const date = new Date(now);
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
 }
 
-function getNextFigmaMonthStart(now = Date.now()) {
-  const date = new Date(now);
-  return new Date(date.getFullYear(), date.getMonth() + 1, 1).getTime();
+function isFigmaPolicyRecord(value) {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function emptyFigmaRateLimitPolicy(identity = null, now = Date.now()) {
+  return {
+    version: FIGMA_RATE_LIMIT_POLICY_VERSION,
+    identity,
+    seat: null,
+    seatLearnedAt: null,
+    filePlans: {},
+    cooldowns: {},
+    monthly: { month: getFigmaCalendarMonth(now), files: {}, planTotals: {} },
+  };
 }
 
 function getFigmaRateLimitPolicy(now = Date.now()) {
@@ -16998,71 +17072,179 @@ function getFigmaRateLimitPolicy(now = Date.now()) {
   } catch (_) {
     raw = null;
   }
-  const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
-  const filePlans = {};
-  const rawPlans = source.filePlans && typeof source.filePlans === 'object' ? source.filePlans : {};
-  for (const [fileKey, plan] of Object.entries(rawPlans).slice(-FIGMA_POLICY_MAX_FILE_PLANS)) {
-    if (/^[A-Za-z0-9_-]{1,128}$/.test(fileKey) && FIGMA_PLAN_TIER_VALUES.has(plan)) filePlans[fileKey] = plan;
-  }
-  const cooldowns = {};
-  const rawCooldowns = source.cooldowns && typeof source.cooldowns === 'object' ? source.cooldowns : {};
-  for (const [label, until] of Object.entries(rawCooldowns)) {
-    if ((label === 'unknown' || FIGMA_PLAN_TIER_VALUES.has(label)) && Number.isSafeInteger(until) && until > now) {
-      cooldowns[label] = Math.min(until, now + FIGMA_MAX_RATE_LIMIT_BACKOFF_MS);
+  const source = isFigmaPolicyRecord(raw) && raw.version === FIGMA_RATE_LIMIT_POLICY_VERSION ? raw : {};
+  const identity = typeof source.identity === 'string' && /^[0-9a-f]{16}$/.test(source.identity) ? source.identity : null;
+  const policy = emptyFigmaRateLimitPolicy(identity, now);
+  const fresh = (at) => Number.isSafeInteger(at) && at <= now && now - at < FIGMA_RATE_LIMITS.learnedStateMaxAgeMs;
+  for (const [label, until] of Object.entries(isFigmaPolicyRecord(source.cooldowns) ? source.cooldowns : {})) {
+    if (FIGMA_MONTHLY_LABELS.has(label) && Number.isSafeInteger(until) && until > now) {
+      policy.cooldowns[label] = Math.min(until, now + FIGMA_MAX_RATE_LIMIT_BACKOFF_MS);
     }
   }
-  const month = getFigmaCalendarMonth(now);
-  const counts = {};
-  if (source.monthly && source.monthly.month === month && source.monthly.counts && typeof source.monthly.counts === 'object') {
-    for (const [label, count] of Object.entries(source.monthly.counts)) {
-      if (/^[a-z]{1,16}$/.test(label) && Number.isSafeInteger(count) && count >= 0) counts[label] = count;
+  const rawPlans = Object.entries(isFigmaPolicyRecord(source.filePlans) ? source.filePlans : {}).slice(-FIGMA_POLICY_MAX_FILE_KEYS);
+  for (const [fileKey, learned] of rawPlans) {
+    if (!FIGMA_POLICY_FILE_KEY_PATTERN.test(fileKey) || !isFigmaPolicyRecord(learned)) continue;
+    if (!FIGMA_PLAN_TIER_VALUES.has(learned.plan) || !Number.isSafeInteger(learned.at)) continue;
+    // An old plan is dropped, unless a cooldown for it is still running.
+    if (fresh(learned.at) || policy.cooldowns[learned.plan]) policy.filePlans[fileKey] = { plan: learned.plan, at: learned.at };
+  }
+  if ((source.seat === 'low' || source.seat === 'high') && fresh(source.seatLearnedAt)) {
+    policy.seat = source.seat;
+    policy.seatLearnedAt = source.seatLearnedAt;
+  }
+  const monthly = isFigmaPolicyRecord(source.monthly) && source.monthly.month === policy.monthly.month ? source.monthly : null;
+  if (monthly) {
+    const files = Object.entries(isFigmaPolicyRecord(monthly.files) ? monthly.files : {}).slice(-FIGMA_POLICY_MAX_FILE_KEYS);
+    for (const [fileKey, count] of files) {
+      if (FIGMA_POLICY_FILE_KEY_PATTERN.test(fileKey) && Number.isSafeInteger(count) && count > 0) policy.monthly.files[fileKey] = count;
+    }
+    for (const [label, count] of Object.entries(isFigmaPolicyRecord(monthly.planTotals) ? monthly.planTotals : {})) {
+      if (FIGMA_MONTHLY_LABELS.has(label) && Number.isSafeInteger(count) && count > 0) policy.monthly.planTotals[label] = count;
     }
   }
-  return {
-    identity: typeof source.identity === 'string' && /^[0-9a-f]{16}$/.test(source.identity) ? source.identity : null,
-    seat: source.seat === 'low' || source.seat === 'high' ? source.seat : null,
-    filePlans,
-    cooldowns,
-    monthly: { month, counts },
-  };
+  return policy;
 }
 
 function setFigmaRateLimitPolicy(policy) {
   try {
-    store.set(FIGMA_RATE_LIMIT_POLICY_KEY, policy);
+    store.set(FIGMA_RATE_LIMIT_POLICY_KEY, { ...policy, version: FIGMA_RATE_LIMIT_POLICY_VERSION });
   } catch (error) {
     console.warn('[crate][figma] rate-limit policy write failed:', sanitizeFigmaRendererIssue(error));
   }
 }
 
+// A Crate sign-out or account switch: nothing about the previous Figma
+// identity is kept (Neon M2, Fable F6).
+function clearFigmaRateLimitPolicy() {
+  try {
+    if (typeof store.delete === 'function') store.delete(FIGMA_RATE_LIMIT_POLICY_KEY);
+  } catch (_) {}
+  try {
+    figmaRequestScheduler.resetBudget();
+  } catch (_) {}
+}
+
 function getFigmaFilePlan(fileKey, policy = getFigmaRateLimitPolicy()) {
-  return typeof fileKey === 'string' && policy.filePlans[fileKey] ? policy.filePlans[fileKey] : null;
+  const learned = typeof fileKey === 'string' ? policy.filePlans[fileKey] : null;
+  return learned ? learned.plan : null;
 }
 
-// The seat Crate paces by: the one Figma reported for this connection.
-function getFigmaSeat() {
-  return getFigmaRequestState().rateLimitType;
+// The seat Crate paces by: the one a genuine 429 reported for this Figma
+// identity, while it is fresh.
+function getFigmaSeat(policy = getFigmaRateLimitPolicy()) {
+  return policy.seat;
 }
 
-// The monthly tier 1 budget that applies to a file, or null when it is not
-// monthly-capped (P2): a View/Collab seat, or a file on a Starter plan.
-function getFigmaMonthlyTier1Budget(fileKey, policy = getFigmaRateLimitPolicy(), seat = getFigmaSeat()) {
-  if (seat === 'low') return { label: 'view', budget: FIGMA_RATE_LIMITS.monthlyTier1.view };
-  if (getFigmaFilePlan(fileKey, policy) === 'starter') return { label: 'starter', budget: FIGMA_RATE_LIMITS.monthlyTier1.starter };
+// File keys no project tracks any more are forgotten.  Their tier 1 counts
+// stay, folded into their plan's total for the month (Fable F6).
+function forgetFigmaRateLimitFiles(policy, keep = () => false) {
+  for (const [fileKey, count] of Object.entries(policy.monthly.files)) {
+    if (keep(fileKey)) continue;
+    const label = getFigmaFilePlan(fileKey, policy) || 'unknown';
+    policy.monthly.planTotals[label] = (policy.monthly.planTotals[label] || 0) + count;
+    delete policy.monthly.files[fileKey];
+  }
+  for (const fileKey of Object.keys(policy.filePlans)) {
+    if (!keep(fileKey)) delete policy.filePlans[fileKey];
+  }
+}
+
+// Drops the given file keys (those of deleted projects) that no remaining
+// project tracks.  `remainingProjects` defaults to the stored projects.
+function forgetFigmaRateLimitFileKeys(fileKeys, remainingProjects = null) {
+  try {
+    const policy = getFigmaRateLimitPolicy();
+    const known = new Set([...Object.keys(policy.filePlans), ...Object.keys(policy.monthly.files)]);
+    const candidates = [...fileKeys].filter(fileKey => known.has(fileKey));
+    if (candidates.length === 0) return;
+    const stillTracked = new Set();
+    for (const project of remainingProjects || getProjects()) {
+      for (const trackedFile of normalizeTrackedFigmaFiles((project && project.figmaTrackedFiles) || [])) {
+        for (const candidate of figmaTrackedFileKeyDetails(trackedFile)) stillTracked.add(candidate.key);
+      }
+    }
+    const forget = new Set(candidates.filter(fileKey => !stillTracked.has(fileKey)));
+    if (forget.size === 0) return;
+    forgetFigmaRateLimitFiles(policy, fileKey => !forget.has(fileKey));
+    setFigmaRateLimitPolicy(policy);
+  } catch (error) {
+    console.warn('[crate][figma] rate-limit policy cleanup failed:', sanitizeFigmaRendererIssue(error));
+  }
+}
+
+// Every file key Crate keeps for rate limits (delete all).
+function forgetAllFigmaRateLimitFileKeys() {
+  const policy = getFigmaRateLimitPolicy();
+  if (Object.keys(policy.filePlans).length === 0 && Object.keys(policy.monthly.files).length === 0) return;
+  forgetFigmaRateLimitFiles(policy);
+  setFigmaRateLimitPolicy(policy);
+}
+
+function getFigmaTrackedFileKeys(project) {
+  const keys = new Set();
+  for (const trackedFile of normalizeTrackedFigmaFiles((project && project.figmaTrackedFiles) || [])) {
+    for (const candidate of figmaTrackedFileKeyDetails(trackedFile)) keys.add(candidate.key);
+  }
+  return keys;
+}
+
+// What Crate may spend tier 1 on in the background for a file:
+// - 'capped': a file in a Starter plan, or a View/Collab seat.  Monthly
+//   limits; timers never spend tier 1 (PR-2's low-seat rule).
+// - 'open': a Dev/Full seat on a Professional, Organization or Enterprise
+//   file.  Change-only timer reads, paced, within the shared budget.
+// - 'unknown': anything a genuine 429 has not shown yet.  Timers never
+//   spend tier 1; the first scan of a file still runs (Bryant, 2026-12-02).
+function getFigmaTier1Mode(fileKey, policy = getFigmaRateLimitPolicy()) {
+  const plan = getFigmaFilePlan(fileKey, policy);
+  const seat = getFigmaSeat(policy);
+  if (plan === 'starter' || seat === 'low') return 'capped';
+  if (seat === 'high' && FIGMA_DEV_FULL_PLANS.has(plan)) return 'open';
+  return 'unknown';
+}
+
+// Crate's monthly tier 1 estimate for a file, or null when none applies:
+// per plan of the file, the tighter of the Starter and View/Collab caps
+// (Neon B4).
+function getFigmaMonthlyTier1Budget(fileKey, policy = getFigmaRateLimitPolicy()) {
+  const plan = getFigmaFilePlan(fileKey, policy);
+  const label = plan || 'unknown';
+  if (plan === 'starter') return { label, budget: FIGMA_RATE_LIMITS.monthlyTier1.starter };
+  if (getFigmaSeat(policy) === 'low') return { label, budget: FIGMA_RATE_LIMITS.monthlyTier1.viewCollab };
   return null;
 }
 
-function getFigmaMonthlyTier1Left(fileKey, policy = getFigmaRateLimitPolicy(), seat = getFigmaSeat()) {
-  const cap = getFigmaMonthlyTier1Budget(fileKey, policy, seat);
+// Tier 1 requests this month on files of one plan.  A plan learned later
+// counts the requests made before (Neon M4).
+function getFigmaMonthlyTier1Used(label, policy = getFigmaRateLimitPolicy()) {
+  let used = policy.monthly.planTotals[label] || 0;
+  for (const [fileKey, count] of Object.entries(policy.monthly.files)) {
+    if ((getFigmaFilePlan(fileKey, policy) || 'unknown') === label) used += count;
+  }
+  return used;
+}
+
+function getFigmaMonthlyTier1Left(fileKey, policy = getFigmaRateLimitPolicy()) {
+  const cap = getFigmaMonthlyTier1Budget(fileKey, policy);
   if (!cap) return null;
-  return Math.max(0, cap.budget - (policy.monthly.counts[cap.label] || 0));
+  return Math.max(0, cap.budget - getFigmaMonthlyTier1Used(cap.label, policy));
 }
 
-function isFigmaTier1Capped(fileKey, policy = getFigmaRateLimitPolicy(), seat = getFigmaSeat()) {
-  return getFigmaMonthlyTier1Budget(fileKey, policy, seat) !== null;
+// What a read's row says once few (or no) full reads are left this month.
+// It is Crate's estimate, never Figma's figure (Fable F7, Neon M3).
+function getFigmaMonthlyEstimateNote(fileKey, policy = getFigmaRateLimitPolicy()) {
+  const left = getFigmaMonthlyTier1Left(fileKey, policy);
+  if (left === null || left > FIGMA_RATE_LIMITS.warnWhenMonthlyLeftAtMost) return null;
+  if (left === 0) {
+    return "Crate's estimate of Figma's monthly limit for full reads of files on this plan is used up. " +
+      'Scan Now can still try; Figma will refuse if the limit is reached.';
+  }
+  return `About ${left} full Figma read${left === 1 ? ' is' : 's are'} left this month for files on this Figma plan ` +
+    "(Crate's estimate; Figma may allow fewer).";
 }
 
-// An active server cooldown (Retry-After) for the plan of a file.
+// An active server cooldown (Retry-After) for the plan of a file.  A
+// cooldown from a 429 that named no plan holds every file.
 function getFigmaPlanCooldownUntil(fileKey, policy = getFigmaRateLimitPolicy(), now = Date.now()) {
   const label = getFigmaFilePlan(fileKey, policy) || 'unknown';
   const until = Math.max(policy.cooldowns[label] || 0, label !== 'unknown' ? (policy.cooldowns.unknown || 0) : 0);
@@ -17081,88 +17263,98 @@ function handleFigmaApiRequest({ tier, fileKey, status, retryAfterMs, planTier, 
   if (tier !== 1 && tier !== 2 && tier !== 3) return;
   const now = Date.now();
   const policy = getFigmaRateLimitPolicy(now);
+  const validKey = typeof fileKey === 'string' && FIGMA_POLICY_FILE_KEY_PATTERN.test(fileKey);
   let changed = false;
-  if (typeof fileKey === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(fileKey) && FIGMA_PLAN_TIER_VALUES.has(planTier) &&
-      policy.filePlans[fileKey] !== planTier) {
-    delete policy.filePlans[fileKey];
-    policy.filePlans[fileKey] = planTier;
-    const keys = Object.keys(policy.filePlans);
-    if (keys.length > FIGMA_POLICY_MAX_FILE_PLANS) delete policy.filePlans[keys[0]];
-    changed = true;
-  }
-  if ((rateLimitType === 'low' || rateLimitType === 'high') && policy.seat !== rateLimitType) {
-    policy.seat = rateLimitType;
-    changed = true;
-  }
-  if ((rateLimitType === 'low' || rateLimitType === 'high') && getFigmaRequestState().rateLimitType !== rateLimitType) {
-    updateFigmaRequestState({ rateLimitType });
-  }
-  const plan = getFigmaFilePlan(fileKey, policy);
-  if (tier === 1) {
-    const cap = getFigmaMonthlyTier1Budget(fileKey, policy);
-    const label = cap ? cap.label : (plan || 'unknown');
-    policy.monthly.counts[label] = (policy.monthly.counts[label] || 0) + 1;
-    changed = true;
-  }
-  if (status === 429 && Number.isSafeInteger(retryAfterMs) && retryAfterMs > 0) {
-    const label = plan || 'unknown';
-    const until = now + Math.min(retryAfterMs, FIGMA_MAX_RATE_LIMIT_BACKOFF_MS);
-    if (!(policy.cooldowns[label] >= until)) {
-      policy.cooldowns[label] = until;
+  // The plan, the seat and Retry-After are learned only from a genuine 429
+  // (Bryant, 2026-12-02); a successful response teaches nothing.
+  if (status === 429) {
+    if (validKey && FIGMA_PLAN_TIER_VALUES.has(planTier)) {
+      delete policy.filePlans[fileKey];
+      policy.filePlans[fileKey] = { plan: planTier, at: now };
+      const keys = Object.keys(policy.filePlans);
+      if (keys.length > FIGMA_POLICY_MAX_FILE_KEYS) delete policy.filePlans[keys[0]];
       changed = true;
     }
+    if (rateLimitType === 'low' || rateLimitType === 'high') {
+      policy.seat = rateLimitType;
+      policy.seatLearnedAt = now;
+      changed = true;
+    }
+    if (Number.isSafeInteger(retryAfterMs) && retryAfterMs > 0) {
+      const label = getFigmaFilePlan(fileKey, policy) || 'unknown';
+      const until = now + Math.min(retryAfterMs, FIGMA_MAX_RATE_LIMIT_BACKOFF_MS);
+      if (!(policy.cooldowns[label] >= until)) {
+        policy.cooldowns[label] = until;
+        changed = true;
+      }
+    }
+  }
+  const plan = getFigmaFilePlan(fileKey, policy);
+  // Crate's monthly estimate counts tier 1 requests Figma answered and did
+  // not refuse (Neon M4: not a request that never reached Figma).
+  if (tier === 1 && validKey && status > 0 && status !== 429) {
+    policy.monthly.files[fileKey] = (policy.monthly.files[fileKey] || 0) + 1;
+    const keys = Object.keys(policy.monthly.files);
+    if (keys.length > FIGMA_POLICY_MAX_FILE_KEYS) {
+      // The oldest file's count is kept in its plan's total.
+      const oldest = keys[0];
+      const label = getFigmaFilePlan(oldest, policy) || 'unknown';
+      policy.monthly.planTotals[label] = (policy.monthly.planTotals[label] || 0) + policy.monthly.files[oldest];
+      delete policy.monthly.files[oldest];
+    }
+    changed = true;
   }
   if (changed) setFigmaRateLimitPolicy(policy);
   figmaRequestScheduler.charge(tier, 1, plan);
+  // File metadata is tier 3 in Figma's table but "a Tier 2 endpoint" in the
+  // page's own example: it is charged to both.
+  if (tier === 3 && validKey) figmaRequestScheduler.charge(2, 1, plan);
 }
 
-// P4: a connect learns whose limits these are.  The same identity keeps its
-// cooldowns, monthly counts and seat; another (or an unknown) one starts
-// over.  File plans are facts about files and are kept.
+// P4: a connect learns whose limits these are.  The same identity keeps
+// its cooldowns, monthly counts, seat and plans; another (or an unknown)
+// identity starts over (Fable F2).
 function adoptFigmaIdentity(identityDigest) {
   // A one-way digest of the Figma user id (from verifyTokenCandidate).
   const identity = typeof identityDigest === 'string' && /^[0-9a-f]{16}$/.test(identityDigest) ? identityDigest : null;
   const policy = getFigmaRateLimitPolicy();
   const same = !!identity && policy.identity === identity;
   if (!same) {
-    setFigmaRateLimitPolicy({
-      identity,
-      seat: null,
-      filePlans: policy.filePlans,
-      cooldowns: {},
-      monthly: { month: policy.monthly.month, counts: {} },
-    });
+    // Nothing is stored for an unknown identity that has learned nothing.
+    if (identity) setFigmaRateLimitPolicy(emptyFigmaRateLimitPolicy(identity));
+    else clearFigmaRateLimitPolicy();
   }
-  return { same, seat: same ? policy.seat : null };
+  return { same };
 }
 
 // When a Figma wait ends, in words the shared log redaction keeps (a clock
-// time such as 4:42 would read as a node id).
+// time such as 4:42 would read as a node id).  Never "within": Crate cannot
+// read before then (Neon M3).
 function formatFigmaWaitEnd(until, now = Date.now()) {
   const ms = Math.max(0, until - now);
-  if (ms < 60 * 60_000) return formatFigmaNextReadDelay(until, now);
-  if (ms < 48 * 60 * 60_000) return `within ${Math.ceil(ms / (60 * 60_000))} hours`;
+  if (ms < 60 * 60_000) return `in about ${Math.max(1, Math.ceil(ms / 60_000))} min`;
+  if (ms < 48 * 60 * 60_000) {
+    const hours = Math.ceil(ms / (60 * 60_000));
+    return `in about ${hours} hour${hours === 1 ? '' : 's'}`;
+  }
   return `after ${new Date(until).toLocaleDateString('en-US', { month: 'long', day: 'numeric' })}`;
 }
 
-// Whether a read decided for `request` may be sent now (PR-7 P2, P3).
-// Returns null to read, or a decision that waits or fails closed.
-function gateFigmaReadForRateLimits({ projectId, trigger, request, readDecider, policy, seat }) {
+// Whether a read decided for `request` may be sent now (PR-7 P3).  Returns
+// null to read, or a decision that waits or fails closed.  It reads the
+// policy now, not from a snapshot (Neon M1).
+function gateFigmaReadForRateLimits({ projectId, trigger, request, readDecider }) {
   const fileKey = request && request.fileKey;
   const now = Date.now();
+  const policy = getFigmaRateLimitPolicy(now);
   // Figma asked Crate to wait (Retry-After) for this plan: nothing is sent.
   const cooldownUntil = getFigmaPlanCooldownUntil(fileKey, policy, now);
   if (cooldownUntil) {
     return readDecider.failForRateLimit(request, cooldownUntil,
       `Figma asked Crate to wait before reading this file again. Crate can read it ${formatFigmaWaitEnd(cooldownUntil, now)}.`);
   }
-  // A monthly-capped file whose budget is used up: nothing is sent.
-  const left = getFigmaMonthlyTier1Left(fileKey, policy, seat);
-  if (left !== null && left <= 0) {
-    const until = getNextFigmaMonthStart(now);
-    return readDecider.failForRateLimit(request, until,
-      `Figma's monthly limit of full reads for this file is used up. Crate can read it ${formatFigmaWaitEnd(until, now)}.`);
-  }
+  // A user read goes ahead even when Crate's monthly estimate is used up:
+  // it is an estimate, and Figma refuses if the limit is reached.
   if (trigger !== 'timer') return null;
   // Background reads yield to a user-initiated one, and leave a reserve.
   if (figmaUserInitiatedReads > 0) return readDecider.deferForBudget(request, now + FIGMA_SCHEDULER_USER_READ_YIELD_MS);
@@ -17334,23 +17526,36 @@ function createFigmaRequestScheduler({
     ordered.forEach(([projectId, entry], index) => {
       if (index > 0 && entry.nextDueAt > at) return;
       if (!wokeForChunk && index === 0 && entry.nextDueAt - at > FIGMA_SCHEDULER_MAX_TIMER_MS) return;
+      // P3: a user-initiated read goes first (checked before anything that
+      // reads the projects, Fable F10).
+      if (isUserReadPending()) {
+        entry.nextDueAt = at + FIGMA_SCHEDULER_USER_READ_YIELD_MS;
+        return;
+      }
       const retryAt = getRetryAt(projectId);
       if (Number.isSafeInteger(retryAt) && retryAt > at) {
         entry.nextDueAt = retryAt + figmaSchedulerJitter(1000, random);
         return;
       }
-      // P3: a user-initiated read goes first.
-      if (isUserReadPending()) {
-        entry.nextDueAt = at + FIGMA_SCHEDULER_USER_READ_YIELD_MS;
-        return;
-      }
       const cost = getVersionCost(projectId) || { tier: 3, count: 1, plan: null };
       const plan = cost.plan || null;
-      // A version check costs no more than a full bucket (Fable L1).
-      const count = Math.min(capacity(cost.tier, plan), Math.max(1, Number.isSafeInteger(cost.count) ? cost.count : 1));
-      // B2: reserved now, in the same turn as the check.
-      if (!reserve(projectId, [{ tier: cost.tier, count }], plan)) {
-        entry.nextDueAt = nextRefillAt(cost.tier, count, plan) + figmaSchedulerJitter(1000, random);
+      // A version check costs no more than a full bucket (Fable L1).  It may
+      // cost more than one tier (/meta is charged to tiers 3 and 2).
+      // B2: reserved now, in the same turn as the check, leaving the reserve
+      // for user reads where a bucket is big enough to hold both (Neon M4).
+      const headroom = {};
+      const costs = (Array.isArray(cost.costs) ? cost.costs : [{ tier: cost.tier, count: cost.count }])
+        .filter(item => item && (item.tier === 1 || item.tier === 2 || item.tier === 3))
+        .map(item => {
+          const size = capacity(item.tier, plan);
+          const wanted = Math.max(1, Number.isSafeInteger(item.count) ? item.count : 1);
+          const reserved = FIGMA_RATE_LIMITS.backgroundReserve[item.tier] || 0;
+          headroom[item.tier] = size - reserved >= 1 ? reserved : 0;
+          return { tier: item.tier, count: Math.min(size - headroom[item.tier], wanted) };
+        });
+      if (!reserve(projectId, costs, plan, { headroom })) {
+        const due = Math.max(...costs.map(item => nextRefillAt(item.tier, item.count + headroom[item.tier], plan)));
+        entry.nextDueAt = due + figmaSchedulerJitter(1000, random);
         return;
       }
       entry.running = true;
@@ -17440,9 +17645,10 @@ function getFigmaPollVersionCost(projectId) {
   const project = getProjects().find(item => item.id === projectId);
   const files = project ? normalizeTrackedFigmaFiles(project.figmaTrackedFiles || []) : [];
   const noMeta = getFigmaRequestState().noMetaAt !== null;
+  const count = Math.max(1, files.length);
   return {
-    tier: noMeta ? 1 : 3,
-    count: Math.max(1, files.length),
+    // /meta is charged to tiers 3 and 2; the depth=1 source is tier 1.
+    costs: noMeta ? [{ tier: 1, count }] : [{ tier: 3, count }, { tier: 2, count }],
     plan: files.length > 0 ? getFigmaFilePlan(files[0].key) : null,
   };
 }
@@ -26964,8 +27170,6 @@ end if`;
         figmaPrePackageReadOwners.set(projectId, prePackageReadOwner);
         // PR-7 P3: a package's read goes ahead of background polls.  Its
         // requests are charged like any other (the request observer).
-        const endPrePackageUserRead = beginFigmaUserInitiatedRead();
-        const prePackagePolicy = getFigmaRateLimitPolicy();
         const prePackageDecider = createFigmaReadDecider({
           projectId,
           scanTrackedFiles,
@@ -26973,7 +27177,9 @@ end if`;
           rateLimitType: getFigmaSeat(),
           now: Date.now(),
         });
+        let endPrePackageUserRead = () => {};
         try {
+          endPrePackageUserRead = beginFigmaUserInitiatedRead();
           figmaScanResult = await parser.autoTrackScan({
             sinceMs: watchStart,
             maxAgeDays: 30,
@@ -26985,11 +27191,10 @@ end if`;
             decideFileRead: (request) => {
               const { fileKey, primaryKey, scopeEntry, changeToken } = request;
               if (!scopeEntry) return null;
-              // During a server cooldown, or with a monthly budget used up,
-              // the package's read is not sent: it fails closed (P2, P3).
+              // During a server cooldown the package's read is not sent: it
+              // fails closed (P3).  Crate's monthly estimate never blocks it.
               const limited = gateFigmaReadForRateLimits({
                 projectId, trigger: 'pre-package', request, readDecider: prePackageDecider,
-                policy: prePackagePolicy, seat: getFigmaSeat(),
               });
               if (limited) return limited;
               const reuseSummary = getReusableFigmaDocumentSummary(projectId, {
@@ -27026,10 +27231,7 @@ end if`;
           };
         }
 
-        // A 429 here also tells Crate the seat type (plan: from any 429).
-        if (figmaScanResult.rateLimitType === 'low' || figmaScanResult.rateLimitType === 'high') {
-          updateFigmaRequestState({ rateLimitType: figmaScanResult.rateLimitType });
-        }
+        // A 429 here also tells Crate the seat and plan (the request observer).
         mergeFigmaScopeEntriesIntoSession(projectId, figmaScanResult.scopeEntries || []);
         // Anything read before this pass may no longer overwrite what it wrote.
         noteFigmaReadWritten(projectId, getFigmaReadOrderKeys(scanTrackedFiles), prePackageReadSequence);
@@ -32322,12 +32524,16 @@ registerTrustedIpcHandler('projects:delete', (event, id) => {
   figmaPackageTransferBlocks.delete(id);
   figmaStillReadingProgress.delete(id);
   let removed = false;
+  let removedFigmaKeys = null;
+  let remainingProjects = null;
   const result = withFigmaScanStateTransaction(() => {
     const deleted = mutateProject(id, (project, projects) => {
       const idx = projects.indexOf(project);
       if (idx !== -1) {
         projects.splice(idx, 1);
         removed = true;
+        removedFigmaKeys = getFigmaTrackedFileKeys(project);
+        remainingProjects = projects.slice();
       }
       return projects;
     });
@@ -32335,6 +32541,9 @@ registerTrustedIpcHandler('projects:delete', (event, id) => {
     return deleted;
   });
   if (removed) {
+    // No Figma file key of a deleted project stays in the rate-limit policy
+    // (Fable F6); its monthly count stays with its plan.
+    if (removedFigmaKeys && removedFigmaKeys.size > 0) forgetFigmaRateLimitFileKeys(removedFigmaKeys, remainingProjects);
     clearFileVisualProjectCache();
     try { store?.clearStatCache?.(RASTER_THUMBNAIL_STAT_CACHE_NAMESPACE); } catch (_) {}
     scheduleProjectCacheCleanup({
@@ -32423,6 +32632,8 @@ registerTrustedIpcHandler('projects:delete-all', () => {
     store.set('projects', []);
     purgeAllFigmaScanState();
   });
+  // No Figma file key stays in the rate-limit policy (Fable F6).
+  forgetAllFigmaRateLimitFileKeys();
   figmaNoMetaCheckedAt.clear();
   if (projectCacheIds !== null) {
     scheduleProjectCacheCleanup({
@@ -32570,18 +32781,27 @@ registerTrustedIpcHandler('figma:connect', async (event, token) => {
   purgeAllFigmaScanState();
   clearFigmaRequestState();
   // PR-7 P4 (and B3): the same Figma identity keeps its server cooldowns,
-  // monthly counts, seat and request budget; another identity starts over.
-  // Either way every waiting project is due again at the base interval, but
-  // never before an active cooldown ends.
+  // monthly counts, seat, plans and request budget.  Another (or an unknown)
+  // identity starts over, and no project stays held by a wait Figma gave the
+  // previous one (Fable F2).  Either way every waiting project is due again
+  // at the base interval, but never before its own active wait ends.
   const identity = adoptFigmaIdentity(verification.identity);
-  if (identity.same && identity.seat) updateFigmaRequestState({ rateLimitType: identity.seat });
+  if (!identity.same) {
+    for (const project of getProjects()) {
+      if (!project || !project.figmaSession || project.figmaSession.rateLimitRetryAt == null) continue;
+      if (clearFigmaRateLimitState(project.id)) sendToRenderer('project:updated', { projectId: project.id });
+    }
+  }
   figmaRequestScheduler.onConnectionChange({
     keepBudget: identity.same,
     dueAtFor: (projectId) => {
       const project = getProjects().find(item => item.id === projectId);
-      return project ? getFigmaProjectPlanCooldownUntil(project) : 0;
+      return project ? getFigmaRateLimitRetryAt(projectId, project) : 0;
     },
   });
+  // The token check's own /me was not charged while it was only a
+  // candidate (Neon B3): it is charged to the identity now adopted.
+  figmaRequestScheduler.charge(3, 1, null);
   // Connect returns now; linked projects are checked in the background and
   // start Figma polling as their checks pass (plan PR-5.1).
   startFigmaConnectPreflights();

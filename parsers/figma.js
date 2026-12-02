@@ -69,14 +69,22 @@ function classifyFigmaApiRequest(rawUrl) {
   if (url.hostname !== 'api.figma.com') return null;
   const pathName = url.pathname.replace(/\/+$/, '');
   if (pathName === '/v1/me') return { tier: 3, fileKey: null };
+  // A malformed escape in a key never throws here (Neon L2).
+  const key = (raw) => {
+    try {
+      return decodeURIComponent(raw);
+    } catch (_) {
+      return raw;
+    }
+  };
   let match = pathName.match(/^\/v1\/files\/([^/]+)\/(meta|metadata)$/);
-  if (match) return { tier: 3, fileKey: decodeURIComponent(match[1]) };
+  if (match) return { tier: 3, fileKey: key(match[1]) };
   match = pathName.match(/^\/v1\/files\/([^/]+)\/images$/);
-  if (match) return { tier: 2, fileKey: decodeURIComponent(match[1]) };
+  if (match) return { tier: 2, fileKey: key(match[1]) };
   match = pathName.match(/^\/v1\/files\/([^/]+)(\/nodes)?$/);
-  if (match) return { tier: 1, fileKey: decodeURIComponent(match[1]) };
+  if (match) return { tier: 1, fileKey: key(match[1]) };
   match = pathName.match(/^\/v1\/images\/([^/]+)$/);
-  if (match) return { tier: 1, fileKey: decodeURIComponent(match[1]) };
+  if (match) return { tier: 1, fileKey: key(match[1]) };
   return null;
 }
 
@@ -1153,7 +1161,9 @@ class FigmaParser extends BaseParser {
     const url = `${FIGMA_API_BASE}${endpoint}`;
     try {
       const { response, buffer, errorBody } = await fetchBufferWithLimits({
-        fetchImpl: observedFigmaFetch,
+        // Only a candidate token's check (`observe: false`) is not reported:
+        // its limits are not yet those of the connected identity (Neon B3).
+        fetchImpl: options && options.observe === false ? fetch : observedFigmaFetch,
         url,
         headers: { 'X-Figma-Token': token },
         signal: options && options.signal,
@@ -1776,7 +1786,9 @@ class FigmaParser extends BaseParser {
     if (!fetch) return { valid: false, reason: 'request-failed' };
 
     try {
-      const me = await this._fetchAPI('/me', candidate);
+      // Not reported to the request observer: a candidate that fails, or
+      // belongs to another Figma account, changes nothing (Neon B3).
+      const me = await this._fetchAPI('/me', candidate, null, { observe: false });
       // Whose rate limits these are (PR-7 P4): only a one-way digest of the
       // Figma user id leaves the parser, never the id itself.
       const userId = me && (typeof me.id === 'string' || typeof me.id === 'number') ? String(me.id) : '';
