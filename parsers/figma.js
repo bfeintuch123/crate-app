@@ -28,6 +28,7 @@ const {
   createByteBudget,
   fetchBufferWithLimits,
   fetchStreamWithLimits,
+  linkTrackedFigmaNetworkSignal,
 } = require('./figma-network');
 const fs = require('fs');
 const path = require('path');
@@ -365,6 +366,11 @@ function isFigmaScopedRequestRejected(error) {
     (error._crateFigmaApiStatus === 400 && error._crateFigmaApiFailureReason === 'status-400');
 }
 
+// A 429 or a 401 during a URL refresh (PR-4 fix round 1, Neon M3).
+function isFigmaRefreshRejection(error) {
+  return !!(error && error._crateFigmaParserSafe && (error._crateFigmaApiStatus === 429 || error._crateFigmaApiStatus === 401));
+}
+
 function isFigmaRefusal(error) {
   const reason = error && error._crateFigmaApiFailureReason;
   return reason === 'too-large' || reason === 'response-too-large';
@@ -380,14 +386,37 @@ function figmaReaderFailure(reason) {
 
 const FIGMA_READER_MAX_MESSAGE_BYTES = 1024 * 1024;
 
+// Link check (preflight) limits, plan PR-5.2.  The quick requests (`/meta`,
+// `?depth=1`, `/me`) share one short budget; a nested node's streamed read
+// gets 30 s to its first byte (it replaces the old 12 s whole-check limit).
+const FIGMA_LINK_CHECK_LIMITS = Object.freeze({
+  quickTimeoutMs: 12_000,
+  nodeFirstByteTimeoutMs: 30_000,
+  // Test-seam documents are fed to the reader in pieces of this size.
+  seamPieceBytes: 64 * 1024,
+});
+
+function entireFileLinkScope() {
+  return {
+    scopeMode: 'entire-file',
+    lockStatus: 'entire-file',
+    lockedPageId: null,
+    lockedPageName: null,
+    statusReason: null,
+  };
+}
+
 // Starts a reader process for one document.  `deadlineAt` (optional) bounds
 // every wait on the reader, so a stalled reader never outlives the scan.
-function startFigmaReader(scopeEntry, { deadlineAt = null, signal = null } = {}) {
+// `locateNodeId`/`onLocated` (optional): the reader reports the page that
+// encloses that node as soon as the stream shows it (a link check).
+function startFigmaReader(scopeEntry, { deadlineAt = null, signal = null, locateNodeId = null, onLocated = null } = {}) {
   const launcher = configuredFigmaReaderLauncher || forkFigmaReaderProcess;
   let proc = null;
   let inFlight = 0;
   let settled = false;
   let failure = null;
+  let located = null;
   const waiters = [];
   let resolveResult;
   let rejectResult;
@@ -449,10 +478,22 @@ function startFigmaReader(scopeEntry, { deadlineAt = null, signal = null } = {})
         proc.kill();
       } else if (message.type === 'error') {
         fail(figmaReaderFailure(message.reason));
+      } else if (message.type === 'located') {
+        if (settled || located || typeof onLocated !== 'function') return;
+        if (typeof message.pageId !== 'string' || !message.pageId || message.pageId.length > 256) return;
+        located = {
+          pageId: message.pageId,
+          pageName: typeof message.pageName === 'string' ? message.pageName.slice(0, 1024) : null,
+        };
+        try { onLocated(located); } catch (_) {}
       }
     });
     proc.onExit(() => fail(figmaReaderFailure('reader-failed')));
-    post({ type: 'start', scopeEntry: readerScopeEntry(scopeEntry) });
+    post({
+      type: 'start',
+      scopeEntry: readerScopeEntry(scopeEntry),
+      ...(typeof locateNodeId === 'string' && locateNodeId ? { locateNodeId } : {}),
+    });
   };
   // A reader that stops answering is a failed read, never a hang.
   // A wait cut short by the scan deadline is a timeout, not a reader failure.
@@ -499,6 +540,32 @@ function startFigmaReader(scopeEntry, { deadlineAt = null, signal = null } = {})
     },
     abort() { fail(figmaReaderFailure('aborted')); },
   };
+}
+
+// Maps a failure of a streamed read (network, reader or HTTP) to the safe
+// parser error used everywhere else.  A stall or slow first byte is a
+// timeout, never "too large".
+function figmaStreamReadFailure(error, endpoint) {
+  if (error && error._crateFigmaParserSafe) return error;
+  if (error && error._crateFigmaReaderSafe) {
+    return safeFigmaParserError(figmaApiFailureMessage(endpoint), {
+      reason: error.reason === 'too-large'
+        ? 'too-large'
+        : (error.reason === 'aborted' || error.reason === 'deadline' ? 'timeout' : 'reader-failed'),
+      endpointCategory: figmaEndpointCategory(endpoint)
+    });
+  }
+  if (error && error._crateFigmaNetworkSafe) {
+    return safeFigmaParserError(figmaApiFailureMessage(endpoint), {
+      reason: error.reason,
+      endpointCategory: figmaEndpointCategory(endpoint),
+      sizeFacts: error.sizeFacts
+    });
+  }
+  return safeFigmaParserError(figmaApiFailureMessage(endpoint), {
+    reason: 'request-failed',
+    endpointCategory: figmaEndpointCategory(endpoint)
+  });
 }
 
 const FIGMA_MAX_RETRY_AFTER_MS = 31 * 24 * 60 * 60 * 1000;
@@ -1910,9 +1977,19 @@ class FigmaParser extends BaseParser {
    * file and, for Current Page Only, resolve the requested page or node.
    * This deliberately stops before image discovery or asset downloads.
    *
+   * Request plan (plan PR-5.2):
+   * - Entire File: `/meta` only (no Tier 1 request).  On 403/404, or for a
+   *   token known to lack `/meta` (`options.noMeta`), one `?depth=1`.  A 403
+   *   on both asks `/me` once whether the token itself was rejected.
+   * - Current Page: `?depth=1` first.  A requested page (or node) that is a
+   *   page locks at once.  A nested node is located with a streamed
+   *   `?ids=<node>` read that stops as soon as its page is known.
+   *
    * @param {string} fileKey
    * @param {{scopeMode?: string, requestedPageId?: string|null, requestedNodeId?: string|null}} scopeEntry
-   * @returns {Promise<{valid: boolean, reason?: string, retryAfterMs?: number|null, scope?: Object}>}
+   * @param {{signal?: AbortSignal, noMeta?: boolean, deadlineAt?: number}} options
+   * @returns {Promise<{valid: boolean, reason?: string, retryAfterMs?: number|null, scope?: Object,
+   *   changeToken?: Object|null, metaUnavailable?: boolean}>}
    */
   async validateTrackedFileScope(fileKey, scopeEntry = null, options = {}) {
     try {
@@ -1920,46 +1997,195 @@ class FigmaParser extends BaseParser {
       if (!token) return { valid: false, reason: 'not-connected' };
       if (!fetch) return { valid: false, reason: 'request-failed' };
 
-      const apiBudget = createByteBudget(
-        FIGMA_NETWORK_LIMITS.apiOperationBytes,
-        FIGMA_NETWORK_LIMITS.apiOperationTimeoutMs
-      );
-      const requestedPageId = FigmaParser.normalizeNodeId(scopeEntry && scopeEntry.requestedPageId);
-      const requestedNodeId = FigmaParser.normalizeNodeId(scopeEntry && scopeEntry.requestedNodeId);
-      const requestedScopeId = requestedPageId || requestedNodeId;
-      const scopeQuery = requestedScopeId
-        ? `?ids=${encodeURIComponent(requestedScopeId)}`
-        : '?depth=1';
-      const fileData = await this._fetchAPI(
-        `/files/${fileKey}${scopeQuery}`,
-        token,
-        apiBudget,
-        { signal: options && options.signal }
-      );
-      const scope = this._resolveScopeRoot(fileData && fileData.document, scopeEntry);
-      const safeScope = {
-        scopeMode: scope.scopeMode,
-        lockStatus: scope.lockStatus,
-        lockedPageId: scope.lockedPageId,
-        lockedPageName: scope.lockedPageName,
-        statusReason: scope.statusReason,
+      const signal = options && options.signal ? options.signal : undefined;
+      const deadlineAt = options && Number.isSafeInteger(options.deadlineAt) ? options.deadlineAt : null;
+      const quickMs = Math.max(1, Math.min(
+        FIGMA_LINK_CHECK_LIMITS.quickTimeoutMs,
+        deadlineAt === null ? FIGMA_LINK_CHECK_LIMITS.quickTimeoutMs : deadlineAt - Date.now()
+      ));
+      const apiBudget = createByteBudget(FIGMA_NETWORK_LIMITS.apiOperationBytes, quickMs);
+      const scopeMode = scopeEntry && scopeEntry.scopeMode === 'current-page' ? 'current-page' : 'entire-file';
+      const depthOne = async () => {
+        const data = await this._fetchAPI(`/files/${fileKey}?depth=1`, token, apiBudget, { signal });
+        return {
+          data,
+          changeToken: normalizeFigmaChangeToken({
+            source: 'depth1',
+            version: data && data.version,
+            touchedAt: data && data.lastModified,
+          }),
+        };
       };
 
-      if (scope.scopeMode === 'current-page' && scope.lockStatus !== 'locked') {
-        return {
-          valid: false,
-          reason: scope.statusReason || FIGMA_SCOPE_REASONS.FILE_FETCH_FAILED,
-          scope: safeScope,
-        };
+      if (scopeMode === 'entire-file') {
+        let changeToken = null;
+        let metaUnavailable = false;
+        let metaRefused = false;
+        if (!(options && options.noMeta === true)) {
+          try {
+            const meta = await this._fetchAPI(`/files/${fileKey}/meta`, token, apiBudget, { signal });
+            const file = meta && typeof meta.file === 'object' && meta.file ? meta.file : {};
+            changeToken = normalizeFigmaChangeToken({ source: 'meta', version: file.version, touchedAt: file.last_touched_at });
+            return { valid: true, scope: entireFileLinkScope(), changeToken, metaUnavailable: false };
+          } catch (metaError) {
+            const metaReason = classifyFigmaParserFailure(metaError);
+            // 401 and 429 never fall back: the token is bad or Figma is pacing us.
+            if (metaReason !== 'access-denied' && metaReason !== 'file-not-found') throw metaError;
+            metaUnavailable = true;
+            metaRefused = metaReason === 'access-denied';
+          }
+        }
+        try {
+          ({ changeToken } = await depthOne());
+        } catch (depthError) {
+          // 403 on both version requests: ask /me once whether the token
+          // itself was rejected (as scans do).
+          if (metaRefused && classifyFigmaParserFailure(depthError) === 'access-denied') {
+            try {
+              await this._fetchAPI('/me', token, apiBudget, { signal });
+            } catch (meError) {
+              // As autoTrackScan and figma:connect: /me answering 401 or 403
+              // means the token itself is rejected (Neon B3).
+              const meReason = classifyFigmaParserFailure(meError);
+              if (meReason === 'invalid-token' || meReason === 'access-denied') {
+                return { valid: false, reason: 'invalid-token', retryAfterMs: null };
+              }
+            }
+          }
+          throw depthError;
+        }
+        return { valid: true, scope: entireFileLinkScope(), changeToken, metaUnavailable };
       }
 
-      return { valid: true, scope: safeScope };
+      const requestedPageId = FigmaParser.normalizeNodeId(scopeEntry && scopeEntry.requestedPageId);
+      const requestedNodeId = FigmaParser.normalizeNodeId(scopeEntry && scopeEntry.requestedNodeId);
+      const unresolved = (statusReason) => ({
+        valid: false,
+        reason: statusReason,
+        scope: {
+          scopeMode: 'current-page',
+          lockStatus: 'unresolved',
+          lockedPageId: null,
+          lockedPageName: null,
+          statusReason,
+        },
+      });
+      if (!requestedPageId && !requestedNodeId) return unresolved(FIGMA_SCOPE_REASONS.NO_PAGE_OR_NODE);
+
+      const { data, changeToken } = await depthOne();
+      const pages = new Map();
+      const documentChildren = data && data.document && Array.isArray(data.document.children)
+        ? data.document.children
+        : [];
+      for (const child of documentChildren) {
+        if (child && child.type === 'CANVAS' && typeof child.id === 'string' && !pages.has(child.id)) {
+          pages.set(child.id, typeof child.name === 'string' ? child.name : null);
+        }
+      }
+      const locked = (pageId, pageName) => ({
+        valid: true,
+        scope: {
+          scopeMode: 'current-page',
+          lockStatus: 'locked',
+          lockedPageId: pageId,
+          lockedPageName: pageName,
+          statusReason: null,
+        },
+        changeToken,
+      });
+      // A requested page counts only when it is a page, as in _resolveScopeRoot.
+      if (requestedPageId && pages.has(requestedPageId)) return locked(requestedPageId, pages.get(requestedPageId));
+      if (requestedNodeId && pages.has(requestedNodeId)) return locked(requestedNodeId, pages.get(requestedNodeId));
+      if (!requestedNodeId) return unresolved(FIGMA_SCOPE_REASONS.REQUESTED_PAGE_NOT_FOUND);
+
+      const location = await this._locateNodePageByStream(fileKey, token, requestedNodeId, { signal, deadlineAt });
+      if (location.status !== 'located') return unresolved(FIGMA_SCOPE_REASONS.REQUESTED_NODE_NOT_FOUND);
+      const pageName = typeof location.pageName === 'string'
+        ? location.pageName
+        : (pages.has(location.pageId) ? pages.get(location.pageId) : null);
+      return locked(location.pageId, pageName);
     } catch (error) {
       return {
         valid: false,
         reason: classifyFigmaParserFailure(error),
         retryAfterMs: getFigmaParserRetryAfterMs(error),
       };
+    }
+  }
+
+  /**
+   * Finds the page that encloses a node with a streamed `?ids=<node>` read
+   * (no depth) through the reader process.  The read stops as soon as the
+   * page is known; the token never reaches the reader.
+   * @private
+   * @returns {Promise<{status: 'located', pageId: string, pageName: string|null}|{status: 'not-found'}>}
+   */
+  async _locateNodePageByStream(fileKey, token, nodeId, { signal = null, deadlineAt = null } = {}) {
+    const endpoint = `/files/${fileKey}?ids=${encodeURIComponent(nodeId)}`;
+    const scopeEntry = { scopeMode: 'current-page', requestedPageId: null, requestedNodeId: nodeId };
+    let located = null;
+    const local = new AbortController();
+    // The early stop aborts this child signal; the caller's tracker still
+    // counts the request, so identical checks never overlap (Neon B1).
+    linkTrackedFigmaNetworkSignal(local.signal, signal);
+    const onCallerAbort = () => local.abort();
+    if (signal) {
+      if (signal.aborted) local.abort();
+      else signal.addEventListener('abort', onCallerAbort, { once: true });
+    }
+    const reader = startFigmaReader(scopeEntry, {
+      deadlineAt,
+      // #372's reader abort: the caller's abort (and the early stop) end the
+      // reader at any point.
+      signal: local.signal,
+      locateNodeId: nodeId,
+      onLocated: (page) => {
+        if (located) return;
+        located = page;
+        // The page is known: stop reading.
+        local.abort();
+      },
+    });
+    const fromSummary = (summary) => (
+      summary && summary.scope && summary.scope.lockStatus === 'locked' && typeof summary.scope.lockedPageId === 'string'
+        ? { status: 'located', pageId: summary.scope.lockedPageId, pageName: summary.scope.lockedPageName || null }
+        : { status: 'not-found' }
+    );
+    try {
+      // Subclasses that supply documents through _fetchAPI (the parser test
+      // seam) have them serialized and read through the same reader.
+      if (this._fetchAPI !== FigmaParser.prototype._fetchAPI) {
+        const data = await this._fetchAPI(endpoint, token, null, { signal: local.signal });
+        const bytes = Buffer.from(JSON.stringify(data), 'utf8');
+        for (let offset = 0; offset < bytes.length && !located; offset += FIGMA_LINK_CHECK_LIMITS.seamPieceBytes) {
+          await reader.write(bytes.subarray(offset, offset + FIGMA_LINK_CHECK_LIMITS.seamPieceBytes));
+        }
+        if (located) return { status: 'located', ...located };
+        const summary = await reader.end();
+        return located ? { status: 'located', ...located } : fromSummary(summary);
+      }
+      const { response, errorBody } = await fetchStreamWithLimits({
+        fetchImpl: fetch,
+        url: `${FIGMA_API_BASE}${endpoint}`,
+        headers: { 'X-Figma-Token': token },
+        signal: local.signal,
+        firstByteTimeoutMs: FIGMA_LINK_CHECK_LIMITS.nodeFirstByteTimeoutMs,
+        stallTimeoutMs: FIGMA_STREAM_LIMITS.stallTimeoutMs,
+        maxDecodedBytes: FIGMA_STREAM_LIMITS.maxDecodedBytes,
+        deadlineAt,
+        errorBodyBytes: FIGMA_ERROR_BODY_BYTES,
+        onChunk: chunk => reader.write(chunk),
+      });
+      if (!response.ok) throw figmaHttpFailureError(endpoint, response, errorBody, null);
+      if (located) return { status: 'located', ...located };
+      const summary = await reader.end();
+      return located ? { status: 'located', ...located } : fromSummary(summary);
+    } catch (error) {
+      if (located) return { status: 'located', ...located };
+      throw figmaStreamReadFailure(error, endpoint);
+    } finally {
+      reader.abort();
+      if (signal) signal.removeEventListener('abort', onCallerAbort);
     }
   }
 
@@ -3446,14 +3672,19 @@ class FigmaParser extends BaseParser {
           const data = await this._fetchAPI(`/files/${fileKey}/images`, token, budget, requestOptions);
           const map = (data && data.meta && data.meta.images) || (data && data.images) || {};
           for (const ref of wanted.refs) if (typeof map[ref] === 'string' && map[ref]) fresh.refs[ref] = map[ref];
-        } catch (_) {}
+        } catch (error) {
+          // PR-4 fix round 1 (Neon M3): a 429 or a rejected token is the
+          // caller's to handle (rate-limit or auth path), never swallowed.
+          if (isFigmaRefreshRejection(error)) throw error;
+        }
       }
       for (const batch of this._chunkArray([...wanted.nodes], 500)) {
         try {
           const data = await this._fetchAPI(`/images/${fileKey}?ids=${batch.join(',')}&format=png&scale=2`, token, budget, requestOptions);
           const images = (data && data.images) || {};
           for (const id of batch) if (typeof images[id] === 'string' && images[id]) fresh.nodes[id] = images[id];
-        } catch (_) {
+        } catch (error) {
+          if (isFigmaRefreshRejection(error)) throw error;
           break;
         }
       }
@@ -3738,6 +3969,16 @@ class FigmaParser extends BaseParser {
             changeToken: normalizeFigmaChangeToken(file.changeToken),
             readDecision: typeof decision.reason === 'string' ? decision.reason : 'skipped'
           });
+          // PR-4 fix round 1 (Fable F2, Neon M2): a stored answer that
+          // resolves the tracked file (a complete reuse) ends its candidate
+          // keys exactly as a read does: a fallback key is never read.
+          if (
+            candidatePrimaryKey &&
+            stored.fileFetchStatus === 'success' &&
+            (stored.scopeMode !== 'current-page' || stored.lockStatus === 'locked')
+          ) {
+            resolvedPrimaryKeys.add(candidatePrimaryKey);
+          }
           continue;
         }
         const readStartedAt = Date.now();
@@ -3857,4 +4098,5 @@ module.exports = {
   FIGMA_SPLIT_DEFAULT_SHARD_CAP,
   FIGMA_SPLIT_LOW_SEAT_SHARD_CAP,
   FIGMA_SPLIT_HINT_REPROBE_MS,
+  FIGMA_LINK_CHECK_LIMITS,
 };
