@@ -1606,6 +1606,12 @@ test('fix round 1 (Neon M3): a package scan\'s downloads and URL refresh carry t
     'the token is read once');
 });
 
+// Follow-up round (route A): the per-file helpers, and a tracked-key match
+// (a tracked file's key or candidate keys) for isolated contexts.
+const ROUTE_A_HELPERS = ['getFigmaUnfinishedImportFileKeys', 'isFigmaFileKeyLinked', 'isFigmaUnfinishedImportRow',
+  'isFigmaUnlinkedUnfinishedImportRow', 'getFigmaUnlinkedUnfinishedImportNotice', 'removeLinkedFigmaUnfinishedImportKeys'];
+const ROUTE_A_MATCH_STUB = 'function figmaTrackedFileMatchesKey(entry, key) { return !!entry && (entry.key === key || (Array.isArray(entry.candidateKeys) && entry.candidateKeys.includes(key))); }';
+
 // Structural round (Bryant, 2026-12-03; replaces round 4d's job-inferred
 // gate).  Rows a first Figma import writes are provisional until its tail:
 // a record on the project, set by the poll's chunk write and cleared only by
@@ -1619,6 +1625,9 @@ test('structural round: provisional first-import rows are decided by a record on
   vm.runInContext([
     extractTopLevelFunction('hasEstablishedFigmaAssetBaseline'),
     extractTopLevelFunction('hasProvisionalFigmaImportRows'),
+    // Follow-up round (route A): the per-file helpers it uses.
+    ...ROUTE_A_HELPERS.map(extractTopLevelFunction),
+    ROUTE_A_MATCH_STUB,
     'globalThis.provisional = hasProvisionalFigmaImportRows;',
   ].join('\n'), context);
   const row = { source: 'figma-auto', assetOrigin: 'existing' };
@@ -1664,7 +1673,7 @@ test('structural round: a poll chunk sets the record in the write that adds its 
     mutateProject: (projectId, fn) => { state.writes += 1; return fn(project); },
   };
   vm.createContext(context);
-  vm.runInContext(`${extractConstant('FIGMA_COMMIT_CHUNK_BUDGET_MS')}\n${extractTopLevelFunction('insertDownloadedFigmaAssetChunk')}\nglobalThis.insert = insertDownloadedFigmaAssetChunk;`, context);
+  vm.runInContext(`${extractConstant('FIGMA_COMMIT_CHUNK_BUDGET_MS')}\n${extractTopLevelFunction('getFigmaUnfinishedImportFileKeys')}\n${extractTopLevelFunction('insertDownloadedFigmaAssetChunk')}\nglobalThis.insert = insertDownloadedFigmaAssetChunk;`, context);
   const item = n => ({
     asset: { figmaFileName: 'F' }, figmaFileKey: 'K', figmaAssetIdentity: `r${n}`,
     figmaAssetDedupKey: `K:r${n}`, assetFormat: 'png', localPath: `/cache/${n}.png`,
@@ -1863,4 +1872,76 @@ test('fix 6 (Astra r5 High 1, High 4): the write fence and the package path\'s r
     /insertDownloadedFigmaAssetChunk\(projectId, remaining, contextLabel, isCurrent, \{ firstImportRecord: true \}\)/);
   assert.match(extractTopLevelFunction('issuePackageReviewSnapshot'),
     /return \{ error: figmaPackageTransferBlocks\.get\(projectId\) \|\| FIGMA_STILL_READING_ERROR \};/);
+});
+
+// Follow-up round, unlink (Bryant, route A): an unlinked file's unfinished
+// first-import rows are kept, left out of review and output with a notice,
+// and only a finish of that same file (relinked) ends them.
+test('fix 6 (route A): unfinished rows of an unlinked file are left out with a notice; only the same file, relinked, finishes them', () => {
+  const context = {};
+  vm.createContext(context);
+  vm.runInContext([
+    extractTopLevelFunction('hasEstablishedFigmaAssetBaseline'),
+    extractTopLevelFunction('hasProvisionalFigmaImportRows'),
+    ...ROUTE_A_HELPERS.map(extractTopLevelFunction),
+    ROUTE_A_MATCH_STUB,
+    extractConstant('FIGMA_UNFINISHED_UNLINKED_NOTICE_ONE'),
+    extractConstant('FIGMA_UNFINISHED_UNLINKED_NOTICE_MANY'),
+    `globalThis.api = { hasProvisionalFigmaImportRows, isFigmaUnlinkedUnfinishedImportRow, getFigmaUnlinkedUnfinishedImportNotice,
+      removeLinkedFigmaUnfinishedImportKeys, ONE: FIGMA_UNFINISHED_UNLINKED_NOTICE_ONE, MANY: FIGMA_UNFINISHED_UNLINKED_NOTICE_MANY };`,
+  ].join('\n'), context);
+  const api = context.api;
+  const row = (key, extra = {}) => ({ source: 'figma-auto', assetOrigin: 'existing', figmaFileKey: key, ...extra });
+  const project = (tracked, extra = {}) => ({
+    figmaTrackedFiles: tracked.map(key => ({ key })), figmaSession: { teamIds: [] },
+    figmaFirstImportPendingAt: 5, figmaAssetBaselinePendingAt: 4,
+    figmaUnfinishedImportFileKeys: ['A'],
+    files: [row('A'), row('A'), row('B', { assetOrigin: 'added' }), { source: 'manual', path: '/x.png' }],
+    pendingFiles: [],
+    ...extra,
+  });
+  // Unlinked: kept, left out, said; the rest of the project is not held.
+  const unlinked = project([]);
+  assert.equal(api.isFigmaUnlinkedUnfinishedImportRow(unlinked, unlinked.files[0]), true);
+  assert.equal(api.isFigmaUnlinkedUnfinishedImportRow(unlinked, unlinked.files[2]), false, 'another file\'s row');
+  assert.equal(api.isFigmaUnlinkedUnfinishedImportRow(unlinked, unlinked.files[3]), false, 'a local file');
+  assert.equal(api.hasProvisionalFigmaImportRows(unlinked), false, 'never a wholly blocked project');
+  assert.equal(api.getFigmaUnlinkedUnfinishedImportNotice(unlinked), api.MANY.replace('{count}', '2'));
+  assert.equal(api.getFigmaUnlinkedUnfinishedImportNotice({ ...unlinked, files: [row('A')] }), api.ONE);
+  assert.equal(api.getFigmaUnlinkedUnfinishedImportNotice({ ...unlinked, figmaUnfinishedImportFileKeys: [] }), null);
+  assert.match(api.MANY, /^\{count\} Figma assets are not included because their Figma import did not finish before the link was removed\./);
+  // A different file linked: still left out, still said, and a finish of
+  // the linked files keeps A unfinished.
+  const other = project(['B']);
+  assert.equal(api.isFigmaUnlinkedUnfinishedImportRow(other, other.files[0]), true);
+  assert.equal(api.hasProvisionalFigmaImportRows({ ...other, figmaAssetBaselineEstablishedAt: 9 }), false);
+  const both = project(['B'], { figmaUnfinishedImportFileKeys: ['A', 'B'] });
+  assert.equal(api.removeLinkedFigmaUnfinishedImportKeys(both), true);
+  assert.deepEqual(plain(both.figmaUnfinishedImportFileKeys), ['A'], 'only the linked file finished');
+  assert.equal(api.removeLinkedFigmaUnfinishedImportKeys(other), false, 'B was never unfinished; A stays');
+  assert.deepEqual(plain(other.figmaUnfinishedImportFileKeys), ['A']);
+  // The same file relinked: not left out any more, and held (still reading)
+  // until its read finishes, even after another file set the baseline.
+  const relinked = project(['A'], { figmaAssetBaselineEstablishedAt: 9 });
+  assert.equal(api.isFigmaUnlinkedUnfinishedImportRow(relinked, relinked.files[0]), false);
+  assert.equal(api.hasProvisionalFigmaImportRows(relinked), true);
+  assert.equal(api.removeLinkedFigmaUnfinishedImportKeys(relinked), true);
+  assert.equal('figmaUnfinishedImportFileKeys' in relinked, false, 'its finish ends it');
+  assert.equal(api.hasProvisionalFigmaImportRows(relinked), false);
+  // A team link counts as linked.
+  const team = project([], { figmaSession: { teamIds: ['T'] } });
+  assert.equal(api.isFigmaUnlinkedUnfinishedImportRow(team, team.files[0]), false);
+  // Where it is wired, in the source.
+  assert.match(extractTopLevelFunction('shouldIncludeFigmaAssetForPackaging'),
+    /if \(!file \|\| file\.source !== 'figma-auto'\) return true;[\s\S]{0,200}?if \(isFigmaUnlinkedUnfinishedImportRow\(project, file\)\) return false;/);
+  assert.match(extractTopLevelFunction('issuePackageReviewSnapshot'), /\.\.\.\(unfinishedNotice \? \{ message: unfinishedNotice \} : \{\}\),/);
+  assert.match(extractTopLevelFunction('createUnavailablePackageReview'), /getFigmaUnlinkedUnfinishedImportNotice\(manifest\.project\)\]\.filter\(Boolean\)\.join\(' '\)/);
+  assert.match(MAIN, /const unfinishedNotice = getFigmaUnlinkedUnfinishedImportNotice\(manifest\.project\);\s*if \(unfinishedNotice\) errors\.push\(unfinishedNotice\);/);
+  assert.match(extractTopLevelFunction('completeFigmaAssetBaselineScan'), /delete project\.figmaFirstImportPendingAt;[\s\S]*?removeLinkedFigmaUnfinishedImportKeys\(project\);/);
+  assert.match(extractTopLevelFunction('clearFigmaFirstImportRecord'), /removeLinkedFigmaUnfinishedImportKeys\(current\)/);
+  assert.match(extractTopLevelFunction('commitFigmaImportJob'), /outcome\.hadUnfinishedFigmaImport === true\) &&\s*figmaOutcomeReadEveryFile\(outcome\)\) \{/);
+  const chunk = extractTopLevelFunction('insertDownloadedFigmaAssetChunk');
+  const rowLoop = chunk.slice(chunk.indexOf('for (const item of items)'), chunk.indexOf('rowsMs = Date.now() - rowsStartedAt;'));
+  assert.doesNotMatch(rowLoop, /figmaUnfinishedImportFileKeys|getFigmaUnfinishedImportFileKeys/, 'no work in the timed row loop');
+  assert.match(chunk, /proj\.figmaUnfinishedImportFileKeys = \[\.\.\.unfinished\];/);
 });

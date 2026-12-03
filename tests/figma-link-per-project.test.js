@@ -7587,3 +7587,163 @@ test('fix 6 (Astra r5 High 4): a first package scan that fails after a written b
     if (review?.token) await callIpcRaw('projects:package-review-closed', project.id, review.token);
   }
 });
+
+// ---------- PR-4 follow-up round, unlink (Bryant, route A) ----------
+// An unlinked file's unfinished first-import rows are kept, left out of
+// Package Review, its counts and the package (with a notice), and only the
+// same file, linked again, finishes them.
+
+const unfinishedUnlinkedNotice = count => (count === 1
+  ? '1 Figma asset is not included because its Figma import did not finish before the link was removed. It is still in your project. Link the same Figma file again to finish importing it.'
+  : `${count} Figma assets are not included because their Figma import did not finish before the link was removed. They are still in your project. Link the same Figma file again to finish importing them.`);
+
+async function interruptFirstImportThenUnlink(scopeMode, name) {
+  storedFigmaToken = null;
+  const url = 'https://www.figma.com/file/FIG22/Synthetic?page-id=1%3A1';
+  const project = await callIpc('projects:create', name, 'branding', scopeMode, url);
+  await new Promise(resolve => originalSetTimeout(resolve, 20));
+  storedFigmaToken = 'test-token';
+  nextFigmaScanResult = existingDecisionSnapshot(26);
+  if (scopeMode === 'entire-file') {
+    nextFigmaScanResult.scopeEntries = [{ ...LANE_SCOPE_ENTRY, scopeMode: 'entire-file', lockStatus: 'entire-file', lockedPageId: null }];
+  }
+  let release;
+  const last = new Promise(resolve => { release = resolve; });
+  setDistinctDecisionFigmaDownloadResponse();
+  const serve = fetchHandler;
+  fetchHandler = async (...args) => {
+    if (new URL(args[0]).pathname.endsWith('/initial-25.png')) await last;
+    return serve(...args);
+  };
+  const scan = callIpc('figma:scan-project', project.id);
+  try {
+    await waitForProjectWithin(project.id, p => figmaAutoCount(p) > 0 && figmaAutoCount(p) < 26, 'the first batch landed', 5000);
+    await callIpc('projects:pause', project.id);
+  } finally {
+    release();
+    await scan;
+  }
+  const unlink = await callIpc('projects:set-figma-link', project.id, { action: 'remove' });
+  assert.equal(unlink.success, true);
+  const unlinked = await projectById(project.id);
+  assert.deepEqual(unlinked.figmaTrackedFiles, []);
+  const unfinished = unlinked.files.filter(file => file.source === 'figma-auto');
+  assert.ok(unfinished.length > 0 && unfinished.length < 26);
+  assert.deepEqual(unlinked.figmaUnfinishedImportFileKeys, ['FIG22'], 'the unfinished import is recorded for its file');
+  return { project, unfinished, url };
+}
+
+test('fix 6 (route A, Entire File): after unlink the rest packages, the unfinished rows are left out of review, counts, output and manifest, and the notice says so', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'crate-figma-unfinished-unlinked-'));
+  const diagnosticsBefore = (fakeStoreInstance.get('settings') || {}).includeDiagnosticReport === true;
+  try {
+    const name = 'Synthetic unlinked Entire File';
+    const { project, unfinished } = await interruptFirstImportThenUnlink('entire-file', name);
+    const otherPath = path.join(tmpRoot, 'other-asset.png');
+    fs.writeFileSync(otherPath, 'other asset');
+    await addFigmaAutoFileToProject(project.id, otherPath, { figmaFileKey: 'OTHER9', assetOrigin: 'added', figmaScopeMode: 'entire-file' });
+    const notice = unfinishedUnlinkedNotice(unfinished.length);
+    const unfinishedNames = new Set(unfinished.map(file => file.name));
+
+    const review = await callIpcRaw('projects:prepare-package-review', project.id);
+    try {
+      assert.equal(typeof review.token, 'string', 'the project is not wholly blocked');
+      assert.equal(review.materializable, true);
+      assert.equal(review.message, notice, 'the notice, with the count');
+      assert.equal(review.files.some(file => unfinishedNames.has(file.name)), false, 'no unfinished row in the review');
+      assert.equal(review.files.length, 1, 'the other row is reviewed');
+      assert.equal(review.totalFiles, 1, 'the subtotal leaves them out');
+    } finally {
+      if (review.token) await callIpcRaw('projects:package-review-closed', project.id, review.token);
+    }
+
+    await callIpc('settings:update', 'includeDiagnosticReport', true);
+    const outputDir = path.join(tmpRoot, 'out');
+    const result = await callIpc('projects:package', project.id, outputDir);
+    assert.equal(result.success, true);
+    assert.equal(result.copiedCount, 1);
+    assert.equal(result.totalFiles, 1);
+    assert.deepEqual(result.errors, [notice], 'Package Details says what was left out');
+    const folder = packageFolder(outputDir, name);
+    const written = [];
+    const walk = dir => { for (const entry of fs.readdirSync(dir, { withFileTypes: true })) { const full = path.join(dir, entry.name); if (entry.isDirectory()) walk(full); else written.push(entry.name); } };
+    walk(folder);
+    assert.ok(written.includes('other-asset.png'));
+    assert.equal(written.some(file => unfinishedNames.has(file)), false, 'no unfinished row in the output');
+    const manifestText = JSON.stringify(readManifest(outputDir, name));
+    for (const file of unfinished) assert.equal(manifestText.includes(file.name), false, 'nor in the manifest');
+    const after = await projectById(project.id);
+    assert.equal(after.files.filter(file => unfinishedNames.has(file.name)).length, unfinished.length, 'nothing was deleted');
+  } finally {
+    await callIpc('settings:update', 'includeDiagnosticReport', diagnosticsBefore);
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('fix 6 (route A, Current Page): after unlink the unfinished rows are left out of review with the notice', async () => {
+  const { project, unfinished } = await interruptFirstImportThenUnlink('current-page', 'Synthetic unlinked Current Page');
+  const unfinishedNames = new Set(unfinished.map(file => file.name));
+  const review = await callIpcRaw('projects:prepare-package-review', project.id);
+  try {
+    assert.notEqual(review.error, 'figma_still_reading', 'the project is not held');
+    assert.ok(String(review.message).includes(unfinishedUnlinkedNotice(unfinished.length)), 'the notice, with the count');
+    assert.equal((review.files || []).some(file => unfinishedNames.has(file.name)), false);
+  } finally {
+    if (review.token) await callIpcRaw('projects:package-review-closed', project.id, review.token);
+  }
+  assert.equal(figmaAutoCount(await projectById(project.id)), unfinished.length, 'nothing was deleted');
+});
+
+test('fix 6 (route A, Astra r5 High 2): relinking the same file finishes the import, then the Existing Assets choice follows', async () => {
+  const { project, url } = await interruptFirstImportThenUnlink('entire-file', 'Synthetic relinked same file');
+  const relink = await callIpc('projects:set-figma-link', project.id, { url, scopeMode: 'entire-file' });
+  assert.equal(relink.success, true);
+  const held = await callIpcRaw('projects:prepare-package-review', project.id);
+  assert.equal(typeof held?.token, 'undefined', 'linked again, the unfinished rows hold the review until their import finishes');
+  await callIpc('projects:start-watching', project.id);
+  await callIpc('figma:scan-project', project.id);
+  const finished = await waitForProjectWithin(project.id, p => p.assetBaseline?.status === 'decision-required',
+    'the relinked import finishes and asks for the Existing Assets choice', 5000);
+  assert.equal(figmaAutoCount(finished), 26);
+  assert.equal(finished.figmaUnfinishedImportFileKeys, undefined, 'finished');
+  assert.equal(finished.figmaFirstImportPendingAt, undefined);
+  assert.equal((await callIpcRaw('projects:prepare-package-review', project.id)).error, 'asset_baseline_decision_required');
+});
+
+test('fix 6 (route A): linking a different file never finishes or releases the old file\'s unfinished rows', async () => {
+  const { project, unfinished } = await interruptFirstImportThenUnlink('entire-file', 'Synthetic relinked other file');
+  const relink = await callIpc('projects:set-figma-link', project.id, {
+    url: 'https://www.figma.com/file/FIG99/Other?page-id=1%3A1', scopeMode: 'entire-file',
+  });
+  assert.equal(relink.success, true);
+  nextFigmaScanResult = figmaScanResult([{
+    url: 'https://cdn.figma.example/other-0.png', imageRef: 'other-0', name: 'Other 0', format: 'png',
+    figmaFileKey: 'FIG99', figmaFileName: 'Other', figmaPageId: '1:1', figmaPageName: 'Page One',
+  }], [{ ...LANE_SCOPE_ENTRY, fileKey: 'FIG99', primaryKey: 'FIG99', scopeMode: 'entire-file', lockStatus: 'entire-file', lockedPageId: null }]);
+  await callIpc('projects:start-watching', project.id);
+  await callIpc('figma:scan-project', project.id);
+  const scanned = await waitForProjectWithin(project.id, p => p.files.some(file => file.figmaFileKey === 'FIG99') &&
+    p.figmaFirstImportPendingAt === undefined, 'the new file\'s import finished', 5000);
+  assert.deepEqual(scanned.figmaUnfinishedImportFileKeys, ['FIG22'], 'the old file is still unfinished');
+  if (scanned.assetBaseline?.status === 'decision-required') {
+    assert.equal((await callIpc('projects:set-existing-assets-decision', project.id, 'include')).success, true);
+  }
+  const unfinishedNames = new Set(unfinished.map(file => file.name));
+  const review = await callIpcRaw('projects:prepare-package-review', project.id);
+  try {
+    assert.equal(typeof review.token, 'string');
+    assert.equal(review.message, unfinishedUnlinkedNotice(unfinished.length), 'still left out, still said');
+    assert.equal(review.files.some(file => unfinishedNames.has(file.name)), false);
+    assert.ok(review.files.some(file => file.name.includes('Other')), 'the new file\'s asset is reviewed');
+  } finally {
+    if (review.token) await callIpcRaw('projects:package-review-closed', project.id, review.token);
+  }
+});
+
+test('fix 6 (Astra r5 High 2 probe): an unlinked Entire File project cannot review rows of an interrupted first import', async () => {
+  await interruptEntireFileFirstImport(async id => {
+    const unlink = await callIpc('projects:set-figma-link', id, { action: 'remove' });
+    assert.equal(unlink.success, true);
+    assert.deepEqual((await projectById(id)).figmaTrackedFiles, []);
+  }, 'unlinking must not authorize the unfinished Figma files');
+});
