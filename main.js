@@ -14259,7 +14259,9 @@ function applyFigmaReadOrder(projectId, outcome) {
   // poll's OWN observation (its own read number), not only the stored row's.
   const observationSuperseded = new Set();
   for (const [primaryKey, scopeKey] of Array.isArray(outcome.readKeys) ? outcome.readKeys : []) {
-    if ((figmaWrittenReadSequences.get(JSON.stringify([projectId, primaryKey, scopeKey])) || 0) > outcome.readSequence) {
+    // Round 4c: an outcome without its own read number is never superseded.
+    if (Number.isSafeInteger(outcome.readSequence) &&
+        (figmaWrittenReadSequences.get(JSON.stringify([projectId, primaryKey, scopeKey])) || 0) > outcome.readSequence) {
       observationSuperseded.add(primaryKey);
     }
   }
@@ -29917,10 +29919,15 @@ async function issuePackageReviewSnapshot(projectId, manifest, destinationBindin
   const accountAuthorization = manifest.accountAuthorization;
   if (!isPackageReviewAuthorizationCurrent(accountAuthorization)) return { error: 'package_review_changed' };
   // Fix round 4 (Astra R3): every review token is issued here.  While a
-  // first Figma import is still pending, its visible rows are not decided
-  // (the Existing Assets choice comes once the import completes), so no
-  // token authorizes them; Crate is still reading the file.
-  if (hasPendingFirstFigmaImportRows(manifest.project)) return { error: FIGMA_STILL_READING_ERROR };
+  // first Figma import is still running (its job has not reached its tail),
+  // its visible rows are not decided (the Existing Assets choice comes once
+  // the import completes), so no token authorizes them; Crate is still
+  // reading the file.  Round 4c: only while that job runs.  A first scan
+  // that finished without a complete snapshot leaves the baseline pending
+  // as on v2.4.x, and its rows package as they do there.
+  if (figmaPendingCommits.has(projectId) && hasPendingFirstFigmaImportRows(manifest.project)) {
+    return { error: FIGMA_STILL_READING_ERROR };
+  }
   cleanExpiredPackageReviewTokens();
   invalidatePackageReviewForProject(projectId);
   const token = crypto.randomUUID();
