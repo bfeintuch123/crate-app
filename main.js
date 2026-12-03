@@ -4942,6 +4942,9 @@ function mergeFigmaScopeEntriesIntoSession(projectId, scopeEntries = []) {
 
 function shouldIncludeFigmaAssetForPackaging(file, project) {
   if (!file || file.source !== 'figma-auto') return true;
+  // Follow-up round (route A): an unlinked file's unfinished import is kept
+  // in the project and left out, with FIGMA_UNFINISHED_UNLINKED_NOTICE.
+  if (isFigmaUnlinkedUnfinishedImportRow(project, file)) return false;
 
   if (getProjectFigmaScopeMode(project) !== FIGMA_SCOPE_CURRENT_PAGE) {
     return true;
@@ -16167,11 +16170,73 @@ async function downloadFigmaAsset(
 // first scan's rows.  Provisional rows never authorize a Package Review
 // (issuePackageReviewSnapshot).
 function hasProvisionalFigmaImportRows(project) {
-  if (!project || hasEstablishedFigmaAssetBaseline(project)) return false;
+  if (!project) return false;
+  const rows = [...(project.files || []), ...(project.pendingFiles || [])];
+  // Follow-up round (route A): an unfinished import of a file that is linked
+  // now, kept per file (a relink of that file, before its scan finishes).
+  if (getFigmaUnfinishedImportFileKeys(project).length > 0 &&
+      rows.some(file => isFigmaUnfinishedImportRow(project, file) && isFigmaFileKeyLinked(project, file.figmaFileKey))) return true;
+  if (hasEstablishedFigmaAssetBaseline(project)) return false;
   if (!(Number.isSafeInteger(project.figmaFirstImportPendingAt) && project.figmaFirstImportPendingAt > 0)) return false;
   if (!((project.figmaTrackedFiles || []).length > 0 || (project.figmaSession?.teamIds || []).length > 0)) return false;
-  return [...(project.files || []), ...(project.pendingFiles || [])]
-    .some(file => file && file.source === 'figma-auto' && file.assetOrigin === 'existing');
+  // Rows of an unlinked file's unfinished import are left out of the package
+  // (isFigmaUnlinkedUnfinishedImportRow), so they never hold the rest.
+  return rows.some(file => file && file.source === 'figma-auto' && file.assetOrigin === 'existing' &&
+    !isFigmaUnlinkedUnfinishedImportRow(project, file));
+}
+
+// Follow-up round (Bryant, route A, 2026-12-03): the Figma files whose first
+// import has rows but has not finished, kept per file
+// (`figmaUnfinishedImportFileKeys`).  Set with the rows; a file's key is
+// removed only by a finish of that file while it is linked (its baseline
+// completion, a poll tail that read it, a successful package pass).  A
+// different link never finishes it.
+function getFigmaUnfinishedImportFileKeys(project) {
+  const keys = project && project.figmaUnfinishedImportFileKeys;
+  return Array.isArray(keys) ? keys.filter(key => typeof key === 'string' && key) : [];
+}
+
+function isFigmaFileKeyLinked(project, fileKey) {
+  if (!project || typeof fileKey !== 'string' || !fileKey) return false;
+  // A team link can bring any file; its files count as linked.
+  if ((project.figmaSession?.teamIds || []).length > 0) return true;
+  return (project.figmaTrackedFiles || []).some(entry => figmaTrackedFileMatchesKey(entry, fileKey));
+}
+
+function isFigmaUnfinishedImportRow(project, file) {
+  return !!(file && file.source === 'figma-auto' && file.assetOrigin === 'existing' &&
+    getFigmaUnfinishedImportFileKeys(project).includes(file.figmaFileKey));
+}
+
+// A row of an unfinished first import whose Figma file is no longer linked:
+// kept in the project, left out of Package Review and the package (with
+// FIGMA_UNFINISHED_UNLINKED_NOTICE), until that file is linked again.
+function isFigmaUnlinkedUnfinishedImportRow(project, file) {
+  return isFigmaUnfinishedImportRow(project, file) && !isFigmaFileKeyLinked(project, file.figmaFileKey);
+}
+
+// The notice for rows left out this way.  Proposed copy, for Bryant's review.
+const FIGMA_UNFINISHED_UNLINKED_NOTICE_ONE = '1 Figma asset is not included because its Figma import did not finish before the link was removed. It is still in your project. Link the same Figma file again to finish importing it.';
+const FIGMA_UNFINISHED_UNLINKED_NOTICE_MANY = '{count} Figma assets are not included because their Figma import did not finish before the link was removed. They are still in your project. Link the same Figma file again to finish importing them.';
+
+function getFigmaUnlinkedUnfinishedImportNotice(project) {
+  if (!project || getFigmaUnfinishedImportFileKeys(project).length === 0) return null;
+  const count = [...(project.files || []), ...(project.pendingFiles || [])]
+    .filter(file => isFigmaUnlinkedUnfinishedImportRow(project, file)).length;
+  if (count === 0) return null;
+  return count === 1 ? FIGMA_UNFINISHED_UNLINKED_NOTICE_ONE : FIGMA_UNFINISHED_UNLINKED_NOTICE_MANY.replace('{count}', String(count));
+}
+
+// The file keys of an unfinished import that a finish of the linked files
+// removes; an unlinked file's key stays.
+function removeLinkedFigmaUnfinishedImportKeys(project) {
+  const keys = getFigmaUnfinishedImportFileKeys(project);
+  if (keys.length === 0) return false;
+  const kept = keys.filter(key => !isFigmaFileKeyLinked(project, key));
+  if (kept.length === keys.length) return false;
+  if (kept.length > 0) project.figmaUnfinishedImportFileKeys = kept;
+  else delete project.figmaUnfinishedImportFileKeys;
+  return true;
 }
 
 // Follow-up round (Astra r5 High 3): whether a poll's read completed for its
@@ -16190,11 +16255,18 @@ function figmaOutcomeReadEveryFile(outcome) {
 // write only when the record is set.
 function clearFigmaFirstImportRecord(projectId, isCurrent = () => true) {
   const project = getProjectByIdFast(projectId);
-  if (!project || project.figmaFirstImportPendingAt === undefined) return false;
+  if (!project || (project.figmaFirstImportPendingAt === undefined && getFigmaUnfinishedImportFileKeys(project).length === 0)) return false;
   const result = mutateProject(projectId, (current) => {
-    if (!isCurrent() || current.figmaFirstImportPendingAt === undefined) return { changed: false };
-    delete current.figmaFirstImportPendingAt;
-    return { changed: true };
+    if (!isCurrent()) return { changed: false };
+    let changed = false;
+    if (current.figmaFirstImportPendingAt !== undefined) {
+      delete current.figmaFirstImportPendingAt;
+      changed = true;
+    }
+    // Follow-up round (route A): only the linked files' imports finished
+    // here; an unlinked file's rows stay unfinished.
+    if (removeLinkedFigmaUnfinishedImportKeys(current)) changed = true;
+    return { changed };
   }, { persistIfChanged: true, trustResultChanged: true });
   return !!(result && result.changed);
 }
@@ -16249,6 +16321,8 @@ function completeFigmaAssetBaselineScan(projectId, scanStartedAt = Date.now(), i
     // Structural round: the first import's rows are no longer provisional;
     // the Existing Assets choice is asked for (or applied) just below.
     delete project.figmaFirstImportPendingAt;
+    // Follow-up round (route A): for the linked files only.
+    removeLinkedFigmaUnfinishedImportKeys(project);
     return { changed: true, status: 'established' };
   }, { persistIfChanged: true, trustResultChanged: true });
   if (result && isCurrent()) reconcileFigmaExistingAssetsDecision(projectId, isCurrent);
@@ -16880,6 +16954,17 @@ function insertDownloadedFigmaAssetChunk(projectId, items, contextLabel = 'scan'
         !(Number.isSafeInteger(proj.figmaFirstImportPendingAt) && proj.figmaFirstImportPendingAt > 0)) {
       proj.figmaFirstImportPendingAt = Date.now();
     }
+    // Follow-up round (route A): and the files they belong to, after the
+    // timed loop (once per chunk; a first import only).
+    if (firstImportRecord && !baselineEstablished) {
+      const unfinished = new Set(getFigmaUnfinishedImportFileKeys(proj));
+      const before = unfinished.size;
+      for (let i = 0; i < consumed; i++) {
+        const key = items[i] && items[i].figmaFileKey;
+        if (typeof key === 'string' && key) unfinished.add(key);
+      }
+      if (unfinished.size !== before) proj.figmaUnfinishedImportFileKeys = [...unfinished];
+    }
     proj.files = deduplicateFiles(proj.files);
     if (newExclusions.length > 0) {
       proj.excludedAssetKeys = [...new Set([...(proj.excludedAssetKeys || []), ...newExclusions])];
@@ -17354,6 +17439,9 @@ async function readFigmaScanOutcome({
       readSequence,
       readKeys: getFigmaReadOrderKeys(scanTrackedFiles),
       importFileKeysByPrimary,
+      // Follow-up round (route A): a read of a relinked file finishes its
+      // unfinished import even once the baseline exists (no extra read).
+      hadUnfinishedFigmaImport: getFigmaUnfinishedImportFileKeys(latestProject).length > 0,
       assetLabels: isRateLimited ? [] : getFigmaAssetLabels(scanResult.assets, getProjectFigmaScopeMode(latestProject)),
       authFailed,
       scanStartedAt,
@@ -17625,7 +17713,8 @@ function commitFigmaImportJob(projectId, outcome, isCurrent) {
     runAfterFigmaInitialSnapshot(projectId, outcome.activationToken, () => (
       completeFigmaAssetBaselineScan(projectId, scanStartedAt, isCurrent, resolveFigmaBaselinePendingAt(projectId, outcome))
     ));
-  } else if ((Number.isSafeInteger(outcome.baselinePendingAt) || outcome.baselineBeginDeferred === true) &&
+  } else if ((Number.isSafeInteger(outcome.baselinePendingAt) || outcome.baselineBeginDeferred === true ||
+      outcome.hadUnfinishedFigmaImport === true) &&
       figmaOutcomeReadEveryFile(outcome)) {
     // Structural round: a first import that reached its tail without a
     // complete snapshot keeps v2.4.x behaviour.  Its rows are committed, not
@@ -30305,9 +30394,12 @@ async function issuePackageReviewSnapshot(projectId, manifest, destinationBindin
     status: 'ready',
   })).filter((_, index) => !isGatedFontFile(manifest.files[index]));
   const fonts = presentFontReview(manifest.fontReview, manifest.plan);
+  // Follow-up round (route A): never a silent omission.
+  const unfinishedNotice = getFigmaUnlinkedUnfinishedImportNotice(manifest.project);
   return {
     token,
     projectId,
+    ...(unfinishedNotice ? { message: unfinishedNotice } : {}),
     files: ordinaryFiles.concat(additionalMedia),
     totalFiles: ordinaryFiles.length + additionalMedia.length + (manifest.plan.fonts?.inputs.length || 0),
     ...(fonts ? { fonts } : {}),
@@ -30360,10 +30452,12 @@ async function createUnavailablePackageReview(projectId, manifest) {
     semanticCounts: membership.counts,
     workingFileChoices: getWorkingFileChoicePresentation(manifest.project),
     materializable: false,
-    message: manifest.packageMessage || (manifest.files.length === 0 ? 'No files are included in the package.' :
+    message: [manifest.packageMessage || (manifest.files.length === 0 ? 'No files are included in the package.' :
       (membership.counts.relationshipHolds > 0 ? 'Photoshop asset association is unresolved. Your files are preserved; this package is blocked.' :
         membership.blocked ? 'Working-source verification is unresolved. Resolve it before packaging.' :
         'Some files are unavailable. Resolve them before packaging.')),
+    // Follow-up round (route A): never a silent omission.
+    getFigmaUnlinkedUnfinishedImportNotice(manifest.project)].filter(Boolean).join(' '),
   };
 }
 
@@ -32324,6 +32418,9 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
     const destFolder = packageDestination.destFolder;
     let copiedCount = 0;
     const errors = [];
+    // Follow-up round (route A): Package Details says what was left out.
+    const unfinishedNotice = getFigmaUnlinkedUnfinishedImportNotice(manifest.project);
+    if (unfinishedNotice) errors.push(unfinishedNotice);
     const packageProvenanceEvents = [];
     const stagedSourceByFile = new Map();
     const layoutMode = normalizePackageOutputLayoutMode(manifest.plan.layoutMode);
