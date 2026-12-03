@@ -2044,20 +2044,36 @@ function schedulerCases() {
   schedulerTest('Structural round (Sol r8 S3): an open timer metadata fallback leaves the Tier 1 reserve', { timeout: 60000 }, async () => {
     await withRealParserProject('Sol R8 fallback reserve', {
       respond(endpoint, { key }) {
+        // Structural round completion: the token itself is accepted.  When
+        // every tracked version check answers 403, the poll asks /me once
+        // whether the token was rejected (unchanged rule); without an answer
+        // here the harness's default 404 made it stop polling the project.
+        if (endpoint === '/v1/me') return apiResponse(200, { id: 'r8-s3-user' });
         if (endpoint === `/v1/files/${key}/meta`) return apiResponse(403, {});
         return null;
       },
     }, async ({ projectId, activationToken, key, requests, scheduler }) => {
+      // The same identity before and after the poll's own /me, so the
+      // charged bucket is the one the poll uses.
+      metadataTestHooks.adoptFigmaIdentity(metadataTestHooks.getFigmaQuotaKeyer().identity('r8-s3-user'));
       learnPolicy({ seat: 'high', plans: { [key]: 'pro' } });
+      assert.equal(metadataTestHooks.getFigmaTier1Mode(key), 'open');
+      // The reserve gates tier 1 only: a version check is charged to tiers
+      // 3 and 2, never to tier 1.
+      assert.deepEqual(metadataTestHooks.getFigmaPollVersionCost(projectId).costs.map(cost => cost.tier).sort(), [2, 3]);
       const reserve = FIGMA_RATE_LIMITS.backgroundReserve[1];
       scheduler.charge(1, scheduler.capacity(1, 'pro') - reserve, 'pro');
       scheduler.register(projectId, activationToken);
       try {
         scheduler.fire();
-        assert.ok(await waitFor(() =>
-          requests.includes(`/v1/files/${key}/meta`) && scheduler.entry(projectId)?.running === false
-        ), 'the scheduler admitted a metadata poll');
-        assert.deepEqual(fileRequestsFor(requests, key), [`/v1/files/${key}/meta`]);
+        const pollEnded = () => {
+          const entry = scheduler.entry(projectId);
+          return !!(entry && entry.running === false && requests.includes(`/v1/files/${key}/meta`));
+        };
+        assert.ok(await waitFor(pollEnded, 5000), `the scheduler admitted a metadata poll: ${JSON.stringify(apiOnly(requests))}`);
+        assert.deepEqual(fileRequestsFor(requests, key), [`/v1/files/${key}/meta`], '/meta only; no depth=1 at the reserve');
+        assert.ok(scheduler.has(projectId), 'the project keeps polling');
+        assert.ok(scheduler.available(1, 'pro') >= reserve, 'the tier 1 reserve is intact');
       } finally {
         scheduler.unregister(projectId);
       }
