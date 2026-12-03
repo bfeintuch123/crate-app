@@ -1976,9 +1976,19 @@ function schedulerCases() {
       try {
         assert.equal((await callIpcRaw('figma:connect', 'figd_r6-open-connect-token')).success, true);
         assert.ok(await waitFor(async () => (await callIpcRaw('figma:status')).linkChecksPending === 0));
-        assert.ok(apiOnly(requests).includes(`/v1/files/${key}?depth=1`), `the open file used depth=1: ${JSON.stringify(apiOnly(requests))}`);
+        assert.deepEqual(fileRequestsFor(requests, key), [`/v1/files/${key}/meta`, `/v1/files/${key}?depth=1`],
+          `the open file's check fell back to depth=1: ${JSON.stringify(apiOnly(requests))}`);
         assert.equal((await callIpcRaw('figma:status')).metaScopeMissing, true, 'a readable file whose /meta is refused shows the token lacks it');
-        assert.notEqual(storedRowOf(projectId).warning, REFUSED_VERSION_NOTE, 'no note for an open file');
+        // Round 6 completion: this paused synthetic project has no Figma
+        // session (the harness creates it with none), and a connect check
+        // that passes leaves a missing session as it is
+        // (clearProjectFigmaConnectionUnavailable), as at bf609e0.  So no
+        // row is stored.  The refused path would have created one with the
+        // note.
+        const row = storedRowOf(projectId);
+        assert.equal(row, null, `no row and no note for an open file: ${JSON.stringify(row)}`);
+        const entry = await workspaceEntryOf(projectId);
+        assert.equal(Object.prototype.hasOwnProperty.call(entry, 'figmaScanNote'), false, 'no badge field');
       } finally {
         await callIpcRaw('figma:disconnect');
       }
