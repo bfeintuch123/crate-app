@@ -7380,3 +7380,53 @@ for (const variant of ['noMeta cached', '/meta denied']) {
     }
   });
 }
+
+// ---------- PR-6 fix round 4 (Astra r3 finding 3) ----------
+// A v7 timer whose version response is delivered after a v8 package scan
+// recorded the split offer: its superseded unchanged entry is left out of
+// the merge (PR-4 round 4b), so the offer and the unresolved lock stand.
+test('fix 4 (Astra r3 finding 3): an older unchanged poll cannot restore the lock or the success after a newer package offer', async () => {
+  const project = await createConnectedFigmaProject('Held version response');
+  const poller = await waitForFigmaPollTimer();
+  useRealFigmaAutoTrackScan = true;
+  const requests = [];
+  const state = { version: '7', images: ['img-a'] };
+  const base = lowSeatFigmaFetch(requests, state);
+  fetchHandler = base;
+  await callIpc('figma:scan-project', project.id);
+  const getTracked = async () => (await projectById(project.id)).figmaSession.trackedFiles[0];
+  assert.equal((await getTracked()).lockedPageId, '1:1');
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  let timerMetadataStarted = false;
+  fetchHandler = async (rawUrl, options) => {
+    const url = new URL(rawUrl);
+    if (url.pathname.endsWith('/meta') && !timerMetadataStarted) {
+      timerMetadataStarted = true;
+      // Snapshot v7 before the edit. Deliver it after the package scan writes v8's offer.
+      const response = await base(rawUrl, options);
+      await gate;
+      return response;
+    }
+    if (figmaTestEndpoint(url) === '/v1/files/FIG22') return figmaApiResponse(400, { err: 'Bad request' });
+    return base(rawUrl, options);
+  };
+  try {
+    poller.fn(...poller.args);
+    await waitForCondition(() => timerMetadataStarted, 'timer metadata started', 3000);
+    state.version = '8';
+    const result = await callIpc('projects:pre-package-scan', project.id);
+    assert.equal(typeof result.error, 'string');
+    const offered = await getTracked();
+    assert.equal(offered.fileFetchFailureReason, 'split-offer');
+    assert.equal(offered.lockedPageId, null);
+    rendererMessages.length = 0;
+    release();
+    await waitForRendererMessage('figma:scan-complete', m => m.data && m.data.projectId === project.id);
+    const after = await getTracked();
+    assert.equal(after.lockedPageId, null);
+    assert.equal(after.fileFetchFailureReason, 'split-offer');
+  } finally {
+    release();
+  }
+});
