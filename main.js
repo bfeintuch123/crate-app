@@ -16150,14 +16150,16 @@ async function downloadFigmaAsset(
 // are PROVISIONAL until that import's tail lands.  The record is on the
 // project (`figmaFirstImportPendingAt`), never inferred from a job object:
 // - set by the import's chunk write that adds rows while the Figma baseline
-//   is not established, in that same write;
+//   is not established, in that same write (a poll's, and since the
+//   follow-up round a package scan's own import too);
 // - cleared only by a tail: the baseline completion of a complete snapshot
 //   (completeFigmaAssetBaselineScan, which then asks for or applies the
-//   Existing Assets choice), a poll tail that completed without a complete
-//   snapshot (v2.4.x behaviour: those rows are committed), or a package scan
-//   whose Figma pass succeeded;
+//   Existing Assets choice), a poll tail that read its files and completed
+//   without a complete snapshot (v2.4.x behaviour: those rows are committed;
+//   figmaOutcomeReadEveryFile), or a package scan whose Figma pass succeeded;
 // - kept when the import stops before its tail (pause, stop, a link, scope
-//   or connection change, a replaced or failed job).  Its rows are kept as
+//   or connection change, a replaced or failed job, a package scan that
+//   failed or could not read everything, a retry that was rate limited).  Its rows are kept as
 //   they are, not reviewable, and the next scan finalizes them.
 // Rows count as provisional only while the project still links Figma (as the
 // local baseline guard in establishProjectAssetBaseline): with the link
@@ -16170,6 +16172,18 @@ function hasProvisionalFigmaImportRows(project) {
   if (!((project.figmaTrackedFiles || []).length > 0 || (project.figmaSession?.teamIds || []).length > 0)) return false;
   return [...(project.files || []), ...(project.pendingFiles || [])]
     .some(file => file && file.source === 'figma-auto' && file.assetOrigin === 'existing');
+}
+
+// Follow-up round (Astra r5 High 3): whether a poll's read completed for its
+// files: not rate limited or rejected, and every file it reports was read
+// (an entry answered from stored state, such as paced, cooldown or
+// unchanged, was not).  Only such a tail is a completed scan.
+function figmaOutcomeReadEveryFile(outcome) {
+  if (!outcome || outcome.isRateLimited === true || outcome.authFailed === true) return false;
+  const scanResult = outcome.scanResult || {};
+  const entries = (Array.isArray(scanResult.scopeEntries) ? scanResult.scopeEntries : []).filter(Boolean);
+  if (entries.length === 0) return Array.isArray(scanResult.files) && scanResult.files.length > 0;
+  return entries.every(entry => typeof entry.readDecision !== 'string' || entry.readDecision === 'read' || entry.readDecision === 'reused');
 }
 
 // Clears the first-import record (above) at a tail.  One project read; a
@@ -16609,7 +16623,7 @@ async function downloadFigmaAssetsForIngest(
   contextLabel = 'scan',
   activationToken = null,
   operationGuard = null,
-  { signal = null, onBatch = null, refreshUrls = null, onProgress = null } = {}
+  { signal = null, onBatch = null, refreshUrls = null, onProgress = null, isItemStale = null } = {}
 ) {
   // Checked once per batch (it reads the projects); each download checks the
   // cheap part (the watch session and the abort) instead.
@@ -16678,7 +16692,17 @@ async function downloadFigmaAssetsForIngest(
     item.figmaAssetDedupKey,
     signal,
     // Only content-addressed image refs are reused from the cache.
-    { reuseCached: typeof item.asset.imageRef === 'string' && item.asset.imageRef.trim() !== '', isCurrent: isCurrentForItem }
+    // Follow-up round (Astra r5 High 1): a file a newer authoritative scan
+    // wrote since this job read it is stale for the job.  The check runs
+    // again right before the synchronous write to the final path, so a late
+    // response never replaces the newer scan's bytes (a render's path is the
+    // same for every read of its node).
+    {
+      reuseCached: typeof item.asset.imageRef === 'string' && item.asset.imageRef.trim() !== '',
+      isCurrent: typeof isItemStale === 'function'
+        ? () => isCurrentForItem() && !isItemStale(item)
+        : isCurrentForItem,
+    }
   );
 
   while (index < queue.length || carry.length > 0) {
@@ -16899,7 +16923,9 @@ async function ingestFigmaAssetsIntoProject(
       let remaining = items;
       while (remaining.length > 0) {
         if (!isCurrent()) return false;
-        const chunk = insertDownloadedFigmaAssetChunk(projectId, remaining, contextLabel, isCurrent);
+        // Follow-up round (Astra r5 High 4): a package scan's first-import
+        // rows are provisional too, until its Figma pass succeeds.
+        const chunk = insertDownloadedFigmaAssetChunk(projectId, remaining, contextLabel, isCurrent, { firstImportRecord: true });
         addedCount += chunk.addedCount;
         if (!chunk.complete) complete = false;
         if (chunk.consumed === 0) return false;
@@ -17034,6 +17060,8 @@ async function pollFigmaForProjectCore(projectId, isInitialScan = false, activat
             {
               signal: readOwner.signal,
               onProgress: (current, total) => reportScanProgress({ phase: 'importing', current, total }),
+              // Follow-up round (Astra r5 High 1): by the job's own read number.
+              isItemStale: item => noteFigmaImportStaleFileKeys(projectId, job).has(item.figmaFileKey),
               refreshUrls: assets => parser.refreshFigmaAssetUrls(assets, token, { signal: readOwner.signal })
                 .then(urls => figmaRefreshedUrlsByDedupKey(assets, urls))
                 .catch((error) => {
@@ -17597,10 +17625,14 @@ function commitFigmaImportJob(projectId, outcome, isCurrent) {
     runAfterFigmaInitialSnapshot(projectId, outcome.activationToken, () => (
       completeFigmaAssetBaselineScan(projectId, scanStartedAt, isCurrent, resolveFigmaBaselinePendingAt(projectId, outcome))
     ));
-  } else if (Number.isSafeInteger(outcome.baselinePendingAt) || outcome.baselineBeginDeferred === true) {
+  } else if ((Number.isSafeInteger(outcome.baselinePendingAt) || outcome.baselineBeginDeferred === true) &&
+      figmaOutcomeReadEveryFile(outcome)) {
     // Structural round: a first import that reached its tail without a
     // complete snapshot keeps v2.4.x behaviour.  Its rows are committed, not
-    // provisional, and package under the ordinary checks.
+    // provisional, and package under the ordinary checks.  Follow-up round
+    // (Astra r5 High 3): only a tail that read its files.  A rate-limited or
+    // rejected read, or one answered from stored state, never releases an
+    // earlier interrupted import.
     clearFigmaFirstImportRecord(projectId, isCurrent);
   }
   const addedCount = outcome.addedCount || 0;
@@ -30209,7 +30241,10 @@ async function issuePackageReviewSnapshot(projectId, manifest, destinationBindin
   // without a complete snapshot left no record (v2.4.x behaviour).
   if (hasProvisionalFigmaImportRows(manifest.project) ||
       hasProvisionalFigmaImportRows(getProjectByIdFast(projectId))) {
-    return { error: FIGMA_STILL_READING_ERROR };
+    // Follow-up round (Astra r5 High 4): after a package scan that could not
+    // read everything, its own message (the package would be refused for it
+    // anyway); otherwise Crate is still reading the file.
+    return { error: figmaPackageTransferBlocks.get(projectId) || FIGMA_STILL_READING_ERROR };
   }
   cleanExpiredPackageReviewTokens();
   invalidatePackageReviewForProject(projectId);

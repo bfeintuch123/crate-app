@@ -75,7 +75,7 @@ const LANE_FUNCTIONS = [
   'figmaKeyReadSequence', 'scheduleFigmaCommitContinuation',
   'rememberFigmaSplitState', 'getRememberedFigmaSplitState', 'normalizeFigmaSplitStateForMemory',
   'getSupersededFigmaPrimaryKeys', 'applyFigmaReadOrder', 'isFigmaOutcomeWhollyStale', 'releaseHeldFigmaNotice',
-  'noteFigmaImportStaleFileKeys', 'dropStaleFigmaImportItems',
+  'noteFigmaImportStaleFileKeys', 'dropStaleFigmaImportItems', 'figmaOutcomeReadEveryFile',
 ];
 
 // Loads the lane and commit functions with a controllable world around them.
@@ -1807,7 +1807,7 @@ test('structural round: a poll chunk sets the record in the write that adds its 
     figmaAssetDedupKey: `K:r${n}`, assetFormat: 'png', localPath: `/cache/${n}.png`,
   });
   context.insert('P1', [item(1)], 'pre-package');
-  assert.equal(project.figmaFirstImportPendingAt, undefined, "a package scan's own import is not marked");
+  assert.equal(project.figmaFirstImportPendingAt, undefined, 'without the option, nothing is marked');
   context.insert('P1', [item(2)], 'poll', () => true, { firstImportRecord: true });
   const markedAt = project.figmaFirstImportPendingAt;
   assert.ok(Number.isSafeInteger(markedAt) && markedAt > 0, 'a first import marks its rows provisional');
@@ -1982,4 +1982,45 @@ test('fix 5 (Sol r4 3): a denied fallback candidate keeps the primary candidate\
   assert.equal(lane.getRememberedFigmaSplitState('P1', 'K', 'scope:entire-file', 'ALT').hint, null, 'the fallback has its own state');
   // Without a candidate key: the primary's (earlier callers).
   assert.equal(lane.getRememberedFigmaSplitState('P1', 'K', 'scope:entire-file').hint, 'split');
+});
+
+// ---------- PR-4 follow-up round (pr4/FIX-ROUND-6.md, Astra r5) ----------
+
+test('fix 6 (Astra r5 High 3): only a tail that read its files ends an earlier import\'s provisional record', async () => {
+  const tail = async (extra) => {
+    const { lane, world } = loadLane();
+    await lane.submitFigmaCommit('P1', importJob(lane, world, 'P1', 0, { assetsFound: 0, baselinePendingAt: 4, canEstablishFigmaBaseline: false, ...extra }));
+    await turns(12);
+    return plain(world.firstImportCleared || []);
+  };
+  assert.deepEqual(await tail({}), ['P1'], 'a read that completed incomplete: v2.4.x behaviour');
+  assert.deepEqual(await tail({ isRateLimited: true }), [], 'a 429 read nothing');
+  const unread = decision => ({ scanResult: { files: [], errors: [], warnings: [], scopeEntries: [{ primaryKey: 'K', readDecision: decision }] } });
+  for (const decision of ['retry-paced', 'paced', 'refused-cooldown', 'unchanged', 'no-version-backoff', 'low-seat']) {
+    assert.deepEqual(await tail(unread(decision)), [], `${decision}: answered from stored state`);
+  }
+  assert.deepEqual(await tail(unread('reused')), ['P1'], 'a reused read is a read');
+  const { lane } = loadLane();
+  assert.equal(lane.figmaOutcomeReadEveryFile({ scanResult: { files: [], scopeEntries: [{ primaryKey: 'K', readDecision: 'read' }, { primaryKey: 'J', readDecision: 'paced' }] } }), false,
+    'one tracked file not read');
+  assert.equal(lane.figmaOutcomeReadEveryFile({ scanResult: { files: [], scopeEntries: [{ fileKey: 'K' }] } }), true, 'an entry without a decision was read');
+  assert.equal(lane.figmaOutcomeReadEveryFile({ authFailed: true, scanResult: { files: [], scopeEntries: [{ readDecision: 'read' }] } }), false);
+  assert.equal(lane.figmaOutcomeReadEveryFile({ scanResult: { files: [{ key: 'T' }], scopeEntries: [] } }), true, 'a team scan that listed files');
+  assert.equal(lane.figmaOutcomeReadEveryFile({ scanResult: { files: [], scopeEntries: [] } }), false, 'nothing read');
+  assert.match(extractTopLevelFunction('commitFigmaImportJob'),
+    /\(Number\.isSafeInteger\(outcome\.baselinePendingAt\) \|\| outcome\.baselineBeginDeferred === true\) &&\s*figmaOutcomeReadEveryFile\(outcome\)\) \{[\s\S]*?clearFigmaFirstImportRecord\(projectId, isCurrent\);/);
+});
+
+test('fix 6 (Astra r5 High 1, High 4): the write fence and the package path\'s record, in the source', () => {
+  const ingest = extractTopLevelFunction('downloadFigmaAssetsForIngest');
+  assert.match(ingest, /isCurrent: typeof isItemStale === 'function'\s*\? \(\) => isCurrentForItem\(\) && !isItemStale\(item\)\s*: isCurrentForItem,/);
+  // The poll fences by its job's own read number, fallback keys included.
+  assert.match(MAIN, /isItemStale: item => noteFigmaImportStaleFileKeys\(projectId, job\)\.has\(item\.figmaFileKey\),/);
+  // The check is the last thing before the synchronous write to the final path.
+  const result = extractTopLevelFunction('downloadFigmaAssetResult');
+  assert.match(result, /if \(!isCurrent\(\)\) return \{ failure: 'failed' \};\s*\/\/ Always through a temporary file and a rename[\s\S]*?\n\s*writeOwnerOnlyCacheFileSync\(localPath, buffer/);
+  assert.match(extractTopLevelFunction('ingestFigmaAssetsIntoProject'),
+    /insertDownloadedFigmaAssetChunk\(projectId, remaining, contextLabel, isCurrent, \{ firstImportRecord: true \}\)/);
+  assert.match(extractTopLevelFunction('issuePackageReviewSnapshot'),
+    /return \{ error: figmaPackageTransferBlocks\.get\(projectId\) \|\| FIGMA_STILL_READING_ERROR \};/);
 });
