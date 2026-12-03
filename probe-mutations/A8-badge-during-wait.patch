@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index d60b9f4..e255d2d 100644
+--- a/main.js
++++ b/main.js
+@@ -9013,7 +9013,7 @@ async function getProjectAssetWorkspace(projectId, retryCount = 0) {
+       // PR-7 round 5c: one fixed value, only for a version check Figma
+       // refused at connect (the row round 5b stores), so the badge can say
+       // so.  No name, key, link, note text or identity.
+-      ...(figmaScanStatus === 'waiting' && hasFigmaVersionRefusal(sessionEntry)
++      ...(hasFigmaVersionRefusal(sessionEntry)
+         ? { figmaScanNote: 'version-not-checked' }
+         : {}),
+     };

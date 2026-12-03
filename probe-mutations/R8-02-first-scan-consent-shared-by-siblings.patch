@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index d60b9f4..5f76b08 100644
+--- a/main.js
++++ b/main.js
+@@ -16709,7 +16709,7 @@ async function readFigmaScanOutcome({
+         allowance: tier1Allowance,
+       }));
+     }
+-    const tier1DeniedScanKeys = [...tier1Admissions].filter(([, admission]) => !admission.tier1).map(([key]) => key);
++    const tier1DeniedScanKeys = [...tier1Admissions].filter(([, admission]) => admission.reason === 'version-refused').map(([key]) => key);
+     const initialFirstRead = trigger === 'initial' &&
+       [...tier1Admissions.values()].some(admission => admission.reason === 'first-scan');
+     const backgroundTier1Blocked = restrictedProject &&

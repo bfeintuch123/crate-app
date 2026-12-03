@@ -1,0 +1,12 @@
+diff --git a/main.js b/main.js
+index d60b9f4..8db11b2 100644
+--- a/main.js
++++ b/main.js
+@@ -17813,7 +17813,6 @@ function createFigmaTier1Allowance() {
+       const label = plan || null;
+       const used = taken.get(label) || 0;
+       const reserve = FIGMA_RATE_LIMITS.backgroundReserve[1] || 0;
+-      if (figmaRequestScheduler.available(1, label) - used < 1 + reserve) return false;
+       taken.set(label, used + 1);
+       return true;
+     },

@@ -1,0 +1,12 @@
+diff --git a/main.js b/main.js
+index d60b9f4..2fcc1ee 100644
+--- a/main.js
++++ b/main.js
+@@ -17795,7 +17795,6 @@ function hasFigmaIdentityReadFile(fileKey, policy = getFigmaRateLimitPolicy()) {
+ function decideFigmaTier1Admission({
+   fileKey, trigger, refused = false, firstScanConsent = false, policy = getFigmaRateLimitPolicy(), now = Date.now(), allowance = null,
+ }) {
+-  if (refused) return { tier1: false, reason: 'version-refused' };
+   if (getFigmaPlanCooldownUntil(fileKey, policy, now)) return { tier1: false, reason: 'wait' };
+   const mode = getFigmaTier1Mode(fileKey, policy);
+   if (trigger === 'initial' && mode === 'unknown' && firstScanConsent) return { tier1: true, reason: 'first-scan' };

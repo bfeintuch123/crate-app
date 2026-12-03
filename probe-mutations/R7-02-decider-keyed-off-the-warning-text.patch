@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index d60b9f4..b02760f 100644
+--- a/main.js
++++ b/main.js
+@@ -16687,7 +16687,7 @@ async function readFigmaScanOutcome({
+     // files of the project follow their own rules.
+     const automaticTrigger = trigger === 'timer' || trigger === 'initial';
+     const versionNoteKeys = new Set(automaticTrigger
+-      ? rawTrackedFiles.filter(hasFigmaVersionRefusal).map(entry => entry.key)
++      ? rawTrackedFiles.filter(entry => entry && entry.warning === FIGMA_VERSION_CHECK_REFUSED_NOTE).map(entry => entry.key)
+       : []);
+     const keepsVersionNote = (primaryKey) => versionNoteKeys.has(primaryKey);
+     // PR-7 structural round: each file's tier 1 admission, by the one rule

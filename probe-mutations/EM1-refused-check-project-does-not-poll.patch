@@ -1,0 +1,12 @@
+diff --git a/main.js b/main.js
+index d60b9f4..b92c88b 100644
+--- a/main.js
++++ b/main.js
+@@ -3475,7 +3475,6 @@ function startFigmaConnectPreflights() {
+           if (markFigmaFileUnavailableAfterConnect(projectId, preflight.failedFile, scopeModeOf(latest), preflight.verifiedPreflights || [])) {
+             sendToRenderer('project:updated', { projectId });
+           }
+-          startFigmaPollingAfterLinkCheck(projectId);
+           return;
+         }
+         const warningUpdate = markProjectFigmaConnectionUnavailable(projectId);

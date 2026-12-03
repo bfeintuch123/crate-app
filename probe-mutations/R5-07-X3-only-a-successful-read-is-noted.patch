@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index d60b9f4..f8b406d 100644
+--- a/main.js
++++ b/main.js
+@@ -16803,7 +16803,7 @@ async function readFigmaScanOutcome({
+             ? entry.warning.replace(FIGMA_NEXT_SCAN_RETRY_SENTENCE, FIGMA_SCAN_NOW_RETRY_SENTENCE)
+             : (entry.warning.includes(FIGMA_SCAN_NOW_RETRY_SENTENCE) ? entry.warning : `${entry.warning} ${FIGMA_SCAN_NOW_RETRY_SENTENCE}`);
+         }
+-        if (entry && entry.readDecision === 'read') readKeys.push(entry.fileKey, entry.primaryKey);
++        if (entry && entry.readDecision === 'read' && entry.fileFetchStatus === 'success') readKeys.push(entry.fileKey, entry.primaryKey);
+       }
+       markFigmaFilesReadByIdentity(readKeys.filter(key => typeof key === 'string'));
+       markFigmaProjectFirstScan(projectId, readKeys.filter(key => typeof key === 'string'));

@@ -1,0 +1,14 @@
+diff --git a/main.js b/main.js
+index d60b9f4..9e2cbcb 100644
+--- a/main.js
++++ b/main.js
+@@ -3355,8 +3355,7 @@ function keepFigmaVersionRefusal(entry, scopeMode, { waitActive = true } = {}) {
+   // of the file's own; the note shows again, read from the field.
+   const endedWait = !waitActive && (entry.statusReason === 'figma-current-page-rate-limited' ||
+     normalizeFigmaFailureCategory(entry.failureCategory) === 'rate-limited');
+-  if (entry.warning && !endedWait) entry.versionCheckRefused = true;
+-  else Object.assign(entry, figmaVersionNoteFields(scopeMode));
++  Object.assign(entry, figmaVersionNoteFields(scopeMode));
+   return entry;
+ }
+ 

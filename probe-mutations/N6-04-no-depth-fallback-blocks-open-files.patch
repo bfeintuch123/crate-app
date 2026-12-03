@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index d60b9f4..55fda54 100644
+--- a/main.js
++++ b/main.js
+@@ -4326,7 +4326,7 @@ async function preflightTrackedFigmaLocator(locator, scopeMode, { signal = null,
+     // PR-7 structural round: whether this connect check may spend tier 1 is
+     // decided by the same per-file rule as the polls, including the file's
+     // stored version refusal (Astra r8 A1, Sol S1) and the user reserve.
+-    const tier1Admitted = !connectCheck || decideFigmaTier1Admission({
++    const tier1Admitted = !connectCheck || false && decideFigmaTier1Admission({
+       fileKey: candidate.key, trigger: 'connect', refused, allowance: tier1Allowance,
+     }).tier1;
+     if (connectCheck && !tier1Admitted) {

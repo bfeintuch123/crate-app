@@ -1,0 +1,46 @@
+R5-01-token-judged-by-one-file.patch	tests/figma-request-scheduler.test.js	^Round 5 item 1 / 5b
+R5-02-dead-file-marked-not-connected.patch	tests/figma-request-scheduler.test.js	^Round 5 item 1 / 5b
+R5-04-account-read-blocks-a-new-first-scan.patch	tests/figma-request-scheduler.test.js	^Round 5 item 2 \(Fable r5 F2\)
+R5-05-scan-does-not-mark-the-project.patch	tests/figma-request-scheduler.test.js	^Fable r5 X3 / Round 5 item 2
+R5-06-package-does-not-mark-the-project.patch	tests/figma-request-scheduler.test.js	^Fable r5 X3 / Round 5 item 2
+R5-07-X3-only-a-successful-read-is-noted.patch	tests/figma-request-scheduler.test.js	^Fable r5 X3 / Round 5 item 2
+R5-08-X4-package-does-not-recheck-after-its-me.patch	tests/figma-request-scheduler.test.js	^Fable r5 X4 / X8
+R5-09-X8-link-check-does-not-recheck-after-its-me.patch	tests/figma-request-scheduler.test.js	^Fable r5 X4 / X8
+R5-10-X7-ordinary-check-joins-a-connect-check.patch	tests/figma-request-scheduler.test.js	^Fable r5 X7
+R5-11-packaging-guard-removed.patch	tests/figma-request-scheduler.test.js	^Round 5 item 1 / 5b
+R5-12-refused-version-check-shown-as-blocked.patch	tests/figma-request-scheduler.test.js	^Round 5 item 1 / 5b
+R5-13-version-not-checked-field-dropped.patch	tests/figma-request-scheduler.test.js	^Round 5 item 1 / 5b
+R5-14-badge-falls-back-to-changed.patch	tests/renderer-figma-scope.test.js	^Figma source rows: a refused version check shows
+R5-15-card-falls-back-to-file-changed.patch	tests/renderer-figma-scope.test.js	^a refused Figma version check shows its own informational texts
+R6-01-poll-replaces-the-note.patch	tests/figma-request-scheduler.test.js	^Round 6 \((a|b|c)\)|^Round 6 item 4
+R6-02-unanswered-check-replaces-the-note.patch	tests/figma-request-scheduler.test.js	^Round 6 \(a\)
+R6-03-session-rebuild-drops-the-note.patch	tests/figma-request-scheduler.test.js	^Round 6 \((a|c)\)
+R6-04-noted-file-gets-depth-fallback.patch	tests/figma-request-scheduler.test.js	^Round 6 item 2
+R6-05-reconnect-keeps-the-note.patch	tests/figma-request-scheduler.test.js	^Round 6 item 3
+R6-06-refused-check-counts-as-activity.patch	tests/figma-request-scheduler.test.js	^Round 6 item 4|^Round 6 \(c\)
+R6-07-parser-does-not-flag-the-refusal.patch	tests/figma-request-scheduler.test.js	^Round 6 item 4|^Round 6 \(c\)
+R6-08-stored-result-stays-retry-paced.patch	tests/figma-request-scheduler.test.js	^Round 6 \(c\)
+EM1-refused-check-project-does-not-poll.patch	tests/figma-request-scheduler.test.js	^Round 6 \((a|b)\)
+N6-01-package-review-still-appends-action.patch	tests/renderer-figma-scope.test.js	^a refused Figma version check shows its own informational texts
+N6-02-materialized-asset-row-drops-figmaScanNote.patch	tests/renderer-figma-scope.test.js	^Figma source rows built from imported assets also show
+N6-03-first-scan-marker-ignores-project-isolation.patch	tests/figma-request-scheduler.test.js	^Round 5 item 2 \(Fable r5 F2\)
+N6-04-no-depth-fallback-blocks-open-files.patch	tests/figma-request-scheduler.test.js	^Round 6 \(Neon r6 N6-04\)
+R7-01-refusal-field-dropped.patch	tests/figma-request-scheduler.test.js	^Round [67]
+R7-02-decider-keyed-off-the-warning-text.patch	tests/figma-request-scheduler.test.js	^Round 7
+R7-03-sibling-refusal-discards-earlier-results.patch	tests/figma-request-scheduler.test.js	^Round 7 item 2
+R7-04-stored-session-drops-the-refusal.patch	tests/figma-request-scheduler.test.js	^Round [67]
+R7-05-a-wait-ends-the-refusal.patch	tests/figma-request-scheduler.test.js	^Round 7
+R7-06-answered-check-keeps-the-refusal.patch	tests/figma-request-scheduler.test.js	^Round 6 \(b\)
+N7-01-no-meta-noted-file-falls-back-to-depth1.patch	tests/figma-request-scheduler.test.js	^Round 7 \(Neon r7 N7-01\)
+N7-02-rebuild-covers-an-existing-warning-with-the-note.patch	tests/figma-request-scheduler.test.js	^Round 7 \(Neon r7 N7-02\)
+N7-03-refused-check-not-cleared-on-200-timer.patch	tests/figma-request-scheduler.test.js	^Round 6 \(b\)
+R8-01-admission-ignores-the-refusal.patch	tests/figma-request-scheduler.test.js	^Structural round \((Astra r8 A1|Sol r8 S1)\)
+R8-02-first-scan-consent-shared-by-siblings.patch	tests/figma-request-scheduler.test.js	^Structural round \(Sol r8 S2\)
+R8-03-fallback-ignores-the-reserve.patch	tests/figma-request-scheduler.test.js	^Structural round \(Sol r8 S3\)
+R8-04-sibling-429-discards-earlier-results.patch	tests/figma-request-scheduler.test.js	^Structural round \((Astra r8 A2|Sol r8 S4)\)
+R8-05-ended-wait-hides-the-note.patch	tests/figma-request-scheduler.test.js	^Structural round \(Astra r8 A3\)
+R8-06-connect-check-ignores-the-refusal.patch	tests/figma-request-scheduler.test.js	^Structural round \((Astra r8 A1|Sol r8 S1)\)
+A8-badge-during-wait.patch	tests/figma-request-scheduler.test.js	^Round 7 \(Neon r7 N7-02\)
+SOL-M1-manual-read-retains-refusal.patch	tests/figma-request-scheduler.test.js	^Round 6 \(c\)
+astra-r9-M1.patch	tests/figma-request-scheduler.test.js	^Astra R9: overlapping checks
+sol-r9-M1.patch	tests/figma-request-scheduler.test.js	^Sol R9 a refused reconnect cannot join
