@@ -4209,6 +4209,7 @@ async function preflightTrackedFigmaLocator(locator, scopeMode, { signal = null,
     }
     const remainingMs = deadlineAt - Date.now();
     if (remainingMs <= 0) return { success: false, error: 'figma_slow_response' };
+    const noDepthFallback = checkScopeMode !== effectiveScopeMode || (connectCheck && getFigmaTier1Mode(candidate.key) !== 'open');
     const validationKey = `${figmaLinkValidationKey(candidate.key, checkScopeMode, locator)}${connectCheck ? '\0connect' : ''}`;
     let entry = figmaLinkValidationInFlight.get(validationKey);
     if (!entry || entry.aborted) {
@@ -4216,8 +4217,7 @@ async function preflightTrackedFigmaLocator(locator, scopeMode, { signal = null,
       if (figmaLinkValidationOccupancy.has(validationKey)) {
         return { success: false, error: 'figma_verification_failed' };
       }
-      entry = startFigmaLinkValidation(validationKey, candidate.key, checkScopeMode, locator, noMeta,
-        checkScopeMode !== effectiveScopeMode || (connectCheck && getFigmaTier1Mode(candidate.key) !== 'open'));
+      entry = startFigmaLinkValidation(validationKey, candidate.key, checkScopeMode, locator, noMeta, noDepthFallback);
     }
     entry.refs += 1;
     let timeoutId = null;
@@ -4262,7 +4262,10 @@ async function preflightTrackedFigmaLocator(locator, scopeMode, { signal = null,
     }
 
     const error = figmaLinkPreflightErrorForReason(validation && validation.reason);
-    if (error === 'figma_file_unavailable' && !fileUnavailableReason) fileUnavailableReason = validation.reason;
+    // Fix round 5: a connect check that could not fall back to depth=1 saw
+    // this file's own /meta refused; that is the file's status, not the
+    // connection's.  Other checks keep their existing handling.
+    if (error === 'figma_file_unavailable' && noDepthFallback && !fileUnavailableReason) fileUnavailableReason = validation.reason;
     if (
       error === 'figma_not_connected' ||
       error === 'figma_invalid_token' ||
