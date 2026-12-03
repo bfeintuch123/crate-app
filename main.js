@@ -16953,7 +16953,9 @@ async function readFigmaScanOutcome({
         return deferred;
       },
       noMeta,
-      noDepthFallback: backgroundTier1Blocked,
+      // PR-7 round 10 (Astra r10 F4): each candidate's own admission decides
+      // its depth=1 fallback; no project-wide flag (every tracked candidate
+      // has an entry in this list).
       noDepthFallbackKeys: tier1DeniedScanKeys,
       ...(dispatchGate ? { dispatchGate } : {}),
       ...(readDispatchGate ? { readDispatchGate } : {}),
