@@ -494,16 +494,20 @@ function wideFixture(count) {
   const frames = Array.from({ length: count }, (_, i) => frame(`2:${i + 1}`, `F${i}`, [rect(`3:${i + 1}`, `P${i}`, `ref-w${i}`, 4800)]));
   return { name: 'Wide', version: '7', document: node('0:0', 'DOCUMENT', 'Doc', { children: [node('1:1', 'CANVAS', 'Page', { children: frames })] }) };
 }
-// A gate that records what it was asked and answers from `answers` (by
-// call number), else sends.
-function recordingGate(answers = {}) {
+// A gate that records what it was asked.  Inside a pass it answers from
+// `answers` (by the pass call's number), else sends; outside a pass (fix
+// round 1, Neon M2: the whole read, node reads, /meta) it answers `outside`.
+function recordingGate(answers = {}, { outside = null } = {}) {
   const calls = [];
+  const passCalls = [];
   const gate = (ask) => {
     calls.push(ask);
-    const answer = answers[calls.length];
+    if (ask.inPass !== true) return typeof outside === 'function' ? outside() : outside;
+    passCalls.push(ask);
+    const answer = answers[passCalls.length];
     return typeof answer === 'function' ? answer() : (answer || null);
   };
-  return { gate, calls };
+  return { gate, calls, passCalls };
 }
 
 test('caps, unknown: the first refusal of a whole read stops with the cost warning, on every trigger; nothing is split', async () => {
@@ -648,14 +652,15 @@ test('caps, open: an automatic pass stops at 6, 10 or 12 Tier 1 requests, the re
   for (const [plan, cap, reserve] of [['pro', 6, 2], ['org', 10, 3], ['enterprise', 12, 4]]) {
     for (const trigger of ['timer', 'initial']) {
       const { parser, requests } = loadParserWithFetch(figmaFor(bigFixture()));
-      const { gate, calls } = recordingGate();
+      const { gate, calls, passCalls } = recordingGate();
       const result = await extract(parser, ENTIRE, { policy: { mode: 'open', plan, trigger }, gate });
       assert.equal(endpoints(requests)[0], '/files/K', `${plan} ${trigger}: the whole read first`);
       assert.equal(tier1(requests).length, cap, `${plan} ${trigger}`);
       assert.equal(result.scope.fileFetchFailureReason, 'split-incomplete');
       assert.match(result.scope.warning, /continues on the next scan/);
-      assert.equal(calls.length, cap - 1, 'the gate is asked before every request of the pass');
-      assert.ok(calls.every(call => call.automatic === true && call.reserve === reserve && call.plan === plan), `${plan}: reserve ${reserve}`);
+      assert.equal(passCalls.length, cap - 1, 'the gate is asked before every request of the pass');
+      assert.ok(passCalls.every(call => call.automatic === true && call.reserve === reserve && call.plan === plan), `${plan}: reserve ${reserve}`);
+      assert.equal(calls.length, cap, 'and once (for a Retry-After only) before the whole read');
     }
   }
 });
@@ -674,8 +679,8 @@ test('caps, open: no token beyond the reserve stops an automatic pass (place kep
   const done = await extract(user.parser, ENTIRE, { policy: { mode: 'open', plan: 'enterprise', trigger: 'manual' }, gate: paced.gate });
   assert.equal(done.scope.fileFetchStatus, 'success', 'the user pass waited and went on');
   assert.ok(Date.now() - startedAt >= 50);
-  assert.equal(paced.calls[2].automatic, false);
-  assert.equal(paced.calls[2].reserve, 0, 'a user pass may use the reserve');
+  assert.equal(paced.passCalls[2].automatic, false);
+  assert.equal(paced.passCalls[2].reserve, 0, 'a user pass may use the reserve');
   // A wait longer than a minute is not waited out: the place is kept.
   const far = loadParserWithFetch(figmaFor(doc));
   const tooLong = await extract(far.parser, ENTIRE, {
@@ -757,6 +762,7 @@ test('caps: nothing is sent during a Retry-After; the file fails closed with the
   ]) {
     const { parser, requests } = loadParserWithFetch(figmaFor(doc));
     const { gate, calls } = recordingGate({ 1: { stop: 'rate-limited', retryAfterMs: 30_000 } });
+    // (Both reads go straight to the parts, so the first ask is in the pass.)
     const result = await extract(parser, ENTIRE, { split, policy, gate });
     assert.deepEqual(endpoints(requests), [], `${policy.mode}: nothing sent`);
     assert.equal(calls.length, 1);
@@ -768,7 +774,10 @@ test('caps: nothing is sent during a Retry-After; the file fails closed with the
 test('caps: one shared budget holds across files: a pass on a second file stops when the first spent it', async () => {
   const doc = bigFixture();
   let tokens = 7;
-  const shared = () => (tokens > 0 ? (tokens -= 1, null) : { waitUntil: Date.now() + 30_000 });
+  const shared = (ask) => {
+    if (ask.inPass !== true) return null;
+    return tokens > 0 ? (tokens -= 1, null) : { waitUntil: Date.now() + 30_000 };
+  };
   const policy = { mode: 'open', plan: 'enterprise', trigger: 'timer' };
   const split = { hint: 'split', hintSetAt: Date.now() };
   const first = loadParserWithFetch(figmaFor(doc));
@@ -788,6 +797,369 @@ test('caps: after a refusal the parts start at the halves, never the refused set
   assert.equal(list.includes(`/files/K?ids=${['1:1', '1:2', '1:3'].map(enc).join(',')}`), false, 'not every page again');
   assert.equal(list.includes(`/files/K/nodes?ids=${['3:1', '3:2', '3:3', '3:4', '3:9'].map(enc).join(',')}`), false, 'not every frame again');
   assert.equal(list.includes(`/files/K/nodes?ids=${['5:1', '5:2'].map(enc).join(',')}`), false, 'not the giant frame\'s pair again');
+});
+
+// ---------- PR-6 fix round 1 (pr6/FIX-ROUND-1.md) ----------
+// What a read reports, handed to the next read as main does (memory or row).
+const handBack = state => ({
+  hint: state.splitMode, hintSetAt: state.splitModeSetAt, refusals: state.splitRefusals,
+  offeredAt: state.splitOfferedAt, pageId: state.splitPageId, cursor: state.cursor,
+});
+const pageRead = id => `/files/K?ids=${enc(id)}`;
+
+// Fable F1 / Neon B1, scenario A: the node of a node-only link IS the page.
+test('fix 1, F1/B1: a node-only link whose node is the refused page holds with nothing sent, and the go-ahead reads it in parts', async () => {
+  const doc = bigFixture();
+  // The first read: the link check had stored the page.
+  const first = loadParserWithFetch(figmaFor(doc));
+  const offered = await extract(first.parser, { scopeMode: 'current-page', requestedNodeId: '1:2', knownPageId: '1:2' }, { policy: unknownOn('timer') });
+  assert.deepEqual(endpoints(first.requests), [pageRead('1:2')]);
+  assert.equal(offered.scope.fileFetchFailureReason, 'split-offer');
+  assert.equal(offered.splitState.splitPageId, '1:2', 'the split state keeps the page');
+  // Later reads: the failed read cleared the stored lock, so no known page.
+  const entry = { scopeMode: 'current-page', requestedNodeId: '1:2' };
+  let state = handBack(offered.splitState);
+  for (const trigger of ['timer', 'initial', 'link-change', 'pre-package']) {
+    const held = loadParserWithFetch(figmaFor(doc));
+    const result = await extract(held.parser, entry, { split: state, policy: unknownOn(trigger) });
+    assert.deepEqual(endpoints(held.requests), [], `${trigger}: nothing sent, not even a node read`);
+    assert.equal(result.scope.fileFetchFailureReason, 'split-offer', trigger);
+  }
+  // The go-ahead Scan Now reads the page in parts (resuming as needed).
+  let done = null;
+  for (let pass = 0; pass < 4 && !done; pass++) {
+    const consent = loadParserWithFetch(figmaFor(doc));
+    const result = await extract(consent.parser, entry, { split: state, policy: unknownOn('manual') });
+    assert.equal(endpoints(consent.requests).includes(pageRead('1:2')), false, `pass ${pass}: never the refused page read again`);
+    assert.ok(endpoints(consent.requests).some(endpoint => endpoint.startsWith('/files/K/nodes?ids=')), `pass ${pass}: parts are read`);
+    assert.ok(tier1(consent.requests).length <= 12);
+    if (result.scope.fileFetchStatus === 'success') done = result;
+    else {
+      assert.equal(result.scope.fileFetchFailureReason, 'split-paused');
+      state = handBack(result.splitState);
+    }
+  }
+  assert.ok(done, 'the page is read completely after a few go-aheads');
+  assert.equal(done.scope.lockStatus, 'locked');
+  assert.equal(done.scope.lockedPageId, '1:2');
+  assert.deepEqual(refsInOrder(done).sort(), refsInOrder(await wholeWalk(doc, PAGE_TWO)).sort());
+});
+
+// Scenario B: the node is a frame on the giant page.
+test('fix 1, F1/B1: a node-only link to a frame on a refused page holds with nothing sent on every non-consent trigger and seat', async () => {
+  const doc = bigFixture();
+  const stored = { scopeMode: 'current-page', requestedNodeId: '3:11', knownPageId: '1:2' };
+  const entry = { scopeMode: 'current-page', requestedNodeId: '3:11' };
+  for (const [mode, reason] of [['unknown', 'split-offer'], ['capped-seat', 'split-capped-seat']]) {
+    const first = loadParserWithFetch(figmaFor(doc));
+    const refused = await extract(first.parser, stored, { policy: { mode, trigger: 'manual' } });
+    assert.deepEqual(endpoints(first.requests), [pageRead('1:2')], mode);
+    assert.equal(refused.scope.fileFetchFailureReason, reason);
+    const state = handBack(refused.splitState);
+    const triggers = mode === 'unknown' ? ['timer', 'pre-package', 'link-change'] : ['manual', 'timer', 'pre-package'];
+    for (const trigger of triggers) {
+      const held = loadParserWithFetch(figmaFor(doc));
+      const result = await extract(held.parser, entry, { split: state, policy: { mode, trigger } });
+      assert.deepEqual(endpoints(held.requests), [], `${mode} ${trigger}: no node read`);
+      assert.equal(result.splitState.tier1Requests, 0);
+      assert.equal(result.scope.fileFetchFailureReason, reason);
+    }
+  }
+  // An older state with the hint but no page: the node read is held too.
+  const older = loadParserWithFetch(figmaFor(doc));
+  await extract(older.parser, entry, { split: { hint: 'split', hintSetAt: Date.now(), offeredAt: Date.now() }, policy: unknownOn('timer') });
+  assert.deepEqual(endpoints(older.requests), []);
+  // The go-ahead reads the frame's page in parts and confirms the node there.
+  const offered = await extract(loadParserWithFetch(figmaFor(doc)).parser, stored, { policy: unknownOn('manual') });
+  let state = handBack(offered.splitState);
+  let done = null;
+  for (let pass = 0; pass < 4 && !done; pass++) {
+    const consent = loadParserWithFetch(figmaFor(doc));
+    const result = await extract(consent.parser, entry, { split: state, policy: unknownOn('manual') });
+    assert.equal(endpoints(consent.requests).includes(pageRead('3:11')), false, 'no node read: the page is known');
+    if (result.scope.fileFetchStatus === 'success') done = result;
+    else state = handBack(result.splitState);
+  }
+  assert.ok(done);
+  assert.equal(done.scope.lockedPageId, '1:2');
+  assert.ok(refsInOrder(done).includes('ref-b1'), 'the frame\'s own image');
+});
+
+// Fable F2 / Neon B3.
+function componentHeavyFixture() {
+  const instances = Array.from({ length: 101 }, (_, i) => node(`2:${i + 1}`, 'INSTANCE', `Use ${i}`, { componentId: `9:${i + 1}` }));
+  const components = Array.from({ length: 101 }, (_, i) => node(`9:${i + 1}`, 'COMPONENT', `Card ${i}`, {
+    fills: [], children: [rect(`8:${i + 1}`, `Card Photo ${i}`, `ref-c${i}`)],
+  }));
+  return {
+    name: 'Components', version: '7',
+    document: node('0:0', 'DOCUMENT', 'Doc', { children: [
+      node('1:1', 'CANVAS', 'Screens', { children: [frame('2:900', 'Hero', [rect('2:901', 'Hero Photo', 'ref-hero')]), ...instances] }),
+      node('1:2', 'CANVAS', 'Library', { children: components }),
+      node('1:3', 'CANVAS', 'Archive', { children: [rect('7:1', 'Old Photo', 'ref-old', 60000)] }),
+    ] }),
+  };
+}
+
+test('fix 1, F2/B3: a refused over-100 full read never sets the split hint of a page that was sent whole', async () => {
+  const doc = componentHeavyFixture();
+  const limit = { limit: JSON.stringify(doc).length - 1 };
+  const PAGE_ONE = { scopeMode: 'current-page', requestedPageId: '1:1' };
+  const first = loadParserWithFetch(figmaFor(doc, limit));
+  const read = await extract(first.parser, PAGE_ONE, { policy: unknownOn('timer') });
+  assert.equal(endpoints(first.requests)[1], '/files/K', 'the over-100 full read (refused)');
+  assert.equal(read.scope.fileFetchStatus, 'success');
+  assert.equal(new Set(refsInOrder(read)).size, 102);
+  assert.equal(read.splitState.splitMode, null, 'no hint: the page itself was sent');
+  assert.equal(read.splitState.splitRefusals, 0);
+  const state = handBack(read.splitState);
+  for (const policy of [unknownOn('timer'), unknownOn('pre-package'), { mode: 'capped-seat', trigger: 'manual' }]) {
+    const next = loadParserWithFetch(figmaFor(doc, limit));
+    const again = await extract(next.parser, PAGE_ONE, { split: state, policy, changeToken: { ...TOKEN, version: '8' } });
+    assert.equal(endpoints(next.requests)[0], pageRead('1:1'), `${policy.mode} ${policy.trigger}: the page is read`);
+    assert.equal(again.scope.fileFetchStatus, 'success', `${policy.mode} ${policy.trigger}`);
+  }
+});
+
+// Fable F3: a stall is not a refusal.
+test('fix 1, F3: two stalls on a whole read keep today\'s answer and set no hint; an open file still splits on them', async () => {
+  const doc = bigFixture();
+  const healthy = { limit: Number.MAX_SAFE_INTEGER };
+  const stallingWhole = () => {
+    let stalls = 0;
+    const loaded = loadParserWithFetch(figmaFor(doc, healthy, {
+      '/files/K': (endpoint) => {
+        if (endpoint !== '/files/K') return null;
+        stalls += 1;
+        return new Promise(() => {}); // no first byte
+      },
+    }), { streamLimits: { firstByteTimeoutMs: 100 } });
+    return { ...loaded, stalls: () => stalls };
+  };
+  for (const policy of [{ mode: 'capped-seat', trigger: 'manual' }, unknownOn('timer'), unknownOn('manual')]) {
+    const stalled = stallingWhole();
+    const result = await extract(stalled.parser, ENTIRE, { policy });
+    assert.equal(stalled.stalls(), 2, 'the read and its one retry');
+    assert.equal(result.scope.fileFetchFailureReason, 'timeout', `${policy.mode} ${policy.trigger}`);
+    assert.match(result.scope.warning, /did not finish sending this file in time/);
+    assert.equal(result.splitState.splitMode, null, 'no hint');
+    assert.equal(result.splitState.splitOfferedAt, null, 'no offer');
+    assert.equal(result.splitState.splitRefusals, 0, 'not a refusal');
+    // Figma answers again: the next read reads the file whole.
+    const next = loadParserWithFetch(figmaFor(doc, healthy));
+    const whole = await extract(next.parser, ENTIRE, { split: handBack(result.splitState), policy });
+    assert.equal(endpoints(next.requests)[0], '/files/K');
+    assert.equal(whole.scope.fileFetchStatus, 'success');
+  }
+  // An open file: the stalled whole read goes on to the parts (plan v4.7),
+  // still without setting the hint.
+  const open = stallingWhole();
+  const split = await extract(open.parser, ENTIRE);
+  assert.equal(split.scope.fileFetchStatus, 'success');
+  assert.equal(split.splitState.splitMode, null);
+});
+
+test('fix 1, F3: a bare 400 must repeat before it sets the hint of a file not known to be open', async () => {
+  const doc = bigFixture();
+  const bare = () => loadParserWithFetch(figmaFor(doc, {}, {
+    '/files/K': (endpoint) => (endpoint === '/files/K' ? jsonResponse({ status: 400, err: 'Bad request' }, 400) : null),
+  }));
+  const once = bare();
+  const first = await extract(once.parser, ENTIRE, { policy: unknownOn('timer') });
+  assert.deepEqual(endpoints(once.requests), ['/files/K']);
+  assert.equal(first.scope.fileFetchFailureReason, 'split-offer', 'a refusal stops with the offer');
+  assert.equal(first.splitState.splitMode, null, 'but one bare 400 sets no hint');
+  assert.ok(Number.isSafeInteger(first.splitState.splitOfferedAt), 'the offer is recorded without the hint (Neon L3)');
+  const twice = bare();
+  const second = await extract(twice.parser, ENTIRE, { split: handBack(first.splitState), policy: unknownOn('timer') });
+  assert.deepEqual(endpoints(twice.requests), ['/files/K'], 'the whole read again');
+  assert.equal(second.splitState.splitMode, 'split', 'the repeat sets it');
+  const thrice = bare();
+  await extract(thrice.parser, ENTIRE, { split: handBack(second.splitState), policy: unknownOn('timer') });
+  assert.deepEqual(endpoints(thrice.requests), [], 'then nothing is sent');
+  // The go-ahead after one bare 400: the whole read again, then the parts.
+  const consent = bare();
+  const read = await extract(consent.parser, ENTIRE, { split: handBack(first.splitState), policy: unknownOn('manual') });
+  assert.equal(endpoints(consent.requests)[0], '/files/K');
+  assert.ok(endpoints(consent.requests).includes('/files/K?depth=1'), 'the parts follow in the same pass');
+  assert.ok(tier1(consent.requests).length <= 12);
+  assert.equal(read.scope.fileFetchFailureReason, 'split-paused');
+});
+
+// Neon B2: lookups inside a pass.
+// Page One: two frames Figma refuses together; the first uses component 9:1,
+// and component 9:k uses 9:k+1, all on Page Two.
+function chainFixture(length) {
+  const components = Array.from({ length }, (_, i) => node(`9:${i + 1}`, 'COMPONENT', `Link ${i + 1}`, {
+    fills: [], children: [
+      rect(`8:${i + 1}`, `Link Photo ${i + 1}`, `ref-k${i + 1}`),
+      ...(i + 1 < length ? [node(`7:${i + 1}`, 'INSTANCE', `Next ${i + 1}`, { componentId: `9:${i + 2}` })] : []),
+    ],
+  }));
+  return {
+    name: 'Chain', version: '7',
+    document: node('0:0', 'DOCUMENT', 'Doc', { children: [
+      node('1:1', 'CANVAS', 'Page One', { children: [
+        frame('2:1', 'Left', [rect('3:1', 'Left Photo', 'ref-left', 4800), node('3:2', 'INSTANCE', 'Use', { componentId: '9:1' })]),
+        frame('2:2', 'Right', [rect('3:3', 'Right Photo', 'ref-right', 4800)]),
+      ] }),
+      node('1:2', 'CANVAS', 'Page Two', { children: components }),
+    ] }),
+  };
+}
+
+test('fix 1, B2: lookups stopped at the cap end the pass INCOMPLETE with the split copy, keep what they answered, and the next pass finishes', async () => {
+  const doc = chainFixture(5);
+  const PAGE_ONE = { scopeMode: 'current-page', requestedPageId: '1:1' };
+  const policy = { mode: 'open', plan: 'pro', trigger: 'timer' };
+  const first = loadParserWithFetch(figmaFor(doc));
+  const stopped = await extract(first.parser, PAGE_ONE, { policy });
+  assert.equal(tier1(first.requests).length, 6, 'Pro\'s automatic cap');
+  assert.ok(endpoints(first.requests).includes(`/files/K/nodes?ids=${enc('9:2')}`), 'two lookup rounds were answered');
+  assert.equal(stopped.scope.fileFetchStatus, 'failed', 'never a read document');
+  assert.equal(stopped.scope.fileFetchFailureReason, 'split-incomplete');
+  assert.match(stopped.scope.warning, /in parts and continues on the next scan/);
+  const cursor = stopped.splitState.cursor;
+  assert.deepEqual(cursor.queue.map(item => item.t), ['lookups'], 'the lookups are next');
+  assert.ok(cursor.acc.defined.includes('9:1') && cursor.acc.defined.includes('9:2'), 'what was answered is kept');
+  assert.ok(cursor.acc.missing.includes('9:3'), 'and what is still to ask');
+  const next = loadParserWithFetch(figmaFor(doc));
+  const done = await extract(next.parser, PAGE_ONE, { split: handBack(stopped.splitState), policy });
+  assert.equal(endpoints(next.requests).includes(`/files/K/nodes?ids=${enc('9:1')}`), false, 'not asked again');
+  assert.equal(endpoints(next.requests).includes(`/files/K/nodes?ids=${enc('9:2')}`), false);
+  assert.equal(done.scope.fileFetchStatus, 'success');
+  assert.equal(done.scope.assetFetchStatus, 'success');
+  for (let i = 1; i <= 5; i++) assert.ok(refsInOrder(done).includes(`ref-k${i}`), `component ${i}`);
+});
+
+test('fix 1, B2: a Retry-After at a lookup ends the pass as rate-limited, never as a read document', async () => {
+  const doc = chainFixture(3);
+  const { parser, requests } = loadParserWithFetch(figmaFor(doc));
+  // Pass calls: the listing, two frames, then the first lookup.
+  const { gate } = recordingGate({ 4: { stop: 'rate-limited', retryAfterMs: 30_000 } });
+  const result = await extract(parser, { scopeMode: 'current-page', requestedPageId: '1:1' }, {
+    policy: { mode: 'open', plan: 'pro', trigger: 'manual' }, gate,
+  });
+  assert.equal(endpoints(requests).some(endpoint => endpoint.includes(enc('9:1'))), false);
+  assert.equal(result.scope.fileFetchStatus, 'failed');
+  assert.equal(result.scope.fileFetchFailureReason, 'rate-limited');
+  assert.ok(result.scope.retryAfterMs > 25_000);
+  assert.deepEqual(result.splitState.cursor.queue.map(item => item.t), ['lookups']);
+});
+
+// Neon M1 / Fable L1.
+test('fix 1, M1: the restart bound holds when a part disappears or the file is edited again before the next pass', async () => {
+  const doc = bigFixture();
+  const gone = { [`/files/K?ids=${enc('1:3')}`]: () => jsonResponse({ ...doc, document: { ...doc.document, children: [] } }) };
+  const first = await extract(loadParserWithFetch(figmaFor(doc, {}, gone)).parser, ENTIRE, { split: { hint: 'split', hintSetAt: Date.now() } });
+  assert.equal(first.scope.fileFetchFailureReason, 'split-restart');
+  assert.equal(first.splitState.cursor.restarts, 1);
+  // The next scan sees another version (an edit in between).
+  const second = await extract(loadParserWithFetch(figmaFor(doc, { version: '8' }, gone)).parser, ENTIRE, {
+    split: handBack(first.splitState), changeToken: { ...TOKEN, version: '8' },
+  });
+  assert.equal(second.scope.fileFetchFailureReason, 'file-changed', 'the second restart was the last');
+  assert.equal(second.splitState.cursor, null);
+  // An end-of-pass change (restart 1), then another edit during the wait:
+  // the next pass is restart 2, and a change at its end is one too many.
+  let state = { hint: 'split', hintSetAt: Date.now() };
+  const outcomes = [];
+  for (let pass = 0; pass < 2; pass++) {
+    const read = loadParserWithFetch(figmaFor(doc, { ...justTooBig(doc), version: String(20 + 2 * pass) }));
+    const result = await extract(read.parser, ENTIRE, { split: state, changeToken: { ...TOKEN, version: String(19 + 2 * pass) } });
+    outcomes.push([result.scope.fileFetchFailureReason, result.splitState.cursor && result.splitState.cursor.restarts]);
+    state = handBack(result.splitState);
+  }
+  assert.deepEqual(outcomes, [['split-restart', 1], ['file-changed', null]]);
+});
+
+// Neon M2.
+test('fix 1, M2: a Retry-After stops the whole read, a node read and the /meta re-check too', async () => {
+  const doc = bigFixture();
+  const stop = { stop: 'rate-limited', retryAfterMs: 30_000 };
+  for (const [entry, split] of [
+    [ENTIRE, {}],
+    [{ scopeMode: 'current-page', requestedNodeId: '3:11' }, {}],
+  ]) {
+    const { parser, requests } = loadParserWithFetch(figmaFor(doc));
+    const { gate, calls } = recordingGate({}, { outside: stop });
+    const result = await extract(parser, entry, { split, policy: unknownOn('timer'), gate });
+    assert.deepEqual(endpoints(requests), [], `${entry.scopeMode}: nothing sent`);
+    assert.equal(calls[0].inPass, false);
+    assert.equal(result.scope.fileFetchFailureReason, 'rate-limited');
+  }
+  // A pass whose parts are all read and only re-checks the version.
+  const failing = loadParserWithFetch(figmaFor(doc, {}, { '/files/K/meta': () => jsonResponse({}, 500) }));
+  const first = await extract(failing.parser, ENTIRE, { split: { hint: 'split', hintSetAt: Date.now() } });
+  assert.equal(first.splitState.cursor.needsRecheck, true);
+  const waiting = loadParserWithFetch(figmaFor(doc));
+  const held = await extract(waiting.parser, ENTIRE, {
+    split: handBack(first.splitState), gate: recordingGate({}, { outside: stop }).gate,
+  });
+  assert.deepEqual(endpoints(waiting.requests), [], 'no /meta under a Retry-After');
+  assert.equal(held.scope.fileFetchFailureReason, 'rate-limited');
+});
+
+// Neon M3.
+test('fix 1, M3: the end re-check has its own budget, so a pass longer than the read\'s 120 s still completes', async () => {
+  const doc = bigFixture();
+  const { parser, requests } = loadParserWithFetch(figmaFor(doc, justTooBig(doc)));
+  // The read's budget has run out by the end of the pass.
+  const spent = { maxBytes: 50_000_000, usedBytes: 0, deadlineAt: Date.now() - 1000 };
+  const result = await quietly(() => parser.extractAssetsFromFileKey('K', ENTIRE, spent, {
+    splitInput: { policy: OPEN_USER, hint: 'split', hintSetAt: Date.now() }, changeToken: TOKEN,
+  }));
+  assert.ok(endpoints(requests).includes('/files/K/meta'));
+  assert.equal(result.scope.fileFetchStatus, 'success');
+});
+
+// Neon M4.
+test('fix 1, M4: a bare 400 on a stale stored page finds the node again (#374 Neon L4), with no split hint', async () => {
+  const doc = bigFixture();
+  const { parser, requests } = loadParserWithFetch(figmaFor(doc, {}, {
+    [pageRead('1:2')]: () => jsonResponse({ status: 400, err: 'Bad request' }, 400),
+  }));
+  const result = await extract(parser, { scopeMode: 'current-page', requestedNodeId: '2:2', knownPageId: '1:2' }, { policy: unknownOn('timer') });
+  assert.deepEqual(endpoints(requests).slice(0, 3), [pageRead('1:2'), pageRead('2:2'), pageRead('1:1')]);
+  assert.equal(result.scope.fileFetchStatus, 'success');
+  assert.equal(result.scope.lockedPageId, '1:1');
+  assert.equal(result.splitState.splitMode, null);
+  assert.equal(result.splitState.splitOfferedAt, null);
+});
+
+// Fable L2, L3, L5, L7.
+test('fix 1, lows: no pages is INCOMPLETE; a stalled part is not halved; the cursor\'s page name is redacted; the tail does not contradict Scan Now', async () => {
+  const doc = bigFixture();
+  // L2
+  const empty = loadParserWithFetch(figmaFor(doc, {}, { '/files/K?depth=1': () => jsonResponse({ ...doc, document: { ...doc.document, children: [] } }) }));
+  const none = await extract(empty.parser, ENTIRE, { split: { hint: 'split', hintSetAt: Date.now() } });
+  assert.equal(none.scope.fileFetchStatus, 'failed');
+  assert.equal(none.scope.fileFetchFailureReason, 'incomplete');
+  // L3
+  const stalledSet = `/files/K?ids=${enc('1:1')},${enc('1:2')}`;
+  for (const [policy, split, reason] of [
+    [OPEN_USER, { hint: 'split', hintSetAt: Date.now() }, 'timeout'],
+    [unknownOn('manual'), { hint: 'split', hintSetAt: Date.now(), offeredAt: Date.now() }, 'split-paused'],
+  ]) {
+    const stalling = loadParserWithFetch(figmaFor(doc, {}, {
+      [stalledSet]: (endpoint) => (endpoint === stalledSet ? new Promise(() => {}) : null),
+    }), { streamLimits: { firstByteTimeoutMs: 100 } });
+    const result = await extract(stalling.parser, ENTIRE, { split, policy });
+    assert.equal(result.scope.fileFetchFailureReason, reason, policy.mode);
+    assert.deepEqual(result.splitState.cursor.queue[0].ids, ['1:1', '1:2'], `${policy.mode}: the stalled part is kept whole`);
+    assert.equal(endpoints(stalling.requests).includes(pageRead('1:1')), false, `${policy.mode}: not halved`);
+  }
+  // L5
+  const { figmaSplitCursorForStorage } = require('../parsers/figma');
+  const stored = figmaSplitCursorForStorage({
+    v: 1, token: TOKEN, scopeMode: 'current-page', pageId: '1:2', pageName: 'Spec 12:34 https://example.test/a?x=1', restarts: 0,
+    needsRecheck: false, queue: [], acc: { refs: [], nodes: [], missing: [], defined: [], remote: [], containsNode: false, parts: 0 },
+  });
+  assert.doesNotMatch(stored.pageName, /12:34|example\.test/);
+  // L7
+  const offer = await extract(loadParserWithFetch(figmaFor(doc)).parser, PAGE_TWO, { policy: unknownOn('timer') });
+  assert.match(offer.scope.warning, /use Scan Now in Settings again\. Until then, no Figma assets from this file are captured\.$/);
+  assert.doesNotMatch(offer.scope.warning, /in this session/);
 });
 
 // ---------- #374 findings ----------

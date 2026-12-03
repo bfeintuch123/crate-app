@@ -106,6 +106,8 @@ function loadLane({ now = () => Date.now() } = {}) {
     currentPackageReviewTokenByProject: new Map(),
     figmaConnectionGeneration: 0,
     PACKAGE_REVIEW_TOKEN_PATTERN: /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+    // PR-6 fix round 1: the split state's page goes through main's id check.
+    normalizeStoredFigmaScopeId: value => (typeof value === 'string' && /^\d+:\d+$/.test(value) ? value : null),
     watcherCoordinators: new Map(),
     calls,
     world,
@@ -1410,6 +1412,28 @@ test('#374 Fable L3: nothing is kept from a read that was stopped; Neon L3: an o
   assert.equal(lane.getReusableFigmaDocumentSummary('P1', { ...query, changeToken: TOKEN_V7 }), null);
 });
 
+test('PR-6 fix round 1 (Neon L1): a split read that was stopped keeps no split state, as #374 Fable L3 keeps no summary', async () => {
+  const { lane } = loadLane();
+  const gate = deferred();
+  const owner = lane.openFigmaReadOwner('P1', 'session');
+  const read = lane.createFigmaLaneReadFile(owner)({
+    fileKey: 'K', primaryKey: 'K', scopeEntry: { scopeMode: 'entire-file' }, changeToken: TOKEN_V7,
+    run: async () => {
+      await gate.promise;
+      return { extractResult: { scope: { fileFetchStatus: 'failed' }, splitState: { splitMode: 'split', splitModeSetAt: 100, splitRefusals: 1, cursor: null } } };
+    },
+  });
+  read.catch(() => {});
+  await settleTurns();
+  // A delete closes the owners (and forgets the kept states) without a new
+  // scope revision; the stopped read settles afterwards.
+  lane.closeFigmaReadOwners('P1');
+  gate.resolve();
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+  assert.equal(lane.getRememberedFigmaSplitState('P1', 'K', 'scope:entire-file'), null, 'nothing is put back');
+  assert.equal(lane.figmaSplitStates.size, 0);
+});
+
 test('#374 nit: a summary read under another Figma connection is not kept', async () => {
   const { lane, context } = loadLane();
   const gate = deferred();
@@ -1432,9 +1456,10 @@ test('PR-6: a split read\'s progress is kept in memory, fenced, newest first, an
     fileKey: 'K', primaryKey: 'K', scopeEntry: { scopeMode: 'entire-file' }, changeToken,
     run: async () => { if (gate) await gate; return { extractResult: { scope: { fileFetchStatus: 'failed' }, splitState: state } }; },
   });
-  const state = { splitMode: 'split', splitModeSetAt: 100, splitRefusals: 2, splitOfferedAt: 101, cursor };
+  const state = { splitMode: 'split', splitModeSetAt: 100, splitRefusals: 2, splitOfferedAt: 101, splitPageId: '1:2', cursor };
   await splitRead(lane.openFigmaReadOwner('P1', 'session'), state);
   const kept = plain(lane.getRememberedFigmaSplitState('P1', 'K', 'scope:entire-file'));
+  assert.equal(kept.pageId, '1:2', 'fix round 1: the split state\'s page');
   assert.equal(kept.hint, 'split');
   assert.equal(kept.refusals, 2);
   assert.equal(kept.offeredAt, 101, 'PR-6 caps: the offer is kept with the hint');

@@ -878,10 +878,20 @@ test('a read stores its split hint and cursor in the row, ids only; a read that 
   assert.equal(row(rules).splitCursor, null);
   assert.equal(row(rules).restartCount, 0);
   assert.equal(row(rules).splitMode, 'split', 'the hint is kept across versions');
-  // A whole read that Figma sent clears the hint and the offer with it.
-  completeRead(rules, { now: T0 + 3000, splitStates: { KEY1: { splitMode: null, splitModeSetAt: null, splitRefusals: 0, splitOfferedAt: T0, cursor: null } } });
+  // Fix round 1 (Neon L3): an offer is kept as reported, even with no hint
+  // (one bare 400 shows the offer before it sets the hint); and the page a
+  // Current Page split state is about (Fable F1 / Neon B1).
+  completeRead(rules, { now: T0 + 3000, splitStates: { KEY1: { splitMode: null, splitModeSetAt: null, splitRefusals: 1, splitOfferedAt: T0 + 7, splitPageId: '1:2', cursor: null } } });
   assert.equal(row(rules).splitMode, null);
-  assert.equal(row(rules).splitOfferedAt, null, 'no offer without the hint');
+  assert.equal(row(rules).splitOfferedAt, T0 + 7, 'the offer without the hint');
+  assert.equal(row(rules).splitPageId, '1:2');
+  // A whole read that Figma sent clears both (the parser reports none).
+  completeRead(rules, { now: T0 + 4000, splitStates: { KEY1: { splitMode: null, splitModeSetAt: null, splitRefusals: 0, splitOfferedAt: null, splitPageId: null, cursor: null } } });
+  assert.equal(row(rules).splitOfferedAt, null);
+  assert.equal(row(rules).splitPageId, null);
+  // Never a name or anything that is not a page id.
+  completeRead(rules, { now: T0 + 5000, splitStates: { KEY1: { splitMode: 'split', splitModeSetAt: T0, splitRefusals: 2, splitPageId: 'Secret Page', cursor: null } } });
+  assert.equal(row(rules).splitPageId, null);
 });
 
 test('a malformed stored cursor is no cursor (a new pass starts)', () => {
@@ -922,9 +932,10 @@ test('each scan gets its split state (memory first, then the row), its policy fo
   const rules = loadMainStateRules();
   completeRead(rules, {
     fileFetchFailureReason: 'split-paused', fileFetchStatus: 'failed', assetFetchStatus: 'not-attempted',
-    splitStates: { KEY1: { splitMode: 'split', splitModeSetAt: T0 - 5, splitRefusals: 2, splitOfferedAt: T0 - 4, cursor: SPLIT_CURSOR } },
+    splitStates: { KEY1: { splitMode: 'split', splitModeSetAt: T0 - 5, splitRefusals: 2, splitOfferedAt: T0 - 4, splitPageId: '1:1', cursor: SPLIT_CURSOR } },
   });
   let [entry] = plain(rules.withFigmaKnownPages('P1', TRACKED, 'manual'));
+  assert.equal(entry.split.pageId, '1:1', 'fix round 1: the split state\'s page');
   assert.equal(entry.knownPageId, '1:1');
   assert.equal(entry.split.hint, 'split');
   assert.equal(entry.split.hintSetAt, T0 - 5);
@@ -942,7 +953,10 @@ test('each scan gets its split state (memory first, then the row), its policy fo
   rules.context.requestState = { rateLimitType: 'high' };
   assert.equal(plain(rules.withFigmaKnownPages('P1', TRACKED, 'manual'))[0].split.policy.mode, 'unknown', 'a Full seat of unknown plan');
   // The gate: nothing is sent while the project waits for Figma.
-  const [live] = rules.withFigmaKnownPages('P1', TRACKED, 'manual');
+  const [live, other] = rules.withFigmaKnownPages('P1', [...TRACKED, { key: 'KEY2', primaryKey: 'KEY2', scopeMode: 'entire-file' }], 'manual');
+  // Neon M5: one gate per file (PR-7's cooldown is per file's plan).
+  assert.notEqual(live.split.gate, other.split.gate);
+  assert.match(String(rules.withFigmaKnownPages), /createFigmaSplitGate\(projectId, entry\.key\)/);
   assert.equal(live.split.gate({ automatic: false, reserve: 0, plan: null }), null);
   rules.context.retryAt = Date.now() + 30_000;
   const stop = live.split.gate({ automatic: false, reserve: 0, plan: null });

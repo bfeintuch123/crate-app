@@ -3524,6 +3524,9 @@ function normalizeFigmaScanStateRow(row) {
     // PR-6 caps: when the cost of reading in parts was shown (the next Scan
     // Now is the go-ahead for a file of unknown plan or seat).
     splitOfferedAt: safeInt(row.splitOfferedAt),
+    // Fix round 1 (Fable F1 / Neon B1): the page a Current Page split state
+    // is about, kept when a failed read clears the page lock.
+    splitPageId: normalizeStoredFigmaScopeId(row.splitPageId),
     splitCursor: FigmaParser.splitCursorForStorage(row.splitCursor),
     manifest: normalizeFigmaScanManifest(row.manifest),
     updatedAt: safeInt(row.updatedAt) || 0,
@@ -3867,7 +3870,9 @@ function figmaSplitRowFields(splitState) {
     splitMode: splitState.splitMode === 'split' ? 'split' : null,
     splitModeSetAt: splitState.splitMode === 'split' && Number.isSafeInteger(splitState.splitModeSetAt) ? splitState.splitModeSetAt : null,
     splitRefusals: Number.isSafeInteger(splitState.splitRefusals) ? splitState.splitRefusals : 0,
-    splitOfferedAt: splitState.splitMode === 'split' && Number.isSafeInteger(splitState.splitOfferedAt) ? splitState.splitOfferedAt : null,
+    // Neon L3: the offer stands while shown, with or without the hint.
+    splitOfferedAt: Number.isSafeInteger(splitState.splitOfferedAt) ? splitState.splitOfferedAt : null,
+    splitPageId: normalizeStoredFigmaScopeId(splitState.splitPageId),
     splitCursor: cursor,
     restartCount: cursor ? cursor.restarts : 0,
   };
@@ -14083,8 +14088,9 @@ function createFigmaLaneReadFile(owner, options = {}) {
           delete extractResult.documentSummary;
         }
         // PR-6: a split read's progress (and hint) is kept in memory for the
-        // next read of this file; a poll also stores it with its row.
-        if (extractResult && extractResult.splitState) {
+        // next read of this file; a poll also stores it with its row.  Not
+        // from a read that was stopped (Neon L1, as #374 Fable L3).
+        if (extractResult && extractResult.splitState && !(signal && signal.aborted)) {
           rememberFigmaSplitState(owner.projectId, identity, fence, extractResult.splitState, startedSeq);
         }
         return outcome;
@@ -14177,8 +14183,8 @@ function normalizeFigmaSplitStateForMemory(splitState) {
     hint: splitState.splitMode === 'split' ? 'split' : null,
     hintSetAt: Number.isSafeInteger(splitState.splitModeSetAt) && splitState.splitModeSetAt >= 0 ? splitState.splitModeSetAt : null,
     refusals: Number.isSafeInteger(splitState.splitRefusals) && splitState.splitRefusals >= 0 ? Math.min(splitState.splitRefusals, 10) : 0,
-    offeredAt: splitState.splitMode === 'split' && Number.isSafeInteger(splitState.splitOfferedAt) && splitState.splitOfferedAt >= 0
-      ? splitState.splitOfferedAt : null,
+    offeredAt: Number.isSafeInteger(splitState.splitOfferedAt) && splitState.splitOfferedAt >= 0 ? splitState.splitOfferedAt : null,
+    pageId: normalizeStoredFigmaScopeId(splitState.splitPageId),
     cursor: FigmaParser.normalizeSplitCursor(splitState.cursor, { withNames: true }),
   };
 }
@@ -16322,14 +16328,22 @@ function getFigmaSplitPolicy(fileKey, trigger) {
   return { mode: seat === 'low' ? 'capped-seat' : 'unknown', plan: null, trigger };
 }
 
-// Asked before every request of a split pass: null to send, { stop } to
-// send nothing, or { waitUntil } for a Tier 1 token not there yet.  Until
-// PR-7 lands: the project's active Retry-After only.  PR-7 wiring: stop on
-// getFigmaPlanCooldownUntil(fileKey); an automatic pass yields to
-// figmaUserInitiatedReads; then one Tier 1 token from
-// figmaRequestScheduler.reserve(projectId, [1], plan, { headroom: { 1: reserve } }),
-// else { waitUntil: figmaRequestScheduler.nextRefillAt(1, 1 + reserve, plan) }.
-function createFigmaSplitGate(projectId) {
+// Asked before every Tier 1 request of a read with split input, for one
+// file: null to send, { stop } to send nothing, or { waitUntil } for a Tier 1
+// token not there yet.  `ask.inPass` is false before a pass (and for /meta):
+// only a stop applies then, since the read's admission took its token.
+// Until PR-7 lands: the project's active Retry-After only.  PR-7 wiring
+// (Neon M5):
+// - stop on getFigmaPlanCooldownUntil(fileKey);
+// - in a pass, an automatic one yields to figmaUserInitiatedReads;
+// - in a pass, send when figmaRequestScheduler.available(1, plan) >= 1 + reserve,
+//   else { waitUntil: figmaRequestScheduler.nextRefillAt(1, 1 + reserve, plan) }.
+//   Never reserve(): the request observer charges each request sent, so a
+//   reservation would charge it twice.
+// - PR-7's isFigmaPollResultActive should count split-incomplete and
+//   split-restart (open files) as activity, so a resuming timer does not
+//   back off.
+function createFigmaSplitGate(projectId, fileKey = null) {
   return () => {
     const now = Date.now();
     const retryAt = getFigmaRateLimitRetryAt(projectId);
@@ -16344,7 +16358,6 @@ function createFigmaSplitGate(projectId) {
 // offer, the cursor (memory first, else the row), the policy for this
 // trigger and the request gate.
 function withFigmaKnownPages(projectId, scanTrackedFiles, trigger = 'timer') {
-  const gate = createFigmaSplitGate(projectId);
   return (Array.isArray(scanTrackedFiles) ? scanTrackedFiles : []).map((entry) => {
     if (!entry) return entry;
     const primaryKey = typeof entry.primaryKey === 'string' && entry.primaryKey ? entry.primaryKey : entry.key;
@@ -16352,13 +16365,16 @@ function withFigmaKnownPages(projectId, scanTrackedFiles, trigger = 'timer') {
     const row = primaryKey ? readFigmaScanStateRow(projectId, primaryKey, scopeKey) : null;
     const remembered = primaryKey ? getRememberedFigmaSplitState(projectId, primaryKey, scopeKey) : null;
     const policy = getFigmaSplitPolicy(entry.key, trigger);
+    // Neon M5: one gate per file (PR-7's cooldown is per file's plan).
+    const gate = createFigmaSplitGate(projectId, entry.key);
     const split = remembered
       ? { ...remembered, policy, gate }
       : {
         hint: row && row.splitMode === 'split' ? 'split' : null,
         hintSetAt: row ? row.splitModeSetAt : null,
         refusals: row ? row.splitRefusals : 0,
-        offeredAt: row && row.splitMode === 'split' ? row.splitOfferedAt : null,
+        offeredAt: row ? row.splitOfferedAt : null,
+        pageId: row ? row.splitPageId : null,
         cursor: row ? row.splitCursor : null,
         policy,
         gate,
