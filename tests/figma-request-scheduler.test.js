@@ -1956,6 +1956,8 @@ function schedulerCases() {
           await atLaterTime(20 * MINUTE, () => metadataTestHooks.runFigmaPollWithTrigger(projectId, token, 'timer'));
           assert.deepEqual(fileRequestsFor(requests, key), [`/v1/files/${key}/meta`], `${status}: one version check, no read`);
           assert.notEqual(storedRowOf(projectId).warning, REFUSED_VERSION_NOTE, `${status}: the note is cleared`);
+          // Fix round 7: the refusal itself ends with that version check.
+          assert.equal(storedRowOf(projectId).versionCheckRefused, undefined, `${status}: the refusal is cleared`);
           const entry = await workspaceEntryOf(projectId);
           assert.equal(entry.figmaScanStatus, 'ready', `${status}: the stored result shows again`);
           assert.equal(Object.prototype.hasOwnProperty.call(entry, 'figmaScanNote'), false);
