@@ -1162,6 +1162,37 @@ test('fix 1, lows: no pages is INCOMPLETE; a stalled part is not halved; the cur
   assert.doesNotMatch(offer.scope.warning, /in this session/);
 });
 
+// PR-6 fix round 2 (pr6/FIX-ROUND-2.md): exact-head CI on 0fd0b96 sent a
+// link page's refused read twice (PR-3b-3's whole-document fallback after a
+// bare 400).  The first refusal of a whole read is one request, then a stop.
+test('fix 2: the first refusal of a whole read sends exactly one Tier 1 request and stops, for unknown, Starter and View/Collab, size 400 or bare 400', async () => {
+  const bare = () => jsonResponse({ status: 400, err: 'Bad request' }, 400);
+  for (const [kind, answer] of [['size 400', tooLarge], ['bare 400', bare]]) {
+    for (const [label, entry, whole] of [
+      ['a link page', PAGE_TWO, pageRead('1:2')],
+      ['Entire File', ENTIRE, '/files/K'],
+    ]) {
+      for (const [mode, trigger, reason] of [
+        ['unknown', 'timer', 'split-offer'],
+        ['unknown', 'pre-package', 'split-offer'],
+        ['unknown', 'manual', 'split-offer'],
+        ['capped', 'manual', 'split-capped'],
+        ['capped-seat', 'manual', 'split-capped-seat'],
+      ]) {
+        const { parser, requests } = loadParserWithFetch(figmaFor(bigFixture(), {}, {
+          [whole]: (endpoint) => (endpoint === whole ? answer() : null),
+        }));
+        const result = await extract(parser, entry, { policy: { mode, trigger } });
+        const name = `${kind}, ${label}, ${mode} ${trigger}`;
+        assert.deepEqual(endpoints(requests), [whole], `${name}: one whole read, never a second`);
+        assert.equal(result.splitState.tier1Requests, 1, name);
+        assert.equal(result.scope.fileFetchStatus, 'failed', name);
+        assert.equal(result.scope.fileFetchFailureReason, reason, name);
+      }
+    }
+  }
+});
+
 // ---------- #374 findings ----------
 
 const SMALL = {

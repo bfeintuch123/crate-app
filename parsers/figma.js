@@ -2839,7 +2839,9 @@ class FigmaParser extends BaseParser {
     );
     // PR-6: a page Figma refuses to send whole is read in parts (frames).
     // `confirmNodeId` asks the parts whether they hold the node.
-    const readPageOrSplit = async (pageId, extra = {}) => {
+    // `nodeFallback`: the caller finds the node again when Figma rejects this
+    // page (a stored page with a node, #374 Neon L4).
+    const readPageOrSplit = async (pageId, extra = {}, { nodeFallback = false } = {}) => {
       if (!split) return readPage(pageId, extra);
       const target = {
         scopeMode: 'current-page',
@@ -2858,10 +2860,12 @@ class FigmaParser extends BaseParser {
         return summary;
       } catch (error) {
         if (!isFigmaSplitTrigger(error, options && options.signal)) throw error;
-        // Neon M4: a bare 400 on a page read is a rejected page: the stored
-        // page's node is found again (#374 Neon L4), and a link page falls
-        // back as PR-3b-3 does.  It is not a size answer for a page.
-        if (error._crateFigmaApiFailureReason === 'status-400') throw error;
+        // Neon M4: a bare 400 on a STORED page is a rejected page: its node is
+        // found again (#374 Neon L4), a read of something else.  Fix round 2:
+        // on any other page it is a refusal like any 400.  PR-3b-3's
+        // whole-document fallback would send the refused page again inside
+        // the whole file, a second Tier 1 request in the same scan.
+        if (nodeFallback && error._crateFigmaApiFailureReason === 'status-400') throw error;
         split.noteWholeRead(error);
         if (!split.passAfterRefusal(error)) {
           if (!isFigmaSplitStall(error)) split.notePage(pageId);
@@ -2894,7 +2898,8 @@ class FigmaParser extends BaseParser {
         const confirmNode = !requestedPageId && !!requestedNodeId;
         let summary = null;
         try {
-          summary = await readPageOrSplit(knownPageId, confirmNode ? { requestedNodeId, confirmNode: true } : {});
+          summary = await readPageOrSplit(knownPageId, confirmNode ? { requestedNodeId, confirmNode: true } : {},
+            { nodeFallback: !fromLink && !!requestedNodeId });
         } catch (error) {
           // #374 Neon L4: a STORED page Figma rejects (404, or a bare 400)
           // means the node is found again, not a whole-document read.
