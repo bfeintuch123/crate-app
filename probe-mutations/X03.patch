@@ -1,0 +1,13 @@
+diff --git a/parsers/figma.js b/parsers/figma.js
+index e7fc5fa..8733470 100644
+--- a/parsers/figma.js
++++ b/parsers/figma.js
+@@ -2952,7 +2952,7 @@ class FigmaParser extends BaseParser {
+       if (!pageSummary) {
+         // Fix round 1 (Fable F1 / Neon B1): a file that must hold sends no
+         // node read either.  The read itself passes the meter and the gate.
+-        if (split && split.planForNode() === 'hold') {
++        if (false) {
+           throw split.holdError({ scopeMode: 'current-page', pageId: null });
+         }
+         let nodeSummary = null;

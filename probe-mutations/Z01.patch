@@ -1,0 +1,13 @@
+diff --git a/parsers/figma.js b/parsers/figma.js
+index e7fc5fa..5a6f4c0 100644
+--- a/parsers/figma.js
++++ b/parsers/figma.js
+@@ -2927,7 +2927,7 @@ class FigmaParser extends BaseParser {
+         let summary = null;
+         try {
+           summary = await readPageOrSplit(knownPageId, confirmNode ? { requestedNodeId, confirmNode: true } : {},
+-            { nodeFallback: !fromLink && !!requestedNodeId && !nodeIsPage });
++            { nodeFallback: !fromLink && !!requestedNodeId });
+         } catch (error) {
+           // #374 Neon L4: a STORED page Figma rejects (404, or a bare 400)
+           // means the node is found again, not a whole-document read.

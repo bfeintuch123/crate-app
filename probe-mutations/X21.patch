@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index 7f0ee4f..225acb4 100644
+--- a/main.js
++++ b/main.js
+@@ -3526,7 +3526,7 @@ function normalizeFigmaScanStateRow(row) {
+     splitOfferedAt: safeInt(row.splitOfferedAt),
+     // Fix round 1 (Fable F1 / Neon B1): the page a Current Page split state
+     // is about, kept when a failed read clears the page lock.
+-    splitPageId: normalizeStoredFigmaScopeId(row.splitPageId),
++    splitPageId: null,
+     splitCursor: FigmaParser.splitCursorForStorage(row.splitCursor),
+     manifest: normalizeFigmaScanManifest(row.manifest),
+     updatedAt: safeInt(row.updatedAt) || 0,

@@ -1,0 +1,13 @@
+diff --git a/parsers/figma.js b/parsers/figma.js
+index e7fc5fa..96ec362 100644
+--- a/parsers/figma.js
++++ b/parsers/figma.js
+@@ -3350,7 +3350,7 @@ class FigmaParser extends BaseParser {
+     split.save(cursor);
+     // Neon M3: the re-check gets its own short budget, as every follow-up
+     // request does; a long (or paced) pass has spent the read's 120 s.
+-    const live = await this._rereadFigmaChangeToken(fileKey, token, cursor.token.source, createFigmaFollowUpBudget(apiBudget), signal, split);
++    const live = await this._rereadFigmaChangeToken(fileKey, token, cursor.token.source, apiBudget, signal, split);
+     if (!figmaChangeTokensEqual(live, cursor.token)) throw restart(live);
+     split.save(null);
+     return this._splitPassSummary(cursor, target, null);

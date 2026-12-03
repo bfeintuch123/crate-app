@@ -1,0 +1,12 @@
+diff --git a/parsers/figma.js b/parsers/figma.js
+index e7fc5fa..b2ce235 100644
+--- a/parsers/figma.js
++++ b/parsers/figma.js
+@@ -393,7 +393,6 @@ function createFigmaSplitContext(input, { changeToken = null, now = Date.now() }
+     // The answer of a whole read that does not go on to a pass: a stall keeps
+     // today's "did not finish in time" answer; a refusal holds.
+     refusalError(target, error) {
+-      if (isFigmaSplitStall(error)) return error;
+       return context.holdError(target);
+     },
+     // The INCOMPLETE answer of a read that sends nothing more: a capped file

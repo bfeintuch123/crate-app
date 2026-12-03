@@ -1,0 +1,12 @@
+diff --git a/parsers/figma.js b/parsers/figma.js
+--- a/parsers/figma.js
++++ b/parsers/figma.js
+@@ -2910,7 +2910,7 @@ class FigmaParser extends BaseParser {
+     // with no second read of that page in this scan.
+     const settleStoredPage = () => {
+       if (split && isFigmaSplitTrigger(rejectedStoredPage, options && options.signal)) {
+-        return afterPageRefusal(knownPageId, { requestedNodeId, confirmNode: true }, rejectedStoredPage);
++        return afterPageRefusal(knownPageId, { requestedNodeId, confirmNode: false }, rejectedStoredPage);
+       }
+       throw rejectedStoredPage;
+     };

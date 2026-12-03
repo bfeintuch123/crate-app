@@ -1,0 +1,13 @@
+diff --git a/parsers/figma.js b/parsers/figma.js
+index e7fc5fa..affdc20 100644
+--- a/parsers/figma.js
++++ b/parsers/figma.js
+@@ -2968,7 +2968,7 @@ class FigmaParser extends BaseParser {
+           // Fix round 3: a node read that cannot tell where the node is after
+           // the stored page's bare 400 leaves that 400 as the refusal; the
+           // whole-document fallback would send the refused page again.
+-          if (!rejectedStoredPage || !isFigmaSplitTrigger(error, options && options.signal)) throw error;
++          throw error;
+         }
+         if (nodeSummary && (nodeSummary.scope.lockStatus !== 'locked' || nodeSummary.requestedNodeIsPage)) {
+           // Not found (today's reason), or the node is the page itself.

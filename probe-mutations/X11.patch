@@ -1,0 +1,13 @@
+diff --git a/parsers/figma.js b/parsers/figma.js
+index e7fc5fa..8c8611c 100644
+--- a/parsers/figma.js
++++ b/parsers/figma.js
+@@ -512,7 +512,7 @@ function createFigmaSplitContext(input, { changeToken = null, now = Date.now() }
+       let restarts = 0;
+       // Neon M1 / Fable L1: a cursor a restart left (no parts yet) still
+       // carries its restarts, so the bound holds while edits continue.
+-      if (open && sameScope && (previous.acc.parts > 0 || previous.restarts > 0)) {
++      if (open && sameScope && previous.acc.parts > 0) {
+         if (previous.restarts >= FIGMA_SPLIT_MAX_RESTARTS) {
+           state.cursor = null;
+           return null;

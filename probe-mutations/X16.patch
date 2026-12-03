@@ -1,0 +1,12 @@
+diff --git a/parsers/figma.js b/parsers/figma.js
+index e7fc5fa..b66237e 100644
+--- a/parsers/figma.js
++++ b/parsers/figma.js
+@@ -3304,7 +3304,6 @@ class FigmaParser extends BaseParser {
+       if (item.t === 'list-pages') {
+         const pageIds = (Array.isArray(summary.pages) ? summary.pages : []).map(page => page && page.id).filter(id => typeof id === 'string');
+         // Fable L2: a Figma file always has a page; none is no answer.
+-        if (pageIds.length === 0) throw figmaSplitError('incomplete', 'Figma listed no pages for this file.');
+         const batches = startAtHalves(figmaLookupBatches(pageIds, pagesFixed).map(ids => ({ t: 'pages', ids, d: 0 })));
+         cursor.queue.splice(0, 1, ...batches);
+       } else if (item.t === 'pages' || item.t === 'nodes') {

@@ -1,0 +1,14 @@
+diff --git a/parsers/figma.js b/parsers/figma.js
+index e7fc5fa..1e0cc0c 100644
+--- a/parsers/figma.js
++++ b/parsers/figma.js
+@@ -442,8 +442,7 @@ function createFigmaSplitContext(input, { changeToken = null, now = Date.now() }
+       try {
+         answer = gate({ inPass: false, automatic: policy.automatic, reserve: 0, plan: policy.plan });
+       } catch (_) {
+-        // Fable R2-4: a gate that cannot answer holds, as inside a pass.
+-        throw context.capError();
++        return;
+       }
+       if (answer && answer.stop) throw context.waitError(answer.retryAfterMs);
+     },

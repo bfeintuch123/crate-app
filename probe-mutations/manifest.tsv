@@ -1,0 +1,39 @@
+X01.patch	tests/figma-split.test.js	^fix 1, F2/B3
+X02.patch	tests/figma-split.test.js	^fix 1, F1/B1
+X03.patch	tests/figma-split.test.js	^fix 1, F1/B1
+X04.patch	tests/figma-split.test.js	^fix 1, F1/B1|^fix 3, shape
+X05.patch	tests/figma-split.test.js	^fix 1, F3
+X06.patch	tests/figma-split.test.js	^fix 1, F3
+X08.patch	tests/figma-split.test.js	^fix 1, Neon L3
+X09.patch	tests/figma-split.test.js	^fix 1, B2
+X10.patch	tests/figma-split.test.js	^fix 1, B2
+X11.patch	tests/figma-split.test.js	^fix 1, M1
+X12.patch	tests/figma-split.test.js	^fix 1, M2
+X13.patch	tests/figma-split.test.js	^fix 1, M2
+X14.patch	tests/figma-split.test.js	^fix 1, M3
+X15.patch	tests/figma-split.test.js	^fix 1, M4|^fix 3, shape \(b\)
+X16.patch	tests/figma-split.test.js	^fix 1, lows
+X17.patch	tests/figma-split.test.js	^fix 1, lows
+X18.patch	tests/figma-split.test.js	^fix 1, lows
+X19.patch	tests/figma-split.test.js	^fix 1, lows
+X20.patch	tests/figma-change-detection.test.js	^a read stores its split hint and cursor in the row
+X21.patch	tests/figma-change-detection.test.js	^a read stores its split hint and cursor in the row
+X22.patch	tests/figma-change-detection.test.js	^each scan gets its split state
+X23.patch	tests/figma-read-lane.test.js	^PR-6: a split read's progress is kept in memory
+X24.patch	tests/figma-read-lane.test.js	^PR-6 fix round 1 \(Neon L1\)
+X25.patch	tests/figma-change-detection.test.js	^each scan gets its split state
+Y01.patch	tests/figma-split.test.js	^fix 2|^fix 3, shape \(a\)
+Y02.patch	tests/figma-split.test.js	^fix 2|^fix 1, F3|^fix 3, shape
+Z01.patch	tests/figma-split.test.js	^fix 3, shape \(a\)
+Z02.patch	tests/figma-split.test.js	^fix 3, shape \(b\)
+Z03.patch	tests/figma-split.test.js	^fix 3, shape \(b\)
+Z04.patch	tests/figma-split.test.js	^fix 3, shape \(a\)
+Z05.patch	tests/figma-split.test.js	^fix 3 \(Fable R2-3
+Z06.patch	tests/figma-split.test.js	^fix 3 \(Fable R2-4\)
+Z07.patch	tests/figma-split.test.js	^fix 3 \(Fable R2-2, probe E\)
+neon-r3-M01-open-automatic-reserve.patch	tests/figma-split.test.js	^(?!Astra)
+neon-r3-M02-lookup-cap-counted.patch	tests/figma-split.test.js	^(?!Astra)
+neon-r3-M03-reprobe-renews-hint-timestamp.patch	tests/figma-split.test.js	^(?!Astra)
+neon-r3-M04-confirm-node-after-settle.patch	tests/figma-split.test.js	^(?!Astra)
+neon-r3-M05-pr4-unchanged-read-order.patch	tests/figma-read-lane.test.js	^(?!Astra)
+astra-r3-A01.patch	tests/figma-split.test.js	^Astra 403

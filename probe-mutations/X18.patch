@@ -1,0 +1,13 @@
+diff --git a/parsers/figma.js b/parsers/figma.js
+index e7fc5fa..5130ba4 100644
+--- a/parsers/figma.js
++++ b/parsers/figma.js
+@@ -267,7 +267,7 @@ function normalizeFigmaSplitCursor(value, { withNames = false } = {}) {
+   }
+   // Fable L5 / Neon L2: the same redaction as every other stored Figma text.
+   const pageName = typeof value.pageName === 'string' && value.pageName.trim()
+-    ? redactFigmaParserText(value.pageName.replace(/[\u0000-\u001f\u007f]/g, ' ')).trim().slice(0, 200) || null
++    ? value.pageName.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 200)
+     : null;
+   return {
+     v: 1,

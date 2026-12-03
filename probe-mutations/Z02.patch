@@ -1,0 +1,15 @@
+diff --git a/parsers/figma.js b/parsers/figma.js
+index e7fc5fa..ca1064e 100644
+--- a/parsers/figma.js
++++ b/parsers/figma.js
+@@ -2978,9 +2978,7 @@ class FigmaParser extends BaseParser {
+           // #374 Fable L2: the page read confirms the node is still there.
+           // Fix round 3: unless that page is the stored page Figma just
+           // answered; its answer stands (no identical request twice).
+-          pageSummary = rejectedStoredPage && resolvedPageId === knownPageId
+-            ? await settleStoredPage()
+-            : await readPageOrSplit(resolvedPageId, { requestedNodeId, confirmNode: true });
++          pageSummary = await readPageOrSplit(resolvedPageId, { requestedNodeId, confirmNode: true });
+           if (pageSummary.scope.lockStatus !== 'locked' || pageSummary.nodeOnPage !== true ||
+               pageSummary.scope.lockedPageId !== resolvedPageId) {
+             // The page went away, or the node moved, between the two reads.

@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index 7f0ee4f..3b1d819 100644
+--- a/main.js
++++ b/main.js
+@@ -14090,7 +14090,7 @@ function createFigmaLaneReadFile(owner, options = {}) {
+         // PR-6: a split read's progress (and hint) is kept in memory for the
+         // next read of this file; a poll also stores it with its row.  Not
+         // from a read that was stopped (Neon L1, as #374 Fable L3).
+-        if (extractResult && extractResult.splitState && !(signal && signal.aborted)) {
++        if (extractResult && extractResult.splitState) {
+           rememberFigmaSplitState(owner.projectId, identity, fence, extractResult.splitState, startedSeq);
+         }
+         return outcome;

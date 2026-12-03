@@ -1,0 +1,12 @@
+diff --git a/parsers/figma.js b/parsers/figma.js
+--- a/parsers/figma.js
++++ b/parsers/figma.js
+@@ -157,7 +157,7 @@ const FIGMA_SPLIT_CAPS = Object.freeze({
+   // A verified Dev/Full seat: automatic passes, the tokens they leave in
+   // PR-7's per-minute bucket for user reads, and user-started passes.
+   openAutomatic: Object.freeze({ pro: 6, org: 10, enterprise: 12 }),
+-  openReserve: Object.freeze({ pro: 2, org: 3, enterprise: 4 }),
++  openReserve: Object.freeze({ pro: 0, org: 3, enterprise: 4 }),
+   openUser: Object.freeze({ pro: 20, org: 30, enterprise: 40 }),
+ });
+ const FIGMA_SPLIT_USER_TRIGGERS = new Set(['manual', 'link-change', 'pre-package']);

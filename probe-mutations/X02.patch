@@ -1,0 +1,14 @@
+diff --git a/parsers/figma.js b/parsers/figma.js
+index e7fc5fa..578443c 100644
+--- a/parsers/figma.js
++++ b/parsers/figma.js
+@@ -2833,8 +2833,7 @@ class FigmaParser extends BaseParser {
+     // The page is still confirmed to hold the node, as any stored page is.
+     const knownPageId = requestedPageId ||
+       FigmaParser.normalizeNodeId(scopeEntry.knownPageId) ||
+-      FigmaParser.normalizeNodeId(scopeEntry.lockedPageId) ||
+-      (split ? FigmaParser.normalizeNodeId(split.knownPageId) : null);
++      FigmaParser.normalizeNodeId(scopeEntry.lockedPageId);
+     const readPage = (pageId, extra = {}) => this._streamFigmaSummary(
+       `/files/${fileKey}?ids=${encodeURIComponent(pageId)}`,
+       token,

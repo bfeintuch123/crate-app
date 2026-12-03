@@ -1,0 +1,13 @@
+diff --git a/parsers/figma.js b/parsers/figma.js
+--- a/parsers/figma.js
++++ b/parsers/figma.js
+@@ -497,8 +497,8 @@ function createFigmaSplitContext(input, { changeToken = null, now = Date.now() }
+       const reason = error._crateFigmaApiFailureReason;
+       if (reason !== 'response-too-large') state.refusals = Math.min(10, state.refusals + 1);
+       if (!open || reason === 'response-too-large' || state.refusals >= 2 || state.hint === 'split') {
++        if (state.hint !== 'split') state.hintSetAt = now;
+         state.hint = 'split';
+-        state.hintSetAt = now;
+       }
+     },
+     // The cursor for this target: the stored one, or a new pass.  For an

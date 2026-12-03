@@ -1,0 +1,13 @@
+diff --git a/parsers/figma.js b/parsers/figma.js
+index e7fc5fa..6575438 100644
+--- a/parsers/figma.js
++++ b/parsers/figma.js
+@@ -558,7 +558,7 @@ function createFigmaSplitContext(input, { changeToken = null, now = Date.now() }
+         splitModeSetAt: state.hint ? state.hintSetAt : null,
+         splitRefusals: state.refusals,
+         // Neon L3: the offer is kept while shown, with or without the hint.
+-        splitOfferedAt: state.offeredAt,
++        splitOfferedAt: state.hint ? state.offeredAt : null,
+         splitPageId: state.hint || state.offeredAt !== null || state.cursor ? context.knownPageId : null,
+         cursor: state.cursor,
+         restartCount: state.cursor ? state.cursor.restarts : 0,

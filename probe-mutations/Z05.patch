@@ -1,0 +1,12 @@
+diff --git a/parsers/figma.js b/parsers/figma.js
+index e7fc5fa..a1a9732 100644
+--- a/parsers/figma.js
++++ b/parsers/figma.js
+@@ -422,7 +422,6 @@ function createFigmaSplitContext(input, { changeToken = null, now = Date.now() }
+       if (reason === 'split-paused' || reason === 'split-incomplete') return context.capError();
+       // Fable R2-3 / Neon R2-L1: a stalled lookup on a file that is not open
+       // promises no automatic retry: the pass is paused, as for a stalled part.
+-      if (!open && (reason === 'timeout' || reason === 'figma-busy')) return context.capError();
+       if (reason === 'rate-limited') return context.waitError(failure.retryAfterMs);
+       return figmaSplitError(reason, 'Component lookups did not finish for a tracked Figma file.');
+     },

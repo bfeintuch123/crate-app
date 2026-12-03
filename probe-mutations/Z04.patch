@@ -1,0 +1,13 @@
+diff --git a/parsers/figma.js b/parsers/figma.js
+index e7fc5fa..791a9b0 100644
+--- a/parsers/figma.js
++++ b/parsers/figma.js
+@@ -2931,7 +2931,7 @@ class FigmaParser extends BaseParser {
+         } catch (error) {
+           // #374 Neon L4: a STORED page Figma rejects (404, or a bare 400)
+           // means the node is found again, not a whole-document read.
+-          if (fromLink || !requestedNodeId || nodeIsPage || !isFigmaScopedRequestRejected(error)) throw error;
++          if (fromLink || !requestedNodeId || !isFigmaScopedRequestRejected(error)) throw error;
+           // Kept: if the node is still on this page, this answer is the page's
+           // refusal (Fable R2-1 / Neon R2-B1b), not a reason to read it again.
+           rejectedStoredPage = error;

@@ -1,0 +1,14 @@
+diff --git a/parsers/figma.js b/parsers/figma.js
+index e7fc5fa..cc477f0 100644
+--- a/parsers/figma.js
++++ b/parsers/figma.js
+@@ -3264,8 +3264,7 @@ class FigmaParser extends BaseParser {
+           addAll(acc.defined, definedSet, lookedUp.lookupAnsweredIds);
+           addAll(acc.missing, missingSet, lookedUp.lookupPendingIds);
+           addAll(acc.remote, remoteSet, lookedUp.lookupRemoteIds);
+-          split.save(cursor);
+-          throw split.lookupError(lookedUp.lookupFailure);
++          return this._splitPassSummary(cursor, target, lookedUp.lookupFailure);
+         }
+         addAll(acc.refs, refSet, lookedUp.imageRefs);
+         addNames(acc.refNames, lookedUp.refNames);

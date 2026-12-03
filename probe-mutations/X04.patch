@@ -1,0 +1,12 @@
+diff --git a/parsers/figma.js b/parsers/figma.js
+index e7fc5fa..d2bb00f 100644
+--- a/parsers/figma.js
++++ b/parsers/figma.js
+@@ -2860,7 +2860,6 @@ class FigmaParser extends BaseParser {
+       const target = pageTarget(pageId, extra);
+       split.noteWholeRead(error);
+       if (!split.passAfterRefusal(error)) {
+-        if (!isFigmaSplitStall(error)) split.notePage(pageId);
+         throw split.refusalError(target, error);
+       }
+       split.notePage(pageId);

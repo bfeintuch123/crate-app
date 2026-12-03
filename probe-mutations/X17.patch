@@ -1,0 +1,12 @@
+diff --git a/parsers/figma.js b/parsers/figma.js
+index e7fc5fa..ade5794 100644
+--- a/parsers/figma.js
++++ b/parsers/figma.js
+@@ -3292,7 +3292,6 @@ class FigmaParser extends BaseParser {
+         if (!isFigmaSplitTrigger(error, signal)) throw error;
+         // Fable L3: a stall is not a size answer: the part is not halved, and
+         // the pass stops with its place kept.
+-        if (isFigmaSplitStall(error)) throw split.policy.mode === 'open' ? error : split.capError();
+         const parts = partsOf(item);
+         if (!parts) {
+           throw figmaSplitError('too-large', 'Figma refused to send one part of this file, even on its own.');

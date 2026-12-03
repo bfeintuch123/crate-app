@@ -1,0 +1,13 @@
+diff --git a/parsers/figma.js b/parsers/figma.js
+index e7fc5fa..a04d9b3 100644
+--- a/parsers/figma.js
++++ b/parsers/figma.js
+@@ -1039,7 +1039,7 @@ function figmaFileFetchFailureWarning(isCurrentPage, failureReason) {
+   if (Object.prototype.hasOwnProperty.call(FIGMA_SPLIT_COPY, failureReason)) {
+     const splitTail = failureReason === 'split-capped' || failureReason === 'split-capped-seat'
+       ? 'No Figma assets from this file are captured.'
+-      : 'Until then, no Figma assets from this file are captured.';
++      : 'No Figma assets will be captured for this file in this session.';
+     return `${FIGMA_SPLIT_COPY[failureReason]} ${splitTail}`;
+   }
+   if (failureReason === 'file-changed') {

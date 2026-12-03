@@ -1,0 +1,12 @@
+diff --git a/main.js b/main.js
+index 7f0ee4f..07f12bf 100644
+--- a/main.js
++++ b/main.js
+@@ -14184,7 +14184,6 @@ function normalizeFigmaSplitStateForMemory(splitState) {
+     hintSetAt: Number.isSafeInteger(splitState.splitModeSetAt) && splitState.splitModeSetAt >= 0 ? splitState.splitModeSetAt : null,
+     refusals: Number.isSafeInteger(splitState.splitRefusals) && splitState.splitRefusals >= 0 ? Math.min(splitState.splitRefusals, 10) : 0,
+     offeredAt: Number.isSafeInteger(splitState.splitOfferedAt) && splitState.splitOfferedAt >= 0 ? splitState.splitOfferedAt : null,
+-    pageId: normalizeStoredFigmaScopeId(splitState.splitPageId),
+     cursor: FigmaParser.normalizeSplitCursor(splitState.cursor, { withNames: true }),
+   };
+ }

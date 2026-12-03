@@ -1529,3 +1529,47 @@ test('#374 Neon L5: a lookup answered 400 with size words is a failure; a bare 4
   assert.equal(result.scope.assetFetchStatus, 'success');
   assert.deepEqual(refsInOrder(result).sort(), ['ref-card', 'ref-nested']);
 });
+
+for (const [policy, reason] of NON_OPEN) {
+  test(`Astra mixed refusal: ${policy.mode} ${policy.trigger}`, async () => {
+    const stored = { scopeMode: 'current-page', requestedNodeId: '3:11', knownPageId: '1:2' };
+    const page = pageRead('1:2');
+    const frame = pageRead('3:11');
+    const fixture = loadParserWithFetch(figmaFor(bigFixture(), {}, {
+      ...bareOn(page),
+      ...notFoundOn(frame),
+    }));
+    const result = await extract(fixture.parser, stored, { policy });
+    assert.deepEqual(endpoints(fixture.requests), [page, frame]);
+    assert.equal(result.scope.fileFetchFailureReason, reason);
+    assert.equal(result.splitState.splitPageId, '1:2');
+    assert.equal(result.splitState.splitMode, 'split');
+  });
+}
+
+test('Astra 403 during frame disambiguation preserves the access failure', async () => {
+  const page = pageRead('1:2');
+  const frame = pageRead('3:11');
+  const fixture = loadParserWithFetch(figmaFor(bigFixture(), {}, {
+    ...bareOn(page),
+    [frame]: () => jsonResponse({}, 403),
+  }));
+  const result = await extract(fixture.parser, {
+    scopeMode: 'current-page', requestedNodeId: '3:11', knownPageId: '1:2',
+  }, { policy: unknownOn('manual') });
+  assert.deepEqual(endpoints(fixture.requests), [page, frame]);
+  assert.equal(result.scope.fileFetchFailureReason, 'access-denied');
+  assert.equal(result.splitState.splitMode, null);
+});
+
+test('Astra hold preserves the newer package-resolved split page over an older row lock', async () => {
+  const fixture = loadParserWithFetch(figmaFor(bigFixture()));
+  const result = await extract(fixture.parser, {
+    scopeMode: 'current-page', requestedNodeId: '3:11', knownPageId: '1:1',
+  }, {
+    split: { pageId: '1:2', hint: 'split', hintSetAt: Date.now(), offeredAt: Date.now() },
+    policy: unknownOn('pre-package'),
+  });
+  assert.deepEqual(endpoints(fixture.requests), []);
+  assert.equal(result.splitState.splitPageId, '1:2');
+});

@@ -1,0 +1,13 @@
+diff --git a/parsers/figma.js b/parsers/figma.js
+index e7fc5fa..01f775e 100644
+--- a/parsers/figma.js
++++ b/parsers/figma.js
+@@ -2885,7 +2885,7 @@ class FigmaParser extends BaseParser {
+         // on any other page it is a refusal like any 400.  PR-3b-3's
+         // whole-document fallback would send the refused page again inside
+         // the whole file, a second Tier 1 request in the same scan.
+-        if (nodeFallback && error._crateFigmaApiFailureReason === 'status-400') throw error;
++        if (error._crateFigmaApiFailureReason === 'status-400') throw error;
+         return afterPageRefusal(pageId, extra, error);
+       }
+     };

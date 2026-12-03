@@ -1,0 +1,13 @@
+diff --git a/parsers/figma.js b/parsers/figma.js
+index e7fc5fa..bd29ffa 100644
+--- a/parsers/figma.js
++++ b/parsers/figma.js
+@@ -365,7 +365,7 @@ function createFigmaSplitContext(input, { changeToken = null, now = Date.now() }
+     // Before a node read (a Current Page link with no known page): a file
+     // that must hold sends nothing, as its page read would not.
+     planForNode() {
+-      if (open || consent) return 'read';
++      if (open) return 'read';
+       return state.hint === 'split' && context.useHint ? 'hold' : 'read';
+     },
+     // Whether this target resumes a cursor of this version and scope.

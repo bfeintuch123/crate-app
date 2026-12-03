@@ -1,0 +1,13 @@
+diff --git a/parsers/figma.js b/parsers/figma.js
+index e7fc5fa..077738d 100644
+--- a/parsers/figma.js
++++ b/parsers/figma.js
+@@ -496,7 +496,7 @@ function createFigmaSplitContext(input, { changeToken = null, now = Date.now() }
+       if (isFigmaSplitStall(error)) return;
+       const reason = error._crateFigmaApiFailureReason;
+       if (reason !== 'response-too-large') state.refusals = Math.min(10, state.refusals + 1);
+-      if (!open || reason === 'response-too-large' || state.refusals >= 2 || state.hint === 'split') {
++      if (reason === 'response-too-large' || state.refusals >= 2 || state.hint === 'split' || (!open && reason === 'too-large')) {
+         state.hint = 'split';
+         state.hintSetAt = now;
+       }

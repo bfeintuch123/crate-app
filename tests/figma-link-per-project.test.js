@@ -7235,3 +7235,76 @@ for (const withPackageScan of [false, true]) {
     }, { lockStatus: 'locked', lockedPageId: '1:1', status: 'ready' });
   });
 }
+
+test('Astra capped Scan Now spends zero Tier 1 when metadata requires depth one', async () => {
+  const project = await createConnectedFigmaProject('Capped depth metadata');
+  useRealFigmaAutoTrackScan = true;
+  const requests = [];
+  const base = splitPageFigmaFetch(requests);
+  fetchHandler = async (rawUrl, options) => {
+    const url = new URL(rawUrl);
+    if (url.search === '?depth=1' && url.pathname === '/v1/files/FIG22') {
+      requests.push(url.pathname + url.search);
+      return figmaApiResponse(200, { name: 'Fixture', version: '7', lastModified: '2026-12-01T10:00:00Z' });
+    }
+    return base(rawUrl, options);
+  };
+  try {
+    fakeStoreInstance.set('figmaRequestState', { rateLimitType: 'low', noMetaAt: null, noMetaCheckedAt: null });
+    await callIpc('figma:scan-project', project.id);
+    const first = (await projectById(project.id)).figmaSession.trackedFiles[0];
+    assert.equal(first.fileFetchFailureReason, 'split-capped-seat');
+    fakeStoreInstance.set('figmaRequestState', { rateLimitType: 'low', noMetaAt: Date.now(), noMetaCheckedAt: Date.now() });
+    requests.length = 0;
+    await callIpc('figma:scan-project', project.id);
+    assert.deepEqual(tier1Requests(requests), []);
+  } finally {
+    fakeStoreInstance.delete('figmaRequestState');
+  }
+});
+
+test('Astra older unchanged poll cannot restore the lock after a newer package offer', async () => {
+  const project = await createConnectedFigmaProject('Held version response');
+  const poller = await waitForFigmaPollTimer();
+  useRealFigmaAutoTrackScan = true;
+  const requests = [];
+  const state = { version: '7', images: ['img-a'] };
+  const base = lowSeatFigmaFetch(requests, state);
+  fetchHandler = base;
+  await callIpc('figma:scan-project', project.id);
+  const getTracked = async () => (await projectById(project.id)).figmaSession.trackedFiles[0];
+  assert.equal((await getTracked()).lockedPageId, '1:1');
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  let timerMetadataStarted = false;
+  fetchHandler = async (rawUrl, options) => {
+    const url = new URL(rawUrl);
+    if (url.pathname.endsWith('/meta') && !timerMetadataStarted) {
+      timerMetadataStarted = true;
+      // Snapshot v7 before the edit. Deliver it after the package scan writes v8's offer.
+      const response = await base(rawUrl, options);
+      await gate;
+      return response;
+    }
+    if (figmaTestEndpoint(url) === '/v1/files/FIG22') return figmaApiResponse(400, { err: 'Bad request' });
+    return base(rawUrl, options);
+  };
+  try {
+    poller.fn(...poller.args);
+    await waitForCondition(() => timerMetadataStarted, 'timer metadata started', 3000);
+    state.version = '8';
+    const result = await callIpc('projects:pre-package-scan', project.id);
+    assert.equal(typeof result.error, 'string');
+    const offered = await getTracked();
+    assert.equal(offered.fileFetchFailureReason, 'split-offer');
+    assert.equal(offered.lockedPageId, null);
+    rendererMessages.length = 0;
+    release();
+    await waitForRendererMessage('figma:scan-complete', m => m.data && m.data.projectId === project.id);
+    const after = await getTracked();
+    assert.equal(after.lockedPageId, null);
+    assert.equal(after.fileFetchFailureReason, 'split-offer');
+  } finally {
+    release();
+  }
+});

@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index 7f0ee4f..c7b3a86 100644
+--- a/main.js
++++ b/main.js
+@@ -3871,7 +3871,7 @@ function figmaSplitRowFields(splitState) {
+     splitModeSetAt: splitState.splitMode === 'split' && Number.isSafeInteger(splitState.splitModeSetAt) ? splitState.splitModeSetAt : null,
+     splitRefusals: Number.isSafeInteger(splitState.splitRefusals) ? splitState.splitRefusals : 0,
+     // Neon L3: the offer stands while shown, with or without the hint.
+-    splitOfferedAt: Number.isSafeInteger(splitState.splitOfferedAt) ? splitState.splitOfferedAt : null,
++    splitOfferedAt: splitState.splitMode === 'split' && Number.isSafeInteger(splitState.splitOfferedAt) ? splitState.splitOfferedAt : null,
+     splitPageId: normalizeStoredFigmaScopeId(splitState.splitPageId),
+     splitCursor: cursor,
+     restartCount: cursor ? cursor.restarts : 0,

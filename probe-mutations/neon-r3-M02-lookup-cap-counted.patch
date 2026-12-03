@@ -1,0 +1,12 @@
+diff --git a/parsers/figma.js b/parsers/figma.js
+--- a/parsers/figma.js
++++ b/parsers/figma.js
+@@ -3041,7 +3041,7 @@ class FigmaParser extends BaseParser {
+     // #374 Fable M1: an id Figma rejects is absent only while other /nodes
+     // requests of this read succeed.
+     const answers = { succeeded: options && options.nodesAnswered === true, rejected: 0 };
+-    const lookupOptions = { ...options, lookupAnswers: answers };
++    const lookupOptions = { ...options, split: null, lookupAnswers: answers };
+     // Fix round 1 (Neon B2): the ids whose batches were answered, so a split
+     // pass keeps that progress when the lookups stop part way.
+     const answered = new Set();

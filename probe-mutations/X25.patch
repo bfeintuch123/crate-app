@@ -1,0 +1,21 @@
+diff --git a/main.js b/main.js
+index 7f0ee4f..0077fd9 100644
+--- a/main.js
++++ b/main.js
+@@ -16358,6 +16358,7 @@ function createFigmaSplitGate(projectId, fileKey = null) {
+ // offer, the cursor (memory first, else the row), the policy for this
+ // trigger and the request gate.
+ function withFigmaKnownPages(projectId, scanTrackedFiles, trigger = 'timer') {
++  const sharedGate = createFigmaSplitGate(projectId);
+   return (Array.isArray(scanTrackedFiles) ? scanTrackedFiles : []).map((entry) => {
+     if (!entry) return entry;
+     const primaryKey = typeof entry.primaryKey === 'string' && entry.primaryKey ? entry.primaryKey : entry.key;
+@@ -16366,7 +16367,7 @@ function withFigmaKnownPages(projectId, scanTrackedFiles, trigger = 'timer') {
+     const remembered = primaryKey ? getRememberedFigmaSplitState(projectId, primaryKey, scopeKey) : null;
+     const policy = getFigmaSplitPolicy(entry.key, trigger);
+     // Neon M5: one gate per file (PR-7's cooldown is per file's plan).
+-    const gate = createFigmaSplitGate(projectId, entry.key);
++    const gate = sharedGate;
+     const split = remembered
+       ? { ...remembered, policy, gate }
+       : {

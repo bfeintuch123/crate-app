@@ -1,0 +1,14 @@
+diff --git a/parsers/figma.js b/parsers/figma.js
+index e7fc5fa..5c585f0 100644
+--- a/parsers/figma.js
++++ b/parsers/figma.js
+@@ -3029,8 +3029,7 @@ class FigmaParser extends BaseParser {
+         // A refused or fused full read falls back to batched lookups.  So
+         // does a 404 or a bare 400 (#374 Fable L5: one request, not two).
+         if (!isFigmaRefusal(error) && !isFigmaScopedRequestRejected(error) && !isFigmaSplitTrigger(error, options && options.signal)) throw error;
+-        // Fable F2 / Neon B3: the page itself was sent whole, so this refusal
+-        // of the WHOLE FILE never sets the page's split hint.
++        if (split && isFigmaSplitTrigger(error, options && options.signal)) split.noteWholeRead(error);
+       }
+     }
+     const imageRefs = Array.isArray(pageSummary.imageRefs) ? pageSummary.imageRefs.slice() : [];
