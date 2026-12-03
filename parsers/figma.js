@@ -1888,7 +1888,9 @@ class FigmaParser extends BaseParser {
             const meta = await this._fetchAPI(`/files/${fileKey}/meta`, token, apiBudget, { signal });
             const file = meta && typeof meta.file === 'object' && meta.file ? meta.file : {};
             changeToken = normalizeFigmaChangeToken({ source: 'meta', version: file.version, touchedAt: file.last_touched_at });
-            return { valid: true, scope: entireFileLinkScope(), changeToken, metaUnavailable: false };
+            // PR-7 structural round: /meta answered (the only check, besides a
+            // read, that ends a stored version refusal).
+            return { valid: true, scope: entireFileLinkScope(), changeToken, metaUnavailable: false, metaAnswered: true };
           } catch (metaError) {
             const metaReason = classifyFigmaParserFailure(metaError);
             // 401 and 429 never fall back: the token is bad or Figma is pacing us.

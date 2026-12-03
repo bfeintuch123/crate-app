@@ -3349,9 +3349,13 @@ function hasFigmaVersionRefusal(trackedFile) {
 // Keeps a refusal on a rebuilt or restored tracked-file entry.  The entry
 // shows the note unless it has a warning of its own (a wait, a scope
 // problem), which stays on top until it ends (fix round 7).
-function keepFigmaVersionRefusal(entry, scopeMode) {
+function keepFigmaVersionRefusal(entry, scopeMode, { waitActive = true } = {}) {
   if (!entry) return entry;
-  if (entry.warning) entry.versionCheckRefused = true;
+  // Structural round (Astra r8 A3): a wait that has ended is not a warning
+  // of the file's own; the note shows again, read from the field.
+  const endedWait = !waitActive && (entry.statusReason === 'figma-current-page-rate-limited' ||
+    normalizeFigmaFailureCategory(entry.failureCategory) === 'rate-limited');
+  if (entry.warning && !endedWait) entry.versionCheckRefused = true;
   else Object.assign(entry, figmaVersionNoteFields(scopeMode));
   return entry;
 }
@@ -3454,7 +3458,13 @@ function startFigmaConnectPreflights() {
       if (!preflight.success) {
         if (preflight.error === 'figma_check_cancelled') return;
         // A 429 is not a broken connection: the project never stops polling.
+        // The files this check answered before the wait keep their results
+        // (structural round, Astra r8 A2, Sol S4); the wait shows on top.
         if (preflight.error === 'figma_rate_limited') {
+          if (Array.isArray(preflight.verifiedPreflights) && preflight.verifiedPreflights.length > 0 &&
+              clearProjectFigmaConnectionUnavailable(projectId, preflight.verifiedPreflights)) {
+            sendToRenderer('project:updated', { projectId });
+          }
           holdForRateLimit(projectId, getFigmaRateLimitRetryAt(projectId, latest));
           return;
         }
@@ -4278,7 +4288,7 @@ function releaseFigmaLinkValidation(validationKey, entry) {
 
 // Options: `signal` (the caller's own cancellation; a cancelled caller gets
 // figma_check_cancelled and never writes anything).
-async function preflightTrackedFigmaLocator(locator, scopeMode, { signal = null, connectCheck = false } = {}) {
+async function preflightTrackedFigmaLocator(locator, scopeMode, { signal = null, connectCheck = false, refused = false, tier1Allowance = null } = {}) {
   if (!locator) return { success: false, error: 'invalid_figma_url' };
   const effectiveScopeMode = VALID_FIGMA_SCOPE_MODES.has(scopeMode)
     ? scopeMode
@@ -4313,7 +4323,13 @@ async function preflightTrackedFigmaLocator(locator, scopeMode, { signal = null,
     // token without /meta is not asked at all: the connect's own /me just
     // verified it, and the file shows its stored or "not scanned" state.
     let checkScopeMode = effectiveScopeMode;
-    if (connectCheck && getFigmaTier1Mode(candidate.key) !== 'open') {
+    // PR-7 structural round: whether this connect check may spend tier 1 is
+    // decided by the same per-file rule as the polls, including the file's
+    // stored version refusal (Astra r8 A1, Sol S1) and the user reserve.
+    const tier1Admitted = !connectCheck || decideFigmaTier1Admission({
+      fileKey: candidate.key, trigger: 'connect', refused, allowance: tier1Allowance,
+    }).tier1;
+    if (connectCheck && !tier1Admitted) {
       const unverifiedPage = effectiveScopeMode === FIGMA_SCOPE_CURRENT_PAGE
         ? { scopeMode: FIGMA_SCOPE_CURRENT_PAGE, lockStatus: 'unresolved', lockedPageId: null, lockedPageName: null, statusReason: null }
         : null;
@@ -4330,8 +4346,9 @@ async function preflightTrackedFigmaLocator(locator, scopeMode, { signal = null,
     }
     const remainingMs = deadlineAt - Date.now();
     if (remainingMs <= 0) return { success: false, error: 'figma_slow_response' };
-    const noDepthFallback = checkScopeMode !== effectiveScopeMode || (connectCheck && getFigmaTier1Mode(candidate.key) !== 'open');
-    const validationKey = `${figmaLinkValidationKey(candidate.key, checkScopeMode, locator)}${connectCheck ? '\0connect' : ''}`;
+    const noDepthFallback = checkScopeMode !== effectiveScopeMode || !tier1Admitted;
+    // A check that may not fall back never shares an in-flight check that may.
+    const validationKey = `${figmaLinkValidationKey(candidate.key, checkScopeMode, locator)}${connectCheck ? '\0connect' : ''}${noDepthFallback ? '\0meta-only' : ''}`;
     let entry = figmaLinkValidationInFlight.get(validationKey);
     if (!entry || entry.aborted) {
       // An aborted check whose request has not settled still holds its key.
@@ -4379,6 +4396,8 @@ async function preflightTrackedFigmaLocator(locator, scopeMode, { signal = null,
           : (validation.scope || null),
         changeToken: validation.changeToken || null,
         metaUnavailable: validation.metaUnavailable === true,
+        // Only an answered /meta ends a version refusal (structural round).
+        metaAnswered: validation.metaAnswered === true,
       };
     }
 
@@ -4410,19 +4429,25 @@ async function preflightTrackedFigmaLocator(locator, scopeMode, { signal = null,
 async function preflightProjectFigmaConnection(project, { signal = null, connectCheck = false } = {}) {
   const trackedFiles = normalizeTrackedFigmaFiles((project && project.figmaTrackedFiles) || []);
   const scopeMode = getProjectFigmaScopeMode(project);
+  const sessionFiles = project && project.figmaSession && Array.isArray(project.figmaSession.trackedFiles)
+    ? project.figmaSession.trackedFiles
+    : [];
+  const tier1Allowance = connectCheck ? createFigmaTier1Allowance() : null;
   const preflights = [];
   for (const trackedFile of trackedFiles) {
-    const preflight = await preflightTrackedFigmaLocator(trackedFile, scopeMode, { signal, connectCheck });
+    const refused = connectCheck && hasFigmaVersionRefusal(sessionFiles.find(entry => entry && entry.key === trackedFile.key));
+    const preflight = await preflightTrackedFigmaLocator(trackedFile, scopeMode, { signal, connectCheck, refused, tier1Allowance });
     if (!preflight.success) {
       return {
         success: false,
         error: preflight.error,
-        // Fix round 7 (Astra A2): with the results of the files checked
-        // before it, so a sibling's refusal does not discard them.
+        // Fix round 7 and the structural round (Astra A2, r8 A2, Sol S4): the
+        // results of the files checked before it, whatever stopped the check
+        // (a refusal or a wait), so they are not discarded.
+        verifiedPreflights: preflights.slice(),
         ...(preflight.fileUnavailableReason ? {
           failedFile: trackedFile,
           fileUnavailableReason: preflight.fileUnavailableReason,
-          verifiedPreflights: preflights.slice(),
         } : {}),
       };
     }
@@ -4683,7 +4708,9 @@ function migrateProjectFigmaLinkPrivacy(project) {
       const locator = mergedProjectLocators[index];
       const source = normalizedSessionEntries.find(candidate => figmaLocatorMatches(locator, candidate.locator));
       if (source && source.rawEntry && source.rawEntry.versionCheckRefused === true) {
-        session.trackedFiles[index] = keepFigmaVersionRefusal({ ...entry }, rebuiltSession.scopeMode);
+        session.trackedFiles[index] = keepFigmaVersionRefusal({ ...entry }, rebuiltSession.scopeMode, {
+          waitActive: !!persistedRateLimitRetryAt,
+        });
       }
     });
     session.sessionWarnings = (Array.isArray(session.sessionWarnings) ? session.sessionWarnings : [])
@@ -4793,9 +4820,10 @@ function clearProjectFigmaConnectionUnavailable(projectId, verifiedPreflights = 
       const rebuiltReplacement = rebuilt.trackedFiles[index];
       const verified = verifiedPreflights[index] || null;
       if (!rebuiltReplacement || !verified || !verified.scope) continue;
-      // The refusal goes only when this file's own /meta answered.  Without
-      // that, a lifted connection mark shows the note again (fix round 7).
-      if (hasFigmaVersionRefusal(trackedFile) && verified.metaUnavailable === true) {
+      // The refusal goes only when this file's own /meta answered (a Current
+      // Page depth check never ends it).  Without that, a lifted connection
+      // mark shows the note again (fix round 7, structural round).
+      if (hasFigmaVersionRefusal(trackedFile) && verified.metaAnswered !== true) {
         if (connectionMarked) {
           Object.assign(trackedFile, figmaVersionNoteFields(session.scopeMode));
           changed = true;
@@ -16662,13 +16690,28 @@ async function readFigmaScanOutcome({
       ? rawTrackedFiles.filter(hasFigmaVersionRefusal).map(entry => entry.key)
       : []);
     const keepsVersionNote = (primaryKey) => versionNoteKeys.has(primaryKey);
-    const versionNoteScanKeys = scanTrackedFiles
-      .filter(entry => entry && keepsVersionNote(entry.primaryKey))
-      .map(entry => entry.key);
+    // PR-7 structural round: each file's tier 1 admission, by the one rule
+    // every automatic or background check uses (decideFigmaTier1Admission).
+    // A file it does not admit gets no depth=1 fallback; one file's
+    // first-scan consent admits that file only (Sol S2), and an open file's
+    // fallback leaves the user reserve (Sol S3).
+    const tier1Allowance = createFigmaTier1Allowance();
+    const tier1Admissions = new Map();
+    for (const entry of automaticTrigger ? scanTrackedFiles : []) {
+      if (!entry || tier1Admissions.has(entry.key)) continue;
+      tier1Admissions.set(entry.key, decideFigmaTier1Admission({
+        fileKey: entry.key,
+        trigger,
+        refused: keepsVersionNote(entry.primaryKey),
+        firstScanConsent: trigger === 'initial' && !hasFigmaCompletedReadRow(projectId, entry) && mayFirstRead(entry.key, startPolicy),
+        policy: startPolicy,
+        now: scanStartedAt,
+        allowance: tier1Allowance,
+      }));
+    }
+    const tier1DeniedScanKeys = [...tier1Admissions].filter(([, admission]) => !admission.tier1).map(([key]) => key);
     const initialFirstRead = trigger === 'initial' &&
-      scanTrackedFiles.some(entry => entry && !keepsVersionNote(entry.primaryKey) &&
-        getFigmaTier1Mode(entry.key, startPolicy) === 'unknown' &&
-        !hasFigmaCompletedReadRow(projectId, entry) && mayFirstRead(entry.key, startPolicy));
+      [...tier1Admissions.values()].some(admission => admission.reason === 'first-scan');
     const backgroundTier1Blocked = restrictedProject &&
       (trigger === 'timer' || (trigger === 'initial' && !initialFirstRead));
     if (
@@ -16729,7 +16772,7 @@ async function readFigmaScanOutcome({
       },
       noMeta,
       noDepthFallback: backgroundTier1Blocked,
-      noDepthFallbackKeys: versionNoteScanKeys,
+      noDepthFallbackKeys: tier1DeniedScanKeys,
       token,
       signal: readOwner.signal,
       readFile: createFigmaLaneReadFile(readOwner),
@@ -17736,6 +17779,47 @@ function hasFigmaIdentityReadFile(fileKey, policy = getFigmaRateLimitPolicy()) {
 //   Organization or Enterprise plan (C1).  Change-only timer reads.
 // - 'unknown': anything else, and everything when the key is unavailable.
 //   Timers never spend tier 1; the first scan of a never-read file runs.
+// PR-7 structural round (Bryant, 2026-12-03): the one per-file rule for
+// whether an automatic or background check (a connect or reconnect check,
+// an initial or timer poll's version discovery) may send a tier 1 request
+// for a file: the depth=1 fallback, or a Current Page ?ids= lookup.  Scan
+// Now, a link change and a package scan are user-requested and do not use
+// it.  In order:
+// - a file whose version check Figma refused gets /meta only, open or not;
+// - nothing during a wait;
+// - a never-read file of unknown mode, on its own project's first scan
+//   (its first-scan consent), is admitted; the consent is that file's only;
+// - otherwise only an open file, and only while the identity's tier 1
+//   bucket for its plan keeps the user reserve (`allowance`).
+// Returns { tier1, reason }.
+function decideFigmaTier1Admission({
+  fileKey, trigger, refused = false, firstScanConsent = false, policy = getFigmaRateLimitPolicy(), now = Date.now(), allowance = null,
+}) {
+  if (refused) return { tier1: false, reason: 'version-refused' };
+  if (getFigmaPlanCooldownUntil(fileKey, policy, now)) return { tier1: false, reason: 'wait' };
+  const mode = getFigmaTier1Mode(fileKey, policy);
+  if (trigger === 'initial' && mode === 'unknown' && firstScanConsent) return { tier1: true, reason: 'first-scan' };
+  if (mode !== 'open') return { tier1: false, reason: mode };
+  if (allowance && !allowance.take(getFigmaFilePlan(fileKey, policy))) return { tier1: false, reason: 'reserve' };
+  return { tier1: true, reason: 'open' };
+}
+
+// The tier 1 headroom one check may use for fallbacks: each admitted open
+// file takes one request, and the background reserve stays (Sol S3).
+function createFigmaTier1Allowance() {
+  const taken = new Map();
+  return {
+    take(plan) {
+      const label = plan || null;
+      const used = taken.get(label) || 0;
+      const reserve = FIGMA_RATE_LIMITS.backgroundReserve[1] || 0;
+      if (figmaRequestScheduler.available(1, label) - used < 1 + reserve) return false;
+      taken.set(label, used + 1);
+      return true;
+    },
+  };
+}
+
 function getFigmaTier1Mode(fileKey, policy = getFigmaRateLimitPolicy()) {
   const plan = getFigmaFilePlan(fileKey, policy);
   const seat = getFigmaFileSeat(fileKey, policy);
