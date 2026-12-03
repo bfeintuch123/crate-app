@@ -75,7 +75,7 @@ const LANE_FUNCTIONS = [
   'figmaKeyReadSequence', 'scheduleFigmaCommitContinuation',
   'rememberFigmaSplitState', 'getRememberedFigmaSplitState', 'normalizeFigmaSplitStateForMemory',
   'getSupersededFigmaPrimaryKeys', 'applyFigmaReadOrder', 'isFigmaOutcomeWhollyStale', 'releaseHeldFigmaNotice',
-  'isFigmaImportJobRunning',
+  'noteFigmaImportStaleFileKeys', 'dropStaleFigmaImportItems',
 ];
 
 // Loads the lane and commit functions with a controllable world around them.
@@ -149,6 +149,9 @@ function loadLane({ now = () => Date.now() } = {}) {
       calls.push(['write:scan-state', projectId, { manifests, ingestionComplete }])
     ),
     completeFigmaAssetBaselineScan: projectId => calls.push(['write:baseline', projectId]),
+    // Structural round: the tail's first-import record clear, recorded apart
+    // from `calls` so the earlier write orders are unchanged.
+    clearFigmaFirstImportRecord: (projectId) => { (world.firstImportCleared = world.firstImportCleared || []).push(projectId); return true; },
     // PR-4 fix round 3: the tail's baseline step (no initial snapshot here).
     runAfterFigmaInitialSnapshot: (projectId, activationToken, work) => { work(); return 'ran'; },
     resolveFigmaBaselinePendingAt: () => 1,
@@ -179,6 +182,7 @@ function loadLane({ now = () => Date.now() } = {}) {
     'let figmaKeptReadSequence = 0;',
     extractConstant('FIGMA_READ_OWNER_KINDS'),
     extractConstant('FIGMA_LOCK_FIELDS'),
+    extractConstant('FIGMA_STORED_ROW_READ_DECISIONS'),
     'const figmaPendingNotices = new Map();',
     'const figmaRowReadSequences = new Map();',
     'const figmaRateLimitBackoffSetAt = new Map();',
@@ -1739,43 +1743,220 @@ test('fix round 1 (Neon M3): a package scan\'s downloads and URL refresh carry t
     'the token is read once');
 });
 
-// Round 4d (CI run 47110432837, test 632): the first-import review gate
-// counts only a job whose rows are still coming in.  A job with only its
-// tail left (held by a package scan or a review) never refuses a Package
-// click, and a finished, failed, replaced or stale job clears the gate.
-test('round 4d: the review gate sees a first import only while its rows are still coming in, and clears when the job ends', async () => {
-  const { lane, world, context } = loadLane();
-  world.chunkSize = 1;
-  // Downloads running: the job counts.
-  const job = importJob(lane, world, 'P1', 0, { downloadsPending: true, downloadsComplete: false });
-  context.scanInFlight.add('P1');   // a package scan holds the job's writes
-  await lane.submitFigmaCommit('P1', job);
-  assert.equal(lane.figmaPendingCommits.get('P1'), job);
-  assert.equal(lane.isFigmaImportJobRunning('P1'), true, 'downloads running');
-  // Downloaded rows waiting to be written: it still counts.
-  job.importItems.push({ id: 1 });
+// Structural round (Bryant, 2026-12-03; replaces round 4d's job-inferred
+// gate).  Rows a first Figma import writes are provisional until its tail:
+// a record on the project, set by the poll's chunk write and cleared only by
+// a tail, decides the review gate.  No job object is consulted, so a job
+// that yields before its tail, pauses, goes stale or fails cannot let them
+// through, and a tail-only job held by a package scan never refuses packaging
+// once that scan has succeeded (CI run 47110432837, test 632).
+test('structural round: provisional first-import rows are decided by a record on the project, never by a job object', () => {
+  const context = {};
+  vm.createContext(context);
+  vm.runInContext([
+    extractTopLevelFunction('hasEstablishedFigmaAssetBaseline'),
+    extractTopLevelFunction('hasProvisionalFigmaImportRows'),
+    'globalThis.provisional = hasProvisionalFigmaImportRows;',
+  ].join('\n'), context);
+  const row = { source: 'figma-auto', assetOrigin: 'existing' };
+  const base = {
+    figmaTrackedFiles: [{ key: 'K' }], figmaAssetBaselinePendingAt: 1, figmaFirstImportPendingAt: 2,
+    files: [row], pendingFiles: [],
+  };
+  assert.equal(context.provisional(base), true, 'a first import that has not reached its tail');
+  assert.equal(context.provisional({ ...base, figmaFirstImportPendingAt: undefined }), false,
+    'no record: its tail landed (an incomplete first scan keeps v2.4.x behaviour)');
+  assert.equal(context.provisional({ ...base, figmaAssetBaselineEstablishedAt: 3 }), false, 'the baseline is established');
+  assert.equal(context.provisional({ ...base, files: [], pendingFiles: [row] }), true, 'a pending row counts too');
+  assert.equal(context.provisional({ ...base, files: [{ ...row, assetOrigin: 'added' }] }), false);
+  assert.equal(context.provisional({ ...base, files: [{ source: 'local', assetOrigin: 'existing' }] }), false);
+  assert.equal(context.provisional({ ...base, figmaTrackedFiles: [], figmaSession: { teamIds: [] } }), false,
+    'the link is removed: no scan can finalize them');
+  assert.equal(context.provisional({ ...base, figmaTrackedFiles: [], figmaSession: { teamIds: ['T'] } }), true, 'a team link');
+  assert.equal(context.provisional(null), false);
+  // Every token is issued here: the gate reads the project the manifest was
+  // built from and the project now, and nothing about a job.
+  const issue = extractTopLevelFunction('issuePackageReviewSnapshot');
+  assert.match(issue, /if \(hasProvisionalFigmaImportRows\(manifest\.project\) \|\|\s*hasProvisionalFigmaImportRows\(getProjectByIdFast\(projectId\)\)\) \{\s*return \{ error: FIGMA_STILL_READING_ERROR \};/);
+  assert.doesNotMatch(issue, /figmaPendingCommits|isFigmaCommitFenceCurrent|downloadsPending|importItems/);
+  assert.doesNotMatch(MAIN, /function isFigmaImportJobRunning\(/, 'the job-inferred gate is gone');
+});
+
+test('structural round: a poll chunk sets the record in the write that adds its rows; only a tail clears it', async () => {
+  const project = { id: 'P1', files: [], pendingFiles: [] };
+  const state = { established: false, writes: 0 };
+  const context = {
+    path, Map, Set, Date, console: { log() {} },
+    LIVE_CAPTURE_DECISIONS: { DIRECT_ADD: 'direct-add' },
+    withRealpathTurnMemo: fn => fn(),
+    normalizeTrackedFilePath: value => value,
+    getFigmaAssetDedupKey: file => file.figmaAssetDedupKey,
+    createLiveObservedFileStageIndex: () => ({}),
+    hasEstablishedFigmaAssetBaseline: () => state.established,
+    stageLiveObservedFile: (proj, record) => { proj.files.push(record); return { changed: true, decision: 'direct-add', file: record }; },
+    getAssetReviewExclusionKey: () => null,
+    recordFigmaAssetProvenance: () => {},
+    deduplicateFiles: files => files,
+    clearFileVisualProjectCache: () => {},
+    mutateProject: (projectId, fn) => { state.writes += 1; return fn(project); },
+  };
+  vm.createContext(context);
+  vm.runInContext(`${extractConstant('FIGMA_COMMIT_CHUNK_BUDGET_MS')}\n${extractTopLevelFunction('insertDownloadedFigmaAssetChunk')}\nglobalThis.insert = insertDownloadedFigmaAssetChunk;`, context);
+  const item = n => ({
+    asset: { figmaFileName: 'F' }, figmaFileKey: 'K', figmaAssetIdentity: `r${n}`,
+    figmaAssetDedupKey: `K:r${n}`, assetFormat: 'png', localPath: `/cache/${n}.png`,
+  });
+  context.insert('P1', [item(1)], 'pre-package');
+  assert.equal(project.figmaFirstImportPendingAt, undefined, "a package scan's own import is not marked");
+  context.insert('P1', [item(2)], 'poll', () => true, { firstImportRecord: true });
+  const markedAt = project.figmaFirstImportPendingAt;
+  assert.ok(Number.isSafeInteger(markedAt) && markedAt > 0, 'a first import marks its rows provisional');
+  assert.equal(state.writes, 2, 'in the same write as the rows, no write of its own');
+  context.insert('P1', [item(3)], 'poll', () => true, { firstImportRecord: true });
+  assert.equal(project.figmaFirstImportPendingAt, markedAt, 'kept, not moved');
+  delete project.figmaFirstImportPendingAt;
+  context.insert('P1', [item(3)], 'poll', () => true, { firstImportRecord: true });
+  assert.equal(project.figmaFirstImportPendingAt, undefined, 'a chunk that adds nothing marks nothing');
+  state.established = true;
+  context.insert('P1', [item(4)], 'poll', () => true, { firstImportRecord: true });
+  assert.equal(project.figmaFirstImportPendingAt, undefined, 'an import after the baseline is not a first import');
+  // Where it is set and cleared, in the source.
+  const chunk = extractTopLevelFunction('insertDownloadedFigmaAssetChunk');
+  const rowLoop = chunk.slice(chunk.indexOf('for (const item of items)'), chunk.indexOf('rowsMs = Date.now() - rowsStartedAt;'));
+  assert.doesNotMatch(rowLoop, /figmaFirstImportPendingAt|firstImportRecord/, 'no work in the timed row loop');
+  assert.match(extractTopLevelFunction('commitFigmaImportJob'),
+    /insertDownloadedFigmaAssetChunk\(projectId, outcome\.importItems, 'poll', isCurrent, \{ firstImportRecord: true \}\)/);
+  assert.match(extractTopLevelFunction('completeFigmaAssetBaselineScan'),
+    /delete project\.figmaAssetBaselinePendingAt;[\s\S]*?delete project\.figmaFirstImportPendingAt;/);
+  const prePackage = MAIN.slice(MAIN.indexOf("registerTrustedIpcHandler('projects:pre-package-scan'"));
+  assert.match(prePackage, /figmaIngestionComplete\s*\) \{\s*figmaPackageTransferBlocks\.delete\(projectId\);[\s\S]{0,500}?clearFigmaFirstImportRecord\(projectId, \(\) => operationCurrent\(\) && isFigmaScopeCurrent\(\)\);/);
+  assert.equal((MAIN.match(/clearFigmaFirstImportRecord\(/g) || []).length, 3, 'its definition and two tails (a poll, a package scan)');
+  // The downloads end the job's wait however they end (round 4d).
+  assert.match(MAIN, /downloads = await downloadFigmaAssetsForIngest\([\s\S]*?\} finally \{\s*\/\/ Round 4d[\s\S]*?job\.downloadsPending = false;\s*\}/);
+});
+
+test('structural round: a first import\'s tail clears its record (or completes the baseline with it); a job that ends before its tail never does', async () => {
+  const tail = async (extra) => {
+    const { lane, calls, world } = loadLane();
+    await lane.submitFigmaCommit('P1', importJob(lane, world, 'P1', 1, extra));
+    await turns(12);
+    return { baseline: calls.some(call => call[0] === 'write:baseline'), cleared: plain(world.firstImportCleared || []) };
+  };
+  assert.deepEqual(await tail({ baselinePendingAt: 4, canEstablishFigmaBaseline: true }), { baseline: true, cleared: [] },
+    'complete: the baseline completion clears the record with the baseline, and asks for the choice');
+  assert.deepEqual(await tail({ baselinePendingAt: 4, canEstablishFigmaBaseline: false }), { baseline: false, cleared: ['P1'] },
+    'an incomplete snapshot that reached its tail: committed rows, as on v2.4.x');
+  assert.deepEqual(await tail({ baselinePendingAt: 4, canEstablishFigmaBaseline: true, downloadsComplete: false }), { baseline: false, cleared: ['P1'] },
+    'downloads that did not all finish, at the tail: the same');
+  assert.deepEqual(await tail({ baselineBeginDeferred: true, canEstablishFigmaBaseline: false }), { baseline: false, cleared: ['P1'] },
+    'a begin deferred by the initial snapshot');
+  assert.deepEqual(await tail({ baselinePendingAt: null, canEstablishFigmaBaseline: false }), { baseline: false, cleared: [] },
+    'an established baseline: no first import, no project read');
+  // Paused, stopped or relinked mid-import (a stale fence): no tail.
+  {
+    const { lane, world } = loadLane();
+    world.chunkSize = 1;
+    await lane.submitFigmaCommit('P1', importJob(lane, world, 'P1', 3, { baselinePendingAt: 4 }));
+    world.activation.set('P1', 'act-2');
+    await turns(12);
+    assert.equal(lane.figmaPendingCommits.has('P1'), false, 'the stale job is dropped');
+    assert.equal(world.firstImportCleared, undefined, 'its rows stay provisional');
+  }
+  // Superseded by a newer read before its tail: dropped, no tail either.
+  {
+    const { lane, world } = loadLane();
+    world.chunkSize = 1;
+    await lane.submitFigmaCommit('P1', importJob(lane, world, 'P1', 3, { baselinePendingAt: 4 }));
+    lane.noteFigmaReadWritten('P1', [['K', 'scope:current-page']], 9);
+    await turns(12);
+    assert.equal(lane.figmaPendingCommits.has('P1'), false);
+    assert.equal(world.firstImportCleared, undefined);
+  }
+  // Replaced by the next poll's job (a failed or abandoned import): no tail.
+  {
+    const { lane, context, calls, world } = loadLane();
+    context.scanInFlight.add('P1');
+    const first = importJob(lane, world, 'P1', 1, { baselinePendingAt: 4, downloadsPending: true, downloadsComplete: false });
+    await lane.submitFigmaCommit('P1', first);
+    const next = importJob(lane, world, 'P1', 0, { readSequence: 6, baselinePendingAt: 4, canEstablishFigmaBaseline: true });
+    void lane.submitFigmaCommit('P1', next);
+    assert.equal(lane.figmaPendingCommits.get('P1'), next, 'the next poll replaces the held job');
+    assert.equal(world.firstImportCleared, undefined, 'the replaced job never reaches a tail');
+    context.scanInFlight.delete('P1');
+    lane.retryPendingFigmaCommits('P1');
+    await turns(12);
+    assert.ok(calls.some(call => call[0] === 'write:baseline'), "the next poll's complete tail finalizes them");
+    assert.equal(world.firstImportCleared, undefined, 'through the baseline completion, which clears the record');
+  }
+});
+
+test('structural round (Astra r4 H2): a job drops a superseded file\'s downloads for the rest of the job, by its own read number', async () => {
+  const { lane, calls, world } = loadLane();
+  world.chunkSize = 10;
+  const entry = (primaryKey, extra = {}) => ({ primaryKey, fileKey: primaryKey, readDecision: 'read', lockStatus: 'locked', lockedPageId: '1:1', ...extra });
+  const job = {
+    ...importJob(lane, world, 'P1', 0, { readSequence: 5, downloadsPending: true, downloadsComplete: false, canEstablishFigmaBaseline: true }),
+    readKeys: [['A', 'scope:current-page'], ['B', 'scope:current-page']],
+    readKeySequences: { 'B\0scope:current-page': 3 },
+    importFileKeysByPrimary: { A: ['A-FALLBACK'] },
+    scanResult: { files: [], errors: [], warnings: [], scopeEntries: [
+      entry('A'),
+      entry('B', { readDecision: 'refused-cooldown', fileFetchStatus: 'failed', assetFetchStatus: 'not-attempted' }),
+    ] },
+  };
+  assert.equal((await lane.submitFigmaCommit('P1', job)).committed, 'partial', 'the head lands; downloads still running');
+  // A package scan reads both files and writes them with a newer number.
+  // The next commit takes out A's read; B's notice keeps the job current.
+  lane.noteFigmaReadWritten('P1', job.readKeys, 9);
+  job.importItems.push({ id: 'a0', figmaFileKey: 'A' });
+  await lane.attemptFigmaCommit('P1');
+  assert.deepEqual(plain(job.scanResult.scopeEntries.map(item => item.primaryKey)), ['B'], "A's read is out, B's notice stays");
+  assert.equal(lane.figmaPendingCommits.get('P1'), job, 'the job stays current');
+  // A's later CDN responses (its fallback key too) are rejected at enqueue,
+  // by the job's own read number, although A's entry is gone ...
+  const late = [{ id: 'a1', figmaFileKey: 'A' }, { id: 'a2', figmaFileKey: 'A-FALLBACK' }, { id: 'c1', figmaFileKey: 'C' }];
+  assert.deepEqual(plain(lane.dropStaleFigmaImportItems('P1', job, late).map(item => item.id)), ['c1']);
+  // ... and at each commit, for any that reached the queue.
+  job.importItems.push(...late);
   job.downloadsPending = false;
   job.downloadsComplete = true;
-  assert.equal(lane.isFigmaImportJobRunning('P1'), true, 'rows not yet written');
-  // Rows written, only the tail left (held by the package scan): it does not.
-  job.importItems.length = 0;
-  assert.equal(lane.figmaPendingCommits.get('P1'), job, 'the tail is still held');
-  assert.equal(lane.isFigmaImportJobRunning('P1'), false, 'a tail-only job never refuses packaging');
-  // The tail lands: nothing pending.
-  context.scanInFlight.delete('P1');
-  lane.retryPendingFigmaCommits('P1');
-  for (let i = 0; i < 12; i++) await new Promise(resolve => setImmediate(resolve));
-  assert.equal(lane.figmaPendingCommits.has('P1'), false);
-  assert.equal(lane.isFigmaImportJobRunning('P1'), false);
-  // A job of a session that ended (stale fence) does not count either.
-  const stale = importJob(lane, world, 'P1', 0, { downloadsPending: true, downloadsComplete: false });
-  context.scanInFlight.add('P1');
-  await lane.submitFigmaCommit('P1', stale);
-  world.activation.set('P1', 'act-2');
-  assert.equal(lane.isFigmaImportJobRunning('P1'), false, 'a stale job does not count');
-  // The gate is where every review token is issued, and the downloads end
-  // the job's running state however they end (a failure or an abort too).
-  const issue = extractTopLevelFunction('issuePackageReviewSnapshot');
-  assert.match(issue, /if \(isFigmaImportJobRunning\(projectId\) && hasPendingFirstFigmaImportRows\(manifest\.project\)\) \{/);
-  assert.match(MAIN, /downloads = await downloadFigmaAssetsForIngest\([\s\S]*?\} finally \{\s*\/\/ Round 4d[\s\S]*?job\.downloadsPending = false;\s*\}/);
+  assert.equal((await lane.attemptFigmaCommit('P1')).committed, true);
+  assert.deepEqual(plain(chunkWrites(calls).map(call => call[2]).flat()), ['c1'], 'no row of the superseded file is written');
+  assert.equal(job.canEstablishFigmaBaseline, false, 'no baseline from a job that lost a file');
+  // The job's OWN number decides, not the stored row's: B's row (read 3) is
+  // older than a write of 4, but this job read after it (5).
+  const second = loadLane();
+  const own = { readSequence: 5, readKeys: [['B', 'scope:current-page']], readKeySequences: { 'B\0scope:current-page': 3 } };
+  second.lane.noteFigmaReadWritten('P1', own.readKeys, 4);
+  assert.deepEqual(plain(second.lane.dropStaleFigmaImportItems('P1', own, [{ id: 'b1', figmaFileKey: 'B' }]).map(item => item.id)), ['b1']);
+  // The poll's downloader drops them before they are queued, and the job
+  // keeps the file keys it read for each tracked file.
+  assert.match(MAIN, /onBatch: \(items\) => \{\s*if \(!isJobCurrent\(\)\) return false;[\s\S]{0,400}?job\.importItems\.push\(\.\.\.dropStaleFigmaImportItems\(projectId, job, items\)\);/);
+  assert.match(extractTopLevelFunction('readFigmaScanOutcome'), /readKeys: getFigmaReadOrderKeys\(scanTrackedFiles\),\s*importFileKeysByPrimary,/);
+  assert.match(extractTopLevelFunction('applyFigmaReadOrder'),
+    /if \(Array\.isArray\(outcome\.importItems\)\) outcome\.importItems = dropStaleFigmaImportItems\(projectId, outcome, outcome\.importItems\);/);
+});
+
+test('structural round (Astra r4 Medium): a delayed no-version poll leaves the newer write\'s result standing', async () => {
+  const { lane, world } = loadLane();
+  lane.noteFigmaReadWritten('P1', [['K', 'scope:current-page']], 8);
+  const stored = {
+    primaryKey: 'K', fileKey: 'K', readDecision: 'no-version-backoff', lockStatus: 'locked', lockedPageId: '1:1',
+    lockedPageName: 'Page One', statusReason: null, fileFetchStatus: 'success', fileFetchFailureReason: null, warning: null,
+  };
+  const poll = readSequence => ({
+    ...importJob(lane, world, 'P1', 0, { assetsFound: 0, readSequence }),
+    readKeySequences: { 'K\0scope:current-page': 7 },
+    scanResult: { files: [], errors: [], warnings: [], scopeEntries: [{ ...stored }] },
+  });
+  // Observed (7) before the newer failed read was written (8).
+  assert.equal((await lane.submitFigmaCommit('P1', poll(7))).committed, true, 'the delayed poll still lands');
+  assert.deepEqual(plain(world.mergedEntries.at(-1)), [], 'its stored success is not merged over the newer failed read');
+  // Observed after it (10), repeating an older row (7): the lock strip, as before.
+  assert.equal((await lane.submitFigmaCommit('P1', poll(10))).committed, true);
+  const merged = plain(world.mergedEntries.at(-1));
+  assert.equal(merged.length, 1);
+  for (const field of ['lockStatus', 'lockedPageId', 'lockedPageName', 'statusReason']) assert.equal(field in merged[0], false, field);
+  assert.equal(merged[0].fileFetchStatus, 'success');
+  assert.match(extractConstant('FIGMA_STORED_ROW_READ_DECISIONS'), /new Set\(\['unchanged', 'no-version-backoff'\]\)/);
 });

@@ -628,6 +628,12 @@ const mainCompile = Module.prototype._compile;
 Module.prototype._compile = function compileWithCleanupQueueAccessor(content, filename) {
   if (filename === mainPath) {
     content += '\n;globalThis.__crateTestProjectCacheCleanupQueue = () => projectCacheCleanupQueue;\n';
+    // PR-4 structural round (Astra r4 probe): a test may hold Package Review
+    // preparation at its locator refresh.  Unset, the original is called
+    // directly, with no extra turn.
+    content += '\n;{ const original = refreshWorkingSourceLocators; refreshWorkingSourceLocators = function (id, ...rest) {' +
+      ' const wait = globalThis.__crateTestReviewLocatorWait && globalThis.__crateTestReviewLocatorWait(id);' +
+      ' return wait ? Promise.resolve(wait).then(() => original(id, ...rest)) : original(id, ...rest); }; }\n';
   }
   return mainCompile.call(this, content, filename);
 };
@@ -7426,6 +7432,227 @@ test('fix 4 (Astra r3 finding 3): an older unchanged poll cannot restore the loc
     const after = await getTracked();
     assert.equal(after.lockedPageId, null);
     assert.equal(after.fileFetchFailureReason, 'split-offer');
+  } finally {
+    release();
+  }
+});
+
+// ---------- PR-4 structural round (Bryant, 2026-12-03) ----------
+// Regressions from Sol's and Astra's round-4 probes (pr4/review/r4/), and
+// the first-import invariant they share: rows a first Figma import writes
+// are provisional until that import's tail, and never authorize a Package
+// Review however the import ended.  A newer authoritative scan's files are
+// never written again from an older job's late downloads.
+
+async function waitForProjectWithin(projectId, predicate, message, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const project = await projectById(projectId);
+    if (project && predicate(project)) return project;
+    await new Promise(resolve => originalSetTimeout(resolve, 20));
+  }
+  const project = await projectById(projectId);
+  assert.ok(project && predicate(project), message);
+  return project;
+}
+
+test('PR-4 structural round (Sol r4): a paused first import keeps its rows provisional, and resuming finalizes them', async () => {
+  storedFigmaToken = null;
+  const project = await createLinkedFigmaProject('Synthetic paused first import');
+  nextFigmaScanResult = existingDecisionSnapshot(26);
+  setDistinctDecisionFigmaDownloadResponse();
+  const downloadResponse = fetchHandler;
+  let release;
+  const lastDownload = new Promise(resolve => { release = resolve; });
+  fetchHandler = async (url, options) => {
+    if (new URL(url).pathname.endsWith('/initial-25.png')) await lastDownload;
+    return downloadResponse(url, options);
+  };
+  let review;
+  const scan = callIpc('figma:scan-project', project.id);
+  try {
+    const partial = await waitForProject(project.id, current =>
+      figmaAutoCount(current) > 0 && figmaAutoCount(current) < 26,
+    'the first import has persisted a strict subset');
+    assert.ok(Number.isSafeInteger(partial.figmaAssetBaselinePendingAt));
+    assert.ok(Number.isSafeInteger(partial.figmaFirstImportPendingAt), 'its rows are marked provisional in their write');
+    assert.equal(Number.isSafeInteger(partial.figmaAssetBaselineEstablishedAt), false);
+
+    await callIpc('projects:pause', project.id);
+    release();
+    await scan;
+
+    const paused = await projectById(project.id);
+    assert.equal(paused.status, 'paused');
+    assert.equal(figmaAutoCount(paused), figmaAutoCount(partial), 'pausing keeps the rows as they are');
+    assert.equal(paused.figmaFirstImportPendingAt, partial.figmaFirstImportPendingAt, 'and keeps them provisional');
+    assert.equal(paused.assetBaseline?.decision ?? null, null);
+
+    review = await callIpcRaw('projects:prepare-package-review', project.id);
+    assert.equal(typeof review?.token, 'undefined',
+      'retained rows of an interrupted first import cannot authorize a Package Review');
+  } finally {
+    release();
+    await scan;
+    if (typeof review?.token === 'string') await callIpcRaw('projects:package-review-closed', project.id, review.token);
+  }
+
+  // Resume: the next scan continues the import and finalizes the rows.
+  await callIpc('projects:start-watching', project.id);
+  await callIpc('figma:scan-project', project.id);
+  const resumed = await waitForProjectWithin(project.id, p => p.assetBaseline?.status === 'decision-required',
+    'the resumed import completes and asks for the Existing Assets choice', 5000);
+  assert.equal(figmaAutoCount(resumed), 26);
+  assert.equal(resumed.figmaFirstImportPendingAt, undefined, 'no longer provisional');
+  assert.equal(Number.isSafeInteger(resumed.figmaAssetBaselineEstablishedAt), true);
+  assert.equal((await callIpcRaw('projects:prepare-package-review', project.id)).error, 'asset_baseline_decision_required');
+});
+
+test('PR-4 structural round (Astra r4 H1): a successful first import held before its tail cannot authorize its rows', async () => {
+  storedFigmaToken = null;
+  const project = await createLinkedFigmaProject('Synthetic final row');
+  nextFigmaScanResult = existingDecisionSnapshot(1);
+  setDistinctDecisionFigmaDownloadResponse();
+
+  let resumePreparation;
+  const gate = new Promise(resolve => { resumePreparation = resolve; });
+  globalThis.__crateTestReviewLocatorWait = id => (id === project.id ? gate : undefined);
+  const priorLog = console.log;
+  let scheduled = false;
+  let reviewPromise;
+  let review;
+  try {
+    console.log = (...args) => {
+      priorLog(...args);
+      if (!scheduled && String(args[0]).includes('import write (poll): added=1 items=1')) {
+        scheduled = true;
+        // The whole row write returns first; the downloader still yields once
+        // after delivering its last batch, before the job's tail.
+        queueMicrotask(() => { reviewPromise = callIpcRaw('projects:prepare-package-review', project.id); });
+      }
+    };
+    const scan = await callIpc('figma:scan-project', project.id);
+    assert.equal(scan.success, true);
+    assert.ok(reviewPromise, 'the review started at the final row');
+    const persisted = await projectById(project.id);
+    assert.equal(figmaAutoCount(persisted), 1);
+    assert.equal(persisted.files.find(f => f.source === 'figma-auto').assetOrigin, 'existing');
+    assert.ok(Number.isSafeInteger(persisted.figmaFirstImportPendingAt), 'the tail has not landed');
+    resumePreparation();
+    review = await reviewPromise;
+    assert.ok(!(review.materializable === true && typeof review.token === 'string'),
+      'the completed first download yielded a review token before its Existing Assets choice');
+  } finally {
+    console.log = priorLog;
+    resumePreparation();
+    delete globalThis.__crateTestReviewLocatorWait;
+    if (reviewPromise) review = await reviewPromise;
+    if (review?.token) await callIpcRaw('projects:package-review-closed', project.id, review.token);
+  }
+  const decided = await waitForProject(project.id, p => p.assetBaseline?.status === 'decision-required',
+    'releasing the preparation lets the completed snapshot present the choice');
+  assert.equal(decided.figmaFirstImportPendingAt, undefined);
+  assert.equal((await callIpcRaw('projects:prepare-package-review', project.id)).error,
+    'asset_baseline_decision_required');
+});
+
+test('PR-4 structural round (Astra r4 H2): an in-flight CDN batch cannot write a superseded file after a mixed poll resumes', async () => {
+  storedFigmaToken = null;
+  const project = await createLinkedFigmaProject('Synthetic two-file project');
+  const stored = fakeStoreInstance.data.projects.find(item => item.id === project.id);
+  stored.figmaTrackedFiles = ['FIG22', 'FIG33'].map(key => ({ key, requestedPageId: '1:1' }));
+  delete stored.figmaSession;
+  const scope = (key, decision) => ({
+    ...LANE_SCOPE_ENTRY, fileKey: key, primaryKey: key, readDecision: decision,
+  });
+  const staleAsset = laneAsset('older-only');
+  nextFigmaScanResult = figmaScanResult([staleAsset], [
+    scope('FIG22', 'read'),
+    { ...scope('FIG33', 'refused-cooldown'), fileFetchStatus: 'failed', assetFetchStatus: 'not-attempted' },
+  ]);
+  let started = false;
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  setDistinctDecisionFigmaDownloadResponse();
+  const serve = fetchHandler;
+  fetchHandler = async (...args) => {
+    if (new URL(args[0]).pathname.endsWith('/older-only.png')) {
+      started = true;
+      await gate;
+    }
+    return serve(...args);
+  };
+  const poll = callIpc('figma:scan-project', project.id);
+  try {
+    await waitForCondition(() => started, 'the older download is still on the wire', 3000);
+    const tracked = (await projectById(project.id)).figmaSession.trackedFiles.map(file => file.key);
+    assert.deepEqual(tracked.sort(), ['FIG22', 'FIG33']);
+    // The newer scan succeeds on the same page, where the old image is gone.
+    nextFigmaScanResult = figmaScanResult([], [scope('FIG22', 'read'), scope('FIG33', 'read')]);
+    const newer = await callIpc('projects:pre-package-scan', project.id);
+    assert.equal(newer.error, undefined, 'the newer package scan completed');
+    assert.equal(figmaAutoCount(await projectById(project.id)), 0);
+    release();
+    assert.equal((await poll).success, true);
+    const final = await projectById(project.id);
+    assert.equal(final.files.some(f => f.figmaAssetIdentity === staleAsset.imageRef), false,
+      'the late response inserted the asset that the newer scan had superseded');
+  } finally {
+    release();
+    await poll;
+  }
+});
+
+test('PR-4 structural round (Astra r4 Medium): a versionless delayed poll preserves the newer package read failure', async () => {
+  const project = await createConnectedFigmaProject('Synthetic page revision');
+  const poller = await waitForFigmaPollTimer();
+  const state = { version: '7', images: ['img-a'] };
+  const requests = [];
+  useRealFigmaAutoTrackScan = true;
+  const baseFetch = lowSeatFigmaFetch(requests, state);
+  fetchHandler = baseFetch;
+  assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+  await waitForProject(project.id, p => figmaAutoCount(p) === 1 &&
+    Number.isSafeInteger(p.figmaAssetBaselineEstablishedAt), 'version 7 was imported');
+  let captured = false;
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  fetchHandler = async (rawUrl, options) => {
+    const endpoint = figmaTestEndpoint(new URL(rawUrl));
+    if (!captured && endpoint === '/v1/files/FIG22/meta') {
+      // Successful metadata with no version or timestamp.
+      const response = figmaApiResponse(200, { file: { name: 'Synthetic document' } });
+      captured = true;
+      await gate;
+      return response;
+    }
+    if (state.version === '8' && endpoint === '/v1/files/FIG22') {
+      requests.push(endpoint);
+      return figmaApiResponse(404, {});
+    }
+    return baseFetch(rawUrl, options);
+  };
+  try {
+    poller.fn(...poller.args);
+    await waitForCondition(() => captured, 'the timer has metadata without a version or timestamp', 3000);
+    state.version = '8';
+    const scan = await callIpc('projects:pre-package-scan', project.id);
+    assert.equal(typeof scan.error, 'string', 'the newer package read failed closed');
+    const latest = (await projectById(project.id)).figmaSession.trackedFiles[0];
+    assert.equal(latest.lockStatus, 'unresolved', 'the package read cleared the lock');
+    const documentReads = requests.filter(p => p === '/v1/files/FIG22').length;
+    rendererMessages.length = 0;
+    release();
+    await waitForRendererMessage('figma:scan-complete', m => m.data?.projectId === project.id, 5000);
+    assert.equal(requests.filter(p => p === '/v1/files/FIG22').length, documentReads,
+      'the delayed timer used the stored result');
+    const final = (await projectById(project.id)).figmaSession.trackedFiles[0];
+    assert.equal(final.lockStatus, latest.lockStatus, 'the newer unresolved lock must survive');
+    assert.equal(final.lockedPageId, null);
+    assert.equal(final.fileFetchStatus, latest.fileFetchStatus, 'the newer read status stands');
+    assert.notEqual(final.fileFetchStatus, 'success');
+    assert.equal(final.fileFetchFailureReason, latest.fileFetchFailureReason, 'the newer failure reason stands');
+    assert.equal(final.warning, latest.warning, 'the newer warning stands');
   } finally {
     release();
   }
