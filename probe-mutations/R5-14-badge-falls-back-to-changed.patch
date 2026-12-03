@@ -1,0 +1,12 @@
+diff --git a/renderer/app.js b/renderer/app.js
+index 6b8bbe0..80047b2 100644
+--- a/renderer/app.js
++++ b/renderer/app.js
+@@ -212,7 +212,6 @@ const FIGMA_VERSION_NOT_CHECKED_BADGE = Object.freeze({
+ });
+ function getFigmaSourceStatusBadge(file) {
+   if (!file || !FIGMA_SCAN_STATUS_BADGES[file.figmaScanStatus]) return null;
+-  if (file.figmaScanStatus === 'waiting' && file.figmaScanNote === 'version-not-checked') return FIGMA_VERSION_NOT_CHECKED_BADGE;
+   return FIGMA_SCAN_STATUS_BADGES[file.figmaScanStatus];
+ }
+ function isFigmaVersionNotCheckedNote(warning) {

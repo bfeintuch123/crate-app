@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index fe5eb7d..e7c70c2 100644
+--- a/main.js
++++ b/main.js
+@@ -4270,7 +4270,7 @@ async function preflightTrackedFigmaLocator(locator, scopeMode, { signal = null,
+     const remainingMs = deadlineAt - Date.now();
+     if (remainingMs <= 0) return { success: false, error: 'figma_slow_response' };
+     const noDepthFallback = checkScopeMode !== effectiveScopeMode || (connectCheck && getFigmaTier1Mode(candidate.key) !== 'open');
+-    const validationKey = `${figmaLinkValidationKey(candidate.key, checkScopeMode, locator)}${connectCheck ? '\0connect' : ''}`;
++    const validationKey = `${figmaLinkValidationKey(candidate.key, checkScopeMode, locator)}`;
+     let entry = figmaLinkValidationInFlight.get(validationKey);
+     if (!entry || entry.aborted) {
+       // An aborted check whose request has not settled still holds its key.

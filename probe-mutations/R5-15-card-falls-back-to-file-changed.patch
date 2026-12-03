@@ -1,0 +1,13 @@
+diff --git a/renderer/app.js b/renderer/app.js
+index 6b8bbe0..2fe5272 100644
+--- a/renderer/app.js
++++ b/renderer/app.js
+@@ -1783,7 +1783,7 @@ function renderFigmaWarningCard(container, warning, retryAt = null, failureCateg
+   const isInformational = category === 'informational' || category === 'figma-changed';
+   // Round 5c: a refused version check has its own heading; the note already
+   // says to use Scan Now, so no second Scan Now line.
+-  const versionNotChecked = category === 'figma-changed' && isFigmaVersionNotCheckedNote(message);
++  const versionNotChecked = false;
+   const title = versionNotChecked ? 'Figma version not checked' : getFigmaFailureTitle(category);
+   const action = versionNotChecked ? '' : getFigmaFailureAction(category, retryAt);
+ 

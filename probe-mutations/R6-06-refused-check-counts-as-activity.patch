@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index fe5eb7d..3fff508 100644
+--- a/main.js
++++ b/main.js
+@@ -17897,7 +17897,7 @@ function getFigmaRefusedVersionCheckCount(scanResult) {
+ function isFigmaPollResultActive(result) {
+   if (!result || typeof result !== 'object') return false;
+   if (result.error) return true;
+-  if (Array.isArray(result.errors) && result.errors.length > getFigmaRefusedVersionCheckCount(result)) return true;
++  if (Array.isArray(result.errors) && result.errors.length > 0) return true;
+   if (result.commitPending === true) return true;
+   if (Number.isSafeInteger(result.waitUntil)) return true;
+   if (Number.isSafeInteger(result.addedCount) && result.addedCount > 0) return true;

@@ -1,0 +1,14 @@
+diff --git a/main.js b/main.js
+index fe5eb7d..107f587 100644
+--- a/main.js
++++ b/main.js
+@@ -4713,8 +4713,7 @@ function clearProjectFigmaConnectionUnavailable(projectId, verifiedPreflights =
+       // refused-version-check note (fix round 6, Neon M1).
+       if (
+         trackedFile.statusReason !== FIGMA_CONNECTION_STATUS_REASON &&
+-        trackedFile.warning !== FIGMA_CONNECTION_WARNING &&
+-        !hasFigmaVersionNote(trackedFile)
++        trackedFile.warning !== FIGMA_CONNECTION_WARNING
+       ) continue;
+       const rebuiltReplacement = rebuilt.trackedFiles[index];
+       const verified = verifiedPreflights[index] || null;

@@ -1,0 +1,11 @@
+diff --git a/main.js b/main.js
+--- a/main.js
++++ b/main.js
+@@ -3319,7 +3319,6 @@
+     : [];
+   let carried = false;
+   for (const trackedFile of snapshot.trackedFiles) {
+-    if (trackedFile.warning) continue;
+     const before = previous.find(entry => entry && entry.key === trackedFile.key);
+     if (!hasFigmaVersionNote(before)) continue;
+     Object.assign(trackedFile, figmaVersionNoteFields(snapshot.scopeMode));

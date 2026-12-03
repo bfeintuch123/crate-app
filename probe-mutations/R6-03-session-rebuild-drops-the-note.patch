@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index fe5eb7d..00603fd 100644
+--- a/main.js
++++ b/main.js
+@@ -3321,7 +3321,7 @@ function buildFigmaSessionSnapshotKeepingVersionNotes(project, settings = {}) {
+   for (const trackedFile of snapshot.trackedFiles) {
+     if (trackedFile.warning) continue;
+     const before = previous.find(entry => entry && entry.key === trackedFile.key);
+-    if (!hasFigmaVersionNote(before)) continue;
++    continue;
+     Object.assign(trackedFile, figmaVersionNoteFields(snapshot.scopeMode));
+     carried = true;
+   }

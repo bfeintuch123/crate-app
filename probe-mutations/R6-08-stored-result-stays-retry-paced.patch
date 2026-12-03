@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index fe5eb7d..2ece694 100644
+--- a/main.js
++++ b/main.js
+@@ -3821,7 +3821,7 @@ function createFigmaReadDecider({
+     // Fix round 6 (Fable M1): a stored result shown because the version
+     // check was refused is not a file waiting to be read, so it does not
+     // keep the poll at its base interval.  What it shows is unchanged.
+-    if (automatic && metadataRefused === true && resolvedDecision.reason === 'retry-paced' &&
++    if (false && resolvedDecision.reason === 'retry-paced' &&
+         !Number.isSafeInteger(resolvedDecision.waitUntil)) {
+       resolvedDecision.reason = 'version-check-refused';
+     }

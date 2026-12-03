@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index fe5eb7d..93e4de7 100644
+--- a/main.js
++++ b/main.js
+@@ -17349,7 +17349,7 @@ function getFigmaQuotaKeyer(now = Date.now()) {
+         identity: (userId) => mac(`identity:${userId}`),
+         file: (fileKey) => mac(`file:${fileKey}`),
+         // A project's own link to a file (fix round 5, first scans).
+-        projectFile: (projectId, fileKey) => mac(`project-file:${projectId}\0${fileKey}`),
++        projectFile: (_projectId, fileKey) => mac(`project-file:${fileKey}`),
+       });
+     }
+     figmaQuotaKeyerCache = { keyer, checkedAt: now };

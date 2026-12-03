@@ -1,0 +1,12 @@
+diff --git a/parsers/figma.js b/parsers/figma.js
+index b32ca0e..014468d 100644
+--- a/parsers/figma.js
++++ b/parsers/figma.js
+@@ -2225,7 +2225,6 @@ class FigmaParser extends BaseParser {
+       // A low seat's timer never spends a Tier 1 request on the fallback.
+       // The refusal is noted for the read decision (PR-7 fix round 6).
+       if (options && options.noDepthFallback === true) {
+-        if (diagnostic && typeof diagnostic === 'object') diagnostic.metadataRefused = true;
+         return recordFailure(metaErr);
+       }
+       // 403/404 on /meta: try the Tier 1 depth=1 source once.

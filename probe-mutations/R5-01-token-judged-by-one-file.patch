@@ -1,0 +1,14 @@
+diff --git a/parsers/figma.js b/parsers/figma.js
+index b32ca0e..9b9390d 100644
+--- a/parsers/figma.js
++++ b/parsers/figma.js
+@@ -1904,8 +1904,7 @@ class FigmaParser extends BaseParser {
+         // says nothing about whether the token can read /meta (only a
+         // readable file whose /meta is refused shows that).
+         if (options && options.noDepthFallback === true) {
+-          if (metaUnavailable) return { valid: false, reason: metaRefused ? 'access-denied' : 'file-not-found' };
+-          return { valid: true, unverified: true, scope: entireFileLinkScope(), changeToken: null, metaUnavailable: false };
++          return { valid: true, unverified: true, scope: entireFileLinkScope(), changeToken: null, metaUnavailable };
+         }
+         try {
+           ({ changeToken } = await depthOne());

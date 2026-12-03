@@ -1,0 +1,12 @@
+diff --git a/main.js b/main.js
+index fe5eb7d..93b617b 100644
+--- a/main.js
++++ b/main.js
+@@ -16651,7 +16651,6 @@ async function readFigmaScanOutcome({
+         if (entry && entry.readDecision === 'read') readKeys.push(entry.fileKey, entry.primaryKey);
+       }
+       markFigmaFilesReadByIdentity(readKeys.filter(key => typeof key === 'string'));
+-      markFigmaProjectFirstScan(projectId, readKeys.filter(key => typeof key === 'string'));
+     }
+     // Only a current scan may record what it learned about the token.
+     const requestStatePatch = {};

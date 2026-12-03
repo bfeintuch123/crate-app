@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index fe5eb7d..599c88e 100644
+--- a/main.js
++++ b/main.js
+@@ -16617,7 +16617,7 @@ async function readFigmaScanOutcome({
+       },
+       noMeta,
+       noDepthFallback: backgroundTier1Blocked,
+-      noDepthFallbackKeys: versionNoteScanKeys,
++      noDepthFallbackKeys: [],
+       token,
+       signal: readOwner.signal,
+       readFile: createFigmaLaneReadFile(readOwner),

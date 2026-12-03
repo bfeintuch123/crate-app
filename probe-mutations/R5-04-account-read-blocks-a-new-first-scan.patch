@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index fe5eb7d..06188a6 100644
+--- a/main.js
++++ b/main.js
+@@ -16544,7 +16544,7 @@ async function readFigmaScanOutcome({
+     // project's first scan of it has not read yet.
+     const mayFirstRead = (fileKey, policy = getFigmaRateLimitPolicy()) => (
+       !!policy.keyer && !!policy.identity &&
+-      (!hasFigmaIdentityReadFile(fileKey, policy) || !hasFigmaProjectFirstScan(projectId, fileKey, policy))
++      !hasFigmaIdentityReadFile(fileKey, policy)
+     );
+     const restrictedProject = scanTrackedFiles.some(entry => entry && getFigmaTier1Mode(entry.key, startPolicy) !== 'open');
+     // PR-7 fix round 6 (Neon B1a): a file that shows the refused-version-

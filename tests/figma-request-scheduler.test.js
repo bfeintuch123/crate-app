@@ -1681,6 +1681,12 @@ function schedulerCases() {
     assert.equal(entry.figmaScanNote, 'version-not-checked', `${label}: the badge field stays: ${seen}`);
   }
 
+  require('./astra-r7-cases')({
+    schedulerTest, assert, withRealParserProject, apiResponse, metadataTestHooks,
+    callIpcRaw, waitFor, atLaterTime, assertKeepsVersionNote, fileRequestsFor,
+    workspaceStatusOf, storeInstance, roundTripFakeStore, REFUSED_VERSION_NOTE,
+  });
+
   schedulerTest('Round 6 (a) (Neon r6 B1a): a never-scanned watched project keeps the note through connect, its initial poll, a timer poll and a restart, with no tier 1 request', { timeout: 120000 }, async () => {
     for (const status of [404, 403]) {
       let metaOverride = null;
