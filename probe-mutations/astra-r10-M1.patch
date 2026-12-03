@@ -1,0 +1,11 @@
+--- a/parsers/figma.js
++++ b/parsers/figma.js
+@@ -2092,7 +2092,7 @@
+ 
+       let location;
+       try {
+-        location = await this._locateNodePageByStream(fileKey, token, requestedNodeId, { signal, deadlineAt, dispatchGate });
++        location = await this._locateNodePageByStream(fileKey, token, requestedNodeId, { signal, deadlineAt });
+       } catch (lookupError) {
+         // The node lookup is a second tier 1 request; it takes its own token.
+         if (isFigmaTier1Deferral(lookupError)) return unverifiedPage(changeToken);
