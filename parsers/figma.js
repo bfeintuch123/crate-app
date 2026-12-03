@@ -1897,11 +1897,15 @@ class FigmaParser extends BaseParser {
             metaRefused = metaReason === 'access-denied';
           }
         }
-        // PR-7 fix round 4: a caller that may not spend tier 1 (a connect
-        // check of a file that is not open) gets no depth=1 fallback; the
-        // file stays unverified until a scan the user asks for.
+        // PR-7 fix rounds 4 and 5: a caller that may not spend tier 1 (a
+        // connect check of a file that is not open) gets no depth=1
+        // fallback.  A 403 or 404 on this file's /meta is then a fact about
+        // this file only: it is reported as the file being unavailable, and
+        // says nothing about whether the token can read /meta (only a
+        // readable file whose /meta is refused shows that).
         if (options && options.noDepthFallback === true) {
-          return { valid: true, unverified: true, scope: entireFileLinkScope(), changeToken: null, metaUnavailable };
+          if (metaUnavailable) return { valid: false, reason: metaRefused ? 'access-denied' : 'file-not-found' };
+          return { valid: true, unverified: true, scope: entireFileLinkScope(), changeToken: null, metaUnavailable: false };
         }
         try {
           ({ changeToken } = await depthOne());

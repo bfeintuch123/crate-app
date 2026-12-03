@@ -44,6 +44,7 @@ replaceExactlyOnce('  captureProjectOperation,\n  runScanOnOpen',
   '  hasFigmaIdentityReadFile, getFigmaMonthlyTier1Used,\n' +
   '  simulateFigmaRestartForTest() { figmaRateLimitBackoffs.clear(); figmaQuotaKeyerCache = null; figmaRequestScheduler.resetBudget(); },\n' +
   '  resetFigmaIdentityLearningForTest() { figmaIdentityLearnFailedAt = 0; },\n' +
+  '  purgeAllFigmaScanStateForTest() { purgeAllFigmaScanState(); },\n' +
   '  markFigmaFilesReadByIdentity, getFigmaPlanCooldownUntil, getFigmaSeat, formatFigmaWaitEnd,\n' +
   '  beginFigmaUserInitiatedRead, updateFigmaRequestState, clearFigmaRequestState,\n' +
   '  figmaUserReadsInFlightForTest() { return figmaUserInitiatedReads; },\n' +
@@ -506,7 +507,7 @@ function schedulerCases() {
   // The records as genuine 429s would have left them for the current
   // identity (tests set them directly).  A seat applies to `seatFiles`
   // (default: the files given a plan).
-  function learnPolicy({ seat = null, seatFiles = null, plans = {}, cooldowns = {}, files = {}, readFiles = [] } = {}) {
+  function learnPolicy({ seat = null, seatFiles = null, plans = {}, cooldowns = {}, files = {}, readFiles = [], firstScans = [] } = {}) {
     const policy = metadataTestHooks.getFigmaRateLimitPolicy();
     const now = Date.now();
     const record = policy.identity ? policy.records.identities[policy.identity] : policy.records.unkeyed;
@@ -516,6 +517,10 @@ function schedulerCases() {
     }
     for (const fileKey of readFiles) {
       record.files[fileHash(fileKey)] = { ...(record.files[fileHash(fileKey)] || { seat: null, seatAt: null }), readAt: now };
+    }
+    // [projectId, fileKey]: that project's first scan of the file has read.
+    for (const [projectId, fileKey] of firstScans) {
+      policy.records.firstScans[policy.keyer.projectFile(projectId, fileKey)] = now;
     }
     Object.assign(record.cooldowns, cooldowns);
     for (const [fileKey, count] of Object.entries(files)) record.monthly.files[fileHash(fileKey)] = count;
@@ -1208,10 +1213,12 @@ function schedulerCases() {
     }
   });
 
-  schedulerTest('Y4 / Y12: a first scan of a file this identity already read sends no tier 1; a first scan respects a wait that starts during it', { timeout: 30000 }, async () => {
+  schedulerTest('Y4 / Y12: a first scan of a file this project and identity already read sends no tier 1; a first scan respects a wait that starts during it', { timeout: 30000 }, async () => {
     await withRealParserProject('PR-7 r3 first scan read before', {}, async ({ projectId, activationToken, key, requests }) => {
       metadataTestHooks.updateFigmaRequestState({ noMetaAt: Date.now() });
-      learnPolicy({ readFiles: [key] });
+      // Fix round 5: the account's read alone no longer blocks a project's
+      // first scan; this project's own first scan must have read too.
+      learnPolicy({ readFiles: [key], firstScans: [[projectId, key]] });
       await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'initial');
       assert.deepEqual(apiOnly(requests), [], 'no depth=1 and no read (Y4, C8)');
     });
@@ -1481,6 +1488,218 @@ function schedulerCases() {
     } finally {
       resetPolicyState();
     }
+  });
+
+  // ---------- PR-7 fix round 5 ----------
+
+  // A file with two pages, each with one image, answered for `fileKey`.
+  const twoPageDocument = (version = '1') => ({ version, lastModified: '2026-12-01T10:00:00Z', document: { id: '0:0', type: 'DOCUMENT', children: [
+    { id: '1:1', type: 'CANVAS', name: 'Page One', children: [{ id: '2:1', type: 'RECTANGLE', name: 'Hero', fills: [{ type: 'IMAGE', imageRef: 'img-hero' }] }] },
+    { id: '3:1', type: 'CANVAS', name: 'Page Two', children: [{ id: '4:1', type: 'RECTANGLE', name: 'Cover', fills: [{ type: 'IMAGE', imageRef: 'img-cover' }] }] },
+  ] } });
+  const twoPageAnswers = (fileKey, version = () => '1') => (endpoint) => {
+    if (!endpoint.startsWith(`/v1/files/${fileKey}`)) return null;
+    if (endpoint.startsWith(`/v1/files/${fileKey}/meta`)) {
+      return apiResponse(200, { file: { name: 'F', version: version(), last_touched_at: '2026-12-01T10:00:00Z' } });
+    }
+    if (endpoint.startsWith(`/v1/files/${fileKey}/images`)) {
+      return apiResponse(200, { meta: { images: { 'img-hero': 'https://cdn.figma.test/hero.png', 'img-cover': 'https://cdn.figma.test/cover.png' } } });
+    }
+    return apiResponse(200, twoPageDocument(version()));
+  };
+  const storedRowOf = (projectId) => {
+    const project = storeInstance.data.projects.find(item => item.id === projectId);
+    return project && project.figmaSession && Array.isArray(project.figmaSession.trackedFiles)
+      ? project.figmaSession.trackedFiles[0]
+      : null;
+  };
+  const readSucceeded = (projectId) => waitFor(() => {
+    const row = storedRowOf(projectId);
+    return !!(row && row.fileFetchStatus === 'success');
+  });
+
+  schedulerTest('Round 5 item 1 (Neon r5 B1, Fable r5 F1): a deleted or unshared link fails only its own file at connect; healthy projects keep /meta', { timeout: 60000 }, async () => {
+    for (const status of [404, 403]) {
+      let deadKey = null;
+      await withRealParserProject(`PR-7 r5 healthy ${status}`, {
+        respond: (endpoint) => {
+          if (endpoint === '/v1/me') return apiResponse(200, { id: 'r5-dead-link-user' });
+          if (deadKey && endpoint.startsWith(`/v1/files/${deadKey}`)) return apiResponse(status, {});
+          return null;
+        },
+      }, async ({ projectId: healthyId, key: healthyKey, requests, api }) => {
+        const dead = await createSyntheticFigmaScanProject(`PR-7 r5 dead ${status}`, 'entire-file');
+        deadKey = dead.fileKey;
+        await callIpcRaw('projects:pause', dead.projectId);
+        await callIpcRaw('projects:start-watching', healthyId);
+        const healthyToken = metadataTestHooks.getActiveWatchingActivationToken(healthyId);
+        metadataTestHooks.adoptFigmaIdentity(metadataTestHooks.getFigmaQuotaKeyer().identity('r5-dead-link-user'));
+        requests.length = 0;
+        try {
+          assert.equal((await callIpcRaw('figma:connect', 'figd_r5-dead-link-token')).success, true);
+          assert.ok(await waitFor(async () => (await callIpcRaw('figma:status')).linkChecksPending === 0));
+          assert.ok(apiOnly(requests).includes(`/v1/files/${deadKey}/meta`), 'the dead file was checked');
+          assert.deepEqual(tier1For(requests, deadKey), [], 'no tier 1 for the dead file');
+          assert.equal((await callIpcRaw('figma:status')).metaScopeMissing, false, `${status}: the token is not judged by one file`);
+          const deadRow = storedRowOf(dead.projectId);
+          assert.equal(deadRow.fileFetchFailureReason, status === 404 ? 'file-not-found' : 'access-denied', 'the dead file shows its own reason');
+          assert.equal(deadRow.failureCategory, 'file-access');
+          assert.match(deadRow.warning || '', /could not read this Figma file/);
+          // The healthy project still uses /meta for its version checks.
+          api.version = String(Number(api.version) + 1);
+          requests.length = 0;
+          await atLaterTime(10 * MINUTE, () => metadataTestHooks.runFigmaPollWithTrigger(healthyId, healthyToken, 'timer'));
+          assert.deepEqual(apiOnly(requests), [`/v1/files/${healthyKey}/meta`], `${status}: the healthy project keeps its tier 3 check`);
+        } finally {
+          await callIpcRaw('figma:disconnect');
+          await callIpcRaw('projects:delete', dead.projectId);
+        }
+      });
+    }
+  });
+
+  schedulerTest('Round 5 item 2 (Fable r5 F2): a project\'s first scan reads once even if the account read the file before; later scans follow the rules', { timeout: 60000 }, async () => {
+    let version = '1';
+    await withRealParserProject('PR-7 r5 first scans', { respond: twoPageAnswers('FIRSTSCANR5', () => version) }, async ({ requests }) => {
+      const create = async (name, pageId) => {
+        const created = await callIpcRaw('projects:create', name, 'branding', 'current-page',
+          `https://www.figma.com/file/FIRSTSCANR5/Design?page-id=${encodeURIComponent(pageId)}`);
+        assert.ok(created && created.id, JSON.stringify(created));
+        return created.id;
+      };
+      const pageOne = await create('PR-7 r5 page one', '1:1');
+      assert.ok(await readSucceeded(pageOne), 'the first project reads');
+      assert.equal(metadataTestHooks.hasFigmaIdentityReadFile('FIRSTSCANR5'), true);
+      // (a) Another page of the same file, in a new project.
+      const pageTwo = await create('PR-7 r5 page two', '3:1');
+      assert.ok(await readSucceeded(pageTwo), `another page reads: ${JSON.stringify(storedRowOf(pageTwo))}`);
+      // (b) The same link again after the project was deleted.
+      await callIpcRaw('projects:delete', pageTwo);
+      const relinked = await create('PR-7 r5 relinked', '3:1');
+      assert.ok(await readSucceeded(relinked), `a relink reads: ${JSON.stringify(storedRowOf(relinked))}`);
+      // (c) A first link added to an existing project.
+      const plain = await callIpcRaw('projects:create', 'PR-7 r5 no link yet', 'branding', 'current-page', null);
+      assert.ok(plain && plain.id);
+      const linked = await callIpcRaw('projects:set-figma-link', plain.id,
+        { url: 'https://www.figma.com/file/FIRSTSCANR5/Design?page-id=1%3A1', scopeMode: 'current-page' });
+      assert.equal(linked && linked.success, true, JSON.stringify(linked));
+      if (!metadataTestHooks.getActiveWatchingActivationToken(plain.id)) await callIpcRaw('projects:start-watching', plain.id);
+      assert.ok(await readSucceeded(plain.id), `a first link reads: ${JSON.stringify(storedRowOf(plain.id))}`);
+      // Later background scans of that project follow the normal rules.
+      version = '2';
+      requests.length = 0;
+      const token = metadataTestHooks.getActiveWatchingActivationToken(plain.id);
+      await atLaterTime(10 * MINUTE, () => metadataTestHooks.runFigmaPollWithTrigger(plain.id, token, 'timer'));
+      assert.deepEqual(tier1For(requests, 'FIRSTSCANR5'), [], 'a later timer scan does not read an unknown-plan file');
+      await atLaterTime(20 * MINUTE, () => metadataTestHooks.runFigmaPollWithTrigger(plain.id, token, 'initial'));
+      assert.deepEqual(tier1For(requests, 'FIRSTSCANR5'), [], 'nor does a later first scan of the same project');
+      for (const id of [pageOne, relinked, plain.id]) await callIpcRaw('projects:delete', id);
+    });
+  });
+
+  schedulerTest('Round 5 item 2: a first scan during a real wait sends nothing', { timeout: 30000 }, async () => {
+    let armed = false;
+    await withRealParserProject('PR-7 r5 first scan wait', {
+      respond: (endpoint) => {
+        // A wait starts right after the link check (as a 429 elsewhere records it).
+        if (armed && endpoint === '/v1/files/WAITFIRSTR5?depth=1') learnPolicy({ cooldowns: { unknown: Date.now() + 10 * MINUTE } });
+        return twoPageAnswers('WAITFIRSTR5')(endpoint);
+      },
+    }, async ({ requests }) => {
+      armed = true;
+      const created = await callIpcRaw('projects:create', 'PR-7 r5 wait first', 'branding', 'current-page',
+        'https://www.figma.com/file/WAITFIRSTR5/Design?page-id=1%3A1');
+      assert.ok(created && created.id, JSON.stringify(created));
+      await new Promise(resolve => setTimeout(resolve, 300));
+      assert.deepEqual(apiOnly(requests).filter(endpoint => endpoint.startsWith('/v1/files/WAITFIRSTR5')),
+        ['/v1/files/WAITFIRSTR5?depth=1'], 'only the link check; the first scan waits');
+      await callIpcRaw('projects:delete', created.id);
+    });
+  });
+
+  schedulerTest('Fable r5 X3 / Round 5 item 2: a first read is spent even when it fails, and a package scan\'s read counts as the project\'s first scan', { timeout: 30000 }, async () => {
+    await withRealParserProject('PR-7 r5 failed first read', {
+      respond: (endpoint, { key }) => (endpoint === `/v1/files/${key}` ? apiResponse(500, {}) : null),
+    }, async ({ projectId, activationToken, key, requests, api }) => {
+      await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'initial');
+      assert.equal(tier1For(requests, key).length, 1, 'one attempt');
+      api.version = '8';
+      requests.length = 0;
+      // Even with the stored scan state gone (as a sign-in purges it).
+      metadataTestHooks.purgeAllFigmaScanStateForTest();
+      await atLaterTime(10 * MINUTE, () => metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'initial'));
+      assert.deepEqual(tier1For(requests, key), [], 'not tried again on its own');
+    });
+    await withRealParserProject('PR-7 r5 package first', {}, async ({ projectId, activationToken, key, requests, api }) => {
+      await callIpcRaw('projects:pre-package-scan', projectId);
+      assert.ok(tier1For(requests, key).length >= 1, 'the package scan read it');
+      api.version = '8';
+      requests.length = 0;
+      metadataTestHooks.purgeAllFigmaScanStateForTest();
+      await atLaterTime(10 * MINUTE, () => metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'initial'));
+      assert.deepEqual(tier1For(requests, key), [], 'a first scan after it does not read again');
+    });
+  });
+
+  schedulerTest('Fable r5 X4 / X8: a package scan and a link check stop after a 429 on their own upgrader /me', { timeout: 30000 }, async () => {
+    await withRealParserProject('PR-7 r5 own me 429', {
+      respond: (endpoint) => (endpoint === '/v1/me' ? apiResponse(429, {}, { 'Retry-After': '120' }) : null),
+    }, async ({ projectId, requests }) => {
+      metadataTestHooks.adoptFigmaIdentity(null);
+      metadataTestHooks.resetFigmaIdentityLearningForTest();
+      const scan = await callIpcRaw('projects:pre-package-scan', projectId);
+      assert.ok(scan && scan.error, 'the package scan fails closed');
+      assert.deepEqual(apiOnly(requests), ['/v1/me'], 'nothing after its own /me (X4)');
+      resetPolicyState();
+      metadataTestHooks.adoptFigmaIdentity(null);
+      requests.length = 0;
+      const created = await callIpcRaw('projects:create', 'PR-7 r5 link own me', 'branding', 'entire-file',
+        'https://www.figma.com/file/OWNMELINKR5/Link');
+      assert.equal(created && created.error, 'figma_rate_limited');
+      assert.deepEqual(apiOnly(requests), ['/v1/me'], 'nothing after its own /me (X8)');
+    });
+  });
+
+  schedulerTest('Fable r5 X7: an ordinary link check never joins a connect check of the same file', { timeout: 30000 }, async () => {
+    let gate = null;
+    let release = () => {};
+    let metaCalls = 0;
+    await withRealParserProject('PR-7 r5 join', {
+      respond: async (endpoint) => {
+        if (endpoint === '/v1/me') return apiResponse(200, { id: 'r5-join-user' });
+        if (!endpoint.startsWith('/v1/files/JOINKEYR5')) return null;
+        if (endpoint === '/v1/files/JOINKEYR5/meta') {
+          if (!gate) return apiResponse(200, { file: { name: 'F', version: '1', last_touched_at: '2026-12-01T10:00:00Z' } });
+          metaCalls += 1;
+          if (metaCalls === 1) await gate;
+          return apiResponse(403, {});
+        }
+        return apiResponse(200, twoPageDocument());
+      },
+    }, async () => {
+      const created = await callIpcRaw('projects:create', 'PR-7 r5 join', 'branding', 'entire-file',
+        'https://www.figma.com/file/JOINKEYR5/Join');
+      assert.ok(created && created.id, JSON.stringify(created));
+      await callIpcRaw('projects:pause', created.id);
+      metadataTestHooks.adoptFigmaIdentity(metadataTestHooks.getFigmaQuotaKeyer().identity('r5-join-user'));
+      gate = new Promise(resolve => { release = resolve; });
+      try {
+        assert.equal((await callIpcRaw('figma:connect', 'figd_r5-join-token')).success, true);
+        assert.ok(await waitFor(() => metaCalls >= 1), 'the connect check is waiting on /meta');
+        // The user's own link check of the same file runs by itself: it may
+        // fall back to depth=1 and succeeds.
+        const linkEdit = await Promise.race([
+          callIpcRaw('projects:set-figma-link', created.id, { url: 'https://www.figma.com/file/JOINKEYR5/Join', scopeMode: 'entire-file' }),
+          new Promise(resolve => setTimeout(() => resolve('joined the connect check'), 2000)),
+        ]);
+        assert.equal(linkEdit && linkEdit.success, true, JSON.stringify(linkEdit));
+      } finally {
+        release();
+        await waitFor(async () => (await callIpcRaw('figma:status')).linkChecksPending === 0);
+        await callIpcRaw('figma:disconnect');
+        await callIpcRaw('projects:delete', created.id);
+      }
+    });
   });
 
   schedulerTest('M3: a wait end is "in about N min/hours" or "after <date>", on any day of the month', () => {

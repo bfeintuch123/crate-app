@@ -3257,6 +3257,36 @@ function getFigmaConnectPreflightsPending() {
   return figmaConnectPreflightRun ? figmaConnectPreflightRun.pending : 0;
 }
 
+// PR-7 fix round 5: a connect check found one linked file unavailable (a
+// 403 or 404 on its /meta).  The connection warning is lifted, and that file
+// alone shows the honest file-access reason.
+function scopeModeOf(project) {
+  return getProjectFigmaScopeMode(project);
+}
+
+function markFigmaFileUnavailableAfterConnect(projectId, trackedFile, scopeMode, reason) {
+  ensureProjectFigmaSession(projectId);
+  const cleared = clearProjectFigmaConnectionUnavailable(projectId, []);
+  const currentPage = scopeMode !== FIGMA_SCOPE_ENTIRE_FILE;
+  const fileFetchFailureReason = reason === 'access-denied' ? 'access-denied' : 'file-not-found';
+  const merged = mergeFigmaScopeEntriesIntoSession(projectId, [{
+    fileKey: trackedFile.key,
+    primaryKey: trackedFile.key,
+    scopeMode: currentPage ? FIGMA_SCOPE_CURRENT_PAGE : FIGMA_SCOPE_ENTIRE_FILE,
+    lockStatus: currentPage ? 'unresolved' : 'entire-file',
+    lockedPageId: null,
+    lockedPageName: null,
+    statusReason: null,
+    failureCategory: 'file-access',
+    warning: 'Crate could not read this Figma file. No Figma assets from this file will be captured in this scan.',
+    fileFetchStatus: 'failed',
+    fileFetchFailureReason,
+    assetFetchStatus: 'not-attempted',
+    assetFetchFailureReason: null,
+  }]);
+  return !!(cleared || merged);
+}
+
 // A watching project whose link check passed (or that waits for Figma)
 // polls.
 function startFigmaPollingAfterLinkCheck(projectId) {
@@ -3323,6 +3353,16 @@ function startFigmaConnectPreflights() {
         // A 429 is not a broken connection: the project never stops polling.
         if (preflight.error === 'figma_rate_limited') {
           holdForRateLimit(projectId, getFigmaRateLimitRetryAt(projectId, latest));
+          return;
+        }
+        // PR-7 fix round 5: a deleted or unshared file is not a broken
+        // connection either.  Only that file shows it (PR-1's file-access
+        // reason); the token is not judged and the project keeps polling.
+        if (preflight.error === 'figma_file_unavailable' && preflight.failedFile) {
+          if (markFigmaFileUnavailableAfterConnect(projectId, preflight.failedFile, scopeModeOf(latest), preflight.fileUnavailableReason)) {
+            sendToRenderer('project:updated', { projectId });
+          }
+          startFigmaPollingAfterLinkCheck(projectId);
           return;
         }
         const warningUpdate = markProjectFigmaConnectionUnavailable(projectId);
@@ -4132,6 +4172,7 @@ async function preflightTrackedFigmaLocator(locator, scopeMode, { signal = null,
   if (signal && signal.aborted) return { success: false, error: 'figma_check_cancelled' };
 
   let finalError = 'figma_verification_failed';
+  let fileUnavailableReason = null;
   const deadlineAt = Date.now() + FIGMA_LINK_PREFLIGHT_DEADLINE_MS;
   // A token known to lack /meta goes straight to the depth=1 source.
   const noMeta = getFigmaRequestState().noMetaAt !== null;
@@ -4221,6 +4262,7 @@ async function preflightTrackedFigmaLocator(locator, scopeMode, { signal = null,
     }
 
     const error = figmaLinkPreflightErrorForReason(validation && validation.reason);
+    if (error === 'figma_file_unavailable' && !fileUnavailableReason) fileUnavailableReason = validation.reason;
     if (
       error === 'figma_not_connected' ||
       error === 'figma_invalid_token' ||
@@ -4233,7 +4275,12 @@ async function preflightTrackedFigmaLocator(locator, scopeMode, { signal = null,
     else if (error === 'figma_file_unavailable' && finalError === 'figma_verification_failed') finalError = error;
   }
 
-  return { success: false, error: finalError };
+  return {
+    success: false,
+    error: finalError,
+    // PR-7 fix round 5: which access failure made the file unavailable.
+    ...(finalError === 'figma_file_unavailable' && fileUnavailableReason ? { fileUnavailableReason } : {}),
+  };
 }
 
 async function preflightProjectFigmaConnection(project, { signal = null, connectCheck = false } = {}) {
@@ -4242,7 +4289,13 @@ async function preflightProjectFigmaConnection(project, { signal = null, connect
   const preflights = [];
   for (const trackedFile of trackedFiles) {
     const preflight = await preflightTrackedFigmaLocator(trackedFile, scopeMode, { signal, connectCheck });
-    if (!preflight.success) return { success: false, error: preflight.error };
+    if (!preflight.success) {
+      return {
+        success: false,
+        error: preflight.error,
+        ...(preflight.fileUnavailableReason ? { failedFile: trackedFile, fileUnavailableReason: preflight.fileUnavailableReason } : {}),
+      };
+    }
     preflights.push(preflight);
   }
   return { success: true, preflights };
@@ -16412,8 +16465,11 @@ async function readFigmaScanOutcome({
     // again after a reconnect, a sign-in or a relink) and only with the key
     // (D5: no automatic tier 1 without it).
     const startPolicy = getFigmaRateLimitPolicy();
+    // Fix round 5: also when the account read the file before, if this
+    // project's first scan of it has not read yet.
     const mayFirstRead = (fileKey, policy = getFigmaRateLimitPolicy()) => (
-      !!policy.keyer && !!policy.identity && !hasFigmaIdentityReadFile(fileKey, policy)
+      !!policy.keyer && !!policy.identity &&
+      (!hasFigmaIdentityReadFile(fileKey, policy) || !hasFigmaProjectFirstScan(projectId, fileKey, policy))
     );
     const restrictedProject = scanTrackedFiles.some(entry => entry && getFigmaTier1Mode(entry.key, startPolicy) !== 'open');
     const initialFirstRead = trigger === 'initial' &&
@@ -16504,6 +16560,7 @@ async function readFigmaScanOutcome({
         if (entry && entry.readDecision === 'read') readKeys.push(entry.fileKey, entry.primaryKey);
       }
       markFigmaFilesReadByIdentity(readKeys.filter(key => typeof key === 'string'));
+      markFigmaProjectFirstScan(projectId, readKeys.filter(key => typeof key === 'string'));
     }
     // Only a current scan may record what it learned about the token.
     const requestStatePatch = {};
@@ -17196,6 +17253,8 @@ function getFigmaQuotaKeyer(now = Date.now()) {
       keyer = Object.freeze({
         identity: (userId) => mac(`identity:${userId}`),
         file: (fileKey) => mac(`file:${fileKey}`),
+        // A project's own link to a file (fix round 5, first scans).
+        projectFile: (projectId, fileKey) => mac(`project-file:${projectId}\0${fileKey}`),
       });
     }
     figmaQuotaKeyerCache = { keyer, checkedAt: now };
@@ -17253,7 +17312,15 @@ function readFigmaQuotaRecords(now = Date.now()) {
     files: {},
     identities: {},
     unkeyed: { cooldowns: {}, monthly: { month, files: {}, planTotals: {} } },
+    // projectFileHash -> when that project's first scan of the file read it
+    // (fix round 5).  Kept like the rest; bounded.
+    firstScans: {},
   };
+  const firstScans = Object.entries(isFigmaPolicyRecord(source.firstScans) ? source.firstScans : {})
+    .slice(-FIGMA_QUOTA_LIMITS.files * FIGMA_QUOTA_READ_SLACK);
+  for (const [hash, at] of firstScans) {
+    if (FIGMA_QUOTA_HASH_PATTERN.test(hash) && Number.isSafeInteger(at) && at <= now) records.firstScans[hash] = at;
+  }
   const rawUnkeyed = isFigmaPolicyRecord(source.unkeyed) ? source.unkeyed : {};
   records.unkeyed.cooldowns = normalizeFigmaQuotaCooldowns(rawUnkeyed.cooldowns, now);
   // Counts made with no identity are kept whole (fix round 4, Neon r4 M1).
@@ -17330,6 +17397,10 @@ function writeFigmaQuotaRecords(records, now = Date.now()) {
     delete records.files[fileHash];
     planExcess -= 1;
   }
+  const firstScans = Object.entries(records.firstScans || {}).sort((left, right) => left[1] - right[1]);
+  for (const [hash] of firstScans.slice(0, Math.max(0, firstScans.length - FIGMA_QUOTA_LIMITS.files))) {
+    delete records.firstScans[hash];
+  }
   try {
     store.set(FIGMA_QUOTA_RECORDS_KEY, {
       version: FIGMA_QUOTA_RECORDS_VERSION,
@@ -17337,6 +17408,7 @@ function writeFigmaQuotaRecords(records, now = Date.now()) {
       files: records.files,
       identities: records.identities,
       unkeyed: records.unkeyed,
+      firstScans: records.firstScans || {},
     });
   } catch (error) {
     console.warn('[crate][figma] rate-limit records write failed:', sanitizeFigmaRendererIssue(error));
@@ -17415,6 +17487,29 @@ function markFigmaFilesReadByIdentity(fileKeys, now = Date.now()) {
     changed = true;
   }
   if (changed) writeFigmaQuotaRecords(policy.records, now);
+}
+
+// PR-7 fix round 5 (Bryant, option A): a project's first scan of a tracked
+// file may read once, whatever the account read before (another page of the
+// same file, a relink after a delete, a first link added to a project).
+// Once that scan read it, the project's later scans follow the normal rules.
+function markFigmaProjectFirstScan(projectId, fileKeys, now = Date.now()) {
+  const policy = getFigmaRateLimitPolicy(now);
+  if (!policy.keyer || typeof projectId !== 'string' || !projectId) return;
+  let changed = false;
+  for (const fileKey of fileKeys) {
+    if (typeof fileKey !== 'string' || !FIGMA_POLICY_FILE_KEY_PATTERN.test(fileKey)) continue;
+    const hash = policy.keyer.projectFile(projectId, fileKey);
+    if (policy.records.firstScans[hash]) continue;
+    policy.records.firstScans[hash] = now;
+    changed = true;
+  }
+  if (changed) writeFigmaQuotaRecords(policy.records, now);
+}
+
+function hasFigmaProjectFirstScan(projectId, fileKey, policy = getFigmaRateLimitPolicy()) {
+  if (!policy.keyer || typeof projectId !== 'string' || typeof fileKey !== 'string') return false;
+  return !!policy.records.firstScans[policy.keyer.projectFile(projectId, fileKey)];
 }
 
 // Whether this identity has already read a file in a scan (C8): then a
@@ -27568,10 +27663,14 @@ end if`;
 
         // A 429 here also tells Crate the seat and plan (the request observer).
         // A file this package scan read is noted for the first-scan rule (C8).
-        markFigmaFilesReadByIdentity((figmaScanResult.scopeEntries || [])
-          .filter(entry => entry && entry.readDecision === 'read')
-          .flatMap(entry => [entry.fileKey, entry.primaryKey])
-          .filter(key => typeof key === 'string'));
+        {
+          const packageReadKeys = (figmaScanResult.scopeEntries || [])
+            .filter(entry => entry && entry.readDecision === 'read')
+            .flatMap(entry => [entry.fileKey, entry.primaryKey])
+            .filter(key => typeof key === 'string');
+          markFigmaFilesReadByIdentity(packageReadKeys);
+          markFigmaProjectFirstScan(projectId, packageReadKeys);
+        }
         mergeFigmaScopeEntriesIntoSession(projectId, figmaScanResult.scopeEntries || []);
         // Anything read before this pass may no longer overwrite what it wrote.
         noteFigmaReadWritten(projectId, getFigmaReadOrderKeys(scanTrackedFiles), prePackageReadSequence);
