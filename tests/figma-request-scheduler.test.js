@@ -1691,6 +1691,12 @@ function schedulerCases() {
     assert.equal(result.success, true);
     assert.ok(await waitFor(async () => (await callIpcRaw('figma:status')).linkChecksPending === 0));
   };
+  require('./astra-r8-cases')({
+    schedulerTest, withRealParserProject, apiResponse, metadataTestHooks, callIpcRaw,
+    connectAstra, astraUserId, storeInstance, roundTripFakeStore, learnPolicy,
+    fileRequestsFor, workspaceEntryOf, storedRowOf, atLaterTime,
+  });
+
   for (const plan of ['unknown', 'pro']) {
     schedulerTest(`Round 7 item 1 (Astra r7 A1, ${plan}): after Retry-After expires a refused version stays unverified`, { timeout: 60000 }, async () => {
       let status = 200;

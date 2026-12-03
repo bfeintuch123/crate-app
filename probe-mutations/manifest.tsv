@@ -34,3 +34,4 @@ R7-06-answered-check-keeps-the-refusal.patch	tests/figma-request-scheduler.test.
 N7-01-no-meta-noted-file-falls-back-to-depth1.patch	tests/figma-request-scheduler.test.js	^Round 7 \(Neon r7 N7-01\)
 N7-02-rebuild-covers-an-existing-warning-with-the-note.patch	tests/figma-request-scheduler.test.js	^Round 7 \(Neon r7 N7-02\)
 N7-03-refused-check-not-cleared-on-200-timer.patch	tests/figma-request-scheduler.test.js	^Round 6 \(b\)
+astra-r8-badge-during-wait.patch	tests/figma-request-scheduler.test.js	^Round 7 \(Neon r7 N7-02\)

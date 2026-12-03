@@ -1,0 +1,11 @@
+--- a/main.js
++++ b/main.js
+@@ -8985,7 +8985,7 @@
+       // PR-7 round 5c: one fixed value, only for a version check Figma
+       // refused at connect (the row round 5b stores), so the badge can say
+       // so.  No name, key, link, note text or identity.
+-      ...(figmaScanStatus === 'waiting' && hasFigmaVersionRefusal(sessionEntry)
++      ...(hasFigmaVersionRefusal(sessionEntry)
+         ? { figmaScanNote: 'version-not-checked' }
+         : {}),
+     };
