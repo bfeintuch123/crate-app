@@ -14226,6 +14226,13 @@ function applyFigmaReadOrder(projectId, outcome) {
       kept.push(entry);
     } else if (wasRead(entry)) {
       if (typeof entry.fileKey === 'string') staleFileKeys.add(entry.fileKey);
+    } else if (entry.readDecision === 'unchanged') {
+      // Fix round 2 (Fable N1): `unchanged` is decided only when the live
+      // version equals the stored row's and the row is complete, so its lock
+      // is the live version's lock.  Kept: watching again after a package
+      // scan gets the page back from an unchanged poll.  The stale-lock
+      // protection (Fable L2) stays for paced, low-seat and retry-paced.
+      kept.push(entry);
     } else {
       const withoutLock = { ...entry };
       for (const field of FIGMA_LOCK_FIELDS) delete withoutLock[field];
@@ -27003,6 +27010,11 @@ end if`;
         // the same file that is already running instead of starting another,
         // and waits at most FIGMA_PREPACKAGE_READ_WAIT_MS.  A read it could
         // not finish is a failed read, so packaging stays blocked.
+        // The token is read once for the whole package scan (fix round 1,
+        // Neon M3): the read, and any URL refresh of its downloads.  Read
+        // before the owner opens (fix round 2, Fable L4), so a failed read
+        // never leaves an owner open.
+        const prePackageToken = await parser.getStoredToken();
         const prePackageReadOwner = openFigmaReadOwner(projectId, 'pre-package');
         const prePackageReadSequence = nextFigmaReadSequence();
         // D3 (PR-3b-3): after the live version check, a completed read of
@@ -27011,9 +27023,6 @@ end if`;
         // this package fails closed as "still reading".
         let figmaStillReadingBytes = null;
         let figmaScanResult;
-        // The token is read once for the whole package scan (fix round 1,
-        // Neon M3): the read, and any URL refresh of its downloads.
-        const prePackageToken = await parser.getStoredToken();
         figmaPrePackageReadOwners.set(projectId, prePackageReadOwner);
         try {
           figmaScanResult = await parser.autoTrackScan({

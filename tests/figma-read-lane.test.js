@@ -1018,6 +1018,21 @@ test('a file this poll did not read reports the read that wrote its row, so a ne
   for (const field of ['lockStatus', 'lockedPageId', 'lockedPageName', 'statusReason']) {
     assert.equal(field in merged[0], false, `its stored ${field} is not replayed`);
   }
+  // Fix round 2 (Fable N1): an `unchanged` file's stored lock is the live
+  // version's lock (decided against the live version, complete row), so it
+  // is replayed: watching again after a package scan gets the page back.
+  const unchangedJob = {
+    ...importJob(lane, world, 'P1', 0, { assetsFound: 0, readSequence: 11 }),
+    readKeySequences: { 'K\0scope:current-page': 7 },
+    scanResult: { files: [], errors: [], warnings: [], scopeEntries: [{
+      primaryKey: 'K', fileKey: 'K', readDecision: 'unchanged', lockStatus: 'locked', lockedPageId: '1:1', lockedPageName: 'Page One',
+      statusReason: null,
+    }] },
+  };
+  assert.equal((await lane.submitFigmaCommit('P1', unchangedJob)).committed, true, 'the unchanged poll lands');
+  const replayed = plain(world.mergedEntries.at(-1));
+  assert.deepEqual([replayed[0].lockStatus, replayed[0].lockedPageId, replayed[0].lockedPageName], ['locked', '1:1', 'Page One'],
+    'its stored lock is replayed');
   // A file it did read uses the poll's own number.
   assert.equal(lane.figmaKeyReadSequence({ 'X\0s': 3 }, 'K', 'scope:current-page', 10), 10);
   assert.equal(lane.figmaKeyReadSequence({ 'K\0scope:current-page': 0 }, 'K', 'scope:current-page', 10), 0, 'after a restart: 0');
