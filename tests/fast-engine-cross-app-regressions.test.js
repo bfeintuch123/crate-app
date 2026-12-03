@@ -707,6 +707,344 @@ test('main.js behavioral IPC coalescing: preserves valid caller over later stale
   assert.equal(nonElectronEmitted[1].payload.delta.changed, true);
 });
 
+test('main.js behavioral project write: mutateProject through the per-project SQLite store resolves each project row once and stores the same rows (write cost)', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'crate-fe-write-cost-'));
+  let store = null;
+  t.after(() => {
+    if (store) store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const realDir = fs.realpathSync.native(dir);
+  const assets = path.join(realDir, 'Assets');
+  fs.mkdirSync(assets);
+  store = new CrateSqliteStore({ userDataRealPath: realDir, defaults: { projects: [] } });
+
+  // The real write path and the real row-key functions, over the real per-project store. Only fs.realpathSync.native
+  // is wrapped, to count path lookups. Every other step of a write is a no-op here, so the counts below are exact.
+  let lookups = 0;
+  const realpathSync = Object.assign((...args) => fs.realpathSync(...args), {
+    native: (...args) => { lookups += 1; return fs.realpathSync.native(...args); },
+  });
+  const ctx = {
+    fs: { ...fs, realpathSync },
+    path,
+    crypto,
+    URL,
+    store,
+    getProjects: () => { throw new Error('a per-project write must not read the whole project list'); },
+    migrateProjectFigmaLinkPrivacy: () => false,
+    clearPersistedCurrentSessionFilesystemEvidence: () => false,
+    normalizeProjectAssetReviewState: () => false,
+    clearFileVisualProjectCache: () => {},
+    capturePsdReceiptHeldMembers: () => null,
+    createLiveObservedFileStageContext: () => null,
+    safelyEnsureProjectProvenance: () => {},
+    retireRemovedPsdReceiptHolds: () => {},
+    scheduleNeedsSaveNotificationSync: () => {},
+    pruneExcludedAutoCapturedFiles: () => false,
+    cleanupBroadObserverProjectState: () => false,
+    pruneShadowedExcludedPendingRecords: () => false,
+    shouldKeepPendingFileForSession: () => true,
+    isWeakBroadObserverFile: () => false,
+    getFileCaptureSource: file => file.source,
+    pruneLiveEvidenceLedger: () => {},
+    sanitizeEmbeddedPsdAssetName: name => `${name || ''}`,
+  };
+  vm.runInNewContext([
+    sliceMain('function normalizeTrackedFilePath(', '// L1: Cache stat results'),
+    sliceMain('function deduplicateFiles(', 'const LIVE_CAPTURE_DECISIONS'),
+    sliceMain('function getTrackedFileKeySet(', '// Request-local indexes'),
+    sliceMain('function normalizeAutoCaptureProjectState(', 'function buildAutoCaptureFileEntry('),
+    sliceMain('function getEmbeddedPsdDedupKey(', '// --- lsof Polling'),
+    sliceMain('function mutateProject(', '// FIX 2 (C2): Track in-flight pre-package scans'),
+  ].join('\n'), ctx);
+
+  const at = name => path.join(assets, name);
+  const rowsOf = {
+    linked: index => ({ path: at(`Linked_${index}.png`), name: `Linked_${index}.png`, ext: '.png', addedAt: 1, source: 'indd-linked', projectRole: 'asset' }),
+    figma: index => ({ path: at(`Figma_${index}.png`), name: `Figma_${index}.png`, ext: '.png', addedAt: 1, source: 'figma-auto',
+      figmaFileKey: 'SYNTHETICKEY', figmaAssetDedupKey: `SYNTHETICKEY:ref-${index}` }),
+    embedded: index => ({ path: at(`Art_${index % 4}.psd`), name: `Layer_${index}.png`, ext: '.png', addedAt: 1, source: 'scan-on-save-embedded',
+      embedded: true, parentPsd: at(`Art_${index % 4}.psd`), embeddedOriginalName: `Layer_${index}.png`, embeddedIndex: index }),
+  };
+  const write = (files, pendingFiles = []) => {
+    store.upsertProject({ id: 'proj-write-cost', name: 'Write cost', status: 'paused', files, pendingFiles });
+    lookups = 0;
+    ctx.mutateProject('proj-write-cost', () => ({}));
+    return { lookups, stored: store.getProjectById('proj-write-cost') };
+  };
+
+  // 1. One lookup per project row, at two sizes, for linked, Figma and logical embedded Photoshop rows. Every row is
+  //    read back from SQLite as a new object, as in the app, and every row is stored again unchanged.
+  for (const [kind, rowOf] of Object.entries(rowsOf)) {
+    for (const count of [60, 240]) {
+      const files = Array.from({ length: count }, (_, index) => rowOf(index));
+      for (const file of files) fs.writeFileSync(file.path, 'x');
+      const result = write(files);
+      assert.equal(result.lookups, count, `${kind}: ${count} project rows must cost ${count} path lookups in one write`);
+      assert.deepEqual(result.stored.files, files, `${kind}: the stored rows are unchanged`);
+      assert.deepEqual(result.stored.pendingFiles, []);
+    }
+  }
+
+  // 2. The keys carried from the dedup pass are the keys the rest of the write needs: a second spelling of a project
+  //    file is still dropped, a waiting row that is already a project file is still dropped, and each waiting row
+  //    still costs its own single lookup.
+  fs.symlinkSync(at('Linked_0.png'), at('Alias_0.png'));
+  fs.symlinkSync(at('Linked_2.png'), at('Alias_2.png'));
+  const files = [
+    rowsOf.linked(0),
+    { ...rowsOf.linked(0), path: at('Alias_0.png'), name: 'Alias_0.png' },
+    rowsOf.linked(1),
+    rowsOf.embedded(0),
+    rowsOf.embedded(0),
+  ];
+  const pendingFiles = [
+    { ...rowsOf.linked(1), path: path.join(assets, '..', 'Assets', 'Linked_1.png') },
+    rowsOf.linked(2),
+    { ...rowsOf.linked(2), path: at('Alias_2.png'), name: 'Alias_2.png' },
+  ];
+  const mixed = write(files, pendingFiles);
+  assert.equal(mixed.lookups, files.length + pendingFiles.length, 'one lookup per project row and one per waiting row');
+  assert.deepEqual(mixed.stored.files, [rowsOf.linked(0), rowsOf.linked(1), rowsOf.embedded(0)]);
+  assert.deepEqual(mixed.stored.pendingFiles, [rowsOf.linked(2)]);
+});
+
+// The real project-write path from main.js (mutateProject, normalizeAutoCaptureProjectState, deduplicateFiles, the
+// row-key functions and the excluded-record prune) over a real per-project SQLite store and real files. Only fs is
+// wrapped: every path lookup, file size read and file content read made by that code is logged in order, and a
+// test can run code just before one of them. Every other step of a write is a no-op.
+function createProjectWriteHarness(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'crate-fe-write-path-'));
+  let store = null;
+  t.after(() => {
+    if (store) store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const realDir = fs.realpathSync.native(dir);
+  const assets = path.join(realDir, 'Assets');
+  fs.mkdirSync(assets);
+  store = new CrateSqliteStore({ userDataRealPath: realDir, defaults: { projects: [] } });
+
+  const log = [];
+  let before = null;
+  const logged = (kind, call) => (target, ...rest) => {
+    if (before) before(kind, target);
+    log.push(kind);
+    return call(target, ...rest);
+  };
+  const ctx = {
+    fs: {
+      ...fs,
+      realpathSync: Object.assign((...args) => fs.realpathSync(...args), { native: logged('lookup', (...args) => fs.realpathSync.native(...args)) }),
+      statSync: logged('size', (...args) => fs.statSync(...args)),
+      readFileSync: logged('content', (...args) => fs.readFileSync(...args)),
+    },
+    path,
+    crypto,
+    URL,
+    store,
+    getProjects: () => { throw new Error('a per-project write must not read the whole project list'); },
+    migrateProjectFigmaLinkPrivacy: () => false,
+    clearPersistedCurrentSessionFilesystemEvidence: () => false,
+    normalizeProjectAssetReviewState: () => false,
+    clearFileVisualProjectCache: () => {},
+    capturePsdReceiptHeldMembers: () => null,
+    createLiveObservedFileStageContext: () => null,
+    safelyEnsureProjectProvenance: () => {},
+    retireRemovedPsdReceiptHolds: () => {},
+    scheduleNeedsSaveNotificationSync: () => {},
+    pruneExcludedAutoCapturedFiles: () => false,
+    cleanupBroadObserverProjectState: () => false,
+    shouldKeepPendingFileForSession: () => true,
+    isWeakBroadObserverFile: () => false,
+    getFileCaptureSource: file => file.source,
+    pruneLiveEvidenceLedger: () => {},
+    sanitizeEmbeddedPsdAssetName: name => `${name || ''}`,
+    getExactAppFamilyMarker: value => value || null,
+  };
+  vm.runInNewContext([
+    sliceMain('function normalizeTrackedFilePath(', '// L1: Cache stat results'),
+    sliceMain('function deduplicateFiles(', 'const LIVE_CAPTURE_DECISIONS'),
+    sliceMain('function getTrackedFileKeySet(', '// Request-local indexes'),
+    sliceMain('function normalizeAutoCaptureProjectState(', 'function buildAutoCaptureFileEntry('),
+    sliceMain('const EXCLUDED_PENDING_RECORD_VERSION = 1;', 'function createExcludedPendingRecord('),
+    sliceMain('function pruneShadowedExcludedPendingRecords(', '// The Excluded tab shows valid'),
+    sliceMain('function getEmbeddedPsdDedupKey(', '// --- lsof Polling'),
+    sliceMain('function mutateProject(', '// FIX 2 (C2): Track in-flight pre-package scans'),
+  ].join('\n'), ctx);
+
+  const at = name => path.join(assets, name);
+  const put = (name, bytes) => { fs.writeFileSync(at(name), bytes); return at(name); };
+  const row = (name, source, extra = {}) => ({ path: at(name), name, ext: path.extname(name).toLowerCase(), addedAt: 1, source, ...extra });
+  return {
+    assets, at, put, row,
+    excluded: name => ({ path: at(name), name, ext: path.extname(name).toLowerCase(), source: 'indd-linked', excludedRecordVersion: 1, excludedAt: 1 }),
+    onNext: fn => { before = fn; },
+    // deduplicateFiles alone, as plain arrays of this realm.
+    select: rows => { log.length = 0; return [...ctx.deduplicateFiles(rows)]; },
+    count: kind => log.filter(entry => entry === kind).length,
+    // True when no file was sized or read after the first path lookup.
+    diskWorkBeforeLookups: () => log.indexOf('lookup') === -1 || !log.slice(log.indexOf('lookup')).some(entry => entry !== 'lookup'),
+    write(project) {
+      store.upsertProject({ id: 'proj-write-path', name: 'Write path', status: 'paused', pendingFiles: [], ...project });
+      log.length = 0;
+      ctx.mutateProject('proj-write-path', () => ({}));
+      before = null;
+      return store.getProjectById('proj-write-path');
+    },
+  };
+}
+
+test('main.js behavioral project write: a path retargeted while a presentation or embedded-media file is read is seen by the whole write (stale path)', async t => {
+  // An accepted row is a symlink. While the write reads another row's file (its content for presentation media,
+  // its size for embedded media) another program points the symlink at a file that is waiting in Needs Review
+  // and is also remembered as excluded. The write must treat that file as accepted everywhere: the waiting row
+  // and the excluded record both go, in this same write.
+  const cases = [
+    { name: 'presentation media', slow: 'content', source: 'scan-on-save-presentation', slowName: 'Deck — image1.png' },
+    { name: 'embedded media', slow: 'size', source: 'embedded-media', slowName: 'Embedded_1.png' },
+  ];
+  for (const { name, slow, source, slowName } of cases) {
+    await t.test(name, st => {
+      const h = createProjectWriteHarness(st);
+      h.put('First.png', 'first target');
+      h.put('Second.png', 'second target');
+      h.put(slowName, 'slow row');
+      fs.symlinkSync(h.at('First.png'), h.at('Alias.png'));
+      const files = [h.row('Alias.png', 'indd-linked'), h.row(slowName, source)];
+      let retargets = 0;
+      h.onNext((kind, target) => {
+        if (kind !== slow || target !== h.at(slowName)) return;
+        retargets += 1;
+        fs.unlinkSync(h.at('Alias.png'));
+        fs.symlinkSync(h.at('Second.png'), h.at('Alias.png'));
+      });
+      const stored = h.write({ files, pendingFiles: [h.row('Second.png', 'indd-linked')], excludedPendingFiles: [h.excluded('Second.png')] });
+      assert.equal(retargets, 1, 'the symlink was retargeted once, while that one file was being read');
+      assert.deepEqual(stored.files, files, 'both project rows are kept');
+      assert.deepEqual(stored.pendingFiles, [], 'the waiting row for the file the symlink now points to is dropped in this write');
+      assert.deepEqual(stored.excludedPendingFiles, [], 'the excluded record for that file is retired in this write');
+    });
+  }
+});
+
+test('main.js behavioral project write: one path lookup per row with presentation and embedded-media rows and with waiting and excluded rows, and no file is read after the first lookup (write cost)', t => {
+  const h = createProjectWriteHarness(t);
+  const presentation = index => h.row(`Deck — image${index}.png`, 'scan-on-save-presentation');
+  const embeddedMedia = index => h.row(`Embedded_${index}.png`, 'embedded-media');
+  const linked = index => h.row(`Linked_${index}.png`, 'indd-linked', { projectRole: 'asset' });
+  const figma = index => h.row(`Figma_${index}.png`, 'figma-auto', { figmaFileKey: 'SYNTHETICKEY', figmaAssetDedupKey: `SYNTHETICKEY:ref-${index}` });
+  const embeddedPsd = index => ({ path: h.at('Art.psd'), name: `Layer_${index}.png`, ext: '.png', addedAt: 1, source: 'scan-on-save-embedded',
+    embedded: true, parentPsd: h.at('Art.psd'), embeddedOriginalName: `Layer_${index}.png`, embeddedIndex: index });
+  const make = (rowOf, count) => Array.from({ length: count }, (_, index) => {
+    const made = rowOf(index);
+    // Different bytes and a different length for every file, so neither content nor size merges two rows.
+    fs.writeFileSync(made.path, `${made.name} ${'x'.repeat(index)}`);
+    return made;
+  });
+
+  // 1. The two row kinds whose dedup also reads the file: one lookup and one read per row, at two sizes.
+  for (const [kind, rowOf, read] of [['presentation', presentation, 'content'], ['embedded media', embeddedMedia, 'size']]) {
+    for (const count of [40, 160]) {
+      const files = make(rowOf, count);
+      const stored = h.write({ files });
+      assert.deepEqual(stored.files, files, `${kind}: the stored rows are unchanged`);
+      assert.equal(h.count('lookup'), count, `${kind}: ${count} project rows must cost ${count} path lookups in one write`);
+      assert.equal(h.count(read), count, `${kind}: each file is read once`);
+      assert.equal(h.diskWorkBeforeLookups(), true, `${kind}: no file is sized or read after the first path lookup`);
+    }
+  }
+
+  // 2. A mixed project with rows waiting in Needs Review and remembered exclusions: one lookup for each project
+  //    row, each waiting row and each excluded record, and still nothing read after the first lookup.
+  const files = [...make(linked, 30), ...make(presentation, 20), ...make(embeddedMedia, 20), ...make(figma, 10), ...make(embeddedPsd, 10)];
+  const pendingFiles = make(index => h.row(`Waiting_${index}.png`, 'indd-linked'), 6);
+  const excludedPendingFiles = Array.from({ length: 4 }, (_, index) => h.excluded(`Excluded_${index}.png`));
+  const mixed = h.write({ files, pendingFiles, excludedPendingFiles });
+  assert.deepEqual(mixed.files, files);
+  assert.deepEqual(mixed.pendingFiles, pendingFiles);
+  assert.deepEqual(mixed.excludedPendingFiles, excludedPendingFiles);
+  assert.equal(h.count('lookup'), files.length + pendingFiles.length + excludedPendingFiles.length, 'one lookup per project row, waiting row and excluded record');
+  assert.equal(h.count('content'), 20, 'presentation files are read once each');
+  assert.equal(h.count('size'), 20, 'embedded-media files are sized once each');
+  assert.equal(h.diskWorkBeforeLookups(), true, 'no file is sized or read after the first path lookup');
+});
+
+test('main.js behavioral deduplicateFiles: which rows are kept does not depend on when files are read (selection order, duplicate paths, odd rows)', t => {
+  const h = createProjectWriteHarness(t);
+  fs.mkdirSync(h.at('Other'));
+  const names = rows => rows.map(entry => entry.id);
+
+  // 1. Path dedup runs first, and the later passes only see its survivors. In each case the second row is the
+  //    same file as the first, and the third row would be merged into the second by a later pass. Because the
+  //    second row is already gone, the third is kept. Deciding by size, content or Figma identity before the
+  //    path would drop it.
+  h.put('Shared.png', 'same bytes');
+  h.put(path.join('Other', 'Shared.png'), 'same bytes');
+  assert.deepEqual(names(h.select([
+    { id: 'linked', ...h.row('Shared.png', 'indd-linked') },
+    { id: 'media-same-file', ...h.row('Shared.png', 'embedded-media') },
+    { id: 'media-same-name-and-size', ...h.row(path.join('Other', 'Shared.png'), 'embedded-media') },
+  ])), ['linked', 'media-same-name-and-size'], 'embedded media');
+  h.put('Deck — image1.jpg', 'slide picture');
+  h.put('Deck — image1_1.jpg', 'slide picture');
+  assert.deepEqual(names(h.select([
+    { id: 'linked', ...h.row('Deck — image1.jpg', 'indd-linked') },
+    { id: 'presentation-same-file', ...h.row('Deck — image1.jpg', 'scan-on-save-presentation') },
+    { id: 'presentation-same-name-and-content', ...h.row('Deck — image1_1.jpg', 'scan-on-save-presentation') },
+  ])), ['linked', 'presentation-same-name-and-content'], 'presentation media');
+  h.put('Figma_A.png', 'figma a');
+  h.put('Figma_B.png', 'figma b');
+  assert.deepEqual(names(h.select([
+    { id: 'linked', ...h.row('Figma_A.png', 'indd-linked') },
+    { id: 'figma-same-file', ...h.row('Figma_A.png', 'figma-auto', { figmaAssetDedupKey: 'SYNTHETICKEY:ref' }) },
+    { id: 'figma-same-identity', ...h.row('Figma_B.png', 'figma-auto', { figmaAssetDedupKey: 'SYNTHETICKEY:ref' }) },
+  ])), ['linked', 'figma-same-identity'], 'Figma');
+
+  // 2. The merges themselves: the same generated name and content, or the same name and size, keeps the first.
+  assert.deepEqual(names(h.select([
+    { id: 'first', ...h.row('Deck — image1.jpg', 'scan-on-save-presentation') },
+    { id: 'second', ...h.row('Deck — image1_1.jpg', 'scan-on-save-presentation') },
+  ])), ['first'], 'two saves of one presentation picture');
+  assert.deepEqual(names(h.select([
+    { id: 'first', ...h.row('Shared.png', 'embedded-media') },
+    { id: 'second', ...h.row(path.join('Other', 'Shared.png'), 'embedded-media') },
+  ])), ['first'], 'two copies of one embedded picture');
+
+  // 3. One raw path listed twice is read once.
+  assert.deepEqual(names(h.select([
+    { id: 'first', ...h.row('Deck — image1.jpg', 'scan-on-save-presentation') },
+    { id: 'again', ...h.row('Deck — image1.jpg', 'scan-on-save-presentation') },
+  ])), ['first']);
+  assert.equal(h.count('content'), 1, 'the file behind a repeated raw path is read once');
+  assert.deepEqual(names(h.select([
+    { id: 'first', ...h.row('Shared.png', 'embedded-media') },
+    { id: 'again', ...h.row('Shared.png', 'embedded-media') },
+  ])), ['first']);
+  assert.equal(h.count('size'), 1, 'the file behind a repeated raw path is sized once');
+
+  // 4. Rows that cannot be read are kept, and odd rows fail exactly where they always did.
+  assert.deepEqual(names(h.select([
+    { id: 'missing-presentation', ...h.row('Deck — gone.jpg', 'scan-on-save-presentation') },
+    { id: 'missing-media', ...h.row('Gone.png', 'embedded-media') },
+    { id: 'presentation-without-extension', ...h.row('Deck', 'scan-on-save-presentation') },
+    { id: 'presentation-path-not-a-string', name: 'Deck — image9.jpg', source: 'scan-on-save-presentation', path: { not: 'a path' } },
+  ])), ['missing-presentation', 'missing-media', 'presentation-without-extension', 'presentation-path-not-a-string']);
+  // An embedded-media row whose path is not a string has the same empty path key as the row before it.
+  assert.deepEqual(names(h.select([
+    { id: 'presentation-path-not-a-string', name: 'Deck — image9.jpg', source: 'scan-on-save-presentation', path: { not: 'a path' } },
+    { id: 'media-path-not-a-string', name: 'Media.png', source: 'embedded-media', path: { not: 'a path' } },
+  ])), ['presentation-path-not-a-string']);
+  const isTypeError = error => !!error && error.name === 'TypeError';
+  h.put('Deck — image2.jpg', 'another slide picture');
+  assert.throws(() => h.select([{ id: 'name-not-a-string', ...h.row('Deck — image2.jpg', 'scan-on-save-presentation'), name: 7 }]), isTypeError,
+    'a presentation row whose name is not a string still fails in the content pass');
+  assert.equal(h.count('content'), 0, 'and its file is not read first');
+  assert.throws(() => h.select([h.row('Shared.png', 'embedded-media'), null]), isTypeError, 'a null row still fails in the path pass');
+  assert.throws(() => h.select('not an array'), isTypeError, 'an input that is not an array still fails');
+});
+
 test('Keynote (.key) & PPTX: safely reject colliding non-UTF-8 ZIP media entry names while preserving unambiguous legacy entries (A8)', async t => {
   const { openZipArchive } = require('../parsers/zip-reader');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'crate-keynote-a8-'));

@@ -148,6 +148,9 @@ function loadLane({ now = () => Date.now() } = {}) {
       calls.push(['write:scan-state', projectId, { manifests, ingestionComplete }])
     ),
     completeFigmaAssetBaselineScan: projectId => calls.push(['write:baseline', projectId]),
+    // PR-4 fix round 3: the tail's baseline step (no initial snapshot here).
+    runAfterFigmaInitialSnapshot: (projectId, activationToken, work) => { work(); return 'ran'; },
+    resolveFigmaBaselinePendingAt: () => 1,
     relabelFigmaAutoRows: () => false,
     sendProjectFileStateToRenderer: projectId => calls.push(['event', 'file-state', projectId]),
     getProjects: () => [],
@@ -863,6 +866,33 @@ test('an import job writes its rows in chunks, one write per turn, each through 
   assert.equal(calls.filter(call => call[1] === 'file-state').length, 1);
 });
 
+// PR-4 fix round 3 (CI run 47021601644, test 591): the rows of a first scan
+// are visible before its tail stamps the asset baseline, a window v2.4.x did
+// not have (one synchronous turn).  Harmless: rows written in the window take
+// assetOrigin 'existing' (the baseline is not yet established), exactly as
+// v2.4.x stamps them, and every reader treats the still-pending baseline as
+// not established (see PR-BODY "Fix round 3").  Pinned here: the baseline
+// comes only after the last row, and never from an incomplete import.
+test('PR-4 fix round 3: a first scan stamps its baseline at the tail, after its last row, and only when the import completed', async () => {
+  const { lane, calls, world } = loadLane();
+  world.chunkSize = 1;
+  const job = importJob(lane, world, 'P1', 3, { canEstablishFigmaBaseline: true });
+  assert.equal((await lane.submitFigmaCommit('P1', job)).committed, 'partial');
+  assert.equal(chunkWrites(calls).length, 1, 'the first row is written');
+  assert.equal(calls.some(call => call[0] === 'write:baseline'), false, 'the window: rows before the baseline');
+  await turns(12);
+  const order = writes(calls).map(call => call[0]);
+  assert.equal(order.filter(kind => kind === 'write:baseline').length, 1);
+  assert.ok(order.indexOf('write:baseline') > order.lastIndexOf('write:chunk'), 'after the last row');
+  assert.ok(order.indexOf('write:baseline') > order.indexOf('write:scan-state'), 'with the tail');
+  // An import that did not complete never stamps the baseline.
+  const second = loadLane();
+  const failed = importJob(second.lane, second.world, 'P1', 1, { canEstablishFigmaBaseline: true, downloadsComplete: false });
+  await second.lane.submitFigmaCommit('P1', failed);
+  await turns(12);
+  assert.equal(second.calls.some(call => call[0] === 'write:baseline'), false);
+});
+
 test('a job with downloads still running writes what it has and waits; the tail comes after the last batch', async () => {
   const { lane, calls, world } = loadLane();
   world.chunkSize = 10;
@@ -1041,6 +1071,22 @@ test('a file this poll did not read reports the read that wrote its row, so a ne
   const replayed = plain(world.mergedEntries.at(-1));
   assert.deepEqual([replayed[0].lockStatus, replayed[0].lockedPageId, replayed[0].lockedPageName], ['locked', '1:1', 'Page One'],
     'its stored lock is replayed');
+  // Fix round 4 (Astra R3): the reverse order.  Write 8 came first; a delayed
+  // poll whose OWN read number (7) is older observed before that write, so
+  // its unchanged entry does not put the old lock (or success) back.
+  const delayedJob = {
+    ...importJob(lane, world, 'P1', 0, { assetsFound: 0, readSequence: 7 }),
+    readKeySequences: { 'K\0scope:current-page': 7 },
+    scanResult: { files: [], errors: [], warnings: [], scopeEntries: [{
+      primaryKey: 'K', fileKey: 'K', readDecision: 'unchanged', lockStatus: 'locked', lockedPageId: '1:1', lockedPageName: 'Page One',
+      statusReason: null,
+    }] },
+  };
+  assert.equal((await lane.submitFigmaCommit('P1', delayedJob)).committed, true, 'the delayed poll still lands');
+  const delayedMerged = plain(world.mergedEntries.at(-1));
+  for (const field of ['lockStatus', 'lockedPageId', 'lockedPageName', 'statusReason']) {
+    assert.equal(field in delayedMerged[0], false, `its stored ${field} is not replayed over the newer write`);
+  }
   // A file it did read uses the poll's own number.
   assert.equal(lane.figmaKeyReadSequence({ 'X\0s': 3 }, 'K', 'scope:current-page', 10), 10);
   assert.equal(lane.figmaKeyReadSequence({ 'K\0scope:current-page': 0 }, 'K', 'scope:current-page', 10), 0, 'after a restart: 0');
