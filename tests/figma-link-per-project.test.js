@@ -7293,6 +7293,11 @@ test('PR-4 fix round 4 (Astra R3): a delayed unchanged poll preserves the later 
     const final = (await projectById(project.id)).figmaSession.trackedFiles[0];
     assert.equal(final.lockStatus, latest.lockStatus, 'the newer unresolved lock must survive');
     assert.equal(final.lockedPageId, null);
+    // Fix round 4b: the newer failed read's result stands too, never the old success.
+    assert.equal(final.fileFetchStatus, latest.fileFetchStatus, 'the newer read status stands');
+    assert.notEqual(final.fileFetchStatus, 'success');
+    assert.equal(final.fileFetchFailureReason, latest.fileFetchFailureReason, 'the newer failure reason stands');
+    assert.equal(final.warning, latest.warning, 'the newer warning stands');
   } finally {
     release();
   }

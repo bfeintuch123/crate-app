@@ -14389,6 +14389,12 @@ function applyFigmaReadOrder(projectId, outcome) {
       // poll's own observation; a delayed poll that observed before a newer
       // package read never puts its old lock and success back.
       kept.push(entry);
+    } else if (entry.readDecision === 'unchanged') {
+      // An unchanged entry only repeats the stored row's result.  When a
+      // newer write supersedes this poll's own observation, the entry is left
+      // out entirely, so that write's status, failure reason, warning and lock
+      // all stand (fix round 4b: stripping only the lock let the old success
+      // overwrite a newer failed read).  The poll itself still lands.
     } else {
       const withoutLock = { ...entry };
       for (const field of FIGMA_LOCK_FIELDS) delete withoutLock[field];
