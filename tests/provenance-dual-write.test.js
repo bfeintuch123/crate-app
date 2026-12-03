@@ -15027,6 +15027,11 @@ test('Add Files times out one source, continues the queue, and retries with a fr
   const fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'crate-focused-add-timeout-'));
   let restoreReads = () => {};
   const trackedSetTimeout = global.setTimeout;
+  const trackedClearTimeout = global.clearTimeout;
+  // Thirty-second timers (the per-source Add Files lease) are held, not armed, during the first scan,
+  // and the blocked source's lease is expired by running its own callback once it is the only one
+  // left. A short wall-clock lease instead raced every source of both scans on a busy runner.
+  const heldTimers = new Set();
   let releaseSlowRead;
   let slowReadStarted;
   const slowReadGate = new Promise(resolve => { releaseSlowRead = resolve; });
@@ -15044,17 +15049,26 @@ test('Add Files times out one source, continues the queue, and retries with a fr
       }
       return read();
     });
-    global.setTimeout = (callback, delay, ...args) => trackedSetTimeout(
-      callback,
-      delay === 30000 ? 250 : delay,
-      ...args
-    );
+    global.setTimeout = (callback, delay, ...args) => {
+      if (delay !== 30000) return trackedSetTimeout(callback, delay, ...args);
+      const held = { run: () => { heldTimers.delete(held); callback(...args); } };
+      heldTimers.add(held);
+      return held;
+    };
+    global.clearTimeout = timer => (heldTimers.delete(timer) ? undefined : trackedClearTimeout(timer));
 
     const project = await createProject('Focused Add Files timeout queue');
     manualDialogFor(filePaths);
     const firstScan = callIpcRaw('projects:add-files', project.id, 'focused-timeout-operation');
     await slowReadStartedPromise;
+    // The other five sources finish and clear their leases; the blocked source's lease is then the
+    // one thirty-second timer left, and it expires as the timer would.
+    await waitForCondition(() => heldTimers.size === 1, 'only the blocked source\'s lease left', 10000);
+    for (const held of [...heldTimers]) held.run();
     const partial = await firstScan;
+    global.setTimeout = trackedSetTimeout;
+    global.clearTimeout = trackedClearTimeout;
+    assert.equal(heldTimers.size, 0, 'no thirty-second timer left held');
     assertAddFilesPartialScanFailure(partial);
     assert.equal(partial.selectedCount, filePaths.length);
     assert.equal(partial.admittedCount, filePaths.length);
@@ -15072,6 +15086,7 @@ test('Add Files times out one source, continues the queue, and retries with a fr
     assert.equal((await getProject(project.id)).assetBaseline.status, 'empty');
   } finally {
     global.setTimeout = trackedSetTimeout;
+    global.clearTimeout = trackedClearTimeout;
     restoreReads();
     releaseSlowRead();
     fs.rmSync(fixtureRoot, { recursive: true, force: true });
