@@ -1683,9 +1683,11 @@ function schedulerCases() {
 
   schedulerTest('Round 6 (a) (Neon r6 B1a): a never-scanned watched project keeps the note through connect, its initial poll, a timer poll and a restart, with no tier 1 request', { timeout: 120000 }, async () => {
     for (const status of [404, 403]) {
+      let metaOverride = null;
       await withRealParserProject(`PR-7 r6 never scanned ${status}`, {
         respond: (endpoint, { key }) => {
           if (endpoint === '/v1/me') return apiResponse(200, { id: 'r6-never-scanned-user' });
+          if (metaOverride && endpoint === `/v1/files/${key}/meta`) return apiResponse(metaOverride, {});
           if (endpoint.startsWith(`/v1/files/${key}`)) return apiResponse(status, {});
           return null;
         },
@@ -1710,6 +1712,14 @@ function schedulerCases() {
           await atLaterTime(10 * MINUTE, () => metadataTestHooks.runFigmaPollWithTrigger(projectId, token, 'timer'));
           assert.deepEqual(fileRequestsFor(requests, key), [`/v1/files/${key}/meta`], `${status}: the timer poll checks the version only`);
           await assertKeepsVersionNote(projectId, `${status} after a timer poll`);
+          // A version check that does not answer (a server error) is not a
+          // successful one: the note stays.
+          metaOverride = 500;
+          requests.length = 0;
+          await atLaterTime(20 * MINUTE, () => metadataTestHooks.runFigmaPollWithTrigger(projectId, token, 'timer'));
+          metaOverride = null;
+          assert.deepEqual(fileRequestsFor(requests, key), [`/v1/files/${key}/meta`], `${status}: a server error sends nothing more`);
+          await assertKeepsVersionNote(projectId, `${status} after a version check that did not answer`);
           // The watch starts again after a restart.
           roundTripFakeStore();
           requests.length = 0;
