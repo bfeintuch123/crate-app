@@ -16112,8 +16112,8 @@ function isFigmaUnlinkedUnfinishedImportRow(project, file) {
 }
 
 // The notice for rows left out this way.  Proposed copy, for Bryant's review.
-const FIGMA_UNFINISHED_UNLINKED_NOTICE_ONE = '1 Figma asset is not included because its Figma import did not finish before the link was removed. It is still in your project. Link the same Figma file again to finish importing it.';
-const FIGMA_UNFINISHED_UNLINKED_NOTICE_MANY = '{count} Figma assets are not included because their Figma import did not finish before the link was removed. They are still in your project. Link the same Figma file again to finish importing them.';
+const FIGMA_UNFINISHED_UNLINKED_NOTICE_ONE = '1 Figma asset didn’t finish importing and won’t be packaged. It’s still in your project. Reconnect the same Figma file to finish.';
+const FIGMA_UNFINISHED_UNLINKED_NOTICE_MANY = '{count} Figma assets didn’t finish importing and won’t be packaged. They’re still in your project. Reconnect the same Figma file to finish.';
 
 function getFigmaUnlinkedUnfinishedImportNotice(project) {
   if (!project || getFigmaUnfinishedImportFileKeys(project).length === 0) return null;
