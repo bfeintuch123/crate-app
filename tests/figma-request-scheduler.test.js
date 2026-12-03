@@ -48,6 +48,10 @@ replaceExactlyOnce('  captureProjectOperation,\n  runScanOnOpen',
   '  getFigmaPackageTransferBlockForTest(projectId) { return figmaPackageTransferBlocks.get(projectId) || null; },\n' +
   '  markFigmaFilesReadByIdentity, getFigmaPlanCooldownUntil, getFigmaSeat, formatFigmaWaitEnd,\n' +
   '  beginFigmaUserInitiatedRead, updateFigmaRequestState, clearFigmaRequestState,\n' +
+  // Round 9: the connect checks, one link check, the dispatch gate, and the
+  // number of callers sharing link validations (read only).
+  '  startFigmaConnectPreflights, preflightTrackedFigmaLocator, createFigmaBackgroundDispatchGate,\n' +
+  '  figmaLinkValidationRefsForTest() { return [...figmaLinkValidationInFlight.values()].reduce((sum, entry) => sum + entry.refs, 0); },\n' +
   '  figmaUserReadsInFlightForTest() { return figmaUserInitiatedReads; },\n' +
   '  getFigmaRequestSchedulerForTest() { return figmaRequestScheduler; },\n' +
   // Fix round 6: a watch start as after an app restart (the same call the
@@ -2165,6 +2169,651 @@ function schedulerCases() {
     });
   });
 
+  // ---------- Round 9: every background send is decided when it is sent ----------
+  // Bryant (2026-12-03): the live wait before every background or automatic
+  // request; the actual candidate's own tier 1 admission; the atomic take of
+  // one tier 1 token above the user reserve, charged once; answered results
+  // kept; Start Watching again is background work; a dead link stays its own
+  // file's.  The hosted r9 probes (#393) are kept as regressions of the fixed
+  // behaviour; the two controls stay as they were.
+  //
+  // Waits by turns of the event loop, never by the clock, so a test can
+  // freeze Date.now (and so the token buckets).  Bounded by `turns`.
+  async function waitTurns(predicate, turns = 100000) {
+    for (let turn = 0; turn < turns; turn += 1) {
+      if (await predicate()) return true;
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    return !!(await predicate());
+  }
+  async function withFrozenClock(work, offsetMs = 0) {
+    const realNow = Date.now;
+    const frozen = realNow() + offsetMs;
+    Date.now = () => frozen;
+    try {
+      return await work();
+    } finally {
+      Date.now = realNow;
+    }
+  }
+  const storedRowFor = (projectId, fileKey) => {
+    const project = storeInstance.data.projects.find(item => item.id === projectId);
+    const rows = project && project.figmaSession && Array.isArray(project.figmaSession.trackedFiles)
+      ? project.figmaSession.trackedFiles
+      : [];
+    return rows.find(row => row && row.key === fileKey) || null;
+  };
+  function setLocatorR9(projectId, locator, mode = 'entire-file') {
+    const project = storeInstance.data.projects.find(item => item.id === projectId);
+    project.figmaScopeMode = mode;
+    project.figmaTrackedFiles = [locator];
+    project.figmaSession = null;
+    roundTripFakeStore();
+  }
+  // Exactly one tier 1 token above the user reserve (the clock must be frozen
+  // for the count to stay exact).
+  function leaveOneAboveReserve(scheduler, plan = 'pro') {
+    const reserve = FIGMA_RATE_LIMITS.backgroundReserve[1];
+    scheduler.charge(1, scheduler.available(1, plan) - reserve - 1, plan);
+    assert.equal(scheduler.available(1, plan), reserve + 1, 'setup: one spendable token above the reserve');
+    return reserve;
+  }
+
+  schedulerTest('Round 9 (Astra R9 control): overlapping checks for one key keep refused and open callers distinct', { timeout: 30000 }, async () => {
+    let release;
+    const blocked = new Promise(resolve => { release = resolve; });
+    let metaCalls = 0;
+    await withRealParserProject('Astra R9 shared key', {
+      async respond(endpoint, { key }) {
+        if (endpoint === `/v1/files/${key}/meta`) {
+          metaCalls++;
+          await blocked;
+          return apiResponse(404, {});
+        }
+        return null;
+      },
+    }, async ({ key, requests }) => {
+      learnPolicy({ seat: 'high', plans: { [key]: 'pro' } });
+      const check = refused => metadataTestHooks.preflightTrackedFigmaLocator({ key }, 'entire-file', { connectCheck: true, refused });
+      // Establish the order, then wait until both callers own a validation.
+      // This condition also becomes true when the two join a single validation.
+      const first = check(false);
+      let second;
+      try {
+        assert.ok(await waitFor(() => metaCalls === 1));
+        second = check(true);
+        assert.ok(await waitFor(() => metadataTestHooks.figmaLinkValidationRefsForTest() === 2));
+        release();
+        const [open, refused] = await Promise.all([first, second]);
+        assert.equal(open.success, true);
+        assert.equal(refused.error, 'figma_file_unavailable');
+        assert.equal(metaCalls, 2);
+        assert.deepEqual(tier1For(requests, key), [`/v1/files/${key}?depth=1`]);
+      } finally {
+        release();
+        await Promise.allSettled([first, second]);
+      }
+    });
+  });
+
+  schedulerTest('Round 9 (Astra R9): a reconnect rechecks a newly learned wait before sending its depth fallback', { timeout: 30000 }, async () => {
+    let armed = false;
+    await withRealParserProject('Astra R9 wait before fallback', {
+      respond(endpoint, { key }) {
+        if (endpoint === '/v1/me') return apiResponse(200, { id: astraUserId });
+        if (armed && endpoint === `/v1/files/${key}/meta`) {
+          // A different project just got a genuine 429 on the same plan.
+          metadataTestHooks.handleFigmaApiRequest({ tier: 3, fileKey: 'ASTRAR9PEER', status: 429,
+            planTier: 'pro', rateLimitType: 'high', retryAfterMs: 120000 });
+          return apiResponse(404, {});
+        }
+        return null;
+      },
+    }, async ({ projectId, key, requests }) => {
+      await pauseWithLinksR8(projectId, [key], 'entire-file');
+      learnPolicy({ seat: 'high', plans: { [key]: 'pro' } });
+      requests.length = 0;
+      armed = true;
+      try {
+        await connectAstra();
+        assert.ok(metadataTestHooks.getFigmaPlanCooldownUntil(key) > Date.now());
+        assert.deepEqual(fileRequestsFor(requests, key), [`/v1/files/${key}/meta`]);
+      } finally {
+        await callIpcRaw('figma:disconnect');
+      }
+    });
+  });
+
+  schedulerTest('Round 9 (Astra R9): an alternate candidate under a real plan wait receives no discovery requests', { timeout: 30000 }, async () => {
+    const alternate = 'ASTRAR9WAIT';
+    await withRealParserProject('Astra R9 alternate wait', {}, async ({ projectId, activationToken, key, requests }) => {
+      setLocatorR9(projectId, { key, candidateKeys: [key, alternate] });
+      metadataTestHooks.handleFigmaApiRequest({
+        fileKey: alternate, tier: 3, status: 429, planTier: 'pro', rateLimitType: 'high', retryAfterMs: 120000,
+      });
+      assert.ok(metadataTestHooks.getFigmaPlanCooldownUntil(alternate) > Date.now());
+      requests.length = 0;
+      await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'timer');
+      assert.deepEqual(fileRequestsFor(requests, alternate), [], 'Retry-After also holds metadata for the waiting candidate');
+    });
+  });
+
+  schedulerTest('Round 9 (Astra R9 A2): first-scan consent cannot read a capped alternate candidate', { timeout: 30000 }, async () => {
+    const alternate = 'ASTRAR9CAPPED';
+    await withRealParserProject('Astra R9 alternate consent', {
+      respond(endpoint, { key }) {
+        if (endpoint === '/v1/me') return apiResponse(200, { id: astraUserId });
+        if (endpoint === `/v1/files/${key}`) return apiResponse(404, {});
+        return answerFor(alternate)(endpoint);
+      },
+    }, async ({ projectId, activationToken, key, requests }) => {
+      metadataTestHooks.adoptFigmaIdentity(metadataTestHooks.getFigmaQuotaKeyer().identity(astraUserId));
+      setLocatorR9(projectId, { key, candidateKeys: [key, alternate] });
+      learnPolicy({ plans: { [alternate]: 'starter' }, files: { [alternate]: 6 } });
+      assert.equal(metadataTestHooks.getFigmaTier1Mode(key), 'unknown');
+      assert.equal(metadataTestHooks.getFigmaTier1Mode(alternate), 'capped');
+      requests.length = 0;
+      await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'initial');
+      assert.ok(requests.includes(`/v1/files/${key}`), 'the primary actually attempted its eligible first read');
+      assert.deepEqual(fileRequestsFor(requests, alternate), [`/v1/files/${alternate}/meta`], 'the capped candidate only checks its version');
+    });
+  });
+
+  schedulerTest('Round 9 (Astra R9): a Current Page node reconnect keeps one Tier 1 request in reserve', { timeout: 30000 }, async () => {
+    await withRealParserProject('Astra R9 node reserve', {
+      respond(endpoint, { key }) {
+        if (endpoint === '/v1/me') return apiResponse(200, { id: astraUserId });
+        if (endpoint.startsWith(`/v1/files/${key}?ids=`)) return apiResponse(200, figmaDocumentPayload());
+        return null;
+      },
+    }, async ({ projectId, key, requests, scheduler }) => {
+      await pauseWithLinksR8(projectId, [key], 'current-page');
+      setLocatorR9(projectId, { key, requestedNodeId: '2:1' }, 'current-page');
+      learnPolicy({ seat: 'high', plans: { [key]: 'pro' } });
+      const reserve = FIGMA_RATE_LIMITS.backgroundReserve[1];
+      scheduler.charge(1, scheduler.capacity(1, 'pro') - reserve - 1, 'pro');
+      requests.length = 0;
+      try {
+        await connectAstra();
+        assert.ok(fileRequestsFor(requests, key).length >= 1, 'the background check ran');
+        assert.ok(tier1For(requests, key).length <= 1, JSON.stringify(fileRequestsFor(requests, key)));
+        assert.ok(scheduler.available(1, 'pro') >= reserve, 'the user can still spend the reserve');
+      } finally {
+        await callIpcRaw('figma:disconnect');
+      }
+    });
+  });
+
+  schedulerTest('Round 9 (Astra R9): concurrent reconnect checks share the last available fallback', { timeout: 30000 }, async () => {
+    let release;
+    const pendingMeta = new Promise(resolve => { release = resolve; });
+    let secondKey;
+    let started = 0;
+    await withRealParserProject('Astra R9 first reserve project', {
+      async respond(endpoint, { key }) {
+        if (endpoint === '/v1/me') return apiResponse(200, { id: astraUserId });
+        if ([key, secondKey].some(candidate => endpoint === `/v1/files/${candidate}/meta`)) {
+          started++;
+          await pendingMeta;
+          return apiResponse(404, {});
+        }
+        if (endpoint === `/v1/files/${secondKey}?depth=1`) return apiResponse(200, figmaDocumentPayload());
+        return null;
+      },
+    }, async ({ projectId, key, requests, scheduler }) => {
+      await pauseWithLinksR8(projectId, [key], 'entire-file');
+      const other = await createSyntheticFigmaScanProject('Astra R9 second reserve project', 'entire-file');
+      secondKey = other.fileKey;
+      await pauseWithLinksR8(other.projectId, [secondKey], 'entire-file');
+      learnPolicy({ seat: 'high', plans: { [key]: 'pro', [secondKey]: 'pro' } });
+      const reserve = FIGMA_RATE_LIMITS.backgroundReserve[1];
+      scheduler.charge(1, scheduler.capacity(1, 'pro') - reserve - 1, 'pro');
+      requests.length = 0;
+      try {
+        assert.equal((await callIpcRaw('figma:connect', 'figd_synthetic_r9')).success, true);
+        assert.ok(await waitFor(() => started === 2), 'both lightweight checks reached the mocked API');
+        release();
+        assert.ok(await waitFor(async () => (await callIpcRaw('figma:status')).linkChecksPending === 0));
+        const fallbacks = [...tier1For(requests, key), ...tier1For(requests, secondKey)];
+        assert.ok(fallbacks.length <= 1, JSON.stringify(fallbacks));
+        assert.ok(scheduler.available(1, 'pro') >= reserve);
+      } finally {
+        release();
+        await callIpcRaw('figma:disconnect');
+        await callIpcRaw('projects:delete', other.projectId);
+      }
+    });
+  });
+
+  schedulerTest('Round 9 (Astra R9 A4): a timer keeps its earlier metadata success when a sibling waits and the user pauses', { timeout: 60000 }, async () => {
+    const sibling = 'ASTRAR9SIBLING';
+    let recovered = false;
+    await withRealParserProject('Astra R9 timer partial result', {
+      respond(endpoint, { key }) {
+        if (endpoint === '/v1/me') return apiResponse(200, { id: astraUserId });
+        if (!recovered && endpoint === `/v1/files/${key}/meta`) return apiResponse(404, {});
+        if (recovered && endpoint === `/v1/files/${sibling}/meta`) return apiResponse(429, {}, { 'Retry-After': '120' });
+        return answerFor(sibling)(endpoint);
+      },
+    }, async ({ projectId, key, requests, scheduler }) => {
+      await pauseWithLinksR8(projectId, [key, sibling], 'entire-file');
+      learnPolicy({ readFiles: [key, sibling], firstScans: [[projectId, key], [projectId, sibling]] });
+      try {
+        await connectAstra();
+        await callIpcRaw('projects:start-watching', projectId);
+        assert.ok(await waitFor(() => scheduler.has(projectId)));
+        assert.equal(storedRowOf(projectId).versionCheckRefused, true);
+        recovered = true;
+        requests.length = 0;
+        const activation = metadataTestHooks.getActiveWatchingActivationToken(projectId);
+        await metadataTestHooks.runFigmaPollWithTrigger(projectId, activation, 'timer');
+        assert.deepEqual(apiOnly(requests), [`/v1/files/${key}/meta`, `/v1/files/${sibling}/meta`]);
+        assert.ok(metadataTestHooks.getFigmaRateLimitRetryAt(projectId) > Date.now());
+        await callIpcRaw('projects:pause', projectId);
+        await atLaterTime(10 * MINUTE, async () => {
+          assert.notEqual((await workspaceEntryOf(projectId)).figmaScanNote, 'version-not-checked', 'the successful check cleared the note');
+        });
+      } finally {
+        await callIpcRaw('figma:disconnect');
+      }
+    });
+  });
+
+  schedulerTest('Round 9 (Sol R9): reconnect leaves the Tier 1 reserve after a Current Page depth check', { timeout: 20000 }, async () => {
+    await withRealParserProject('Sol R9 node link reserve', {
+      respond(endpoint, { key }) {
+        if (endpoint === '/v1/me') return apiResponse(200, { id: astraUserId });
+        if (endpoint === '/v1/files/' + key + '?ids=2%3A1') return apiResponse(200, figmaDocumentPayload());
+        return null;
+      },
+    }, async ({ projectId, key, requests, scheduler }) => {
+      await pauseWithLinksR8(projectId, [key], 'current-page');
+      const project = storeInstance.data.projects.find(item => item.id === projectId);
+      project.figmaTrackedFiles = [{ key, requestedNodeId: '2:1' }];
+      roundTripFakeStore();
+      learnPolicy({ seat: 'high', plans: { [key]: 'pro' } });
+      assert.equal(metadataTestHooks.getFigmaTier1Mode(key), 'open');
+      try {
+        await withFrozenClock(async () => {
+          const reserve = leaveOneAboveReserve(scheduler);
+          requests.length = 0;
+          await metadataTestHooks.startFigmaConnectPreflights().settled;
+          assert.ok(tier1For(requests, key).length <= 1, JSON.stringify(fileRequestsFor(requests, key)));
+          assert.ok(scheduler.available(1, 'pro') >= reserve, 'reconnect leaves the Tier 1 reserve');
+        });
+      } finally {
+        await callIpcRaw('figma:disconnect');
+      }
+    });
+  });
+
+  schedulerTest('Round 9 (Sol R9): two reconnect workers share the same plan headroom', { timeout: 20000 }, async () => {
+    const otherKey = 'SOLR9CONCURRENTPRO';
+    let blockedMetadata = 0;
+    let releaseMetadata;
+    const bothMetadata = new Promise(resolve => { releaseMetadata = resolve; });
+    await withRealParserProject('Sol R9 reconnect reserve A', {
+      async respond(endpoint, { key }) {
+        if (endpoint === '/v1/me') return apiResponse(200, { id: astraUserId });
+        if (endpoint === '/v1/files/' + key + '/meta' || endpoint === '/v1/files/' + otherKey + '/meta') {
+          blockedMetadata += 1;
+          await bothMetadata;
+          return apiResponse(404, {});
+        }
+        if (endpoint === '/v1/files/' + otherKey + '?depth=1') {
+          return apiResponse(200, twoPageDocument());
+        }
+        return null;
+      },
+    }, async ({ projectId, key, requests, scheduler }) => {
+      await pauseWithLinksR8(projectId, [key], 'entire-file');
+      const second = await createSyntheticFigmaScanProject('Sol R9 reconnect reserve B', 'entire-file');
+      await pauseWithLinksR8(second.projectId, [otherKey], 'entire-file');
+      learnPolicy({ seat: 'high', plans: { [key]: 'pro', [otherKey]: 'pro' } });
+      try {
+        await withFrozenClock(async () => {
+          const reserve = leaveOneAboveReserve(scheduler);
+          requests.length = 0;
+          const run = metadataTestHooks.startFigmaConnectPreflights();
+          // Round 9: both workers run at once (three at most); the two
+          // metadata requests are released together once both are in flight,
+          // or after a bounded number of turns if they ever ran one by one.
+          await waitTurns(() => blockedMetadata === 2);
+          releaseMetadata();
+          await run.settled;
+          const relevant = fileRequestsFor(requests, key).concat(fileRequestsFor(requests, otherKey));
+          assert.equal(blockedMetadata, 2);
+          assert.ok(relevant.includes('/v1/files/' + key + '/meta'));
+          assert.ok(relevant.includes('/v1/files/' + otherKey + '/meta'));
+          assert.ok(relevant.filter(endpoint => endpoint.includes('?depth=1')).length <= 1, JSON.stringify(relevant));
+          assert.ok(scheduler.available(1, 'pro') >= reserve, 'the two workers leave the shared reserve');
+        });
+      } finally {
+        releaseMetadata();
+        await callIpcRaw('figma:disconnect');
+        await callIpcRaw('projects:delete', second.projectId);
+      }
+    });
+  });
+
+  for (const intervening of ['reserve-spent', 'active-wait']) {
+    schedulerTest('Round 9 (Sol R9): timer checks live admission after /meta ' + intervening, { timeout: 20000 }, async () => {
+      let timerPoll = false;
+      await withRealParserProject('Sol R9 timer ' + intervening, {
+        respond(endpoint, { key }) {
+          if (endpoint === '/v1/me') return apiResponse(200, { id: astraUserId });
+          if (timerPoll && endpoint === '/v1/files/' + key + '/meta') {
+            // Another same-plan request finishes while /meta is in flight.
+            metadataTestHooks.handleFigmaApiRequest({
+              tier: 1, fileKey: key,
+              ...(intervening === 'active-wait'
+                ? { status: 429, planTier: 'pro', rateLimitType: 'high', retryAfterMs: 120000 }
+                : { status: 200 }),
+            });
+            return apiResponse(404, {});
+          }
+          return null;
+        },
+      }, async ({ projectId, activationToken, key, requests, scheduler }) => {
+        metadataTestHooks.adoptFigmaIdentity(metadataTestHooks.getFigmaQuotaKeyer().identity(astraUserId));
+        learnPolicy({ seat: 'high', plans: { [key]: 'pro' } });
+        await withFrozenClock(async () => {
+          leaveOneAboveReserve(scheduler);
+          requests.length = 0;
+          timerPoll = true;
+          await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'timer');
+          assert.deepEqual(fileRequestsFor(requests, key), ['/v1/files/' + key + '/meta']);
+        });
+      });
+    });
+  }
+
+  schedulerTest('Round 9 (Sol R9 control): a refused reconnect cannot join a depth-enabled validation', { timeout: 20000 }, async () => {
+    let signalFirst;
+    let releaseFirst;
+    let metaCalls = 0;
+    const firstStarted = new Promise(resolve => { signalFirst = resolve; });
+    const firstResponse = new Promise(resolve => { releaseFirst = resolve; });
+    await withRealParserProject('Sol R9 reconnect validation isolation', {
+      async respond(endpoint, { key }) {
+        if (endpoint !== '/v1/files/' + key + '/meta') return null;
+        metaCalls += 1;
+        if (metaCalls === 1) {
+          signalFirst();
+          await firstResponse;
+        }
+        return apiResponse(404, {});
+      },
+    }, async ({ key, requests }) => {
+      learnPolicy({ seat: 'high', plans: { [key]: 'pro' } });
+      const preflight = metadataTestHooks.preflightTrackedFigmaLocator;
+      const allowed = preflight({ key }, 'entire-file', { connectCheck: true });
+      let refused;
+      try {
+        await firstStarted;
+        refused = preflight({ key }, 'entire-file', { connectCheck: true, refused: true });
+        const completedSeparately = await waitFor(() => metaCalls === 2, 2000);
+        assert.ok(completedSeparately, 'the refused check sent its own metadata request while the first was held');
+        assert.equal((await refused).error, 'figma_file_unavailable');
+        assert.deepEqual(tier1For(requests, key), []);
+      } finally {
+        releaseFirst();
+        await allowed;
+        if (refused) await refused;
+      }
+      assert.deepEqual(tier1For(requests, key), ['/v1/files/' + key + '?depth=1']);
+    });
+  });
+
+  // The gate itself: the check and the take are one synchronous step, so two
+  // sends decided back to back (before either awaits) cannot both pass the
+  // check and then both take.
+  schedulerTest('Round 9: the dispatch gate checks and takes in one step; one token above the reserve admits one send', { timeout: 20000 }, async () => {
+    await withRealParserProject('R9 gate boundary', {}, async ({ key, scheduler }) => {
+      learnPolicy({ seat: 'high', plans: { [key]: 'pro' } });
+      assert.equal(metadataTestHooks.getFigmaTier1Mode(key), 'open');
+      await withFrozenClock(async () => {
+        const reserve = leaveOneAboveReserve(scheduler);
+        const gate = metadataTestHooks.createFigmaBackgroundDispatchGate({ trigger: 'connect' });
+        const decisions = await Promise.all([gate({ tier: 1, fileKey: key }), gate({ tier: 1, fileKey: key })]);
+        assert.deepEqual(decisions, [{ allow: true, charged: true }, { allow: false, reason: 'reserve' }]);
+        assert.equal(scheduler.available(1, 'pro'), reserve, 'one token taken; the reserve is intact');
+        // A version check (tier 3) takes no tier 1 token.
+        assert.deepEqual(gate({ tier: 3, fileKey: key }), { allow: true });
+        assert.equal(scheduler.available(1, 'pro'), reserve);
+        // A refused file's own candidate gets no tier 1 at all.
+        const refusedGate = metadataTestHooks.createFigmaBackgroundDispatchGate({ trigger: 'connect', refusedKeys: [key] });
+        scheduler.resetBudget();
+        assert.deepEqual(refusedGate({ tier: 1, fileKey: key }), { allow: false, reason: 'version-refused' });
+        // A wait learned now holds every request for the plan, tier 3 too.
+        metadataTestHooks.handleFigmaApiRequest({ tier: 3, fileKey: 'R9GATEPEER', status: 429, planTier: 'pro', rateLimitType: 'high', retryAfterMs: 120000 });
+        const waiting = gate({ tier: 3, fileKey: key });
+        assert.equal(waiting.allow, false);
+        assert.equal(waiting.reason, 'wait');
+        assert.ok(waiting.until > Date.now());
+      });
+    });
+  });
+
+  // The acceptance case for the atomic take (plan, round 9): two reconnect
+  // workers, a frozen clock and exactly one spendable token above the
+  // reserve; the winning depth=1 is held in flight while the other worker
+  // decides.  Exactly one depth=1 is sent, the other is refused before it is
+  // sent (its own file's note), and the reserve is intact before and after
+  // the winner's response (it is charged once).
+  schedulerTest('Round 9: two reconnect workers, one token above the reserve and the winning depth=1 held in flight send one depth=1', { timeout: 30000 }, async () => {
+    const otherKey = 'R9ATOMICOTHER';
+    let metaCalls = 0;
+    const depthStarted = [];
+    let releaseMeta;
+    let releaseDepth;
+    const metaGate = new Promise(resolve => { releaseMeta = resolve; });
+    const depthGate = new Promise(resolve => { releaseDepth = resolve; });
+    await withRealParserProject('R9 atomic A', {
+      async respond(endpoint, { key }) {
+        if (endpoint === '/v1/me') return apiResponse(200, { id: astraUserId });
+        for (const candidate of [key, otherKey]) {
+          if (endpoint === `/v1/files/${candidate}/meta`) {
+            metaCalls += 1;
+            await metaGate;
+            return apiResponse(404, {});
+          }
+          if (endpoint === `/v1/files/${candidate}?depth=1`) {
+            depthStarted.push(candidate);
+            await depthGate;
+            return apiResponse(200, twoPageDocument());
+          }
+        }
+        return null;
+      },
+    }, async ({ projectId, key, requests, scheduler }) => {
+      await pauseWithLinksR8(projectId, [key], 'entire-file');
+      const second = await createSyntheticFigmaScanProject('R9 atomic B', 'entire-file');
+      await pauseWithLinksR8(second.projectId, [otherKey], 'entire-file');
+      learnPolicy({ seat: 'high', plans: { [key]: 'pro', [otherKey]: 'pro' } });
+      const projectOf = { [key]: projectId, [otherKey]: second.projectId };
+      try {
+        await withFrozenClock(async () => {
+          const reserve = leaveOneAboveReserve(scheduler);
+          requests.length = 0;
+          const run = metadataTestHooks.startFigmaConnectPreflights();
+          assert.ok(await waitTurns(() => metaCalls === 2), 'both workers sent their version check');
+          releaseMeta();
+          // The winner's depth=1 is in flight and held; the other worker
+          // finishes without sending one (its file's note is its end state).
+          const loserOf = (winnerKey) => (winnerKey === key ? otherKey : key);
+          const loserDone = () => {
+            if (depthStarted.length !== 1) return false;
+            const loserKey = loserOf(depthStarted[0]);
+            const row = storedRowFor(projectOf[loserKey], loserKey);
+            return !!(row && row.versionCheckRefused === true);
+          };
+          assert.ok(await waitTurns(loserDone),
+            `one depth=1 in flight, the other worker done: ${JSON.stringify({ depthStarted, pending: run.pending })}`);
+          const winner = depthStarted[0];
+          const loser = loserOf(winner);
+          assert.equal(depthStarted.length, 1, 'still one depth=1 sent');
+          assert.equal(scheduler.available(1, 'pro'), reserve, 'the winner took the one token when it was sent; the reserve is intact');
+          const loserRow = storedRowFor(projectOf[loser], loser);
+          assert.equal(loserRow && loserRow.versionCheckRefused, true, 'the refused send is its own file\'s note');
+          assert.equal(loserRow.warning, REFUSED_VERSION_NOTE);
+          releaseDepth();
+          await run.settled;
+          assert.deepEqual({
+            meta: [key, otherKey].map(candidate => metaCountFor(requests, candidate)),
+            depth: apiOnly(requests).filter(endpoint => endpoint.endsWith('?depth=1')),
+          }, {
+            meta: [1, 1],
+            depth: [`/v1/files/${winner}?depth=1`],
+          });
+          assert.equal(scheduler.available(1, 'pro'), reserve, 'the winner\'s response is not charged again');
+          assert.notEqual(storedRowFor(projectOf[winner], winner) && storedRowFor(projectOf[winner], winner).versionCheckRefused, true,
+            'the winner\'s check passed');
+        });
+      } finally {
+        releaseMeta();
+        releaseDepth();
+        await callIpcRaw('figma:disconnect');
+        await callIpcRaw('projects:delete', second.projectId);
+      }
+    });
+  });
+
+  // Plan item 2: the wait is read again right before EVERY send.  A 429 that
+  // another operation learns while a timer runs stops the timer's next
+  // /meta, a sibling's or an alternate candidate's.
+  for (const shape of ['sibling', 'alternate']) {
+    schedulerTest(`Round 9: a wait learned during a timer poll stops the next /meta (${shape})`, { timeout: 30000 }, async () => {
+      const next = shape === 'sibling' ? 'R9NEXTSIBLING' : 'R9NEXTALTERNATE';
+      let armed = false;
+      await withRealParserProject(`R9 wait at dispatch ${shape}`, {
+        respond(endpoint, { key }) {
+          if (endpoint === '/v1/me') return apiResponse(200, { id: astraUserId });
+          if (armed && endpoint === `/v1/files/${key}/meta`) {
+            // Another project's request just got a genuine 429 on this plan.
+            metadataTestHooks.handleFigmaApiRequest({ tier: 3, fileKey: 'R9PEER', status: 429,
+              planTier: 'pro', rateLimitType: 'high', retryAfterMs: 120000 });
+            return null;
+          }
+          return answerFor(next)(endpoint);
+        },
+      }, async ({ projectId, activationToken, key, requests }) => {
+        metadataTestHooks.adoptFigmaIdentity(metadataTestHooks.getFigmaQuotaKeyer().identity(astraUserId));
+        if (shape === 'sibling') {
+          const project = storeInstance.data.projects.find(item => item.id === projectId);
+          project.figmaTrackedFiles = [{ key }, { key: next }];
+          project.figmaSession = null;
+          roundTripFakeStore();
+        } else {
+          setLocatorR9(projectId, { key, candidateKeys: [key, next] });
+        }
+        learnPolicy({ seat: 'high', plans: { [key]: 'pro', [next]: 'pro' } });
+        assert.equal(metadataTestHooks.getFigmaPlanCooldownUntil(next), 0, 'setup: no wait before the poll');
+        requests.length = 0;
+        armed = true;
+        await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'timer');
+        assert.deepEqual(fileRequestsFor(requests, key), [`/v1/files/${key}/meta`], 'the request already in flight');
+        assert.deepEqual(fileRequestsFor(requests, next), [], `nothing more is sent during the wait: ${JSON.stringify(apiOnly(requests))}`);
+        assert.ok(metadataTestHooks.getFigmaRateLimitRetryAt(projectId) > Date.now(), 'the poll shows the wait');
+      });
+    });
+  }
+
+  // Edge case 1 (Sol S9-3, approved): only a project's genuine first scan of
+  // a file reads without the reserve.  Start Watching again on a file this
+  // project already read is background work: a changed open file waits for
+  // the budget and leaves the reserve.  Scan Now still reads.
+  schedulerTest('Round 9 (Sol S9-3, edge case 1): Start Watching again on a read, changed open file waits at the reserve; the first scan and Scan Now do not', { timeout: 60000 }, async () => {
+    await withRealParserProject('R9 start watching again', {
+      respond(endpoint) {
+        if (endpoint === '/v1/me') return apiResponse(200, { id: astraUserId });
+        return null;
+      },
+    }, async ({ projectId, activationToken, key, requests, scheduler, api }) => {
+      metadataTestHooks.adoptFigmaIdentity(metadataTestHooks.getFigmaQuotaKeyer().identity(astraUserId));
+      learnPolicy({ seat: 'high', plans: { [key]: 'pro' } });
+      assert.equal(metadataTestHooks.getFigmaTier1Mode(key), 'open');
+      const reserve = FIGMA_RATE_LIMITS.backgroundReserve[1];
+      const onlyReserve = () => scheduler.charge(1, scheduler.available(1, 'pro') - reserve, 'pro');
+      // (1) The project's genuine first scan reads, even with only the reserve left.
+      await withFrozenClock(async () => {
+        onlyReserve();
+        requests.length = 0;
+        await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'initial');
+        assert.ok(tier1For(requests, key).includes(`/v1/files/${key}`), `the first scan reads: ${JSON.stringify(apiOnly(requests))}`);
+      });
+      assert.ok(await readSucceeded(projectId), 'the first scan completed');
+      // (2) Start Watching again with the budget there: the changed file is read.
+      api.version = '8';
+      await withFrozenClock(async () => {
+        scheduler.resetBudget();
+        requests.length = 0;
+        await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'initial');
+        assert.ok(tier1For(requests, key).includes(`/v1/files/${key}`), `control: a changed file is read: ${JSON.stringify(apiOnly(requests))}`);
+      }, 10 * MINUTE);
+      // (3) Start Watching again with only the reserve left: it waits.
+      api.version = '9';
+      await withFrozenClock(async () => {
+        onlyReserve();
+        requests.length = 0;
+        await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'initial');
+        assert.deepEqual(fileRequestsFor(requests, key), [`/v1/files/${key}/meta`], 'the version check only; the read waits');
+        assert.ok(scheduler.available(1, 'pro') >= reserve, 'the user reserve is intact');
+        assert.ok(scheduler.available(2, 'pro') >= FIGMA_RATE_LIMITS.backgroundReserve[2], 'and its tier 2 reserve');
+        // (4) Scan Now still reads at the reserve.
+        requests.length = 0;
+        await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
+        assert.ok(tier1For(requests, key).includes(`/v1/files/${key}`), 'Scan Now reads');
+      }, 20 * MINUTE);
+    });
+  });
+
+  // Edge case 2 (approved): an open file whose link is deleted or no longer
+  // shared (/meta and depth=1 both refuse it) is that file's own note; the
+  // project keeps polling and its healthy sibling keeps its checks.
+  for (const status of [404, 403]) {
+    schedulerTest(`Round 9 (edge case 2, ${status}): a dead open link does not stop its healthy sibling's polling`, { timeout: 60000 }, async () => {
+      const dead = `R9DEADLINK${status}`;
+      let armed = false;
+      await withRealParserProject(`R9 dead sibling ${status}`, {
+        respond(endpoint) {
+          if (endpoint === '/v1/me') return apiResponse(200, { id: astraUserId });
+          if (endpoint.startsWith(`/v1/files/${dead}`)) return armed ? apiResponse(status, {}) : answerFor(dead)(endpoint);
+          return null;
+        },
+      }, async ({ projectId, key, requests, scheduler, api }) => {
+        await pauseWithLinksR8(projectId, [key, dead], 'entire-file');
+        learnPolicy({ seat: 'high', plans: { [key]: 'pro', [dead]: 'pro' } });
+        assert.equal(metadataTestHooks.getFigmaTier1Mode(dead), 'open');
+        try {
+          await connectAstra();
+          await callIpcRaw('projects:start-watching', projectId);
+          assert.ok(await waitFor(() => scheduler.has(projectId)), 'setup: the project polls');
+          // The second file is deleted (or unshared); then the app reconnects.
+          armed = true;
+          requests.length = 0;
+          await connectAstra();
+          assert.deepEqual(fileRequestsFor(requests, dead), [`/v1/files/${dead}/meta`, `/v1/files/${dead}?depth=1`],
+            `the open file's check fell back to depth=1: ${JSON.stringify(apiOnly(requests))}`);
+          assert.ok(scheduler.has(projectId), 'the project keeps polling');
+          const deadRow = storedRowFor(projectId, dead);
+          assert.equal(deadRow && deadRow.versionCheckRefused, true, `the dead file's own note: ${JSON.stringify(deadRow)}`);
+          assert.equal(deadRow.warning, REFUSED_VERSION_NOTE);
+          const healthyRow = storedRowFor(projectId, key);
+          assert.notEqual(healthyRow && healthyRow.versionCheckRefused, true, 'the healthy file is not refused');
+          // The healthy file keeps its version checks.
+          api.version = String(Number(api.version) + 1);
+          requests.length = 0;
+          const token = metadataTestHooks.getActiveWatchingActivationToken(projectId);
+          await atLaterTime(10 * MINUTE, () => metadataTestHooks.runFigmaPollWithTrigger(projectId, token, 'timer'));
+          assert.ok(fileRequestsFor(requests, key).includes(`/v1/files/${key}/meta`), `the healthy sibling is still checked: ${JSON.stringify(apiOnly(requests))}`);
+        } finally {
+          await callIpcRaw('figma:disconnect');
+        }
+      });
+    });
+  }
+
   schedulerTest('Round 6 (a) (Neon r6 B1a): a never-scanned watched project keeps the note through connect, its initial poll, a timer poll and a restart, with no tier 1 request', { timeout: 120000 }, async () => {
     for (const status of [404, 403]) {
       let metaOverride = null;
@@ -2677,7 +3326,7 @@ function schedulerCases() {
     }
   }
 
-  schedulerTest('PR-7: a timer read waits for the shared budget, its reserve and user reads; Scan Now, a link change and the first scan never wait', { timeout: 20000 }, async () => {
+  schedulerTest('PR-7: a timer read waits for the shared budget, its reserve and user reads; Scan Now, a link change and the first scan never wait; Start Watching again does (round 9)', { timeout: 20000 }, async () => {
     const scheduler = metadataTestHooks.getFigmaRequestSchedulerForTest();
     const realNow = Date.now;
     try {
@@ -2715,6 +3364,18 @@ function schedulerCases() {
         // With budget back and no user read, the timer reads.
         await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'timer');
         assert.equal(decisions.at(-1), null);
+        // Round 9 (Sol S9-3, Bryant): only the project's genuine first scan
+        // (the 'initial' read above) never waits.  Start Watching again on a
+        // file this project already read is background work: a changed file
+        // waits for the budget and leaves the reserve.  Scan Now still reads.
+        Date.now = () => realNow() + 20 * 60_000;
+        setVersion('3');
+        scheduler.resetBudget();
+        scheduler.charge(1, 50, 'pro');
+        await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'initial');
+        assert.equal(decisions.at(-1) && decisions.at(-1).reason, 'request-budget', 'Start Watching again waits');
+        await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
+        assert.equal(decisions.at(-1), null, 'Scan Now reads');
       });
     } finally {
       Date.now = realNow;

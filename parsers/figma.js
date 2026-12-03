@@ -100,7 +100,7 @@ function classifyFigmaApiRequest(rawUrl) {
   return null;
 }
 
-function notifyFigmaRequestObserver(info, response) {
+function notifyFigmaRequestObserver(info, response, observation = null) {
   const observer = configuredFigmaRequestObserver;
   if (typeof observer !== 'function') return;
   const header = (name) => {
@@ -122,6 +122,8 @@ function notifyFigmaRequestObserver(info, response) {
       retryAfterMs: status === 429 ? parseFigmaRetryAfterMs(header('retry-after')) : null,
       planTier: FIGMA_PLAN_TIERS.has(planTier) ? planTier : null,
       rateLimitType: normalizeFigmaRateLimitType(header('x-figma-rate-limit-type')),
+      // PR-7 round 9: the send was already charged when it was admitted.
+      ...(observation && observation.precharged === true ? { precharged: true } : {}),
     });
   } catch (_) {
     // An observer failure never affects the request.
@@ -130,16 +132,100 @@ function notifyFigmaRequestObserver(info, response) {
 
 // The fetch every Figma API call uses: the request is sent unchanged; the
 // observer hears about it once.
-function observedFigmaFetch(rawUrl, options) {
+function observedFigmaFetch(rawUrl, options, observation = null) {
   const response = fetch(rawUrl, options);
   const info = configuredFigmaRequestObserver ? classifyFigmaApiRequest(rawUrl) : null;
   if (info) {
     Promise.resolve(response).then(
-      (value) => notifyFigmaRequestObserver(info, value),
-      () => notifyFigmaRequestObserver(info, null)
+      (value) => notifyFigmaRequestObserver(info, value, observation),
+      () => notifyFigmaRequestObserver(info, null, observation)
     );
   }
   return response;
+}
+
+// PR-7 round 9 (Bryant, 2026-12-03): a background or automatic request is
+// decided at the moment it is sent.  `gate({ tier, fileKey })` is main's
+// live decision: Figma's current wait for the file's plan, the file's own
+// tier 1 admission, and the atomic take of a tier 1 token that leaves the
+// user reserve.  It runs synchronously inside the fetch call, after every
+// local check before the send, so nothing comes between the decision and
+// the send.  Only a request's first send is decided (a redirect hop belongs
+// to the same request).  A refused send is never made, never reported to the
+// observer and costs nothing; the request fails with a local denial.
+function createFigmaDispatch(gate) {
+  return typeof gate === 'function' ? { gate, decided: false, denial: null } : null;
+}
+
+function figmaDispatchFetch(fetchImpl, dispatch) {
+  if (!dispatch) return fetchImpl;
+  return (rawUrl, init) => {
+    let observation = null;
+    if (!dispatch.decided) {
+      dispatch.decided = true;
+      // An aborted request is not sent, so it is neither decided nor charged.
+      if (init && init.signal && init.signal.aborted) {
+        const aborted = new Error('The Figma request was aborted before it was sent.');
+        aborted.name = 'AbortError';
+        throw aborted;
+      }
+      const info = classifyFigmaApiRequest(rawUrl);
+      let decision = null;
+      if (info) {
+        try {
+          decision = dispatch.gate({ tier: info.tier, fileKey: info.fileKey });
+        } catch (_) {
+          decision = { allow: false, reason: 'not-admitted' };
+        }
+      }
+      if (decision && decision.allow === false) {
+        dispatch.denial = {
+          reason: typeof decision.reason === 'string' ? decision.reason : 'not-admitted',
+          until: Number.isSafeInteger(decision.until) ? decision.until : null,
+        };
+        throw new Error('Crate did not send this Figma request.');
+      }
+      if (decision && decision.charged === true) observation = { precharged: true };
+    }
+    return fetchImpl(rawUrl, init, observation);
+  };
+}
+
+// The error a request refused at dispatch fails with.  A live wait reads as
+// a rate limit with the wait Figma already gave (never a new 429, never a
+// longer wait); any other refusal says only that nothing was sent.
+function figmaDispatchDenialError(endpoint, denial, apiBudget = null) {
+  const endpointCategory = figmaEndpointCategory(endpoint);
+  if (denial.reason === 'wait') {
+    const retryAfterMs = Math.max(1000, (denial.until || 0) - Date.now());
+    markFigmaScanRateLimited(apiBudget, retryAfterMs);
+    const error = safeFigmaParserError('Figma asked Crate to wait before sending this request.', {
+      reason: 'rate-limited',
+      endpointCategory,
+      retryAfterMs,
+    });
+    error._crateFigmaDispatchDenied = 'wait';
+    return error;
+  }
+  const error = safeFigmaParserError('Crate did not send this Figma request now.', {
+    reason: 'not-sent',
+    endpointCategory,
+  });
+  error._crateFigmaDispatchDenied = denial.reason;
+  return error;
+}
+
+// Whether a request failed because it was refused at dispatch, and why
+// ('wait', 'reserve', a tier 1 mode, ...), or null.
+function getFigmaDispatchDenial(error) {
+  return error && typeof error._crateFigmaDispatchDenied === 'string' ? error._crateFigmaDispatchDenied : null;
+}
+
+// A tier 1 send refused for any reason except a live wait: the caller does
+// what it does when that request may not be sent at all.
+function isFigmaTier1Deferral(error) {
+  const denial = getFigmaDispatchDenial(error);
+  return !!denial && denial !== 'wait';
 }
 
 // ---------- Streaming document reader host ----------
@@ -1180,11 +1266,13 @@ class FigmaParser extends BaseParser {
   async _fetchAPI(endpoint, token, apiBudget = null, options = {}) {
     assertFigmaScanNotRateLimited(apiBudget, endpoint);
     const url = `${FIGMA_API_BASE}${endpoint}`;
+    // PR-7 round 9: a background request's own dispatch decision.
+    const dispatch = options && options.observe !== false ? createFigmaDispatch(options.dispatchGate) : null;
     try {
       const { response, buffer, errorBody } = await fetchBufferWithLimits({
         // Only a candidate token's check (`observe: false`) is not reported:
         // its limits are not yet those of the connected identity (Neon B3).
-        fetchImpl: options && options.observe === false ? fetch : observedFigmaFetch,
+        fetchImpl: options && options.observe === false ? fetch : figmaDispatchFetch(observedFigmaFetch, dispatch),
         url,
         headers: { 'X-Figma-Token': token },
         signal: options && options.signal,
@@ -1211,6 +1299,7 @@ class FigmaParser extends BaseParser {
         });
       }
     } catch (e) {
+      if (dispatch && dispatch.denial) throw figmaDispatchDenialError(endpoint, dispatch.denial, apiBudget);
       if (e && e._crateFigmaNetworkSafe) {
         throw safeFigmaParserError(figmaApiFailureMessage(endpoint), {
           reason: e.reason,
@@ -1867,8 +1956,12 @@ class FigmaParser extends BaseParser {
       ));
       const apiBudget = createByteBudget(FIGMA_NETWORK_LIMITS.apiOperationBytes, quickMs);
       const scopeMode = scopeEntry && scopeEntry.scopeMode === 'current-page' ? 'current-page' : 'entire-file';
+      // PR-7 round 9: a background check decides each of its requests when
+      // it sends it (main's dispatch gate); a user's check has none.
+      const dispatchGate = options && typeof options.dispatchGate === 'function' ? options.dispatchGate : null;
+      const requestOptions = dispatchGate ? { signal, dispatchGate } : { signal };
       const depthOne = async () => {
-        const data = await this._fetchAPI(`/files/${fileKey}?depth=1`, token, apiBudget, { signal });
+        const data = await this._fetchAPI(`/files/${fileKey}?depth=1`, token, apiBudget, requestOptions);
         return {
           data,
           changeToken: normalizeFigmaChangeToken({
@@ -1885,7 +1978,7 @@ class FigmaParser extends BaseParser {
         let metaRefused = false;
         if (!(options && options.noMeta === true)) {
           try {
-            const meta = await this._fetchAPI(`/files/${fileKey}/meta`, token, apiBudget, { signal });
+            const meta = await this._fetchAPI(`/files/${fileKey}/meta`, token, apiBudget, requestOptions);
             const file = meta && typeof meta.file === 'object' && meta.file ? meta.file : {};
             changeToken = normalizeFigmaChangeToken({ source: 'meta', version: file.version, touchedAt: file.last_touched_at });
             // PR-7 structural round: /meta answered (the only check, besides a
@@ -1912,11 +2005,19 @@ class FigmaParser extends BaseParser {
         try {
           ({ changeToken } = await depthOne());
         } catch (depthError) {
+          // PR-7 round 9: a depth=1 request refused when it was to be sent
+          // (no spendable tier 1 token above the reserve, or the file is not
+          // admitted any more) ends the check exactly as a check that could
+          // not fall back at all.
+          if (isFigmaTier1Deferral(depthError)) {
+            if (metaUnavailable) return { valid: false, reason: metaRefused ? 'access-denied' : 'file-not-found' };
+            return { valid: true, unverified: true, scope: entireFileLinkScope(), changeToken: null, metaUnavailable: true };
+          }
           // 403 on both version requests: ask /me once whether the token
           // itself was rejected (as scans do).
           if (metaRefused && classifyFigmaParserFailure(depthError) === 'access-denied') {
             try {
-              await this._fetchAPI('/me', token, apiBudget, { signal });
+              await this._fetchAPI('/me', token, apiBudget, requestOptions);
             } catch (meError) {
               // As autoTrackScan and figma:connect: /me answering 401 or 403
               // means the token itself is rejected (Neon B3).
@@ -1946,7 +2047,24 @@ class FigmaParser extends BaseParser {
       });
       if (!requestedPageId && !requestedNodeId) return unresolved(FIGMA_SCOPE_REASONS.NO_PAGE_OR_NODE);
 
-      const { data, changeToken } = await depthOne();
+      // PR-7 round 9: a tier 1 request refused when it was to be sent leaves
+      // the page unverified, as a check that may not spend tier 1 does: no
+      // page or node is reported missing, and nothing else is sent.
+      const unverifiedPage = (changeToken = null) => ({
+        valid: true,
+        unverified: true,
+        scope: { scopeMode: 'current-page', lockStatus: 'unresolved', lockedPageId: null, lockedPageName: null, statusReason: null },
+        changeToken,
+        metaUnavailable: false,
+      });
+      let depthResult;
+      try {
+        depthResult = await depthOne();
+      } catch (depthError) {
+        if (isFigmaTier1Deferral(depthError)) return unverifiedPage();
+        throw depthError;
+      }
+      const { data, changeToken } = depthResult;
       const pages = new Map();
       const documentChildren = data && data.document && Array.isArray(data.document.children)
         ? data.document.children
@@ -1972,7 +2090,14 @@ class FigmaParser extends BaseParser {
       if (requestedNodeId && pages.has(requestedNodeId)) return locked(requestedNodeId, pages.get(requestedNodeId));
       if (!requestedNodeId) return unresolved(FIGMA_SCOPE_REASONS.REQUESTED_PAGE_NOT_FOUND);
 
-      const location = await this._locateNodePageByStream(fileKey, token, requestedNodeId, { signal, deadlineAt });
+      let location;
+      try {
+        location = await this._locateNodePageByStream(fileKey, token, requestedNodeId, { signal, deadlineAt, dispatchGate });
+      } catch (lookupError) {
+        // The node lookup is a second tier 1 request; it takes its own token.
+        if (isFigmaTier1Deferral(lookupError)) return unverifiedPage(changeToken);
+        throw lookupError;
+      }
       if (location.status !== 'located') return unresolved(FIGMA_SCOPE_REASONS.REQUESTED_NODE_NOT_FOUND);
       const pageName = typeof location.pageName === 'string'
         ? location.pageName
@@ -1994,8 +2119,10 @@ class FigmaParser extends BaseParser {
    * @private
    * @returns {Promise<{status: 'located', pageId: string, pageName: string|null}|{status: 'not-found'}>}
    */
-  async _locateNodePageByStream(fileKey, token, nodeId, { signal = null, deadlineAt = null } = {}) {
+  async _locateNodePageByStream(fileKey, token, nodeId, { signal = null, deadlineAt = null, dispatchGate = null } = {}) {
     const endpoint = `/files/${fileKey}?ids=${encodeURIComponent(nodeId)}`;
+    // PR-7 round 9: a background check's lookup is decided when it is sent.
+    const dispatch = createFigmaDispatch(dispatchGate);
     const scopeEntry = { scopeMode: 'current-page', requestedPageId: null, requestedNodeId: nodeId };
     let located = null;
     const local = new AbortController();
@@ -2029,7 +2156,7 @@ class FigmaParser extends BaseParser {
       // Subclasses that supply documents through _fetchAPI (the parser test
       // seam) have them serialized and read through the same reader.
       if (this._fetchAPI !== FigmaParser.prototype._fetchAPI) {
-        const data = await this._fetchAPI(endpoint, token, null, { signal: local.signal });
+        const data = await this._fetchAPI(endpoint, token, null, dispatchGate ? { signal: local.signal, dispatchGate } : { signal: local.signal });
         const bytes = Buffer.from(JSON.stringify(data), 'utf8');
         for (let offset = 0; offset < bytes.length && !located; offset += FIGMA_LINK_CHECK_LIMITS.seamPieceBytes) {
           await reader.write(bytes.subarray(offset, offset + FIGMA_LINK_CHECK_LIMITS.seamPieceBytes));
@@ -2039,7 +2166,7 @@ class FigmaParser extends BaseParser {
         return located ? { status: 'located', ...located } : fromSummary(summary);
       }
       const { response, errorBody } = await fetchStreamWithLimits({
-        fetchImpl: observedFigmaFetch,
+        fetchImpl: figmaDispatchFetch(observedFigmaFetch, dispatch),
         url: `${FIGMA_API_BASE}${endpoint}`,
         headers: { 'X-Figma-Token': token },
         signal: local.signal,
@@ -2056,6 +2183,7 @@ class FigmaParser extends BaseParser {
       return located ? { status: 'located', ...located } : fromSummary(summary);
     } catch (error) {
       if (located) return { status: 'located', ...located };
+      if (dispatch && dispatch.denial) throw figmaDispatchDenialError(endpoint, dispatch.denial);
       throw figmaStreamReadFailure(error, endpoint);
     } finally {
       reader.abort();
@@ -2136,6 +2264,8 @@ class FigmaParser extends BaseParser {
     const token = options && typeof options.token === 'string' ? options.token : await this.getStoredToken();
     if (!token || !fetch) return null;
     const requestOptions = options && options.signal ? { signal: options.signal } : {};
+    // PR-7 round 9: an automatic poll decides each request when it is sent.
+    if (options && typeof options.dispatchGate === 'function') requestOptions.dispatchGate = options.dispatchGate;
 
     const fromFile = (data, changeToken, extra = {}) => ({
       key: fileKey,
@@ -2188,6 +2318,15 @@ class FigmaParser extends BaseParser {
       try {
         return await depthOneMetadata(true);
       } catch (e) {
+        // PR-7 round 9: a depth=1 refused when it was to be sent is a version
+        // that was not checked, as above; nothing was sent.
+        if (isFigmaTier1Deferral(e)) {
+          if (diagnostic && typeof diagnostic === 'object') {
+            diagnostic.metadataFailureReason = 'not-checked';
+            diagnostic.metadataRefused = true;
+          }
+          return null;
+        }
         return recordFailure(e);
       }
     }
@@ -2208,7 +2347,10 @@ class FigmaParser extends BaseParser {
           source: 'meta',
           version: file.version,
           touchedAt: file.last_touched_at
-        })
+        }),
+        // PR-7 round 9: this file's own /meta answered (main keeps that even
+        // when a later file's request is told to wait).
+        metaAnswered: true
       };
     } catch (metaErr) {
       const metaReason = isFigmaInvalidTokenFailure(metaErr) ? 'invalid-token' : classifyFigmaParserFailure(metaErr);
@@ -2234,6 +2376,12 @@ class FigmaParser extends BaseParser {
       try {
         return await depthOneMetadata(true);
       } catch (e) {
+        // PR-7 round 9: refused when it was to be sent: exactly as a file
+        // that gets no fallback (nothing was sent).
+        if (isFigmaTier1Deferral(e)) {
+          if (diagnostic && typeof diagnostic === 'object') diagnostic.metadataRefused = true;
+          return recordFailure(metaErr);
+        }
         return recordFailure(e, metaErr);
       }
     }
@@ -2303,6 +2451,7 @@ class FigmaParser extends BaseParser {
         if (!existing.teamName && fileRecord.teamName) existing.teamName = fileRecord.teamName;
         if (!existing.changeToken && fileRecord.changeToken) existing.changeToken = fileRecord.changeToken;
         if (fileRecord.metaUnavailable === true) existing.metaUnavailable = true;
+        if (fileRecord.metaAnswered === true) existing.metaAnswered = true;
         if (existing.trackedIndex == null && fileRecord.trackedIndex != null) existing.trackedIndex = fileRecord.trackedIndex;
         existing.isTracked = existing.isTracked || isTracked;
         existing.discoverySource = mergeDiscoverySources(existing.discoverySource, discoverySource);
@@ -2403,7 +2552,8 @@ class FigmaParser extends BaseParser {
           token,
           signal: options.signal || null,
           noMeta: options.noMeta === true,
-          noDepthFallback: options.noDepthFallback === true || noDepthFallbackKeys.has(fileKey)
+          noDepthFallback: options.noDepthFallback === true || noDepthFallbackKeys.has(fileKey),
+          dispatchGate: typeof options.dispatchGate === 'function' ? options.dispatchGate : null
         });
         if (meta) {
           candidateDiagnostic.metadataStatus = 'success';
@@ -3309,7 +3459,10 @@ class FigmaParser extends BaseParser {
       signal: options.signal || null,
       noMeta: options.noMeta === true,
       noDepthFallback: options.noDepthFallback === true,
-      noDepthFallbackKeys: Array.isArray(options.noDepthFallbackKeys) ? options.noDepthFallbackKeys : []
+      noDepthFallbackKeys: Array.isArray(options.noDepthFallbackKeys) ? options.noDepthFallbackKeys : [],
+      // PR-7 round 9: version discovery only; document reads are decided by
+      // main's read decision (decideFileRead) as before.
+      dispatchGate: typeof options.dispatchGate === 'function' ? options.dispatchGate : null
     });
 
     // Handle both old array format and new {recentFiles, errors} format

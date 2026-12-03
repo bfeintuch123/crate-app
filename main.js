@@ -3360,6 +3360,31 @@ function keepFigmaVersionRefusal(entry, scopeMode, { waitActive = true } = {}) {
   return entry;
 }
 
+// PR-7 round 9 (Astra r9 A4): ends the version refusal of each tracked file
+// whose own candidate's /meta answered in an automatic poll that then met a
+// wait.  The answered candidate must be the file's resolved key (or its
+// primary key when none resolved yet), as for a poll that ends normally;
+// an alias, a depth=1 check or a sibling's answer never ends it.  Only the
+// field changes: the wait the commit applies next shows on top, and once it
+// ends no note comes back for this file.
+function clearFigmaVersionRefusalsAnswered(projectId, answeredKeys) {
+  const answered = new Set(Array.isArray(answeredKeys) ? answeredKeys.filter(key => typeof key === 'string') : []);
+  if (answered.size === 0) return null;
+  return mutateProject(projectId, (project) => {
+    const session = project.figmaSession;
+    if (!session || !Array.isArray(session.trackedFiles)) return null;
+    let changed = false;
+    for (const trackedFile of session.trackedFiles) {
+      if (!hasFigmaVersionRefusal(trackedFile)) continue;
+      const checkedKey = typeof trackedFile.resolvedKey === 'string' && trackedFile.resolvedKey ? trackedFile.resolvedKey : trackedFile.key;
+      if (!answered.has(checkedKey)) continue;
+      delete trackedFile.versionCheckRefused;
+      changed = true;
+    }
+    return changed ? { changed: true, figmaSession: session } : null;
+  }, { persistIfChanged: true, trustResultChanged: true });
+}
+
 function markFigmaFileUnavailableAfterConnect(projectId, trackedFile, scopeMode, verifiedPreflights = []) {
   ensureProjectFigmaSession(projectId);
   // Fix round 7 (Astra A2): the files this connect checked before the
@@ -3888,7 +3913,18 @@ function createFigmaReadDecider({
     }
     const resolvedToken = fileKey === resolvedKey ? changeToken : allChangeTokens[resolvedKey];
     const resolvedDecision = decideResolved(tracked, row, resolvedToken, tier1Mode(resolvedKey), resolvedKey);
-    if (!resolvedDecision) return null;
+    if (!resolvedDecision) {
+      // PR-7 round 9 (Astra r9 A2): on a timer or initial poll the candidate
+      // actually read is decided by its own mode and first-scan consent,
+      // never by its primary's: a capped alternate is not read in the
+      // background because its primary may be.  It is left out, as an
+      // alternate is whenever it is not read.
+      if (automatic && fileKey !== resolvedKey) {
+        const ownDecision = decideResolved(tracked, row, changeToken, tier1Mode(fileKey), fileKey);
+        if (ownDecision) return { omit: true, reason: ownDecision.reason };
+      }
+      return null;
+    }
     // Fix round 6 (Fable M1): a stored result shown because the version
     // check was refused is not a file waiting to be read, so it does not
     // keep the poll at its base interval.  What it shows is unchanged.
@@ -4216,7 +4252,7 @@ function figmaLinkValidationKey(candidateKey, scopeMode, locator) {
   ]);
 }
 
-function startFigmaLinkValidation(validationKey, candidateKey, scopeMode, locator, noMeta, noDepthFallback = false) {
+function startFigmaLinkValidation(validationKey, candidateKey, scopeMode, locator, noMeta, noDepthFallback = false, dispatchGate = null) {
   const { FigmaParser } = require('./parsers/figma');
   const {
     finalizeFigmaNetworkOperationTracking,
@@ -4260,6 +4296,10 @@ function startFigmaLinkValidation(validationKey, candidateKey, scopeMode, locato
       // PR-7 fix round 4: a connect check of a file that is not open never
       // falls back to the tier 1 depth=1 request when /meta is refused.
       noDepthFallback: noDepthFallback === true,
+      // PR-7 round 9: a connect check decides each request when it sends
+      // it (the wait, and the tier 1 token above the reserve).  Only the
+      // caller that starts the check sends, so only it is charged.
+      ...(typeof dispatchGate === 'function' ? { dispatchGate } : {}),
       deadlineAt: Date.now() + FIGMA_LINK_PREFLIGHT_DEADLINE_MS,
     }
   )).catch(() => ({ valid: false, reason: 'request-failed' })).finally(() => {
@@ -4288,7 +4328,7 @@ function releaseFigmaLinkValidation(validationKey, entry) {
 
 // Options: `signal` (the caller's own cancellation; a cancelled caller gets
 // figma_check_cancelled and never writes anything).
-async function preflightTrackedFigmaLocator(locator, scopeMode, { signal = null, connectCheck = false, refused = false, tier1Allowance = null } = {}) {
+async function preflightTrackedFigmaLocator(locator, scopeMode, { signal = null, connectCheck = false, refused = false } = {}) {
   if (!locator) return { success: false, error: 'invalid_figma_url' };
   const effectiveScopeMode = VALID_FIGMA_SCOPE_MODES.has(scopeMode)
     ? scopeMode
@@ -4326,8 +4366,11 @@ async function preflightTrackedFigmaLocator(locator, scopeMode, { signal = null,
     // PR-7 structural round: whether this connect check may spend tier 1 is
     // decided by the same per-file rule as the polls, including the file's
     // stored version refusal (Astra r8 A1, Sol S1) and the user reserve.
+    // Round 9: this only plans the check (and its headroom is only looked
+    // at); each tier 1 request is admitted again, and takes its token, when
+    // it is sent.
     const tier1Admitted = !connectCheck || decideFigmaTier1Admission({
-      fileKey: candidate.key, trigger: 'connect', refused, allowance: tier1Allowance,
+      fileKey: candidate.key, trigger: 'connect', refused, checkHeadroom: true,
     }).tier1;
     if (connectCheck && !tier1Admitted) {
       const unverifiedPage = effectiveScopeMode === FIGMA_SCOPE_CURRENT_PAGE
@@ -4355,7 +4398,8 @@ async function preflightTrackedFigmaLocator(locator, scopeMode, { signal = null,
       if (figmaLinkValidationOccupancy.has(validationKey)) {
         return { success: false, error: 'figma_verification_failed' };
       }
-      entry = startFigmaLinkValidation(validationKey, candidate.key, checkScopeMode, locator, noMeta, noDepthFallback);
+      entry = startFigmaLinkValidation(validationKey, candidate.key, checkScopeMode, locator, noMeta, noDepthFallback,
+        connectCheck ? createFigmaBackgroundDispatchGate({ trigger: 'connect', refusedKeys: refused ? [candidate.key] : [] }) : null);
     }
     entry.refs += 1;
     let timeoutId = null;
@@ -4404,8 +4448,12 @@ async function preflightTrackedFigmaLocator(locator, scopeMode, { signal = null,
     const error = figmaLinkPreflightErrorForReason(validation && validation.reason);
     // Fix round 5: a connect check that could not fall back to depth=1 saw
     // this file's own /meta refused; that is the file's status, not the
-    // connection's.  Other checks keep their existing handling.
-    if (error === 'figma_file_unavailable' && noDepthFallback && !fileUnavailableReason) fileUnavailableReason = validation.reason;
+    // connection's.  Round 9 (Bryant, Sol S9-4): so is an open file whose
+    // /meta and depth=1 both say it is gone or not shared: a deleted or
+    // unshared link never stops its healthy siblings' polling.  A rejected
+    // token still is the connection's.  Other checks keep their existing
+    // handling.
+    if (error === 'figma_file_unavailable' && connectCheck && !fileUnavailableReason) fileUnavailableReason = validation.reason;
     if (
       error === 'figma_not_connected' ||
       error === 'figma_invalid_token' ||
@@ -4432,11 +4480,10 @@ async function preflightProjectFigmaConnection(project, { signal = null, connect
   const sessionFiles = project && project.figmaSession && Array.isArray(project.figmaSession.trackedFiles)
     ? project.figmaSession.trackedFiles
     : [];
-  const tier1Allowance = connectCheck ? createFigmaTier1Allowance() : null;
   const preflights = [];
   for (const trackedFile of trackedFiles) {
     const refused = connectCheck && hasFigmaVersionRefusal(sessionFiles.find(entry => entry && entry.key === trackedFile.key));
-    const preflight = await preflightTrackedFigmaLocator(trackedFile, scopeMode, { signal, connectCheck, refused, tier1Allowance });
+    const preflight = await preflightTrackedFigmaLocator(trackedFile, scopeMode, { signal, connectCheck, refused });
     if (!preflight.success) {
       return {
         success: false,
@@ -16694,22 +16741,49 @@ async function readFigmaScanOutcome({
     // every automatic or background check uses (decideFigmaTier1Admission).
     // A file it does not admit gets no depth=1 fallback; one file's
     // first-scan consent admits that file only (Sol S2), and an open file's
-    // fallback leaves the user reserve (Sol S3).
-    const tier1Allowance = createFigmaTier1Allowance();
+    // fallback leaves the user reserve (Sol S3).  Each entry is one actual
+    // candidate key: an alternate has its own mode and consent, never its
+    // primary's.  Round 9: this plan takes no token; every request is
+    // decided again when it is sent (the dispatch gate below).
     const tier1Admissions = new Map();
+    const firstScanKeys = [];
     for (const entry of automaticTrigger ? scanTrackedFiles : []) {
       if (!entry || tier1Admissions.has(entry.key)) continue;
+      const firstScanConsent = trigger === 'initial' && !hasFigmaCompletedReadRow(projectId, entry) && mayFirstRead(entry.key, startPolicy);
+      if (firstScanConsent) firstScanKeys.push(entry.key);
       tier1Admissions.set(entry.key, decideFigmaTier1Admission({
         fileKey: entry.key,
         trigger,
         refused: keepsVersionNote(entry.primaryKey),
-        firstScanConsent: trigger === 'initial' && !hasFigmaCompletedReadRow(projectId, entry) && mayFirstRead(entry.key, startPolicy),
+        firstScanConsent,
         policy: startPolicy,
         now: scanStartedAt,
-        allowance: tier1Allowance,
       }));
     }
     const tier1DeniedScanKeys = [...tier1Admissions].filter(([, admission]) => !admission.tier1).map(([key]) => key);
+    // PR-7 round 9: an automatic poll's version checks are decided when each
+    // request is sent: Figma's wait now, then for a tier 1 request the
+    // candidate's own admission and the atomic take of its token.  A timer
+    // spends the token its scheduler reservation holds first.
+    const dispatchGate = automaticTrigger
+      ? createFigmaBackgroundDispatchGate({
+        trigger,
+        refusedKeys: scanTrackedFiles.filter(entry => entry && keepsVersionNote(entry.primaryKey)).map(entry => entry.key),
+        firstScanKeys,
+        holdProjectId: trigger === 'timer' ? projectId : null,
+      })
+      : null;
+    // A document read is a project's genuine first scan of that candidate
+    // only while this project has no read of it and its first-scan consent
+    // stands (round 5); otherwise an initial poll is background (Sol S9-3).
+    const isGenuineFirstScanRead = (fileKey) => {
+      if (trigger !== 'initial') return false;
+      const entry = scanTrackedFiles.find(item => item && item.key === fileKey);
+      return !!entry && !hasFigmaCompletedReadRow(projectId, entry) && mayFirstRead(fileKey);
+    };
+    // Tokens an initial poll's background read reserved (no scheduler entry
+    // holds them); given back when the scan ends, as a timer's are.
+    const readHolds = [];
     const initialFirstRead = trigger === 'initial' &&
       [...tier1Admissions.values()].some(admission => admission.reason === 'first-scan');
     const backgroundTier1Blocked = restrictedProject &&
@@ -16750,7 +16824,11 @@ async function readFigmaScanOutcome({
         // read may be sent now.
         let decision = readDecider.decide(request);
         if (!decision) {
-          decision = gateFigmaReadForRateLimits({ projectId, trigger, request, readDecider });
+          decision = gateFigmaReadForRateLimits({
+            projectId, trigger, request, readDecider,
+            firstScan: isGenuineFirstScanRead(request.fileKey),
+            holds: readHolds,
+          });
         }
         // PR-7 fix round 7: a refused file whose version check answered this
         // time is no longer refused; the entry it reports says so (a read's
@@ -16773,9 +16851,12 @@ async function readFigmaScanOutcome({
       noMeta,
       noDepthFallback: backgroundTier1Blocked,
       noDepthFallbackKeys: tier1DeniedScanKeys,
+      ...(dispatchGate ? { dispatchGate } : {}),
       token,
       signal: readOwner.signal,
       readFile: createFigmaLaneReadFile(readOwner),
+    }).finally(() => {
+      for (const hold of readHolds.splice(0)) figmaRequestScheduler.charge(hold.tier, -hold.count, hold.plan);
     });
     if (!isActiveWatchingProject(projectId, activationToken)) {
       return { result: { skipped: true, reason: 'watch-session-superseded' } };
@@ -16896,6 +16977,14 @@ async function readFigmaScanOutcome({
       },
       assetsFound,
       decisions: readDecider.decisions,
+      // PR-7 round 9 (Astra r9 A4): the candidates whose own /meta answered
+      // in this automatic poll.  A wait another file's request met keeps
+      // these results: each one ends its own file's version refusal.
+      metaAnsweredKeys: automaticTrigger
+        ? (Array.isArray(scanResult.files) ? scanResult.files : [])
+          .filter(file => file && file.isTracked === true && file.metaAnswered === true && typeof file.key === 'string')
+          .map(file => file.key)
+        : [],
       candidateDiagnostics,
       isRateLimited,
       rateLimitRetryAt,
@@ -17022,6 +17111,13 @@ function commitFigmaScanResult(projectId) {
     const activeProject = getProjects().find(p => p.id === projectId);
     let activeWarnings = (((activeProject || {}).figmaSession || {}).warnings) || [];
     if (isRateLimited) {
+      // PR-7 round 9 (Astra r9 A4): a file whose own /meta answered before
+      // another file's request was told to wait keeps that result: its
+      // version refusal ends (only that field; no read, baseline or
+      // package state comes from a version check).  The wait shows on top.
+      if (clearFigmaVersionRefusalsAnswered(projectId, outcome.metaAnsweredKeys)) {
+        sendToRenderer('project:updated', { projectId });
+      }
       const rateLimitScopeUpdate = updateFigmaSessionRateLimitWarning(projectId, rateLimitRetryAt);
       if (rateLimitScopeUpdate) {
         sendToRenderer('project:updated', { projectId });
@@ -17784,39 +17880,77 @@ function hasFigmaIdentityReadFile(fileKey, policy = getFigmaRateLimitPolicy()) {
 // an initial or timer poll's version discovery) may send a tier 1 request
 // for a file: the depth=1 fallback, or a Current Page ?ids= lookup.  Scan
 // Now, a link change and a package scan are user-requested and do not use
-// it.  In order:
+// it.  `fileKey` is the candidate actually asked for, never its primary or
+// a sibling.  In order:
 // - a file whose version check Figma refused gets /meta only, open or not;
 // - nothing during a wait;
 // - a never-read file of unknown mode, on its own project's first scan
 //   (its first-scan consent), is admitted; the consent is that file's only;
 // - otherwise only an open file, and only while the identity's tier 1
-//   bucket for its plan keeps the user reserve (`allowance`).
+//   bucket for its plan keeps the user reserve.
+// Round 9: this is decided again when each request is sent
+// (createFigmaBackgroundDispatchGate), which also takes the token.  A plan
+// made earlier only checks the headroom (`checkHeadroom`), never takes it.
 // Returns { tier1, reason }.
 function decideFigmaTier1Admission({
-  fileKey, trigger, refused = false, firstScanConsent = false, policy = getFigmaRateLimitPolicy(), now = Date.now(), allowance = null,
+  fileKey, trigger, refused = false, firstScanConsent = false, policy = getFigmaRateLimitPolicy(), now = Date.now(), checkHeadroom = false,
 }) {
   if (refused) return { tier1: false, reason: 'version-refused' };
   if (getFigmaPlanCooldownUntil(fileKey, policy, now)) return { tier1: false, reason: 'wait' };
   const mode = getFigmaTier1Mode(fileKey, policy);
   if (trigger === 'initial' && mode === 'unknown' && firstScanConsent) return { tier1: true, reason: 'first-scan' };
   if (mode !== 'open') return { tier1: false, reason: mode };
-  if (allowance && !allowance.take(getFigmaFilePlan(fileKey, policy))) return { tier1: false, reason: 'reserve' };
+  if (checkHeadroom && !hasFigmaBackgroundTier1Headroom(getFigmaFilePlan(fileKey, policy))) return { tier1: false, reason: 'reserve' };
   return { tier1: true, reason: 'open' };
 }
 
-// The tier 1 headroom one check may use for fallbacks: each admitted open
-// file takes one request, and the background reserve stays (Sol S3).
-function createFigmaTier1Allowance() {
-  const taken = new Map();
-  return {
-    take(plan) {
-      const label = plan || null;
-      const used = taken.get(label) || 0;
-      const reserve = FIGMA_RATE_LIMITS.backgroundReserve[1] || 0;
-      if (figmaRequestScheduler.available(1, label) - used < 1 + reserve) return false;
-      taken.set(label, used + 1);
-      return true;
-    },
+// Whether one background tier 1 request fits now above the user reserve.
+// Only a hint for planning: the request itself takes its token at dispatch.
+function hasFigmaBackgroundTier1Headroom(plan) {
+  return figmaRequestScheduler.available(1, plan || null) >= 1 + (FIGMA_RATE_LIMITS.backgroundReserve[1] || 0);
+}
+
+// PR-7 round 9 (Bryant, 2026-12-03): the decision made when a background or
+// automatic request is actually sent (the parser calls it synchronously
+// inside the fetch call; see figmaDispatchFetch).  For every request: Figma's
+// current wait for the plan of the candidate asked for, read now, so a 429
+// another operation just learned stops it.  For a tier 1 request also: the
+// candidate's own admission (its refusal, mode and first-scan consent; no
+// sibling's or primary's), then the atomic take of one token from the
+// identity's tier 1 bucket for its plan, leaving the user reserve, in the
+// same synchronous step as the check.  A first scan with consent may go
+// into debt, as before (round 5).  The take is the send's only charge (the
+// observer skips a precharged send); a refused send takes nothing.
+//   trigger        'connect', 'initial' or 'timer'
+//   refusedKeys    candidate keys whose tracked file's version was refused
+//   firstScanKeys  candidate keys with their own first-scan consent
+//   holdProjectId  a timer poll whose scheduler reservation of a matching
+//                  tier 1 token is used before a new one is taken
+function createFigmaBackgroundDispatchGate({ trigger, refusedKeys = [], firstScanKeys = [], holdProjectId = null } = {}) {
+  const refused = new Set(refusedKeys);
+  const consent = new Set(firstScanKeys);
+  return ({ tier, fileKey = null } = {}) => {
+    const now = Date.now();
+    const policy = getFigmaRateLimitPolicy(now);
+    const until = getFigmaPlanCooldownUntil(fileKey, policy, now);
+    if (until) return { allow: false, reason: 'wait', until };
+    if (tier !== 1) return { allow: true };
+    const admission = decideFigmaTier1Admission({
+      fileKey, trigger, refused: refused.has(fileKey), firstScanConsent: consent.has(fileKey), policy, now,
+    });
+    if (!admission.tier1) return { allow: false, reason: admission.reason };
+    const plan = getFigmaFilePlan(fileKey, policy);
+    if (admission.reason === 'first-scan') {
+      figmaRequestScheduler.charge(1, 1, plan);
+      return { allow: true, charged: true };
+    }
+    if (!figmaRequestScheduler.takeForDispatch(1, plan, {
+      headroom: FIGMA_RATE_LIMITS.backgroundReserve[1] || 0,
+      projectId: holdProjectId,
+    })) {
+      return { allow: false, reason: 'reserve' };
+    }
+    return { allow: true, charged: true };
   };
 }
 
@@ -17892,7 +18026,7 @@ function getFigmaProjectPlanCooldownUntil(project) {
 }
 
 // The parser's request observer: every Figma API request, once.
-function handleFigmaApiRequest({ tier, fileKey, status, retryAfterMs, planTier, rateLimitType } = {}) {
+function handleFigmaApiRequest({ tier, fileKey, status, retryAfterMs, planTier, rateLimitType, precharged = false } = {}) {
   if (tier !== 1 && tier !== 2 && tier !== 3) return;
   const now = Date.now();
   const policy = getFigmaRateLimitPolicy(now);
@@ -17940,7 +18074,10 @@ function handleFigmaApiRequest({ tier, fileKey, status, retryAfterMs, planTier, 
     if (record !== policy.records.unkeyed) record.usedAt = now;
     writeFigmaQuotaRecords(policy.records, now);
   }
-  figmaRequestScheduler.charge(tier, 1, plan);
+  // PR-7 round 9: a background send admitted at dispatch took its token
+  // then (createFigmaBackgroundDispatchGate); its response is not charged
+  // again, so each send is charged exactly once.
+  if (precharged !== true) figmaRequestScheduler.charge(tier, 1, plan);
   // File metadata is tier 3 in Figma's table but "a Tier 2 endpoint" in the
   // page's own example: it is charged to both.
   if (tier === 3 && fileKey) figmaRequestScheduler.charge(2, 1, plan);
@@ -18033,7 +18170,13 @@ function formatFigmaWaitEnd(until, now = Date.now()) {
 // Whether a read decided for `request` may be sent now (PR-7 P3).  Returns
 // null to read, or a decision that waits or fails closed.  It reads the
 // records now, not from a snapshot (Neon M1).
-function gateFigmaReadForRateLimits({ projectId, trigger, request, readDecider }) {
+// PR-7 round 9 (Bryant, Sol S9-3): an initial poll is background work too,
+// except for a project's genuine first scan of the candidate (`firstScan`):
+// Start Watching again on a file already read waits for the budget and
+// leaves the reserve, as a timer does.  `holds` collects the tokens such a
+// read reserves, given back when its poll ends (a timer's are given back by
+// the scheduler).
+function gateFigmaReadForRateLimits({ projectId, trigger, request, readDecider, firstScan = false, holds = null }) {
   const fileKey = request && request.fileKey;
   const now = Date.now();
   const policy = getFigmaRateLimitPolicy(now);
@@ -18044,13 +18187,20 @@ function gateFigmaReadForRateLimits({ projectId, trigger, request, readDecider }
       `Figma asked Crate to wait before reading this file again. Crate can read it ${formatFigmaWaitEnd(cooldownUntil, now)}.`);
   }
   // A user read goes ahead even when Crate's monthly estimate is used up:
-  // it is an estimate, and Figma refuses if the limit is reached.
-  if (trigger !== 'timer') return null;
+  // it is an estimate, and Figma refuses if the limit is reached.  So does a
+  // project's genuine first scan (round 5).
+  const background = trigger === 'timer' || (trigger === 'initial' && firstScan !== true);
+  if (!background) return null;
   // Background reads yield to a user-initiated one, and leave a reserve.
   if (figmaUserInitiatedReads > 0) return readDecider.deferForBudget(request, now + FIGMA_SCHEDULER_USER_READ_YIELD_MS);
   const plan = getFigmaFilePlan(fileKey, policy);
   const reserve = FIGMA_RATE_LIMITS.backgroundReserve;
-  if (!figmaRequestScheduler.reserve(projectId, [1, 2], plan, { headroom: reserve })) {
+  // A timer's reservation is held by its scheduler entry; an initial poll
+  // has none, so its own list holds it until the scan ends.
+  const holder = trigger === 'timer' ? projectId : null;
+  if (figmaRequestScheduler.reserve(holder, [1, 2], plan, { headroom: reserve })) {
+    if (holder === null && Array.isArray(holds)) holds.push({ tier: 1, count: 1, plan }, { tier: 2, count: 1, plan });
+  } else {
     const until = Math.max(
       figmaRequestScheduler.nextRefillAt(1, 1 + reserve[1], plan),
       figmaRequestScheduler.nextRefillAt(2, 1 + reserve[2], plan)
@@ -18162,6 +18312,24 @@ function createFigmaRequestScheduler({
     return true;
   };
   const tryTake = (tiers, plan = null) => reserve(null, tiers, plan);
+  // PR-7 round 9: one token for one send, checked and taken in this same
+  // synchronous step (no await between them), beyond `headroom`.  A running
+  // poll's own reservation of a token of this tier and plan is used first
+  // (it then is not refunded), so a poll can spend the token it reserved and
+  // the send is still charged once.
+  const takeForDispatch = (tier, plan = null, { headroom = 0, projectId = null } = {}) => {
+    const entry = projectId !== null && projectId !== undefined ? entries.get(projectId) : null;
+    if (entry && entry.running) {
+      const index = entry.reserved.findIndex(cost => cost.tier === tier && (cost.plan || null) === (plan || null) && cost.count > 0);
+      if (index >= 0) {
+        const hold = entry.reserved[index];
+        if (hold.count > 1) entry.reserved[index] = { ...hold, count: hold.count - 1 };
+        else entry.reserved.splice(index, 1);
+        return true;
+      }
+    }
+    return reserve(null, [{ tier, count: 1 }], plan, { headroom: { [tier]: headroom } });
+  };
   const refund = (entry) => {
     for (const cost of entry.reserved.splice(0)) charge(cost.tier, -cost.count, cost.plan);
   };
@@ -18335,6 +18503,7 @@ function createFigmaRequestScheduler({
     charge,
     reserve,
     tryTake,
+    takeForDispatch,
     nextRefillAt,
     fire: figmaRequestSchedulerFire,
   };
