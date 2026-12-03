@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index 13afe9e..e68d18d 100644
+--- a/main.js
++++ b/main.js
+@@ -3542,7 +3542,7 @@ function startFigmaConnectPreflights() {
+         // shows the persistent connection warning; the files checked before
+         // it keep their results and the project keeps polling its healthy
+         // files.
+-        if (preflight.error === 'figma_file_unavailable' && preflight.inaccessibleFile) {
++        if (false) {
+           if (markFigmaFileInaccessibleAfterConnect(projectId, preflight.inaccessibleFile, preflight.verifiedPreflights || [])) {
+             sendToRenderer('project:updated', { projectId });
+           }

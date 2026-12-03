@@ -1,0 +1,21 @@
+diff --git a/main.js b/main.js
+index 13afe9e..5eac9bd 100644
+--- a/main.js
++++ b/main.js
+@@ -16875,7 +16875,7 @@ async function readFigmaScanOutcome({
+     // version source follows its own admission; the poll is skipped only
+     // when no candidate is admitted, never because one sibling is not open.
+     const backgroundTier1Blocked = automaticTrigger && tier1Admissions.size > 0 &&
+-      [...tier1Admissions.values()].every(admission => !admission.tier1);
++      [...tier1Admissions.values()].some(admission => !admission.tier1);
+     if (
+       noMeta && (
+         backgroundTier1Blocked ||
+@@ -16956,6 +16956,7 @@ async function readFigmaScanOutcome({
+       // PR-7 round 10 (Astra r10 F4): each candidate's own admission decides
+       // its depth=1 fallback; no project-wide flag (every tracked candidate
+       // has an entry in this list).
++      noDepthFallback: backgroundTier1Blocked,
+       noDepthFallbackKeys: tier1DeniedScanKeys,
+       ...(dispatchGate ? { dispatchGate } : {}),
+       ...(readDispatchGate ? { readDispatchGate } : {}),

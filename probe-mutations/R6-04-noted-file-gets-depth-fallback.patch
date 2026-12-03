@@ -1,0 +1,22 @@
+diff --git a/main.js b/main.js
+index 13afe9e..a178965 100644
+--- a/main.js
++++ b/main.js
+@@ -16843,7 +16843,7 @@ async function readFigmaScanOutcome({
+     const dispatchGate = automaticTrigger
+       ? createFigmaBackgroundDispatchGate({
+         trigger,
+-        refusedKeys: scanTrackedFiles.filter(entry => entry && keepsVersionNote(entry.primaryKey)).map(entry => entry.key),
++        refusedKeys: [],
+         firstScanKeys,
+         holdProjectId: trigger === 'timer' ? projectId : null,
+       })
+@@ -16956,7 +16956,7 @@ async function readFigmaScanOutcome({
+       // PR-7 round 10 (Astra r10 F4): each candidate's own admission decides
+       // its depth=1 fallback; no project-wide flag (every tracked candidate
+       // has an entry in this list).
+-      noDepthFallbackKeys: tier1DeniedScanKeys,
++      noDepthFallbackKeys: [],
+       ...(dispatchGate ? { dispatchGate } : {}),
+       ...(readDispatchGate ? { readDispatchGate } : {}),
+       token,

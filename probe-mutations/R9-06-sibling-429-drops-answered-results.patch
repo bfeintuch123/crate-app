@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index c2658c7..6f3ac39 100644
+--- a/main.js
++++ b/main.js
+@@ -17115,7 +17115,7 @@ function commitFigmaScanResult(projectId) {
+       // another file's request was told to wait keeps that result: its
+       // version refusal ends (only that field; no read, baseline or
+       // package state comes from a version check).  The wait shows on top.
+-      if (clearFigmaVersionRefusalsAnswered(projectId, outcome.metaAnsweredKeys)) {
++      if (false && clearFigmaVersionRefusalsAnswered(projectId, outcome.metaAnsweredKeys)) {
+         sendToRenderer('project:updated', { projectId });
+       }
+       const rateLimitScopeUpdate = updateFigmaSessionRateLimitWarning(projectId, rateLimitRetryAt);

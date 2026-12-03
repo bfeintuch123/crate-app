@@ -1,0 +1,19 @@
+diff --git a/main.js b/main.js
+index c2658c7..79671b3 100644
+--- a/main.js
++++ b/main.js
+@@ -17944,12 +17944,8 @@ function createFigmaBackgroundDispatchGate({ trigger, refusedKeys = [], firstSca
+       figmaRequestScheduler.charge(1, 1, plan);
+       return { allow: true, charged: true };
+     }
+-    if (!figmaRequestScheduler.takeForDispatch(1, plan, {
+-      headroom: FIGMA_RATE_LIMITS.backgroundReserve[1] || 0,
+-      projectId: holdProjectId,
+-    })) {
+-      return { allow: false, reason: 'reserve' };
+-    }
++    if (!hasFigmaBackgroundTier1Headroom(plan)) return { allow: false, reason: 'reserve' };
++    Promise.resolve().then(() => figmaRequestScheduler.charge(1, 1, plan));
+     return { allow: true, charged: true };
+   };
+ }

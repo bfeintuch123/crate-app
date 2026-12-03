@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index c2658c7..d42076f 100644
+--- a/main.js
++++ b/main.js
+@@ -4369,7 +4369,7 @@ async function preflightTrackedFigmaLocator(locator, scopeMode, { signal = null,
+     // Round 9: this only plans the check (and its headroom is only looked
+     // at); each tier 1 request is admitted again, and takes its token, when
+     // it is sent.
+-    const tier1Admitted = !connectCheck || decideFigmaTier1Admission({
++    const tier1Admitted = !connectCheck || false && decideFigmaTier1Admission({
+       fileKey: candidate.key, trigger: 'connect', refused, checkHeadroom: true,
+     }).tier1;
+     if (connectCheck && !tier1Admitted) {

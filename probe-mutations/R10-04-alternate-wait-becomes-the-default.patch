@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index 13afe9e..3f42331 100644
+--- a/main.js
++++ b/main.js
+@@ -3525,7 +3525,7 @@ function startFigmaConnectPreflights() {
+               clearProjectFigmaConnectionUnavailable(projectId, preflight.verifiedPreflights)) {
+             sendToRenderer('project:updated', { projectId });
+           }
+-          holdForRateLimit(projectId, Math.max(getFigmaRateLimitRetryAt(projectId, latest), Number.isSafeInteger(preflight.retryAt) ? preflight.retryAt : 0));
++          holdForRateLimit(projectId, getFigmaRateLimitRetryAt(projectId, latest));
+           return;
+         }
+         // PR-7 fix rounds 5 and 5b: a refused version check is not a broken

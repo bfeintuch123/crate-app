@@ -1,0 +1,12 @@
+diff --git a/renderer/app.js b/renderer/app.js
+index 6b8bbe0..e4561c3 100644
+--- a/renderer/app.js
++++ b/renderer/app.js
+@@ -4163,7 +4163,6 @@ function renderAssetWorkspace(project, options = {}, presentedFiles = null) {
+       sourceRecoveryAllowed: false,
+       excluded: false,
+       figmaScanStatus: identity ? figmaScanStatusByIdentity.get(identity) || null : null,
+-      ...(identity && figmaScanNoteByIdentity.has(identity) ? { figmaScanNote: 'version-not-checked' } : {}),
+       visualIdentity: identity ? `figma-source:${identity}` : null,
+       visualRevision: identity
+         ? `figma-source:${identity}:${figmaScanStatusByIdentity.get(identity) || 'none'}${figmaScanNoteByIdentity.has(identity) ? ':version-not-checked' : ''}`

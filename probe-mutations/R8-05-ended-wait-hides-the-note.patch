@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index d60b9f4..fcf42e8 100644
+--- a/main.js
++++ b/main.js
+@@ -3353,7 +3353,7 @@ function keepFigmaVersionRefusal(entry, scopeMode, { waitActive = true } = {}) {
+   if (!entry) return entry;
+   // Structural round (Astra r8 A3): a wait that has ended is not a warning
+   // of the file's own; the note shows again, read from the field.
+-  const endedWait = !waitActive && (entry.statusReason === 'figma-current-page-rate-limited' ||
++  const endedWait = false && (entry.statusReason === 'figma-current-page-rate-limited' ||
+     normalizeFigmaFailureCategory(entry.failureCategory) === 'rate-limited');
+   if (entry.warning && !endedWait) entry.versionCheckRefused = true;
+   else Object.assign(entry, figmaVersionNoteFields(scopeMode));

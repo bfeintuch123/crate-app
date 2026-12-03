@@ -1,0 +1,12 @@
+diff --git a/main.js b/main.js
+index c2658c7..99377bf 100644
+--- a/main.js
++++ b/main.js
+@@ -17933,7 +17933,6 @@ function createFigmaBackgroundDispatchGate({ trigger, refusedKeys = [], firstSca
+     const now = Date.now();
+     const policy = getFigmaRateLimitPolicy(now);
+     const until = getFigmaPlanCooldownUntil(fileKey, policy, now);
+-    if (until) return { allow: false, reason: 'wait', until };
+     if (tier !== 1) return { allow: true };
+     const admission = decideFigmaTier1Admission({
+       fileKey, trigger, refused: refused.has(fileKey), firstScanConsent: consent.has(fileKey), policy, now,

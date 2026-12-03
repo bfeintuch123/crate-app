@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index c2658c7..a8e82ed 100644
+--- a/main.js
++++ b/main.js
+@@ -18077,7 +18077,7 @@ function handleFigmaApiRequest({ tier, fileKey, status, retryAfterMs, planTier,
+   // PR-7 round 9: a background send admitted at dispatch took its token
+   // then (createFigmaBackgroundDispatchGate); its response is not charged
+   // again, so each send is charged exactly once.
+-  if (precharged !== true) figmaRequestScheduler.charge(tier, 1, plan);
++  figmaRequestScheduler.charge(tier, 1, plan);
+   // File metadata is tier 3 in Figma's table but "a Tier 2 endpoint" in the
+   // page's own example: it is charged to both.
+   if (tier === 3 && fileKey) figmaRequestScheduler.charge(2, 1, plan);

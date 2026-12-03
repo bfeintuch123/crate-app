@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index c2658c7..ba0e146 100644
+--- a/main.js
++++ b/main.js
+@@ -18189,7 +18189,7 @@ function gateFigmaReadForRateLimits({ projectId, trigger, request, readDecider,
+   // A user read goes ahead even when Crate's monthly estimate is used up:
+   // it is an estimate, and Figma refuses if the limit is reached.  So does a
+   // project's genuine first scan (round 5).
+-  const background = trigger === 'timer' || (trigger === 'initial' && firstScan !== true);
++  const background = trigger === 'timer';
+   if (!background) return null;
+   // Background reads yield to a user-initiated one, and leave a reserve.
+   if (figmaUserInitiatedReads > 0) return readDecider.deferForBudget(request, now + FIGMA_SCHEDULER_USER_READ_YIELD_MS);

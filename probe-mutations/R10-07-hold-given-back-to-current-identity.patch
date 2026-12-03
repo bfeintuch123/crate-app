@@ -1,0 +1,22 @@
+diff --git a/main.js b/main.js
+index 13afe9e..b52bdc8 100644
+--- a/main.js
++++ b/main.js
+@@ -18480,7 +18480,7 @@ function createFigmaRequestScheduler({
+   const release = (list) => {
+     if (!Array.isArray(list)) return;
+     for (const hold of list.splice(0)) {
+-      const { state } = bucket(hold.tier, hold.plan, hold.identity || currentIdentity());
++      const { state } = bucket(hold.tier, hold.plan);
+       state.held = Math.max(0, state.held - hold.count);
+     }
+   };
+@@ -18493,7 +18493,7 @@ function createFigmaRequestScheduler({
+     const hold = list[index];
+     if (hold.count > 1) list[index] = { ...hold, count: hold.count - 1 };
+     else list.splice(index, 1);
+-    const { state } = bucket(tier, plan, hold.identity || currentIdentity());
++    const { state } = bucket(tier, plan);
+     state.held = Math.max(0, state.held - 1);
+     state.tokens -= 1;
+     return true;

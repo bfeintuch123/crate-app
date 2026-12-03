@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index 13afe9e..8d17fc9 100644
+--- a/main.js
++++ b/main.js
+@@ -16790,7 +16790,7 @@ async function readFigmaScanOutcome({
+     // project's first scan of it has not read yet.
+     const mayFirstRead = (fileKey, policy = getFigmaRateLimitPolicy()) => (
+       !!policy.keyer && !!policy.identity &&
+-      (!hasFigmaIdentityReadFile(fileKey, policy) || !hasFigmaProjectFirstScan(projectId, fileKey, policy))
++      !hasFigmaIdentityReadFile(fileKey, policy)
+     );
+     // PR-7 fix round 6 (Neon B1a): a file that shows the refused-version-
+     // check note gets no automatic tier 1 request on a timer or initial

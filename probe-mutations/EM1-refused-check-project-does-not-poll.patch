@@ -1,0 +1,12 @@
+diff --git a/main.js b/main.js
+index 13afe9e..ec3f022 100644
+--- a/main.js
++++ b/main.js
+@@ -3535,7 +3535,6 @@ function startFigmaConnectPreflights() {
+           if (markFigmaFileUnavailableAfterConnect(projectId, preflight.failedFile, scopeModeOf(latest), preflight.verifiedPreflights || [])) {
+             sendToRenderer('project:updated', { projectId });
+           }
+-          startFigmaPollingAfterLinkCheck(projectId);
+           return;
+         }
+         // PR-7 round 10 (Bryant): an open file that is no longer accessible

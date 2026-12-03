@@ -1,0 +1,12 @@
+diff --git a/main.js b/main.js
+index d60b9f4..51bbc8d 100644
+--- a/main.js
++++ b/main.js
+@@ -3336,7 +3336,6 @@ function figmaVersionNoteFields(scopeMode) {
+     // PR-7 fix round 7 (Astra A1): the refusal itself, kept apart from what
+     // the row shows.  A wait may show its own text on top; only a read or a
+     // successful /meta for this file clears it.
+-    versionCheckRefused: true,
+   };
+ }
+ 

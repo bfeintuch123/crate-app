@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index d60b9f4..096d840 100644
+--- a/main.js
++++ b/main.js
+@@ -4444,7 +4444,7 @@ async function preflightProjectFigmaConnection(project, { signal = null, connect
+         // Fix round 7 and the structural round (Astra A2, r8 A2, Sol S4): the
+         // results of the files checked before it, whatever stopped the check
+         // (a refusal or a wait), so they are not discarded.
+-        verifiedPreflights: preflights.slice(),
++        verifiedPreflights: [],
+         ...(preflight.fileUnavailableReason ? {
+           failedFile: trackedFile,
+           fileUnavailableReason: preflight.fileUnavailableReason,

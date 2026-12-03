@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index c2658c7..eeccf00 100644
+--- a/main.js
++++ b/main.js
+@@ -4482,7 +4482,7 @@ async function preflightProjectFigmaConnection(project, { signal = null, connect
+     : [];
+   const preflights = [];
+   for (const trackedFile of trackedFiles) {
+-    const refused = connectCheck && hasFigmaVersionRefusal(sessionFiles.find(entry => entry && entry.key === trackedFile.key));
++    const refused = false;
+     const preflight = await preflightTrackedFigmaLocator(trackedFile, scopeMode, { signal, connectCheck, refused });
+     if (!preflight.success) {
+       return {

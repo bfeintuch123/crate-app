@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index 13afe9e..9da81e6 100644
+--- a/main.js
++++ b/main.js
+@@ -3968,7 +3968,7 @@ function createFigmaReadDecider({
+       // never by its primary's: a capped alternate is not read in the
+       // background because its primary may be.  It is left out, as an
+       // alternate is whenever it is not read.
+-      if (automatic && fileKey !== resolvedKey) {
++      if (false) {
+         const ownDecision = decideResolved(tracked, row, changeToken, tier1Mode(fileKey), fileKey, { firstReadCandidate: false });
+         if (ownDecision) return { omit: true, reason: ownDecision.reason };
+       }

@@ -1,0 +1,22 @@
+diff --git a/main.js b/main.js
+index c2658c7..5e5ffa6 100644
+--- a/main.js
++++ b/main.js
+@@ -16760,7 +16760,7 @@ async function readFigmaScanOutcome({
+         now: scanStartedAt,
+       }));
+     }
+-    const tier1DeniedScanKeys = [...tier1Admissions].filter(([, admission]) => !admission.tier1).map(([key]) => key);
++    const tier1DeniedScanKeys = [...tier1Admissions].filter(([, admission]) => admission.reason === 'version-refused').map(([key]) => key);
+     // PR-7 round 9: an automatic poll's version checks are decided when each
+     // request is sent: Figma's wait now, then for a tier 1 request the
+     // candidate's own admission and the atomic take of its token.  A timer
+@@ -17938,7 +17938,7 @@ function createFigmaBackgroundDispatchGate({ trigger, refusedKeys = [], firstSca
+     const admission = decideFigmaTier1Admission({
+       fileKey, trigger, refused: refused.has(fileKey), firstScanConsent: consent.has(fileKey), policy, now,
+     });
+-    if (!admission.tier1) return { allow: false, reason: admission.reason };
++    if (!admission.tier1 && (consent.size === 0 || admission.reason === 'version-refused')) return { allow: false, reason: admission.reason };
+     const plan = getFigmaFilePlan(fileKey, policy);
+     if (admission.reason === 'first-scan') {
+       figmaRequestScheduler.charge(1, 1, plan);

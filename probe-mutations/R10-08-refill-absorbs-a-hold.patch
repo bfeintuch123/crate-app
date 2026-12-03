@@ -1,0 +1,12 @@
+diff --git a/main.js b/main.js
+index 13afe9e..8275624 100644
+--- a/main.js
++++ b/main.js
+@@ -18495,7 +18495,6 @@ function createFigmaRequestScheduler({
+     else list.splice(index, 1);
+     const { state } = bucket(tier, plan, hold.identity || currentIdentity());
+     state.held = Math.max(0, state.held - 1);
+-    state.tokens -= 1;
+     return true;
+   };
+   // PR-7 round 9: one token for one send, checked and taken in this same

@@ -1,0 +1,22 @@
+diff --git a/main.js b/main.js
+index 13afe9e..1ec3a78 100644
+--- a/main.js
++++ b/main.js
+@@ -3876,7 +3876,7 @@ function createFigmaReadDecider({
+       // PR-7 round 10 (Sol S10-2): only for the tracked file's actual
+       // candidate; an unresolved alternate gets no first read from missing
+       // history alone.
+-      if (!lowSeat && mode === 'unknown' && trigger === 'initial' && !readRow && firstReadCandidate && firstReadAllowed(resolvedKey)) return null;
++      if (!lowSeat && mode === 'unknown' && trigger === 'initial' && !readRow && firstReadAllowed(resolvedKey)) return null;
+       const fewReads = lowSeat
+         ? '; your Figma seat allows only a few full reads'
+         : (mode === 'capped' ? "; this file's Figma plan allows only a few full reads a month" : '');
+@@ -16817,7 +16817,7 @@ async function readFigmaScanOutcome({
+     const isFirstScanCandidate = (entry) => {
+       const primaryKey = typeof entry.primaryKey === 'string' ? entry.primaryKey : entry.key;
+       const row = primaryKey ? readFigmaScanStateRow(projectId, primaryKey, getFigmaScopeKey(entry)) : null;
+-      return entry.key === ((row && typeof row.resolvedKey === 'string' && row.resolvedKey) || primaryKey);
++      return true;
+     };
+     const tier1Admissions = new Map();
+     const firstScanKeys = [];

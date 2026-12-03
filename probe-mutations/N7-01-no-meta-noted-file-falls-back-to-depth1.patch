@@ -1,0 +1,26 @@
+diff --git a/main.js b/main.js
+index c2658c7..92df62e 100644
+--- a/main.js
++++ b/main.js
+@@ -16768,7 +16768,7 @@ async function readFigmaScanOutcome({
+     const dispatchGate = automaticTrigger
+       ? createFigmaBackgroundDispatchGate({
+         trigger,
+-        refusedKeys: scanTrackedFiles.filter(entry => entry && keepsVersionNote(entry.primaryKey)).map(entry => entry.key),
++        refusedKeys: [],
+         firstScanKeys,
+         holdProjectId: trigger === 'timer' ? projectId : null,
+       })
+diff --git a/parsers/figma.js b/parsers/figma.js
+index 6110cea..e60504d 100644
+--- a/parsers/figma.js
++++ b/parsers/figma.js
+@@ -2308,7 +2308,7 @@ class FigmaParser extends BaseParser {
+     if (options && options.noMeta === true) {
+       // PR-7 fix round 6: except a file that must get no tier 1 request
+       // now.  Its version is not checked, and nothing is sent.
+-      if (options.noDepthFallback === true) {
++      if (false) {
+         if (diagnostic && typeof diagnostic === 'object') {
+           diagnostic.metadataFailureReason = 'not-checked';
+           diagnostic.metadataRefused = true;

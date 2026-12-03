@@ -1,0 +1,13 @@
+diff --git a/parsers/figma.js b/parsers/figma.js
+index 4d83a9a..7c088ce 100644
+--- a/parsers/figma.js
++++ b/parsers/figma.js
+@@ -2131,7 +2131,7 @@ class FigmaParser extends BaseParser {
+ 
+       let location;
+       try {
+-        location = await this._locateNodePageByStream(fileKey, token, requestedNodeId, { signal, deadlineAt, dispatchGate });
++        location = await this._locateNodePageByStream(fileKey, token, requestedNodeId, { signal, deadlineAt });
+       } catch (lookupError) {
+         // The node lookup is a second tier 1 request; it takes its own token.
+         if (isFigmaTier1Deferral(lookupError)) return unverifiedPage(changeToken);

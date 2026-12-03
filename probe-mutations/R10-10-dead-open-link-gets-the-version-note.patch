@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index 13afe9e..4bd2346 100644
+--- a/main.js
++++ b/main.js
+@@ -4506,7 +4506,7 @@ async function preflightTrackedFigmaLocator(locator, scopeMode, { signal = null,
+     // Other checks keep their existing handling.
+     if (error === 'figma_file_unavailable' && !fileUnavailableReason) {
+       if (noDepthFallback || (validation && validation.depthNotSent === true)) fileUnavailableReason = validation.reason;
+-      else if (connectCheck && !fileInaccessibleReason) fileInaccessibleReason = validation.reason;
++      else if (connectCheck && !fileInaccessibleReason) fileUnavailableReason = validation.reason;
+     }
+     if (
+       error === 'figma_not_connected' ||

@@ -1,0 +1,13 @@
+diff --git a/parsers/figma.js b/parsers/figma.js
+index 4d83a9a..26a1b6b 100644
+--- a/parsers/figma.js
++++ b/parsers/figma.js
+@@ -3559,7 +3559,7 @@ class FigmaParser extends BaseParser {
+     ) {
+       const tokenCheck = await this.verifyToken(apiBudget, {
+         signal: options.signal || null,
+-        dispatchGate: typeof options.dispatchGate === 'function' ? options.dispatchGate : null,
++        dispatchGate: null,
+       });
+       if (!tokenCheck.valid && !isFigmaScanRateLimited(apiBudget) && tokenCheck.reason !== 'request-failed' &&
+           tokenCheck.reason !== 'timeout' && tokenCheck.reason !== 'server-error') {

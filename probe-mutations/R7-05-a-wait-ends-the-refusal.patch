@@ -1,0 +1,12 @@
+diff --git a/main.js b/main.js
+index d60b9f4..464c0ae 100644
+--- a/main.js
++++ b/main.js
+@@ -10586,6 +10586,7 @@ function updateFigmaSessionRateLimitWarning(projectId, retryAt) {
+     let changed = false;
+     const warning = figmaRateLimitWarning();
+     const safeRetryAt = normalizeFigmaRateLimitRetryAt(retryAt);
++    for (const trackedFile of project.figmaSession.trackedFiles) delete trackedFile.versionCheckRefused;
+     if (project.figmaSession.rateLimitRetryAt !== safeRetryAt) {
+       project.figmaSession.rateLimitRetryAt = safeRetryAt;
+       changed = true;

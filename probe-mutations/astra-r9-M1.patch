@@ -1,0 +1,11 @@
+--- a/main.js
++++ b/main.js
+@@ -4348,7 +4348,7 @@
+     if (remainingMs <= 0) return { success: false, error: 'figma_slow_response' };
+     const noDepthFallback = checkScopeMode !== effectiveScopeMode || !tier1Admitted;
+     // A check that may not fall back never shares an in-flight check that may.
+-    const validationKey = `${figmaLinkValidationKey(candidate.key, checkScopeMode, locator)}${connectCheck ? '\0connect' : ''}${noDepthFallback ? '\0meta-only' : ''}`;
++    const validationKey = `${figmaLinkValidationKey(candidate.key, checkScopeMode, locator)}${connectCheck ? '\0connect' : ''}`;
+     let entry = figmaLinkValidationInFlight.get(validationKey);
+     if (!entry || entry.aborted) {
+       // An aborted check whose request has not settled still holds its key.

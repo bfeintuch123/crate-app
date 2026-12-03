@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index 13afe9e..68cf63e 100644
+--- a/main.js
++++ b/main.js
+@@ -18086,7 +18086,7 @@ function createFigmaReadDispatchGate({ holdProjectId = null, holds = null, isFir
+     if (isFirstScanRead(fileKey)) return { allow: true };
+     const plan = getFigmaFilePlan(fileKey, policy);
+     if (!figmaRequestScheduler.takeForDispatch(tier, plan, {
+-      headroom: FIGMA_RATE_LIMITS.backgroundReserve[tier] || 0,
++      headroom: 0,
+       projectId: holdProjectId,
+       holds,
+     })) {

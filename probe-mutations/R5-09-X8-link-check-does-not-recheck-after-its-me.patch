@@ -1,0 +1,12 @@
+diff --git a/main.js b/main.js
+index d60b9f4..7b20071 100644
+--- a/main.js
++++ b/main.js
+@@ -4317,7 +4317,6 @@ async function preflightTrackedFigmaLocator(locator, scopeMode, { signal = null,
+   for (const candidate of figmaTrackedFileKeyDetails(locator)) {
+     if (signal && signal.aborted) return { success: false, error: 'figma_check_cancelled' };
+     // Nothing is sent while Figma asked Crate to wait (PR-7, Neon B2).
+-    if (getFigmaPlanCooldownUntil(candidate.key)) return { success: false, error: 'figma_rate_limited' };
+     // PR-7 fix round 3 (C7, B-R4): a connect checks a file that is not
+     // "open" with /meta only, never a tier 1 request, at any estimate.  A
+     // token without /meta is not asked at all: the connect's own /me just

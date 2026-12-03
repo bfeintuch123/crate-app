@@ -1,0 +1,12 @@
+diff --git a/parsers/figma.js b/parsers/figma.js
+index 4d83a9a..1ee0d7e 100644
+--- a/parsers/figma.js
++++ b/parsers/figma.js
+@@ -3047,7 +3047,6 @@ class FigmaParser extends BaseParser {
+     const requestOptions = signal ? { signal } : {};
+     // PR-7 round 10 (Astra r10 F1, F2; Sol S10-1): an automatic read's image
+     // map and render batches are decided when each is sent.
+-    if (typeof dispatchGate === 'function') requestOptions.dispatchGate = dispatchGate;
+ 
+     const assets = [];
+     const errors = [];

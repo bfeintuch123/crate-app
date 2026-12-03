@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index d60b9f4..9d9e339 100644
+--- a/main.js
++++ b/main.js
+@@ -3461,7 +3461,7 @@ function startFigmaConnectPreflights() {
+         // The files this check answered before the wait keep their results
+         // (structural round, Astra r8 A2, Sol S4); the wait shows on top.
+         if (preflight.error === 'figma_rate_limited') {
+-          if (Array.isArray(preflight.verifiedPreflights) && preflight.verifiedPreflights.length > 0 &&
++          if (false && Array.isArray(preflight.verifiedPreflights) && preflight.verifiedPreflights.length > 0 &&
+               clearProjectFigmaConnectionUnavailable(projectId, preflight.verifiedPreflights)) {
+             sendToRenderer('project:updated', { projectId });
+           }

@@ -1,0 +1,13 @@
+diff --git a/parsers/figma.js b/parsers/figma.js
+index 4d83a9a..dbb5c01 100644
+--- a/parsers/figma.js
++++ b/parsers/figma.js
+@@ -2930,7 +2930,7 @@ class FigmaParser extends BaseParser {
+       // No request is sent once the scan's time is up.
+       if (deadlineAt != null && Date.now() >= deadlineAt) break;
+       const reader = startFigmaReader(scopeEntry, { deadlineAt, signal });
+-      const dispatch = createFigmaDispatch(dispatchGate);
++      const dispatch = null;
+       try {
+         const { response, errorBody } = await fetchStreamWithLimits({
+           fetchImpl: figmaDispatchFetch(observedFigmaFetch, dispatch),
