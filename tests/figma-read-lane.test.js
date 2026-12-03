@@ -74,6 +74,7 @@ const LANE_FUNCTIONS = [
   'applyFigmaNoticeOutcome', 'commitFigmaImportJob', 'figmaNoticeFromOutcome', 'applyHeldFigmaNotice',
   'figmaKeyReadSequence', 'scheduleFigmaCommitContinuation',
   'getSupersededFigmaPrimaryKeys', 'applyFigmaReadOrder', 'isFigmaOutcomeWhollyStale', 'releaseHeldFigmaNotice',
+  'isFigmaImportJobRunning',
 ];
 
 // Loads the lane and commit functions with a controllable world around them.
@@ -1599,4 +1600,45 @@ test('fix round 1 (Neon M3): a package scan\'s downloads and URL refresh carry t
   assert.match(prePackage, /finally \{\s*closeFigmaReadOwner\(downloadOwner\);/);
   assert.equal((prePackage.slice(0, prePackage.indexOf('figmaIngestionComplete = ingestion.complete')).match(/getStoredToken\(\)/g) || []).length, 1,
     'the token is read once');
+});
+
+// Round 4d (CI run 47110432837, test 632): the first-import review gate
+// counts only a job whose rows are still coming in.  A job with only its
+// tail left (held by a package scan or a review) never refuses a Package
+// click, and a finished, failed, replaced or stale job clears the gate.
+test('round 4d: the review gate sees a first import only while its rows are still coming in, and clears when the job ends', async () => {
+  const { lane, world, context } = loadLane();
+  world.chunkSize = 1;
+  // Downloads running: the job counts.
+  const job = importJob(lane, world, 'P1', 0, { downloadsPending: true, downloadsComplete: false });
+  context.scanInFlight.add('P1');   // a package scan holds the job's writes
+  await lane.submitFigmaCommit('P1', job);
+  assert.equal(lane.figmaPendingCommits.get('P1'), job);
+  assert.equal(lane.isFigmaImportJobRunning('P1'), true, 'downloads running');
+  // Downloaded rows waiting to be written: it still counts.
+  job.importItems.push({ id: 1 });
+  job.downloadsPending = false;
+  job.downloadsComplete = true;
+  assert.equal(lane.isFigmaImportJobRunning('P1'), true, 'rows not yet written');
+  // Rows written, only the tail left (held by the package scan): it does not.
+  job.importItems.length = 0;
+  assert.equal(lane.figmaPendingCommits.get('P1'), job, 'the tail is still held');
+  assert.equal(lane.isFigmaImportJobRunning('P1'), false, 'a tail-only job never refuses packaging');
+  // The tail lands: nothing pending.
+  context.scanInFlight.delete('P1');
+  lane.retryPendingFigmaCommits('P1');
+  for (let i = 0; i < 12; i++) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(lane.figmaPendingCommits.has('P1'), false);
+  assert.equal(lane.isFigmaImportJobRunning('P1'), false);
+  // A job of a session that ended (stale fence) does not count either.
+  const stale = importJob(lane, world, 'P1', 0, { downloadsPending: true, downloadsComplete: false });
+  context.scanInFlight.add('P1');
+  await lane.submitFigmaCommit('P1', stale);
+  world.activation.set('P1', 'act-2');
+  assert.equal(lane.isFigmaImportJobRunning('P1'), false, 'a stale job does not count');
+  // The gate is where every review token is issued, and the downloads end
+  // the job's running state however they end (a failure or an abort too).
+  const issue = extractTopLevelFunction('issuePackageReviewSnapshot');
+  assert.match(issue, /if \(isFigmaImportJobRunning\(projectId\) && hasPendingFirstFigmaImportRows\(manifest\.project\)\) \{/);
+  assert.match(MAIN, /downloads = await downloadFigmaAssetsForIngest\([\s\S]*?\} finally \{\s*\/\/ Round 4d[\s\S]*?job\.downloadsPending = false;\s*\}/);
 });

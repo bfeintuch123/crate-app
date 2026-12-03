@@ -16013,6 +16013,16 @@ function hasPendingFirstFigmaImportRows(project) {
     .some(file => file && file.source === 'figma-auto' && file.assetOrigin === 'existing');
 }
 
+// Round 4d: whether a current import job of this project still has rows
+// coming in: downloads running, or downloaded rows not yet written.  A job
+// with only its tail left, a stale job (another watch session, link or
+// connection), and a finished or failed job do not count.
+function isFigmaImportJobRunning(projectId) {
+  const job = figmaPendingCommits.get(projectId);
+  if (!job || job.kind !== 'scan' || !isFigmaCommitFenceCurrent(job)) return false;
+  return job.downloadsPending === true || (Array.isArray(job.importItems) && job.importItems.length > 0);
+}
+
 function hasEstablishedFigmaAssetBaseline(project) {
   return Number.isSafeInteger(project && project.figmaAssetBaselineEstablishedAt) &&
     project.figmaAssetBaselineEstablishedAt > 0;
@@ -16779,44 +16789,50 @@ async function pollFigmaForProjectCore(projectId, isInitialScan = false, activat
           !readOwner.closed &&
           isFigmaCommitFenceCurrent(job)
         );
-        const downloads = await downloadFigmaAssetsForIngest(
-          projectId,
-          createFigmaIngestContext(project),
-          job.pendingAssets,
-          'poll',
-          activationToken,
-          isJobCurrent,
-          {
-            signal: readOwner.signal,
-            onProgress: (current, total) => reportScanProgress({ phase: 'importing', current, total }),
-            refreshUrls: assets => parser.refreshFigmaAssetUrls(assets, token, { signal: readOwner.signal })
-              .then(urls => figmaRefreshedUrlsByDedupKey(assets, urls))
-              .catch((error) => {
-                noteFigmaRefreshRejection(projectId, error, { activationToken, packageScan: false });
-                throw error;
-              }),
-            onBatch: (items) => {
-              if (!isJobCurrent()) return false;
-              job.importItems.push(...items);
-              // Each write pays the project's normalization once (it grows
-              // with the project), so rows are written when 200 wait, or
-              // after 250 ms or four times the last write's time, whichever
-              // is longer: writes then hold the main thread at most about a
-              // fifth of the time.
-              const writeIntervalMs = Math.max(FIGMA_IMPORT_WRITE_INTERVAL_MS,
-                FIGMA_IMPORT_WRITE_DUTY_FACTOR * (job.lastWriteMs || 0));
-              if (job.importItems.length >= FIGMA_IMPORT_WRITE_ROWS ||
-                  Date.now() - (job.lastWriteTriggerAt || 0) >= writeIntervalMs) {
-                job.lastWriteTriggerAt = Date.now();
-                void attemptFigmaCommit(projectId).catch(() => {});
-              }
-              return true;
-            },
-          }
-        );
+        let downloads;
+        try {
+          downloads = await downloadFigmaAssetsForIngest(
+            projectId,
+            createFigmaIngestContext(project),
+            job.pendingAssets,
+            'poll',
+            activationToken,
+            isJobCurrent,
+            {
+              signal: readOwner.signal,
+              onProgress: (current, total) => reportScanProgress({ phase: 'importing', current, total }),
+              refreshUrls: assets => parser.refreshFigmaAssetUrls(assets, token, { signal: readOwner.signal })
+                .then(urls => figmaRefreshedUrlsByDedupKey(assets, urls))
+                .catch((error) => {
+                  noteFigmaRefreshRejection(projectId, error, { activationToken, packageScan: false });
+                  throw error;
+                }),
+              onBatch: (items) => {
+                if (!isJobCurrent()) return false;
+                job.importItems.push(...items);
+                // Each write pays the project's normalization once (it grows
+                // with the project), so rows are written when 200 wait, or
+                // after 250 ms or four times the last write's time, whichever
+                // is longer: writes then hold the main thread at most about a
+                // fifth of the time.
+                const writeIntervalMs = Math.max(FIGMA_IMPORT_WRITE_INTERVAL_MS,
+                  FIGMA_IMPORT_WRITE_DUTY_FACTOR * (job.lastWriteMs || 0));
+                if (job.importItems.length >= FIGMA_IMPORT_WRITE_ROWS ||
+                    Date.now() - (job.lastWriteTriggerAt || 0) >= writeIntervalMs) {
+                  job.lastWriteTriggerAt = Date.now();
+                  void attemptFigmaCommit(projectId).catch(() => {});
+                }
+                return true;
+              },
+            }
+          );
+        } finally {
+          // Round 4d: the downloads are over, however they ended, so the
+          // review gate (isFigmaImportJobRunning) clears with them.
+          job.downloadsPending = false;
+        }
         job.pendingAssets = [];
         job.downloadsComplete = downloads.complete === true && downloads.aborted !== true;
-        job.downloadsPending = false;
         const headResult = await headCommit;
         if (figmaPendingCommits.get(projectId) === job) {
           commit = await attemptFigmaCommit(projectId);
@@ -29919,13 +29935,15 @@ async function issuePackageReviewSnapshot(projectId, manifest, destinationBindin
   const accountAuthorization = manifest.accountAuthorization;
   if (!isPackageReviewAuthorizationCurrent(accountAuthorization)) return { error: 'package_review_changed' };
   // Fix round 4 (Astra R3): every review token is issued here.  While a
-  // first Figma import is still running (its job has not reached its tail),
-  // its visible rows are not decided (the Existing Assets choice comes once
-  // the import completes), so no token authorizes them; Crate is still
-  // reading the file.  Round 4c: only while that job runs.  A first scan
-  // that finished without a complete snapshot leaves the baseline pending
-  // as on v2.4.x, and its rows package as they do there.
-  if (figmaPendingCommits.has(projectId) && hasPendingFirstFigmaImportRows(manifest.project)) {
+  // first Figma import is still bringing in rows, its visible rows are not
+  // decided (the Existing Assets choice comes once the import completes),
+  // so no token authorizes them; Crate is still reading the file.  Round
+  // 4c/4d: only while that job's rows are still coming in
+  // (isFigmaImportJobRunning).  A job with only its tail left (which a
+  // package scan or review holds) does not count, and a first scan that
+  // finished without a complete snapshot leaves the baseline pending as on
+  // v2.4.x, its rows packaging as they do there.
+  if (isFigmaImportJobRunning(projectId) && hasPendingFirstFigmaImportRows(manifest.project)) {
     return { error: FIGMA_STILL_READING_ERROR };
   }
   cleanExpiredPackageReviewTokens();
