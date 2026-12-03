@@ -1758,9 +1758,12 @@ test('a scan that completes during replacement preflight is fenced from the old 
   fresh = (await callIpc('projects:get-all')).find(item => item.id === project.id);
   assert.equal(fresh.figmaTrackedFiles[0].key, 'FIG33');
   assert.equal(fresh.files.some(file => file.figmaAssetIdentity === 'img-preflight-window-old'), false);
+  // PR-4 fix round 3: the import writes its rows before its tail stamps the
+  // baseline (a later turn), so wait for both: the row and the baseline.
   const scanned = await waitForProject(
     project.id,
-    item => item.files.some(file => file.figmaAssetIdentity === newLinkAsset.imageRef),
+    item => item.files.some(file => file.figmaAssetIdentity === newLinkAsset.imageRef) &&
+      Number.isSafeInteger(item.figmaAssetBaselineEstablishedAt),
     'the post-commit scan should use the replacement link'
   );
   fresh = scanned;

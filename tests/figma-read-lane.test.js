@@ -145,6 +145,9 @@ function loadLane({ now = () => Date.now() } = {}) {
       calls.push(['write:scan-state', projectId, { manifests, ingestionComplete }])
     ),
     completeFigmaAssetBaselineScan: projectId => calls.push(['write:baseline', projectId]),
+    // PR-4 fix round 3: the tail's baseline step (no initial snapshot here).
+    runAfterFigmaInitialSnapshot: (projectId, activationToken, work) => { work(); return 'ran'; },
+    resolveFigmaBaselinePendingAt: () => 1,
     relabelFigmaAutoRows: () => false,
     sendProjectFileStateToRenderer: projectId => calls.push(['event', 'file-state', projectId]),
     getProjects: () => [],
@@ -853,6 +856,33 @@ test('an import job writes its rows in chunks, one write per turn, each through 
   assert.equal(calls.filter(call => call[1] === 'figma:scan-complete').length, 1);
   // One file-state send, at the tail (none per chunk).
   assert.equal(calls.filter(call => call[1] === 'file-state').length, 1);
+});
+
+// PR-4 fix round 3 (CI run 47021601644, test 591): the rows of a first scan
+// are visible before its tail stamps the asset baseline, a window v2.4.x did
+// not have (one synchronous turn).  Harmless: rows written in the window take
+// assetOrigin 'existing' (the baseline is not yet established), exactly as
+// v2.4.x stamps them, and every reader treats the still-pending baseline as
+// not established (see PR-BODY "Fix round 3").  Pinned here: the baseline
+// comes only after the last row, and never from an incomplete import.
+test('PR-4 fix round 3: a first scan stamps its baseline at the tail, after its last row, and only when the import completed', async () => {
+  const { lane, calls, world } = loadLane();
+  world.chunkSize = 1;
+  const job = importJob(lane, world, 'P1', 3, { canEstablishFigmaBaseline: true });
+  assert.equal((await lane.submitFigmaCommit('P1', job)).committed, 'partial');
+  assert.equal(chunkWrites(calls).length, 1, 'the first row is written');
+  assert.equal(calls.some(call => call[0] === 'write:baseline'), false, 'the window: rows before the baseline');
+  await turns(12);
+  const order = writes(calls).map(call => call[0]);
+  assert.equal(order.filter(kind => kind === 'write:baseline').length, 1);
+  assert.ok(order.indexOf('write:baseline') > order.lastIndexOf('write:chunk'), 'after the last row');
+  assert.ok(order.indexOf('write:baseline') > order.indexOf('write:scan-state'), 'with the tail');
+  // An import that did not complete never stamps the baseline.
+  const second = loadLane();
+  const failed = importJob(second.lane, second.world, 'P1', 1, { canEstablishFigmaBaseline: true, downloadsComplete: false });
+  await second.lane.submitFigmaCommit('P1', failed);
+  await turns(12);
+  assert.equal(second.calls.some(call => call[0] === 'write:baseline'), false);
 });
 
 test('a job with downloads still running writes what it has and waits; the tail comes after the last batch', async () => {
