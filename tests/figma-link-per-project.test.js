@@ -7657,3 +7657,39 @@ test('PR-4 structural round (Astra r4 Medium): a versionless delayed poll preser
     release();
   }
 });
+
+// ---------- PR-6 structural round (Astra r4 H1) ----------
+// One file's denied /meta under a capped hold is about that file: the token
+// is never marked as lacking /meta, so other projects keep their metadata
+// checks.
+for (const status of [403, 404]) {
+  test(`fix 5 (Astra r4 H1): one held file's /meta ${status} never sets the token-wide missing-metadata flag`, async () => {
+    const project = await createConnectedFigmaProject(`Metadata scope fixture ${status}`);
+    useRealFigmaAutoTrackScan = true;
+    const requests = [];
+    const base = splitPageFigmaFetch(requests);
+    try {
+      fakeStoreInstance.set('figmaRequestState', { rateLimitType: 'low', noMetaAt: null, noMetaCheckedAt: null });
+      fetchHandler = base;
+      await callIpc('figma:scan-project', project.id);
+      const tracked = (await projectById(project.id)).figmaSession.trackedFiles[0];
+      assert.equal(tracked.fileFetchFailureReason, 'split-capped-seat');
+      requests.length = 0;
+      fetchHandler = (rawUrl, options) => {
+        const url = new URL(rawUrl);
+        if (url.pathname === '/v1/files/FIG22/meta') {
+          requests.push(url.pathname);
+          return figmaApiResponse(status, {});
+        }
+        return base(rawUrl, options);
+      };
+      await callIpc('figma:scan-project', project.id);
+      assert.deepEqual(requests, ['/v1/files/FIG22/meta'], 'the metadata request only');
+      assert.equal(fakeStoreInstance.get('figmaRequestState').noMetaAt, null, 'the token is not marked');
+      const held = (await projectById(project.id)).figmaSession.trackedFiles[0];
+      assert.equal(held.fileFetchFailureReason, 'split-capped-seat', 'the hold stands');
+    } finally {
+      fakeStoreInstance.delete('figmaRequestState');
+    }
+  });
+}

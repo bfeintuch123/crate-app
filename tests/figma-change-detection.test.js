@@ -982,3 +982,21 @@ test('each scan gets its split state (memory first, then the row), its policy fo
     "withFigmaKnownPages(projectId, expandFigmaTrackedFilesForScan(rawTrackedFiles), 'pre-package')",
   ]);
 });
+
+// PR-6 structural round (Sol r4 3): a scan entry gets its own candidate's
+// split state: the row's split fields belong to the candidate it was written
+// for, and memory is asked by candidate.
+test('fix 5 (Sol r4 3): a fallback candidate never takes the primary candidate\'s hold from the row', () => {
+  const rules = loadMainStateRules();
+  completeRead(rules, {
+    fileFetchFailureReason: 'split-capped-seat', fileFetchStatus: 'failed', assetFetchStatus: 'not-attempted',
+    splitStates: { KEY1: { splitMode: 'split', splitModeSetAt: T0 - 5, splitRefusals: 1, splitOfferedAt: null, splitPageId: '1:1', cursor: null } },
+  });
+  const [primary, fallback] = plain(rules.withFigmaKnownPages('P1', [TRACKED[0], { ...TRACKED[0], key: 'ALT1' }], 'manual'));
+  assert.equal(primary.split.hint, 'split', 'the candidate the row was written for');
+  assert.equal(primary.split.refusals, 1);
+  assert.equal(fallback.split.hint, null, 'another candidate: none of its hold');
+  assert.equal(fallback.split.refusals, 0);
+  assert.equal(fallback.split.pageId, null);
+  assert.match(String(rules.withFigmaKnownPages), /getRememberedFigmaSplitState\(projectId, primaryKey, scopeKey, candidateKey\)/);
+});

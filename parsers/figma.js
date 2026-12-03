@@ -211,6 +211,15 @@ function isFigmaSplitCappedHold(input, now = Date.now()) {
   return policy.automatic || age < FIGMA_SPLIT_CAUTIOUS_REPROBE_MS;
 }
 
+// Structural round (Astra r4 H3): a read's "may a Tier 1 request go now?"
+// outside a pass: only an active wait (a stop) applies, as in checkStop.
+function figmaSplitStopCheck(input) {
+  const gate = input && typeof input.gate === 'function' ? input.gate : null;
+  if (!gate) return null;
+  const policy = normalizeFigmaSplitPolicy(input.policy);
+  return () => gate({ inPass: false, automatic: policy.automatic, reserve: 0, plan: policy.plan });
+}
+
 function isFigmaSplitStall(error) {
   const reason = error && error._crateFigmaApiFailureReason;
   return reason === 'timeout' || reason === 'figma-busy';
@@ -356,6 +365,14 @@ function createFigmaSplitContext(input, { changeToken = null, now = Date.now() }
     used: token && token.source === 'depth1' ? 1 : 0,
     // Set once the read reads in parts: the cap then bounds `used`.
     inPass: false,
+    // Structural round (Bryant, 2026-12-03): set once Figma refused any
+    // scoped request of this read (a size or bare 400, or the byte fuse).
+    // From then on this read never falls back to the whole file.
+    scopedRefusalSeen: false,
+    noteScopedAnswer(error) {
+      if (isFigmaSplitTrigger(error) && !isFigmaSplitStall(error)) context.scopedRefusalSeen = true;
+      return error;
+    },
     // Splitting goes straight to the parts while the hint is fresh.  An
     // open file tries one whole read again once a day; any other file only
     // on a user's read, once in 30 days.
@@ -366,9 +383,14 @@ function createFigmaSplitContext(input, { changeToken = null, now = Date.now() }
       return policy.automatic || age < FIGMA_SPLIT_CAUTIOUS_REPROBE_MS;
     },
     // The page to start a Current Page read with when nothing else names one.
+    // Structural round (Astra r4 M4): a read position belongs to its version.
+    // A cursor of another version never overrides a page noted since (a
+    // newly resolved page); a cursor of this version keeps its page.
     get knownPageId() {
-      if (state.cursor && state.cursor.scopeMode === 'current-page' && state.cursor.pageId) return state.cursor.pageId;
-      return state.pageId;
+      const cursor = state.cursor;
+      const cursorPageId = cursor && cursor.scopeMode === 'current-page' && cursor.pageId ? cursor.pageId : null;
+      if (cursorPageId && (!state.pageId || figmaChangeTokensEqual(cursor.token, token))) return cursorPageId;
+      return state.pageId || cursorPageId;
     },
     notePage(pageId) {
       if (typeof pageId === 'string' && FIGMA_SPLIT_ID_PATTERN.test(pageId)) state.pageId = pageId;
@@ -2496,7 +2518,29 @@ class FigmaParser extends BaseParser {
       changeToken,
       ...extra
     });
+    // Structural round (Astra r4 H3): the account wait is asked again right
+    // before this Tier 1 request.  A wait another read recorded meanwhile (a
+    // package scan's 429) stops it, and this scan, as a 429 would.
+    const checkTier1Wait = () => {
+      const gate = options && typeof options.tier1Gate === 'function' ? options.tier1Gate : null;
+      if (!gate) return;
+      let answer = null;
+      try {
+        answer = gate();
+      } catch (_) {
+        answer = { stop: 'gate-failed', retryAfterMs: null };
+      }
+      if (!answer || !answer.stop) return;
+      const retryAfterMs = Number.isSafeInteger(answer.retryAfterMs) && answer.retryAfterMs > 0 ? answer.retryAfterMs : null;
+      markFigmaScanRateLimited(apiBudget, retryAfterMs);
+      throw safeFigmaParserError('Figma asked Crate to wait before reading this file again.', {
+        reason: 'rate-limited',
+        endpointCategory: 'file',
+        retryAfterMs,
+      });
+    };
     const depthOneMetadata = async (metaUnavailable) => {
+      checkTier1Wait();
       const data = await this._fetchAPI(`/files/${fileKey}?depth=1`, token, apiBudget, requestOptions);
       return fromFile(data, normalizeFigmaChangeToken({
         source: 'depth1',
@@ -2756,14 +2800,18 @@ class FigmaParser extends BaseParser {
           token,
           signal: options.signal || null,
           noMeta: options.noMeta === true,
-          noDepthFallback: options.noDepthFallback === true || cappedHold
+          noDepthFallback: options.noDepthFallback === true || cappedHold,
+          tier1Gate: options.tier1Gates instanceof Map ? options.tier1Gates.get(fileKey) || null : null,
         });
         if (!meta && cappedHold && ['access-denied', 'file-not-found'].includes(candidateDiagnostic.metadataFailureReason)) {
           // /meta (Tier 3) was denied: as for any token without /meta, but
-          // without the Tier 1 fallback.
+          // without the Tier 1 fallback.  Structural round (Astra r4 H1): one
+          // file's 403 or 404 is about that file, never the token: only a
+          // Tier 1 read that succeeded after a denied /meta (the established
+          // evidence, as before PR-6) marks the token as lacking /meta.
           candidateDiagnostic.metadataStatus = 'held';
           candidateDiagnostics.push(candidateDiagnostic);
-          upsertRecentFile(heldRecord({ metaUnavailable: true }), { isTracked: true, discoverySource: 'tracked' });
+          upsertRecentFile(heldRecord({}), { isTracked: true, discoverySource: 'tracked' });
           continue;
         }
         if (meta) {
@@ -2923,6 +2971,7 @@ class FigmaParser extends BaseParser {
         split.save(null);
         return summary;
       } catch (error) {
+        split.noteScopedAnswer(error);
         if (!isFigmaSplitTrigger(error, options && options.signal)) throw error;
         // Neon M4: a bare 400 on a STORED page is a rejected page: its node is
         // found again (#374 Neon L4), a read of something else.  Fix round 2:
@@ -3009,6 +3058,7 @@ class FigmaParser extends BaseParser {
             options
           );
         } catch (error) {
+          if (split) split.noteScopedAnswer(error);
           // Fix round 3: a node read that cannot tell where the node is after
           // the stored page's bare 400 leaves that 400 as the refusal; the
           // whole-document fallback would send the refused page again.
@@ -3043,7 +3093,15 @@ class FigmaParser extends BaseParser {
       if (pageSummary.readStrategy === 'split') return pageSummary;
       return await this._resolveComponentLookups(fileKey, token, pageSummary, scopeEntry, apiBudget, options);
     } catch (error) {
-      if (isFigmaScopedRequestRejected(error)) {
+      // Structural round (Bryant, 2026-12-03): the one whole-document
+      // fallback of a page-scoped read (PR-3b-3's walk, for a page or node
+      // Figma no longer has).  Never once Figma refused a scoped request of
+      // this read (a size or bare 400, or the byte fuse: this error or any
+      // before it), and never once a pass started: the refusal settles
+      // through the split state (offer, capped copy or pass) or stands as the
+      // scoped failure, and a pass's own failure stands.
+      if (split) split.noteScopedAnswer(error);
+      if (isFigmaScopedRequestRejected(error) && !(split && (split.scopedRefusalSeen || split.inPass))) {
         return this._readFigmaDocumentSummary(fileKey, token, scopeEntry, apiBudget, options);
       }
       throw error;
@@ -3065,7 +3123,8 @@ class FigmaParser extends BaseParser {
     const split = options && options.split ? options.split : null;
     // Not in split mode (§5.3): a file read in parts, or one whose split hint
     // is set, is never read whole for its lookups.
-    if (missing.size > FIGMA_LOOKUP_FULL_READ_THRESHOLD && !(options && options.splitMode) && !(split && split.useHint)) {
+    // Structural round: nor after Figma refused a scoped request of this read.
+    if (missing.size > FIGMA_LOOKUP_FULL_READ_THRESHOLD && !(options && options.splitMode) && !(split && (split.useHint || split.scopedRefusalSeen))) {
       try {
         const full = await this._readFigmaDocumentSummary(fileKey, token, {
           scopeMode: 'current-page',
@@ -3654,7 +3713,8 @@ class FigmaParser extends BaseParser {
       const signal = options && options.signal ? options.signal : null;
       const onProgress = options && typeof options.onProgress === 'function' ? options.onProgress : null;
       const documentSummary = await this._readScopedDocumentSummary(fileKey, token, scopeEntry, apiBudget, { signal, onProgress, split });
-      const result = await this._extractAssetsFromSummary(fileKey, documentSummary, apiBudget, token, signal);
+      const result = await this._extractAssetsFromSummary(fileKey, documentSummary, apiBudget, token, signal,
+        split ? () => split.checkStop() : null);
       // The summary goes back to the caller (main keeps it for reuse); it is
       // never part of a scan result.
       if (result.scope && result.scope.fileFetchStatus === 'success' && !documentSummary.lookupFailure) {
@@ -3670,7 +3730,7 @@ class FigmaParser extends BaseParser {
   // The step after a document read: the image map (or the render fallback)
   // for the refs in a document summary.  Also run alone on a kept summary
   // when a package scan reuses a completed read (D3).
-  async _extractAssetsFromSummary(fileKey, documentSummary, apiBudget, token, signal = null) {
+  async _extractAssetsFromSummary(fileKey, documentSummary, apiBudget, token, signal = null, beforeTier1 = null) {
     const followUpBudget = createFigmaFollowUpBudget(apiBudget);
     const requestOptions = signal ? { signal } : {};
 
@@ -3892,6 +3952,9 @@ class FigmaParser extends BaseParser {
 
     for (const batch of batches) {
       try {
+        // Structural round (Astra r4 H3): a render is a Tier 1 request; an
+        // account wait recorded since this read began stops it.
+        if (typeof beforeTier1 === 'function') beforeTier1();
         const imagesData = await this._fetchAPI(
           `/images/${fileKey}?ids=${batch.join(',')}&format=png&scale=2`,
           token,
@@ -4199,6 +4262,11 @@ class FigmaParser extends BaseParser {
       cappedHoldKeys: new Set(scopeEntries
         .filter(entry => entry && typeof entry.key === 'string' && isFigmaSplitCappedHold(entry.split))
         .map(entry => entry.key.trim())),
+      // Structural round (Astra r4 H3): each file's live wait, asked before
+      // its Tier 1 version check.
+      tier1Gates: new Map(scopeEntries
+        .filter(entry => entry && typeof entry.key === 'string' && entry.split && typeof entry.split.gate === 'function')
+        .map(entry => [entry.key.trim(), figmaSplitStopCheck(entry.split)])),
     });
 
     // Handle both old array format and new {recentFiles, errors} format

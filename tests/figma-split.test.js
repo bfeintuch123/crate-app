@@ -1605,3 +1605,178 @@ test('#374 Neon L5: a lookup answered 400 with size words is a failure; a bare 4
   assert.equal(result.scope.assetFetchStatus, 'success');
   assert.deepEqual(refsInOrder(result).sort(), ['ref-card', 'ref-nested']);
 });
+
+// ---------- PR-6 structural round (pr6/FIX-ROUND-5-STRUCTURAL.md) ----------
+// Sol r4 and Astra r4 probes, as regressions of the fixed behaviour.
+// Rule 2: once Figma refused a scoped request of this read (a size or bare
+// 400, or the byte fuse), or a pass started, the read never falls back to
+// the whole file.  A 404 alone keeps PR-3b-3's whole-document walk.
+
+test('fix 5 (Sol r4 1): a missing stored page and a bare-400 node stop after the two scoped reads, on every mode', async () => {
+  const page = pageRead('1:2');
+  const linkedNode = pageRead('3:11');
+  const scope = { scopeMode: 'current-page', knownPageId: '1:2', requestedNodeId: '3:11' };
+  for (const policy of [...NON_OPEN.map(([policy]) => policy), OPEN_USER]) {
+    const fixture = loadParserWithFetch(figmaFor(bigFixture(), {}, { ...notFoundOn(page), ...bareOn(linkedNode) }));
+    const result = await extract(fixture.parser, scope, { policy });
+    assert.deepEqual(endpoints(fixture.requests), [page, linkedNode], JSON.stringify(policy));
+    assert.equal(result.scope.fileFetchStatus, 'failed');
+    assert.equal(result.scope.fileFetchFailureReason, 'status-400');
+    assert.equal(result.splitState.splitMode, null, 'the missing page must not become a split target');
+  }
+});
+
+test('fix 5 (Sol r4 2, Astra r4 H2): a 404 from the first split part ends the pass; never the whole file', async () => {
+  const page = pageRead('1:2');
+  const linkedNode = pageRead('3:11');
+  const listing = `/files/K/nodes?ids=${enc('1:2')}&depth=1`;
+  const scope = { scopeMode: 'current-page', knownPageId: '1:2', requestedNodeId: '3:11' };
+  const open = loadParserWithFetch(figmaFor(bigFixture(), { limit: 1e9 }, { ...bareOn(page), ...notFoundOn(linkedNode), ...notFoundOn(listing) }));
+  const result = await extract(open.parser, scope);
+  assert.deepEqual(endpoints(open.requests), [page, linkedNode, listing]);
+  assert.notEqual(result.scope.fileFetchStatus, 'success');
+  assert.equal(result.scope.lockStatus, 'unresolved');
+  assert.equal(result.assets.length, 0);
+  // The go-ahead pass of an unknown file: its own failure stands too.
+  const consent = loadParserWithFetch(figmaFor(bigFixture(), { limit: 1e9 }, notFoundOn(listing)));
+  await extract(consent.parser, { scopeMode: 'current-page', requestedPageId: '1:2' }, {
+    policy: unknownOn('manual'), split: { hint: 'split', hintSetAt: Date.now(), offeredAt: Date.now(), pageId: '1:2' },
+  });
+  assert.deepEqual(endpoints(consent.requests), [listing], 'the pass only, never /files/K');
+});
+
+test('fix 5 (Sol r4 2): a moved frame gets its new page read, and a rejection there never fetches the whole file', async () => {
+  const oldPage = pageRead('1:1');
+  const linkedNode = pageRead('4:1');
+  const newPage = pageRead('1:2');
+  const scope = { scopeMode: 'current-page', knownPageId: '1:1', requestedNodeId: '4:1' };
+  const policy = unknownOn('timer');
+  const moved = loadParserWithFetch(figmaFor(SMALL, { limit: 1e9 }, bareOn(oldPage)));
+  const movedResult = await extract(moved.parser, scope, { policy });
+  assert.deepEqual(tier1(moved.requests), [oldPage, linkedNode, newPage]);
+  assert.equal(movedResult.scope.lockedPageId, '1:2');
+  const vanished = loadParserWithFetch(figmaFor(SMALL, { limit: 1e9 }, {
+    ...bareOn(oldPage),
+    ...notFoundOn(newPage),
+    '/files/K': endpoint => (endpoint === '/files/K' ? tooLarge() : null),
+  }));
+  const vanishedResult = await extract(vanished.parser, scope, { policy });
+  assert.deepEqual(endpoints(vanished.requests), [oldPage, linkedNode, newPage]);
+  assert.equal(vanishedResult.scope.lockStatus, 'unresolved');
+  assert.equal(vanishedResult.assets.length, 0);
+  // Control: with no refusal, a missing page and node keep PR-3b-3's walk.
+  const gone = loadParserWithFetch(figmaFor(SMALL, { limit: 1e9 }, { ...notFoundOn(oldPage), ...notFoundOn(linkedNode) }));
+  await extract(gone.parser, scope, { policy });
+  assert.deepEqual(endpoints(gone.requests), [oldPage, linkedNode, '/files/K'], 'a 404 alone: the whole-document walk');
+});
+
+for (const [status, reason] of [[401, 'invalid-token'], [403, 'access-denied'], [429, 'rate-limited']]) {
+  test(`fix 5 (Sol r4, Astra r4 controls): after the stored page's bare 400, a ${status} on the frame lookup propagates`, async () => {
+    const page = pageRead('1:2');
+    const linkedNode = pageRead('3:11');
+    const fixture = loadParserWithFetch(figmaFor(bigFixture(), {}, {
+      ...bareOn(page),
+      [linkedNode]: () => jsonResponse({}, status, status === 429 ? { 'Retry-After': '60' } : {}),
+    }));
+    const result = await extract(fixture.parser, { scopeMode: 'current-page', knownPageId: '1:2', requestedNodeId: '3:11' },
+      { policy: unknownOn('manual') });
+    assert.deepEqual(endpoints(fixture.requests), [page, linkedNode]);
+    assert.equal(result.scope.fileFetchFailureReason, reason);
+    assert.equal(result.splitState.splitMode, null);
+    if (status === 429) assert.ok(result.scope.retryAfterMs > 0);
+  });
+}
+
+test('fix 5 (Astra r4 M4): an old cursor never replaces the page a newer version resolved', async () => {
+  const scope = { scopeMode: 'current-page', requestedNodeId: '3:11', knownPageId: '1:2' };
+  const old = loadParserWithFetch(figmaFor(bigFixture()));
+  const paused = await extract(old.parser, scope, {
+    policy: unknownOn('manual'),
+    split: { pageId: '1:2', hint: 'split', hintSetAt: Date.now(), offeredAt: Date.now() },
+    gate: recordingGate({ 2: () => ({ waitUntil: Date.now() + 120_000 }) }).gate,
+  });
+  assert.equal(paused.scope.fileFetchFailureReason, 'split-paused');
+  assert.equal(paused.splitState.cursor.pageId, '1:2');
+  const edited = bigFixture();
+  edited.version = '8';
+  const [, previousPage, newPage] = edited.document.children;
+  newPage.children.push(previousPage.children.shift());
+  const fixture = loadParserWithFetch(figmaFor(edited, { limit: 1e9 }, {
+    ...bareOn(pageRead('1:2')),
+    [pageRead('1:3')]: () => tooLarge(),
+  }));
+  const version = { ...TOKEN, version: '8' };
+  const offered = await extract(fixture.parser, scope, {
+    changeToken: version, policy: unknownOn('pre-package'),
+    split: { ...handBack(paused.splitState), hintSetAt: Date.now() - 31 * DAY },
+  });
+  assert.deepEqual(endpoints(fixture.requests), [pageRead('1:2'), pageRead('3:11'), pageRead('1:3')]);
+  assert.equal(offered.scope.fileFetchFailureReason, 'split-offer');
+  assert.equal(offered.splitState.splitPageId, '1:3', 'the newly resolved page, not the v7 cursor\'s');
+  const held = loadParserWithFetch(figmaFor(edited));
+  const next = await extract(held.parser, scope, {
+    changeToken: version, policy: unknownOn('timer'), split: handBack(offered.splitState),
+  });
+  assert.deepEqual(endpoints(held.requests), []);
+  assert.equal(next.splitState.splitPageId, '1:3');
+  // Same-version progress keeps its page: the v7 cursor still leads a v7 read.
+  const resumed = loadParserWithFetch(figmaFor(bigFixture()));
+  const again = await extract(resumed.parser, scope, {
+    policy: unknownOn('timer'), split: { ...handBack(paused.splitState), pageId: '1:3' },
+  });
+  assert.deepEqual(endpoints(resumed.requests), []);
+  assert.equal(again.splitState.splitPageId, '1:2', 'a cursor of this version keeps its page');
+});
+
+test('fix 5 (Astra r4 H3): a project wait that starts during metadata stops the Tier 1 version check', async () => {
+  let waiting = false;
+  const fixture = loadParserWithFetch(figmaFor(bigFixture(), {}, {
+    '/files/K/meta': () => {
+      waiting = true;
+      return jsonResponse({}, 403);
+    },
+  }));
+  const result = await quietly(() => fixture.parser.autoTrackScan({
+    fileKeys: ['K'],
+    scopeEntries: [{ key: 'K', ...ENTIRE, split: {
+      policy: unknownOn('manual'),
+      gate: () => (waiting ? { stop: 'rate-limited', retryAfterMs: 60_000 } : null),
+    } }],
+  }));
+  assert.deepEqual(endpoints(fixture.requests), ['/files/K/meta'], 'no ?depth=1, no document');
+  assert.equal(result.rateLimited, true);
+  // Control: with no wait, the 403 goes on to the depth=1 source as before.
+  const open = loadParserWithFetch(figmaFor(bigFixture(), {}, { '/files/K/meta': () => jsonResponse({}, 403) }));
+  await quietly(() => open.parser.autoTrackScan({
+    fileKeys: ['K'],
+    scopeEntries: [{ key: 'K', ...ENTIRE, split: { policy: unknownOn('manual'), gate: () => null } }],
+  }));
+  assert.deepEqual(endpoints(open.requests).slice(0, 2), ['/files/K/meta', '/files/K?depth=1']);
+});
+
+test('fix 5 (rule 5): a wait recorded after the document read stops the render request', async () => {
+  const doc = {
+    name: 'Render only', version: '7',
+    document: node('0:0', 'DOCUMENT', 'Doc', { children: [
+      node('1:1', 'CANVAS', 'Page', { children: [frame('2:1', 'Export', [], { exportSettings: [{ format: 'PNG' }] })] }),
+    ] }),
+  };
+  let stopped = null;
+  stopped = loadParserWithFetch(figmaFor(doc, { limit: 1e9 }));
+  const held = await extract(stopped.parser, ENTIRE, {
+    gate: () => (endpoints(stopped.requests).includes('/files/K') ? { stop: 'rate-limited', retryAfterMs: 60_000 } : null),
+  });
+  assert.equal(endpoints(stopped.requests).some(endpoint => endpoint.startsWith('/images/K')), false, 'no render while waiting');
+  assert.equal(held.scope.assetFetchStatus, 'failed');
+  assert.equal(held.scope.assetFetchFailureReason, 'rate-limited');
+  // Control: no wait, one render.
+  const sent = loadParserWithFetch(figmaFor(doc, { limit: 1e9 }));
+  await extract(sent.parser, ENTIRE, { gate: () => null });
+  assert.equal(endpoints(sent.requests).filter(endpoint => endpoint.startsWith('/images/K')).length, 1);
+});
+
+test('fix 5 (rule 2): the full read for lookups is never sent after a scoped refusal in the same read', () => {
+  const source = require('node:fs').readFileSync(require.resolve('../parsers/figma'), 'utf8');
+  assert.match(source, /!\(split && \(split\.useHint \|\| split\.scopedRefusalSeen\)\)\) \{/);
+  assert.match(source, /if \(isFigmaScopedRequestRejected\(error\) && !\(split && \(split\.scopedRefusalSeen \|\| split\.inPass\)\)\) \{\s*return this\._readFigmaDocumentSummary/);
+});

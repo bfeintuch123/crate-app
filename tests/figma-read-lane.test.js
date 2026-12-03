@@ -1960,3 +1960,26 @@ test('structural round (Astra r4 Medium): a delayed no-version poll leaves the n
   assert.equal(merged[0].fileFetchStatus, 'success');
   assert.match(extractConstant('FIGMA_STORED_ROW_READ_DECISIONS'), /new Set\(\['unchanged', 'no-version-backoff'\]\)/);
 });
+
+// PR-6 structural round (Sol r4 3): split state is kept per link candidate.
+test('fix 5 (Sol r4 3): a denied fallback candidate keeps the primary candidate\'s refusal in memory', async () => {
+  const { lane } = loadLane();
+  const owner = lane.openFigmaReadOwner('P1', 'session');
+  const read = lane.createFigmaLaneReadFile(owner);
+  const readCandidate = (fileKey, fileFetchFailureReason, splitState) => read({
+    fileKey,
+    primaryKey: 'K',
+    scopeEntry: { scopeMode: 'entire-file' },
+    changeToken: TOKEN_V7,
+    run: async () => ({ extractResult: { scope: { fileFetchStatus: 'failed', fileFetchFailureReason }, splitState } }),
+  });
+  await readCandidate('K', 'split-capped-seat', { splitMode: 'split', splitModeSetAt: 100, splitRefusals: 1, cursor: null });
+  const rememberedPrimary = () => lane.getRememberedFigmaSplitState('P1', 'K', 'scope:entire-file', 'K');
+  assert.equal(rememberedPrimary().hint, 'split');
+  await readCandidate('ALT', 'access-denied', { splitMode: null, splitModeSetAt: null, splitRefusals: 0, cursor: null });
+  assert.equal(rememberedPrimary()?.hint, 'split');
+  assert.equal(rememberedPrimary()?.refusals, 1);
+  assert.equal(lane.getRememberedFigmaSplitState('P1', 'K', 'scope:entire-file', 'ALT').hint, null, 'the fallback has its own state');
+  // Without a candidate key: the primary's (earlier callers).
+  assert.equal(lane.getRememberedFigmaSplitState('P1', 'K', 'scope:entire-file').hint, 'split');
+});

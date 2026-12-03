@@ -14150,7 +14150,7 @@ function createFigmaLaneReadFile(owner, options = {}) {
 // project, tracked file, scope, candidate key and Figma connection.  A
 // package scan reuses it only when Figma's live version still equals it.
 const figmaDocumentSummaries = new Map(); // JSON [projectId, primaryKey, scopeKey] -> record
-const figmaSplitStates = new Map(); // PR-6: JSON [projectId, primaryKey, scopeKey] -> split record
+const figmaSplitStates = new Map(); // PR-6: JSON [projectId, primaryKey, scopeKey, candidate fileKey] -> split record
 let figmaKeptReadSequence = 0; // reads that keep state, in the order they start
 
 function figmaChangeTokenKey(changeToken) {
@@ -14197,14 +14197,18 @@ function forgetFigmaDocumentSummaries(projectId = null) {
 }
 
 // --- Split progress (PR-6) ---
-// The latest split state of a (project, tracked file, scope): the hint, the
-// refusal count and the cursor (with layer names, in memory only).  Fenced
-// like the kept summaries; the row on disk holds the same without names.
+// The latest split state of a (project, tracked file, scope, link candidate):
+// the hint, the refusal count and the cursor (with layer names, in memory
+// only).  Fenced like the kept summaries; the row on disk holds the same
+// without names, for the candidate it was written for.
+// Structural round (Sol r4 3): keyed by the candidate key too, so a sibling
+// or fallback candidate's result never replaces another candidate's hold.
+// The cursor carries its version (read positions are per version).
 
 function rememberFigmaSplitState(projectId, identity, fence, splitState, startedSeq = 0) {
   if (!splitState || typeof splitState !== 'object') return;
   if (getFigmaScopeRevision(projectId) !== fence.scopeRevision || figmaConnectionGeneration !== fence.connectionGeneration) return;
-  const key = JSON.stringify([projectId, identity.primaryKey, identity.scopeKey]);
+  const key = JSON.stringify([projectId, identity.primaryKey, identity.scopeKey, identity.fileKey || identity.primaryKey]);
   const existing = figmaSplitStates.get(key);
   if (existing && existing.startedSeq > startedSeq) return;
   figmaSplitStates.set(key, {
@@ -14215,8 +14219,8 @@ function rememberFigmaSplitState(projectId, identity, fence, splitState, started
   });
 }
 
-function getRememberedFigmaSplitState(projectId, primaryKey, scopeKey) {
-  const record = figmaSplitStates.get(JSON.stringify([projectId, primaryKey, scopeKey]));
+function getRememberedFigmaSplitState(projectId, primaryKey, scopeKey, fileKey = primaryKey) {
+  const record = figmaSplitStates.get(JSON.stringify([projectId, primaryKey, scopeKey, fileKey || primaryKey]));
   if (!record || record.scopeRevision !== getFigmaScopeRevision(projectId) ||
       record.connectionGeneration !== figmaConnectionGeneration) return null;
   return record.state;
@@ -16515,19 +16519,23 @@ function withFigmaKnownPages(projectId, scanTrackedFiles, trigger = 'timer') {
     const primaryKey = typeof entry.primaryKey === 'string' && entry.primaryKey ? entry.primaryKey : entry.key;
     const scopeKey = getFigmaScopeKey(entry);
     const row = primaryKey ? readFigmaScanStateRow(projectId, primaryKey, scopeKey) : null;
-    const remembered = primaryKey ? getRememberedFigmaSplitState(projectId, primaryKey, scopeKey) : null;
+    // Structural round (Sol r4 3): this candidate's own split state only.  The
+    // row's split fields belong to the candidate it was written for.
+    const candidateKey = typeof entry.key === 'string' && entry.key ? entry.key : primaryKey;
+    const remembered = primaryKey ? getRememberedFigmaSplitState(projectId, primaryKey, scopeKey, candidateKey) : null;
+    const splitRow = row && (row.resolvedKey || primaryKey) === candidateKey ? row : null;
     const policy = getFigmaSplitPolicy(entry.key, trigger);
     // Neon M5: one gate per file (PR-7's cooldown is per file's plan).
     const gate = createFigmaSplitGate(projectId, entry.key);
     const split = remembered
       ? { ...remembered, policy, gate }
       : {
-        hint: row && row.splitMode === 'split' ? 'split' : null,
-        hintSetAt: row ? row.splitModeSetAt : null,
-        refusals: row ? row.splitRefusals : 0,
-        offeredAt: row ? row.splitOfferedAt : null,
-        pageId: row ? row.splitPageId : null,
-        cursor: row ? row.splitCursor : null,
+        hint: splitRow && splitRow.splitMode === 'split' ? 'split' : null,
+        hintSetAt: splitRow ? splitRow.splitModeSetAt : null,
+        refusals: splitRow ? splitRow.splitRefusals : 0,
+        offeredAt: splitRow ? splitRow.splitOfferedAt : null,
+        pageId: splitRow ? splitRow.splitPageId : null,
+        cursor: splitRow ? splitRow.splitCursor : null,
         policy,
         gate,
       };
