@@ -7460,3 +7460,130 @@ test('PR-4 structural round (Astra r4 Medium): a versionless delayed poll preser
     release();
   }
 });
+
+// ---------- PR-4 follow-up round (pr4/FIX-ROUND-6.md, Astra r5) ----------
+// Regressions from Astra's round-5 probes (pr4/review/r5/astra/).  The
+// unlink probe (High 2) waits on Bryant's decision and is not here.
+
+async function interruptEntireFileFirstImport(recover, assertion) {
+  storedFigmaToken = null;
+  const project = await callIpc('projects:create', 'Synthetic interrupted Entire File', 'branding', 'entire-file',
+    'https://www.figma.com/file/FIG22/Synthetic?page-id=1%3A1');
+  await new Promise(resolve => originalSetTimeout(resolve, 20));
+  storedFigmaToken = 'test-token';
+  nextFigmaScanResult = existingDecisionSnapshot(26);
+  nextFigmaScanResult.scopeEntries = [{
+    ...LANE_SCOPE_ENTRY, scopeMode: 'entire-file', lockStatus: 'entire-file', lockedPageId: null,
+  }];
+  let release;
+  const last = new Promise(resolve => { release = resolve; });
+  setDistinctDecisionFigmaDownloadResponse();
+  const serve = fetchHandler;
+  fetchHandler = async (...args) => {
+    if (new URL(args[0]).pathname.endsWith('/initial-25.png')) await last;
+    return serve(...args);
+  };
+  const scan = callIpc('figma:scan-project', project.id);
+  let review;
+  try {
+    const partial = await waitForProjectWithin(project.id,
+      p => figmaAutoCount(p) > 0 && figmaAutoCount(p) < 26, 'the first batch landed', 5000);
+    assert.ok(Number.isSafeInteger(partial.figmaFirstImportPendingAt));
+    await callIpc('projects:pause', project.id);
+    release();
+    await scan;
+    await recover(project.id);
+    const after = await projectById(project.id);
+    assert.equal(after.figmaScopeMode, 'entire-file');
+    assert.equal(after.assetBaseline?.decision ?? null, null);
+    assert.ok(Number.isSafeInteger(after.figmaFirstImportPendingAt), 'the interrupted rows are still provisional');
+    review = await callIpcRaw('projects:prepare-package-review', project.id);
+    const partialNames = new Set(partial.files.filter(f => f.source === 'figma-auto').map(f => f.name));
+    assert.equal(typeof review?.token === 'string' && (review.files || []).some(f => partialNames.has(f.name)),
+      false, assertion);
+  } finally {
+    release();
+    await scan;
+    if (review?.token) await callIpcRaw('projects:package-review-closed', project.id, review.token);
+  }
+}
+
+test('fix 6 (Astra r5 High 3): a resume that receives only a 429 keeps the interrupted import out of Package Review', async () => {
+  await interruptEntireFileFirstImport(async id => {
+    nextFigmaScanResult = figmaRateLimitedScanResult(60_000);
+    await callIpc('projects:start-watching', id);
+    await callIpc('figma:scan-project', id);
+    const resumed = await waitForProjectWithin(id, p => p.figmaSession?.rateLimitRetryAt > Date.now(),
+      'the resumed scan received its 429', 5000);
+    assert.ok(resumed.figmaTrackedFiles.length > 0);
+    assert.equal(Number.isSafeInteger(resumed.figmaAssetBaselineEstablishedAt), false);
+  }, 'a retry that read no assets must not release the interrupted import');
+});
+
+test('fix 6 (Astra r5 High 1): a late render never replaces the bytes of a newer authoritative package scan', async () => {
+  storedFigmaToken = null;
+  const project = await createLinkedFigmaProject('Synthetic render ordering');
+  const render = { ...laneAsset('stable-render'), nodeId: '2:1' };
+  delete render.imageRef;
+  const oldUrl = 'https://cdn.figma.example/older-render.png';
+  const newUrl = 'https://cdn.figma.example/newer-render.png';
+  const entry = { ...LANE_SCOPE_ENTRY, readDecision: 'read' };
+  nextFigmaScanResult = figmaScanResult([{ ...render, url: oldUrl }], [entry]);
+  let release;
+  const hold = new Promise(resolve => { release = resolve; });
+  let started = false;
+  fetchHandler = async rawUrl => {
+    const older = String(rawUrl) === oldUrl;
+    assert.ok(older || String(rawUrl) === newUrl, 'expected a render download');
+    if (older) {
+      started = true;
+      await hold;
+    }
+    return { ok: true, status: 200, buffer: async () => Buffer.from(older ? 'old' : 'newer render'), json: async () => ({}) };
+  };
+  const poll = callIpc('figma:scan-project', project.id);
+  try {
+    await waitForCondition(() => started, 'the older render request is in flight', 3000);
+    nextFigmaScanResult = figmaScanResult([{ ...render, url: newUrl }], [entry]);
+    const newer = await callIpc('projects:pre-package-scan', project.id);
+    assert.equal(newer.error, undefined);
+    const current = await projectById(project.id);
+    const row = current.files.find(f => f.figmaAssetIdentity === render.nodeId);
+    assert.ok(row, 'the newer scan persisted the render');
+    assert.equal(fs.readFileSync(row.path, 'utf8'), 'newer render');
+    release();
+    await poll;
+    assert.equal(fs.readFileSync(row.path, 'utf8'), 'newer render',
+      'a late download cannot replace the bytes beneath the newer row');
+  } finally {
+    release();
+    await poll;
+  }
+});
+
+test('fix 6 (Astra r5 High 4): a first package scan that fails after a written batch cannot authorize that batch', async () => {
+  storedFigmaToken = null;
+  const project = await createLinkedFigmaProject('Synthetic interrupted package scan');
+  nextFigmaScanResult = existingDecisionSnapshot(26);
+  nextFigmaScanResult.scopeEntries = [{ ...LANE_SCOPE_ENTRY, readDecision: 'read' }];
+  setDistinctDecisionFigmaDownloadResponse();
+  const serve = fetchHandler;
+  fetchHandler = async (...args) => (new URL(args[0]).pathname.endsWith('/initial-25.png')
+    ? { ok: false, status: 500, buffer: async () => Buffer.alloc(0) }
+    : serve(...args));
+  const scan = await callIpc('projects:pre-package-scan', project.id);
+  assert.match(scan.error, /could not securely retrieve all Figma assets/i);
+  const failed = await projectById(project.id);
+  assert.equal(figmaAutoCount(failed), 25, 'one full batch was written');
+  assert.ok(Number.isSafeInteger(failed.figmaFirstImportPendingAt), 'its rows are provisional');
+  assert.equal(failed.assetBaseline?.decision ?? null, null);
+  assert.equal(Number.isSafeInteger(failed.figmaAssetBaselineEstablishedAt), false);
+  let review;
+  try {
+    review = await callIpcRaw('projects:prepare-package-review', project.id);
+    assert.equal(typeof review?.token, 'undefined', 'a failed first package import cannot authorize its rows');
+    assert.match(String(review?.error), /could not securely retrieve all Figma assets/i, 'the scan\'s own message');
+  } finally {
+    if (review?.token) await callIpcRaw('projects:package-review-closed', project.id, review.token);
+  }
+});
