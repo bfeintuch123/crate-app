@@ -1084,9 +1084,22 @@ test('a file this poll did not read reports the read that wrote its row, so a ne
   };
   assert.equal((await lane.submitFigmaCommit('P1', delayedJob)).committed, true, 'the delayed poll still lands');
   const delayedMerged = plain(world.mergedEntries.at(-1));
-  for (const field of ['lockStatus', 'lockedPageId', 'lockedPageName', 'statusReason']) {
-    assert.equal(field in delayedMerged[0], false, `its stored ${field} is not replayed over the newer write`);
-  }
+  // Round 4b: the superseded unchanged entry is left out entirely, so the
+  // newer write's lock, status, failure reason and warning all stand.
+  assert.deepEqual(delayedMerged, [], 'its stored entry is not merged over the newer write');
+  // Round 4c: an outcome without its own read number (a package scan's own
+  // path) is never treated as superseded: its unchanged entry is merged.
+  const unnumbered = {
+    ...importJob(lane, world, 'P1', 0, { assetsFound: 0 }),
+    readSequence: undefined,
+    readKeySequences: { 'K\0scope:current-page': 7 },
+    scanResult: { files: [], errors: [], warnings: [], scopeEntries: [{
+      primaryKey: 'K', fileKey: 'K', readDecision: 'unchanged', lockStatus: 'locked', lockedPageId: '1:1', lockedPageName: 'Page One',
+      statusReason: null,
+    }] },
+  };
+  assert.equal((await lane.submitFigmaCommit('P1', unnumbered)).committed, true);
+  assert.deepEqual(plain(world.mergedEntries.at(-1)).map(entry => entry.lockedPageId), ['1:1'], 'no read number: not superseded');
   // A file it did read uses the poll's own number.
   assert.equal(lane.figmaKeyReadSequence({ 'X\0s': 3 }, 'K', 'scope:current-page', 10), 10);
   assert.equal(lane.figmaKeyReadSequence({ 'K\0scope:current-page': 0 }, 'K', 'scope:current-page', 10), 0, 'after a restart: 0');
