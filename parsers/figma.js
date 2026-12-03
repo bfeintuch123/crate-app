@@ -475,10 +475,11 @@ function createFigmaSplitContext(input, { changeToken = null, now = Date.now() }
       }
     },
     // A whole read (of the file, or of the page) answered or refused.
-    // Plan v4.7: only a byte fuse or a repeated HTTP refusal sets the hint.
-    // A stall or Figma's "busy" is not a refusal and never sets it.  For a
-    // file not known to be open, a size 400 is the refusal the caps decision
-    // stops at, so it sets the hint at once; a bare 400 must repeat.
+    // A stall or Figma's "busy" is not a refusal and never sets the hint
+    // (plan v4.7, Fable F3).  For a file not known to be open, any HTTP
+    // refusal (a size 400 or a bare 400) is the first refusal the caps
+    // decision stops at, so it sets the hint at once (fix round 2 addendum).
+    // An open file needs the byte fuse or a repeated refusal (plan v4.7).
     noteWholeRead(error) {
       if (!error) {
         state.hint = null;
@@ -491,7 +492,7 @@ function createFigmaSplitContext(input, { changeToken = null, now = Date.now() }
       if (isFigmaSplitStall(error)) return;
       const reason = error._crateFigmaApiFailureReason;
       if (reason !== 'response-too-large') state.refusals = Math.min(10, state.refusals + 1);
-      if (reason === 'response-too-large' || state.refusals >= 2 || state.hint === 'split' || (!open && reason === 'too-large')) {
+      if (!open || reason === 'response-too-large' || state.refusals >= 2 || state.hint === 'split') {
         state.hint = 'split';
         state.hintSetAt = now;
       }

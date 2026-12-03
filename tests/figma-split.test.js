@@ -959,7 +959,7 @@ test('fix 1, F3: two stalls on a whole read keep today\'s answer and set no hint
   assert.equal(split.splitState.splitMode, null);
 });
 
-test('fix 1, F3: a bare 400 must repeat before it sets the hint of a file not known to be open', async () => {
+test('fix 1, F3 (fix round 2 addendum): a bare 400 sets the hint at once for a file not known to be open; an open file needs a repeat', async () => {
   const doc = bigFixture();
   const bare = () => loadParserWithFetch(figmaFor(doc, {}, {
     '/files/K': (endpoint) => (endpoint === '/files/K' ? jsonResponse({ status: 400, err: 'Bad request' }, 400) : null),
@@ -968,22 +968,48 @@ test('fix 1, F3: a bare 400 must repeat before it sets the hint of a file not kn
   const first = await extract(once.parser, ENTIRE, { policy: unknownOn('timer') });
   assert.deepEqual(endpoints(once.requests), ['/files/K']);
   assert.equal(first.scope.fileFetchFailureReason, 'split-offer', 'a refusal stops with the offer');
-  assert.equal(first.splitState.splitMode, null, 'but one bare 400 sets no hint');
-  assert.ok(Number.isSafeInteger(first.splitState.splitOfferedAt), 'the offer is recorded without the hint (Neon L3)');
-  const twice = bare();
-  const second = await extract(twice.parser, ENTIRE, { split: handBack(first.splitState), policy: unknownOn('timer') });
-  assert.deepEqual(endpoints(twice.requests), ['/files/K'], 'the whole read again');
-  assert.equal(second.splitState.splitMode, 'split', 'the repeat sets it');
-  const thrice = bare();
-  await extract(thrice.parser, ENTIRE, { split: handBack(second.splitState), policy: unknownOn('timer') });
-  assert.deepEqual(endpoints(thrice.requests), [], 'then nothing is sent');
-  // The go-ahead after one bare 400: the whole read again, then the parts.
+  assert.equal(first.splitState.splitMode, 'split', 'the first bare 400 sets the hint');
+  assert.ok(Number.isSafeInteger(first.splitState.splitOfferedAt));
+  const next = bare();
+  await extract(next.parser, ENTIRE, { split: handBack(first.splitState), policy: unknownOn('timer') });
+  assert.deepEqual(endpoints(next.requests), [], 'then nothing is sent');
+  // The go-ahead goes straight to the parts.
   const consent = bare();
   const read = await extract(consent.parser, ENTIRE, { split: handBack(first.splitState), policy: unknownOn('manual') });
-  assert.equal(endpoints(consent.requests)[0], '/files/K');
-  assert.ok(endpoints(consent.requests).includes('/files/K?depth=1'), 'the parts follow in the same pass');
+  assert.equal(endpoints(consent.requests).includes('/files/K'), false, 'no whole read again');
+  assert.equal(endpoints(consent.requests)[0], '/files/K?depth=1');
   assert.ok(tier1(consent.requests).length <= 12);
   assert.equal(read.scope.fileFetchFailureReason, 'split-paused');
+  // An open file: one bare 400 sets no hint (its pass goes on in the same
+  // call); the repeat on a later scan does.
+  const open1 = bare();
+  const openFirst = await extract(open1.parser, ENTIRE);
+  assert.equal(openFirst.scope.fileFetchStatus, 'success');
+  assert.equal(openFirst.splitState.splitMode, null);
+  assert.equal(openFirst.splitState.splitRefusals, 1);
+  const open2 = bare();
+  const openSecond = await extract(open2.parser, ENTIRE, { split: handBack(openFirst.splitState) });
+  assert.equal(endpoints(open2.requests)[0], '/files/K', 'the later scan tries the whole read once');
+  assert.equal(openSecond.splitState.splitMode, 'split', 'the repeat sets it');
+});
+
+test('fix 1, Neon L3: an offer shown without the hint is kept, and the next Scan Now is the go-ahead', async () => {
+  const doc = bigFixture();
+  // A pass that stopped at its cap while the file was open (no hint: one
+  // refusal), and the file is unknown now (a learned plan expired).
+  const paused = await extract(loadParserWithFetch(figmaFor(doc)).parser, ENTIRE, { policy: { mode: 'open', plan: 'pro', trigger: 'timer' } });
+  assert.equal(paused.splitState.splitMode, null);
+  assert.ok(paused.splitState.cursor.acc.parts > 0);
+  const timer = loadParserWithFetch(figmaFor(doc));
+  const held = await extract(timer.parser, ENTIRE, { split: handBack(paused.splitState), policy: unknownOn('timer') });
+  assert.deepEqual(endpoints(timer.requests), []);
+  assert.equal(held.scope.fileFetchFailureReason, 'split-paused');
+  assert.equal(held.splitState.splitMode, null);
+  assert.ok(Number.isSafeInteger(held.splitState.splitOfferedAt), 'the offer is kept without the hint');
+  const scanNow = loadParserWithFetch(figmaFor(doc));
+  await extract(scanNow.parser, ENTIRE, { split: handBack(held.splitState), policy: unknownOn('manual') });
+  assert.ok(tier1(scanNow.requests).length > 0, 'the go-ahead resumes the pass');
+  assert.equal(endpoints(scanNow.requests).includes('/files/K'), false);
 });
 
 // Neon B2: lookups inside a pass.
@@ -1188,6 +1214,23 @@ test('fix 2: the first refusal of a whole read sends exactly one Tier 1 request 
         assert.equal(result.splitState.tier1Requests, 1, name);
         assert.equal(result.scope.fileFetchStatus, 'failed', name);
         assert.equal(result.scope.fileFetchFailureReason, reason, name);
+        assert.equal(result.splitState.splitMode, 'split', `${name}: the first refusal sets the hint`);
+        // The next Scan Now (fix round 2 addendum): for an unknown file, the
+        // go-ahead pass, straight to the parts; for a capped one, nothing.
+        if (trigger !== 'manual') continue;
+        const again = loadParserWithFetch(figmaFor(bigFixture(), {}, {
+          [whole]: (endpoint) => (endpoint === whole ? answer() : null),
+        }));
+        const second = await extract(again.parser, entry, { split: handBack(result.splitState), policy: { mode, trigger } });
+        if (mode === 'unknown') {
+          assert.equal(endpoints(again.requests).includes(whole), false, `${name}: the go-ahead never repeats the whole read`);
+          assert.ok(tier1(again.requests).length > 0 && tier1(again.requests).length <= 12, `${name}: a split pass of at most 12`);
+          assert.ok(['success', 'failed'].includes(second.scope.fileFetchStatus));
+          if (second.scope.fileFetchStatus === 'failed') assert.equal(second.scope.fileFetchFailureReason, 'split-paused', name);
+        } else {
+          assert.deepEqual(endpoints(again.requests), [], `${name}: nothing on the next Scan Now`);
+          assert.equal(second.scope.fileFetchFailureReason, reason, name);
+        }
       }
     }
   }
