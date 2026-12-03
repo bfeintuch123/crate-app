@@ -7330,3 +7330,48 @@ test('PR-4 fix round 4 (Astra R3): Package Review cannot authorize first-import 
     'the full first scan requires a choice');
   assert.equal((await callIpcRaw('projects:prepare-package-review', project.id)).error, 'asset_baseline_decision_required');
 });
+
+// ---------- PR-6 fix round 4 (Astra r3 finding 2) ----------
+// A fresh capped hold: Scan Now sends no Tier 1, version check included
+// (no `?depth=1` fallback), whether the token lacks /meta (cached noMeta) or
+// /meta is denied now.
+for (const variant of ['noMeta cached', '/meta denied']) {
+  test(`fix 4 (Astra r3 finding 2): a capped Scan Now spends zero Tier 1, ${variant}`, async () => {
+    const project = await createConnectedFigmaProject(`Capped depth metadata ${variant}`);
+    useRealFigmaAutoTrackScan = true;
+    const requests = [];
+    const base = splitPageFigmaFetch(requests);
+    let denyMeta = false;
+    fetchHandler = async (rawUrl, options) => {
+      const url = new URL(rawUrl);
+      if (url.search === '?depth=1' && url.pathname === '/v1/files/FIG22') {
+        requests.push(url.pathname + url.search);
+        return figmaApiResponse(200, { name: 'Fixture', version: '7', lastModified: '2026-12-01T10:00:00Z' });
+      }
+      if (denyMeta && url.pathname === '/v1/files/FIG22/meta') {
+        requests.push(url.pathname);
+        return figmaApiResponse(403, { err: 'Forbidden' });
+      }
+      return base(rawUrl, options);
+    };
+    try {
+      fakeStoreInstance.set('figmaRequestState', { rateLimitType: 'low', noMetaAt: null, noMetaCheckedAt: null });
+      await callIpc('figma:scan-project', project.id);
+      const first = (await projectById(project.id)).figmaSession.trackedFiles[0];
+      assert.equal(first.fileFetchFailureReason, 'split-capped-seat');
+      if (variant === 'noMeta cached') {
+        fakeStoreInstance.set('figmaRequestState', { rateLimitType: 'low', noMetaAt: Date.now(), noMetaCheckedAt: Date.now() });
+      } else {
+        denyMeta = true;
+      }
+      requests.length = 0;
+      await callIpc('figma:scan-project', project.id);
+      assert.deepEqual(tier1Requests(requests), [], 'no Tier 1 at all');
+      assert.equal(requests.includes('/v1/files/FIG22?depth=1'), false);
+      const held = (await projectById(project.id)).figmaSession.trackedFiles[0];
+      assert.equal(held.fileFetchFailureReason, 'split-capped-seat', 'still the capped copy');
+    } finally {
+      fakeStoreInstance.delete('figmaRequestState');
+    }
+  });
+}

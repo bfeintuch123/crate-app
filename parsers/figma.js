@@ -200,6 +200,17 @@ function isFigmaSplitTrigger(error, signal = null) {
 // A stall (no answer in time, after the one retry) or Figma's "busy" 400 is
 // not a refusal (plan v4.7: only a byte fuse or a repeated HTTP refusal sets
 // the split hint).  Only an open file splits on one.
+// Fix round 4 (Astra r3 finding 2): a file whose split state holds it as
+// capped (a fresh hint, or any automatic trigger) reads nothing, so its
+// version check spends no Tier 1 either: no `?depth=1` fallback.
+function isFigmaSplitCappedHold(input, now = Date.now()) {
+  if (!input || typeof input !== 'object' || input.hint !== 'split') return false;
+  const policy = normalizeFigmaSplitPolicy(input.policy);
+  if (policy.mode !== 'capped' && policy.mode !== 'capped-seat') return false;
+  const age = Number.isSafeInteger(input.hintSetAt) ? now - input.hintSetAt : 0;
+  return policy.automatic || age < FIGMA_SPLIT_CAUTIOUS_REPROBE_MS;
+}
+
 function isFigmaSplitStall(error) {
   const reason = error && error._crateFigmaApiFailureReason;
   return reason === 'timeout' || reason === 'figma-busy';
@@ -2720,12 +2731,41 @@ class FigmaParser extends BaseParser {
         const candidateDiagnostic = {
           metadataStatus: 'not-attempted'
         };
+        // Fix round 4 (Astra r3 finding 2): a capped hold sends no Tier 1
+        // version check.  The file goes on with no version, and its read
+        // holds at once with the capped copy (nothing is sent).
+        const cappedHold = options.cappedHoldKeys instanceof Set && options.cappedHoldKeys.has(fileKey);
+        const heldRecord = extra => ({
+          key: fileKey,
+          name: `Tracked File ${trackedKeyIndex.get(fileKey) != null ? trackedKeyIndex.get(fileKey) + 1 : ''}`.trim(),
+          lastModified: null,
+          lastModifiedMs: Number.NEGATIVE_INFINITY,
+          thumbnailUrl: null,
+          projectName: 'Tracked File',
+          teamName: 'Manual',
+          trackedIndex,
+          ...extra,
+        });
+        if (cappedHold && options.noMeta === true) {
+          candidateDiagnostic.metadataStatus = 'held';
+          candidateDiagnostics.push(candidateDiagnostic);
+          upsertRecentFile(heldRecord({}), { isTracked: true, discoverySource: 'tracked' });
+          continue;
+        }
         const meta = await this.getFileMetadata(fileKey, candidateDiagnostic, apiBudget, {
           token,
           signal: options.signal || null,
           noMeta: options.noMeta === true,
-          noDepthFallback: options.noDepthFallback === true
+          noDepthFallback: options.noDepthFallback === true || cappedHold
         });
+        if (!meta && cappedHold && ['access-denied', 'file-not-found'].includes(candidateDiagnostic.metadataFailureReason)) {
+          // /meta (Tier 3) was denied: as for any token without /meta, but
+          // without the Tier 1 fallback.
+          candidateDiagnostic.metadataStatus = 'held';
+          candidateDiagnostics.push(candidateDiagnostic);
+          upsertRecentFile(heldRecord({ metaUnavailable: true }), { isTracked: true, discoverySource: 'tracked' });
+          continue;
+        }
         if (meta) {
           candidateDiagnostic.metadataStatus = 'success';
           candidateDiagnostics.push(candidateDiagnostic);
@@ -2831,10 +2871,14 @@ class FigmaParser extends BaseParser {
     // Fix round 1 (Fable F1 / Neon B1): after a failed read the stored lock is
     // cleared, so the split state's page is the start for a node-only link.
     // The page is still confirmed to hold the node, as any stored page is.
+    // Fix round 4 (Astra r3 finding 4): the split state's page comes before
+    // the stored row's lock.  It is newer whenever it is set: a whole page
+    // read that Figma sent clears it, and a package scan can record it
+    // without writing the row.  A hold must never note the older page.
     const knownPageId = requestedPageId ||
+      (split ? FigmaParser.normalizeNodeId(split.knownPageId) : null) ||
       FigmaParser.normalizeNodeId(scopeEntry.knownPageId) ||
-      FigmaParser.normalizeNodeId(scopeEntry.lockedPageId) ||
-      (split ? FigmaParser.normalizeNodeId(split.knownPageId) : null);
+      FigmaParser.normalizeNodeId(scopeEntry.lockedPageId);
     const readPage = (pageId, extra = {}) => this._streamFigmaSummary(
       `/files/${fileKey}?ids=${encodeURIComponent(pageId)}`,
       token,
@@ -2968,7 +3012,13 @@ class FigmaParser extends BaseParser {
           // Fix round 3: a node read that cannot tell where the node is after
           // the stored page's bare 400 leaves that 400 as the refusal; the
           // whole-document fallback would send the refused page again.
-          if (!rejectedStoredPage || !isFigmaSplitTrigger(error, options && options.signal)) throw error;
+          // Fix round 4 (Astra r3 finding 1, Neon R3-L1): only after the
+          // stored page's own REFUSAL (a split trigger), and only when the node
+          // read cannot place the node (refused, stalled, or the node itself
+          // rejected: a 404 or a bare 400).  A 403, 401 or 429 propagates; a
+          // stored page that was merely missing (404) keeps the node's answer.
+          const pageRefused = !!(split && rejectedStoredPage && isFigmaSplitTrigger(rejectedStoredPage, options && options.signal));
+          if (!pageRefused || !(isFigmaSplitTrigger(error, options && options.signal) || isFigmaScopedRequestRejected(error))) throw error;
         }
         if (nodeSummary && (nodeSummary.scope.lockStatus !== 'locked' || nodeSummary.requestedNodeIsPage)) {
           // Not found (today's reason), or the node is the page itself.
@@ -4145,7 +4195,10 @@ class FigmaParser extends BaseParser {
       token,
       signal: options.signal || null,
       noMeta: options.noMeta === true,
-      noDepthFallback: options.noDepthFallback === true
+      noDepthFallback: options.noDepthFallback === true,
+      cappedHoldKeys: new Set(scopeEntries
+        .filter(entry => entry && typeof entry.key === 'string' && isFigmaSplitCappedHold(entry.split))
+        .map(entry => entry.key.trim())),
     });
 
     // Handle both old array format and new {recentFiles, errors} format
@@ -4403,6 +4456,7 @@ module.exports = {
   configureFigmaStreamReaderLauncher,
   normalizeFigmaSplitCursor,
   figmaSplitCursorForStorage,
+  isFigmaSplitCappedHold,
   FIGMA_SPLIT_CAPS,
   FIGMA_SPLIT_COPY,
   FIGMA_SPLIT_HINT_REPROBE_MS,

@@ -1396,6 +1396,82 @@ test('fix 3 (Fable R2-2, probe E): the go-ahead of a node-only link with the hin
   if (result.scope.fileFetchStatus !== 'success') assert.equal(result.scope.fileFetchFailureReason, 'split-paused');
 });
 
+// ---------- PR-6 fix round 4 (pr6/FIX-ROUND-4.md; Astra r3, Neon R3-L1) ----------
+// Astra finding 1: the stored page's bare 400, then a 404 on the frame
+// lookup: the page's refusal is settled, never the whole file.
+for (const [policy, reason] of NON_OPEN) {
+  test(`fix 4 (Astra r3 finding 1): mixed refusal, ${policy.mode} ${policy.trigger}: P then N, then the refusal`, async () => {
+    const stored = { scopeMode: 'current-page', requestedNodeId: '3:11', knownPageId: '1:2' };
+    const fixture = loadParserWithFetch(figmaFor(bigFixture(), {}, { ...bareOn(pageRead('1:2')), ...notFoundOn(pageRead('3:11')) }));
+    const result = await extract(fixture.parser, stored, { policy });
+    assert.deepEqual(endpoints(fixture.requests), [pageRead('1:2'), pageRead('3:11')], 'never /files/K');
+    assert.equal(result.scope.fileFetchFailureReason, reason);
+    assert.equal(result.splitState.splitPageId, '1:2');
+    assert.equal(result.splitState.splitMode, 'split');
+  });
+}
+
+test('fix 4 (Astra r3 finding 1): mixed refusal on an open file goes on to the parts, never the whole file', async () => {
+  const stored = { scopeMode: 'current-page', requestedNodeId: '3:11', knownPageId: '1:2' };
+  const fixture = loadParserWithFetch(figmaFor(bigFixture(), {}, { ...bareOn(pageRead('1:2')), ...notFoundOn(pageRead('3:11')) }));
+  await extract(fixture.parser, stored);
+  assert.deepEqual(endpoints(fixture.requests).slice(0, 2), [pageRead('1:2'), pageRead('3:11')]);
+  assert.equal(endpoints(fixture.requests).includes('/files/K'), false);
+  assert.ok(endpoints(fixture.requests).some(endpoint => endpoint.startsWith('/files/K/nodes?ids=')), 'the parts');
+});
+
+test('fix 4 (Astra r3 control): a 403 on the frame lookup keeps the access failure', async () => {
+  const page = pageRead('1:2');
+  const frame = pageRead('3:11');
+  const fixture = loadParserWithFetch(figmaFor(bigFixture(), {}, { ...bareOn(page), [frame]: () => jsonResponse({}, 403) }));
+  const result = await extract(fixture.parser, { scopeMode: 'current-page', requestedNodeId: '3:11', knownPageId: '1:2' },
+    { policy: unknownOn('manual') });
+  assert.deepEqual(endpoints(fixture.requests), [page, frame]);
+  assert.equal(result.scope.fileFetchFailureReason, 'access-denied');
+  assert.equal(result.splitState.splitMode, null);
+});
+
+test('fix 4 (Neon R3-L1): a missing stored page (404) and a refused node read never fall through to the whole file', async () => {
+  const stored = { scopeMode: 'current-page', requestedNodeId: '3:11', knownPageId: '1:2' };
+  const fixture = loadParserWithFetch(figmaFor(bigFixture(), {}, {
+    ...notFoundOn(pageRead('1:2')),
+    [pageRead('3:11')]: endpoint => (endpoint === pageRead('3:11') ? tooLarge() : null),
+  }));
+  const result = await extract(fixture.parser, stored, { policy: unknownOn('timer') });
+  assert.deepEqual(endpoints(fixture.requests), [pageRead('1:2'), pageRead('3:11')]);
+  assert.equal(result.scope.fileFetchFailureReason, 'too-large');
+});
+
+test('fix 4 (Astra r3 finding 4): a hold keeps the newer remembered split page over an older row lock, with nothing sent', async () => {
+  for (const policy of [unknownOn('pre-package'), unknownOn('timer'), { mode: 'capped-seat', trigger: 'manual' }]) {
+    const fixture = loadParserWithFetch(figmaFor(bigFixture()));
+    const result = await extract(fixture.parser, { scopeMode: 'current-page', requestedNodeId: '3:11', knownPageId: '1:1' }, {
+      split: { pageId: '1:2', hint: 'split', hintSetAt: Date.now(), offeredAt: Date.now() }, policy,
+    });
+    assert.deepEqual(endpoints(fixture.requests), [], `${policy.mode} ${policy.trigger}`);
+    assert.equal(result.splitState.splitPageId, '1:2', `${policy.mode} ${policy.trigger}: the newer page is kept`);
+  }
+  // The go-ahead starts from the newer page.
+  const consent = loadParserWithFetch(figmaFor(bigFixture()));
+  await extract(consent.parser, { scopeMode: 'current-page', requestedNodeId: '3:11', knownPageId: '1:1' }, {
+    split: { pageId: '1:2', hint: 'split', hintSetAt: Date.now(), offeredAt: Date.now() }, policy: unknownOn('manual'),
+  });
+  assert.equal(endpoints(consent.requests)[0], `/files/K/nodes?ids=${enc('1:2')}&depth=1`, 'the newer page\'s parts first');
+});
+
+test('fix 4 (Astra r3 finding 2): a capped hold is known before the version check', async () => {
+  const { loaded } = loadParserWithFetch(figmaFor(bigFixture()));
+  const now = Date.now();
+  const held = loaded.isFigmaSplitCappedHold;
+  assert.equal(held({ hint: 'split', hintSetAt: now, policy: { mode: 'capped-seat', trigger: 'manual' } }, now), true);
+  assert.equal(held({ hint: 'split', hintSetAt: now, policy: { mode: 'capped', trigger: 'pre-package' } }, now), true);
+  assert.equal(held({ hint: 'split', hintSetAt: now - 31 * DAY, policy: { mode: 'capped', trigger: 'timer' } }, now), true, 'automatic: always');
+  assert.equal(held({ hint: 'split', hintSetAt: now - 31 * DAY, policy: { mode: 'capped', trigger: 'manual' } }, now), false, 'the 30-day user re-probe reads');
+  assert.equal(held({ hint: null, policy: { mode: 'capped-seat', trigger: 'manual' } }, now), false, 'no refusal yet');
+  assert.equal(held({ hint: 'split', hintSetAt: now, offeredAt: now, policy: { mode: 'unknown', trigger: 'timer' } }, now), false, 'other files: unchanged');
+  assert.equal(held({ hint: 'split', hintSetAt: now, policy: { mode: 'open', plan: 'pro', trigger: 'timer' } }, now), false);
+});
+
 // ---------- #374 findings ----------
 
 const SMALL = {
