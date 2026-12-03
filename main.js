@@ -3398,6 +3398,41 @@ function markFigmaFileUnavailableAfterConnect(projectId, trackedFile, scopeMode,
   return !!(cleared || merged);
 }
 
+// PR-7 round 10 (Bryant): a connect check found an open file no longer
+// accessible (/meta and depth=1 both refused it).  The files checked before
+// it keep their own results; that file shows the persistent connection
+// warning (as test :3088 records), and nothing marks its healthy siblings.
+function markFigmaFileInaccessibleAfterConnect(projectId, trackedFile, verifiedPreflights = []) {
+  ensureProjectFigmaSession(projectId);
+  const cleared = clearProjectFigmaConnectionUnavailable(projectId, verifiedPreflights);
+  const marked = mutateProject(projectId, (project) => {
+    const session = project.figmaSession;
+    if (!session || !Array.isArray(session.trackedFiles)) return null;
+    const target = session.trackedFiles.find(entry => entry && entry.key === trackedFile.key);
+    if (!target) return null;
+    let changed = false;
+    const fields = {
+      statusReason: FIGMA_CONNECTION_STATUS_REASON,
+      failureCategory: 'connection',
+      warning: FIGMA_CONNECTION_WARNING,
+      ...(target.scopeMode === FIGMA_SCOPE_CURRENT_PAGE ? { lockStatus: 'unresolved', lockedPageId: null, lockedPageName: null } : {}),
+    };
+    for (const [field, value] of Object.entries(fields)) {
+      if (target[field] !== value) {
+        target[field] = value;
+        changed = true;
+      }
+    }
+    const warnings = rebuildFigmaSessionWarnings(session);
+    if (JSON.stringify(session.warnings || []) !== JSON.stringify(warnings)) {
+      session.warnings = warnings;
+      changed = true;
+    }
+    return changed ? { changed: true, figmaSession: session } : null;
+  }, { persistIfChanged: true, trustResultChanged: true });
+  return !!(cleared || marked);
+}
+
 // PR-7 fix round 6 (Neon B1c, Fable F1): a session rebuilt for a new watch
 // session (Start Watching, a restart's watch start) keeps the note of a
 // tracked file that still shows it.  Only a read or a successful version
@@ -3490,7 +3525,7 @@ function startFigmaConnectPreflights() {
               clearProjectFigmaConnectionUnavailable(projectId, preflight.verifiedPreflights)) {
             sendToRenderer('project:updated', { projectId });
           }
-          holdForRateLimit(projectId, getFigmaRateLimitRetryAt(projectId, latest));
+          holdForRateLimit(projectId, Math.max(getFigmaRateLimitRetryAt(projectId, latest), Number.isSafeInteger(preflight.retryAt) ? preflight.retryAt : 0));
           return;
         }
         // PR-7 fix rounds 5 and 5b: a refused version check is not a broken
@@ -3498,6 +3533,17 @@ function startFigmaConnectPreflights() {
         // note; the token is not judged and the project keeps polling.
         if (preflight.error === 'figma_file_unavailable' && preflight.failedFile) {
           if (markFigmaFileUnavailableAfterConnect(projectId, preflight.failedFile, scopeModeOf(latest), preflight.verifiedPreflights || [])) {
+            sendToRenderer('project:updated', { projectId });
+          }
+          startFigmaPollingAfterLinkCheck(projectId);
+          return;
+        }
+        // PR-7 round 10 (Bryant): an open file that is no longer accessible
+        // shows the persistent connection warning; the files checked before
+        // it keep their results and the project keeps polling its healthy
+        // files.
+        if (preflight.error === 'figma_file_unavailable' && preflight.inaccessibleFile) {
+          if (markFigmaFileInaccessibleAfterConnect(projectId, preflight.inaccessibleFile, preflight.verifiedPreflights || [])) {
             sendToRenderer('project:updated', { projectId });
           }
           startFigmaPollingAfterLinkCheck(projectId);
@@ -3806,7 +3852,7 @@ function createFigmaReadDecider({
   }
   // What to do for a tracked file whose resolved candidate has this token.
   // Returns null (read) or { reason, scopeEntry } (skip or defer).
-  const decideResolved = (tracked, row, resolvedToken, mode = 'open', resolvedKey = null) => {
+  const decideResolved = (tracked, row, resolvedToken, mode = 'open', resolvedKey = null, { firstReadCandidate = true } = {}) => {
     // Changed only when a token from the same source says so; with no token
     // there is no evidence of a change.
     const changed = !!(row && normalizeFigmaChangeTokenForState(resolvedToken) &&
@@ -3827,7 +3873,10 @@ function createFigmaReadDecider({
       // file still waits for its first read (plan PR-5.2).
       const readRow = row && Number.isSafeInteger(row.lastReadEndedAt) ? row : null;
       // With the plan or seat unknown, the first scan of a file still runs.
-      if (!lowSeat && mode === 'unknown' && trigger === 'initial' && !readRow && firstReadAllowed(resolvedKey)) return null;
+      // PR-7 round 10 (Sol S10-2): only for the tracked file's actual
+      // candidate; an unresolved alternate gets no first read from missing
+      // history alone.
+      if (!lowSeat && mode === 'unknown' && trigger === 'initial' && !readRow && firstReadCandidate && firstReadAllowed(resolvedKey)) return null;
       const fewReads = lowSeat
         ? '; your Figma seat allows only a few full reads'
         : (mode === 'capped' ? "; this file's Figma plan allows only a few full reads a month" : '');
@@ -3920,7 +3969,7 @@ function createFigmaReadDecider({
       // background because its primary may be.  It is left out, as an
       // alternate is whenever it is not read.
       if (automatic && fileKey !== resolvedKey) {
-        const ownDecision = decideResolved(tracked, row, changeToken, tier1Mode(fileKey), fileKey);
+        const ownDecision = decideResolved(tracked, row, changeToken, tier1Mode(fileKey), fileKey, { firstReadCandidate: false });
         if (ownDecision) return { omit: true, reason: ownDecision.reason };
       }
       return null;
@@ -4344,6 +4393,7 @@ async function preflightTrackedFigmaLocator(locator, scopeMode, { signal = null,
 
   let finalError = 'figma_verification_failed';
   let fileUnavailableReason = null;
+  let fileInaccessibleReason = null;
   const deadlineAt = Date.now() + FIGMA_LINK_PREFLIGHT_DEADLINE_MS;
   // A token known to lack /meta goes straight to the depth=1 source.
   const noMeta = getFigmaRequestState().noMetaAt !== null;
@@ -4446,14 +4496,18 @@ async function preflightTrackedFigmaLocator(locator, scopeMode, { signal = null,
     }
 
     const error = figmaLinkPreflightErrorForReason(validation && validation.reason);
-    // Fix round 5: a connect check that could not fall back to depth=1 saw
-    // this file's own /meta refused; that is the file's status, not the
-    // connection's.  Round 9 (Bryant, Sol S9-4): so is an open file whose
-    // /meta and depth=1 both say it is gone or not shared: a deleted or
-    // unshared link never stops its healthy siblings' polling.  A rejected
-    // token still is the connection's.  Other checks keep their existing
-    // handling.
-    if (error === 'figma_file_unavailable' && connectCheck && !fileUnavailableReason) fileUnavailableReason = validation.reason;
+    // Fix round 5: a connect check that could not fall back to depth=1 (or,
+    // round 9, whose depth=1 was not sent) saw this file's own /meta
+    // refused; that is the file's version note, not the connection's.
+    // Round 10 (Bryant): an open file whose /meta and depth=1 both say it is
+    // gone or not shared is no longer accessible: that file shows the
+    // persistent connection warning, and the project's healthy files keep
+    // polling (edge case 2).  A rejected token still is the connection's.
+    // Other checks keep their existing handling.
+    if (error === 'figma_file_unavailable' && !fileUnavailableReason) {
+      if (noDepthFallback || (validation && validation.depthNotSent === true)) fileUnavailableReason = validation.reason;
+      else if (connectCheck && !fileInaccessibleReason) fileInaccessibleReason = validation.reason;
+    }
     if (
       error === 'figma_not_connected' ||
       error === 'figma_invalid_token' ||
@@ -4471,6 +4525,9 @@ async function preflightTrackedFigmaLocator(locator, scopeMode, { signal = null,
     error: finalError,
     // PR-7 fix round 5: which access failure made the file unavailable.
     ...(finalError === 'figma_file_unavailable' && fileUnavailableReason ? { fileUnavailableReason } : {}),
+    // Round 10: an open file no longer accessible (only when no candidate
+    // got the version note instead).
+    ...(finalError === 'figma_file_unavailable' && !fileUnavailableReason && fileInaccessibleReason ? { fileInaccessibleReason } : {}),
   };
 }
 
@@ -4495,6 +4552,15 @@ async function preflightProjectFigmaConnection(project, { signal = null, connect
         ...(preflight.fileUnavailableReason ? {
           failedFile: trackedFile,
           fileUnavailableReason: preflight.fileUnavailableReason,
+        } : {}),
+        ...(preflight.fileInaccessibleReason ? {
+          inaccessibleFile: trackedFile,
+          fileInaccessibleReason: preflight.fileInaccessibleReason,
+        } : {}),
+        // PR-7 round 10 (Astra r10 F5): a wait is the wait of the candidate
+        // actually checked (an alternate's included), never a default.
+        ...(preflight.error === 'figma_rate_limited' ? {
+          retryAt: Math.max(0, ...figmaTrackedFileKeyDetails(trackedFile).map(candidate => getFigmaPlanCooldownUntil(candidate.key))),
         } : {}),
       };
     }
@@ -16726,7 +16792,6 @@ async function readFigmaScanOutcome({
       !!policy.keyer && !!policy.identity &&
       (!hasFigmaIdentityReadFile(fileKey, policy) || !hasFigmaProjectFirstScan(projectId, fileKey, policy))
     );
-    const restrictedProject = scanTrackedFiles.some(entry => entry && getFigmaTier1Mode(entry.key, startPolicy) !== 'open');
     // PR-7 fix round 6 (Neon B1a): a file that shows the refused-version-
     // check note gets no automatic tier 1 request on a timer or initial
     // poll: no depth=1 fallback and no first read, even before the
@@ -16745,11 +16810,21 @@ async function readFigmaScanOutcome({
     // candidate key: an alternate has its own mode and consent, never its
     // primary's.  Round 9: this plan takes no token; every request is
     // decided again when it is sent (the dispatch gate below).
+    // PR-7 round 10 (Sol S10-2): first-scan consent belongs to a tracked
+    // file's actual candidate, the key its earlier read resolved to or else
+    // its primary key.  An unresolved alternate never gets it from missing
+    // history alone.
+    const isFirstScanCandidate = (entry) => {
+      const primaryKey = typeof entry.primaryKey === 'string' ? entry.primaryKey : entry.key;
+      const row = primaryKey ? readFigmaScanStateRow(projectId, primaryKey, getFigmaScopeKey(entry)) : null;
+      return entry.key === ((row && typeof row.resolvedKey === 'string' && row.resolvedKey) || primaryKey);
+    };
     const tier1Admissions = new Map();
     const firstScanKeys = [];
     for (const entry of automaticTrigger ? scanTrackedFiles : []) {
       if (!entry || tier1Admissions.has(entry.key)) continue;
-      const firstScanConsent = trigger === 'initial' && !hasFigmaCompletedReadRow(projectId, entry) && mayFirstRead(entry.key, startPolicy);
+      const firstScanConsent = trigger === 'initial' && isFirstScanCandidate(entry) &&
+        !hasFigmaCompletedReadRow(projectId, entry) && mayFirstRead(entry.key, startPolicy);
       if (firstScanConsent) firstScanKeys.push(entry.key);
       tier1Admissions.set(entry.key, decideFigmaTier1Admission({
         fileKey: entry.key,
@@ -16779,15 +16854,28 @@ async function readFigmaScanOutcome({
     const isGenuineFirstScanRead = (fileKey) => {
       if (trigger !== 'initial') return false;
       const entry = scanTrackedFiles.find(item => item && item.key === fileKey);
-      return !!entry && !hasFigmaCompletedReadRow(projectId, entry) && mayFirstRead(fileKey);
+      return !!entry && isFirstScanCandidate(entry) && !hasFigmaCompletedReadRow(projectId, entry) && mayFirstRead(fileKey);
     };
     // Tokens an initial poll's background read reserved (no scheduler entry
-    // holds them); given back when the scan ends, as a timer's are.
+    // holds them); given back, to the identity that held them, when the scan
+    // ends, as a timer's are.
     const readHolds = [];
-    const initialFirstRead = trigger === 'initial' &&
-      [...tier1Admissions.values()].some(admission => admission.reason === 'first-scan');
-    const backgroundTier1Blocked = restrictedProject &&
-      (trigger === 'timer' || (trigger === 'initial' && !initialFirstRead));
+    // PR-7 round 10: the candidates this poll reads as a genuine first scan
+    // (decided with each read), and the dispatch decision of every request
+    // of an automatic read (createFigmaReadDispatchGate).
+    const firstScanReads = new Set();
+    const readDispatchGate = automaticTrigger
+      ? createFigmaReadDispatchGate({
+        holdProjectId: trigger === 'timer' ? projectId : null,
+        holds: trigger === 'timer' ? null : readHolds,
+        isFirstScanRead: (fileKey) => firstScanReads.has(fileKey),
+      })
+      : null;
+    // PR-7 round 10 (Astra r10 F4): with no /meta, each candidate's depth=1
+    // version source follows its own admission; the poll is skipped only
+    // when no candidate is admitted, never because one sibling is not open.
+    const backgroundTier1Blocked = automaticTrigger && tier1Admissions.size > 0 &&
+      [...tier1Admissions.values()].every(admission => !admission.tier1);
     if (
       noMeta && (
         backgroundTier1Blocked ||
@@ -16823,13 +16911,15 @@ async function readFigmaScanOutcome({
         // observer (PR-7 fix round 1, M2).  Here Crate decides whether a
         // read may be sent now.
         let decision = readDecider.decide(request);
+        const firstScan = isGenuineFirstScanRead(request.fileKey);
         if (!decision) {
           decision = gateFigmaReadForRateLimits({
             projectId, trigger, request, readDecider,
-            firstScan: isGenuineFirstScanRead(request.fileKey),
+            firstScan,
             holds: readHolds,
           });
         }
+        if (!decision && firstScan) firstScanReads.add(request.fileKey);
         // PR-7 fix round 7: a refused file whose version check answered this
         // time is no longer refused; the entry it reports says so (a read's
         // entry ends the refusal as well).
@@ -16848,15 +16938,30 @@ async function readFigmaScanOutcome({
         }
         return decision;
       },
+      // PR-7 round 10: a background read whose next request the budget
+      // cannot afford when it is to be sent waits for the budget, as a read
+      // the budget cannot afford at the start does.
+      deferFileRead: (request) => {
+        const plan = getFigmaFilePlan(request.fileKey);
+        const reserve = FIGMA_RATE_LIMITS.backgroundReserve;
+        const until = Math.max(
+          figmaRequestScheduler.nextRefillAt(1, 1 + reserve[1], plan),
+          figmaRequestScheduler.nextRefillAt(2, 1 + reserve[2], plan)
+        );
+        const deferred = readDecider.deferForBudget(request, until);
+        if (trigger === 'timer') noteFigmaPollWait(projectId, until);
+        return deferred;
+      },
       noMeta,
       noDepthFallback: backgroundTier1Blocked,
       noDepthFallbackKeys: tier1DeniedScanKeys,
       ...(dispatchGate ? { dispatchGate } : {}),
+      ...(readDispatchGate ? { readDispatchGate } : {}),
       token,
       signal: readOwner.signal,
       readFile: createFigmaLaneReadFile(readOwner),
     }).finally(() => {
-      for (const hold of readHolds.splice(0)) figmaRequestScheduler.charge(hold.tier, -hold.count, hold.plan);
+      figmaRequestScheduler.release(readHolds);
     });
     if (!isActiveWatchingProject(projectId, activationToken)) {
       return { result: { skipped: true, reason: 'watch-session-superseded' } };
@@ -17954,6 +18059,41 @@ function createFigmaBackgroundDispatchGate({ trigger, refusedKeys = [], firstSca
   };
 }
 
+// PR-7 round 10 (Bryant; Astra r10 F1, F2; Sol S10-1): the decision made when
+// each request of an automatic poll's document read is sent: the document or
+// page request, a Current Page node and page lookup, component lookups, the
+// image-fill map, every render batch, and a stream retry (each attempt is
+// its own send).  The parser calls it synchronously inside the fetch call,
+// as for discovery (figmaDispatchFetch).
+// - Every request: Figma's wait now, for the plan of the file asked for.
+// - A project's genuine first scan of the file (`isFirstScanRead`) then
+//   sends, as a user read does (round 5); the observer charges it.
+// - Any other automatic read is background work: each tier 1 or tier 2
+//   request takes one token that leaves the user reserve, from the poll's
+//   own reservation first (its scheduler entry, or `holds` for an initial
+//   poll), in the same synchronous step as the check.  The take is the
+//   send's only charge.  A refused send is not made and costs nothing; the
+//   read waits for the budget (deferFileRead in readFigmaScanOutcome).
+function createFigmaReadDispatchGate({ holdProjectId = null, holds = null, isFirstScanRead = () => false } = {}) {
+  return ({ tier, fileKey = null } = {}) => {
+    const now = Date.now();
+    const policy = getFigmaRateLimitPolicy(now);
+    const until = getFigmaPlanCooldownUntil(fileKey, policy, now);
+    if (until) return { allow: false, reason: 'wait', until };
+    if (tier !== 1 && tier !== 2) return { allow: true };
+    if (isFirstScanRead(fileKey)) return { allow: true };
+    const plan = getFigmaFilePlan(fileKey, policy);
+    if (!figmaRequestScheduler.takeForDispatch(tier, plan, {
+      headroom: FIGMA_RATE_LIMITS.backgroundReserve[tier] || 0,
+      projectId: holdProjectId,
+      holds,
+    })) {
+      return { allow: false, reason: 'reserve' };
+    }
+    return { allow: true, charged: true };
+  };
+}
+
 function getFigmaTier1Mode(fileKey, policy = getFigmaRateLimitPolicy()) {
   const plan = getFigmaFilePlan(fileKey, policy);
   const seat = getFigmaFileSeat(fileKey, policy);
@@ -18196,11 +18336,10 @@ function gateFigmaReadForRateLimits({ projectId, trigger, request, readDecider, 
   const plan = getFigmaFilePlan(fileKey, policy);
   const reserve = FIGMA_RATE_LIMITS.backgroundReserve;
   // A timer's reservation is held by its scheduler entry; an initial poll
-  // has none, so its own list holds it until the scan ends.
+  // has none, so its own list holds it until the scan ends.  Round 10
+  // (Astra r10 F3): a hold is given back to the identity it was taken for.
   const holder = trigger === 'timer' ? projectId : null;
-  if (figmaRequestScheduler.reserve(holder, [1, 2], plan, { headroom: reserve })) {
-    if (holder === null && Array.isArray(holds)) holds.push({ tier: 1, count: 1, plan }, { tier: 2, count: 1, plan });
-  } else {
+  if (!figmaRequestScheduler.reserve(holder, [1, 2], plan, { headroom: reserve, holds: holder === null ? holds : null })) {
     const until = Math.max(
       figmaRequestScheduler.nextRefillAt(1, 1 + reserve[1], plan),
       figmaRequestScheduler.nextRefillAt(2, 1 + reserve[2], plan)
@@ -18275,15 +18414,24 @@ function createFigmaRequestScheduler({
   let armedChunk = false;
   let stopped = false;
 
-  const bucketKey = (tier, plan) => `${getIdentity() || 'none'}|${tier}|${plan || 'unknown'}`;
-  const bucket = (tier, plan = null) => {
+  // PR-7 round 10 (Astra r10 F3): a bucket belongs to one identity; a hold
+  // remembers the identity it was taken for, so it is spent from, or given
+  // back to, that identity's bucket even if another identity is current by
+  // then.
+  const currentIdentity = () => getIdentity() || 'none';
+  const bucketKey = (tier, plan, identity = currentIdentity()) => `${identity}|${tier}|${plan || 'unknown'}`;
+  // PR-7 round 10 (Sol S10-3): `tokens` is the balance and refills up to
+  // one minute's worth; `held` is what running polls reserved and have not
+  // spent or given back.  A hold is not part of the balance, so a refill
+  // never absorbs it: what is available is the balance minus the holds.
+  const bucket = (tier, plan = null, identity = currentIdentity()) => {
     const perMinute = getFigmaRatesPerMinute(getSeat(plan), plan)[tier];
     const ratePerMs = perMinute / 60_000;
     const at = now();
-    const key = bucketKey(tier, plan);
+    const key = bucketKey(tier, plan, identity);
     let state = buckets.get(key);
     if (!state) {
-      state = { tokens: perMinute, updatedAt: at };
+      state = { tokens: perMinute, held: 0, updatedAt: at };
       buckets.set(key, state);
     }
     const elapsed = Math.max(0, at - state.updatedAt);
@@ -18291,52 +18439,79 @@ function createFigmaRequestScheduler({
     state.updatedAt = at;
     return { state, perMinute, ratePerMs };
   };
-  const available = (tier, plan = null) => bucket(tier, plan).state.tokens;
+  const spendable = (state) => state.tokens - state.held;
+  const available = (tier, plan = null) => spendable(bucket(tier, plan).state);
   const capacity = (tier, plan = null) => bucket(tier, plan).perMinute;
   // What was spent is charged, even into debt: debt delays timer polls only.
   const charge = (tier, count = 1, plan = null) => {
     bucket(tier, plan).state.tokens -= count;
   };
+  const normalizeCosts = (costs) => (Array.isArray(costs) ? costs : [costs]).map(cost => (
+    typeof cost === 'number' ? { tier: cost, count: 1 } : cost
+  ));
   // Takes tokens now if all are there (beyond `headroom` per tier, the
-  // tokens timer work leaves for user reads).  For a project's poll the
-  // tokens are a reservation, refunded when the poll ends: the requests it
-  // really makes are charged by the request observer (B2).
-  const reserve = (projectId, costs, plan = null, { headroom = {} } = {}) => {
-    const list = (Array.isArray(costs) ? costs : [costs]).map(cost => (
-      typeof cost === 'number' ? { tier: cost, count: 1 } : cost
-    ));
+  // tokens timer work leaves for user reads).  For a project's poll (or a
+  // caller's own `holds` list) the tokens are a reservation, held apart from
+  // the balance and given back when the poll ends: the requests it really
+  // makes are charged when they are sent or by the request observer (B2).
+  // Without a holder the tokens are spent.
+  const reserve = (projectId, costs, plan = null, { headroom = {}, holds = null } = {}) => {
+    const list = normalizeCosts(costs);
     if (list.some(cost => available(cost.tier, plan) < cost.count + (headroom[cost.tier] || 0))) return false;
-    for (const cost of list) charge(cost.tier, cost.count, plan);
     const entry = projectId !== null && projectId !== undefined ? entries.get(projectId) : null;
-    if (entry) for (const cost of list) entry.reserved.push({ tier: cost.tier, count: cost.count, plan });
+    const holder = entry ? entry.reserved : (Array.isArray(holds) ? holds : null);
+    const identity = currentIdentity();
+    for (const cost of list) {
+      const { state } = bucket(cost.tier, plan, identity);
+      if (holder) {
+        state.held += cost.count;
+        holder.push({ tier: cost.tier, count: cost.count, plan, identity });
+      } else {
+        state.tokens -= cost.count;
+      }
+    }
     return true;
   };
   const tryTake = (tiers, plan = null) => reserve(null, tiers, plan);
+  // Gives back every hold in `list` to the bucket of the identity it was
+  // taken for.
+  const release = (list) => {
+    if (!Array.isArray(list)) return;
+    for (const hold of list.splice(0)) {
+      const { state } = bucket(hold.tier, hold.plan, hold.identity || currentIdentity());
+      state.held = Math.max(0, state.held - hold.count);
+    }
+  };
+  // Spends one held token: it leaves the holds and is taken from the
+  // balance of the identity that held it, so the send costs exactly one
+  // token at dispatch, whatever refilled meanwhile (Sol S10-3).
+  const spendHold = (list, tier, plan) => {
+    const index = list.findIndex(cost => cost.tier === tier && (cost.plan || null) === (plan || null) && cost.count > 0);
+    if (index < 0) return false;
+    const hold = list[index];
+    if (hold.count > 1) list[index] = { ...hold, count: hold.count - 1 };
+    else list.splice(index, 1);
+    const { state } = bucket(tier, plan, hold.identity || currentIdentity());
+    state.held = Math.max(0, state.held - 1);
+    state.tokens -= 1;
+    return true;
+  };
   // PR-7 round 9: one token for one send, checked and taken in this same
   // synchronous step (no await between them), beyond `headroom`.  A running
-  // poll's own reservation of a token of this tier and plan is used first
-  // (it then is not refunded), so a poll can spend the token it reserved and
-  // the send is still charged once.
-  const takeForDispatch = (tier, plan = null, { headroom = 0, projectId = null } = {}) => {
+  // poll's own reservation of a token of this tier and plan (or one in the
+  // caller's `holds` list) is spent first, so a poll can spend the token it
+  // reserved and the send is still charged once.
+  const takeForDispatch = (tier, plan = null, { headroom = 0, projectId = null, holds = null } = {}) => {
     const entry = projectId !== null && projectId !== undefined ? entries.get(projectId) : null;
-    if (entry && entry.running) {
-      const index = entry.reserved.findIndex(cost => cost.tier === tier && (cost.plan || null) === (plan || null) && cost.count > 0);
-      if (index >= 0) {
-        const hold = entry.reserved[index];
-        if (hold.count > 1) entry.reserved[index] = { ...hold, count: hold.count - 1 };
-        else entry.reserved.splice(index, 1);
-        return true;
-      }
-    }
+    if (entry && entry.running && spendHold(entry.reserved, tier, plan)) return true;
+    if (Array.isArray(holds) && spendHold(holds, tier, plan)) return true;
     return reserve(null, [{ tier, count: 1 }], plan, { headroom: { [tier]: headroom } });
   };
-  const refund = (entry) => {
-    for (const cost of entry.reserved.splice(0)) charge(cost.tier, -cost.count, cost.plan);
-  };
+  const refund = (entry) => release(entry.reserved);
   // When `count` tokens of `tier` will be there.
   const nextRefillAt = (tier, count = 1, plan = null) => {
     const { state, ratePerMs } = bucket(tier, plan);
-    const missing = Math.max(0, count - state.tokens);
+    const missing = Math.max(0, count - spendable(state));
     return now() + (ratePerMs > 0 ? Math.ceil(missing / ratePerMs) : FIGMA_SCHEDULER_MAX_INTERVAL_MS);
   };
 
@@ -18502,6 +18677,7 @@ function createFigmaRequestScheduler({
     capacity,
     charge,
     reserve,
+    release,
     tryTake,
     takeForDispatch,
     nextRefillAt,

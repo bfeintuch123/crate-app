@@ -169,7 +169,10 @@ function figmaDispatchFetch(fetchImpl, dispatch) {
         aborted.name = 'AbortError';
         throw aborted;
       }
-      const info = classifyFigmaApiRequest(rawUrl);
+      // PR-7 round 10 (Sol S10-1): every Figma API request is decided,
+      // including those the tier table does not count (team discovery):
+      // they are stopped by a wait for the identity like any other.
+      const info = classifyFigmaApiRequest(rawUrl) || (isFigmaApiUrl(rawUrl) ? { tier: null, fileKey: null } : null);
       let decision = null;
       if (info) {
         try {
@@ -189,6 +192,36 @@ function figmaDispatchFetch(fetchImpl, dispatch) {
     }
     return fetchImpl(rawUrl, init, observation);
   };
+}
+
+function isFigmaApiUrl(rawUrl) {
+  try {
+    return new URL(String(rawUrl)).hostname === 'api.figma.com';
+  } catch (_) {
+    return false;
+  }
+}
+
+// PR-7 round 10: one document read's dispatch decisions.  `gate` is main's
+// read gate; a request it refused for any reason except a live wait (the
+// budget it may spend) marks the read deferred: it then waits for the
+// budget instead of showing a failure.  A wait reads as a rate limit.
+function createFigmaReadDispatch(gate) {
+  if (typeof gate !== 'function') return null;
+  const tracker = { deferred: false, gate: null };
+  tracker.gate = (request) => {
+    const decision = gate(request);
+    if (decision && decision.allow === false && decision.reason !== 'wait') tracker.deferred = true;
+    return decision;
+  };
+  return tracker;
+}
+
+function markFigmaReadDispatchDeferred(result, tracker) {
+  if (tracker && tracker.deferred && result && result.scope && typeof result.scope === 'object') {
+    result.scope.dispatchDeferred = true;
+  }
+  return result;
 }
 
 // The error a request refused at dispatch fails with.  A live wait reads as
@@ -1864,8 +1897,12 @@ class FigmaParser extends BaseParser {
     if (!fetch) return { valid: false, error: 'node-fetch not installed' };
 
     try {
-      const userData = await this._fetchAPI('/me', token, apiBudget,
-        options && options.signal ? { signal: options.signal } : {});
+      const userData = await this._fetchAPI('/me', token, apiBudget, {
+        ...(options && options.signal ? { signal: options.signal } : {}),
+        // PR-7 round 10 (Astra r10 F1): an automatic poll's diagnostic /me
+        // is decided when it is sent, as its other requests are.
+        ...(options && typeof options.dispatchGate === 'function' ? { dispatchGate: options.dispatchGate } : {}),
+      });
       return {
         valid: true,
         user: {
@@ -2010,7 +2047,9 @@ class FigmaParser extends BaseParser {
           // admitted any more) ends the check exactly as a check that could
           // not fall back at all.
           if (isFigmaTier1Deferral(depthError)) {
-            if (metaUnavailable) return { valid: false, reason: metaRefused ? 'access-denied' : 'file-not-found' };
+            // Round 10: the depth=1 was not sent, so only /meta refused the
+            // file (its version note, never "no longer accessible").
+            if (metaUnavailable) return { valid: false, reason: metaRefused ? 'access-denied' : 'file-not-found', depthNotSent: true };
             return { valid: true, unverified: true, scope: entireFileLinkScope(), changeToken: null, metaUnavailable: true };
           }
           // 403 on both version requests: ask /me once whether the token
@@ -2415,6 +2454,9 @@ class FigmaParser extends BaseParser {
     const fileKeys = Array.from(new Set((options.fileKeys || []).filter(key => typeof key === 'string' && key.trim())));
     const recentFiles = [];
     const requestOptions = options.signal ? { signal: options.signal } : {};
+    // PR-7 round 10 (Sol S10-1): team discovery is decided when each request
+    // is sent too.
+    if (typeof options.dispatchGate === 'function') requestOptions.dispatchGate = options.dispatchGate;
     const apiBudget = options.apiBudget || createByteBudget(
       FIGMA_NETWORK_LIMITS.apiOperationBytes,
       FIGMA_NETWORK_LIMITS.apiOperationTimeoutMs
@@ -2833,7 +2875,11 @@ class FigmaParser extends BaseParser {
     // Subclasses that supply documents through _fetchAPI (the parser test
     // seam) have them serialized and read through the same reader.
     if (this._fetchAPI !== FigmaParser.prototype._fetchAPI) {
-      const data = await this._fetchAPI(endpoint, token, apiBudget);
+      // PR-7 round 10: an automatic read's document request is decided when
+      // it is sent (the seam's call is otherwise unchanged).
+      const data = options && typeof options.dispatchGate === 'function'
+        ? await this._fetchAPI(endpoint, token, apiBudget, { dispatchGate: options.dispatchGate })
+        : await this._fetchAPI(endpoint, token, apiBudget);
       const reader = startFigmaReader(scopeEntry, { signal });
       try {
         await reader.write(Buffer.from(JSON.stringify(data), 'utf8'));
@@ -2866,6 +2912,9 @@ class FigmaParser extends BaseParser {
     // limits (first byte, stall, the decoded fuse) and the reader's own
     // waits bound it.  A caller may still pass an explicit deadline.
     const deadlineAt = options && Number.isSafeInteger(options.deadlineAt) ? options.deadlineAt : null;
+    // PR-7 round 10 (Astra r10 F1, Sol S10-1): an automatic read's every
+    // send, the retry included, is decided when it is sent.
+    const dispatchGate = options && typeof options.dispatchGate === 'function' ? options.dispatchGate : null;
     let lastError = null;
     for (let attempt = 0; attempt < 2; attempt++) {
       if (attempt > 0) {
@@ -2881,9 +2930,10 @@ class FigmaParser extends BaseParser {
       // No request is sent once the scan's time is up.
       if (deadlineAt != null && Date.now() >= deadlineAt) break;
       const reader = startFigmaReader(scopeEntry, { deadlineAt, signal });
+      const dispatch = createFigmaDispatch(dispatchGate);
       try {
         const { response, errorBody } = await fetchStreamWithLimits({
-          fetchImpl: observedFigmaFetch,
+          fetchImpl: figmaDispatchFetch(observedFigmaFetch, dispatch),
           url: `${FIGMA_API_BASE}${endpoint}`,
           headers: { 'X-Figma-Token': token },
           signal: signal || undefined,
@@ -2904,6 +2954,7 @@ class FigmaParser extends BaseParser {
         return await reader.end();
       } catch (error) {
         reader.abort();
+        if (dispatch && dispatch.denial) throw figmaDispatchDenialError(endpoint, dispatch.denial, apiBudget);
         if (error && error._crateFigmaParserSafe) throw error;
         if (error && error._crateFigmaReaderSafe) {
           throw safeFigmaParserError(figmaApiFailureMessage(endpoint), {
@@ -2961,31 +3012,42 @@ class FigmaParser extends BaseParser {
       });
     }
 
+    // PR-7 round 10: an automatic poll's read decides each request when it
+    // sends it (main's read gate); a user read has none.
+    const readDispatch = createFigmaReadDispatch(options && options.dispatchGate);
     try {
       // Stream the file through the reader; only its summary comes back.
       // Current Page reads only its page (PR-3b-3), with component lookups.
       const signal = options && options.signal ? options.signal : null;
       const onProgress = options && typeof options.onProgress === 'function' ? options.onProgress : null;
-      const documentSummary = await this._readScopedDocumentSummary(fileKey, token, scopeEntry, apiBudget, { signal, onProgress });
-      const result = await this._extractAssetsFromSummary(fileKey, documentSummary, apiBudget, token, signal);
+      const documentSummary = await this._readScopedDocumentSummary(fileKey, token, scopeEntry, apiBudget, {
+        signal,
+        onProgress,
+        ...(readDispatch ? { dispatchGate: readDispatch.gate } : {}),
+      });
+      const result = await this._extractAssetsFromSummary(fileKey, documentSummary, apiBudget, token, signal,
+        readDispatch ? readDispatch.gate : null);
       // The summary goes back to the caller (main keeps it for reuse); it is
       // never part of a scan result.
       if (result.scope && result.scope.fileFetchStatus === 'success' && !documentSummary.lookupFailure) {
         Object.defineProperty(result, 'documentSummary', { value: documentSummary, enumerable: true, configurable: true, writable: true });
       }
-      return result;
+      return markFigmaReadDispatchDeferred(result, readDispatch);
     } catch (e) {
       console.error('[crate][figma] extractAssetsFromFileKey error:', redactFigmaParserText(e.message));
-      return this._figmaFileReadFailureResult(scopeEntry, e);
+      return markFigmaReadDispatchDeferred(this._figmaFileReadFailureResult(scopeEntry, e), readDispatch);
     }
   }
 
   // The step after a document read: the image map (or the render fallback)
   // for the refs in a document summary.  Also run alone on a kept summary
   // when a package scan reuses a completed read (D3).
-  async _extractAssetsFromSummary(fileKey, documentSummary, apiBudget, token, signal = null) {
+  async _extractAssetsFromSummary(fileKey, documentSummary, apiBudget, token, signal = null, dispatchGate = null) {
     const followUpBudget = createFigmaFollowUpBudget(apiBudget);
     const requestOptions = signal ? { signal } : {};
+    // PR-7 round 10 (Astra r10 F1, F2; Sol S10-1): an automatic read's image
+    // map and render batches are decided when each is sent.
+    if (typeof dispatchGate === 'function') requestOptions.dispatchGate = dispatchGate;
 
     const assets = [];
     const errors = [];
@@ -3317,18 +3379,21 @@ class FigmaParser extends BaseParser {
 
   // D3: the image map and render step on a summary kept from a completed
   // read of the same version.  Any failure leaves the file INCOMPLETE.
-  async _extractAssetsFromKeptSummary(fileKey, scopeEntry, summary, token, signal = null, apiBudget = null) {
+  async _extractAssetsFromKeptSummary(fileKey, scopeEntry, summary, token, signal = null, apiBudget = null, dispatchGate = null) {
     const readBudget = createByteBudget(
       FIGMA_NETWORK_LIMITS.apiOperationBytes,
       FIGMA_NETWORK_LIMITS.apiOperationTimeoutMs
     );
+    const readDispatch = createFigmaReadDispatch(dispatchGate);
     let result;
     try {
-      result = await this._extractAssetsFromSummary(fileKey, structuredClone(summary), readBudget, token, signal);
+      result = await this._extractAssetsFromSummary(fileKey, structuredClone(summary), readBudget, token, signal,
+        readDispatch ? readDispatch.gate : null);
       delete result.documentSummary;
     } catch (error) {
       result = this._figmaFileReadFailureResult(scopeEntry, error);
     }
+    markFigmaReadDispatchDeferred(result, readDispatch);
     const rateLimit = figmaReadRateLimitFacts(readBudget);
     if (rateLimit) markFigmaScanRateLimited(apiBudget, rateLimit.retryAfterMs, rateLimit.rateLimitType);
     return result;
@@ -3341,8 +3406,11 @@ class FigmaParser extends BaseParser {
   // for (an abort, or a bounded wait that ran out) is a failed read: the
   // file stays INCOMPLETE.
   async _readTrackedFileForScan(fileKey, scopeEntry, apiBudget, token, options = {}, changeToken = null) {
+    // PR-7 round 10: an automatic poll's read is decided request by request
+    // when each is sent (main's read gate).
+    const dispatchGate = typeof options.readDispatchGate === 'function' ? options.readDispatchGate : null;
     if (typeof options.readFile !== 'function') {
-      return this.extractAssetsFromFileKey(fileKey, scopeEntry, apiBudget, { token, signal: options.signal || null });
+      return this.extractAssetsFromFileKey(fileKey, scopeEntry, apiBudget, { token, signal: options.signal || null, dispatchGate });
     }
     const endpoint = `/files/${fileKey}`;
     const run = async (signal, onProgress = null) => {
@@ -3350,7 +3418,7 @@ class FigmaParser extends BaseParser {
         FIGMA_NETWORK_LIMITS.apiOperationBytes,
         FIGMA_NETWORK_LIMITS.apiOperationTimeoutMs
       );
-      const extractResult = await this.extractAssetsFromFileKey(fileKey, scopeEntry, readBudget, { token, signal, onProgress });
+      const extractResult = await this.extractAssetsFromFileKey(fileKey, scopeEntry, readBudget, { token, signal, onProgress, dispatchGate });
       return { extractResult, rateLimit: figmaReadRateLimitFacts(readBudget) };
     };
     let outcome;
@@ -3489,7 +3557,10 @@ class FigmaParser extends BaseParser {
       trackedMetadataFailures.length > 0 &&
       trackedMetadataFailures.every(diagnostic => diagnostic.metadataFailureReason === 'access-denied')
     ) {
-      const tokenCheck = await this.verifyToken(apiBudget, { signal: options.signal || null });
+      const tokenCheck = await this.verifyToken(apiBudget, {
+        signal: options.signal || null,
+        dispatchGate: typeof options.dispatchGate === 'function' ? options.dispatchGate : null,
+      });
       if (!tokenCheck.valid && !isFigmaScanRateLimited(apiBudget) && tokenCheck.reason !== 'request-failed' &&
           tokenCheck.reason !== 'timeout' && tokenCheck.reason !== 'server-error') {
         metadataDiagnostics.push({ metadataStatus: 'failed', metadataFailureReason: 'invalid-token' });
@@ -3559,20 +3630,23 @@ class FigmaParser extends BaseParser {
         // Main owns the stored scan state.  It may answer with a stored scope
         // entry for a file that has not changed (or must wait), and then this
         // scan reads nothing more for that file.
+        const readRequest = {
+          fileKey: file.key,
+          primaryKey: scopeEntry && typeof scopeEntry.primaryKey === 'string' ? scopeEntry.primaryKey : null,
+          scopeEntry,
+          changeToken: normalizeFigmaChangeToken(file.changeToken),
+          allChangeTokens,
+          metaUnavailable: file.metaUnavailable === true,
+          metadataFailed: file.metadataFailed === true,
+          metadataRefused: file.metadataRefused === true
+        };
         const decision = typeof options.decideFileRead === 'function'
-          ? options.decideFileRead({
-            fileKey: file.key,
-            primaryKey: scopeEntry && typeof scopeEntry.primaryKey === 'string' ? scopeEntry.primaryKey : null,
-            scopeEntry,
-            changeToken: normalizeFigmaChangeToken(file.changeToken),
-            allChangeTokens,
-            metaUnavailable: file.metaUnavailable === true,
-            metadataFailed: file.metadataFailed === true,
-            metadataRefused: file.metadataRefused === true
-          })
+          ? options.decideFileRead(readRequest)
           : null;
         if (decision && decision.omit === true) continue;
-        if (decision && decision.scopeEntry && typeof decision.scopeEntry === 'object') {
+        // A stored result main answered with (a file that has not changed,
+        // or must wait).
+        const reportStoredDecision = (decision) => {
           const stored = decision.scopeEntry;
           // A stored result is reported, but its failure reasons are not
           // counted as fresh answers from Figma (a stored 429 must never
@@ -3599,6 +3673,9 @@ class FigmaParser extends BaseParser {
             changeToken: normalizeFigmaChangeToken(file.changeToken),
             readDecision: typeof decision.reason === 'string' ? decision.reason : 'skipped'
           });
+        };
+        if (decision && decision.scopeEntry && typeof decision.scopeEntry === 'object') {
+          reportStoredDecision(decision);
           continue;
         }
         const readStartedAt = Date.now();
@@ -3608,8 +3685,29 @@ class FigmaParser extends BaseParser {
           ? decision.reuseSummary
           : null;
         const extractResult = reuseSummary
-          ? await this._extractAssetsFromKeptSummary(file.key, scopeEntry, reuseSummary, token, options.signal || null, apiBudget)
+          ? await this._extractAssetsFromKeptSummary(file.key, scopeEntry, reuseSummary, token, options.signal || null, apiBudget,
+            typeof options.readDispatchGate === 'function' ? options.readDispatchGate : null)
           : await this._readTrackedFileForScan(file.key, scopeEntry, apiBudget, token, options, normalizeFigmaChangeToken(file.changeToken));
+        // PR-7 round 10: a background read whose next request the budget
+        // could not afford when it was to be sent (and that met no wait)
+        // waits for the budget, as main decides; what it read so far is not
+        // used.
+        const deferredRead = extractResult && extractResult.scope && extractResult.scope.dispatchDeferred === true &&
+          !(extractResult.scope.retryAfterMs || isFigmaScanRateLimited(apiBudget)) &&
+          typeof options.deferFileRead === 'function'
+          ? options.deferFileRead(readRequest)
+          : null;
+        if (extractResult && extractResult.scope) delete extractResult.scope.dispatchDeferred;
+        if (deferredRead) {
+          // The tracked file waits as a whole: no other candidate of it is
+          // read in this scan.
+          if (candidatePrimaryKey) resolvedPrimaryKeys.add(candidatePrimaryKey);
+          if (deferredRead.omit === true) continue;
+          if (deferredRead.scopeEntry && typeof deferredRead.scopeEntry === 'object') {
+            reportStoredDecision(deferredRead);
+            continue;
+          }
+        }
         const readDurationMs = Math.max(0, Date.now() - readStartedAt);
         if (extractResult.errors && extractResult.errors.length > 0) { result.errors.push(...redactFigmaParserIssues(extractResult.errors)); }
         if (extractResult.warnings && extractResult.warnings.length > 0) { result.warnings.push(...redactFigmaParserIssues(extractResult.warnings)); }

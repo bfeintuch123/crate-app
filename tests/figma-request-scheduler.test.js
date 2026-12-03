@@ -2769,8 +2769,11 @@ function schedulerCases() {
   });
 
   // Edge case 2 (approved): an open file whose link is deleted or no longer
-  // shared (/meta and depth=1 both refuse it) is that file's own note; the
-  // project keeps polling and its healthy sibling keeps its checks.
+  // shared (/meta and depth=1 both refuse it) is that file's own status; the
+  // project keeps polling and its healthy sibling keeps its checks.  Round 10
+  // (Bryant): that status is the persistent connection warning, on that file
+  // only (as tests/figma-link-per-project.test.js :3088 records).
+  const FIGMA_CONNECTION_WARNING_R10 = 'Figma is not connected. Reconnect in Settings. No Figma assets will be captured until the connection is restored.';
   for (const status of [404, 403]) {
     schedulerTest(`Round 9 (edge case 2, ${status}): a dead open link does not stop its healthy sibling's polling`, { timeout: 60000 }, async () => {
       const dead = `R9DEADLINK${status}`;
@@ -2797,10 +2800,16 @@ function schedulerCases() {
             `the open file's check fell back to depth=1: ${JSON.stringify(apiOnly(requests))}`);
           assert.ok(scheduler.has(projectId), 'the project keeps polling');
           const deadRow = storedRowFor(projectId, dead);
-          assert.equal(deadRow && deadRow.versionCheckRefused, true, `the dead file's own note: ${JSON.stringify(deadRow)}`);
-          assert.equal(deadRow.warning, REFUSED_VERSION_NOTE);
+          assert.equal(deadRow && deadRow.statusReason, 'figma-connection-invalid', `the dead file's own warning: ${JSON.stringify(deadRow)}`);
+          assert.equal(deadRow.failureCategory, 'connection');
+          assert.equal(deadRow.warning, FIGMA_CONNECTION_WARNING_R10);
+          assert.notEqual(deadRow.versionCheckRefused, true, 'not the version note');
+          const deadProject = storeInstance.data.projects.find(item => item.id === projectId);
+          assert.match(deadProject.figmaSession.warnings.join(' '), /Reconnect in Settings/, 'the warning shows for the project');
           const healthyRow = storedRowFor(projectId, key);
           assert.notEqual(healthyRow && healthyRow.versionCheckRefused, true, 'the healthy file is not refused');
+          assert.notEqual(healthyRow && healthyRow.statusReason, 'figma-connection-invalid', 'nor marked as disconnected');
+          assert.notEqual(healthyRow && healthyRow.failureCategory, 'connection');
           // The healthy file keeps its version checks.
           api.version = String(Number(api.version) + 1);
           requests.length = 0;
@@ -3471,6 +3480,350 @@ function schedulerCases() {
         resetPolicyState(scheduler);
       }
     });
+  });
+
+  // ---------- Round 10: every automatic request, accounting and the dead-link warning ----------
+  // Bryant (2026-12-03, Sentinel_edd23a52): all automatic Figma requests obey
+  // the live wait at dispatch, including Current Page lookups, image fills,
+  // renders and backup links; allowance, refill and first-scan reservation
+  // follow the actual account and file; Start Watching again cannot spend
+  // the manual reserve; an open file no longer accessible on reconnect shows
+  // the persistent warning without stopping healthy siblings.  The twelve
+  // hosted-confirmed reviewer cases (closed #394) and Astra's control, as
+  // permanent regressions.
+  function recordPeerWaitR10(planTier = 'pro') {
+    metadataTestHooks.handleFigmaApiRequest({
+      tier: 3, fileKey: 'R10PEER', status: 429, planTier, retryAfterMs: 30_000,
+    });
+  }
+
+  for (const kind of ['image-fill', 'render', 'current-page']) {
+    schedulerTest('Round 10 (Astra R10): timer honors a peer wait before the next ' + kind + ' request', { timeout: 30000 }, async () => {
+      let started = false;
+      await withRealParserProject('Astra R10 ' + kind, {
+        respond(endpoint, { key, api }) {
+          if (endpoint === '/v1/me') return apiResponse(200, { id: astraUserId });
+          const first = '/v1/files/' + key + (kind === 'current-page' ? '?ids=2%3A1' : '');
+          if (endpoint === first) {
+            started = true;
+            recordPeerWaitR10();
+            const doc = twoPageDocument(api.version);
+            if (kind === 'render') {
+              const node = doc.document.children[0].children[0];
+              delete node.fills;
+              node.exportSettings = [{ format: 'PNG' }];
+              doc.document.children.length = 1;
+            }
+            return apiResponse(200, doc);
+          }
+          return null;
+        },
+      }, async ({ projectId, activationToken, key, requests }) => {
+        metadataTestHooks.adoptFigmaIdentity(metadataTestHooks.getFigmaQuotaKeyer().identity(astraUserId));
+        if (kind === 'current-page') setLocatorR9(projectId, { key, requestedNodeId: '2:1' }, 'current-page');
+        learnPolicy({ seat: 'high', plans: { [key]: 'pro' } });
+        requests.length = 0;
+        await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'timer');
+        assert.ok(started, 'setup: timer sent the document or node request');
+        assert.ok(metadataTestHooks.getFigmaPlanCooldownUntil(key) > Date.now(), 'setup: peer wait applies');
+        const first = '/v1/files/' + key + (kind === 'current-page' ? '?ids=2%3A1' : '');
+        assert.deepEqual(requests.slice(requests.indexOf(first) + 1), [], 'no API sends after the peer wait');
+      });
+    });
+  }
+
+  schedulerTest('Round 10 (Astra R10): changed Current Page on Start Watching spends just one Tier 1 token', { timeout: 30000 }, async () => {
+    // An export-only document: one page read and one Tier 1 render are
+    // possible.  The page id is explicit, so there is no locator ambiguity.
+    await withRealParserProject('Astra R10 page render reserve', {
+      respond(endpoint, { key, api }) {
+        if (endpoint === '/v1/me') return apiResponse(200, { id: astraUserId });
+        if (endpoint === '/v1/files/' + key + '?ids=1%3A1') {
+          const doc = twoPageDocument(api.version);
+          const node = doc.document.children[0].children[0];
+          delete node.fills;
+          node.exportSettings = [{ format: 'PNG' }];
+          doc.document.children.length = 1;
+          return apiResponse(200, doc);
+        }
+        if (endpoint.startsWith('/v1/images/' + key + '?')) {
+          return apiResponse(200, { images: { '2:1': 'https://cdn.figma.test/render.png' } });
+        }
+        return null;
+      },
+    }, async ({ projectId, activationToken, key, scheduler, requests, api }) => {
+      metadataTestHooks.adoptFigmaIdentity(metadataTestHooks.getFigmaQuotaKeyer().identity(astraUserId));
+      setLocatorR9(projectId, { key, requestedPageId: '1:1' }, 'current-page');
+      learnPolicy({ seat: 'high', plans: { [key]: 'pro' } });
+      const page = '/v1/files/' + key + '?ids=1%3A1';
+      const render = '/v1/images/' + key + '?';
+      await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
+      assert.ok(requests.includes(page) && requests.some(endpoint => endpoint.startsWith(render)), 'setup: both sends observed');
+      assert.ok(await readSucceeded(projectId), 'setup: earlier read complete');
+      api.version = '8';
+      await withFrozenClock(async () => {
+        const reserve = leaveOneAboveReserve(scheduler);
+        requests.length = 0;
+        await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'initial');
+        assert.ok(requests.includes(page), 'one token admits the page');
+        assert.deepEqual({ renders: requests.filter(endpoint => endpoint.startsWith(render)).length, balance: scheduler.available(1, 'pro') },
+          { renders: 0, balance: reserve }, 'second send waits and the reserve remains after settlement');
+      }, 10 * MINUTE);
+    });
+  });
+
+  schedulerTest('Round 10 (Astra R10): diagnostic token check honors an identity-wide wait learned during metadata', { timeout: 30000 }, async () => {
+    await withRealParserProject('Astra R10 diagnostic wait', {
+      respond(endpoint, { key }) {
+        if (endpoint === '/v1/me') return apiResponse(200, { id: astraUserId });
+        if (endpoint === '/v1/files/' + key + '/meta') {
+          recordPeerWaitR10(null);
+          return apiResponse(403, {});
+        }
+        return null;
+      },
+    }, async ({ projectId, activationToken, key, requests }) => {
+      metadataTestHooks.adoptFigmaIdentity(metadataTestHooks.getFigmaQuotaKeyer().identity(astraUserId));
+      learnPolicy({ plans: { [key]: 'starter' } });
+      requests.length = 0;
+      await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'timer');
+      const index = requests.indexOf('/v1/files/' + key + '/meta');
+      assert.ok(index >= 0 && metadataTestHooks.getFigmaPlanCooldownUntil(key) > Date.now());
+      assert.deepEqual(requests.slice(index + 1), [], 'no diagnostic /me during a global wait');
+    });
+  });
+
+  schedulerTest('Round 10 (Astra R10): reconnect keeps the exact deadline of a waiting alternate', { timeout: 30000 }, async () => {
+    const alternate = 'R10ALTERNATE';
+    await withRealParserProject('Astra R10 alternate deadline', {}, async ({ projectId, key }) => {
+      await pauseWithLinksR8(projectId, [key], 'entire-file');
+      setLocatorR9(projectId, { key, candidateKeys: [key, alternate] });
+      await withFrozenClock(async () => {
+        const until = Date.now() + 30_000;
+        learnPolicy({ seat: 'high', plans: { [key]: 'org', [alternate]: 'pro' }, cooldowns: { pro: until } });
+        assert.equal(metadataTestHooks.getFigmaPlanCooldownUntil(key), 0);
+        assert.equal(metadataTestHooks.getFigmaPlanCooldownUntil(alternate), until);
+        await metadataTestHooks.startFigmaConnectPreflights().settled;
+        const project = storeInstance.data.projects.find(item => item.id === projectId);
+        assert.equal(metadataTestHooks.getFigmaRateLimitRetryAt(projectId, project), until, 'project inherits the actual candidate deadline');
+      });
+    });
+  });
+
+  schedulerTest('Round 10 (Astra R10): open sibling keeps its depth check when metadata is unavailable', { timeout: 30000 }, async () => {
+    const capped = 'R10CAPPEDSIBLING';
+    await withRealParserProject('Astra R10 mixed timer', {}, async ({ projectId, activationToken, key, requests }) => {
+      const project = storeInstance.data.projects.find(item => item.id === projectId);
+      project.figmaTrackedFiles = [{ key }, { key: capped }];
+      project.figmaSession = null;
+      roundTripFakeStore();
+      learnPolicy({ seat: 'high', seatFiles: [key], plans: { [key]: 'pro', [capped]: 'starter' } });
+      metadataTestHooks.updateFigmaRequestState({ noMetaAt: Date.now() });
+      assert.equal(metadataTestHooks.getFigmaTier1Mode(key), 'open');
+      assert.equal(metadataTestHooks.getFigmaTier1Mode(capped), 'capped');
+      requests.length = 0;
+      await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'timer');
+      assert.deepEqual(fileRequestsFor(requests, capped), []);
+      assert.ok(requests.includes('/v1/files/' + key + '?depth=1'), 'eligible sibling checks its own version');
+    });
+  });
+
+  schedulerTest('Round 10 (Astra R10 control): reconnect rechecks a live wait between depth and streamed node lookup', { timeout: 30000 }, async () => {
+    await withRealParserProject('Astra R10 reconnect node', {
+      respond(endpoint, { key }) {
+        if (endpoint === '/v1/files/' + key + '?depth=1') {
+          recordPeerWaitR10();
+          return apiResponse(200, twoPageDocument());
+        }
+        return null;
+      },
+    }, async ({ key, requests }) => {
+      learnPolicy({ seat: 'high', plans: { [key]: 'pro' } });
+      requests.length = 0;
+      const result = await metadataTestHooks.preflightTrackedFigmaLocator({ key, requestedNodeId: '2:1' }, 'current-page', { connectCheck: true });
+      assert.deepEqual({ requests: fileRequestsFor(requests, key), error: result.error },
+        { requests: ['/v1/files/' + key + '?depth=1'], error: 'figma_rate_limited' });
+    });
+  });
+
+  schedulerTest('Round 10 (Astra R10): a later initial poll refunds the identity that reserved its tokens', { timeout: 30000 }, async () => {
+    let arm = false;
+    let switched = false;
+    let second;
+    await withRealParserProject('Astra R10 refund identity', {
+      respond(endpoint, { key }) {
+        if (endpoint === '/v1/me') return apiResponse(200, { id: astraUserId });
+        if (arm && endpoint === '/v1/files/' + key + '/images') {
+          // Tier 1 for A already answered.  Only a Tier 2 response is pending.
+          metadataTestHooks.adoptFigmaIdentity(second);
+          switched = true;
+        }
+        return null;
+      },
+    }, async ({ projectId, activationToken, key, api, scheduler }) => {
+      const keyer = metadataTestHooks.getFigmaQuotaKeyer();
+      const first = keyer.identity(astraUserId);
+      second = keyer.identity('synthetic-r10-second');
+      metadataTestHooks.adoptFigmaIdentity(first);
+      learnPolicy({ seat: 'high', plans: { [key]: 'pro' } });
+      await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
+      assert.ok(await readSucceeded(projectId));
+      api.version = '8';
+      await withFrozenClock(async () => {
+        metadataTestHooks.adoptFigmaIdentity(second);
+        learnPolicy({ seat: 'high', plans: { [key]: 'pro' } });
+        scheduler.charge(1, scheduler.available(1, 'pro') - 3, 'pro');
+        metadataTestHooks.adoptFigmaIdentity(first);
+        const before = scheduler.available(1, 'pro');
+        arm = true;
+        await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'initial');
+        assert.ok(switched, 'setup: current identity changed after A received its document');
+        const secondAfter = scheduler.available(1, 'pro');
+        metadataTestHooks.adoptFigmaIdentity(first);
+        assert.deepEqual({ first: scheduler.available(1, 'pro'), second: secondAfter },
+          { first: before - 1, second: 3 }, 'only A paid for the document; B receives no Tier 1 credit');
+      }, 10 * MINUTE);
+    });
+  });
+
+  for (const recovery of ['image-fill map', 'Tier 1 render']) {
+    schedulerTest(`Round 10 (Sol R10): a timer stops the ${recovery} when a peer starts a same-plan wait during the document read`, { timeout: 30000 }, async () => {
+      let startWait = false;
+      let learnedWait = 0;
+      const peer = 'SOLR10SAMEPLANPEER';
+      await withRealParserProject(`Sol R10 ${recovery} wait`, {
+        respond(endpoint, { key, api }) {
+          if (endpoint === '/v1/me') return apiResponse(200, { id: astraUserId });
+          if (endpoint === `/v1/files/${key}`) {
+            if (startWait) {
+              metadataTestHooks.handleFigmaApiRequest({
+                tier: 1, fileKey: peer, status: 429, planTier: 'pro',
+                rateLimitType: 'high', retryAfterMs: 120000,
+              });
+              learnedWait = metadataTestHooks.getFigmaPlanCooldownUntil(key);
+            }
+            if (recovery === 'Tier 1 render') {
+              return apiResponse(200, {
+                version: api.version,
+                document: { id: '0:0', type: 'DOCUMENT', children: [
+                  { id: '1:1', type: 'CANVAS', name: 'Page', children: [
+                    { id: '2:1', type: 'FRAME', name: 'Export', exportSettings: [{ format: 'PNG' }] },
+                  ] },
+                ] },
+              });
+            }
+          }
+          if (endpoint.startsWith(`/v1/images/${key}?`)) {
+            return apiResponse(200, { images: { '2:1': 'https://cdn.figma.test/render.png' } });
+          }
+          return null;
+        },
+      }, async ({ projectId, activationToken, key, requests, api }) => {
+        metadataTestHooks.adoptFigmaIdentity(metadataTestHooks.getFigmaQuotaKeyer().identity(astraUserId));
+        learnPolicy({ seat: 'high', plans: { [key]: 'pro', [peer]: 'pro' } });
+        const initialRequests = [`/v1/files/${key}/meta`, `/v1/files/${key}`];
+        const followUp = recovery === 'Tier 1 render'
+          ? `/v1/images/${key}?ids=2:1&format=png&scale=2`
+          : `/v1/files/${key}/images`;
+        await withFrozenClock(async () => {
+          await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'timer');
+          assert.deepEqual(apiOnly(requests), [...initialRequests, followUp], 'the no-wait control needs the follow-up');
+        });
+
+        api.version = '8';
+        requests.length = 0;
+        startWait = true;
+        await withFrozenClock(async () => {
+          await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'timer');
+          assert.equal(learnedWait, Date.now() + 120000, 'the wait arrived after the document started');
+          assert.deepEqual(apiOnly(requests), initialRequests, 'the next API send must stop at the live wait');
+          assert.equal(metadataTestHooks.getFigmaRateLimitRetryAt(projectId), learnedWait);
+        }, 20 * MINUTE);
+      });
+    });
+  }
+
+  schedulerTest('Round 10 (Sol R10): no read history does not give an unresolved unknown alternate its own first-scan consent', { timeout: 30000 }, async () => {
+    const alternate = 'SOLR10UNKNOWNALTERNATE';
+    await withRealParserProject('Sol R10 unknown alternate', {
+      respond(endpoint, { key }) {
+        if (endpoint === '/v1/me') return apiResponse(200, { id: astraUserId });
+        if (endpoint === `/v1/files/${key}` || endpoint === `/v1/files/${alternate}/meta`) {
+          return apiResponse(404, {});
+        }
+        return answerFor(alternate)(endpoint);
+      },
+    }, async ({ projectId, activationToken, key, requests }) => {
+      metadataTestHooks.adoptFigmaIdentity(metadataTestHooks.getFigmaQuotaKeyer().identity(astraUserId));
+      setLocatorR9(projectId, { key, candidateKeys: [key, alternate] });
+      assert.equal(metadataTestHooks.getFigmaTier1Mode(alternate), 'unknown');
+      requests.length = 0;
+      await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'initial');
+      assert.ok(requests.includes(`/v1/files/${key}`), 'the linked primary gets its first attempt');
+      assert.deepEqual(fileRequestsFor(requests, alternate), [`/v1/files/${alternate}/meta`]);
+    });
+  });
+
+  schedulerTest('Round 10 (Sol R10): a timer hold still costs one at dispatch after the bucket has refilled', async () => {
+    let releasePoll;
+    const dispatchReady = new Promise(resolve => { releasePoll = resolve; });
+    let granted;
+    let remaining;
+    const harness = createHarness({
+      seat: 'high',
+      cost: () => ({ tier: 1, count: 1, plan: 'pro' }),
+      async poll(projectId, scheduler) {
+        await dispatchReady;
+        granted = scheduler.takeForDispatch(1, 'pro', {
+          headroom: FIGMA_RATE_LIMITS.backgroundReserve[1],
+          projectId,
+        });
+        remaining = scheduler.available(1, 'pro');
+        return {};
+      },
+    });
+    const { scheduler, advance, settle } = harness;
+    const capacity = scheduler.capacity(1, 'pro');
+    scheduler.register('sol-r10-hold', 1);
+    try {
+      await advance(MINUTE);
+      assert.equal(harness.polls.length, 1, 'the scheduler reserved one token and started the poll');
+      await advance(Math.ceil(MINUTE / capacity));
+      releasePoll();
+      await settle();
+      assert.equal(granted, true);
+      assert.equal(remaining, capacity - 1, 'the send spent one token at dispatch');
+      assert.equal(scheduler.available(1, 'pro'), capacity - 1, 'cleanup left the same one-token debit');
+    } finally {
+      releasePoll();
+      await settle();
+      scheduler.unregister('sol-r10-hold');
+    }
+  });
+
+  // Round 10 (Astra r10 F3, unit): a hold is given back to, and spent from,
+  // the identity it was taken for, whichever identity is current by then.
+  schedulerTest('Round 10: a hold belongs to the identity that took it', () => {
+    let identity = 'A';
+    const scheduler = createFigmaRequestScheduler({
+      now: () => 1_000_000,
+      setTimer: () => 1,
+      clearTimer: () => {},
+      runPoll: async () => ({}),
+      getSeat: () => 'high',
+      getIdentity: () => identity,
+    });
+    const capacity = scheduler.capacity(1, 'pro');
+    const holds = [];
+    assert.equal(scheduler.reserve(null, [1, 1], 'pro', { holds }), true);
+    assert.equal(scheduler.available(1, 'pro'), capacity - 2, 'A holds two');
+    identity = 'B';
+    assert.equal(scheduler.available(1, 'pro'), capacity, 'B is untouched');
+    assert.equal(scheduler.takeForDispatch(1, 'pro', { holds }), true, 'a send spends one of A\'s holds');
+    scheduler.release(holds);
+    assert.equal(scheduler.available(1, 'pro'), capacity, 'B gets nothing back');
+    identity = 'A';
+    assert.equal(scheduler.available(1, 'pro'), capacity - 1, 'A paid exactly the one send');
   });
 
   schedulerTest('PR-7: the app\'s scheduler is registered by Figma polling and leaves nothing behind', () => {
