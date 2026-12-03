@@ -4687,6 +4687,64 @@ test('Figma source rows: a refused version check shows "Version not checked"; an
   assert.equal(rows.every(row => !String(row.dataset.renderKey).includes('PRIVATE_')), true);
 });
 
+// PR-7 fix round 6 (Neon r6 L2, N6-02): a source row built from imported
+// Figma assets shows the same badge as one built from the tracked-file
+// projection alone.
+test('Figma source rows built from imported assets also show "Version not checked" for a refused version check', () => {
+  const note = "Crate couldn't check this file's version. Use Scan Now to read it.";
+  const { document, elements } = createInteractiveRendererDom();
+  const project = {
+    id: 'figma-version-not-checked-materialized',
+    figmaScopeMode: 'entire-file',
+    figmaTrackedFiles: [{ key: 'PRIVATE_FILE_A' }, { key: 'PRIVATE_FILE_B' }],
+    files: [],
+    pendingFiles: [],
+    excludedAssetKeys: [],
+  };
+  const renderer = loadRendererHelpers(document, { crate: {} });
+  renderer.renderAssetWorkspace(project, {
+    trackedFigmaFiles: [
+      { displayName: 'Campaign A', figmaSourceIdentity: 'opaque-source-a', figmaScanStatus: 'waiting', figmaScanNote: 'version-not-checked' },
+      { displayName: 'Campaign B', figmaSourceIdentity: 'opaque-source-b', figmaScanStatus: 'waiting' },
+    ],
+  }, [
+    {
+      name: 'Campaign_A.png', ext: '.png', appFamily: 'figma', sourceName: 'Campaign A',
+      figmaSourceIdentity: 'opaque-source-a', projectRole: 'asset', assetOrigin: 'added',
+      visualIdentity: 'figma-asset-a', visualRevision: 'figma-a-r1',
+    },
+    {
+      name: 'Campaign_B.png', ext: '.png', appFamily: 'figma', sourceName: 'Campaign B',
+      figmaSourceIdentity: 'opaque-source-b', projectRole: 'asset', assetOrigin: 'added',
+      visualIdentity: 'figma-asset-b', visualRevision: 'figma-b-r1',
+    },
+  ]);
+  const rows = [...elements['project-file-list'].children];
+  const findBadge = node => {
+    if (!node) return null;
+    if (String(node.className || '').includes('file-status-badge')) return node;
+    for (const child of node.children || []) {
+      const found = findBadge(child);
+      if (found) return found;
+    }
+    return null;
+  };
+  const sourceBadgeOf = name => {
+    const badges = rows
+      .filter(row => getElementTreeText(row).includes(name))
+      .map(findBadge)
+      .filter(Boolean)
+      .map(badge => ({ label: badge.textContent, title: badge.title }));
+    assert.ok(badges.length > 0, `${name} has a status badge`);
+    return badges;
+  };
+  assert.deepEqual(sourceBadgeOf('Campaign A').filter(badge => badge.label === 'Version not checked'),
+    [{ label: 'Version not checked', title: note }], 'the source row built from its assets says so');
+  assert.equal(sourceBadgeOf('Campaign A').some(badge => badge.label === 'Changed'), false);
+  assert.equal(sourceBadgeOf('Campaign B').some(badge => badge.label === 'Changed'), true, 'an ordinary change still shows Changed');
+  assert.equal(rows.every(row => !String(row.dataset.renderKey).includes('PRIVATE_')), true);
+});
+
 test('Package Review recovery uses the persisted Figma failure category without changing the package gate', () => {
   const renderer = loadRendererHelpers();
   const error = 'Crate could not securely retrieve all Figma assets. No package was written. Try again.';

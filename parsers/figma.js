@@ -2174,6 +2174,15 @@ class FigmaParser extends BaseParser {
 
     // A token known to lack /meta goes straight to the (paced) depth=1 source.
     if (options && options.noMeta === true) {
+      // PR-7 fix round 6: except a file that must get no tier 1 request
+      // now.  Its version is not checked, and nothing is sent.
+      if (options.noDepthFallback === true) {
+        if (diagnostic && typeof diagnostic === 'object') {
+          diagnostic.metadataFailureReason = 'not-checked';
+          diagnostic.metadataRefused = true;
+        }
+        return null;
+      }
       try {
         return await depthOneMetadata(true);
       } catch (e) {
@@ -2214,7 +2223,11 @@ class FigmaParser extends BaseParser {
         return recordFailure(metaErr);
       }
       // A low seat's timer never spends a Tier 1 request on the fallback.
-      if (options && options.noDepthFallback === true) return recordFailure(metaErr);
+      // The refusal is noted for the read decision (PR-7 fix round 6).
+      if (options && options.noDepthFallback === true) {
+        if (diagnostic && typeof diagnostic === 'object') diagnostic.metadataRefused = true;
+        return recordFailure(metaErr);
+      }
       // 403/404 on /meta: try the Tier 1 depth=1 source once.
       try {
         return await depthOneMetadata(true);
@@ -2376,6 +2389,9 @@ class FigmaParser extends BaseParser {
       }
 
       // --- Method 2: Direct file tracking (ALL plans, authoritative) ---
+      // PR-7 fix round 6: files that get no depth=1 fallback in this scan,
+      // whatever the scan-wide setting.
+      const noDepthFallbackKeys = new Set(Array.isArray(options.noDepthFallbackKeys) ? options.noDepthFallbackKeys : []);
       for (const [trackedIndex, fileKey] of fileKeys.entries()) {
         if (isFigmaScanRateLimited(apiBudget)) break;
         const candidateDiagnostic = {
@@ -2385,7 +2401,7 @@ class FigmaParser extends BaseParser {
           token,
           signal: options.signal || null,
           noMeta: options.noMeta === true,
-          noDepthFallback: options.noDepthFallback === true
+          noDepthFallback: options.noDepthFallback === true || noDepthFallbackKeys.has(fileKey)
         });
         if (meta) {
           candidateDiagnostic.metadataStatus = 'success';
@@ -2413,7 +2429,12 @@ class FigmaParser extends BaseParser {
           thumbnailUrl: null,
           projectName: 'Tracked File',
           teamName: 'Manual',
-          trackedIndex
+          trackedIndex,
+          // The version check did not answer (PR-7 fix round 6), and whether
+          // Figma refused it with no depth=1 fallback sent: the read decision
+          // is told so.
+          metadataFailed: true,
+          ...(candidateDiagnostic.metadataRefused === true ? { metadataRefused: true } : {})
         }, {
           isTracked: true,
           discoverySource: 'tracked'
@@ -3285,7 +3306,8 @@ class FigmaParser extends BaseParser {
       token,
       signal: options.signal || null,
       noMeta: options.noMeta === true,
-      noDepthFallback: options.noDepthFallback === true
+      noDepthFallback: options.noDepthFallback === true,
+      noDepthFallbackKeys: Array.isArray(options.noDepthFallbackKeys) ? options.noDepthFallbackKeys : []
     });
 
     // Handle both old array format and new {recentFiles, errors} format
@@ -3298,6 +3320,9 @@ class FigmaParser extends BaseParser {
       result.errors.push(...redactFigmaParserIssues(discovery.errors));
     }
     result.metaUnavailable = files.some(file => file && file.metaUnavailable === true);
+    // One "Metadata fetch failed" error per refused version check; main does
+    // not count those as poll activity (PR-7 fix round 6).
+    result.refusedVersionChecks = files.filter(file => file && file.isTracked && file.metadataRefused === true).length;
     result.rateLimitType = getFigmaScanRateLimitType(apiBudget);
 
     // When every tracked file refused both version requests (403/404), ask
@@ -3386,7 +3411,9 @@ class FigmaParser extends BaseParser {
             scopeEntry,
             changeToken: normalizeFigmaChangeToken(file.changeToken),
             allChangeTokens,
-            metaUnavailable: file.metaUnavailable === true
+            metaUnavailable: file.metaUnavailable === true,
+            metadataFailed: file.metadataFailed === true,
+            metadataRefused: file.metadataRefused === true
           })
           : null;
         if (decision && decision.omit === true) continue;

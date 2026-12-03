@@ -3269,13 +3269,12 @@ function scopeModeOf(project) {
   return getProjectFigmaScopeMode(project);
 }
 
-function markFigmaFileUnavailableAfterConnect(projectId, trackedFile, scopeMode) {
-  ensureProjectFigmaSession(projectId);
-  const cleared = clearProjectFigmaConnectionUnavailable(projectId, []);
+// The fields of a tracked file that shows the note.  Written by the connect
+// check, kept by automatic polls while /meta is still refused (fix round 6),
+// and carried across a session rebuild.
+function figmaVersionNoteFields(scopeMode) {
   const currentPage = scopeMode !== FIGMA_SCOPE_ENTIRE_FILE;
-  const merged = mergeFigmaScopeEntriesIntoSession(projectId, [{
-    fileKey: trackedFile.key,
-    primaryKey: trackedFile.key,
+  return {
     scopeMode: currentPage ? FIGMA_SCOPE_CURRENT_PAGE : FIGMA_SCOPE_ENTIRE_FILE,
     lockStatus: currentPage ? 'unresolved' : 'entire-file',
     lockedPageId: null,
@@ -3289,8 +3288,45 @@ function markFigmaFileUnavailableAfterConnect(projectId, trackedFile, scopeMode)
     assetFetchFailureReason: null,
     readDeferredReason: 'low-seat',
     readDeferredUntil: null,
+  };
+}
+
+// Whether a session's tracked file shows the note now.
+function hasFigmaVersionNote(trackedFile) {
+  return !!(trackedFile && trackedFile.warning === FIGMA_VERSION_CHECK_REFUSED_NOTE);
+}
+
+function markFigmaFileUnavailableAfterConnect(projectId, trackedFile, scopeMode) {
+  ensureProjectFigmaSession(projectId);
+  const cleared = clearProjectFigmaConnectionUnavailable(projectId, []);
+  const merged = mergeFigmaScopeEntriesIntoSession(projectId, [{
+    fileKey: trackedFile.key,
+    primaryKey: trackedFile.key,
+    ...figmaVersionNoteFields(scopeMode),
   }]);
   return !!(cleared || merged);
+}
+
+// PR-7 fix round 6 (Neon B1c, Fable F1): a session rebuilt for a new watch
+// session (Start Watching, a restart's watch start) keeps the note of a
+// tracked file that still shows it.  Only a read or a successful version
+// check replaces it.  A rebuilt file with its own warning (a scope problem,
+// a rate limit) keeps that warning.
+function buildFigmaSessionSnapshotKeepingVersionNotes(project, settings = {}) {
+  const snapshot = buildFigmaSessionSnapshot(project, settings);
+  const previous = project && project.figmaSession && Array.isArray(project.figmaSession.trackedFiles)
+    ? project.figmaSession.trackedFiles
+    : [];
+  let carried = false;
+  for (const trackedFile of snapshot.trackedFiles) {
+    if (trackedFile.warning) continue;
+    const before = previous.find(entry => entry && entry.key === trackedFile.key);
+    if (!hasFigmaVersionNote(before)) continue;
+    Object.assign(trackedFile, figmaVersionNoteFields(snapshot.scopeMode));
+    carried = true;
+  }
+  if (carried) snapshot.warnings = rebuildFigmaSessionWarnings(snapshot);
+  return snapshot;
 }
 
 // A watching project whose link check passed (or that waits for Figma)
@@ -3664,6 +3700,7 @@ function hasFigmaCompletedReadRow(projectId, entry) {
 // getFigmaTier1Mode).  Without one, every file is 'open' (PR-2 rules).
 function createFigmaReadDecider({
   projectId, scanTrackedFiles, trigger, rateLimitType, now = Date.now(), tier1Mode = () => 'open', firstReadAllowed = () => true,
+  keepsVersionNote = () => false,
 }) {
   const decisions = new Map();
   const trackedByPrimaryKey = new Map();
@@ -3750,7 +3787,7 @@ function createFigmaReadDecider({
     }
     return null;
   };
-  const decide = ({ fileKey, primaryKey, changeToken, allChangeTokens = {} }) => {
+  const decide = ({ fileKey, primaryKey, changeToken, allChangeTokens = {}, metadataFailed = false, metadataRefused = false }) => {
     const tracked = primaryKey ? trackedByPrimaryKey.get(primaryKey) : null;
     if (!tracked) return null;
     const scopeKey = getFigmaScopeKey(tracked);
@@ -3768,9 +3805,26 @@ function createFigmaReadDecider({
     // Other candidates are left out whenever it is skipped or deferred, so a
     // fallback key can never spend a read or overwrite its row.
     const resolvedKey = (row && row.resolvedKey) || primaryKey;
+    // PR-7 fix round 6 (Neon B1, Fable F1): on a timer or initial poll, a
+    // file that shows the refused-version-check note keeps it until its
+    // version check answers: while Figma still refuses it (or it did not
+    // answer at all), neither its stored result nor the "Use Scan Now"
+    // deferral replaces the note, and nothing is read.
+    const automatic = trigger === 'timer' || trigger === 'initial';
+    if (automatic && (metadataRefused === true || metadataFailed === true) && keepsVersionNote(primaryKey)) {
+      if (fileKey !== resolvedKey) return { omit: true, reason: 'version-not-checked' };
+      return { reason: 'version-not-checked', scopeEntry: figmaVersionNoteFields(tracked.scopeMode) };
+    }
     const resolvedToken = fileKey === resolvedKey ? changeToken : allChangeTokens[resolvedKey];
     const resolvedDecision = decideResolved(tracked, row, resolvedToken, tier1Mode(resolvedKey), resolvedKey);
     if (!resolvedDecision) return null;
+    // Fix round 6 (Fable M1): a stored result shown because the version
+    // check was refused is not a file waiting to be read, so it does not
+    // keep the poll at its base interval.  What it shows is unchanged.
+    if (automatic && metadataRefused === true && resolvedDecision.reason === 'retry-paced' &&
+        !Number.isSafeInteger(resolvedDecision.waitUntil)) {
+      resolvedDecision.reason = 'version-check-refused';
+    }
     if (fileKey !== resolvedKey) return { omit: true, reason: resolvedDecision.reason };
     return resolvedDecision;
   };
@@ -4655,13 +4709,18 @@ function clearProjectFigmaConnectionUnavailable(projectId, verifiedPreflights = 
     }
     for (let index = 0; index < session.trackedFiles.length; index++) {
       const trackedFile = session.trackedFiles[index];
+      // A connect whose check of the file now succeeds also clears the
+      // refused-version-check note (fix round 6, Neon M1).
       if (
         trackedFile.statusReason !== FIGMA_CONNECTION_STATUS_REASON &&
-        trackedFile.warning !== FIGMA_CONNECTION_WARNING
+        trackedFile.warning !== FIGMA_CONNECTION_WARNING &&
+        !hasFigmaVersionNote(trackedFile)
       ) continue;
       const rebuiltReplacement = rebuilt.trackedFiles[index];
       const verified = verifiedPreflights[index] || null;
       if (!rebuiltReplacement || !verified || !verified.scope) continue;
+      // The note goes only when this file's own /meta answered.
+      if (hasFigmaVersionNote(trackedFile) && verified.metaUnavailable === true) continue;
       const replacement = {
         ...rebuiltReplacement,
         ...(verified.resolvedKey ? { resolvedKey: verified.resolvedKey } : {}),
@@ -4856,7 +4915,7 @@ function ensureProjectFigmaSession(projectId) {
 
   const settings = store.get('settings') || {};
   return mutateProject(projectId, (proj) => {
-    proj.figmaSession = buildFigmaSessionSnapshot(proj, settings);
+    proj.figmaSession = buildFigmaSessionSnapshotKeepingVersionNotes(proj, settings);
     return proj.figmaSession;
   });
 }
@@ -13702,7 +13761,7 @@ function activateSingleWatchingProject(projectId, settings, { preserveWatchStart
     project.watchStartedAt = Date.now();
   }
   startWatchSession(project);
-  project.figmaSession = buildFigmaSessionSnapshot(project, settings);
+  project.figmaSession = buildFigmaSessionSnapshotKeepingVersionNotes(project, settings);
   normalizeAutoCaptureProjectState(project);
   safelyEnsureProjectProvenance(project);
   clearFileVisualProjectCache();
@@ -16391,7 +16450,7 @@ function getFigmaSessionForRead(project) {
   ) {
     return existingSession;
   }
-  return project ? buildFigmaSessionSnapshot(project, store.get('settings') || {}) : null;
+  return project ? buildFigmaSessionSnapshotKeepingVersionNotes(project, store.get('settings') || {}) : null;
 }
 
 // The READ half of a poll: version check, decide, the streamed read through
@@ -16488,8 +16547,22 @@ async function readFigmaScanOutcome({
       (!hasFigmaIdentityReadFile(fileKey, policy) || !hasFigmaProjectFirstScan(projectId, fileKey, policy))
     );
     const restrictedProject = scanTrackedFiles.some(entry => entry && getFigmaTier1Mode(entry.key, startPolicy) !== 'open');
+    // PR-7 fix round 6 (Neon B1a): a file that shows the refused-version-
+    // check note gets no automatic tier 1 request on a timer or initial
+    // poll: no depth=1 fallback and no first read, even before the
+    // project's first scan.  Scan Now and packaging still read it.  Other
+    // files of the project follow their own rules.
+    const automaticTrigger = trigger === 'timer' || trigger === 'initial';
+    const versionNoteKeys = new Set(automaticTrigger
+      ? rawTrackedFiles.filter(hasFigmaVersionNote).map(entry => entry.key)
+      : []);
+    const keepsVersionNote = (primaryKey) => versionNoteKeys.has(primaryKey);
+    const versionNoteScanKeys = scanTrackedFiles
+      .filter(entry => entry && keepsVersionNote(entry.primaryKey))
+      .map(entry => entry.key);
     const initialFirstRead = trigger === 'initial' &&
-      scanTrackedFiles.some(entry => entry && getFigmaTier1Mode(entry.key, startPolicy) === 'unknown' &&
+      scanTrackedFiles.some(entry => entry && !keepsVersionNote(entry.primaryKey) &&
+        getFigmaTier1Mode(entry.key, startPolicy) === 'unknown' &&
         !hasFigmaCompletedReadRow(projectId, entry) && mayFirstRead(entry.key, startPolicy));
     const backgroundTier1Blocked = restrictedProject &&
       (trigger === 'timer' || (trigger === 'initial' && !initialFirstRead));
@@ -16510,6 +16583,7 @@ async function readFigmaScanOutcome({
       // Read when each file is decided, not from a snapshot (Neon M1).
       tier1Mode: (fileKey) => getFigmaTier1Mode(fileKey),
       firstReadAllowed: (fileKey) => mayFirstRead(fileKey),
+      keepsVersionNote,
     });
     let readingReported = false;
 
@@ -16543,6 +16617,7 @@ async function readFigmaScanOutcome({
       },
       noMeta,
       noDepthFallback: backgroundTier1Blocked,
+      noDepthFallbackKeys: versionNoteScanKeys,
       token,
       signal: readOwner.signal,
       readFile: createFigmaLaneReadFile(readOwner),
@@ -16662,6 +16737,7 @@ async function readFigmaScanOutcome({
         errors: scanResult.errors,
         warnings: scanResult.warnings,
         scopeEntries: scanResult.scopeEntries,
+        refusedVersionChecks: getFigmaRefusedVersionCheckCount(scanResult),
       },
       assetsFound,
       decisions: readDecider.decisions,
@@ -16687,6 +16763,7 @@ async function readFigmaScanOutcome({
         assetsFound,
         addedCount: 0,
         errors: scanErrors,
+        refusedVersionChecks: getFigmaRefusedVersionCheckCount(scanResult),
         warning: null,
         candidateDiagnostics,
         commitPending: true,
@@ -16868,6 +16945,7 @@ function commitFigmaScanResult(projectId) {
           assetsFound: 0,
           addedCount: 0,
           errors: scanErrors,
+          refusedVersionChecks: getFigmaRefusedVersionCheckCount(scanResult),
           warning: sessionWarning,
           candidateDiagnostics,
           ...(isRateLimited ? { rateLimited: true } : {}),
@@ -16958,6 +17036,7 @@ function commitFigmaScanResult(projectId) {
         assetsFound: outcome.assetsFound,
         addedCount,
         errors,
+        refusedVersionChecks: keepScanIssues ? getFigmaRefusedVersionCheckCount(scanResult) : 0,
         warning,
         candidateDiagnostics,
         ...(rateLimitRetryAt ? { retryAt: rateLimitRetryAt, retryAfterMs: rateLimitRetryAt - Date.now() } : {})
@@ -17807,10 +17886,18 @@ function figmaSchedulerJitter(intervalMs, random) {
 // error, or a file waiting on pacing or the request budget (M1).  Anything
 // else lengthens the interval.
 const FIGMA_WAITING_READ_DECISIONS = Object.freeze(['paced', 'retry-paced', 'request-budget']);
+// PR-7 fix round 6 (Fable M1): the error a version check Figma refused adds
+// (one per check, with no depth=1 fallback) is not activity.  A file whose
+// /meta keeps being refused lets the idle backoff lengthen the interval
+// (60 s, 120, 240, then 300 s), so its repeated checks go down, not up.
+function getFigmaRefusedVersionCheckCount(scanResult) {
+  const count = scanResult && scanResult.refusedVersionChecks;
+  return Number.isSafeInteger(count) && count > 0 ? count : 0;
+}
 function isFigmaPollResultActive(result) {
   if (!result || typeof result !== 'object') return false;
   if (result.error) return true;
-  if (Array.isArray(result.errors) && result.errors.length > 0) return true;
+  if (Array.isArray(result.errors) && result.errors.length > getFigmaRefusedVersionCheckCount(result)) return true;
   if (result.commitPending === true) return true;
   if (Number.isSafeInteger(result.waitUntil)) return true;
   if (Number.isSafeInteger(result.addedCount) && result.addedCount > 0) return true;

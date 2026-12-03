@@ -50,6 +50,9 @@ replaceExactlyOnce('  captureProjectOperation,\n  runScanOnOpen',
   '  beginFigmaUserInitiatedRead, updateFigmaRequestState, clearFigmaRequestState,\n' +
   '  figmaUserReadsInFlightForTest() { return figmaUserInitiatedReads; },\n' +
   '  getFigmaRequestSchedulerForTest() { return figmaRequestScheduler; },\n' +
+  // Fix round 6: a watch start as after an app restart (the same call the
+  // startup recovery makes), with the in-memory Figma state gone.
+  '  async simulateWatchRestartForTest(projectId) { stopWatching(projectId); figmaRateLimitBackoffs.clear(); figmaQuotaKeyerCache = null; figmaRequestScheduler.resetBudget(); return startWatching(projectId, { preserveWatchStartedAt: true }); },\n' +
   "  runFigmaPollWithTrigger(projectId, activationToken, trigger) { return pollFigmaForProjectCore(projectId, trigger === 'initial', activationToken, null, { trigger }); },\n" +
   '  captureProjectOperation,\n  runScanOnOpen');
 const compiled = new Module(harnessPath, module);
@@ -1652,6 +1655,320 @@ function schedulerCases() {
         assert.ok(tier1For(requests, key).length >= 1, 'the package scan read the file');
         assert.equal(scan && scan.error ? scan.error : null, null, 'and, having read it, may package');
         assert.equal(metadataTestHooks.getFigmaPackageTransferBlockForTest(projectId), null);
+      } finally {
+        await callIpcRaw('figma:disconnect');
+      }
+    });
+  });
+
+  // ---------- Fix round 6: the note on WATCHED projects ----------
+  // Bryant (option A): the note stays until a real read or a successful
+  // version check replaces it; a refused version check never starts an
+  // automatic tier 1 request; a successful reconnect clears the note.
+  const fileRequestsFor = (requests, fileKey) => apiOnly(requests).filter(endpoint => endpoint.startsWith(`/v1/files/${fileKey}`));
+  const metaCountFor = (requests, fileKey) => apiOnly(requests).filter(endpoint => endpoint === `/v1/files/${fileKey}/meta`).length;
+  async function assertKeepsVersionNote(projectId, label) {
+    const row = storedRowOf(projectId);
+    const entry = await workspaceEntryOf(projectId);
+    const seen = JSON.stringify({
+      warning: row && row.warning, failureCategory: row && row.failureCategory, fileFetchStatus: row && row.fileFetchStatus,
+      readDeferredReason: row && row.readDeferredReason, status: entry && entry.figmaScanStatus, note: entry && entry.figmaScanNote,
+    });
+    assert.equal(row && row.warning, REFUSED_VERSION_NOTE, `${label}: the note stays: ${seen}`);
+    assert.equal(row.failureCategory, 'figma-changed', `${label}: informational: ${seen}`);
+    assert.notEqual(row.fileFetchStatus, 'failed', `${label}: not blocked: ${seen}`);
+    assert.equal(entry && entry.figmaScanStatus, 'waiting', `${label}: not Ready, not Blocked: ${seen}`);
+    assert.equal(entry.figmaScanNote, 'version-not-checked', `${label}: the badge field stays: ${seen}`);
+  }
+
+  schedulerTest('Round 6 (a) (Neon r6 B1a): a never-scanned watched project keeps the note through connect, its initial poll, a timer poll and a restart, with no tier 1 request', { timeout: 120000 }, async () => {
+    for (const status of [404, 403]) {
+      await withRealParserProject(`PR-7 r6 never scanned ${status}`, {
+        respond: (endpoint, { key }) => {
+          if (endpoint === '/v1/me') return apiResponse(200, { id: 'r6-never-scanned-user' });
+          if (endpoint.startsWith(`/v1/files/${key}`)) return apiResponse(status, {});
+          return null;
+        },
+      }, async ({ projectId, key, requests }) => {
+        metadataTestHooks.adoptFigmaIdentity(metadataTestHooks.getFigmaQuotaKeyer().identity('r6-never-scanned-user'));
+        // Watching, never polled: its first scan has not run.
+        assert.ok(metadataTestHooks.getActiveWatchingActivationToken(projectId));
+        requests.length = 0;
+        try {
+          assert.equal((await callIpcRaw('figma:connect', 'figd_r6-never-scanned-token')).success, true);
+          assert.ok(await waitFor(async () => (await callIpcRaw('figma:status')).linkChecksPending === 0));
+          // The connect check, then the project's own initial poll.
+          assert.ok(await waitFor(() => metaCountFor(requests, key) >= 2), `${status}: the initial poll ran: ${JSON.stringify(apiOnly(requests))}`);
+          await new Promise(resolve => setTimeout(resolve, 300));
+          assert.deepEqual(fileRequestsFor(requests, key), [`/v1/files/${key}/meta`, `/v1/files/${key}/meta`],
+            `${status}: only version checks; no depth=1 and no read`);
+          assert.equal((await callIpcRaw('figma:status')).metaScopeMissing, false, `${status}: the token is not judged`);
+          await assertKeepsVersionNote(projectId, `${status} after the initial poll`);
+          // A timer poll.
+          const token = metadataTestHooks.getActiveWatchingActivationToken(projectId);
+          requests.length = 0;
+          await atLaterTime(10 * MINUTE, () => metadataTestHooks.runFigmaPollWithTrigger(projectId, token, 'timer'));
+          assert.deepEqual(fileRequestsFor(requests, key), [`/v1/files/${key}/meta`], `${status}: the timer poll checks the version only`);
+          await assertKeepsVersionNote(projectId, `${status} after a timer poll`);
+          // The watch starts again after a restart.
+          roundTripFakeStore();
+          requests.length = 0;
+          await metadataTestHooks.simulateWatchRestartForTest(projectId);
+          assert.ok(await waitFor(() => metaCountFor(requests, key) >= 1), `${status}: the restarted watch polled`);
+          await new Promise(resolve => setTimeout(resolve, 300));
+          assert.deepEqual(fileRequestsFor(requests, key), [`/v1/files/${key}/meta`], `${status}: no tier 1 after a restart`);
+          await assertKeepsVersionNote(projectId, `${status} after a restart`);
+        } finally {
+          await callIpcRaw('figma:disconnect');
+        }
+      });
+    }
+  });
+
+  schedulerTest('Round 6 (b) (Neon r6 B1b, Fable r6 P1): an already-scanned watched project keeps the note after its next polls, not Ready; a later successful version check clears it', { timeout: 120000 }, async () => {
+    for (const status of [404, 403]) {
+      let dead = false;
+      await withRealParserProject(`PR-7 r6 scanned ${status}`, {
+        respond: (endpoint, { key }) => {
+          if (endpoint === '/v1/me') return apiResponse(200, { id: 'r6-scanned-user' });
+          if (dead && endpoint.startsWith(`/v1/files/${key}`)) return apiResponse(status, {});
+          return null;
+        },
+      }, async ({ projectId, activationToken, key, requests }) => {
+        metadataTestHooks.adoptFigmaIdentity(metadataTestHooks.getFigmaQuotaKeyer().identity('r6-scanned-user'));
+        await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
+        assert.ok(await readSucceeded(projectId), 'setup: the file was read');
+        assert.equal(await workspaceStatusOf(projectId), 'ready', 'setup: Ready');
+        dead = true;
+        await callIpcRaw('figma:disconnect');
+        requests.length = 0;
+        try {
+          assert.equal((await callIpcRaw('figma:connect', 'figd_r6-scanned-token')).success, true);
+          assert.ok(await waitFor(async () => (await callIpcRaw('figma:status')).linkChecksPending === 0));
+          assert.ok(await waitFor(() => metaCountFor(requests, key) >= 2), `${status}: the project polls after its connect check (Fable EM1)`);
+          await new Promise(resolve => setTimeout(resolve, 300));
+          await assertKeepsVersionNote(projectId, `${status} after the initial poll`);
+          const token = metadataTestHooks.getActiveWatchingActivationToken(projectId);
+          await atLaterTime(10 * MINUTE, () => metadataTestHooks.runFigmaPollWithTrigger(projectId, token, 'timer'));
+          assert.deepEqual(tier1For(requests, key), [], `${status}: nothing is read on its own`);
+          assert.equal((await callIpcRaw('figma:status')).metaScopeMissing, false);
+          await assertKeepsVersionNote(projectId, `${status} after a timer poll`);
+          // The file is reachable again: a successful version check of the
+          // same version replaces the note with the stored result.
+          dead = false;
+          requests.length = 0;
+          await atLaterTime(20 * MINUTE, () => metadataTestHooks.runFigmaPollWithTrigger(projectId, token, 'timer'));
+          assert.deepEqual(fileRequestsFor(requests, key), [`/v1/files/${key}/meta`], `${status}: one version check, no read`);
+          assert.notEqual(storedRowOf(projectId).warning, REFUSED_VERSION_NOTE, `${status}: the note is cleared`);
+          const entry = await workspaceEntryOf(projectId);
+          assert.equal(entry.figmaScanStatus, 'ready', `${status}: the stored result shows again`);
+          assert.equal(Object.prototype.hasOwnProperty.call(entry, 'figmaScanNote'), false);
+        } finally {
+          await callIpcRaw('figma:disconnect');
+        }
+      });
+    }
+  });
+
+  schedulerTest('Round 6 (c) (Neon r6 B1c, Fable r6 P2): paused, then Start Watching keeps the note, not "Changed"; Scan Now then reads, and its failure is Blocked', { timeout: 90000 }, async () => {
+    await withRealParserProject('PR-7 r6 start watching', {
+      respond: (endpoint, { key }) => {
+        if (endpoint === '/v1/me') return apiResponse(200, { id: 'r6-start-watching-user' });
+        if (endpoint.startsWith(`/v1/files/${key}`)) return apiResponse(404, {});
+        return null;
+      },
+    }, async ({ projectId, key, requests }) => {
+      metadataTestHooks.adoptFigmaIdentity(metadataTestHooks.getFigmaQuotaKeyer().identity('r6-start-watching-user'));
+      // This project's first scan already ran.
+      learnPolicy({ readFiles: [key], firstScans: [[projectId, key]] });
+      await callIpcRaw('projects:pause', projectId);
+      try {
+        assert.equal((await callIpcRaw('figma:connect', 'figd_r6-start-watching-token')).success, true);
+        assert.ok(await waitFor(async () => (await callIpcRaw('figma:status')).linkChecksPending === 0));
+        await assertKeepsVersionNote(projectId, 'after the connect');
+        requests.length = 0;
+        await callIpcRaw('projects:start-watching', projectId);
+        assert.ok(await waitFor(() => metaCountFor(requests, key) >= 1), 'the first scan checked the version again');
+        await new Promise(resolve => setTimeout(resolve, 300));
+        assert.deepEqual(fileRequestsFor(requests, key), [`/v1/files/${key}/meta`], 'nothing is read on its own');
+        await assertKeepsVersionNote(projectId, 'after Start Watching');
+        // Scan Now on that file is a real read; it fails, so it is Blocked.
+        const token = metadataTestHooks.getActiveWatchingActivationToken(projectId);
+        requests.length = 0;
+        await metadataTestHooks.runFigmaPollWithTrigger(projectId, token, 'manual');
+        assert.ok(tier1For(requests, key).length >= 1, 'Scan Now tried to read');
+        const row = storedRowOf(projectId);
+        assert.equal(row.fileFetchStatus, 'failed');
+        assert.notEqual(row.warning, REFUSED_VERSION_NOTE);
+        assert.equal(await workspaceStatusOf(projectId), 'blocked');
+        assert.equal(Object.prototype.hasOwnProperty.call(await workspaceEntryOf(projectId), 'figmaScanNote'), false);
+        // A later timer poll leaves the blocked status as it is, and its
+        // refused version check is not activity (item 4).
+        requests.length = 0;
+        const later = await atLaterTime(10 * MINUTE, () => metadataTestHooks.runFigmaPollWithTrigger(projectId, token, 'timer'));
+        assert.deepEqual(tier1For(requests, key), []);
+        assert.equal(await workspaceStatusOf(projectId), 'blocked', 'the note does not return over a real failure');
+        assert.equal(later.candidateDiagnostics.readDecisionCounts['version-check-refused'], 1, JSON.stringify(later.candidateDiagnostics));
+        assert.equal(metadataTestHooks.isFigmaPollResultActive(later), false, `the poll is idle: ${JSON.stringify(later)}`);
+      } finally {
+        await callIpcRaw('figma:disconnect');
+      }
+    });
+  });
+
+  schedulerTest('Round 6 item 3 (Neon r6 M1): a direct reconnect whose version check now succeeds clears the note; one still refused keeps it', { timeout: 60000 }, async () => {
+    let metaStatus = 403;
+    await withRealParserProject('PR-7 r6 reconnect', {
+      respond: (endpoint, { key }) => {
+        if (endpoint === '/v1/me') return apiResponse(200, { id: 'r6-reconnect-user' });
+        if (endpoint === `/v1/files/${key}/meta` && metaStatus !== 200) return apiResponse(metaStatus, {});
+        return null;
+      },
+    }, async ({ projectId }) => {
+      metadataTestHooks.adoptFigmaIdentity(metadataTestHooks.getFigmaQuotaKeyer().identity('r6-reconnect-user'));
+      await callIpcRaw('projects:pause', projectId);
+      try {
+        assert.equal((await callIpcRaw('figma:connect', 'figd_r6-reconnect-first')).success, true);
+        assert.ok(await waitFor(async () => (await callIpcRaw('figma:status')).linkChecksPending === 0));
+        await assertKeepsVersionNote(projectId, 'after the first connect');
+        // Still refused: the note again.
+        assert.equal((await callIpcRaw('figma:connect', 'figd_r6-reconnect-second')).success, true);
+        assert.ok(await waitFor(async () => (await callIpcRaw('figma:status')).linkChecksPending === 0));
+        await assertKeepsVersionNote(projectId, 'after a reconnect that is still refused');
+        // Access restored, connect again without disconnecting.
+        metaStatus = 200;
+        assert.equal((await callIpcRaw('figma:connect', 'figd_r6-reconnect-third')).success, true);
+        assert.ok(await waitFor(async () => (await callIpcRaw('figma:status')).linkChecksPending === 0));
+        assert.notEqual(storedRowOf(projectId).warning, REFUSED_VERSION_NOTE, 'the note is cleared');
+        const entry = await workspaceEntryOf(projectId);
+        assert.equal(Object.prototype.hasOwnProperty.call(entry, 'figmaScanNote'), false, 'and its badge field');
+        assert.notEqual(entry.figmaScanStatus, 'blocked');
+      } finally {
+        await callIpcRaw('figma:disconnect');
+      }
+    });
+  });
+
+  schedulerTest('Round 6 item 2: a healthy second file in the same watched project is unaffected: its first scan reads, the refused file gets no tier 1', { timeout: 60000 }, async () => {
+    const deadKey = 'R6DEADSECONDFILE';
+    await withRealParserProject('PR-7 r6 two files', {
+      respond: (endpoint) => {
+        if (endpoint === '/v1/me') return apiResponse(200, { id: 'r6-two-files-user' });
+        if (endpoint.startsWith(`/v1/files/${deadKey}`)) return apiResponse(404, {});
+        return null;
+      },
+    }, async ({ projectId, key, requests }) => {
+      metadataTestHooks.adoptFigmaIdentity(metadataTestHooks.getFigmaQuotaKeyer().identity('r6-two-files-user'));
+      const project = storeInstance.data.projects.find(item => item.id === projectId);
+      project.figmaTrackedFiles = [
+        { key: deadKey, requestedPageId: null, requestedNodeId: null },
+        { key, requestedPageId: null, requestedNodeId: null },
+      ];
+      project.figmaSession = null;
+      roundTripFakeStore();
+      const rowFor = (fileKey) => storeInstance.data.projects.find(item => item.id === projectId)
+        .figmaSession.trackedFiles.find(entry => entry.key === fileKey);
+      requests.length = 0;
+      try {
+        assert.equal((await callIpcRaw('figma:connect', 'figd_r6-two-files-token')).success, true);
+        assert.ok(await waitFor(async () => (await callIpcRaw('figma:status')).linkChecksPending === 0));
+        assert.ok(await waitFor(() => {
+          const healthy = rowFor(key);
+          return !!(healthy && healthy.fileFetchStatus === 'success');
+        }, 5000), `the healthy file's first scan read it: ${JSON.stringify(apiOnly(requests))}`);
+        await new Promise(resolve => setTimeout(resolve, 300));
+        assert.ok(apiOnly(requests).includes(`/v1/files/${key}`), 'the healthy file was read');
+        assert.deepEqual(tier1For(requests, deadKey), [], 'the refused file got no depth=1 and no read');
+        assert.equal(rowFor(deadKey).warning, REFUSED_VERSION_NOTE);
+        assert.notEqual(rowFor(key).warning, REFUSED_VERSION_NOTE);
+        const workspace = await callIpcRaw('projects:get-asset-workspace', projectId);
+        const entries = workspace.trackedFigmaFiles || [];
+        assert.equal(entries.filter(entry => entry.figmaScanNote === 'version-not-checked').length, 1, 'only the refused file');
+        assert.equal(entries.filter(entry => entry.figmaScanStatus === 'ready').length, 1, 'the healthy file is Ready');
+      } finally {
+        await callIpcRaw('figma:disconnect');
+      }
+    });
+  });
+
+  schedulerTest('Round 6 item 4 (Fable r6 M1): a refused version check is not poll activity, so its checks back off 60 → 120 → 240 → 300 s', { timeout: 60000 }, async () => {
+    const { isFigmaPollResultActive } = metadataTestHooks;
+    assert.equal(isFigmaPollResultActive({ errors: ['Metadata fetch failed.'], refusedVersionChecks: 1 }), false, 'its own error is not activity');
+    assert.equal(isFigmaPollResultActive({ errors: ['Metadata fetch failed.', 'Figma file request failed.'], refusedVersionChecks: 1 }), true,
+      'another error still is');
+    assert.equal(isFigmaPollResultActive({ errors: ['Figma file request failed.'] }), true);
+    assert.equal(isFigmaPollResultActive({ candidateDiagnostics: { readDecisionCounts: { 'version-not-checked': 1, 'version-check-refused': 1 } } }), false);
+    for (const status of [404, 403]) {
+      await withRealParserProject(`PR-7 r6 backoff ${status}`, {
+        respond: (endpoint, { key }) => {
+          if (endpoint === '/v1/me') return apiResponse(200, { id: 'r6-backoff-user' });
+          if (endpoint.startsWith(`/v1/files/${key}`)) return apiResponse(status, {});
+          return null;
+        },
+      }, async ({ projectId, key, requests }) => {
+        metadataTestHooks.adoptFigmaIdentity(metadataTestHooks.getFigmaQuotaKeyer().identity('r6-backoff-user'));
+        learnPolicy({ readFiles: [key], firstScans: [[projectId, key]] });
+        await callIpcRaw('projects:pause', projectId);
+        try {
+          assert.equal((await callIpcRaw('figma:connect', 'figd_r6-backoff-token')).success, true);
+          assert.ok(await waitFor(async () => (await callIpcRaw('figma:status')).linkChecksPending === 0));
+          await callIpcRaw('projects:start-watching', projectId);
+          assert.ok(await waitFor(() => metaCountFor(requests, key) >= 2));
+          await new Promise(resolve => setTimeout(resolve, 300));
+          const token = metadataTestHooks.getActiveWatchingActivationToken(projectId);
+          requests.length = 0;
+          const result = await atLaterTime(10 * MINUTE, () => metadataTestHooks.runFigmaPollWithTrigger(projectId, token, 'timer'));
+          const perPoll = apiOnly(requests);
+          // The same requests a poll sent before this round: no new kind.
+          assert.deepEqual(perPoll, status === 403 ? [`/v1/files/${key}/meta`, '/v1/me'] : [`/v1/files/${key}/meta`]);
+          await assertKeepsVersionNote(projectId, `${status} timer poll`);
+          assert.equal(result.refusedVersionChecks, 1, JSON.stringify(result));
+          assert.equal(isFigmaPollResultActive(result), false, `${status}: the poll is idle: ${JSON.stringify(result)}`);
+          // The scheduler with that result, and with the result as bf609e0
+          // classified it (its error counted as activity).
+          const pollsIn = async (pollResult) => {
+            const h = createHarness({ poll: () => pollResult });
+            h.scheduler.register('p1', 1);
+            const intervals = [];
+            const end = h.now + 30 * MINUTE;
+            while (h.scheduler.entry('p1').nextDueAt <= end) {
+              await h.advance(h.scheduler.entry('p1').nextDueAt - h.now);
+              intervals.push(h.scheduler.entry('p1').intervalMs);
+            }
+            return { count: h.polls.length, intervals };
+          };
+          const now = await pollsIn(result);
+          const before = await pollsIn({ ...result, refusedVersionChecks: undefined });
+          assert.deepEqual(now.intervals.slice(0, 4), [120_000, 240_000, 300_000, 300_000], `${status}: the interval grows`);
+          assert.ok(before.intervals.every(interval => interval === 60_000), 'at bf609e0 it stayed at 60 s');
+          assert.ok(now.count * perPoll.length < before.count * perPoll.length,
+            `${status}: ${now.count} polls (${now.count * perPoll.length} requests) in 30 min, against ${before.count} (${before.count * perPoll.length})`);
+        } finally {
+          await callIpcRaw('figma:disconnect');
+        }
+      });
+    }
+  });
+
+  schedulerTest('Round 6 (Neon r6 N6-04): an open file\'s connect check still falls back to depth=1 when its /meta is refused', { timeout: 30000 }, async () => {
+    await withRealParserProject('PR-7 r6 open connect', {
+      respond: (endpoint, { key }) => {
+        if (endpoint === '/v1/me') return apiResponse(200, { id: 'r6-open-connect-user' });
+        if (endpoint === `/v1/files/${key}/meta`) return apiResponse(403, {});
+        return null;
+      },
+    }, async ({ projectId, key, requests }) => {
+      metadataTestHooks.adoptFigmaIdentity(metadataTestHooks.getFigmaQuotaKeyer().identity('r6-open-connect-user'));
+      learnPolicy({ seat: 'high', plans: { [key]: 'pro' } });
+      assert.equal(metadataTestHooks.getFigmaTier1Mode(key), 'open', 'setup: an open file');
+      await callIpcRaw('projects:pause', projectId);
+      requests.length = 0;
+      try {
+        assert.equal((await callIpcRaw('figma:connect', 'figd_r6-open-connect-token')).success, true);
+        assert.ok(await waitFor(async () => (await callIpcRaw('figma:status')).linkChecksPending === 0));
+        assert.ok(apiOnly(requests).includes(`/v1/files/${key}?depth=1`), `the open file used depth=1: ${JSON.stringify(apiOnly(requests))}`);
+        assert.equal((await callIpcRaw('figma:status')).metaScopeMissing, true, 'a readable file whose /meta is refused shows the token lacks it');
+        assert.notEqual(storedRowOf(projectId).warning, REFUSED_VERSION_NOTE, 'no note for an open file');
       } finally {
         await callIpcRaw('figma:disconnect');
       }
