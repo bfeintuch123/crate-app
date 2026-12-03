@@ -200,6 +200,24 @@ const FIGMA_SCAN_STATUS_BADGES = Object.freeze({
   pending: { label: 'Not scanned', className: 'protected figma-scan-pending', title: 'Crate has not read this Figma file yet' },
   waiting: { label: 'Changed', className: 'protected figma-scan-waiting', title: 'This Figma file changed. Crate reads it again soon, or use Scan Now.' },
 });
+// PR-7 round 5c (Bryant): a version check Figma refused at connect.  Main
+// stores this note on the file's row and marks its workspace entry with the
+// fixed value 'version-not-checked'; these texts replace the shared
+// "changed" ones for that case only.
+const FIGMA_VERSION_CHECK_REFUSED_NOTE = "Crate couldn't check this file's version. Use Scan Now to read it.";
+const FIGMA_VERSION_NOT_CHECKED_BADGE = Object.freeze({
+  label: 'Version not checked',
+  className: 'protected figma-scan-waiting',
+  title: FIGMA_VERSION_CHECK_REFUSED_NOTE,
+});
+function getFigmaSourceStatusBadge(file) {
+  if (!file || !FIGMA_SCAN_STATUS_BADGES[file.figmaScanStatus]) return null;
+  if (file.figmaScanStatus === 'waiting' && file.figmaScanNote === 'version-not-checked') return FIGMA_VERSION_NOT_CHECKED_BADGE;
+  return FIGMA_SCAN_STATUS_BADGES[file.figmaScanStatus];
+}
+function isFigmaVersionNotCheckedNote(warning) {
+  return typeof warning === 'string' && warning.trim() === FIGMA_VERSION_CHECK_REFUSED_NOTE;
+}
 // Row text for a figma:scan-progress payload (plan PR-5.5).  The payload has
 // counts and times only; a wait that has passed shows nothing.
 function getFigmaScanProgressText(progress, now = Date.now()) {
@@ -1763,8 +1781,11 @@ function renderFigmaWarningCard(container, warning, retryAt = null, failureCateg
     || getFigmaFailureCategoryFromWarning(message)
     || 'unknown';
   const isInformational = category === 'informational' || category === 'figma-changed';
-  const title = getFigmaFailureTitle(category);
-  const action = getFigmaFailureAction(category, retryAt);
+  // Round 5c: a refused version check has its own heading; the note already
+  // says to use Scan Now, so no second Scan Now line.
+  const versionNotChecked = category === 'figma-changed' && isFigmaVersionNotCheckedNote(message);
+  const title = versionNotChecked ? 'Figma version not checked' : getFigmaFailureTitle(category);
+  const action = versionNotChecked ? '' : getFigmaFailureAction(category, retryAt);
 
   container.classList.remove('hidden');
 
@@ -1788,7 +1809,7 @@ function renderFigmaWarningCard(container, warning, retryAt = null, failureCateg
   noteCopy.className = 'figma-warning-copy';
   noteCopy.textContent = safeMessage;
 
-  container.append(titleEl, actionEl, statusEl, noteTitle, noteCopy);
+  container.append(...(action ? [titleEl, actionEl] : [titleEl]), statusEl, noteTitle, noteCopy);
 }
 
 function updateNamingPreview() {
@@ -3695,7 +3716,7 @@ function createAssetFileRow(
     appendAssetFileRemovalAction(row, project, file, { recovery: true });
   } else if (protectedSource && file.virtualFigmaSource === true && FIGMA_SCAN_STATUS_BADGES[file.figmaScanStatus]) {
     // A Figma source is "Ready" only when the last scan read it completely.
-    const badge = FIGMA_SCAN_STATUS_BADGES[file.figmaScanStatus];
+    const badge = getFigmaSourceStatusBadge(file);
     appendFileStatusBadge(row, badge.label, badge.className, badge.title);
   } else if (protectedSource) {
     appendFileStatusBadge(row, file.selectionUnavailable ? 'Unavailable' : 'Ready', 'protected', file.selectionUnavailable ? 'Refresh the project to check this working file’s selection.' : 'Working files are always included');
@@ -4105,12 +4126,16 @@ function renderAssetWorkspace(project, options = {}, presentedFiles = null) {
   const figmaSourceFiles = [];
   const trackedFigmaFiles = Array.isArray(options.trackedFigmaFiles) ? options.trackedFigmaFiles : null;
   const figmaScanStatusByIdentity = new Map();
+  const figmaScanNoteByIdentity = new Map();
   for (const trackedFile of trackedFigmaFiles || []) {
     const identity = typeof trackedFile?.figmaSourceIdentity === 'string' ? trackedFile.figmaSourceIdentity.trim() : '';
     const status = Object.prototype.hasOwnProperty.call(FIGMA_SCAN_STATUS_BADGES, trackedFile?.figmaScanStatus)
       ? trackedFile.figmaScanStatus
       : null;
-    if (identity && status && !figmaScanStatusByIdentity.has(identity)) figmaScanStatusByIdentity.set(identity, status);
+    if (identity && status && !figmaScanStatusByIdentity.has(identity)) {
+      figmaScanStatusByIdentity.set(identity, status);
+      if (trackedFile.figmaScanNote === 'version-not-checked') figmaScanNoteByIdentity.set(identity, 'version-not-checked');
+    }
   }
   for (const file of files) {
     if (file?.appFamily !== 'figma' || typeof file.sourceName !== 'string' || !file.sourceName.trim()) continue;
@@ -4138,8 +4163,11 @@ function renderAssetWorkspace(project, options = {}, presentedFiles = null) {
       sourceRecoveryAllowed: false,
       excluded: false,
       figmaScanStatus: identity ? figmaScanStatusByIdentity.get(identity) || null : null,
+      ...(identity && figmaScanNoteByIdentity.has(identity) ? { figmaScanNote: 'version-not-checked' } : {}),
       visualIdentity: identity ? `figma-source:${identity}` : null,
-      visualRevision: identity ? `figma-source:${identity}:${figmaScanStatusByIdentity.get(identity) || 'none'}` : null,
+      visualRevision: identity
+        ? `figma-source:${identity}:${figmaScanStatusByIdentity.get(identity) || 'none'}${figmaScanNoteByIdentity.has(identity) ? ':version-not-checked' : ''}`
+        : null,
     });
   }
   // Merge the authoritative safe tracked-file projection with materialized
@@ -4175,9 +4203,10 @@ function renderAssetWorkspace(project, options = {}, presentedFiles = null) {
         figmaScanStatus: Object.prototype.hasOwnProperty.call(FIGMA_SCAN_STATUS_BADGES, trackedFile?.figmaScanStatus)
           ? trackedFile.figmaScanStatus
           : null,
+        ...(trackedFile?.figmaScanNote === 'version-not-checked' ? { figmaScanNote: 'version-not-checked' } : {}),
         visualIdentity: identity ? `figma-source:${identity}` : null,
         visualRevision: identity
-          ? `figma-source:${identity}:${Object.prototype.hasOwnProperty.call(FIGMA_SCAN_STATUS_BADGES, trackedFile?.figmaScanStatus) ? trackedFile.figmaScanStatus : 'none'}`
+          ? `figma-source:${identity}:${Object.prototype.hasOwnProperty.call(FIGMA_SCAN_STATUS_BADGES, trackedFile?.figmaScanStatus) ? trackedFile.figmaScanStatus : 'none'}${trackedFile?.figmaScanNote === 'version-not-checked' ? ':version-not-checked' : ''}`
           : null,
       });
   }
@@ -6214,13 +6243,7 @@ function renderPackageReview(project, review, message = '', suppliedLease = null
   const modalWarning = $('#modal-figma-warning');
   if (modalWarning) {
     const warning = hasFigmaContext ? getProjectFigmaWarning(project) : '';
-    const retryAt = getProjectFigmaRateLimitRetryAt(project);
-    const failureCategory = getProjectFigmaFailureCategory(project);
-    const displayWarning = getFigmaWarningDisplayText(warning, retryAt, failureCategory);
-    const recoveryAction = warning ? getFigmaFailureAction(failureCategory || 'unknown', retryAt) : '';
-    modalWarning.textContent = [displayWarning, recoveryAction]
-      .filter(Boolean)
-      .join(' ');
+    modalWarning.textContent = warning ? getPackageReviewFigmaWarningLine(project) : '';
     modalWarning.style.display = warning ? 'block' : 'none';
   }
   const presentationReminder = $('#modal-presentation-reminder');
@@ -6450,6 +6473,20 @@ function formatFigmaStillReadingMessage(diagnostics) {
   const megabytes = getSafePackageReviewDiagnosticInteger(diagnostics && diagnostics.figmaReadMegabytes);
   const progress = megabytes !== null && megabytes >= 1 ? `${megabytes} MB read so far` : 'just started';
   return `Crate is still reading this Figma file (${progress}). No package was written. Try again in a moment.`;
+}
+
+// Package Review's Figma line: the project's note and its recovery action.
+function getPackageReviewFigmaWarningLine(project) {
+  const warning = getProjectFigmaWarning(project);
+  if (!warning) return '';
+  const retryAt = getProjectFigmaRateLimitRetryAt(project);
+  const failureCategory = getProjectFigmaFailureCategory(project);
+  const displayWarning = getFigmaWarningDisplayText(warning, retryAt, failureCategory);
+  // Round 5c: the refused-version-check note is the whole line.
+  const recoveryAction = failureCategory === 'figma-changed' && isFigmaVersionNotCheckedNote(warning)
+    ? ''
+    : getFigmaFailureAction(failureCategory || 'unknown', retryAt);
+  return [displayWarning, recoveryAction].filter(Boolean).join(' ');
 }
 
 function getPackageReviewRecoveryMessage(error, diagnostics = null, project = null) {

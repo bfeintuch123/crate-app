@@ -8819,10 +8819,17 @@ async function getProjectAssetWorkspace(projectId, retryCount = 0) {
     } catch (_) {
       sessionEntry = null;
     }
+    const figmaScanStatus = getFigmaTrackedFileScanStatus(sessionEntry, figmaScanInFlight);
     return {
       displayName,
       ...(figmaSourceIdentity ? { figmaSourceIdentity } : {}),
-      figmaScanStatus: getFigmaTrackedFileScanStatus(sessionEntry, figmaScanInFlight),
+      figmaScanStatus,
+      // PR-7 round 5c: one fixed value, only for a version check Figma
+      // refused at connect (the row round 5b stores), so the badge can say
+      // so.  No name, key, link, note text or identity.
+      ...(figmaScanStatus === 'waiting' && sessionEntry && sessionEntry.warning === FIGMA_VERSION_CHECK_REFUSED_NOTE
+        ? { figmaScanNote: 'version-not-checked' }
+        : {}),
     };
   });
   return {

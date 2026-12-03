@@ -1520,6 +1520,10 @@ function schedulerCases() {
   });
 
   const REFUSED_VERSION_NOTE = "Crate couldn't check this file's version. Use Scan Now to read it.";
+  const workspaceEntryOf = async (projectId) => {
+    const workspace = await callIpcRaw('projects:get-asset-workspace', projectId);
+    return workspace && workspace.trackedFigmaFiles ? workspace.trackedFigmaFiles[0] || null : null;
+  };
   const workspaceStatusOf = async (projectId) => {
     const workspace = await callIpcRaw('projects:get-asset-workspace', projectId);
     return workspace && workspace.trackedFigmaFiles && workspace.trackedFigmaFiles[0]
@@ -1556,11 +1560,23 @@ function schedulerCases() {
           assert.equal(deadRow.failureCategory, 'figma-changed', 'the informational "Use Scan Now" path');
           assert.notEqual(deadRow.fileFetchStatus, 'failed');
           assert.equal(await workspaceStatusOf(dead.projectId), 'waiting', 'its badge is not Blocked');
+          // Round 5c: one fixed value tells the renderer this case, and
+          // nothing private travels with it.
+          const deadEntry = await workspaceEntryOf(dead.projectId);
+          assert.equal(deadEntry.figmaScanNote, 'version-not-checked');
+          assert.deepEqual(Object.keys(deadEntry).sort(), ['displayName', 'figmaScanNote', 'figmaScanStatus', 'figmaSourceIdentity']);
+          const deadEntryJson = JSON.stringify(deadEntry);
+          assert.equal(deadEntryJson.includes(deadKey), false, 'no file key');
+          assert.equal(deadEntryJson.includes(REFUSED_VERSION_NOTE), false, 'no note text');
           // The healthy project still uses /meta for its version checks.
           api.version = String(Number(api.version) + 1);
           requests.length = 0;
           await atLaterTime(10 * MINUTE, () => metadataTestHooks.runFigmaPollWithTrigger(healthyId, healthyToken, 'timer'));
           assert.deepEqual(apiOnly(requests), [`/v1/files/${healthyKey}/meta`], `${status}: the healthy project keeps its tier 3 check`);
+          // An ordinary waiting file carries no such field.
+          const healthyEntry = await workspaceEntryOf(healthyId);
+          assert.equal(healthyEntry.figmaScanStatus, 'waiting');
+          assert.equal(Object.prototype.hasOwnProperty.call(healthyEntry, 'figmaScanNote'), false);
           // The packaging guard: a package scan reads the file first; the
           // read fails, so packaging stays blocked.
           requests.length = 0;
@@ -1573,6 +1589,7 @@ function schedulerCases() {
           assert.equal(deadRow.fileFetchStatus, 'failed');
           assert.notEqual(deadRow.warning, REFUSED_VERSION_NOTE);
           assert.equal(await workspaceStatusOf(dead.projectId), 'blocked');
+          assert.equal(Object.prototype.hasOwnProperty.call(await workspaceEntryOf(dead.projectId), 'figmaScanNote'), false);
         } finally {
           await callIpcRaw('figma:disconnect');
           await callIpcRaw('projects:delete', dead.projectId);
