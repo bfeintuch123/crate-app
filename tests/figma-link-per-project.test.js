@@ -7827,8 +7827,8 @@ test('fix 6 (Astra r5 High 4): a first package scan that fails after a written b
 // same file, linked again, finishes them.
 
 const unfinishedUnlinkedNotice = count => (count === 1
-  ? '1 Figma asset is not included because its Figma import did not finish before the link was removed. It is still in your project. Link the same Figma file again to finish importing it.'
-  : `${count} Figma assets are not included because their Figma import did not finish before the link was removed. They are still in your project. Link the same Figma file again to finish importing them.`);
+  ? '1 Figma asset didn’t finish importing and won’t be packaged. It’s still in your project. Reconnect the same Figma file to finish.'
+  : `${count} Figma assets didn’t finish importing and won’t be packaged. They’re still in your project. Reconnect the same Figma file to finish.`);
 
 async function interruptFirstImportThenUnlink(scopeMode, name) {
   storedFigmaToken = null;

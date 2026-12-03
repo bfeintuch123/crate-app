@@ -2077,7 +2077,8 @@ test('fix 6 (route A): unfinished rows of an unlinked file are left out with a n
   assert.equal(api.getFigmaUnlinkedUnfinishedImportNotice(unlinked), api.MANY.replace('{count}', '2'));
   assert.equal(api.getFigmaUnlinkedUnfinishedImportNotice({ ...unlinked, files: [row('A')] }), api.ONE);
   assert.equal(api.getFigmaUnlinkedUnfinishedImportNotice({ ...unlinked, figmaUnfinishedImportFileKeys: [] }), null);
-  assert.match(api.MANY, /^\{count\} Figma assets are not included because their Figma import did not finish before the link was removed\./);
+  assert.equal(api.MANY, '{count} Figma assets didn’t finish importing and won’t be packaged. They’re still in your project. Reconnect the same Figma file to finish.', 'the approved copy');
+  assert.equal(api.ONE, '1 Figma asset didn’t finish importing and won’t be packaged. It’s still in your project. Reconnect the same Figma file to finish.');
   // A different file linked: still left out, still said, and a finish of
   // the linked files keeps A unfinished.
   const other = project(['B']);
