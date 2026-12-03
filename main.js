@@ -3333,17 +3333,34 @@ function figmaVersionNoteFields(scopeMode) {
     assetFetchFailureReason: null,
     readDeferredReason: 'low-seat',
     readDeferredUntil: null,
+    // PR-7 fix round 7 (Astra A1): the refusal itself, kept apart from what
+    // the row shows.  A wait may show its own text on top; only a read or a
+    // successful /meta for this file clears it.
+    versionCheckRefused: true,
   };
 }
 
-// Whether a session's tracked file shows the note now.
-function hasFigmaVersionNote(trackedFile) {
-  return !!(trackedFile && trackedFile.warning === FIGMA_VERSION_CHECK_REFUSED_NOTE);
+// Whether Figma refused this tracked file's version check, with no read or
+// successful version check since (fix round 7: the field, not the text).
+function hasFigmaVersionRefusal(trackedFile) {
+  return !!(trackedFile && trackedFile.versionCheckRefused === true);
 }
 
-function markFigmaFileUnavailableAfterConnect(projectId, trackedFile, scopeMode) {
+// Keeps a refusal on a rebuilt or restored tracked-file entry.  The entry
+// shows the note unless it has a warning of its own (a wait, a scope
+// problem), which stays on top until it ends (fix round 7).
+function keepFigmaVersionRefusal(entry, scopeMode) {
+  if (!entry) return entry;
+  if (entry.warning) entry.versionCheckRefused = true;
+  else Object.assign(entry, figmaVersionNoteFields(scopeMode));
+  return entry;
+}
+
+function markFigmaFileUnavailableAfterConnect(projectId, trackedFile, scopeMode, verifiedPreflights = []) {
   ensureProjectFigmaSession(projectId);
-  const cleared = clearProjectFigmaConnectionUnavailable(projectId, []);
+  // Fix round 7 (Astra A2): the files this connect checked before the
+  // refused one keep their own results (a 200 clears a file's note).
+  const cleared = clearProjectFigmaConnectionUnavailable(projectId, verifiedPreflights);
   const merged = mergeFigmaScopeEntriesIntoSession(projectId, [{
     fileKey: trackedFile.key,
     primaryKey: trackedFile.key,
@@ -3364,10 +3381,9 @@ function buildFigmaSessionSnapshotKeepingVersionNotes(project, settings = {}) {
     : [];
   let carried = false;
   for (const trackedFile of snapshot.trackedFiles) {
-    if (trackedFile.warning) continue;
     const before = previous.find(entry => entry && entry.key === trackedFile.key);
-    if (!hasFigmaVersionNote(before)) continue;
-    Object.assign(trackedFile, figmaVersionNoteFields(snapshot.scopeMode));
+    if (!hasFigmaVersionRefusal(before)) continue;
+    keepFigmaVersionRefusal(trackedFile, snapshot.scopeMode);
     carried = true;
   }
   if (carried) snapshot.warnings = rebuildFigmaSessionWarnings(snapshot);
@@ -3446,7 +3462,7 @@ function startFigmaConnectPreflights() {
         // connection either.  Only that file shows it, as an informational
         // note; the token is not judged and the project keeps polling.
         if (preflight.error === 'figma_file_unavailable' && preflight.failedFile) {
-          if (markFigmaFileUnavailableAfterConnect(projectId, preflight.failedFile, scopeModeOf(latest))) {
+          if (markFigmaFileUnavailableAfterConnect(projectId, preflight.failedFile, scopeModeOf(latest), preflight.verifiedPreflights || [])) {
             sendToRenderer('project:updated', { projectId });
           }
           startFigmaPollingAfterLinkCheck(projectId);
@@ -4401,7 +4417,13 @@ async function preflightProjectFigmaConnection(project, { signal = null, connect
       return {
         success: false,
         error: preflight.error,
-        ...(preflight.fileUnavailableReason ? { failedFile: trackedFile, fileUnavailableReason: preflight.fileUnavailableReason } : {}),
+        // Fix round 7 (Astra A2): with the results of the files checked
+        // before it, so a sibling's refusal does not discard them.
+        ...(preflight.fileUnavailableReason ? {
+          failedFile: trackedFile,
+          fileUnavailableReason: preflight.fileUnavailableReason,
+          verifiedPreflights: preflights.slice(),
+        } : {}),
       };
     }
     preflights.push(preflight);
@@ -4655,6 +4677,15 @@ function migrateProjectFigmaLinkPrivacy(project) {
         scopeMode: FIGMA_SCOPE_CURRENT_PAGE,
       };
     });
+    // PR-7 fix round 7 (Astra A1): a stored version refusal of the same file
+    // is kept, whatever the entry shows now.
+    session.trackedFiles.forEach((entry, index) => {
+      const locator = mergedProjectLocators[index];
+      const source = normalizedSessionEntries.find(candidate => figmaLocatorMatches(locator, candidate.locator));
+      if (source && source.rawEntry && source.rawEntry.versionCheckRefused === true) {
+        session.trackedFiles[index] = keepFigmaVersionRefusal({ ...entry }, rebuiltSession.scopeMode);
+      }
+    });
     session.sessionWarnings = (Array.isArray(session.sessionWarnings) ? session.sessionWarnings : [])
       .map(warning => sanitizeStoredFigmaSessionText(warning, 500))
       .filter(Boolean);
@@ -4756,16 +4787,25 @@ function clearProjectFigmaConnectionUnavailable(projectId, verifiedPreflights = 
       const trackedFile = session.trackedFiles[index];
       // A connect whose check of the file now succeeds also clears the
       // refused-version-check note (fix round 6, Neon M1).
-      if (
-        trackedFile.statusReason !== FIGMA_CONNECTION_STATUS_REASON &&
-        trackedFile.warning !== FIGMA_CONNECTION_WARNING &&
-        !hasFigmaVersionNote(trackedFile)
-      ) continue;
+      const connectionMarked = trackedFile.statusReason === FIGMA_CONNECTION_STATUS_REASON ||
+        trackedFile.warning === FIGMA_CONNECTION_WARNING;
+      if (!connectionMarked && !hasFigmaVersionRefusal(trackedFile)) continue;
       const rebuiltReplacement = rebuilt.trackedFiles[index];
       const verified = verifiedPreflights[index] || null;
       if (!rebuiltReplacement || !verified || !verified.scope) continue;
-      // The note goes only when this file's own /meta answered.
-      if (hasFigmaVersionNote(trackedFile) && verified.metaUnavailable === true) continue;
+      // The refusal goes only when this file's own /meta answered.  Without
+      // that, a lifted connection mark shows the note again (fix round 7).
+      if (hasFigmaVersionRefusal(trackedFile) && verified.metaUnavailable === true) {
+        if (connectionMarked) {
+          Object.assign(trackedFile, figmaVersionNoteFields(session.scopeMode));
+          changed = true;
+        }
+        continue;
+      }
+      if (trackedFile.versionCheckRefused !== undefined) {
+        delete trackedFile.versionCheckRefused;
+        changed = true;
+      }
       const replacement = {
         ...rebuiltReplacement,
         ...(verified.resolvedKey ? { resolvedKey: verified.resolvedKey } : {}),
@@ -5021,6 +5061,20 @@ function mergeFigmaScopeEntriesIntoSession(projectId, scopeEntries = []) {
       const nextResolvedKey = typeof nextScope.fileKey === 'string' && nextScope.fileKey.trim()
         ? nextScope.fileKey.trim()
         : trackedFile.resolvedKey;
+      // PR-7 fix round 7: the version refusal is set by the note's entry and
+      // cleared by a read (or a reused read of a checked version) or by an
+      // entry that says the version check succeeded.  Anything else (a wait,
+      // a deferral) leaves it as it is.
+      const nextVersionCheckRefused = hasScopeField('versionCheckRefused')
+        ? nextScope.versionCheckRefused === true
+        : ((nextScope.readDecision === 'read' || nextScope.readDecision === 'reused')
+          ? false
+          : trackedFile.versionCheckRefused === true);
+      if ((trackedFile.versionCheckRefused === true) !== nextVersionCheckRefused) {
+        if (nextVersionCheckRefused) trackedFile.versionCheckRefused = true;
+        else delete trackedFile.versionCheckRefused;
+        changed = true;
+      }
 
       if (trackedFile.lockStatus !== nextLockStatus) {
         trackedFile.lockStatus = nextLockStatus;
@@ -8931,7 +8985,7 @@ async function getProjectAssetWorkspace(projectId, retryCount = 0) {
       // PR-7 round 5c: one fixed value, only for a version check Figma
       // refused at connect (the row round 5b stores), so the badge can say
       // so.  No name, key, link, note text or identity.
-      ...(figmaScanStatus === 'waiting' && sessionEntry && sessionEntry.warning === FIGMA_VERSION_CHECK_REFUSED_NOTE
+      ...(figmaScanStatus === 'waiting' && hasFigmaVersionRefusal(sessionEntry)
         ? { figmaScanNote: 'version-not-checked' }
         : {}),
     };
@@ -10554,6 +10608,12 @@ function clearFigmaRateLimitState(projectId) {
       }
       if (normalizeFigmaFailureCategory(trackedFile.failureCategory) === 'rate-limited') {
         trackedFile.failureCategory = null;
+        changed = true;
+      }
+      // PR-7 fix round 7 (Astra A1): the wait is over; a file whose version
+      // check Figma refused shows its note again.
+      if (hasFigmaVersionRefusal(trackedFile) && !trackedFile.warning) {
+        Object.assign(trackedFile, figmaVersionNoteFields(session.scopeMode));
         changed = true;
       }
     }
@@ -16599,7 +16659,7 @@ async function readFigmaScanOutcome({
     // files of the project follow their own rules.
     const automaticTrigger = trigger === 'timer' || trigger === 'initial';
     const versionNoteKeys = new Set(automaticTrigger
-      ? rawTrackedFiles.filter(hasFigmaVersionNote).map(entry => entry.key)
+      ? rawTrackedFiles.filter(hasFigmaVersionRefusal).map(entry => entry.key)
       : []);
     const keepsVersionNote = (primaryKey) => versionNoteKeys.has(primaryKey);
     const versionNoteScanKeys = scanTrackedFiles
@@ -16648,6 +16708,13 @@ async function readFigmaScanOutcome({
         let decision = readDecider.decide(request);
         if (!decision) {
           decision = gateFigmaReadForRateLimits({ projectId, trigger, request, readDecider });
+        }
+        // PR-7 fix round 7: a refused file whose version check answered this
+        // time is no longer refused; the entry it reports says so (a read's
+        // entry ends the refusal as well).
+        if (decision && decision.scopeEntry && keepsVersionNote(request.primaryKey) &&
+            request.metadataRefused !== true && request.metadataFailed !== true) {
+          decision = { ...decision, scopeEntry: { ...decision.scopeEntry, versionCheckRefused: false } };
         }
         const waitUntil = decision && (Number.isSafeInteger(decision.waitUntil)
           ? decision.waitUntil
