@@ -7011,3 +7011,96 @@ test('a link edit that fails during a connect check does not throw away the chec
   assert.notEqual(tracked.statusReason, 'figma-connection-invalid', 'the passing check clears "not connected"');
   await waitForActiveFigmaPollerCount(1);
 });
+// PROBE (delta review r2, reviewer "fable", PR #385 head c3f5b2b).
+// Append this whole block to the END of tests/figma-link-per-project.test.js.
+// It uses only that file's own harness and synthetic fixtures.
+//
+// Claim under test (finding N1): after a package scan in the same app run,
+// watching again rebuilds the Figma session without a resolved page, and the
+// first unchanged poll no longer restores the stored page lock, because
+// applyFigmaReadOrder strips the lock fields of every entry the poll did not
+// read once a package scan has written a newer read number.
+//
+// Expected at c3f5b2b: both "control" tests pass, both "after a package scan"
+// tests fail.  Expected on v2.4.x behavior (and after a fix): all four pass.
+// If a "control" test fails, the fixture is wrong, not the finding.
+
+function r2ProbeNodeLinkFetch(apiRequests, state) {
+  const base = lowSeatFigmaFetch(apiRequests, state);
+  return async (rawUrl, options) => {
+    const url = new URL(rawUrl);
+    // A page list, in case the link check or the version fallback asks for it.
+    if (url.hostname !== 'cdn.figma.test' && `${url.pathname}${url.search}` === '/v1/files/FIG22?depth=1') {
+      apiRequests.push('/v1/files/FIG22?depth=1');
+      return figmaApiResponse(200, {
+        version: state.version,
+        document: { id: '0:0', type: 'DOCUMENT', children: [{ id: '1:1', type: 'CANVAS', name: 'Page One' }] },
+      });
+    }
+    return base(rawUrl, options);
+  };
+}
+
+for (const withPackageScan of [false, true]) {
+  const label = withPackageScan ? 'after a package scan' : 'control';
+
+  // Probe 1: the existing P1D fixture (a page-id link).  The session rebuild
+  // locks the page from the link itself, so only the page NAME shows the
+  // missing replay.
+  test(`r2 probe 1 (fable N1, ${label}): watching again, the first unchanged poll restores the stored page name`, async () => {
+    const apiRequests = [];
+    const state = { version: '7', images: ['img-a'], metaGate: null, imagesGate: null };
+    useRealFigmaAutoTrackScan = true;
+    fetchHandler = lowSeatFigmaFetch(apiRequests, state);
+    const project = await createConnectedFigmaProject(`R2 Probe Name ${label}`);
+    await waitForFigmaPollTimer();
+    assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+    await waitForProject(project.id, item => figmaAutoCount(item) === 1, 'the first read imports its asset');
+    assert.equal((await projectById(project.id)).figmaSession.trackedFiles[0].lockedPageName, 'Page One',
+      'fixture: the first read names the locked page');
+    if (withPackageScan) assert.equal((await callIpc('projects:pre-package-scan', project.id)).error, undefined);
+    await callIpc('projects:pause', project.id);
+    const documentReads = () => apiRequests.filter(endpoint => endpoint === '/v1/files/FIG22').length;
+    const readsBefore = documentReads();
+    rendererMessages.length = 0;
+    await callIpc('projects:start-watching', project.id);
+    await waitForRendererMessage('figma:scan-complete', message => message.data && message.data.projectId === project.id, 3000);
+    await new Promise(resolve => originalSetTimeout(resolve, 150));
+    assert.equal(documentReads(), readsBefore, 'fixture: the poll after watching again read nothing');
+    const tracked = (await projectById(project.id)).figmaSession.trackedFiles[0];
+    assert.equal(tracked.lockedPageName, 'Page One', 'the stored page name is back after the first unchanged poll');
+  });
+
+  // Probe 2: a node link (no page-id).  The session rebuild leaves the page
+  // "pending", so the missing replay leaves the file without a lock.
+  test(`r2 probe 2 (fable N1, ${label}): watching again with a node link, the first unchanged poll restores the page lock and the file reads as ready`, async () => {
+    const apiRequests = [];
+    const state = { version: '7', images: ['img-a'], metaGate: null, imagesGate: null };
+    useRealFigmaAutoTrackScan = true;
+    fetchHandler = r2ProbeNodeLinkFetch(apiRequests, state);
+    storedFigmaToken = 'test-token';
+    const project = await callIpc('projects:create', `R2 Probe Lock ${label}`, 'branding', 'current-page',
+      'https://www.figma.com/file/FIG22/Brand-Cloud?node-id=1-1');
+    assert.ok(project && project.id);
+    await new Promise(resolve => originalSetTimeout(resolve, 20));
+    await waitForFigmaPollTimer();
+    assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+    await waitForProject(project.id, item => figmaAutoCount(item) === 1, 'the first read imports its asset');
+    const first = (await projectById(project.id)).figmaSession.trackedFiles[0];
+    assert.deepEqual({ lockStatus: first.lockStatus, lockedPageId: first.lockedPageId },
+      { lockStatus: 'locked', lockedPageId: '1:1' }, 'fixture: the first read locks the page');
+    if (withPackageScan) assert.equal((await callIpc('projects:pre-package-scan', project.id)).error, undefined);
+    await callIpc('projects:pause', project.id);
+    rendererMessages.length = 0;
+    await callIpc('projects:start-watching', project.id);
+    await waitForRendererMessage('figma:scan-complete', message => message.data && message.data.projectId === project.id, 3000);
+    await new Promise(resolve => originalSetTimeout(resolve, 150));
+    const tracked = (await projectById(project.id)).figmaSession.trackedFiles[0];
+    const workspace = await callIpc('projects:get-asset-workspace', project.id);
+    assert.deepEqual({
+      lockStatus: tracked.lockStatus,
+      lockedPageId: tracked.lockedPageId,
+      status: workspace.trackedFigmaFiles[0].figmaScanStatus,
+    }, { lockStatus: 'locked', lockedPageId: '1:1', status: 'ready' });
+  });
+}
