@@ -1666,8 +1666,13 @@ test('fix 5 (Sol r4 2): a moved frame gets its new page read, and a rejection th
   assert.equal(vanishedResult.assets.length, 0);
   // Control: with no refusal, a missing page and node keep PR-3b-3's walk.
   const gone = loadParserWithFetch(figmaFor(SMALL, { limit: 1e9 }, { ...notFoundOn(oldPage), ...notFoundOn(linkedNode) }));
-  await extract(gone.parser, scope, { policy });
-  assert.deepEqual(endpoints(gone.requests), [oldPage, linkedNode, '/files/K'], 'a 404 alone: the whole-document walk');
+  const goneResult = await extract(gone.parser, scope, { policy });
+  assert.deepEqual(tier1(gone.requests), [oldPage, linkedNode, '/files/K'], 'a 404 alone: the whole-document walk');
+  // The walk found the frame (and its image fill) on its new page, so the
+  // ordinary image-fill map follows (fix round 5B: CI run 47135800300).
+  assert.deepEqual(endpoints(gone.requests).slice(3), ['/files/K/images'], 'then only the image-fill map');
+  assert.equal(goneResult.scope.lockStatus, 'locked');
+  assert.equal(goneResult.scope.lockedPageId, '1:2');
 });
 
 for (const [status, reason] of [[401, 'invalid-token'], [403, 'access-denied'], [429, 'rate-limited']]) {
