@@ -453,6 +453,23 @@ test('a process of the run that is exiting is let through for a second, counted 
   assert.equal(owned.get(102).megabytes, 120);
 });
 
+test('an exiting row the guard may not count leaves the exiting figures alone: a process outside the run read in full, and one it never saw before', () => {
+  const clock = { now: 0 };
+  const ownership = newOwnership(clock);
+  applied(ownership, [...tree(full102), ...stranger], true);
+  // 200 was read in full but is outside the run; 106 was never seen before and is listed only as exiting.
+  clock.now += 55;
+  applied(ownership, [...tree(full102), exitingRow(200, 1, 200, { start: 'started-200' }), stranger[1], exitingRow(106, 101, RUNNER, { start: 'started-106' })], true);
+  clock.now += 55;
+  applied(ownership, [...tree(full102), stranger[1]], true);
+  assert.equal(ownership.readFailure(), null);
+  assert.deepEqual(ownership.exitingStats, { processes: 0, longestMilliseconds: 0, largest: null });
+  // The run's own process, read in full and then exiting, is counted.
+  clock.now += 55;
+  applied(ownership, tree(exitingRow(102, 101, RUNNER, { start: 'started-102' })), true);
+  assert.equal(ownership.exitingStats.processes, 1);
+});
+
 test('the exiting second ends exactly at 1000 ms: not stopped at 1000, stopped at 1000.25, with the figure as measured', () => {
   const clock = { now: 0 };
   const ownership = newOwnership(clock);
@@ -1511,9 +1528,28 @@ function assertReport(result, pid, { scans, exiting }) {
   return report;
 }
 
+// The summary line "N processes were let through while exiting" counts every process of the run
+// that a scan showed exiting: the fault's target, and any process of the fixture's tree that a real
+// scan caught in the moment it ended by itself (`short-lived` at 400 ms, the test file's own process
+// at the end of a run). Those catches are rare and real, so the count is held between the target's
+// own count and that plus the processes of the fixture's tree (its pid file) that faulty-guard
+// reports it handed the guard as exiting besides the target. A process outside the run never
+// raises that bound, as the guard may never count one (see the ownership test above). With no
+// other tree process shown exiting, the bound is the exact count.
+const REPORT_EXITING = { CRATE_GUARD_REPORT_EXITING: '1' };
+function assertLetThrough(result, target) {
+  const summary = /^run-tests: memory guard: (\d+) processes were let through while exiting/m.exec(result.stderr);
+  const besides = /^faulty-guard: shown exiting besides \S+: (\d+)$/m.exec(result.stderr);
+  assert.ok(besides, result.stderr);
+  const counted = summary ? Number(summary[1]) : 0;
+  const others = Number(besides[1]);
+  assert.ok(counted >= target && counted <= target + others,
+    `let through while exiting: ${counted}; expected ${target}, or up to ${target + others} with ${others} other processes shown exiting`);
+}
+
 test('a process that answers "no such process" to both reads for too long stops the run after the same samples, and the report says what was known of it', { timeout: 60000 }, async t => {
   const { environment, recorded, allGone, bystanderSurvived } = scenario(t);
-  const result = await startGuard([descendants], { ...environment('idle'), CRATE_GUARD_FAULT: 'no-such-process:nested' }, faultyGuard).done;
+  const result = await startGuard([descendants], { ...environment('idle'), ...REPORT_EXITING, CRATE_GUARD_FAULT: 'no-such-process:nested' }, faultyGuard).done;
   const nested = recorded().get('nested');
   // Exit status, message and sample count are those of the guard without this report.
   assert.equal(result.code, EXIT_GUARD_FAILURE, result.stderr);
@@ -1521,7 +1557,7 @@ test('a process that answers "no such process" to both reads for too long stops 
   assert.match(result.stderr, /run-tests: Every process of the run has ended\./);
   assert.ok(result.seconds < 15, `took ${result.seconds} s`);
   assertReport(result, nested, { scans: UNREADABLE_SAMPLES + 1, exiting: false });
-  assert.doesNotMatch(result.stderr, /let through while exiting/);
+  assertLetThrough(result, 0);
   await allGone(['nested', 'nested-child', 'short-lived', 'ready']);
   assert.equal(bystanderSurvived(), true);
 });
@@ -1529,12 +1565,13 @@ test('a process that answers "no such process" to both reads for too long stops 
 test('a process that is exiting and gone within a second does not stop the run, and the summary says so', { timeout: 60000 }, async t => {
   const { environment, allGone, bystanderSurvived } = scenario(t);
   // Six scans exiting, more than the three samples a process answering "no such process" to both reads gets.
-  const result = await startGuard([descendants], { ...environment('short'), CRATE_GUARD_FAULT: 'exiting-then-gone:nested' }, faultyGuard).done;
+  const result = await startGuard([descendants], { ...environment('short'), ...REPORT_EXITING, CRATE_GUARD_FAULT: 'exiting-then-gone:nested' }, faultyGuard).done;
   assert.equal(result.code, 0, result.stderr);
   assert.match(result.stdout, /^# pass 1$/m);
   assert.doesNotMatch(result.stderr, /CANNOT READ|EXCEEDED|INCOMPLETE|About process/);
   assert.match(result.stderr, /^run-tests: memory guard: \d+ samples, peak \d+ MB in one process and \d+ MB in total \(limits [\d.]+ GB, [\d.]+ GB, \d+ s\)$/m);
-  assert.match(result.stderr, /^run-tests: memory guard: 1 processes were let through while exiting, the longest seen exiting for \d+ ms \(1000 ms allowed\); the largest usage read while exiting was [\d.]+ MB resident and 0\.0 MB footprint, against [\d.]+ MB at its last full reading$/m);
+  assert.match(result.stderr, /^run-tests: memory guard: \d+ processes were let through while exiting, the longest seen exiting for \d+ ms \(1000 ms allowed\); the largest usage read while exiting was [\d.]+ MB resident and 0\.0 MB footprint, against [\d.]+ MB at its last full reading$/m);
+  assertLetThrough(result, 1);
   const longest = Number(/seen exiting for (\d+) ms/.exec(result.stderr)[1]);
   assert.ok(longest > 0 && longest <= EXITING.milliseconds, `${longest} ms`);
   // The fault hides `nested` from every scan once it is "gone", so the guard never saw it to end it; the scenario does.
@@ -1547,14 +1584,14 @@ test('a process that is still exiting after a second stops the run as before, sa
   // On the guard's own clock, so that nothing depends on where a real sample lands: five scans inside the
   // second, the last of them at exactly 1000 ms, and the next one past it, which is judged and not applied.
   const result = await startGuard([descendants], {
-    ...environment('idle'), CRATE_GUARD_FAULT: 'exiting-stepped:nested', CRATE_GUARD_ELAPSED: '250,500,750,1000,1250',
+    ...environment('idle'), ...REPORT_EXITING, CRATE_GUARD_FAULT: 'exiting-stepped:nested', CRATE_GUARD_ELAPSED: '250,500,750,1000,1250',
   }, faultyGuard).done;
   const nested = recorded().get('nested');
   assert.equal(result.code, EXIT_GUARD_FAILURE, result.stderr);
   assert.match(result.stderr, new RegExp(`run-tests: GUARD CANNOT READ PROCESS ${nested} OF THE RUN after [\\d.]+ s \\(errno ${ESRCH}, 5 samples in a row\\)\\. It had been exiting for 1250 ms, longer than the 1000 ms allowed; while exiting it was counted at up to \\d+ MB\\.\\nrun-tests:   .*\\nrun-tests: Stopping the test run \\(\\d+ processes\\)\\.`));
   assert.match(result.stderr, /run-tests: Every process of the run has ended\./);
   assertReport(result, nested, { scans: 5, exiting: true });
-  assert.match(result.stderr, /^run-tests: memory guard: 1 processes were let through while exiting/m);
+  assertLetThrough(result, 1);
   await allGone(['nested', 'nested-child', 'short-lived', 'ready']);
   assert.equal(bystanderSurvived(), true);
 });
@@ -1595,10 +1632,11 @@ test('an exiting process, then a sampler that does not answer: the stop comes wh
 
 test('a sampler that stops answering with no process exiting is handled as before: the blind limit', { timeout: 60000 }, async t => {
   const { environment, allGone, bystanderSurvived } = scenario(t);
-  const result = await startGuard([descendants], { ...environment('idle'), CRATE_GUARD_FAULT: 'stall:nested' }, faultyGuard).done;
+  const result = await startGuard([descendants], { ...environment('idle'), ...REPORT_EXITING, CRATE_GUARD_FAULT: 'stall:nested' }, faultyGuard).done;
   assert.equal(result.code, EXIT_GUARD_FAILURE, result.stderr);
   assert.match(result.stderr, /run-tests: GUARD LOST SIGHT OF THE RUN after [\d.]+ s: sampler did not answer within 1000 ms \(injected\)\.\nrun-tests: Stopping the test run \(\d+ processes\)\.\nrun-tests: Every process of the run has ended\./);
-  assert.doesNotMatch(result.stderr, /CANNOT READ|allowance|let through while exiting/);
+  assert.doesNotMatch(result.stderr, /CANNOT READ|allowance/);
+  assertLetThrough(result, 0);
   await allGone(['nested', 'nested-child', 'short-lived', 'ready']);
   assert.equal(bystanderSurvived(), true);
 });
@@ -1621,11 +1659,11 @@ for (const late of ['gone', 'ended', 'readable']) {
 
 test('a scan that arrives inside the exiting second (exactly 900 ms), no longer listing the process, lets the run go on', { timeout: 60000 }, async t => {
   const { environment, allGone, bystanderSurvived } = scenario(t);
-  const result = await startGuard([descendants], { ...environment('short'), CRATE_GUARD_FAULT: 'exiting-then-late:nested', CRATE_GUARD_LATE: 'early-gone' }, faultyGuard).done;
+  const result = await startGuard([descendants], { ...environment('short'), ...REPORT_EXITING, CRATE_GUARD_FAULT: 'exiting-then-late:nested', CRATE_GUARD_LATE: 'early-gone' }, faultyGuard).done;
   assert.equal(result.code, 0, result.stderr);
   assert.match(result.stdout, /^# pass 1$/m);
   assert.doesNotMatch(result.stderr, /CANNOT READ|LOST SIGHT/);
-  assert.match(result.stderr, /^run-tests: memory guard: 1 processes were let through while exiting/m);
+  assertLetThrough(result, 1);
   await allGone(treeRoles.filter(role => role !== 'nested'));
   assert.equal(bystanderSurvived(), true);
 });
@@ -1796,7 +1834,7 @@ test('hand-off: with no process exiting at the end of the run, the scan after it
 test('a ps let through as the system tool and then read as killed stops the run as on the base, and the report shows each scan', { timeout: 60000 }, async t => {
   const { environment, recorded, allGone, bystanderSurvived } = scenario(t);
   // The shape of the CI stops: two scans as the live ps, then no process info with usage still denied.
-  const result = await startGuard([descendants], { ...environment('idle'), CRATE_GUARD_FAULT: 'tool-exiting:nested' }, faultyGuard).done;
+  const result = await startGuard([descendants], { ...environment('idle'), ...REPORT_EXITING, CRATE_GUARD_FAULT: 'tool-exiting:nested' }, faultyGuard).done;
   const nested = recorded().get('nested');
   assert.equal(result.code, EXIT_GUARD_FAILURE, result.stderr);
   assert.match(result.stderr, new RegExp(`run-tests: GUARD CANNOT READ PROCESS ${nested} OF THE RUN after [\\d.]+ s \\(errno ${EPERM}, 3 samples in a row\\)\\. Its memory is unknown\\.\\n`));
@@ -1804,7 +1842,7 @@ test('a ps let through as the system tool and then read as killed stops the run 
   assert.match(result.stderr, /run-tests:     \+0 ms: process info errno 0, usage errno 1, executable \/bin\/ps, let through as the system tool \(sample 1\)\n/);
   assert.match(result.stderr, /run-tests:     \+\d+ ms: process info errno 0, usage errno 1, executable \/bin\/ps, let through as the system tool \(sample 2\)\n/);
   assert.match(result.stderr, /run-tests:     \+\d+ ms: process info errno 3, usage errno 1, not let through \(sample 3\)\n/);
-  assert.doesNotMatch(result.stderr, /processes were let through while exiting/);
+  assertLetThrough(result, 0);
   await allGone(['nested', 'nested-child', 'short-lived', 'ready']);
   assert.equal(bystanderSurvived(), true);
 });

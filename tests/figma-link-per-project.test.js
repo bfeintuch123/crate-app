@@ -622,10 +622,21 @@ setStub('./account-session', () => ({ AccountSession: class extends RealAccountS
 // ---------- Load main.js with stubs in place ----------
 const mainPath = path.resolve(__dirname, '..', 'main.js');
 let mainLoadError = null;
+// One read-only accessor appended to main.js as it is compiled (the file on disk is unchanged), so
+// the tests can wait for the serialized project cache cleanup queue itself instead of a fixed time.
+const mainCompile = Module.prototype._compile;
+Module.prototype._compile = function compileWithCleanupQueueAccessor(content, filename) {
+  if (filename === mainPath) {
+    content += '\n;globalThis.__crateTestProjectCacheCleanupQueue = () => projectCacheCleanupQueue;\n';
+  }
+  return mainCompile.call(this, content, filename);
+};
 try {
   require(mainPath);
 } catch (error) {
   mainLoadError = error;
+} finally {
+  Module.prototype._compile = mainCompile;
 }
 
 if (!LOCAL_STORE_PROBE_MODE && !mainLoadError && fakeStoreInstance) {
@@ -672,6 +683,7 @@ if (LOCAL_STORE_PROBE_MODE) {
 }
 
 if (mainLoadError) throw mainLoadError;
+assert.ok(globalThis.__crateTestProjectCacheCleanupQueue() instanceof Promise, 'main.js cache cleanup queue accessor');
 initializedStoreFileMode = fs.statSync(TEST_STORE_PATH).mode & 0o777;
 initializedUserDataMode = fs.statSync(TEST_USER_DATA).mode & 0o777;
 
@@ -891,10 +903,33 @@ function seedProjectCache(category, projectId, filename = 'cache.bin') {
   return cacheDir;
 }
 
+// Cache removals run on main.js's serialized cleanup queue. Tests wait for the queue to finish its
+// work, not for a fixed time; the deadline is generous so a slow runner never reaches it, and
+// bounded so a cleanup that hangs still fails.
+const CACHE_CLEANUP_QUEUE_DEADLINE_MS = 15000;
+const currentCacheCleanupQueue = () => globalThis.__crateTestProjectCacheCleanupQueue();
+
+// Every cleanup task queued so far has finished, its warning included.
+async function waitForCacheCleanupQueueIdle(message, deadline = Date.now() + CACHE_CLEANUP_QUEUE_DEADLINE_MS) {
+  for (;;) {
+    const tail = currentCacheCleanupQueue();
+    let timer = null;
+    const finished = await Promise.race([
+      tail.then(() => true, () => true),
+      new Promise(resolve => { timer = originalSetTimeout(() => resolve(false), Math.max(0, deadline - Date.now())); }),
+    ]);
+    originalClearTimeout(timer);
+    assert.equal(finished, true, `${message} (the cleanup queue did not finish within ${CACHE_CLEANUP_QUEUE_DEADLINE_MS} ms)`);
+    if (currentCacheCleanupQueue() === tail) return;
+  }
+}
+
 async function waitForPathMissing(targetPath, message) {
-  const deadline = Date.now() + 1000;
-  while (Date.now() < deadline) {
-    if (!fs.existsSync(targetPath)) return;
+  const deadline = Date.now() + CACHE_CLEANUP_QUEUE_DEADLINE_MS;
+  while (fs.existsSync(targetPath)) {
+    await waitForCacheCleanupQueueIdle(message, deadline);
+    if (!fs.existsSync(targetPath) || Date.now() >= deadline) break;
+    // The queue is idle and the path is still there: the task that removes it may not be queued yet.
     await new Promise(resolve => originalSetTimeout(resolve, 10));
   }
   assert.equal(fs.existsSync(targetPath), false, message);
@@ -933,9 +968,12 @@ async function drainProjectCacheCleanupQueue() {
     seedProjectCache(category, sentinelId, 'cleanup-sentinel.bin');
   }
   await callIpc('projects:delete', sentinelId);
+  // The sentinel's task is queued by now, behind every earlier one.
+  await waitForCacheCleanupQueueIdle('the cleanup sentinel should drain the serialized cleanup queue');
   for (const category of ['figma-assets', 'presentation-assets']) {
-    await waitForPathMissing(
-      projectCacheDir(category, sentinelId),
+    assert.equal(
+      fs.existsSync(projectCacheDir(category, sentinelId)),
+      false,
       `${category} cleanup sentinel should drain the serialized cleanup queue`
     );
   }
@@ -1323,10 +1361,8 @@ test('project cache cleanup retries transient quarantine and removal failures', 
 
   try {
     await callIpc('projects:delete', project.id);
-    await waitForCondition(
-      () => renameAttempts >= 2 && removalAttempts >= 2,
-      'cache cleanup should retry transient quarantine and removal failures'
-    );
+    await waitForCacheCleanupQueueIdle('cache cleanup should retry transient quarantine and removal failures');
+    assert.ok(renameAttempts >= 2 && removalAttempts >= 2, 'cache cleanup should retry transient quarantine and removal failures');
     await waitForCacheCleanupSettled();
     assert.equal(fs.existsSync(cacheDir), false);
     assert.ok(renameAttempts >= 2, `quarantine should retry after a transient rename failure (attempts=${renameAttempts})`);
@@ -1394,11 +1430,9 @@ test('permanent cache removal failure is reported and retained for a later retry
   try {
     const captured = await captureConsole(async () => {
       await callIpc('projects:delete', project.id);
-      await waitForCondition(
-        () => removalAttempts >= 4,
-        'cache removal should exhaust its bounded retries'
-      );
-      await new Promise(resolve => setImmediate(resolve));
+      // Its warning comes from the task's own handler, before the queue moves on.
+      await waitForCacheCleanupQueueIdle('cache removal should exhaust its bounded retries');
+      assert.ok(removalAttempts >= 4, 'cache removal should exhaust its bounded retries');
     });
 
     assert.match(captured.output, /deferred cache cleanup could not complete/);
