@@ -1,0 +1,12 @@
+diff --git a/main.js b/main.js
+index 1a1745b..afc3669 100644
+--- a/main.js
++++ b/main.js
+@@ -17175,6 +17175,7 @@ function commitFigmaImportJob(projectId, outcome, isCurrent) {
+     outcome.headDone = true;
+     noteFigmaReadWritten(projectId, outcome.readKeys, outcome.readSequence, outcome.readKeySequences);
+     ensureProjectFigmaSession(projectId);
++    if (outcome.canEstablishFigmaBaseline) completeFigmaAssetBaselineScan(projectId, scanStartedAt, isCurrent, resolveFigmaBaselinePendingAt(projectId, outcome));
+     outcome.scopeStateResult = mergeFigmaScopeEntriesIntoSession(projectId, scanResult.scopeEntries || []);
+     if (isRateLimited) {
+       const rateLimitScopeUpdate = updateFigmaSessionRateLimitWarning(projectId, rateLimitRetryAt);

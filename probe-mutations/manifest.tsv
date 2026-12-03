@@ -1,0 +1,4 @@
+N1-01.patch	tests/figma-read-lane.test.js	^a file this poll did not read reports the read that wrote its row
+N1-02.patch	tests/figma-read-lane.test.js	^a file this poll did not read reports the read that wrote its row
+B01.patch	tests/figma-read-lane.test.js	^PR-4 fix round 3: a first scan stamps its baseline
+B02.patch	tests/figma-read-lane.test.js	^PR-4 fix round 3: a first scan stamps its baseline

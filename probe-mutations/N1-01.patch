@@ -1,0 +1,18 @@
+diff --git a/main.js b/main.js
+index 1a1745b..641fa71 100644
+--- a/main.js
++++ b/main.js
+@@ -14226,13 +14226,6 @@ function applyFigmaReadOrder(projectId, outcome) {
+       kept.push(entry);
+     } else if (wasRead(entry)) {
+       if (typeof entry.fileKey === 'string') staleFileKeys.add(entry.fileKey);
+-    } else if (entry.readDecision === 'unchanged') {
+-      // Fix round 2 (Fable N1): `unchanged` is decided only when the live
+-      // version equals the stored row's and the row is complete, so its lock
+-      // is the live version's lock.  Kept: watching again after a package
+-      // scan gets the page back from an unchanged poll.  The stale-lock
+-      // protection (Fable L2) stays for paced, low-seat and retry-paced.
+-      kept.push(entry);
+     } else {
+       const withoutLock = { ...entry };
+       for (const field of FIGMA_LOCK_FIELDS) delete withoutLock[field];

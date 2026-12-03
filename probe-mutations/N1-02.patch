@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index 1a1745b..cde2392 100644
+--- a/main.js
++++ b/main.js
+@@ -14226,7 +14226,7 @@ function applyFigmaReadOrder(projectId, outcome) {
+       kept.push(entry);
+     } else if (wasRead(entry)) {
+       if (typeof entry.fileKey === 'string') staleFileKeys.add(entry.fileKey);
+-    } else if (entry.readDecision === 'unchanged') {
++    } else if (true) {
+       // Fix round 2 (Fable N1): `unchanged` is decided only when the live
+       // version equals the stored row's and the row is complete, so its lock
+       // is the live version's lock.  Kept: watching again after a package

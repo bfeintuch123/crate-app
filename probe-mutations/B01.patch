@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index 1a1745b..9a6253e 100644
+--- a/main.js
++++ b/main.js
+@@ -17250,7 +17250,7 @@ function commitFigmaImportJob(projectId, outcome, isCurrent) {
+     manifests: outcome.manifests || null,
+     readSequence: outcome.readSequence,
+   });
+-  if (outcome.canEstablishFigmaBaseline && ingestionComplete) {
++  if (outcome.canEstablishFigmaBaseline) {
+     // PR-5.3 (merged): waits for the initial snapshot of this watch session.
+     runAfterFigmaInitialSnapshot(projectId, outcome.activationToken, () => (
+       completeFigmaAssetBaselineScan(projectId, scanStartedAt, isCurrent, resolveFigmaBaselinePendingAt(projectId, outcome))
