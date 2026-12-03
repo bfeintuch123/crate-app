@@ -1,0 +1,14 @@
+diff --git a/main.js b/main.js
+index 9bb2572..2e3f083 100644
+--- a/main.js
++++ b/main.js
+@@ -3351,8 +3351,7 @@ function hasFigmaVersionRefusal(trackedFile) {
+ // problem), which stays on top until it ends (fix round 7).
+ function keepFigmaVersionRefusal(entry, scopeMode) {
+   if (!entry) return entry;
+-  if (entry.warning) entry.versionCheckRefused = true;
+-  else Object.assign(entry, figmaVersionNoteFields(scopeMode));
++  Object.assign(entry, figmaVersionNoteFields(scopeMode));
+   return entry;
+ }
+ 

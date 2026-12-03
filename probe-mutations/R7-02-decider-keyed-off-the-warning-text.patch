@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index 9bb2572..4daf2a3 100644
+--- a/main.js
++++ b/main.js
+@@ -16659,7 +16659,7 @@ async function readFigmaScanOutcome({
+     // files of the project follow their own rules.
+     const automaticTrigger = trigger === 'timer' || trigger === 'initial';
+     const versionNoteKeys = new Set(automaticTrigger
+-      ? rawTrackedFiles.filter(hasFigmaVersionRefusal).map(entry => entry.key)
++      ? rawTrackedFiles.filter(entry => entry && entry.warning === FIGMA_VERSION_CHECK_REFUSED_NOTE).map(entry => entry.key)
+       : []);
+     const keepsVersionNote = (primaryKey) => versionNoteKeys.has(primaryKey);
+     const versionNoteScanKeys = scanTrackedFiles

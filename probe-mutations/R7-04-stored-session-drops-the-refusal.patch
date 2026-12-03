@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index 9bb2572..b01ef4e 100644
+--- a/main.js
++++ b/main.js
+@@ -4682,7 +4682,7 @@ function migrateProjectFigmaLinkPrivacy(project) {
+     session.trackedFiles.forEach((entry, index) => {
+       const locator = mergedProjectLocators[index];
+       const source = normalizedSessionEntries.find(candidate => figmaLocatorMatches(locator, candidate.locator));
+-      if (source && source.rawEntry && source.rawEntry.versionCheckRefused === true) {
++      if (false) {
+         session.trackedFiles[index] = keepFigmaVersionRefusal({ ...entry }, rebuiltSession.scopeMode);
+       }
+     });

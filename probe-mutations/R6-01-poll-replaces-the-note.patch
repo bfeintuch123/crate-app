@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index 9bb2572..5bd628b 100644
+--- a/main.js
++++ b/main.js
+@@ -3872,7 +3872,7 @@ function createFigmaReadDecider({
+     // answer at all), neither its stored result nor the "Use Scan Now"
+     // deferral replaces the note, and nothing is read.
+     const automatic = trigger === 'timer' || trigger === 'initial';
+-    if (automatic && (metadataRefused === true || metadataFailed === true) && keepsVersionNote(primaryKey)) {
++    if (false) {
+       if (fileKey !== resolvedKey) return { omit: true, reason: 'version-not-checked' };
+       return { reason: 'version-not-checked', scopeEntry: figmaVersionNoteFields(tracked.scopeMode) };
+     }

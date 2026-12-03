@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index 9bb2572..1d4826c 100644
+--- a/main.js
++++ b/main.js
+@@ -3461,7 +3461,7 @@ function startFigmaConnectPreflights() {
+         // PR-7 fix rounds 5 and 5b: a refused version check is not a broken
+         // connection either.  Only that file shows it, as an informational
+         // note; the token is not judged and the project keeps polling.
+-        if (preflight.error === 'figma_file_unavailable' && preflight.failedFile) {
++        if (false) {
+           if (markFigmaFileUnavailableAfterConnect(projectId, preflight.failedFile, scopeModeOf(latest), preflight.verifiedPreflights || [])) {
+             sendToRenderer('project:updated', { projectId });
+           }

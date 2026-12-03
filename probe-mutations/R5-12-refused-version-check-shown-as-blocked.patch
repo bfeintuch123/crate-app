@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index 9bb2572..e98dc78 100644
+--- a/main.js
++++ b/main.js
+@@ -3327,7 +3327,7 @@ function figmaVersionNoteFields(scopeMode) {
+     statusReason: null,
+     failureCategory: 'figma-changed',
+     warning: FIGMA_VERSION_CHECK_REFUSED_NOTE,
+-    fileFetchStatus: 'not-attempted',
++    fileFetchStatus: 'failed',
+     fileFetchFailureReason: null,
+     assetFetchStatus: 'not-attempted',
+     assetFetchFailureReason: null,

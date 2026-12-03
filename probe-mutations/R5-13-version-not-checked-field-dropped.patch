@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index 9bb2572..0758268 100644
+--- a/main.js
++++ b/main.js
+@@ -8986,7 +8986,7 @@ async function getProjectAssetWorkspace(projectId, retryCount = 0) {
+       // refused at connect (the row round 5b stores), so the badge can say
+       // so.  No name, key, link, note text or identity.
+       ...(figmaScanStatus === 'waiting' && hasFigmaVersionRefusal(sessionEntry)
+-        ? { figmaScanNote: 'version-not-checked' }
++        ? {}
+         : {}),
+     };
+   });

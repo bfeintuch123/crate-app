@@ -1,0 +1,15 @@
+diff --git a/renderer/app.js b/renderer/app.js
+index 6b8bbe0..3f7a0ae 100644
+--- a/renderer/app.js
++++ b/renderer/app.js
+@@ -6483,9 +6483,7 @@ function getPackageReviewFigmaWarningLine(project) {
+   const failureCategory = getProjectFigmaFailureCategory(project);
+   const displayWarning = getFigmaWarningDisplayText(warning, retryAt, failureCategory);
+   // Round 5c: the refused-version-check note is the whole line.
+-  const recoveryAction = failureCategory === 'figma-changed' && isFigmaVersionNotCheckedNote(warning)
+-    ? ''
+-    : getFigmaFailureAction(failureCategory || 'unknown', retryAt);
++  const recoveryAction = getFigmaFailureAction(failureCategory || 'unknown', retryAt);
+   return [displayWarning, recoveryAction].filter(Boolean).join(' ');
+ }
+ 

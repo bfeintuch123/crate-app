@@ -1,0 +1,12 @@
+diff --git a/main.js b/main.js
+index 9bb2572..409ea19 100644
+--- a/main.js
++++ b/main.js
+@@ -27783,7 +27783,6 @@ end if`;
+       // 429 on that /me is a wait like any other (fix round 4).
+       if (!(activeRetryAt > Date.now())) {
+         await ensureFigmaQuotaIdentityForStoredToken();
+-        activeRetryAt = getFigmaRateLimitRetryAt(projectId, latestProject);
+       }
+       if (activeRetryAt > Date.now()) {
+         updateFigmaSessionRateLimitWarning(projectId, activeRetryAt);

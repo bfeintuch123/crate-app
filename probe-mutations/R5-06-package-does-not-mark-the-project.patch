@@ -1,0 +1,12 @@
+diff --git a/main.js b/main.js
+index 9bb2572..ace4560 100644
+--- a/main.js
++++ b/main.js
+@@ -27884,7 +27884,6 @@ end if`;
+             .flatMap(entry => [entry.fileKey, entry.primaryKey])
+             .filter(key => typeof key === 'string');
+           markFigmaFilesReadByIdentity(packageReadKeys);
+-          markFigmaProjectFirstScan(projectId, packageReadKeys);
+         }
+         mergeFigmaScopeEntriesIntoSession(projectId, figmaScanResult.scopeEntries || []);
+         // Anything read before this pass may no longer overwrite what it wrote.

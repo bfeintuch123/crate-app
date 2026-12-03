@@ -1,0 +1,13 @@
+diff --git a/parsers/figma.js b/parsers/figma.js
+index b32ca0e..b80e1ab 100644
+--- a/parsers/figma.js
++++ b/parsers/figma.js
+@@ -2176,7 +2176,7 @@ class FigmaParser extends BaseParser {
+     if (options && options.noMeta === true) {
+       // PR-7 fix round 6: except a file that must get no tier 1 request
+       // now.  Its version is not checked, and nothing is sent.
+-      if (options.noDepthFallback === true) {
++      if (false) {
+         if (diagnostic && typeof diagnostic === 'object') {
+           diagnostic.metadataFailureReason = 'not-checked';
+           diagnostic.metadataRefused = true;

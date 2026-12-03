@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index 9bb2572..18f25bf 100644
+--- a/main.js
++++ b/main.js
+@@ -16712,7 +16712,7 @@ async function readFigmaScanOutcome({
+         // PR-7 fix round 7: a refused file whose version check answered this
+         // time is no longer refused; the entry it reports says so (a read's
+         // entry ends the refusal as well).
+-        if (decision && decision.scopeEntry && keepsVersionNote(request.primaryKey) &&
++        if (false && decision && decision.scopeEntry && keepsVersionNote(request.primaryKey) &&
+             request.metadataRefused !== true && request.metadataFailed !== true) {
+           decision = { ...decision, scopeEntry: { ...decision.scopeEntry, versionCheckRefused: false } };
+         }
