@@ -1028,6 +1028,46 @@ function getFigmaAssetDedupKey(record) {
 // path within a single dedup pass.
 function deduplicateFiles(files, dedupKeyOf = getTrackedFileDedupKey) {
 
+  // Slow disk work first, before any path key is computed. Pass 2 needs a file size and pass 3 a content
+  // fingerprint. Reading them here means that between pass 1 computing a row's key and a caller reusing that key
+  // (normalizeAutoCaptureProjectState does) only in-memory work runs: a path changed by another process while a
+  // file is being read is then seen by pass 1 and by everything after it alike. The results are keyed by raw
+  // path, live only in these two maps for this call, and are used by passes 2 and 3 exactly where they used to
+  // read the disk. Which rows are kept does not change. Rows this step does not cover (no string path, no usable
+  // media name, an input that is not an array) are still read inline by the passes, as before.
+  const statCache = new Map(); // L1: cache stat results within this call
+  const presentationContent = new Map(); // raw path -> "<byte length>:<md5>", or null when the file cannot be read
+  const presentationNameKey = f => {
+    const fileName = path.basename(f.name || f.path || '');
+    const ext = path.extname(fileName).toLowerCase();
+    const base = path.basename(fileName, ext).replace(/_\d+$/i, '').toLowerCase();
+    return base && ext ? `${base}:${ext}` : null;
+  };
+  const readPresentationContent = filePath => {
+    try {
+      const buf = fs.readFileSync(filePath);
+      return `${buf.length}:${crypto.createHash('md5').update(buf).digest('hex')}`;
+    } catch (e) {
+      return null;
+    }
+  };
+  if (Array.isArray(files)) {
+    for (const f of files) {
+      if (!f || typeof f.path !== 'string') continue;
+      if (f.source === 'embedded-media') {
+        if (statCache.has(f.path)) continue;
+        let size = -1;
+        try { size = fs.statSync(f.path).size; } catch (e) {}
+        statCache.set(f.path, size);
+      } else if (f.source === 'scan-on-save-presentation') {
+        if (presentationContent.has(f.path)) continue;
+        let named = false;
+        try { named = presentationNameKey(f) !== null; } catch (e) {}
+        if (named) presentationContent.set(f.path, readPresentationContent(f.path));
+      }
+    }
+  }
+
   // Pass 1: normalized path dedup (catches case/trailing-slash/relative variants)
   const seenPaths = new Set();
   const pathDeduped = files.filter(f => {
@@ -1042,7 +1082,6 @@ function deduplicateFiles(files, dedupKeyOf = getTrackedFileDedupKey) {
   // files, which caused lsof-tracked and linked-asset files with the same basename
   // and size (legitimately different project assets) to be incorrectly merged.
   const seenNameSize = new Set();
-  const statCache = new Map(); // L1: cache stat results within this call
   const embeddedDeduped = pathDeduped.filter(f => {
     if (f.source !== 'embedded-media') return true; // skip dedup for non-embedded files
     let size = -1;
@@ -1068,20 +1107,16 @@ function deduplicateFiles(files, dedupKeyOf = getTrackedFileDedupKey) {
   const seenPresentationMedia = new Set();
   const presentationDeduped = embeddedDeduped.filter(f => {
     if (f.source !== 'scan-on-save-presentation') return true;
-    const fileName = path.basename(f.name || f.path || '');
-    const ext = path.extname(fileName).toLowerCase();
-    const base = path.basename(fileName, ext).replace(/_\d+$/i, '').toLowerCase();
-    if (!base || !ext) return true;
-    try {
-      const buf = fs.readFileSync(f.path);
-      const hash = crypto.createHash('md5').update(buf).digest('hex');
-      const key = `${base}:${ext}:${buf.length}:${hash}`;
-      if (seenPresentationMedia.has(key)) return false;
-      seenPresentationMedia.add(key);
-      return true;
-    } catch (e) {
-      return true;
-    }
+    const nameKey = presentationNameKey(f);
+    if (nameKey === null) return true;
+    const content = typeof f.path === 'string' && presentationContent.has(f.path)
+      ? presentationContent.get(f.path)
+      : readPresentationContent(f.path);
+    if (content === null) return true;
+    const key = `${nameKey}:${content}`;
+    if (seenPresentationMedia.has(key)) return false;
+    seenPresentationMedia.add(key);
+    return true;
   });
 
   // Pass 4: Figma asset identity dedup — protects startup scans from adding the
@@ -1216,9 +1251,11 @@ function getNormalizedPathSet(files) {
     .filter(Boolean));
 }
 
-function getTrackedFileKeySet(files) {
+// `dedupKeyOf` lets a caller that has just computed these rows' keys in the same synchronous pass hand them over
+// (normalizeAutoCaptureProjectState does). Without it every row is resolved here.
+function getTrackedFileKeySet(files, dedupKeyOf = getTrackedFileDedupKey) {
   return new Set((Array.isArray(files) ? files : [])
-    .map(file => getTrackedFileDedupKey(file))
+    .map(file => dedupKeyOf(file))
     .filter(Boolean));
 }
 
@@ -1741,6 +1778,14 @@ function normalizeAutoCaptureProjectState(project, stageContext = null) {
   if (!project || typeof project !== 'object') return false;
   const context = stageContext?.project === project ? stageContext : null;
   let changed = clearPersistedCurrentSessionFilesystemEvidence(project);
+  // One path lookup per project row for this call. The key deduplicateFiles computes for a row in its first pass
+  // is the key the accepted-key set below needs for that same row. Between computing a key and reusing it here,
+  // only deduplicateFiles' later passes run, and for rows with a string path they work from sizes and contents
+  // that were read before any key was computed, so they do not touch the disk. A key is reused only for the same
+  // row object with the same raw path, and nothing here is kept after this function returns.
+  const rowKeys = new Map();
+  const rememberRowKey = file => { const key = getTrackedFileDedupKey(file); rowKeys.set(file, { rawPath: file.path, key }); return key; };
+  const rowKeyOf = file => { const known = rowKeys.get(file); return known && known.rawPath === file.path ? known.key : getTrackedFileDedupKey(file); };
 
   if (!Array.isArray(project.files)) {
     project.files = [];
@@ -1749,7 +1794,7 @@ function normalizeAutoCaptureProjectState(project, stageContext = null) {
     const beforeLength = project.files.length;
     if (pruneExcludedAutoCapturedFiles(project)) changed = true;
     if (cleanupBroadObserverProjectState(project)) changed = true;
-    project.files = deduplicateFiles(project.files);
+    project.files = deduplicateFiles(project.files, rememberRowKey);
     if (project.files.length !== beforeLength) changed = true;
   }
 
@@ -1758,7 +1803,7 @@ function normalizeAutoCaptureProjectState(project, stageContext = null) {
     changed = true;
   } else {
     const beforeLength = project.pendingFiles.length;
-    const acceptedKeys = getTrackedFileKeySet(project.files);
+    const acceptedKeys = getTrackedFileKeySet(project.files, rowKeyOf);
     // Same key set: retire remembered exclusions whose file is a project file again.
     if (pruneShadowedExcludedPendingRecords(project, acceptedKeys)) changed = true;
     const seenPendingKeys = new Set();

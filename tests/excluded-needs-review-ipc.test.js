@@ -422,6 +422,94 @@ function excludedCases() {
     assert.deepEqual(f.current().excludedPendingFiles.map(record => record.name), ['Remembered.png'], 'the unshadowed record is kept');
   });
 
+  // One project write resolves each project row once: the dedup pass and the accepted-key set that follows it
+  // share the lookup. Counted, not timed. Linked rows, and logical embedded Photoshop rows whose key is built
+  // from their parent's path, as the app writes them.
+  excludedTest('one project write resolves each project file once (100, 200 and 400 linked and embedded rows)', { timeout: 120000 }, async () => {
+    const f = await fixture('write-lookups', { sources: [] });
+    const folder = desk('Write lookups');
+    fs.mkdirSync(folder, { recursive: true });
+    const lookupsOf = run => {
+      const original = fs.realpathSync.native;
+      let calls = 0;
+      fs.realpathSync.native = function (...args) { calls += 1; return original.apply(this, args); };
+      try { run(); return calls; } finally { fs.realpathSync.native = original; }
+    };
+    const rowsOf = {
+      linked: index => ({ path: path.join(folder, `Linked_${index}.png`), name: `Linked_${index}.png`, ext: '.png', source: 'indd-linked',
+        projectRole: 'asset', addedAt: Date.now() }),
+      embedded: index => ({ path: path.join(folder, `Art_${index % 4}.psd`), name: `Layer_${index}.png`, ext: '.png', addedAt: Date.now(),
+        source: 'scan-on-save-embedded', embedded: true, parentPsd: path.join(folder, `Art_${index % 4}.psd`),
+        embeddedOriginalName: `Layer_${index}.png`, embeddedIndex: index, fileId: `embedded-${index}` }),
+    };
+    const measurements = [];
+    for (const [kind, rowOf] of Object.entries(rowsOf)) for (const count of [100, 200, 400]) {
+      f.current().files = Array.from({ length: count }, (_, index) => rowOf(index));
+      f.current().pendingFiles = [];
+      roundTripFakeStore();
+      metadataTestHooks.mutateProjectForTest(f.id, () => ({}));                      // any one-time normalization of the new rows
+      const write = lookupsOf(() => metadataTestHooks.mutateProjectForTest(f.id, () => ({})));
+      assert.equal(f.current().files.length, count, `${kind}: every row is kept`);
+      measurements.push({ kind, count, write });
+    }
+    console.log('# WRITE_LOOKUP_COST ' + JSON.stringify(measurements));
+    // Measured: exactly one lookup per row. Resolving every row a second time for the key set gave two per row.
+    for (const { count, write } of measurements) assert.ok(write <= count + 16, JSON.stringify(measurements));
+  });
+
+  // The same count for the two row kinds whose dedup also reads the file (its content for presentation media,
+  // its size for embedded media), and for a mixed project that also has a row waiting in Needs Review and a
+  // remembered exclusion: one lookup per project row, one per waiting row, one per excluded record.
+  excludedTest('one project write resolves each presentation and embedded-media file once, also with a waiting row and an excluded record', { timeout: 120000 }, async () => {
+    const waiting = pendingRow('Waiting for review.png');
+    const f = await fixture('write-lookups-media', { sources: [], pending: [waiting] });
+    const folder = desk('Write lookups media');
+    fs.mkdirSync(folder, { recursive: true });
+    const lookupsOf = run => {
+      const original = fs.realpathSync.native;
+      let calls = 0;
+      fs.realpathSync.native = function (...args) { calls += 1; return original.apply(this, args); };
+      try { run(); return calls; } finally { fs.realpathSync.native = original; }
+    };
+    // Real files with different bytes and lengths, so neither the content pass nor the size pass merges two rows.
+    const fileRow = (name, source, index) => {
+      fs.writeFileSync(path.join(folder, name), `${name} ${'x'.repeat(index)}`);
+      return { path: path.join(folder, name), name, ext: '.png', source, projectRole: 'asset', addedAt: Date.now() };
+    };
+    const rowsOf = {
+      presentation: index => fileRow(`Deck image${index}.png`, 'scan-on-save-presentation', index),
+      'embedded-media': index => fileRow(`Embedded_${index}.png`, 'embedded-media', index),
+      linked: index => fileRow(`Linked_${index}.png`, 'indd-linked', index),
+    };
+    const remembered = desk('Remembered.png');
+    const measurements = [];
+    const measure = (kind, files, extra) => {
+      const stored = f.current();
+      stored.files = files;
+      stored.pendingFiles = extra ? [{ ...structuredClone(waiting), addedAt: Date.now() }] : [];
+      stored.excludedAssetKeys = extra ? [remembered] : [];
+      if (extra) {
+        stored.excludedPendingFiles = [{ path: remembered, name: 'Remembered.png', ext: '.png', source: 'indd-linked',
+          excludedRecordVersion: 1, excludedAt: Date.now(), excludedAppFamily: 'indesign' }];
+      } else delete stored.excludedPendingFiles;
+      roundTripFakeStore();
+      metadataTestHooks.mutateProjectForTest(f.id, () => ({}));                      // any one-time normalization of the new rows
+      const write = lookupsOf(() => metadataTestHooks.mutateProjectForTest(f.id, () => ({})));
+      assert.equal(f.current().files.length, files.length, `${kind}: every project row is kept`);
+      assert.equal(f.current().pendingFiles.length, extra ? 1 : 0, `${kind}: the waiting row is kept`);
+      assert.equal((f.current().excludedPendingFiles || []).length, extra ? 1 : 0, `${kind}: the excluded record is kept`);
+      measurements.push({ kind, rows: files.length + (extra ? 2 : 0), write });
+    };
+    for (const kind of ['presentation', 'embedded-media']) for (const count of [60, 240]) {
+      measure(kind, Array.from({ length: count }, (_, index) => rowsOf[kind](index)), false);
+    }
+    measure('mixed, with a waiting row and an excluded record',
+      ['linked', 'presentation', 'embedded-media'].flatMap(kind => Array.from({ length: 40 }, (_, index) => rowsOf[kind](index))), true);
+    console.log('# WRITE_LOOKUP_COST_MEDIA ' + JSON.stringify(measurements));
+    // Measured: exactly one lookup per row. Resolving every project row a second time gave two per project row.
+    for (const { rows, write } of measurements) assert.ok(write <= rows + 16, JSON.stringify(measurements));
+  });
+
   excludedTest('a row that would make an invalid record is refused alone; remembered rows stay valid', { timeout: 30000 }, async () => {
     const good = pendingRow('Good.png');
     const bad = pendingRow('Nameless.png', { name: null });
