@@ -7136,3 +7136,95 @@ for (const withPackageScan of [false, true]) {
     }, { lockStatus: 'locked', lockedPageId: '1:1', status: 'ready' });
   });
 }
+
+// ---------- PR-4 fix round 4 (Astra R3) ----------
+// Regression tests from Astra's round-3 probes (hosted probe PR #390, run
+// 47032924877: both failed on 41a1e69).  1. A timer poll that observed
+// version 7 before a version 8 package read failed lands after it: its
+// unchanged entry must not put the old page lock back.  2. While the first
+// Figma import is still pending, Package Review issues no usable token for
+// its rows; once it completes, the Existing Assets choice is required.
+
+
+test('PR-4 fix round 4 (Astra R3): a delayed unchanged poll preserves the later failed package page lock', async () => {
+  const project = await createConnectedFigmaProject('Synthetic page revision');
+  const poller = await waitForFigmaPollTimer();
+  const state = { version: '7', images: ['img-a'] };
+  const requests = [];
+  useRealFigmaAutoTrackScan = true;
+  const baseFetch = lowSeatFigmaFetch(requests, state);
+  fetchHandler = baseFetch;
+  assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+  await waitForProject(project.id, p => figmaAutoCount(p) === 1 &&
+    Number.isSafeInteger(p.figmaAssetBaselineEstablishedAt), 'version 7 was imported');
+  let captured = false;
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  fetchHandler = async (rawUrl, options) => {
+    const endpoint = figmaTestEndpoint(new URL(rawUrl));
+    if (!captured && endpoint === '/v1/files/FIG22/meta') {
+      const response = await baseFetch(rawUrl, options);
+      captured = true;
+      await gate;
+      return response;
+    }
+    if (state.version === '8' && endpoint === '/v1/files/FIG22') {
+      requests.push(endpoint);
+      return figmaApiResponse(404, {});
+    }
+    return baseFetch(rawUrl, options);
+  };
+  try {
+    poller.fn(...poller.args);
+    await waitForCondition(() => captured, 'the timer has its version 7 response', 3000);
+    state.version = '8';
+    const scan = await callIpc('projects:pre-package-scan', project.id);
+    assert.equal(typeof scan.error, 'string', 'the newer package read failed closed');
+    const latest = (await projectById(project.id)).figmaSession.trackedFiles[0];
+    assert.equal(latest.lockStatus, 'unresolved', 'the package read cleared the lock');
+    const documentReads = requests.filter(p => p === '/v1/files/FIG22').length;
+    rendererMessages.length = 0;
+    release();
+    await waitForRendererMessage('figma:scan-complete', m => m.data?.projectId === project.id, 5000);
+    assert.equal(requests.filter(p => p === '/v1/files/FIG22').length, documentReads,
+      'the delayed timer used the stored result');
+    const final = (await projectById(project.id)).figmaSession.trackedFiles[0];
+    assert.equal(final.lockStatus, latest.lockStatus, 'the newer unresolved lock must survive');
+    assert.equal(final.lockedPageId, null);
+  } finally {
+    release();
+  }
+});
+
+test('PR-4 fix round 4 (Astra R3): Package Review cannot authorize first-import rows before the existing-assets choice', async () => {
+  storedFigmaToken = null;
+  const project = await createLinkedFigmaProject('Synthetic first import');
+  nextFigmaScanResult = existingDecisionSnapshot(26);
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  setDistinctDecisionFigmaDownloadResponse();
+  const baseFetch = fetchHandler;
+  fetchHandler = async (url, options) => {
+    if (new URL(url).pathname.endsWith('/initial-25.png')) await gate;
+    return baseFetch(url, options);
+  };
+  const scan = callIpc('figma:scan-project', project.id);
+  let review;
+  try {
+    const partial = await waitForProject(project.id, p => figmaAutoCount(p) > 0 &&
+      figmaAutoCount(p) < 26, 'a first-scan chunk is persisted');
+    assert.ok(Number.isSafeInteger(partial.figmaAssetBaselinePendingAt));
+    assert.equal(Number.isSafeInteger(partial.figmaAssetBaselineEstablishedAt), false);
+    assert.ok(partial.files.some(file => file.source === 'figma-auto' && file.assetOrigin === 'existing'));
+    review = await callIpcRaw('projects:prepare-package-review', project.id);
+    assert.ok(!(review.materializable === true && typeof review.token === 'string'),
+      'Package Review issued a usable token before the first existing-assets choice');
+  } finally {
+    if (typeof review?.token === 'string') await callIpcRaw('projects:package-review-closed', project.id, review.token);
+    release();
+    await scan;
+  }
+  await waitForProject(project.id, p => p.assetBaseline?.status === 'decision-required',
+    'the full first scan requires a choice');
+  assert.equal((await callIpcRaw('projects:prepare-package-review', project.id)).error, 'asset_baseline_decision_required');
+});

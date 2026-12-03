@@ -14255,6 +14255,14 @@ function applyFigmaReadOrder(projectId, outcome) {
   if (!outcome || outcome.kind !== 'scan') return 'apply';
   const superseded = getSupersededFigmaPrimaryKeys(projectId, outcome);
   if (superseded.size === 0) return 'apply';
+  // Fix round 4 (Astra R3): files for which a newer write supersedes this
+  // poll's OWN observation (its own read number), not only the stored row's.
+  const observationSuperseded = new Set();
+  for (const [primaryKey, scopeKey] of Array.isArray(outcome.readKeys) ? outcome.readKeys : []) {
+    if ((figmaWrittenReadSequences.get(JSON.stringify([projectId, primaryKey, scopeKey])) || 0) > outcome.readSequence) {
+      observationSuperseded.add(primaryKey);
+    }
+  }
   const scanResult = outcome.scanResult || {};
   const entries = Array.isArray(scanResult.scopeEntries) ? scanResult.scopeEntries : [];
   const staleFileKeys = new Set();
@@ -14271,12 +14279,15 @@ function applyFigmaReadOrder(projectId, outcome) {
       kept.push(entry);
     } else if (wasRead(entry)) {
       if (typeof entry.fileKey === 'string') staleFileKeys.add(entry.fileKey);
-    } else if (entry.readDecision === 'unchanged') {
+    } else if (entry.readDecision === 'unchanged' && !observationSuperseded.has(entry.primaryKey)) {
       // Fix round 2 (Fable N1): `unchanged` is decided only when the live
       // version equals the stored row's and the row is complete, so its lock
       // is the live version's lock.  Kept: watching again after a package
       // scan gets the page back from an unchanged poll.  The stale-lock
       // protection (Fable L2) stays for paced, low-seat and retry-paced.
+      // Fix round 4 (Astra R3): only while no newer write supersedes this
+      // poll's own observation; a delayed poll that observed before a newer
+      // package read never puts its old lock and success back.
       kept.push(entry);
     } else {
       const withoutLock = { ...entry };
@@ -15982,6 +15993,16 @@ async function downloadFigmaAsset(
     url, fileName, projectId, format, assetBudget, activationToken, operationGuard, identityKey, signal
   );
   return result.localPath || null;
+}
+
+// Fix round 4 (Astra R3): rows of a first Figma import whose baseline is still
+// pending: the cloud snapshot is not complete and its Existing Assets choice
+// has not been asked yet.
+function hasPendingFirstFigmaImportRows(project) {
+  if (!project || hasEstablishedFigmaAssetBaseline(project)) return false;
+  if (!(Number.isSafeInteger(project.figmaAssetBaselinePendingAt) && project.figmaAssetBaselinePendingAt > 0)) return false;
+  return [...(project.files || []), ...(project.pendingFiles || [])]
+    .some(file => file && file.source === 'figma-auto' && file.assetOrigin === 'existing');
 }
 
 function hasEstablishedFigmaAssetBaseline(project) {
@@ -29889,6 +29910,11 @@ async function issuePackageReviewSnapshot(projectId, manifest, destinationBindin
   }
   const accountAuthorization = manifest.accountAuthorization;
   if (!isPackageReviewAuthorizationCurrent(accountAuthorization)) return { error: 'package_review_changed' };
+  // Fix round 4 (Astra R3): every review token is issued here.  While a
+  // first Figma import is still pending, its visible rows are not decided
+  // (the Existing Assets choice comes once the import completes), so no
+  // token authorizes them; Crate is still reading the file.
+  if (hasPendingFirstFigmaImportRows(manifest.project)) return { error: FIGMA_STILL_READING_ERROR };
   cleanExpiredPackageReviewTokens();
   invalidatePackageReviewForProject(projectId);
   const token = crypto.randomUUID();
