@@ -1649,7 +1649,9 @@ test('structural round: provisional first-import rows are decided by a record on
   // Every token is issued here: the gate reads the project the manifest was
   // built from and the project now, and nothing about a job.
   const issue = extractTopLevelFunction('issuePackageReviewSnapshot');
-  assert.match(issue, /if \(hasProvisionalFigmaImportRows\(manifest\.project\) \|\|\s*hasProvisionalFigmaImportRows\(getProjectByIdFast\(projectId\)\)\) \{\s*return \{ error: FIGMA_STILL_READING_ERROR \};/);
+  // Follow-up round (Astra r5 High 4): it refuses with the package scan's own
+  // transfer message when one is set, else "still reading"; never a token.
+  assert.match(issue, /if \(hasProvisionalFigmaImportRows\(manifest\.project\) \|\|\s*hasProvisionalFigmaImportRows\(getProjectByIdFast\(projectId\)\)\) \{[\s\S]{0,300}?return \{ error: figmaPackageTransferBlocks\.get\(projectId\) \|\| FIGMA_STILL_READING_ERROR \};\s*\}\s*cleanExpiredPackageReviewTokens\(\);/);
   assert.doesNotMatch(issue, /figmaPendingCommits|isFigmaCommitFenceCurrent|downloadsPending|importItems/);
   assert.doesNotMatch(MAIN, /function isFigmaImportJobRunning\(/, 'the job-inferred gate is gone');
 });
@@ -1856,8 +1858,14 @@ test('fix 6 (Astra r5 High 3): only a tail that read its files ends an earlier i
   assert.equal(lane.figmaOutcomeReadEveryFile({ authFailed: true, scanResult: { files: [], scopeEntries: [{ readDecision: 'read' }] } }), false);
   assert.equal(lane.figmaOutcomeReadEveryFile({ scanResult: { files: [{ key: 'T' }], scopeEntries: [] } }), true, 'a team scan that listed files');
   assert.equal(lane.figmaOutcomeReadEveryFile({ scanResult: { files: [], scopeEntries: [] } }), false, 'nothing read');
+  // Route A: a tail of a project with an unfinished file finishes it too,
+  // once the baseline exists, under the same read rule.
+  assert.deepEqual(await tail({ baselinePendingAt: null, hadUnfinishedFigmaImport: true }), ['P1'], 'a read of a relinked file');
+  assert.deepEqual(await tail({ baselinePendingAt: null, hadUnfinishedFigmaImport: true, isRateLimited: true }), [], 'a 429 still is not a read');
+  assert.deepEqual(await tail({ baselinePendingAt: null, hadUnfinishedFigmaImport: true, ...unread('paced') }), [], 'nor a stored answer');
+  assert.deepEqual(await tail({ baselinePendingAt: null }), [], 'no first import and nothing unfinished: no project read');
   assert.match(extractTopLevelFunction('commitFigmaImportJob'),
-    /\(Number\.isSafeInteger\(outcome\.baselinePendingAt\) \|\| outcome\.baselineBeginDeferred === true\) &&\s*figmaOutcomeReadEveryFile\(outcome\)\) \{[\s\S]*?clearFigmaFirstImportRecord\(projectId, isCurrent\);/);
+    /\(Number\.isSafeInteger\(outcome\.baselinePendingAt\) \|\| outcome\.baselineBeginDeferred === true \|\|\s*outcome\.hadUnfinishedFigmaImport === true\) &&\s*figmaOutcomeReadEveryFile\(outcome\)\) \{[\s\S]*?clearFigmaFirstImportRecord\(projectId, isCurrent\);/);
 });
 
 test('fix 6 (Astra r5 High 1, High 4): the write fence and the package path\'s record, in the source', () => {
