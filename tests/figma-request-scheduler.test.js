@@ -53,6 +53,7 @@ replaceExactlyOnce('  captureProjectOperation,\n  runScanOnOpen',
   '  startFigmaConnectPreflights, preflightTrackedFigmaLocator, createFigmaBackgroundDispatchGate,\n' +
   '  figmaLinkValidationRefsForTest() { return [...figmaLinkValidationInFlight.values()].reduce((sum, entry) => sum + entry.refs, 0); },\n' +
   '  figmaUserReadsInFlightForTest() { return figmaUserInitiatedReads; },\n' +
+  '  astraR11Readers(projectId) { return Math.max(0, ...[...figmaReadRegistry.values()].filter(entry => entry.projectId === projectId).map(entry => entry.owners.size)); },\n' +
   '  getFigmaRequestSchedulerForTest() { return figmaRequestScheduler; },\n' +
   // Fix round 6: a watch start as after an app restart (the same call the
   // startup recovery makes), with the in-memory Figma state gone.
@@ -3825,6 +3826,229 @@ function schedulerCases() {
     identity = 'A';
     assert.equal(scheduler.available(1, 'pro'), capacity - 1, 'A paid exactly the one send');
   });
+
+  schedulerTest('Astra R11 stored-token identification waits when a peer imposes a wait during token retrieval', async () => {
+    await withRealParserProject('Astra R11 stored identity', {
+      respond(endpoint) {
+        if (endpoint === '/v1/me') return apiResponse(200, { id: 'synthetic-r11-upgrader' });
+        return null;
+      },
+    }, async ({ key, projectId, activationToken, requests }) => {
+      metadataTestHooks.adoptFigmaIdentity(null);
+      const { FigmaParser } = STUBS.get('./parsers/figma')();
+      const original = FigmaParser.prototype.getStoredToken;
+      let injected = false;
+      FigmaParser.prototype.getStoredToken = async function () {
+        if (!injected) {
+          injected = true;
+          metadataTestHooks.handleFigmaApiRequest({ tier: 3, status: 429, retryAfterMs: 30000 });
+        }
+        return original.call(this);
+      };
+      requests.length = 0;
+      try {
+        await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'timer');
+        assert.ok(injected && metadataTestHooks.getFigmaPlanCooldownUntil(key) > Date.now());
+        assert.deepEqual(apiOnly(requests), [], 'the stored-token identification request also waits');
+      } finally {
+        FigmaParser.prototype.getStoredToken = original;
+      }
+    });
+  });
+
+  for (const status of [200, 429]) {
+    schedulerTest('Astra R11 a late ' + status + ' belongs to the sending identity', async () => {
+      let second;
+      await withRealParserProject('Astra R11 late response', {
+        respond(endpoint, { key }) {
+          if (endpoint !== '/v1/files/' + key) return null;
+          metadataTestHooks.adoptFigmaIdentity(second);
+          return apiResponse(status, {}, status === 429 ? { 'Retry-After': '45', 'X-Figma-Plan-Tier': 'pro' } : {});
+        },
+      }, async ({ key, scheduler }) => {
+        const first = metadataTestHooks.getFigmaRateLimitPolicy().identity;
+        second = metadataTestHooks.getFigmaQuotaKeyer().identity('synthetic-r11-other');
+        metadataTestHooks.adoptFigmaIdentity(second);
+        learnPolicy({ seat: 'high', plans: { [key]: 'pro' } });
+        metadataTestHooks.adoptFigmaIdentity(first);
+        learnPolicy({ seat: 'high', plans: { [key]: 'pro' } });
+        await withFrozenClock(async () => {
+          const { FigmaParser } = require('../parsers/figma');
+          const request = new FigmaParser()._fetchAPI('/files/' + key, 'synthetic-token');
+          if (status === 429) await assert.rejects(request);
+          else await request;
+          const snapshot = () => ({
+            count: metadataTestHooks.getFigmaMonthlyTier1Used('pro'),
+            until: metadataTestHooks.getFigmaPlanCooldownUntil(key),
+            balance: scheduler.available(1, 'pro'),
+          });
+          assert.equal(metadataTestHooks.getFigmaRateLimitPolicy().identity, second);
+          const b = snapshot();
+          metadataTestHooks.adoptFigmaIdentity(first);
+          assert.deepEqual({ a: snapshot(), b }, {
+            a: { count: Number(status === 200), until: status === 429 ? Date.now() + 45000 : 0, balance: 9 },
+            b: { count: 0, until: 0, balance: 10 },
+          });
+        });
+      });
+    });
+  }
+
+  schedulerTest('Astra R11 releasing a high-seat hold while a low seat is current preserves the owner balance', () => {
+    let account = 'A';
+    const scheduler = createFigmaRequestScheduler({
+      now: () => 1000000, getIdentity: () => account,
+      getSeat: (_plan, owner = account) => owner === 'A' ? 'high' : 'low',
+      runPoll: async () => ({}),
+    });
+    const holds = [];
+    const before = scheduler.available(1, 'pro');
+    assert.equal(before, 10);
+    assert.equal(scheduler.reserve(null, [1], 'pro', { holds }), true);
+    account = 'B';
+    assert.equal(scheduler.available(1, 'pro'), 1);
+    scheduler.release(holds);
+    account = 'A';
+    assert.equal(scheduler.available(1, 'pro'), before, 'no time passed and neither account sent a request');
+  });
+
+  for (const action of ['Scan Now', 'Package']) {
+    schedulerTest('Astra R11 ' + action + ' can use the manual reserve during a background page read', { timeout: 30000 }, async () => {
+      let release;
+      const held = new Promise(resolve => { release = resolve; });
+      let started = false;
+      let armed = false;
+      await withRealParserProject('Astra R11 explicit ' + action, {
+        async respond(endpoint, { key, api }) {
+          if (endpoint === '/v1/files/' + key + '?ids=1%3A1') {
+            if (armed) {
+              started = true;
+              await held;
+            }
+            const doc = twoPageDocument(api.version);
+            doc.document.children.length = 1;
+            const node = doc.document.children[0].children[0];
+            delete node.fills;
+            node.exportSettings = [{ format: 'PNG' }];
+            return apiResponse(200, doc);
+          }
+          if (endpoint.startsWith('/v1/images/' + key + '?')) {
+            return apiResponse(200, { images: { '2:1': 'https://cdn.figma.test/render.png' } });
+          }
+          return null;
+        },
+      }, async ({ projectId, activationToken, key, requests, scheduler, api }) => {
+        setLocatorR9(projectId, { key, requestedPageId: '1:1' }, 'current-page');
+        learnPolicy({ seat: 'high', plans: { [key]: 'pro' } });
+        await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
+        assert.ok(await readSucceeded(projectId), 'an earlier read of this file completed');
+        api.version = '8';
+        armed = true;
+        requests.length = 0;
+        await withFrozenClock(async () => {
+          leaveOneAboveReserve(scheduler);
+          const poll = metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'initial');
+          let explicit;
+          try {
+            assert.ok(await waitTurns(() => started), 'automatic page read began');
+            explicit = callIpcRaw(action === 'Package' ? 'projects:pre-package-scan' : 'figma:scan-project', projectId);
+            if (action === 'Package') {
+              assert.ok(await waitTurns(() => metadataTestHooks.astraR11Readers(projectId) >= 2 ||
+                requests.filter(url => url === '/v1/files/' + key + '?ids=1%3A1').length >= 2),
+                'the package joined the running read or started its own');
+            } else {
+              // Allow an implementation to queue Scan Now or promote the ongoing read.
+              await new Promise(resolve => setImmediate(resolve));
+            }
+          } finally {
+            release();
+            await Promise.allSettled([poll, explicit]);
+          }
+          const result = await explicit;
+          assert.equal(result.error, undefined, 'the explicit action can finish this version');
+          assert.equal(requests.filter(url => url.startsWith('/v1/images/' + key + '?')).length, 1,
+            'the requested render may use the one remaining token');
+        }, 10 * MINUTE);
+      });
+    });
+  }
+
+  schedulerTest('Astra R11 control team discovery honors a peer wait between the team and project list', async () => {
+    const team = 'r11-synthetic-team';
+    await withRealParserProject('Astra R11 team wait', {
+      respond(endpoint) {
+        if (endpoint === '/v1/teams/' + team) {
+          metadataTestHooks.handleFigmaApiRequest({ tier: 3, status: 429, retryAfterMs: 45000 });
+          return apiResponse(200, { name: 'Synthetic team' });
+        }
+        return null;
+      },
+    }, async ({ requests }) => {
+      const { FigmaParser } = require('../parsers/figma');
+      const gate = metadataTestHooks.createFigmaBackgroundDispatchGate({ trigger: 'timer' });
+      requests.length = 0;
+      await new FigmaParser().discoverRecentFiles({ teamIds: [team], token: 'synthetic-token', dispatchGate: gate });
+      assert.deepEqual(apiOnly(requests), ['/v1/teams/' + team]);
+    });
+  });
+
+  schedulerTest('Astra R11 team discovery shares its own Retry-After with other projects', async () => {
+    const team = 'r11-synthetic-team';
+    await withRealParserProject('Astra R11 team response', {
+      respond(endpoint) {
+        if (endpoint === '/v1/teams/' + team) return apiResponse(429, {}, { 'Retry-After': '45' });
+        return null;
+      },
+    }, async ({ requests, key, projectId, activationToken }) => {
+      const { FigmaParser } = require('../parsers/figma');
+      const gate = metadataTestHooks.createFigmaBackgroundDispatchGate({ trigger: 'timer' });
+      requests.length = 0;
+      await withFrozenClock(async () => {
+        await new FigmaParser().discoverRecentFiles({ teamIds: [team], token: 'synthetic-token', dispatchGate: gate });
+        assert.equal(requests[0], '/v1/teams/' + team);
+        const until = metadataTestHooks.getFigmaPlanCooldownUntil(key);
+        await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'timer');
+        assert.deepEqual({ until, requests: apiOnly(requests) }, { until: Date.now() + 45000, requests: ['/v1/teams/' + team] });
+      });
+    });
+  });
+
+  schedulerTest('Astra R11 a render rechecks its file eligibility when learned seat eligibility expires', async () => {
+    const realNow = Date.now;
+    let now = realNow();
+    let changed = false;
+    Date.now = () => now;
+    try {
+      await withRealParserProject('Astra R11 live seat', {
+        respond(endpoint, { key, api }) {
+          if (endpoint !== '/v1/files/' + key) return null;
+          now += 2000;
+          changed = true;
+          const doc = twoPageDocument(api.version);
+          doc.document.children.length = 1;
+          const node = doc.document.children[0].children[0];
+          delete node.fills;
+          node.exportSettings = [{ format: 'PNG' }];
+          return apiResponse(200, doc);
+        },
+      }, async ({ projectId, activationToken, key, requests }) => {
+        learnPolicy({ seat: 'high', plans: { [key]: 'pro' } });
+        const policy = metadataTestHooks.getFigmaRateLimitPolicy();
+        policy.records.identities[policy.identity].files[fileHash(key)].seatAt = now - FIGMA_RATE_LIMITS.learnedStateMaxAgeMs + 1000;
+        metadataTestHooks.setFigmaRateLimitPolicy(policy);
+        assert.equal(metadataTestHooks.getFigmaTier1Mode(key), 'open');
+        await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'timer');
+        assert.ok(changed, 'the eligible timer document arrived');
+        assert.equal(metadataTestHooks.getFigmaTier1Mode(key), 'unknown');
+        assert.equal(metadataTestHooks.getFigmaPlanCooldownUntil(key), 0);
+        assert.deepEqual(requests.filter(url => url.startsWith('/v1/images/' + key + '?')), [],
+          'a timer must not spend Tier 1 once the actual file is no longer open');
+      });
+    } finally {
+      Date.now = realNow;
+    }
+  });
+
 
   schedulerTest('PR-7: the app\'s scheduler is registered by Figma polling and leaves nothing behind', () => {
     const scheduler = metadataTestHooks.getFigmaRequestSchedulerForTest();

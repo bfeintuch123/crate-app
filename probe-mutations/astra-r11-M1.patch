@@ -1,0 +1,11 @@
+--- a/parsers/figma.js
++++ b/parsers/figma.js
+@@ -2538,7 +2538,7 @@
+ 
+         let projects = [];
+         try {
+-          const projectsData = await this._fetchAPI(`/teams/${teamId}/projects`, token, apiBudget, requestOptions);
++          const projectsData = await this._fetchAPI(`/teams/${teamId}/projects`, token, apiBudget, { signal: options.signal });
+           projects = projectsData.projects || [];
+         } catch (e) {
+           const msg = `Cannot list projects for the configured Figma team: ${redactFigmaParserText(e.message)}`;

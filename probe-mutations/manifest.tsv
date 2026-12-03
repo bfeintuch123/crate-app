@@ -65,3 +65,6 @@ R10-09-unresolved-alternate-gets-first-scan-consent.patch	tests/figma-request-sc
 R10-10-dead-open-link-gets-the-version-note.patch	tests/figma-request-scheduler.test.js	^Round 9 \(edge case 2
 R10-10-dead-open-link-gets-the-version-note.patch	tests/figma-link-per-project.test.js	^a valid-at-creation Figma link records a persistent warning
 A-R10-M1-reconnect-node-lookup-not-decided.patch	tests/figma-request-scheduler.test.js	^Round 10 \(Astra R10 control\)
+astra-r11-M1.patch	tests/figma-request-scheduler.test.js	^Astra R11 control team discovery
+sol-r11-M1.patch	tests/figma-request-scheduler.test.js	^Sol R11: an identity-wide wait
+sol-r11-M2.patch	tests/figma-request-scheduler.test.js	^Round 5 item 2 \(Fable r5 F2\)

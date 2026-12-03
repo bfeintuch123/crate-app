@@ -1,0 +1,12 @@
+--- a/parsers/figma.js
++++ b/parsers/figma.js
+@@ -2454,9 +2454,6 @@
+     const fileKeys = Array.from(new Set((options.fileKeys || []).filter(key => typeof key === 'string' && key.trim())));
+     const recentFiles = [];
+     const requestOptions = options.signal ? { signal: options.signal } : {};
+-    // PR-7 round 10 (Sol S10-1): team discovery is decided when each request
+-    // is sent too.
+-    if (typeof options.dispatchGate === 'function') requestOptions.dispatchGate = options.dispatchGate;
+     const apiBudget = options.apiBudget || createByteBudget(
+       FIGMA_NETWORK_LIMITS.apiOperationBytes,
+       FIGMA_NETWORK_LIMITS.apiOperationTimeoutMs
