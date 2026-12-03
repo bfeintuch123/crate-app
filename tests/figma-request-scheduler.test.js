@@ -55,6 +55,8 @@ replaceExactlyOnce('  captureProjectOperation,\n  runScanOnOpen',
   '  figmaUserReadsInFlightForTest() { return figmaUserInitiatedReads; },\n' +
   '  astraR11Readers(projectId) { return Math.max(0, ...[...figmaReadRegistry.values()].filter(entry => entry.projectId === projectId).map(entry => entry.owners.size)); },\n' +
   '  getFigmaRequestSchedulerForTest() { return figmaRequestScheduler; },\n' +
+  '  ensureFigmaQuotaIdentity,\n' +
+  '  hasJoinedPackageFigmaReadForSolR11(projectId) { return [...figmaReadRegistry.values()].some(entry => entry.projectId === projectId && entry.owners.size > 1 && [...entry.owners].some(owner => owner.kind === \'pre-package\')); },\n' +
   // Fix round 6: a watch start as after an app restart (the same call the
   // startup recovery makes), with the in-memory Figma state gone.
   '  async simulateWatchRestartForTest(projectId) { stopWatching(projectId); figmaRateLimitBackoffs.clear(); figmaQuotaKeyerCache = null; figmaRequestScheduler.resetBudget(); return startWatching(projectId, { preserveWatchStartedAt: true }); },\n' +
@@ -4049,6 +4051,208 @@ function schedulerCases() {
     }
   });
 
+
+  schedulerTest('Sol R11: a background hold rechecks the manual reserve at dispatch', () => {
+    const scheduler = createFigmaRequestScheduler({
+      now: () => 1_000_000,
+      setTimer: () => 1,
+      clearTimer: () => {},
+      runPoll: async () => ({}),
+      getSeat: () => 'high',
+    });
+    for (const tier of [1, 2]) {
+      const holds = [];
+      const reserve = FIGMA_RATE_LIMITS.backgroundReserve[tier];
+      scheduler.charge(tier, scheduler.capacity(tier, 'pro') - reserve - 1, 'pro');
+      assert.equal(scheduler.reserve(null, tier, 'pro', { holds, headroom: { [tier]: reserve } }), true);
+      assert.equal(scheduler.available(tier, 'pro'), reserve);
+      scheduler.charge(tier, 1, 'pro');
+      const dispatched = scheduler.takeForDispatch(tier, 'pro', { holds, headroom: reserve });
+      scheduler.release(holds);
+      assert.deepEqual({ dispatched, balance: scheduler.available(tier, 'pro') },
+        { dispatched: false, balance: reserve }, 'the intervening manual debit used the only token above the reserve');
+    }
+  });
+
+  schedulerTest('Sol R11: releasing a former account hold uses its own seat', () => {
+    let identity = 'A';
+    const scheduler = createFigmaRequestScheduler({
+      now: () => 1_000_000,
+      setTimer: () => 1,
+      clearTimer: () => {},
+      runPoll: async () => ({}),
+      getIdentity: () => identity,
+      getSeat: (_plan, bucketIdentity = identity) => bucketIdentity === 'A' ? 'high' : 'low',
+    });
+    const holds = [];
+    const original = scheduler.available(1, 'pro');
+    assert.equal(scheduler.reserve(null, 1, 'pro', { holds }), true);
+    identity = 'B';
+    const other = scheduler.available(1, 'pro');
+    scheduler.release(holds);
+    identity = 'A';
+    assert.equal(scheduler.available(1, 'pro'), original, 'releasing an unspent hold must preserve A’s balance');
+    identity = 'B';
+    assert.equal(scheduler.available(1, 'pro'), other);
+  });
+
+  schedulerTest('Sol R11: a late metadata Retry-After stays with the account that sent it', { timeout: 30000 }, async () => {
+    let second;
+    let switched = false;
+    await withRealParserProject('Sol R11 response identity', {
+      respond(endpoint, { key }) {
+        if (endpoint === '/v1/me') return apiResponse(200, { id: astraUserId });
+        if (endpoint === '/v1/files/' + key + '/meta') {
+          metadataTestHooks.adoptFigmaIdentity(second);
+          switched = true;
+          return apiResponse(429, {}, { 'Retry-After': 120, 'X-Figma-Plan-Tier': 'pro' });
+        }
+        return null;
+      },
+    }, async ({ key, scheduler }) => {
+      const keyer = metadataTestHooks.getFigmaQuotaKeyer();
+      const first = keyer.identity(astraUserId);
+      second = keyer.identity('synthetic-sol-r11-second');
+      await withFrozenClock(async () => {
+        metadataTestHooks.adoptFigmaIdentity(second);
+        const before = scheduler.available(3, 'pro');
+        metadataTestHooks.adoptFigmaIdentity(first);
+        learnPolicy({ seat: 'high', plans: { [key]: 'pro' } });
+        const check = await metadataTestHooks.preflightTrackedFigmaLocator({ key }, 'entire-file', { connectCheck: true });
+        assert.equal(check.error, 'figma_rate_limited');
+        assert.ok(switched, 'setup: B was adopted before the mock returned A’s response');
+        assert.deepEqual({
+          firstWait: storedRecord(first).cooldowns.pro || 0,
+          secondWait: storedRecord(second).cooldowns.pro || 0,
+          secondBalance: scheduler.available(3, 'pro'),
+        }, { firstWait: Date.now() + 120_000, secondWait: 0, secondBalance: before });
+      });
+    });
+  });
+
+  schedulerTest('Sol R11: the stored-token identity lookup honors an active wait', { timeout: 30000 }, async () => {
+    await withRealParserProject('Sol R11 upgrader wait', {
+      respond(endpoint) {
+        if (endpoint === '/v1/me') return apiResponse(200, { id: astraUserId });
+        return null;
+      },
+    }, async ({ requests }) => {
+      metadataTestHooks.adoptFigmaIdentity(null);
+      metadataTestHooks.handleFigmaApiRequest({ tier: 3, status: 429, retryAfterMs: 120_000 });
+      assert.ok(metadataTestHooks.getFigmaPlanCooldownUntil(null) > Date.now());
+      requests.length = 0;
+      await metadataTestHooks.ensureFigmaQuotaIdentity('synthetic-figma-token');
+      assert.deepEqual(apiOnly(requests), []);
+      assert.equal(metadataTestHooks.getFigmaRateLimitPolicy().identity, null);
+    });
+  });
+
+  schedulerTest('Sol R11: a failed poll preserves the dead-link warning on a recently read file', { timeout: 30000 }, async () => {
+    let dead = false;
+    await withRealParserProject('Sol R11 persists dead link', {
+      respond(endpoint, { key }) {
+        if (endpoint === '/v1/me') return apiResponse(200, { id: astraUserId });
+        if (dead && endpoint.startsWith('/v1/files/' + key)) return apiResponse(404, {});
+        return null;
+      },
+    }, async ({ key, projectId, activationToken, requests }) => {
+      metadataTestHooks.adoptFigmaIdentity(metadataTestHooks.getFigmaQuotaKeyer().identity(astraUserId));
+      learnPolicy({ seat: 'high', plans: { [key]: 'pro' } });
+      await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
+      assert.ok(await readSucceeded(projectId), 'setup: a recent complete row exists');
+      dead = true;
+      try {
+        await atLaterTime(MINUTE, async () => {
+          await connectAstra();
+          assert.equal(trackedRow(projectId).statusReason, 'figma-connection-invalid', 'setup: reconnect marked the dead file');
+          requests.length = 0;
+          await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'timer');
+          assert.deepEqual(fileRequestsFor(requests, key), ['/v1/files/' + key + '/meta', '/v1/files/' + key + '?depth=1']);
+          assert.equal(trackedRow(projectId).statusReason, 'figma-connection-invalid');
+          assert.equal(trackedRow(projectId).failureCategory, 'connection');
+        });
+      } finally {
+        await callIpcRaw('figma:disconnect');
+      }
+    });
+  });
+
+  schedulerTest('Sol R11: Package joining a background read can use its manual allowance', { timeout: 30000 }, async () => {
+    let holdDocument = false;
+    let release;
+    const documentGate = new Promise(resolve => { release = resolve; });
+    await withRealParserProject('Sol R11 package joins live read', {
+      async respond(endpoint, { key, api }) {
+        if (endpoint === '/v1/me') return apiResponse(200, { id: astraUserId });
+        if (endpoint === '/v1/files/' + key) {
+          if (holdDocument) await documentGate;
+          return apiResponse(200, {
+            version: api.version,
+            document: { id: '0:0', type: 'DOCUMENT', children: [
+              { id: '1:1', type: 'CANVAS', name: 'Page', children: [
+                { id: '2:1', type: 'FRAME', name: 'Export', exportSettings: [{ format: 'PNG' }] },
+              ] },
+            ] },
+          });
+        }
+        if (endpoint.startsWith('/v1/images/' + key + '?')) {
+          return apiResponse(200, { images: { '2:1': 'https://cdn.figma.test/render.png' } });
+        }
+        return null;
+      },
+    }, async ({ projectId, activationToken, key, scheduler, requests, api }) => {
+      metadataTestHooks.adoptFigmaIdentity(metadataTestHooks.getFigmaQuotaKeyer().identity(astraUserId));
+      learnPolicy({ seat: 'high', plans: { [key]: 'pro' } });
+      await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
+      assert.ok(await readSucceeded(projectId), 'setup: earlier version complete');
+      api.version = '8';
+      await withFrozenClock(async () => {
+        const reserve = leaveOneAboveReserve(scheduler);
+        const documentEndpoint = '/v1/files/' + key;
+        const renderPrefix = '/v1/images/' + key + '?';
+        requests.length = 0;
+        holdDocument = true;
+        const automatic = metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'initial');
+        let packaging;
+        try {
+          assert.ok(await waitFor(() => requests.includes(documentEndpoint)), 'setup: automatic document is in flight');
+          assert.equal(scheduler.available(1, 'pro'), reserve);
+          packaging = callIpcRaw('projects:pre-package-scan', projectId);
+          assert.ok(await waitFor(() => metadataTestHooks.hasJoinedPackageFigmaReadForSolR11(projectId)),
+            'setup: Package joined before the render decision');
+          release();
+          const result = await packaging;
+          assert.deepEqual({ error: result.error, renders: requests.filter(endpoint => endpoint.startsWith(renderPrefix)).length },
+            { error: undefined, renders: 1 });
+        } finally {
+          release();
+          await Promise.allSettled([automatic, packaging]);
+        }
+      }, 10 * MINUTE);
+    });
+  });
+
+  schedulerTest('Sol R11: an identity-wide wait stops the next team discovery send', { timeout: 30000 }, async () => {
+    const team = 'SOLR11TEAM';
+    await withRealParserProject('Sol R11 team dispatch', {
+      respond(endpoint) {
+        if (endpoint === '/v1/teams/' + team) {
+          metadataTestHooks.handleFigmaApiRequest({ tier: 3, status: 429, retryAfterMs: 120_000 });
+          return apiResponse(200, { name: 'Synthetic team' });
+        }
+        return apiResponse(200, { projects: [] });
+      },
+    }, async ({ requests }) => {
+      const { FigmaParser } = require('../parsers/figma');
+      const result = await new FigmaParser().discoverRecentFiles({
+        token: 'synthetic-figma-token',
+        teamIds: [team],
+        dispatchGate: metadataTestHooks.createFigmaBackgroundDispatchGate({ trigger: 'timer' }),
+      });
+      assert.deepEqual(apiOnly(requests), ['/v1/teams/' + team]);
+      assert.ok(result.retryAfterMs > 0);
+    });
+  });
 
   schedulerTest('PR-7: the app\'s scheduler is registered by Figma polling and leaves nothing behind', () => {
     const scheduler = metadataTestHooks.getFigmaRequestSchedulerForTest();
