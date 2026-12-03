@@ -4604,6 +4604,39 @@ test('Figma warning cards use source-backed recovery actions and keep zero-image
   }
 });
 
+// PR-7 fix round 5b (Bryant, option 1): a version check Figma refused at
+// connect is shown as an informational note, never as blocked or unreadable.
+test('a refused Figma version check shows as an informational note on every Figma surface', () => {
+  const note = "Crate couldn't check this file's version. Use Scan Now to read it.";
+  const forbidden = [/Blocked/, /Do not package/i, /could not read/i, /couldn't read/i, /not be captured/i, /will not be captured/i];
+  const document = createDocumentStub();
+  const renderer = loadRendererHelpers(document);
+  // The warning card (Settings project card).
+  const container = createElementStub();
+  container.ownerDocument = document;
+  container.append = (...children) => children.forEach(child => container.appendChild(child));
+  renderer.renderFigmaWarningCard(container, note, null, 'figma-changed');
+  const cardText = getElementTreeText(container);
+  assert.equal(cardText.includes(note), true);
+  assert.equal(cardText.includes('Info'), true);
+  assert.equal(cardText.includes('Figma scan note'), true);
+  for (const pattern of forbidden) assert.doesNotMatch(cardText, pattern, `card: ${pattern}`);
+  // The project's category comes from its stored row.
+  const project = { figmaSession: { warnings: [note], trackedFiles: [{ failureCategory: 'figma-changed', readDeferredReason: 'low-seat', warning: note }] } };
+  assert.equal(renderer.getProjectFigmaFailureCategory(project), 'figma-changed');
+  // Package Review's Figma line (the note and its action).
+  const reviewLine = `${renderer.getFigmaWarningDisplayText(note, null, 'figma-changed')} ${renderer.getFigmaFailureAction('figma-changed', null)}`;
+  for (const pattern of forbidden) assert.doesNotMatch(reviewLine, pattern, `Package Review: ${pattern}`);
+  // The file's badge (workspace status "waiting").
+  const badge = vm.runInContext('FIGMA_SCAN_STATUS_BADGES.waiting', renderer);
+  for (const pattern of forbidden) {
+    assert.doesNotMatch(badge.label, pattern, `badge label: ${pattern}`);
+    assert.doesNotMatch(badge.title, pattern, `badge title: ${pattern}`);
+  }
+  // A real read failure keeps its blocked badge and card.
+  assert.equal(vm.runInContext('FIGMA_SCAN_STATUS_BADGES.blocked.label', renderer), 'Blocked');
+});
+
 test('Package Review recovery uses the persisted Figma failure category without changing the package gate', () => {
   const renderer = loadRendererHelpers();
   const error = 'Crate could not securely retrieve all Figma assets. No package was written. Try again.';

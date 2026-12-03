@@ -45,6 +45,7 @@ replaceExactlyOnce('  captureProjectOperation,\n  runScanOnOpen',
   '  simulateFigmaRestartForTest() { figmaRateLimitBackoffs.clear(); figmaQuotaKeyerCache = null; figmaRequestScheduler.resetBudget(); },\n' +
   '  resetFigmaIdentityLearningForTest() { figmaIdentityLearnFailedAt = 0; },\n' +
   '  purgeAllFigmaScanStateForTest() { purgeAllFigmaScanState(); },\n' +
+  '  getFigmaPackageTransferBlockForTest(projectId) { return figmaPackageTransferBlocks.get(projectId) || null; },\n' +
   '  markFigmaFilesReadByIdentity, getFigmaPlanCooldownUntil, getFigmaSeat, formatFigmaWaitEnd,\n' +
   '  beginFigmaUserInitiatedRead, updateFigmaRequestState, clearFigmaRequestState,\n' +
   '  figmaUserReadsInFlightForTest() { return figmaUserInitiatedReads; },\n' +
@@ -1518,7 +1519,15 @@ function schedulerCases() {
     return !!(row && row.fileFetchStatus === 'success');
   });
 
-  schedulerTest('Round 5 item 1 (Neon r5 B1, Fable r5 F1): a deleted or unshared link fails only its own file at connect; healthy projects keep /meta', { timeout: 60000 }, async () => {
+  const REFUSED_VERSION_NOTE = "Crate couldn't check this file's version. Use Scan Now to read it.";
+  const workspaceStatusOf = async (projectId) => {
+    const workspace = await callIpcRaw('projects:get-asset-workspace', projectId);
+    return workspace && workspace.trackedFigmaFiles && workspace.trackedFigmaFiles[0]
+      ? workspace.trackedFigmaFiles[0].figmaScanStatus
+      : null;
+  };
+
+  schedulerTest('Round 5 item 1 / 5b: a refused version check at connect is an informational note on its own file; healthy projects keep /meta; a real read failure stays blocked; packaging still reads first', { timeout: 90000 }, async () => {
     for (const status of [404, 403]) {
       let deadKey = null;
       await withRealParserProject(`PR-7 r5 healthy ${status}`, {
@@ -1539,23 +1548,97 @@ function schedulerCases() {
           assert.equal((await callIpcRaw('figma:connect', 'figd_r5-dead-link-token')).success, true);
           assert.ok(await waitFor(async () => (await callIpcRaw('figma:status')).linkChecksPending === 0));
           assert.ok(apiOnly(requests).includes(`/v1/files/${deadKey}/meta`), 'the dead file was checked');
-          assert.deepEqual(tier1For(requests, deadKey), [], 'no tier 1 for the dead file');
+          assert.deepEqual(tier1For(requests, deadKey), [], 'no tier 1 for the dead file, and no automatic read');
           assert.equal((await callIpcRaw('figma:status')).metaScopeMissing, false, `${status}: the token is not judged by one file`);
-          const deadRow = storedRowOf(dead.projectId);
-          assert.equal(deadRow.fileFetchFailureReason, status === 404 ? 'file-not-found' : 'access-denied', 'the dead file shows its own reason');
-          assert.equal(deadRow.failureCategory, 'file-access');
-          assert.match(deadRow.warning || '', /could not read this Figma file/);
+          // The file's own row: the approved note, informational, not blocked.
+          let deadRow = storedRowOf(dead.projectId);
+          assert.equal(deadRow.warning, REFUSED_VERSION_NOTE);
+          assert.equal(deadRow.failureCategory, 'figma-changed', 'the informational "Use Scan Now" path');
+          assert.notEqual(deadRow.fileFetchStatus, 'failed');
+          assert.equal(await workspaceStatusOf(dead.projectId), 'waiting', 'its badge is not Blocked');
           // The healthy project still uses /meta for its version checks.
           api.version = String(Number(api.version) + 1);
           requests.length = 0;
           await atLaterTime(10 * MINUTE, () => metadataTestHooks.runFigmaPollWithTrigger(healthyId, healthyToken, 'timer'));
           assert.deepEqual(apiOnly(requests), [`/v1/files/${healthyKey}/meta`], `${status}: the healthy project keeps its tier 3 check`);
+          // The packaging guard: a package scan reads the file first; the
+          // read fails, so packaging stays blocked.
+          requests.length = 0;
+          const scan = await callIpcRaw('projects:pre-package-scan', dead.projectId);
+          assert.ok(tier1For(requests, deadKey).length >= 1, 'the package scan tried to read the file');
+          assert.ok(scan && scan.error, `${status}: the package scan fails closed`);
+          assert.ok(metadataTestHooks.getFigmaPackageTransferBlockForTest(dead.projectId), 'packaging is blocked for this project');
+          // That real read failure shows the usual blocked status.
+          deadRow = storedRowOf(dead.projectId);
+          assert.equal(deadRow.fileFetchStatus, 'failed');
+          assert.notEqual(deadRow.warning, REFUSED_VERSION_NOTE);
+          assert.equal(await workspaceStatusOf(dead.projectId), 'blocked');
         } finally {
           await callIpcRaw('figma:disconnect');
           await callIpcRaw('projects:delete', dead.projectId);
         }
       });
     }
+  });
+
+  schedulerTest('Round 5b: after a refused version check, Scan Now is manual, honours a wait, and a failed read is blocked; a readable file is read before packaging', { timeout: 90000 }, async () => {
+    let metaStatus = 404;
+    let documentStatus = 404;
+    await withRealParserProject('PR-7 r5b scan now', {
+      respond: (endpoint, { key }) => {
+        if (endpoint === '/v1/me') return apiResponse(200, { id: 'r5b-scan-now-user' });
+        if (endpoint === `/v1/files/${key}/meta`) return apiResponse(metaStatus, {});
+        if (documentStatus !== 200 && endpoint.startsWith(`/v1/files/${key}`) && !endpoint.startsWith(`/v1/files/${key}/images`)) {
+          return apiResponse(documentStatus, {});
+        }
+        return null;
+      },
+    }, async ({ projectId, key, requests }) => {
+      const identity = metadataTestHooks.getFigmaQuotaKeyer().identity('r5b-scan-now-user');
+      metadataTestHooks.adoptFigmaIdentity(identity);
+      // This project's first scan already ran, so starting to watch it
+      // reads nothing on its own.
+      learnPolicy({ readFiles: [key], firstScans: [[projectId, key]] });
+      await callIpcRaw('projects:pause', projectId);
+      try {
+        assert.equal((await callIpcRaw('figma:connect', 'figd_r5b-token')).success, true);
+        assert.ok(await waitFor(async () => (await callIpcRaw('figma:status')).linkChecksPending === 0));
+        assert.equal(storedRowOf(projectId).warning, REFUSED_VERSION_NOTE);
+        await callIpcRaw('projects:start-watching', projectId);
+        const token = metadataTestHooks.getActiveWatchingActivationToken(projectId);
+        await new Promise(resolve => setTimeout(resolve, 200));
+        assert.deepEqual(tier1For(requests, key), [], 'nothing is read on its own');
+        // During a real wait, Scan Now sends nothing.
+        learnPolicy({ cooldowns: { unknown: Date.now() + 10 * MINUTE } });
+        requests.length = 0;
+        await metadataTestHooks.runFigmaPollWithTrigger(projectId, token, 'manual');
+        assert.deepEqual(apiOnly(requests), [], 'nothing during the wait');
+        // After it, Scan Now reads; the read fails and the row is blocked.
+        const cleared = JSON.parse(JSON.stringify(storeInstance.get('figmaQuotaRecords')));
+        cleared.identities[identity].cooldowns = {};
+        storeInstance.set('figmaQuotaRecords', cleared);
+        // The wait is over: also drop the copy of it the project shows.
+        const held = storeInstance.data.projects.find(item => item.id === projectId);
+        if (held && held.figmaSession) delete held.figmaSession.rateLimitRetryAt;
+        metadataTestHooks.simulateFigmaRestartForTest();
+        requests.length = 0;
+        await metadataTestHooks.runFigmaPollWithTrigger(projectId, token, 'manual');
+        assert.ok(tier1For(requests, key).length >= 1, 'Scan Now tried to read');
+        assert.equal(storedRowOf(projectId).fileFetchStatus, 'failed');
+        assert.notEqual(storedRowOf(projectId).warning, REFUSED_VERSION_NOTE);
+        assert.equal(await workspaceStatusOf(projectId), 'blocked', 'a real read failure stays blocked');
+        // A readable file whose /meta is refused is read before packaging.
+        documentStatus = 200;
+        metaStatus = 403;
+        requests.length = 0;
+        const scan = await callIpcRaw('projects:pre-package-scan', projectId);
+        assert.ok(tier1For(requests, key).length >= 1, 'the package scan read the file');
+        assert.equal(scan && scan.error ? scan.error : null, null, 'and, having read it, may package');
+        assert.equal(metadataTestHooks.getFigmaPackageTransferBlockForTest(projectId), null);
+      } finally {
+        await callIpcRaw('figma:disconnect');
+      }
+    });
   });
 
   schedulerTest('Round 5 item 2 (Fable r5 F2): a project\'s first scan reads once even if the account read the file before; later scans follow the rules', { timeout: 60000 }, async () => {

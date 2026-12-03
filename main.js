@@ -3257,18 +3257,22 @@ function getFigmaConnectPreflightsPending() {
   return figmaConnectPreflightRun ? figmaConnectPreflightRun.pending : 0;
 }
 
-// PR-7 fix round 5: a connect check found one linked file unavailable (a
-// 403 or 404 on its /meta).  The connection warning is lifted, and that file
-// alone shows the honest file-access reason.
+// PR-7 fix rounds 5 and 5b: a connect check of a file that is not open saw
+// its /meta refused (403 or 404).  That only says Crate could not check the
+// version (Bryant, option 1): the connection warning is lifted and the file
+// shows an informational note, the same path as the other "Use Scan Now"
+// rows.  Nothing is read on its own; a Scan Now that then fails shows the
+// usual blocked status, and packaging still reads the file first.
+const FIGMA_VERSION_CHECK_REFUSED_NOTE = "Crate couldn't check this file's version. Use Scan Now to read it.";
+
 function scopeModeOf(project) {
   return getProjectFigmaScopeMode(project);
 }
 
-function markFigmaFileUnavailableAfterConnect(projectId, trackedFile, scopeMode, reason) {
+function markFigmaFileUnavailableAfterConnect(projectId, trackedFile, scopeMode) {
   ensureProjectFigmaSession(projectId);
   const cleared = clearProjectFigmaConnectionUnavailable(projectId, []);
   const currentPage = scopeMode !== FIGMA_SCOPE_ENTIRE_FILE;
-  const fileFetchFailureReason = reason === 'access-denied' ? 'access-denied' : 'file-not-found';
   const merged = mergeFigmaScopeEntriesIntoSession(projectId, [{
     fileKey: trackedFile.key,
     primaryKey: trackedFile.key,
@@ -3277,12 +3281,14 @@ function markFigmaFileUnavailableAfterConnect(projectId, trackedFile, scopeMode,
     lockedPageId: null,
     lockedPageName: null,
     statusReason: null,
-    failureCategory: 'file-access',
-    warning: 'Crate could not read this Figma file. No Figma assets from this file will be captured in this scan.',
-    fileFetchStatus: 'failed',
-    fileFetchFailureReason,
+    failureCategory: 'figma-changed',
+    warning: FIGMA_VERSION_CHECK_REFUSED_NOTE,
+    fileFetchStatus: 'not-attempted',
+    fileFetchFailureReason: null,
     assetFetchStatus: 'not-attempted',
     assetFetchFailureReason: null,
+    readDeferredReason: 'low-seat',
+    readDeferredUntil: null,
   }]);
   return !!(cleared || merged);
 }
@@ -3355,11 +3361,11 @@ function startFigmaConnectPreflights() {
           holdForRateLimit(projectId, getFigmaRateLimitRetryAt(projectId, latest));
           return;
         }
-        // PR-7 fix round 5: a deleted or unshared file is not a broken
-        // connection either.  Only that file shows it (PR-1's file-access
-        // reason); the token is not judged and the project keeps polling.
+        // PR-7 fix rounds 5 and 5b: a refused version check is not a broken
+        // connection either.  Only that file shows it, as an informational
+        // note; the token is not judged and the project keeps polling.
         if (preflight.error === 'figma_file_unavailable' && preflight.failedFile) {
-          if (markFigmaFileUnavailableAfterConnect(projectId, preflight.failedFile, scopeModeOf(latest), preflight.fileUnavailableReason)) {
+          if (markFigmaFileUnavailableAfterConnect(projectId, preflight.failedFile, scopeModeOf(latest))) {
             sendToRenderer('project:updated', { projectId });
           }
           startFigmaPollingAfterLinkCheck(projectId);
