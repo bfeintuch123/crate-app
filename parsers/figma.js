@@ -420,6 +420,9 @@ function createFigmaSplitContext(input, { changeToken = null, now = Date.now() }
     lookupError(failure) {
       const reason = failure && typeof failure.reason === 'string' ? failure.reason : 'incomplete';
       if (reason === 'split-paused' || reason === 'split-incomplete') return context.capError();
+      // Fable R2-3 / Neon R2-L1: a stalled lookup on a file that is not open
+      // promises no automatic retry: the pass is paused, as for a stalled part.
+      if (!open && (reason === 'timeout' || reason === 'figma-busy')) return context.capError();
       if (reason === 'rate-limited') return context.waitError(failure.retryAfterMs);
       return figmaSplitError(reason, 'Component lookups did not finish for a tracked Figma file.');
     },
@@ -439,7 +442,8 @@ function createFigmaSplitContext(input, { changeToken = null, now = Date.now() }
       try {
         answer = gate({ inPass: false, automatic: policy.automatic, reserve: 0, plan: policy.plan });
       } catch (_) {
-        return;
+        // Fable R2-4: a gate that cannot answer holds, as inside a pass.
+        throw context.capError();
       }
       if (answer && answer.stop) throw context.waitError(answer.retryAfterMs);
     },
@@ -2842,14 +2846,29 @@ class FigmaParser extends BaseParser {
     // `confirmNodeId` asks the parts whether they hold the node.
     // `nodeFallback`: the caller finds the node again when Figma rejects this
     // page (a stored page with a node, #374 Neon L4).
+    const pageTarget = (pageId, extra = {}) => ({
+      scopeMode: 'current-page',
+      pageId,
+      confirmNodeId: extra.confirmNode ? requestedNodeId : null,
+      warning,
+    });
+    // A page read Figma refused: the split state records it, then the file
+    // holds (or stops with today's answer for a stall) or reads in parts.
+    // Fix round 3: also used for a stored page's bare 400 once the node read
+    // shows the page still holds the node, so the page is never sent twice.
+    const afterPageRefusal = (pageId, extra, error) => {
+      const target = pageTarget(pageId, extra);
+      split.noteWholeRead(error);
+      if (!split.passAfterRefusal(error)) {
+        if (!isFigmaSplitStall(error)) split.notePage(pageId);
+        throw split.refusalError(target, error);
+      }
+      split.notePage(pageId);
+      return this._runFigmaSplitPass(fileKey, token, target, apiBudget, options);
+    };
     const readPageOrSplit = async (pageId, extra = {}, { nodeFallback = false } = {}) => {
       if (!split) return readPage(pageId, extra);
-      const target = {
-        scopeMode: 'current-page',
-        pageId,
-        confirmNodeId: extra.confirmNode ? requestedNodeId : null,
-        warning,
-      };
+      const target = pageTarget(pageId, extra);
       const plan = split.planFor(target);
       if (plan !== 'whole') split.notePage(pageId);
       if (plan === 'hold') throw split.holdError(target);
@@ -2867,13 +2886,7 @@ class FigmaParser extends BaseParser {
         // whole-document fallback would send the refused page again inside
         // the whole file, a second Tier 1 request in the same scan.
         if (nodeFallback && error._crateFigmaApiFailureReason === 'status-400') throw error;
-        split.noteWholeRead(error);
-        if (!split.passAfterRefusal(error)) {
-          if (!isFigmaSplitStall(error)) split.notePage(pageId);
-          throw split.refusalError(target, error);
-        }
-        split.notePage(pageId);
-        return this._runFigmaSplitPass(fileKey, token, target, apiBudget, options);
+        return afterPageRefusal(pageId, extra, error);
       }
     };
     const nodeNotFound = (summary) => ({
@@ -2892,19 +2905,36 @@ class FigmaParser extends BaseParser {
       nodeNames: {},
       missingNodeIds: [],
     });
+    let rejectedStoredPage = null;
+    // The stored page's own answer, handled as its refusal or its rejection,
+    // with no second read of that page in this scan.
+    const settleStoredPage = () => {
+      if (split && isFigmaSplitTrigger(rejectedStoredPage, options && options.signal)) {
+        return afterPageRefusal(knownPageId, { requestedNodeId, confirmNode: true }, rejectedStoredPage);
+      }
+      throw rejectedStoredPage;
+    };
     try {
       let pageSummary = null;
       if (knownPageId) {
         const fromLink = !!requestedPageId;
         const confirmNode = !requestedPageId && !!requestedNodeId;
+        // Fix round 3 (Fable R2-1 / Neon R2-B1a): when the link's node IS the
+        // stored page, a node read would send the same request again, so the
+        // page's answer stands: a bare 400 is its refusal, a 404 goes to the
+        // whole-document walk (PR-3b-3), never the identical read twice.
+        const nodeIsPage = !!requestedNodeId && requestedNodeId === knownPageId;
         let summary = null;
         try {
           summary = await readPageOrSplit(knownPageId, confirmNode ? { requestedNodeId, confirmNode: true } : {},
-            { nodeFallback: !fromLink && !!requestedNodeId });
+            { nodeFallback: !fromLink && !!requestedNodeId && !nodeIsPage });
         } catch (error) {
           // #374 Neon L4: a STORED page Figma rejects (404, or a bare 400)
           // means the node is found again, not a whole-document read.
-          if (fromLink || !requestedNodeId || !isFigmaScopedRequestRejected(error)) throw error;
+          if (fromLink || !requestedNodeId || nodeIsPage || !isFigmaScopedRequestRejected(error)) throw error;
+          // Kept: if the node is still on this page, this answer is the page's
+          // refusal (Fable R2-1 / Neon R2-B1b), not a reason to read it again.
+          rejectedStoredPage = error;
         }
         if (summary) {
           if (fromLink) {
@@ -2925,20 +2955,32 @@ class FigmaParser extends BaseParser {
         if (split && split.planForNode() === 'hold') {
           throw split.holdError({ scopeMode: 'current-page', pageId: null });
         }
-        const nodeSummary = await this._streamFigmaSummary(
-          `/files/${fileKey}?ids=${encodeURIComponent(requestedNodeId)}`,
-          token,
-          { scopeMode: 'current-page', requestedPageId: null, requestedNodeId, warning },
-          apiBudget,
-          options
-        );
-        if (nodeSummary.scope.lockStatus !== 'locked' || nodeSummary.requestedNodeIsPage) {
+        let nodeSummary = null;
+        try {
+          nodeSummary = await this._streamFigmaSummary(
+            `/files/${fileKey}?ids=${encodeURIComponent(requestedNodeId)}`,
+            token,
+            { scopeMode: 'current-page', requestedPageId: null, requestedNodeId, warning },
+            apiBudget,
+            options
+          );
+        } catch (error) {
+          // Fix round 3: a node read that cannot tell where the node is after
+          // the stored page's bare 400 leaves that 400 as the refusal; the
+          // whole-document fallback would send the refused page again.
+          if (!rejectedStoredPage || !isFigmaSplitTrigger(error, options && options.signal)) throw error;
+        }
+        if (nodeSummary && (nodeSummary.scope.lockStatus !== 'locked' || nodeSummary.requestedNodeIsPage)) {
           // Not found (today's reason), or the node is the page itself.
           pageSummary = nodeSummary;
         } else {
-          const resolvedPageId = nodeSummary.scope.lockedPageId;
+          const resolvedPageId = nodeSummary ? nodeSummary.scope.lockedPageId : knownPageId;
           // #374 Fable L2: the page read confirms the node is still there.
-          pageSummary = await readPageOrSplit(resolvedPageId, { requestedNodeId, confirmNode: true });
+          // Fix round 3: unless that page is the stored page Figma just
+          // answered; its answer stands (no identical request twice).
+          pageSummary = rejectedStoredPage && resolvedPageId === knownPageId
+            ? await settleStoredPage()
+            : await readPageOrSplit(resolvedPageId, { requestedNodeId, confirmNode: true });
           if (pageSummary.scope.lockStatus !== 'locked' || pageSummary.nodeOnPage !== true ||
               pageSummary.scope.lockedPageId !== resolvedPageId) {
             // The page went away, or the node moved, between the two reads.

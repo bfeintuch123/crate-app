@@ -1236,6 +1236,166 @@ test('fix 2: the first refusal of a whole read sends exactly one Tier 1 request 
   }
 });
 
+// PR-6 fix round 3 (pr6/FIX-ROUND-3.md; Fable R2-1, Neon R2-B1a/b): a bare
+// 400 on the STORED page of a node-only link is that page's first refusal.
+// The page is never sent twice in one scan, and never the whole file after it.
+const bareOn = target => ({ [target]: endpoint => (endpoint === target ? jsonResponse({ status: 400, err: 'Bad request' }, 400) : null) });
+const notFoundOn = target => ({ [target]: endpoint => (endpoint === target ? jsonResponse({}, 404) : null) });
+const NON_OPEN = [
+  [unknownOn('timer'), 'split-offer'],
+  [unknownOn('manual'), 'split-offer'],
+  [unknownOn('pre-package'), 'split-offer'],
+  [{ mode: 'capped', trigger: 'manual' }, 'split-capped'],
+  [{ mode: 'capped-seat', trigger: 'manual' }, 'split-capped-seat'],
+];
+const count = (requests, endpoint) => endpoints(requests).filter(sent => sent === endpoint).length;
+
+test('fix 3, shape (b): a node-only link to a frame on its stored page: a bare 400 is one page read and one counted node lookup, then the refusal', async () => {
+  const doc = bigFixture();
+  const stored = { scopeMode: 'current-page', requestedNodeId: '3:11', knownPageId: '1:2' };
+  const later = { scopeMode: 'current-page', requestedNodeId: '3:11' };
+  for (const [policy, reason] of NON_OPEN) {
+    const name = `${policy.mode} ${policy.trigger}`;
+    const first = loadParserWithFetch(figmaFor(doc, {}, bareOn(pageRead('1:2'))));
+    const result = await extract(first.parser, stored, { policy });
+    assert.deepEqual(endpoints(first.requests), [pageRead('1:2'), pageRead('3:11')], `${name}: never the page twice`);
+    assert.equal(result.splitState.tier1Requests, 2, `${name}: the node lookup is counted`);
+    assert.equal(result.scope.fileFetchFailureReason, reason, name);
+    assert.equal(result.splitState.splitMode, 'split', `${name}: the first refusal sets the hint`);
+    assert.equal(result.splitState.splitPageId, '1:2', name);
+    // The next timer, Package or Scan Now: nothing, or (unknown, Scan Now) the parts.
+    for (const trigger of ['timer', 'pre-package', 'manual']) {
+      const again = loadParserWithFetch(figmaFor(doc, {}, bareOn(pageRead('1:2'))));
+      await extract(again.parser, later, { split: handBack(result.splitState), policy: { ...policy, trigger } });
+      if (policy.mode === 'unknown' && trigger === 'manual') {
+        assert.equal(count(again.requests, pageRead('1:2')), 0, `${name}: the go-ahead never sends the refused page`);
+        assert.ok(endpoints(again.requests).some(endpoint => endpoint.startsWith('/files/K/nodes?ids=')), `${name}: parts`);
+        assert.ok(tier1(again.requests).length <= 12);
+      } else {
+        assert.deepEqual(endpoints(again.requests), [], `${name}, then ${trigger}: nothing sent`);
+      }
+    }
+  }
+  // An open file: the page once, the node lookup, then its pass.
+  const open = loadParserWithFetch(figmaFor(doc, {}, bareOn(pageRead('1:2'))));
+  const read = await extract(open.parser, stored);
+  assert.deepEqual(endpoints(open.requests).slice(0, 2), [pageRead('1:2'), pageRead('3:11')]);
+  assert.equal(count(open.requests, pageRead('1:2')), 1, 'open: never the page twice');
+  assert.equal(read.scope.fileFetchStatus, 'success');
+  assert.equal(read.scope.lockedPageId, '1:2');
+  assert.equal(read.splitState.splitMode, null, 'open: one bare 400 sets no hint');
+  // The node read cannot tell (refused as well): the page's 400 stands.
+  const both = loadParserWithFetch(figmaFor(doc, {}, { ...bareOn(pageRead('1:2')), ...bareOn(pageRead('3:11')) }));
+  const unclear = await extract(both.parser, stored, { policy: unknownOn('timer') });
+  assert.deepEqual(endpoints(both.requests), [pageRead('1:2'), pageRead('3:11')], 'no whole file after it');
+  assert.equal(unclear.scope.fileFetchFailureReason, 'split-offer');
+  // The 30-day re-probe of a capped file: the same two requests, the hint renewed.
+  const old = { hint: 'split', hintSetAt: Date.now() - 31 * DAY, offeredAt: null, pageId: '1:2' };
+  const reprobe = loadParserWithFetch(figmaFor(doc, {}, bareOn(pageRead('1:2'))));
+  const renewed = await extract(reprobe.parser, stored, { split: old, policy: { mode: 'capped-seat', trigger: 'manual' } });
+  assert.deepEqual(endpoints(reprobe.requests), [pageRead('1:2'), pageRead('3:11')]);
+  assert.ok(renewed.splitState.splitModeSetAt > old.hintSetAt);
+  // Controls: a size 400 is one request; a 404 (a rejected page) sends each
+  // request once, ending at the whole-document walk.
+  const sized = loadParserWithFetch(figmaFor(doc));
+  await extract(sized.parser, stored, { policy: unknownOn('timer') });
+  assert.deepEqual(endpoints(sized.requests), [pageRead('1:2')]);
+  const gone = loadParserWithFetch(figmaFor(doc, {}, notFoundOn(pageRead('1:2'))));
+  await extract(gone.parser, stored, { policy: unknownOn('timer') });
+  assert.deepEqual(endpoints(gone.requests), [pageRead('1:2'), pageRead('3:11'), '/files/K'], '404: no request twice');
+});
+
+test('fix 3, shape (a): a node-only link whose node IS the stored page: a bare 400 is one request, then the refusal', async () => {
+  const doc = bigFixture();
+  const stored = { scopeMode: 'current-page', requestedNodeId: '1:2', knownPageId: '1:2' };
+  const later = { scopeMode: 'current-page', requestedNodeId: '1:2' };
+  for (const [policy, reason] of NON_OPEN) {
+    const name = `${policy.mode} ${policy.trigger}`;
+    const first = loadParserWithFetch(figmaFor(doc, {}, bareOn(pageRead('1:2'))));
+    const result = await extract(first.parser, stored, { policy });
+    assert.deepEqual(endpoints(first.requests), [pageRead('1:2')], `${name}: one request, no node read, no whole file`);
+    assert.equal(result.scope.fileFetchFailureReason, reason, name);
+    assert.equal(result.splitState.splitMode, 'split', name);
+    assert.equal(result.splitState.splitPageId, '1:2', name);
+    const next = loadParserWithFetch(figmaFor(doc, {}, bareOn(pageRead('1:2'))));
+    await extract(next.parser, later, { split: handBack(result.splitState), policy: { ...policy, trigger: 'manual' } });
+    if (policy.mode === 'unknown') {
+      assert.equal(count(next.requests, pageRead('1:2')), 0, `${name}: the go-ahead reads the parts`);
+      assert.ok(endpoints(next.requests).some(endpoint => endpoint.startsWith('/files/K/nodes?ids=')));
+    } else {
+      assert.deepEqual(endpoints(next.requests), [], `${name}: nothing on the next Scan Now`);
+    }
+  }
+  // An open file: the page once, then its pass.
+  const open = loadParserWithFetch(figmaFor(doc, {}, bareOn(pageRead('1:2'))));
+  const read = await extract(open.parser, stored);
+  assert.equal(count(open.requests, pageRead('1:2')), 1);
+  assert.equal(endpoints(open.requests).includes('/files/K'), false);
+  assert.equal(read.scope.fileFetchStatus, 'success');
+  // The 30-day re-probe: one request.
+  const reprobe = loadParserWithFetch(figmaFor(doc, {}, bareOn(pageRead('1:2'))));
+  await extract(reprobe.parser, stored, {
+    split: { hint: 'split', hintSetAt: Date.now() - 31 * DAY, pageId: '1:2' }, policy: { mode: 'capped', trigger: 'manual' },
+  });
+  assert.deepEqual(endpoints(reprobe.requests), [pageRead('1:2')]);
+  // Controls: a size 400 is one request; a 404 goes once to the whole-document
+  // walk, never the identical page request again.
+  const sized = loadParserWithFetch(figmaFor(doc));
+  await extract(sized.parser, stored, { policy: unknownOn('timer') });
+  assert.deepEqual(endpoints(sized.requests), [pageRead('1:2')]);
+  const gone = loadParserWithFetch(figmaFor(doc, {}, notFoundOn(pageRead('1:2'))));
+  await extract(gone.parser, stored, { policy: unknownOn('timer') });
+  assert.deepEqual(endpoints(gone.requests), [pageRead('1:2'), '/files/K']);
+});
+
+test('fix 3 (Fable R2-3 / Neon R2-L1): a stalled lookup pauses a go-ahead pass with the Scan Now copy; an open file keeps its retry', async () => {
+  const doc = chainFixture(1);
+  const lookup = `/files/K/nodes?ids=${enc('9:1')}`;
+  const entry = { scopeMode: 'current-page', requestedPageId: '1:1' };
+  for (const [policy, split, reason] of [
+    [unknownOn('manual'), { hint: 'split', hintSetAt: Date.now(), offeredAt: Date.now(), pageId: '1:1' }, 'split-paused'],
+    [OPEN_USER, { hint: 'split', hintSetAt: Date.now(), pageId: '1:1' }, 'timeout'],
+  ]) {
+    const stalling = loadParserWithFetch(figmaFor(doc, {}, {
+      [lookup]: endpoint => (endpoint === lookup ? new Promise(() => {}) : null),
+    }), { streamLimits: { firstByteTimeoutMs: 100 } });
+    const result = await extract(stalling.parser, entry, { split, policy });
+    assert.equal(result.scope.fileFetchStatus, 'failed');
+    assert.equal(result.scope.fileFetchFailureReason, reason, policy.mode);
+    if (reason === 'split-paused') assert.match(result.scope.warning, /Use Scan Now in Settings to continue/);
+    assert.deepEqual(result.splitState.cursor.queue.map(item => item.t), ['lookups'], 'the place is kept');
+  }
+});
+
+test('fix 3 (Fable R2-4): a gate that cannot answer holds outside a pass, as inside one', async () => {
+  const doc = bigFixture();
+  const broken = () => { throw new Error('gate failed'); };
+  const outside = loadParserWithFetch(figmaFor(doc));
+  const whole = await extract(outside.parser, ENTIRE, { policy: unknownOn('timer'), gate: broken });
+  assert.deepEqual(endpoints(outside.requests), [], 'the whole read is not sent');
+  assert.equal(whole.scope.fileFetchStatus, 'failed');
+  const inside = loadParserWithFetch(figmaFor(doc));
+  const pass = await extract(inside.parser, ENTIRE, {
+    split: { hint: 'split', hintSetAt: Date.now(), offeredAt: Date.now() }, policy: unknownOn('manual'), gate: broken,
+  });
+  assert.deepEqual(endpoints(inside.requests), []);
+  assert.equal(pass.scope.fileFetchFailureReason, 'split-paused');
+});
+
+test('fix 3 (Fable R2-2, probe E): the go-ahead of a node-only link with the hint but no stored page reads the node, then the page in parts, within 12', async () => {
+  const doc = bigFixture();
+  const { parser, requests } = loadParserWithFetch(figmaFor(doc));
+  const result = await extract(parser, { scopeMode: 'current-page', requestedNodeId: '3:11' }, {
+    split: { hint: 'split', hintSetAt: Date.now(), offeredAt: Date.now() }, policy: unknownOn('manual'),
+  });
+  assert.equal(endpoints(requests)[0], pageRead('3:11'), 'the node is resolved first');
+  assert.equal(endpoints(requests).includes(pageRead('1:2')), false, 'the hinted page is not read whole');
+  assert.ok(endpoints(requests).some(endpoint => endpoint.startsWith('/files/K/nodes?ids=')), 'parts are read');
+  assert.ok(tier1(requests).length <= 12);
+  assert.equal(result.splitState.tier1Requests, tier1(requests).length);
+  if (result.scope.fileFetchStatus !== 'success') assert.equal(result.scope.fileFetchFailureReason, 'split-paused');
+});
+
 // ---------- #374 findings ----------
 
 const SMALL = {
