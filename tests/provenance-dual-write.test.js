@@ -1216,6 +1216,9 @@ module.exports.__crateMetadataTestHooks = {
   getAddFilesOwnership(projectId) {
     return { picker: pendingNativeAddFilesPickers.has(projectId), operations: activeAddFilesOperations.get(projectId)?.size || 0 };
   },
+  isFigmaFirstImportRunning(projectId) {
+    return figmaFirstImportRuns.has(projectId);
+  },
   getFigmaPackageTransferBlock(projectId) {
     return {
       present: figmaPackageTransferBlocks.has(projectId),
@@ -2949,7 +2952,7 @@ async function assertPackageRootReplacementFailsClosed(lane, replacement) {
   }
 }
 
-async function assertPrePackageAwaitRaceFailsClosed(awaitPoint, race) {
+async function assertPrePackageAwaitRaceFailsClosed(awaitPoint, race, { firstImport = false } = {}) {
   resetTestHomeWorkspace();
   const originalReadFile = fs.promises.readFile;
   let releaseAwait = () => {};
@@ -3013,9 +3016,25 @@ async function assertPrePackageAwaitRaceFailsClosed(awaitPoint, race) {
           lockedPageName: 'Page 1',
         }],
       };
+      // PR #385 (SFI): this stored session is migrated into the project's
+      // Figma link, so the project links Figma.  These tests exercise an
+      // established project's pre-package Figma await (the c5d9eab pass,
+      // unchanged); a never-imported project's click takes its first
+      // import instead, covered by the first-import variant below.
+      if (!firstImport) stored.figmaAssetBaselineEstablishedAt = Date.now() - 1000;
+      else testFetchHandler = async () => syntheticFigmaAssetResponse(true);
       const { FigmaParser } = require('../parsers/figma');
       class DeferredFigmaParser extends FigmaParser {
+        async getStoredToken() {
+          return firstImport ? 'synthetic-figma-token' : super.getStoredToken();
+        }
+
         async autoTrackScan() {
+          // The click's first import reads here; the gate holds it.
+          if (firstImport) {
+            return gateResult(makeSyntheticFigmaScan('same-token-figma-file',
+              [makeSyntheticFigmaAsset('same-token-figma-file', `first-import-${race}`)]));
+          }
           return gateResult({
             assets: [],
             errors: [],
@@ -3114,7 +3133,25 @@ async function assertPrePackageAwaitRaceFailsClosed(awaitPoint, race) {
       );
     }
     let projectEvents = testRendererEvents.filter(entry => entry.data && entry.data.projectId === project.id);
-    if (awaitPoint === 'figma' && race === 'b-a-b') {
+    if (firstImport) {
+      // The click's import: it ended (no stuck run), and a stopped click
+      // leaves no transfer block behind (nothing failed to transfer).
+      assert.equal(metadataTestHooks.isFigmaFirstImportRunning(project.id), false, `${race}: no import run is left`);
+      assert.equal(metadataTestHooks.getFigmaPackageTransferBlock(project.id).present, false,
+        `${race}: a stopped click leaves no transfer block`);
+      const figmaRows = stored ? [...stored.files, ...(stored.pendingFiles || [])].filter(file => file.source === 'figma-auto') : [];
+      if (race === 'same-token') {
+        // A local add of the same watch session is not a stop of the import
+        // (its release rebases over it, SFI design): the import publishes its
+        // row once, complete.  The click itself still returns no payload
+        // (asserted above); its release's own events are not the scan's.
+        assert.equal(figmaRows.length, 1, 'same-token: the import published its row once');
+        projectEvents = [];
+      } else {
+        assert.equal(figmaRows.length, 0, `${race}: the stopped import published no row`);
+        if (stored) assert.equal(Number.isSafeInteger(stored.figmaAssetBaselineEstablishedAt), false);
+      }
+    } else if (awaitPoint === 'figma' && race === 'b-a-b') {
       // PR-3b-2: the NEW watch session's Figma notice (no token here) is a
       // Figma write, held while any package scan of the project is active,
       // and lands when the stale scan ends.  Exactly that notice, nothing
@@ -21550,6 +21587,16 @@ for (const awaitPoint of ['metadata', 'photoshop', 'psd-parser', 'indesign', 'li
 for (const awaitPoint of ['metadata', 'photoshop', 'psd-parser', 'indesign', 'linked-file', 'figma']) {
   test(`pre-package ${awaitPoint} await aborts cleanly after same-token scope drift`, async () => {
     await assertPrePackageAwaitRaceFailsClosed(awaitPoint, 'same-token');
+  });
+}
+
+// PR #385 (relay 1): a Package click on a never-imported linked project waits
+// on its own first import.  Stopped while it waits, the click returns no
+// payload and never falls through to an ordinary scan; the import publishes
+// nothing, ends, and leaves no transfer block.
+for (const race of ['pause', 'delete', 'b-a-b', 'same-token']) {
+  test(`one-click first import await aborts cleanly after ${race}`, async () => {
+    await assertPrePackageAwaitRaceFailsClosed('figma', race, { firstImport: true });
   });
 }
 

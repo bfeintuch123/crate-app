@@ -19569,6 +19569,10 @@ function isFigmaFirstImportSubsetBlocked(project) {
 // How long one pre-scan call waits for the click's import before it answers
 // "running" (the renderer asks again at once, under its own 12 s limit).
 const FIGMA_PACKAGE_IMPORT_WAIT_SLICE_MS = 10 * 1000;
+// continuePackageThroughFigmaFirstImport's answer when the click's own
+// operation stopped while it waited: the package scan ends with no payload
+// and never falls through to an ordinary scan of the changed project.
+const FIGMA_FIRST_IMPORT_CLICK_STOPPED = Object.freeze({ figmaFirstImportClickStopped: true });
 
 function getFigmaFirstImportReadBytes(run) {
   const owner = run && run.readOwner;
@@ -19602,6 +19606,7 @@ async function continuePackageThroughFigmaFirstImport(projectId) {
   if (!operation) return null;
   try {
     const { result, run } = await startOrJoinFigmaFirstImport(projectId, 'package');
+    if (!operation.current()) return FIGMA_FIRST_IMPORT_CLICK_STOPPED;
     if (result.outcome === 'not-owed') return null;
     if (result.outcome === 'refused') {
       if (result.reason === 'package-in-progress') {
@@ -19627,7 +19632,7 @@ async function continuePackageThroughFigmaFirstImport(projectId) {
       new Promise(resolve => { timer = setTimeout(() => resolve(null), FIGMA_PACKAGE_IMPORT_WAIT_SLICE_MS); }),
     ]);
     if (timer) clearTimeout(timer);
-    if (!operation.current()) return null;
+    if (!operation.current()) return FIGMA_FIRST_IMPORT_CLICK_STOPPED;
     if (!outcome) return { figmaImport: figmaFirstImportStatusResult(run, 'running') };
     if (outcome.kind === 'released-complete') return null;
     // Released incomplete, or nothing could be imported: no package, with the
@@ -28291,6 +28296,9 @@ registerTrustedIpcHandler('projects:pre-package-scan', async (event, projectId) 
   // continues here as an ordinary package scan.  It never takes the scan
   // slot while it waits, so it cannot block itself.
   const firstImport = await continuePackageThroughFigmaFirstImport(projectId);
+  // A click stopped while it waited (pause, delete, another project, its
+  // scope moved): no stale payload, as a stopped package scan returns.
+  if (firstImport === FIGMA_FIRST_IMPORT_CLICK_STOPPED) return null;
   if (firstImport) return firstImport;
   if (scanInFlight.has(projectId)) {
     return createPackageReviewErrorResult(projectId, 'package_scan_incomplete', {

@@ -1300,8 +1300,34 @@ test(`OC-05 (${BACKEND}) one Package click on a Figma-only never-imported projec
     for (const file of imported) assert.ok(writtenHashes.has(sha256(file.path)), `${file.name} is in the output`);
     const manifestFile = written.find(file => file.endsWith(pathModule.join('Crate Diagnostics', 'crate-provenance.json')));
     assert.ok(manifestFile, 'the manifest was written');
+    // The diagnostics manifest is minimized by design (main.js
+    // buildPackageProvenanceManifest): "filenames, paths ... are
+    // intentionally omitted".  It records each packaged file as a
+    // package_includes_file edge, and a Figma asset's origin as a
+    // resource_materialized_as_file edge from an embeddedResource node (its
+    // cloudDocument node beside it), with package.copiedCount.
     const manifestText = fs.readFileSync(manifestFile, 'utf8');
-    for (const file of imported) assert.ok(manifestText.includes(file.name), `${file.name} is in the manifest`);
+    const manifest = JSON.parse(manifestText);
+    const nodeTypes = new Map((manifest.nodes || []).map(node => [node.id, node.type]));
+    const countBy = (items, key) => items.reduce((counts, item) => ({ ...counts, [item[key]]: (counts[item[key]] || 0) + 1 }), {});
+    const summary = JSON.stringify({
+      package: manifest.package,
+      nodeTypes: countBy(manifest.nodes || [], 'type'),
+      relationTypes: countBy(manifest.edges || [], 'relationType'),
+    });
+    assert.equal(manifest.package && manifest.package.copiedCount, imported.length, `the manifest counts every Figma asset: ${summary}`);
+    const packagedFileNodes = (manifest.edges || [])
+      .filter(edge => edge.relationType === 'package_includes_file')
+      .map(edge => edge.objectNodeId);
+    assert.equal(packagedFileNodes.length, imported.length, `one package_includes_file edge per Figma asset: ${summary}`);
+    for (const fileNodeId of packagedFileNodes) {
+      assert.equal(nodeTypes.get(fileNodeId), 'file', `a packaged entry is a file node: ${summary}`);
+      assert.ok((manifest.edges || []).some(edge => edge.relationType === 'resource_materialized_as_file' &&
+        edge.objectNodeId === fileNodeId && nodeTypes.get(edge.subjectNodeId) === 'embeddedResource'),
+      `each packaged file is a materialized Figma resource: ${summary}`);
+    }
+    assert.ok((manifest.nodes || []).some(node => node.type === 'cloudDocument'), `the Figma document is recorded: ${summary}`);
+    for (const file of imported) assert.equal(manifestText.includes(file.name), false, `${file.name} is not disclosed (minimized manifest)`);
   } finally {
     await h.callIpc('settings:update', 'includeDiagnosticReport', diagnosticsBefore);
     fs.rmSync(outDir, { recursive: true, force: true });
