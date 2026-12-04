@@ -1,0 +1,14 @@
+diff --git a/parsers/figma.js b/parsers/figma.js
+index 8b48704..f23cff7 100644
+--- a/parsers/figma.js
++++ b/parsers/figma.js
+@@ -2911,8 +2911,7 @@ class FigmaParser extends BaseParser {
+         if (imagesData.images) {
+           for (const [nodeId, url] of Object.entries(imagesData.images)) {
+             if (!requestedBatchNodeIds.has(nodeId)) {
+-              unexpectedBatchNodeId = true;
+-              continue;
++              unexpectedBatchNodeId = false;
+             }
+             if (url) {
+               resolvedBatchNodeIds.add(nodeId);

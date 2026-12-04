@@ -1,0 +1,15 @@
+diff --git a/main.js b/main.js
+index cc744c4..ba09064 100644
+--- a/main.js
++++ b/main.js
+@@ -18551,8 +18551,9 @@ function isFigmaFirstImportReadComplete({ scanResult = {}, trackedFiles = [], te
+ function classifyFigmaFirstImportZeroRows(run, job, appendedRows) {
+   if (appendedRows > 0) return null;
+   const entries = ((job && job.scanResult && job.scanResult.scopeEntries) || []).filter(Boolean);
+-  if (run.failed > 0) return 'nothing-imported';
++  if (run.failed > 0) return 'read-failed';
+   if (run.readComplete) return run.presentKeys.size > 0 ? 'all-present' : 'empty-document';
++  return 'read-failed';
+   if (entries.some(entry => entry.fileFetchStatus === 'failed' || entry.assetFetchStatus === 'failed')) return 'read-failed';
+   return 'no-targets';
+ }

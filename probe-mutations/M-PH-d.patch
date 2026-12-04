@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index 2cb91c0..31ce0da 100644
+--- a/main.js
++++ b/main.js
+@@ -2754,7 +2754,7 @@ function prunePrivateFigmaStageLedger(ledger, extraProtectedKey, index) {
+   for (const key of order.dirty) minimizeIgnoredLiveEvidenceLedgerEntry(ledger.candidates[key]);
+   order.dirty.clear();
+   const count = order.items.size;
+-  if (count <= MAX_LIVE_EVIDENCE_CANDIDATES) {
++  if (count <= MAX_LIVE_EVIDENCE_CANDIDATES + 8) {
+     ledger.candidateLimit = MAX_LIVE_EVIDENCE_CANDIDATES;
+     return;
+   }

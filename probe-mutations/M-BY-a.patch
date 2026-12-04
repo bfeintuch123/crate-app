@@ -1,0 +1,21 @@
+diff --git a/main.js b/main.js
+index cc744c4..29f876a 100644
+--- a/main.js
++++ b/main.js
+@@ -16086,6 +16086,7 @@ async function downloadFigmaAssetResult(
+ 
+     // No request once the import was stopped.
+     if (!isCurrent()) return { failure: 'failed' };
++    const referencedAtBatchStart = isFigmaCachePathReferenced(projectId, cachedPath().localPath);
+     const { response, buffer } = await fetchBufferWithLimits({
+       fetchImpl: fetch,
+       url,
+@@ -16132,7 +16133,7 @@ async function downloadFigmaAssetResult(
+         }
+         return { localPath };
+       }
+-      if (isFigmaCachePathReferenced(projectId, localPath)) return { failure: 'referenced' };
++      if (referencedAtBatchStart) return { failure: 'referenced' };
+     }
+ 
+     if (!isCurrent()) return { failure: 'failed' };

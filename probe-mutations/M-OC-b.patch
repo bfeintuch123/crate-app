@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index cc744c4..70c2f7c 100644
+--- a/main.js
++++ b/main.js
+@@ -32243,7 +32243,7 @@ registerTrustedIpcHandler('projects:prepare-package-review', async (event, proje
+   try {
+   // PR #385: never a review that silently leaves out a first import that is
+   // still running (inventory-free, existing "still reading" result).
+-  const figmaImportRun = figmaFirstImportRuns.get(projectId);
++  const figmaImportRun = null;
+   if (figmaImportRun) {
+     if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(projectId, preScanProofToken);
+     return figmaStillReadingResult(getFigmaFirstImportReadBytes(figmaImportRun));

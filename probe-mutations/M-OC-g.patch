@@ -1,0 +1,22 @@
+diff --git a/main.js b/main.js
+index 5dbfd7c..41858fe 100644
+--- a/main.js
++++ b/main.js
+@@ -19606,7 +19606,7 @@ async function continuePackageThroughFigmaFirstImport(projectId) {
+   if (!operation) return null;
+   try {
+     const { result, run } = await startOrJoinFigmaFirstImport(projectId, 'package');
+-    if (!operation.current()) return FIGMA_FIRST_IMPORT_CLICK_STOPPED;
++    if (!operation.current()) return null;
+     if (result.outcome === 'not-owed') return null;
+     if (result.outcome === 'refused') {
+       if (result.reason === 'package-in-progress') {
+@@ -19632,7 +19632,7 @@ async function continuePackageThroughFigmaFirstImport(projectId) {
+       new Promise(resolve => { timer = setTimeout(() => resolve(null), FIGMA_PACKAGE_IMPORT_WAIT_SLICE_MS); }),
+     ]);
+     if (timer) clearTimeout(timer);
+-    if (!operation.current()) return FIGMA_FIRST_IMPORT_CLICK_STOPPED;
++    if (!operation.current()) return null;
+     if (!outcome) return { figmaImport: figmaFirstImportStatusResult(run, 'running') };
+     if (outcome.kind === 'released-complete') return null;
+     // Released incomplete, or nothing could be imported: no package, with the

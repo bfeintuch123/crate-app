@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index cc744c4..089405a 100644
+--- a/main.js
++++ b/main.js
+@@ -19113,7 +19113,7 @@ function releaseFigmaFirstImport(run) {
+             if (typeof baseJson === 'string') {
+               // A modified entry (a shared cloud-document node) applies only
+               // over the value it was computed from, compared by value.
+-              if (stableFigmaJson(entries[key]) !== baseJson) throw figmaReleaseError('conflict');
++              if (entries[key] !== (run.base.provenance || {})[container]?.[key]) throw figmaReleaseError('conflict');
+             } else if (Object.prototype.hasOwnProperty.call(entries, key) &&
+                 stableFigmaJson(entries[key]) !== stableFigmaJson(value)) {
+               throw figmaReleaseError('conflict');
