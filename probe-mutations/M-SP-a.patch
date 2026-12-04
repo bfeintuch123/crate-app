@@ -1,0 +1,12 @@
+diff --git a/main.js b/main.js
+index cc744c4..118cc40 100644
+--- a/main.js
++++ b/main.js
+@@ -19099,6 +19099,7 @@ function releaseFigmaFirstImport(run) {
+           // Rows already appended to this candidate are rolled back with it.
+           throw figmaReleaseError('conflict');
+         }
++        normalizeTrackedFilePath(row.record.path);
+         proj.files.push(row.record);
+         appended += 1;
+       }
