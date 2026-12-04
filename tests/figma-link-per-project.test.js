@@ -630,6 +630,13 @@ Module.prototype._compile = function compileWithCleanupQueueAccessor(content, fi
     content += '\n;globalThis.__crateTestProjectCacheCleanupQueue = () => projectCacheCleanupQueue;\n';
     // PR #385: whether a project's first Figma import is running (read-only).
     content += '\n;globalThis.__crateTestFigmaFirstImportRunning = (id) => figmaFirstImportRuns.has(id);\n';
+    // PROBE-632B (not committed): observe every canonical manifest build and
+    // the review token's manifest key; expose the store for write logging.
+    content += '\n;{ const original = buildCanonicalPackageReviewManifest; buildCanonicalPackageReviewManifest = async function (id, ...rest) {' +
+      ' const manifest = await original(id, ...rest); try { if (globalThis.__probe632Manifest) globalThis.__probe632Manifest(id, manifest, new Error().stack); } catch (_) {}' +
+      ' return manifest; }; }\n';
+    content += '\n;globalThis.__probe632TokenKey = (id) => { const t = currentPackageReviewTokenByProject.get(id); const snap = t && packageReviewSnapshots.get(t); return snap ? snap.manifestKey : null; };\n';
+    content += '\n;globalThis.__probe632Store = () => store;\n';
     // PR-4 structural round (Astra r4 probe): a test may hold Package Review
     // preparation at its locator refresh.  Unset, the original is called
     // directly, with no extra turn.
@@ -2948,7 +2955,62 @@ test('Figma link candidate fallback can lock and stage assets without widening s
 
   const outputDir = fs.mkdtempSync(path.join(os.tmpdir(), 'crate-figma-fallback-package-'));
   try {
-    const packageResult = await callIpc('projects:package', project.id, outputDir);
+    // ---- PROBE-632B (not committed) ----
+    const probeT0 = Date.now();
+    const probeLog = [];
+    const at = () => `${Date.now() - probeT0}ms`;
+    const probeHash = value => { try { return require('crypto').createHash('sha256').update(JSON.stringify(value === undefined ? null : value)).digest('hex').slice(0, 12); } catch (_) { return 'unhashable'; } };
+    const frames = (stack = new Error().stack) => String(stack).split('\n').slice(2, 9)
+      .map(line => line.trim().replace(/^at /, '').replace(/\(.*[\/\\]([^\/\\]+)\)$/, '($1)')).join(' < ');
+    const cacheMarker = `${path.sep}.crate${path.sep}figma-assets${path.sep}`;
+    const isCache = value => typeof value === 'string' && value.includes(cacheMarker);
+    const restores = [];
+    const wrap = (target, name, label, pick) => {
+      if (!target || typeof target[name] !== 'function') return;
+      const original = target[name];
+      target[name] = function probeWrapped(...args) {
+        try { const note = pick(args); if (note) probeLog.push(`${at()} ${label}.${name} ${note} :: ${frames()}`); } catch (_) {}
+        return original.apply(this, args);
+      };
+      restores.push(() => { target[name] = original; });
+    };
+    const fsPick = args => (isCache(String(args[0])) || isCache(String(args[1])))
+      ? `${path.basename(String(args[0]))}${args[1] !== undefined && typeof args[1] !== 'function' ? ` ${typeof args[1] === 'string' && isCache(args[1]) ? path.basename(args[1]) : JSON.stringify(args[1]).slice(0, 40)}` : ''}` : null;
+    for (const name of ['writeFileSync', 'renameSync', 'chmodSync', 'utimesSync', 'unlinkSync', 'rmSync', 'copyFileSync', 'openSync', 'lchmodSync', 'truncateSync']) wrap(fs, name, 'fs', fsPick);
+    for (const name of ['writeFile', 'rename', 'chmod', 'utimes', 'unlink', 'rm', 'copyFile', 'open', 'truncate']) wrap(fs.promises, name, 'fs.promises', fsPick);
+    const probeStore = globalThis.__probe632Store();
+    wrap(probeStore, 'set', 'store', args => (typeof args[0] === 'string' ? args[0] : JSON.stringify(Object.keys(args[0] || {}))));
+    wrap(probeStore, 'upsertProject', 'store', args => (args[0] && args[0].id === project.id ? 'this project' : null));
+    globalThis.__probe632Manifest = (id, manifest, stack) => {
+      if (id !== project.id || !manifest) return;
+      probeLog.push(`${at()} manifest ${JSON.stringify({
+        error: manifest.error || null,
+        materializable: manifest.materializable,
+        key: manifest.manifestKey ? manifest.manifestKey.slice(0, 12) : null,
+        files: (manifest.files || []).map(file => `${path.basename(String(file.path))}|${file.source}|${file.figmaPageId || ''}`),
+        entries: (manifest.entries || []).map(entry => ({ name: entry.displayName, fp: entry.sourceFingerprint, h: probeHash(entry) })),
+        plan: probeHash(manifest.plan),
+        planParts: Object.fromEntries(Object.entries(manifest.plan || {}).map(([key, value]) => [key, probeHash(value)])),
+        reviewedSignature: manifest.reviewedInputSignature ? manifest.reviewedInputSignature.slice(0, 12) : null,
+        proofSources: probeHash(manifest.proofSources || []),
+      })} :: ${frames(stack)}`);
+    };
+    let packageResult;
+    try {
+      probeLog.push(`${at()} prepare start`);
+      const probeReview = await callIpcRaw('projects:prepare-package-review', project.id);
+      probeLog.push(`${at()} prepare end token=${typeof probeReview?.token === 'string'} error=${probeReview?.error || null} reviewKey=${(globalThis.__probe632TokenKey(project.id) || '').slice(0, 12)}`);
+      probeLog.push(`${at()} package start`);
+      packageResult = probeReview && probeReview.token
+        ? await callIpcRaw('projects:package', project.id, outputDir, probeReview.token)
+        : probeReview;
+      probeLog.push(`${at()} package end success=${packageResult?.success === true} error=${packageResult?.error || null} reason=${packageResult?.reason || null} refreshedReview=${typeof packageResult?.review?.token === 'string'}`);
+    } finally {
+      for (const restore of restores.reverse()) restore();
+      globalThis.__probe632Manifest = null;
+      for (const line of probeLog) console.log(`PROBE-632B ${line}`);
+    }
+    // ---- end PROBE-632B ----
     // The result is printed so an intermittent refusal names itself.
     assert.equal(packageResult && packageResult.success, true, `package result: ${JSON.stringify(packageResult && {
       error: packageResult.error, success: packageResult.success, copiedCount: packageResult.copiedCount })}`);
