@@ -1,0 +1,12 @@
+diff --git a/parsers/sqlite-store.js b/parsers/sqlite-store.js
+index 4269370..286dd42 100644
+--- a/parsers/sqlite-store.js
++++ b/parsers/sqlite-store.js
+@@ -488,7 +488,6 @@ class CrateSqliteStore {
+       );
+       if (existingIndex < 0) this.projectOrder.push(project.id);
+       this.projectJsonById.set(project.id, json);
+-      this.projectStatusById.set(project.id, status);
+     });
+     return true;
+   }

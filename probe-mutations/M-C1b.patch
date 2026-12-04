@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index 291f0c2..2b49281 100644
+--- a/main.js
++++ b/main.js
+@@ -12427,7 +12427,7 @@ function mutateProject(projectId, fn, { persistIfChanged = false, trustResultCha
+   }
+   if (shouldPersist) {
+     if (canUseSingleProjectPath) {
+-      if (store.upsertProject(project) === true && typeof clearFileVisualProjectCache === 'function') {
++      if (store.upsertProject(project) === true && false) {
+         clearFileVisualProjectCache(projectId);
+       }
+     } else {
