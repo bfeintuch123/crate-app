@@ -5506,9 +5506,12 @@ test('on a low seat a timer poll never reads the document, even before the first
   });
   try {
     await fireFigmaPollTimerAndSettle(apiRequests);
-    assert.deepEqual(apiRequests, ['/v1/files/FIG22/meta']);
+    // PR #385 (run 348): a timer never starts a first import, so on a project
+    // that has never been read it sends no Figma request at all (stricter
+    // than the low-seat rule's version check alone).
+    assert.deepEqual(apiRequests, []);
     const workspace = await callIpc('projects:get-asset-workspace', project.id);
-    assert.equal(workspace.trackedFigmaFiles[0].figmaScanStatus, 'waiting');
+    assert.notEqual(workspace.trackedFigmaFiles[0].figmaScanStatus, 'ready');
     apiRequests.length = 0;
     assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
     assert.equal(apiRequests.includes('/v1/files/FIG22'), true, 'Scan Now still reads on a low seat');
@@ -5741,6 +5744,11 @@ function abortableFigmaFetch(apiRequests, aborted, { holdDocument = () => null }
 test('a timer read runs off the watcher slot: a package scan drains during it, joins it, and the file is read once', async () => {
   const project = await createConnectedFigmaProject('Figma Lane Join');
   const poller = await waitForFigmaPollTimer();
+  // PR #385 (run 348): timers read only established projects (a first import
+  // is user-started), so this later-import regression starts from a project
+  // whose Figma baseline is already established (no stored read).
+  const storedProject = fakeStoreInstance.data.projects.find(item => item.id === project.id);
+  storedProject.figmaAssetBaselineEstablishedAt = Date.now() - 1000;
   const apiRequests = [];
   const aborted = [];
   let releaseDocument;

@@ -18311,6 +18311,13 @@ async function runFigmaFirstImportPhases(run) {
   };
   const project = getProjectByIdFast(projectId);
   if (!project || !isFigmaFirstImportRunCurrent(run)) return discarded('not-current');
+  // The read decision keeps each trigger's base rule: Scan Now and Package
+  // read every candidate ('manual'), a link save reads its file
+  // ('link-change'), and creating a project with a link reads as the
+  // creation's initial poll did ('initial': a low seat waits for Scan Now).
+  const readTrigger = run.trigger === 'link-save' && run.intent
+    ? (run.intent.kind === 'creation' ? 'initial' : 'link-change')
+    : 'manual';
   const read = await readFigmaScanOutcome({
     projectId,
     project,
@@ -18319,7 +18326,7 @@ async function runFigmaFirstImportPhases(run) {
     isInitialScan: true,
     activationToken: run.activationToken,
     watcherGeneration: null,
-    trigger: 'manual',
+    trigger: readTrigger,
     scanStartedAt: run.scanStartedAt,
     readOwner: run.readOwner,
     reportScanProgress,
@@ -19490,8 +19497,9 @@ async function continuePackageThroughFigmaFirstImport(projectId) {
 }
 
 // --- Link-save intents (a committed link save asks for the import) ---
-function recordFigmaFirstImportIntent(projectId) {
+function recordFigmaFirstImportIntent(projectId, kind = 'link-save') {
   const intent = {
+    kind: kind === 'creation' ? 'creation' : 'link-save',
     scopeRevision: getFigmaScopeRevision(projectId),
     connectionGeneration: figmaConnectionGeneration,
     accountGeneration: accountSession ? accountSession.generation : null,
@@ -27531,7 +27539,7 @@ registerTrustedIpcHandler('projects:create', async (event, name, projectType = '
     }
     // SFI (#385, D-2): creating a project with a link is a committed link
     // save.  Its first import starts when the project starts watching.
-    if (figmaTrackedFiles.length > 0) recordFigmaFirstImportIntent(newProject.id);
+    if (figmaTrackedFiles.length > 0) recordFigmaFirstImportIntent(newProject.id, 'creation');
     return await startWatching(newProject.id);
   })();
 
