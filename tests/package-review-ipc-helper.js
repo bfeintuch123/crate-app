@@ -3,6 +3,14 @@
 function createAutomaticPackageReviewCaller(callIpcRaw) {
   const reviewsByProject = new Map();
   return async function callIpc(channel, ...args) {
+    // PR #385 (D-11): a UI-capable Existing Assets choice carries the key of
+    // the batch shown.  A test's two-argument call fetches it the way the
+    // renderer does, from the asset workspace (fixture only).
+    if (channel === 'projects:set-existing-assets-decision' && args.length === 2) {
+      const workspace = await callIpcRaw('projects:get-asset-workspace', args[0]);
+      const key = workspace && workspace.existingAssetsDecision ? workspace.existingAssetsDecision.key : undefined;
+      return key === undefined ? callIpcRaw(channel, ...args) : callIpcRaw(channel, ...args, key);
+    }
     if (channel !== 'projects:package' || args.length >= 3) return callIpcRaw(channel, ...args);
 
     const projectId = args[0];

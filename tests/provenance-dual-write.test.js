@@ -1964,7 +1964,7 @@ function controlFileVisualWatcherTimers() {
 async function settleAssetBaselineForUnrelatedPackageTest(projectId) {
   const current = await getProject(projectId);
   if (current.assetBaseline?.status === 'decision-required') {
-    const decision = await callIpcRaw('projects:set-existing-assets-decision', projectId, 'include');
+    const decision = await callIpcRaw('projects:set-existing-assets-decision', projectId, 'include', (await callIpcRaw('projects:get-asset-workspace', projectId))?.existingAssetsDecision?.key);
     assert.equal(decision.success, true);
     return;
   }
@@ -11092,7 +11092,7 @@ test('first dependable source scan requires an existing-assets decision and bind
     const blockedReview = await callIpcRaw('projects:prepare-package-review', project.id);
     assert.equal(blockedReview.error, 'asset_baseline_decision_required');
 
-    const skipped = await callIpcRaw('projects:set-existing-assets-decision', project.id, 'skip');
+    const skipped = await callIpcRaw('projects:set-existing-assets-decision', project.id, 'skip', (await callIpcRaw('projects:get-asset-workspace', project.id))?.existingAssetsDecision?.key);
     assert.equal(skipped.success, true);
     fresh = await getProject(project.id);
     assert.equal(fresh.assetBaseline.status, 'skipped');
@@ -11101,7 +11101,7 @@ test('first dependable source scan requires an existing-assets decision and bind
     const skippedReview = await callIpcRaw('projects:prepare-package-review', project.id);
     assert.deepEqual(skippedReview.files.map(file => file.name), ['Existing Project.ai']);
 
-    const included = await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include');
+    const included = await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', project.id))?.existingAssetsDecision?.key);
     assert.equal(included.success, true);
     fresh = await getProject(project.id);
     assert.equal(fresh.assetBaseline.status, 'included');
@@ -11145,7 +11145,7 @@ test('first dependable source scan requires an existing-assets decision and bind
     const excludedReview = await callIpcRaw('projects:prepare-package-review', project.id, outputDir);
     assert.deepEqual(excludedReview.files.map(file => file.name), ['Existing Project.ai']);
 
-    assert.equal((await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include')).success, true);
+    assert.equal((await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', project.id))?.existingAssetsDecision?.key)).success, true);
     fresh = await getProject(project.id);
     assert.equal(fresh.files.some(file => file.path === linkedPath), true);
     assert.deepEqual(fresh.excludedAssetKeys, []);
@@ -11155,7 +11155,7 @@ test('first dependable source scan requires an existing-assets decision and bind
       ['Existing Linked.png', 'Existing Project.ai']
     );
 
-    assert.equal((await callIpcRaw('projects:set-existing-assets-decision', project.id, 'skip')).success, true);
+    assert.equal((await callIpcRaw('projects:set-existing-assets-decision', project.id, 'skip', (await callIpcRaw('projects:get-asset-workspace', project.id))?.existingAssetsDecision?.key)).success, true);
     fresh = await getProject(project.id);
     assert.equal(fresh.files.some(file => file.path === linkedPath), true);
     assert.equal(fresh.excludedAssetKeys.includes(linkedPath), true);
@@ -11324,7 +11324,7 @@ test('migrated legacy-included projects support Include All and Skip All with au
     const skipped = await makeLegacyProject('Legacy Skip');
     const staleSkipReview = await callIpcRaw('projects:prepare-package-review', skipped.project.id, skipped.outputDir);
     assert.equal(staleSkipReview.materializable, true);
-    assert.equal((await callIpcRaw('projects:set-existing-assets-decision', skipped.project.id, 'skip')).success, true);
+    assert.equal((await callIpcRaw('projects:set-existing-assets-decision', skipped.project.id, 'skip', (await callIpcRaw('projects:get-asset-workspace', skipped.project.id))?.existingAssetsDecision?.key)).success, true);
     assert.equal(
       (await callIpcRaw('projects:package', skipped.project.id, skipped.outputDir, staleSkipReview.token)).error,
       'package_review_stale'
@@ -11338,7 +11338,7 @@ test('migrated legacy-included projects support Include All and Skip All with au
 
     const included = await makeLegacyProject('Legacy Include');
     const staleIncludeReview = await callIpcRaw('projects:prepare-package-review', included.project.id, included.outputDir);
-    assert.equal((await callIpcRaw('projects:set-existing-assets-decision', included.project.id, 'include')).success, true);
+    assert.equal((await callIpcRaw('projects:set-existing-assets-decision', included.project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', included.project.id))?.existingAssetsDecision?.key)).success, true);
     assert.equal(
       (await callIpcRaw('projects:package', included.project.id, included.outputDir, staleIncludeReview.token)).error,
       'package_review_stale'
@@ -11388,7 +11388,7 @@ test('Skip Existing excludes baseline PowerPoint media while later saved media r
     assert.equal(baselineMedia.assetBaselineSourcePath, sourcePath);
     assert.equal(typeof baselineMedia.presentationContentFingerprint, 'string');
 
-    const skipped = await callIpcRaw('projects:set-existing-assets-decision', project.id, 'skip');
+    const skipped = await callIpcRaw('projects:set-existing-assets-decision', project.id, 'skip', (await callIpcRaw('projects:get-asset-workspace', project.id))?.existingAssetsDecision?.key);
     assert.equal(skipped.success, true);
     let review = await callIpcRaw('projects:prepare-package-review', project.id);
     assert.deepEqual(review.files.map(file => file.name), ['Existing Deck.pptx']);
@@ -11458,7 +11458,7 @@ test('Skip Existing suppresses only baseline PowerPoint occurrences when later m
     );
     assert.equal(fresh.assetBaseline.presentationMediaOccurrences.length, 1);
 
-    const skipped = await callIpcRaw('projects:set-existing-assets-decision', project.id, 'skip');
+    const skipped = await callIpcRaw('projects:set-existing-assets-decision', project.id, 'skip', (await callIpcRaw('projects:get-asset-workspace', project.id))?.existingAssetsDecision?.key);
     assert.equal(skipped.success, true);
     setPowerPointUnzipFixture([
       { internalPath: 'ppt/media/image1.png', data: repeatedMedia },
@@ -11591,7 +11591,7 @@ test('Skip Existing excludes baseline Keynote media from review and physical out
     assert.equal(baselineMedia.assetOrigin, 'existing');
     assert.equal(baselineMedia.assetBaselineSourcePath, sourcePath);
 
-    const skipped = await callIpcRaw('projects:set-existing-assets-decision', project.id, 'skip');
+    const skipped = await callIpcRaw('projects:set-existing-assets-decision', project.id, 'skip', (await callIpcRaw('projects:get-asset-workspace', project.id))?.existingAssetsDecision?.key);
     assert.equal(skipped.success, true);
     const review = await callIpcRaw('projects:prepare-package-review', project.id, outputDir);
     assert.deepEqual(review.files.map(file => file.name), ['Existing Keynote.key']);
@@ -13851,7 +13851,7 @@ test('pre-baseline Photoshop polling cannot promote another open document into E
       [selectedLinkedPath]
     );
 
-    const decision = await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include');
+    const decision = await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', project.id))?.existingAssetsDecision?.key);
     assert.equal(decision.success, true);
     fresh = await getProject(project.id);
     assert.equal(fresh.files.some(file => file.path === unrelatedLinkedPath), false);
@@ -14144,7 +14144,7 @@ test('explicitly re-adding a discovered source promotes it to Added and scans it
     assert.equal(readdedSource.assetOrigin, 'added');
     assert.equal(nestedLinked.assetOrigin, 'existing');
 
-    const skipped = await callIpcRaw('projects:set-existing-assets-decision', project.id, 'skip');
+    const skipped = await callIpcRaw('projects:set-existing-assets-decision', project.id, 'skip', (await callIpcRaw('projects:get-asset-workspace', project.id))?.existingAssetsDecision?.key);
     assert.equal(skipped.success, true);
     const afterSkip = await getProject(project.id);
     assert.equal(afterSkip.excludedAssetKeys.includes(readdedSource.fileId || readdedSource.path), false);
@@ -14386,7 +14386,7 @@ test('Include Existing promotes the displayed existing pending cohort into Packa
     }];
     stored.assetBaseline = { schemaVersion: 1, status: 'decision-required', decision: null, establishedAt: Date.now() };
 
-    const decision = await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include');
+    const decision = await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', project.id))?.existingAssetsDecision?.key);
     assert.equal(decision.success, true);
     const fresh = await getProject(project.id);
     assert.deepEqual(fresh.pendingFiles, []);
@@ -14435,7 +14435,7 @@ test('invalid or premature existing-assets decisions fail closed without changin
   const before = structuredClone(await getProject(project.id));
 
   assert.deepEqual(
-    await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include'),
+    await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', project.id))?.existingAssetsDecision?.key),
     { success: false, error: 'asset_baseline_decision_unavailable' }
   );
   assert.deepEqual(
@@ -19775,7 +19775,7 @@ async function createIllustratorActivationScopeFixture(t, { deferSharedAcceptanc
   await callIpc('projects:pre-package-scan', project.id);
   const baseline = await getProject(project.id);
   assert.equal(baseline.assetBaseline.status, 'decision-required');
-  assert.equal((await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include')).success, true);
+  assert.equal((await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', project.id))?.existingAssetsDecision?.key)).success, true);
   const held = await callIpcRaw('projects:prepare-package-review', project.id);
   console.log('SCOPE_B1_B2_CHOICE_ERROR', held.error);
   assert.equal(held.error, 'working_file_choice_required');
@@ -25173,7 +25173,7 @@ test('mixed Figma and native baseline waits for both complete sources and preser
         let current = await getProject(fixture.projectId);
         assert.equal(current.assetBaseline.status, 'awaiting-first-scan');
         assert.equal(current.figmaAssetBaselineEstablishedAt, undefined);
-        assert.equal((await callIpcRaw('projects:set-existing-assets-decision', fixture.projectId, 'skip')).success, false);
+        assert.equal((await callIpcRaw('projects:set-existing-assets-decision', fixture.projectId, 'skip', (await callIpcRaw('projects:get-asset-workspace', fixture.projectId))?.existingAssetsDecision?.key)).success, false);
         await metadataTestHooks.runFigmaPoll(fixture.projectId, fixture.activationToken);
         if (!nativeFirst) {
           current = await getProject(fixture.projectId);
@@ -25186,7 +25186,7 @@ test('mixed Figma and native baseline waits for both complete sources and preser
         }
         current = await getProject(fixture.projectId);
         assert.equal(current.assetBaseline.status, 'decision-required');
-        const skipped = await callIpcRaw('projects:set-existing-assets-decision', fixture.projectId, 'skip');
+        const skipped = await callIpcRaw('projects:set-existing-assets-decision', fixture.projectId, 'skip', (await callIpcRaw('projects:get-asset-workspace', fixture.projectId))?.existingAssetsDecision?.key);
         assert.equal(skipped.success, true);
         assert.equal(skipped.project.excludedAssetKeys.length, 2);
         assert.equal(skipped.project.excludedAssetKeys.includes(sourcePath), false);
@@ -25196,7 +25196,7 @@ test('mixed Figma and native baseline waits for both complete sources and preser
         current = await getProject(fixture.projectId);
         assert.deepEqual(current.excludedAssetKeys, keys);
         assert.ok(current.files.some(file => file.path === sourcePath));
-        const included = await callIpcRaw('projects:set-existing-assets-decision', fixture.projectId, 'include');
+        const included = await callIpcRaw('projects:set-existing-assets-decision', fixture.projectId, 'include', (await callIpcRaw('projects:get-asset-workspace', fixture.projectId))?.existingAssetsDecision?.key);
         assert.equal(included.success, true);
         assert.deepEqual(included.project.excludedAssetKeys, []);
       });
@@ -26230,7 +26230,7 @@ const sharedOwnerFileNames = files => files.map(file => path.basename(file.path)
 async function prepareSharedOwnerPackage(f) {
   await callIpc('projects:pre-package-scan', f.project.id);
   if ((await getProject(f.project.id)).assetBaseline?.status === 'decision-required') {
-    assert.equal((await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include')).success, true);
+    assert.equal((await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', f.project.id))?.existingAssetsDecision?.key)).success, true);
   }
 }
 
@@ -26684,7 +26684,7 @@ async function runMixedOriginSharedSession(prefix, { acceptedPlacesShared = true
   await callIpc('projects:add-files', project.id);
   await waitForProject(project.id, item => (item.files || []).some(file => file.path === sharedLink));
   if ((await getProject(project.id)).assetBaseline?.status === 'decision-required') {
-    assert.equal((await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include')).success, true);
+    assert.equal((await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', project.id))?.existingAssetsDecision?.key)).success, true);
   }
   rows = aRows;
   await poll();
@@ -27553,7 +27553,7 @@ test('legacy PSD freshness: actual embedded output plus retained external link p
       (item.files || []).some(file => file.path === sharedLink) &&
       (item.files || []).some(file => file.source === 'psd-embedded'));
     if ((await getProject(project.id)).assetBaseline?.status === 'decision-required') {
-      assert.equal((await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include')).success, true);
+      assert.equal((await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', project.id))?.existingAssetsDecision?.key)).success, true);
     }
     rows = aRows; await poll();
     rows = [...aRows, ...bRows]; await poll();
@@ -27790,7 +27790,7 @@ test('legacy PSD freshness: non-debounced open PSD re-Watch preserves embedded-o
       (item.files || []).some(file => file.path === sharedLink) &&
       (item.files || []).some(file => file.source === 'psd-embedded'));
     if ((await getProject(project.id)).assetBaseline?.status === 'decision-required') {
-      assert.equal((await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include')).success, true);
+      assert.equal((await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', project.id))?.existingAssetsDecision?.key)).success, true);
     }
     rows = aRows; await poll();
     rows = [...aRows, ...bRows]; await poll();
@@ -27988,7 +27988,7 @@ test('legacy PSD freshness: debounced open PSD re-Watch preserves embedded-outpu
       (item.files || []).some(file => file.path === sharedLink) &&
       (item.files || []).some(file => file.source === 'psd-embedded'));
     if ((await getProject(project.id)).assetBaseline?.status === 'decision-required') {
-      assert.equal((await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include')).success, true);
+      assert.equal((await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', project.id))?.existingAssetsDecision?.key)).success, true);
     }
     rows = aRows; await poll();
     rows = [...aRows, ...bRows]; await poll();
@@ -28100,7 +28100,7 @@ test('legacy PSD freshness: pre-package parse preserves valid external-link proo
       (item.files || []).some(file => file.path === sharedLink) &&
       (item.files || []).some(file => file.source === 'psd-embedded'));
     if ((await getProject(project.id)).assetBaseline?.status === 'decision-required') {
-      assert.equal((await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include')).success, true);
+      assert.equal((await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', project.id))?.existingAssetsDecision?.key)).success, true);
     }
     rows = aRows; await poll();
     rows = [...aRows, ...bRows]; await poll();
@@ -29421,7 +29421,7 @@ test('legacy PSD freshness: multi-source canonical retry reuses unchanged PSD pr
       (item.files || []).some(file => file.path === betaPsd)
     );
     if ((await getProject(project.id)).assetBaseline?.status === 'decision-required') {
-      assert.equal((await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include')).success, true);
+      assert.equal((await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', project.id))?.existingAssetsDecision?.key)).success, true);
     }
     const resolveAllWorkingFileChoices = async () => {
       for (let guard = 0; guard < 6; guard++) {

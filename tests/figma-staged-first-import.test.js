@@ -846,3 +846,137 @@ test(`UN-03 (${BACKEND}) only the exact file read completely finishes: failed, z
   }, 'a complete read of A itself finishes A', 5000);
   assert.ok(relinked);
 });
+
+// ---------- P3: Existing Assets, first decision and settled batch ----------
+async function workspaceKey(projectId) {
+  const workspace = await h.callIpc('projects:get-asset-workspace', projectId);
+  return workspace && workspace.existingAssetsDecision ? workspace.existingAssetsDecision : null;
+}
+
+async function setDecision(projectId, decision, key) {
+  return h.callIpc('projects:set-existing-assets-decision', projectId, decision, key);
+}
+
+async function decisionReadyProject(name, count = 2) {
+  const project = await h.createSfiProject(name, 'FA');
+  h.setToken('synthetic-token');
+  h.setDownloadBytes();
+  h.setScanResult(h.sfiScanResult('FA', Array.from({ length: count }, (_, index) => h.sfiAsset('FA', index))));
+  assert.equal((await h.callIpc('figma:scan-project', project.id)).success, true);
+  const ready = await h.waitFor(async () => {
+    const current = await h.projectById(project.id);
+    return current.assetBaseline?.status === 'decision-required' ? current : null;
+  }, 'the first import asks for the Existing Assets choice');
+  return { project, ready };
+}
+
+test(`EA-01 (${BACKEND}) the settled batch can still be changed: Include, Skip, Include, and a legacy-included batch`, async () => {
+  const { project } = await decisionReadyProject('EA01 Batch');
+  const first = await workspaceKey(project.id);
+  assert.equal(first.presentable, true, 'the first decision is presentable over a settled population');
+  assert.equal((await setDecision(project.id, 'include', first.key)).success, true);
+  assert.equal((await h.projectById(project.id)).assetBaseline.status, 'included');
+  const second = await workspaceKey(project.id);
+  assert.equal(second.presentable, false, 'not a first decision any more');
+  assert.equal((await setDecision(project.id, 'skip', second.key)).success, true, 'Include -> Skip');
+  assert.equal((await h.projectById(project.id)).assetBaseline.status, 'skipped');
+  const third = await workspaceKey(project.id);
+  assert.equal((await setDecision(project.id, 'include', third.key)).success, true, 'Skip -> Include');
+  // After a restart the key is recomputed from the stored project alone.
+  const stored = h.readStoredProjectIndependently(project.id);
+  assert.equal(stored.assetBaseline.status, 'included');
+  const afterRestart = await workspaceKey(project.id);
+  assert.equal((await setDecision(project.id, 'skip', afterRestart.key)).success, true);
+  // A legacy-included batch is changeable too.
+  h.sfi().mutate(project.id, (current) => {
+    current.assetBaseline = { ...current.assetBaseline, status: 'legacy-included', decision: null };
+    return current;
+  });
+  const legacy = await workspaceKey(project.id);
+  assert.ok(legacy && legacy.key, 'a legacy-included batch has a key');
+  assert.equal((await setDecision(project.id, 'skip', legacy.key)).success, true, 'legacy-included -> Skip');
+});
+
+test(`EA-02 (${BACKEND}) consent is bound to the batch shown: a per-row change, a renamed or replaced member refuses a stale key`, async () => {
+  const { project, ready } = await decisionReadyProject('EA02 Consent', 3);
+  const painted = await workspaceKey(project.id);
+  const rows = h.figmaRows(ready);
+  // A per-row Exclude between paint and click (count unchanged).
+  h.sfi().mutate(project.id, (current) => {
+    current.excludedAssetKeys = [...new Set([...(current.excludedAssetKeys || []), rows[0].path])];
+    return current;
+  });
+  const refused = await setDecision(project.id, 'include', painted.key);
+  assert.equal(refused.success, false);
+  assert.equal(refused.error, 'asset_baseline_population_changed', 'a per-row change makes the painted batch stale');
+  assert.equal((await h.projectById(project.id)).assetBaseline.status, 'decision-required', 'nothing written');
+  // A renamed member (same count, same keys).
+  const repainted = await workspaceKey(project.id);
+  h.sfi().mutate(project.id, (current) => {
+    const row = current.files.find(file => file.path === rows[1].path);
+    row.name = 'renamed-synthetic.png';
+    return current;
+  });
+  assert.equal((await setDecision(project.id, 'include', repainted.key)).error, 'asset_baseline_population_changed', 'a renamed label is a different batch');
+  // A missing key is refused (D-11).
+  assert.equal((await h.callIpcRaw('projects:set-existing-assets-decision', project.id, 'include')).error, 'asset_baseline_population_key_required');
+  // The fresh key applies.
+  const fresh = await workspaceKey(project.id);
+  assert.equal((await setDecision(project.id, 'include', fresh.key)).success, true);
+});
+
+test(`EA-03 (${BACKEND}) a modal painted before an account generation change cannot apply`, async () => {
+  const { project } = await decisionReadyProject('EA03 Account');
+  const painted = await workspaceKey(project.id);
+  h.bumpAccountGeneration();
+  await h.sleep(20);
+  const refused = await setDecision(project.id, 'include', painted.key);
+  assert.equal(refused.success, false);
+  assert.equal(refused.error, 'asset_baseline_population_changed');
+});
+
+test(`EA-04 (${BACKEND}) a cold start after a release whose effects never ran leaves the decision owed, and it is presented once`, async () => {
+  h.setNotifications({ supported: true, windowVisible: false });
+  const project = await h.createSfiProject('EA04 Cold Start', 'FA');
+  h.setToken('synthetic-token');
+  h.setDownloadBytes();
+  h.setScanResult(h.sfiScanResult('FA', [h.sfiAsset('FA', 0)]));
+  globalThis.__crateSfiSkipEffects = true;
+  assert.equal((await h.callIpc('figma:scan-project', project.id)).success, true);
+  assert.equal(h.nativeNotifications.length, 0);
+  globalThis.__crateSfiSkipEffects = false;
+  assert.equal(h.sfi().recoverEffects(), 1);
+  const decision = await workspaceKey(project.id);
+  assert.equal(decision && decision.presentable, true, 'the owed decision is presentable');
+  assert.equal(h.nativeNotifications.length, 1);
+});
+
+test(`EA-05 (${BACKEND}) a standing choice applies only to the release's own rows; individual overrides of earlier rows stay`, async () => {
+  for (const decision of ['skip', 'include']) {
+    const project = await h.createSfiProject(`EA05 ${decision}`, 'FA');
+    const localPath = `${h.TEST_HOME}/ea05-${decision}-local.png`;
+    fs.writeFileSync(localPath, `synthetic local ${decision}`);
+    // A choice made over local files before the Figma import, then an
+    // individual override of the local row against it.
+    h.sfi().mutate(project.id, (current) => {
+      current.files.push({ id: `ea05-${decision}`, path: localPath, name: 'ea05-local.png', ext: '.png', addedAt: 1,
+        source: 'manual', projectRole: 'asset', assetOrigin: 'existing' });
+      current.assetBaseline = { ...(current.assetBaseline || {}), status: decision === 'skip' ? 'skipped' : 'included', decision, establishedAt: 1 };
+      current.excludedAssetKeys = decision === 'skip' ? [] : [localPath];
+      return current;
+    });
+    h.setToken('synthetic-token');
+    h.setDownloadBytes();
+    h.setScanResult(h.sfiScanResult('FA', [0, 1, 2].map(index => h.sfiAsset('FA', index))));
+    assert.equal((await h.callIpc('figma:scan-project', project.id)).success, true);
+    const after = await h.projectById(project.id);
+    const figmaPaths = h.figmaRows(after).map(file => file.path).sort();
+    assert.equal(figmaPaths.length, 3);
+    assert.ok(h.figmaRows(after).every(file => file.assetOrigin === 'existing'), 'first-import rows are Existing (base)');
+    const expected = decision === 'skip' ? figmaPaths : [localPath];
+    assert.deepEqual([...(after.excludedAssetKeys || [])].sort(), [...expected].sort(),
+      decision === 'skip'
+        ? 'Skip adds exactly this release\'s rows; the local row\'s Include stays'
+        : 'Include adds nothing; the local row\'s Exclude stays');
+  }
+});

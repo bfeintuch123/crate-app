@@ -202,7 +202,7 @@ function scopeCases() {
     await metadataTestHooks.waitForWatcherIdle(id);
     app.docs = [{ path: f.doc, links: [...f.swatches] }];
     await poll(id, 2);
-    await callIpcRaw('projects:set-existing-assets-decision', id, 'include');
+    await callIpcRaw('projects:set-existing-assets-decision', id, 'include', (await callIpcRaw('projects:get-asset-workspace', id))?.existingAssetsDecision?.key);
     await poll(id);
     // The activation's live-app startup poll (500 ms) has normally fired by now; wait for it rather
     // than assume it. Then stop the 10 s refresh interval, so that every later reading is one the
@@ -1304,7 +1304,7 @@ function scopeCases() {
     manualDialogFor([psdPath]);
     await callIpcRaw('projects:add-files', psdProject.id);
     await metadataTestHooks.waitForWatcherIdle(psdProject.id);
-    await callIpcRaw('projects:set-existing-assets-decision', psdProject.id, 'include');
+    await callIpcRaw('projects:set-existing-assets-decision', psdProject.id, 'include', (await callIpcRaw('projects:get-asset-workspace', psdProject.id))?.existingAssetsDecision?.key);
 
     const psdRows = stored(psdProject.id).files || [];
     assert.equal(psdRows.find(row => row.path === psdBadgeAi)?.source, 'psd-linked', 'psd-linked .ai present');
@@ -1343,7 +1343,7 @@ function scopeCases() {
     manualDialogFor([inddPath]);
     await callIpcRaw('projects:add-files', inddProject.id);
     await metadataTestHooks.waitForWatcherIdle(inddProject.id);
-    await callIpcRaw('projects:set-existing-assets-decision', inddProject.id, 'include');
+    await callIpcRaw('projects:set-existing-assets-decision', inddProject.id, 'include', (await callIpcRaw('projects:get-asset-workspace', inddProject.id))?.existingAssetsDecision?.key);
 
     await callIpcRaw('projects:pre-package-scan', inddProject.id);
     await metadataTestHooks.waitForWatcherIdle(inddProject.id);
@@ -1433,7 +1433,7 @@ function scopeCases() {
 
     // Add Poster.psd so PsdBadge.ai is captured as a Photoshop-linked asset (psd-linked).
     await addManually(c, psdPath);
-    await callIpcRaw('projects:set-existing-assets-decision', c.id, 'include');
+    await callIpcRaw('projects:set-existing-assets-decision', c.id, 'include', (await callIpcRaw('projects:get-asset-workspace', c.id))?.existingAssetsDecision?.key);
     await metadataTestHooks.waitForWatcherIdle(c.id);
 
     const beforeRow = (stored(c.id).files || []).find(row => row.path === psdBadgeAi);
@@ -1511,7 +1511,7 @@ function scopeCases() {
 
     // Before Add Files: PsdBadge.ai is merely psd-linked, so Package Review remains materializable.
     await addManually(c, psdPath);
-    await callIpcRaw('projects:set-existing-assets-decision', c.id, 'include');
+    await callIpcRaw('projects:set-existing-assets-decision', c.id, 'include', (await callIpcRaw('projects:get-asset-workspace', c.id))?.existingAssetsDecision?.key);
     await metadataTestHooks.waitForWatcherIdle(c.id);
 
     const linkedOnlyRow = (stored(c.id).files || []).find(row => row.path === psdBadgeAi);

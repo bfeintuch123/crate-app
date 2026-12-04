@@ -695,6 +695,12 @@ module.exports = {
   setTokenLookup(fn) { tokenLookupOverride = fn; tokenLookupCalls = 0; },
   setLinkValidation(value) { nextFigmaLinkValidation = value; },
   getStoredToken: () => storedFigmaToken,
+  // A same-account generation change (the account session's own invalidate,
+  // then the signed-in state again), as the app sees on a refresh.
+  bumpAccountGeneration() {
+    testAccountSession.invalidate();
+    restoreTestAccount();
+  },
   setScanDelayMs(value) { figmaScanDelayMs = value; },
   setFetchHandler(value) { fetchHandler = value; },
   setNotifications({ supported = true, windowVisible = false } = {}) {

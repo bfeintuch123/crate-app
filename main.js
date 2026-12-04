@@ -8797,6 +8797,9 @@ async function getProjectAssetWorkspace(projectId, retryCount = 0) {
     sourceContinuation: getWorkingSourceContinuationPresentation(project),
     workingFileChoices: getWorkingFileChoicePresentation(project),
     workingSourceDisplayOrder: getWorkingSourceDisplayOrder(project),
+    // PR #385 (P3): what the Existing Assets controls may do, and the key of
+    // the batch shown (sent back with a choice).
+    ...((existingAssetsDecision => (existingAssetsDecision ? { existingAssetsDecision } : {}))(getExistingAssetsDecisionPresentation(project))),
   };
 }
 
@@ -9913,7 +9916,63 @@ function establishProjectAssetBaseline(
   return result;
 }
 
-function setProjectExistingAssetsDecision(projectId, decision) {
+// PR #385 (P3): two separate checks, both recomputed inside the mutation.
+// "Can show the first decision": the status asks for it AND the population
+// is settled (D-4: no first import is owed or running, no provisional legacy
+// rows).  "Can change the settled batch": included, skipped or
+// legacy-included, exactly as at base.
+function isExistingAssetsDecisionPresentable(project) {
+  if (!project || project.assetBaseline?.status !== 'decision-required') return false;
+  if (typeof figmaFirstImportRuns !== 'undefined' && figmaFirstImportRuns.has(project.id)) return false;
+  if (projectLinksFigmaForImport(project) && !hasEstablishedFigmaAssetBaseline(project)) return false;
+  return !hasProvisionalFigmaImportRows(project);
+}
+
+function canChangeSettledExistingAssetsBatch(project) {
+  return ['included', 'skipped', 'legacy-included'].includes(project?.assetBaseline?.status);
+}
+
+// The consent key of the Existing Assets batch a user sees: a fingerprint of
+// its members AND their effective state (per-row Include/Exclude, font-row
+// overrides through effective exclusion, label, page and scope).  It is
+// derived from the project itself, so no normalization can lose it, and any
+// change that alters what the batch does changes the key.
+function computeExistingAssetsPopulationKey(project) {
+  if (!project || !project.assetBaseline) return null;
+  const baseline = project.assetBaseline;
+  const members = getExistingAssetReviewFiles(project);
+  let membership = null;
+  try { membership = getWorkingSourceMembership(project); } catch (_) { membership = null; }
+  const rows = members.map(file => {
+    let excluded = null;
+    try { excluded = membership ? isAssetEffectivelyExcluded(project, membership, file) === true : null; } catch (_) { excluded = null; }
+    return [
+      getAssetReviewExclusionKey(file) || '',
+      excluded,
+      typeof file.name === 'string' ? file.name : null,
+      typeof file.figmaPageId === 'string' ? file.figmaPageId : null,
+      typeof file.figmaScopeMode === 'string' ? file.figmaScopeMode : null,
+    ];
+  }).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  return crypto.createHash('sha256').update(JSON.stringify([
+    project.id,
+    accountSession ? accountSession.generation : null,
+    baseline.establishedAt ?? null,
+    baseline.status ?? null,
+    baseline.decision ?? null,
+    getProjectFigmaScopeMode(project),
+    rows,
+  ])).digest('hex').slice(0, 32);
+}
+
+function getExistingAssetsDecisionPresentation(project) {
+  if (!project || !project.assetBaseline) return null;
+  const presentable = isExistingAssetsDecisionPresentable(project);
+  if (!presentable && !canChangeSettledExistingAssetsBatch(project)) return null;
+  return { presentable, key: computeExistingAssetsPopulationKey(project) };
+}
+
+function setProjectExistingAssetsDecision(projectId, decision, populationKey = undefined, { requireKey = false } = {}) {
   if (!ASSET_BASELINE_DECISIONS.has(decision)) {
     return { success: false, error: 'invalid_asset_baseline_decision' };
   }
@@ -9922,6 +9981,18 @@ function setProjectExistingAssetsDecision(projectId, decision) {
     const baseline = project.assetBaseline;
     if (!baseline || !['decision-required', 'included', 'skipped', 'legacy-included'].includes(baseline.status)) {
       return { success: false, error: 'asset_baseline_decision_unavailable' };
+    }
+    if (baseline.status === 'decision-required' && !isExistingAssetsDecisionPresentable(project)) {
+      return { success: false, error: 'asset_baseline_decision_deferred' };
+    }
+    if (requireKey) {
+      // D-11: a UI-capable setter applies only the batch the user saw.
+      if (typeof populationKey !== 'string' || !populationKey) {
+        return { success: false, error: 'asset_baseline_population_key_required' };
+      }
+      if (computeExistingAssetsPopulationKey(project) !== populationKey) {
+        return { success: false, error: 'asset_baseline_population_changed' };
+      }
     }
 
     const existingAssets = getExistingAssetReviewFiles(project);
@@ -26091,6 +26162,7 @@ function notifyExistingAssetsDecision(projectId) {
   try {
     const project = getProjects().find(item => item.id === projectId);
     if (!project || project.assetBaseline?.status !== 'decision-required' ||
+        !isExistingAssetsDecisionPresentable(project) ||
         !getExistingAssetReviewFiles(project).length || !accountSession?.canUseWorkspace() ||
         !existingAssetsNotificationsEnabled() || isMainWindowForegroundVisible() ||
         !Notification.isSupported() || existingAssetsNotifications.has(projectId)) return false;
@@ -27265,8 +27337,23 @@ registerTrustedIpcHandler('projects:get-all', () => {
     if (typeof bumpAllFigmaContainerRevisions === 'function') bumpAllFigmaContainerRevisions();
     for (const project of projects) scheduleNeedsSaveNotificationSync(project.id);
   }
-  return projects.map(getIllustratorScopedProjectView);
+  return projects.map(project => withFigmaFirstImportViewFields(project, getIllustratorScopedProjectView(project)));
 });
+
+// PR #385: the view of a project that owes or runs its first import, or
+// whose Existing Assets decision waits for its Figma population.  Counts and
+// states only; added only when they apply.
+function withFigmaFirstImportViewFields(project, view) {
+  if (!view || typeof view !== 'object') return view;
+  const figmaFirstImport = getFigmaFirstImportView(project);
+  const decisionDeferred = project?.assetBaseline?.status === 'decision-required' && !isExistingAssetsDecisionPresentable(project);
+  if (!figmaFirstImport && !decisionDeferred) return view;
+  return {
+    ...view,
+    ...(figmaFirstImport ? { figmaFirstImport } : {}),
+    ...(decisionDeferred ? { existingAssetsDecisionDeferred: true } : {}),
+  };
+}
 
 registerTrustedIpcHandler('projects:create', async (event, name, projectType = 'automatic', figmaScopeMode = FIGMA_SCOPE_CURRENT_PAGE, figmaUrl = null) => {
   const assertAccountCurrent = captureAccountAuthorization();
@@ -27415,7 +27502,12 @@ registerTrustedIpcHandler('projects:set-figma-link', async (event, projectId, pa
     // that finishes last cannot lose it; it is drained when the link update
     // set empties (the poll gate below starts the run).
     if (updated && action === 'replace') recordFigmaFirstImportIntent(projectId);
-    else if (updated && action === 'remove') figmaFirstImportIntents.delete(projectId);
+    else if (updated && action === 'remove') {
+      figmaFirstImportIntents.delete(projectId);
+      // The Figma population is settled once no link remains: a waiting
+      // Existing Assets decision may now be asked for (once).
+      try { notifyExistingAssetsDecision(projectId); } catch (_) {}
+    }
 
     if (updated && trayWindow && !trayWindow.isDestroyed()) {
       trayWindow.webContents.send('project:updated', { projectId });
@@ -27484,8 +27576,8 @@ registerTrustedIpcHandler('projects:get-file-visual', async (event, projectId, v
   return await getProjectOwnedFileVisual(projectId, visualIdentity, visualRevision);
 });
 
-registerTrustedIpcHandler('projects:set-existing-assets-decision', (event, projectId, decision) => {
-  return setProjectExistingAssetsDecision(projectId, decision);
+registerTrustedIpcHandler('projects:set-existing-assets-decision', (event, projectId, decision, populationKey) => {
+  return setProjectExistingAssetsDecision(projectId, decision, populationKey, { requireKey: true });
 });
 
 registerTrustedIpcHandler('projects:set-working-source-selection', async (event, projectId, visualIdentity, request) => {

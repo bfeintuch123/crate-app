@@ -2338,6 +2338,7 @@ async function ensureProjectAssetWorkspace(project, { allowDisplayFallback = tru
   }
 }
 
+let existingAssetsDecisionPaintedKey = null;
 async function showExistingAssetsDecisionModal(project, packageRequestId = null) {
   const modal = $('#modal-existing-assets');
   if (!modal || !project) return;
@@ -2358,6 +2359,10 @@ async function showExistingAssetsDecisionModal(project, packageRequestId = null)
     if (!isCurrentPackageRequest()) return false;
     const assets = getExistingAssetsForDecision(project);
     if (assets.length === 0) return false;
+    // PR #385 (D-11): the batch painted here is the one a choice applies to.
+    existingAssetsDecisionPaintedKey = state.assetWorkspace?.projectId === project.id
+      ? state.assetWorkspace?.existingAssetsDecision?.key || null
+      : null;
 
     if (modal.classList.contains('hidden')) {
       existingAssetsDecisionOpener = document.activeElement;
@@ -2464,7 +2469,11 @@ async function submitExistingAssetsDecision(decision, { openReview = false } = {
   buttons.forEach(button => { button.disabled = true; });
   try {
     if (!isCurrentDecision()) return false;
-    const result = await window.crate.setExistingAssetsDecision(projectId, decision);
+    // PR #385 (D-11): the key of the batch this dialog painted.
+    const populationKey = existingAssetsDecisionPaintedKey;
+    const result = populationKey
+      ? await window.crate.setExistingAssetsDecision(projectId, decision, populationKey)
+      : await window.crate.setExistingAssetsDecision(projectId, decision);
     if (!isCurrentDecision()) return false;
     if (!result || !result.success) {
       showToast('Crate could not save that choice. Try again.');
@@ -2543,7 +2552,13 @@ async function submitExistingAssetsBatchDecision(decision) {
     buttons.forEach(button => { button.disabled = true; });
     restoreAssetReviewBatchControls(project);
     try {
-      const result = await window.crate.setExistingAssetsDecision(project.id, decision);
+      // PR #385 (D-11): the key of the batch the workspace painted.
+      const populationKey = state.assetWorkspace?.projectId === project.id
+        ? state.assetWorkspace?.existingAssetsDecision?.key || null
+        : null;
+      const result = populationKey
+        ? await window.crate.setExistingAssetsDecision(project.id, decision, populationKey)
+        : await window.crate.setExistingAssetsDecision(project.id, decision);
       if (!isCurrent()) return false;
       if (!result || result.success !== true) {
         showToast('Crate could not update Existing Assets. Try again.');
@@ -6922,7 +6937,9 @@ function setupEventListeners() {
     if (!projectId) return;
 
     const project = state.projects.find(p => p.id === projectId);
-    if (project && project.assetBaseline && project.assetBaseline.status === 'decision-required') {
+    // PR #385 (D-4): a decision waiting for its Figma population is not shown.
+    if (project && project.assetBaseline && project.assetBaseline.status === 'decision-required' &&
+        project.existingAssetsDecisionDeferred !== true) {
       await showExistingAssetsDecisionModal(project);
       return;
     }
