@@ -6476,6 +6476,23 @@ function getFigmaPackageRecoveryMessage(project) {
   }
 }
 
+// PR #385: the renderer counterpart of main's FIGMA_SFI_COPY.  Every entry
+// is null until Bryant approves its wording; getFigmaSfiCopy refuses a null
+// entry, so nothing unapproved can be shown.
+const FIGMA_SFI_COPY = Object.freeze({
+  incompleteRetryAction: null,
+  incompletePackageImportedAction: null,
+  zeroSourceSelectionRefusal: null,
+  pausedImportRefusal: null,
+  stageUnlinkNotice: null,
+});
+
+function getFigmaSfiCopy(key) {
+  const value = Object.prototype.hasOwnProperty.call(FIGMA_SFI_COPY, key) ? FIGMA_SFI_COPY[key] : undefined;
+  if (typeof value !== 'string' || !value) throw new Error(`figma-sfi-copy-unapproved:${key}`);
+  return value;
+}
+
 // PR #385 (relay 1): a package scan answered by a first Figma import that is
 // still running.  Typed, inventory-free; never leads to prepare by itself.
 function isFigmaImportStillRunning(scanResult) {

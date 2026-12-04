@@ -19376,6 +19376,34 @@ async function waitForFigmaFirstImportPackageQuiet(run) {
   return isFigmaFirstImportRunCurrent(run) ? true : 'not-current';
 }
 
+// --- New wording (held) ---
+// PR #385: every new user-facing string of this PR goes through this one
+// table (its renderer counterpart is FIGMA_SFI_COPY in renderer/app.js).
+// None is approved yet (WORDING.md's #385 table is held), so every entry is
+// null and getFigmaSfiCopy refuses to hand one out: a path that would show
+// or ship an unapproved string throws instead.  The keys are those the held
+// decisions need: D-3 (two actions after an incomplete import), D-5 (a
+// zero-source selection), D-13 (a paused project's import) and D-8 (an
+// unlink during staging, if Bryant chooses a notice).  The un-held work
+// uses existing approved strings only.
+const FIGMA_SFI_COPY = Object.freeze({
+  incompleteRetryAction: null,
+  incompletePackageImportedAction: null,
+  zeroSourceSelectionRefusal: null,
+  pausedImportRefusal: null,
+  stageUnlinkNotice: null,
+});
+
+function getFigmaSfiCopy(key) {
+  const value = Object.prototype.hasOwnProperty.call(FIGMA_SFI_COPY, key) ? FIGMA_SFI_COPY[key] : undefined;
+  if (typeof value !== 'string' || !value) {
+    const error = new Error(`figma-sfi-copy-unapproved:${key}`);
+    error._crateFigmaSfiCopy = key;
+    throw error;
+  }
+  return value;
+}
+
 // --- One Package click (relay 1) ---
 // How long one pre-scan call waits for the click's import before it answers
 // "running" (the renderer asks again at once, under its own 12 s limit).

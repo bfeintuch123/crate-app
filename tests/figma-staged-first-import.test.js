@@ -1051,3 +1051,22 @@ test(`OC-02 (${BACKEND}) a review is never prepared while the click's import run
   const after = await h.callIpcRaw('projects:prepare-package-review', project.id);
   assert.equal(after.token, undefined, 'no silent local-only review');
 });
+
+// ---------- Wording held: the one copy table ----------
+test(`COPY (${BACKEND}) every new string is null until approved, and a null entry is refused`, () => {
+  const copy = h.sfi().copy;
+  const keys = Object.keys(copy);
+  assert.deepEqual(keys.sort(), [
+    'incompletePackageImportedAction', 'incompleteRetryAction', 'pausedImportRefusal',
+    'stageUnlinkNotice', 'zeroSourceSelectionRefusal',
+  ]);
+  for (const key of keys) {
+    assert.equal(copy[key], null, `${key} is not approved yet`);
+    assert.throws(() => h.sfi().getCopy(key), /figma-sfi-copy-unapproved/, `${key} is refused`);
+  }
+  assert.throws(() => h.sfi().getCopy('unknownKey'), /figma-sfi-copy-unapproved/);
+  const rendererSource = fs.readFileSync(require('path').join(__dirname, '..', 'renderer', 'app.js'), 'utf8');
+  const table = /const FIGMA_SFI_COPY = Object\.freeze\(\{([\s\S]*?)\}\);/.exec(rendererSource);
+  assert.ok(table, 'the renderer has the counterpart table');
+  for (const key of keys) assert.match(table[1], new RegExp(`\\b${key}: null,`), `renderer ${key} is null`);
+});
