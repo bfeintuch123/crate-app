@@ -151,8 +151,12 @@ function fasterLinkingCases() {
       if (firstScan === 'ok') {
         await waitForCondition(() => {
           const current = storeInstance.data.projects.find(item => item.id === created.id);
+          // PR #385 (SFI): the Existing Assets transition is an after-commit
+          // effect of the release; its durable mark clears once it ran (the
+          // field does not exist at base, so the base reference is unchanged).
           return !!current && Number.isSafeInteger(current.figmaAssetBaselineEstablishedAt) &&
-            current.files.filter(file => file.source === 'figma-auto').length === 2;
+            current.files.filter(file => file.source === 'figma-auto').length === 2 &&
+            !Number.isSafeInteger(current.figmaFirstImportEffectsPendingAt);
         }, 'the Figma baseline should complete', 5000);
       } else {
         await waitForCondition(() => testRendererEvents.some(event => (

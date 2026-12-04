@@ -9924,6 +9924,9 @@ test('UN-04 a refreshed review keeps its required notice beside a layout confirm
   assert.equal(await renderer.showPackageModal({ runPreScan: false }), true);
   assert.equal(elements['modal-package-review-message'].textContent, notice);
   // Refreshed display after a layout change: both lines, Package enabled.
+  // The layout-change handler retires the shown review's token before it
+  // asks for the refreshed review (renderer/app.js, refreshReview).
+  vm.runInContext('state.packageReviewToken = null;', renderer);
   assert.equal(await renderer.showPackageModal({ successMessage: layoutLine, runPreScan: false }), true);
   const shown = elements['modal-package-review-message'].textContent;
   assert.ok(shown.includes(notice), 'the required notice is still shown');

@@ -1051,11 +1051,26 @@ test(`OC-02 (${BACKEND}) a review is never prepared while the click's import run
   const { answer } = (first && first.figmaImport) ? await packageClickScan(project.id) : { answer: first };
   assert.match(String(answer && answer.error), /could not securely retrieve all Figma assets/i, 'the existing Figma retrieval failure');
   const after = await h.callIpcRaw('projects:prepare-package-review', project.id);
+  let packaged = false;
   try {
-    assert.ok(!(after.materializable === true && typeof after.token === 'string'), 'no review that could package (nothing silently left out)');
     assert.equal((after.files || []).length, 0, 'nothing of the failed import is reviewed');
+    // c5d9eab enforces the failed retrieval at Package (the transfer block in
+    // projects:package): a review over zero files may open, but it can never
+    // write a package while that failure stands.
+    if (typeof after.token === 'string') {
+      const outDir = fs.mkdtempSync(require('path').join(h.TEST_HOME, 'oc02-out-'));
+      try {
+        const result = await h.callIpcRaw('projects:package', project.id, outDir, after.token);
+        packaged = true;
+        assert.notEqual(result && result.success, true, 'the failed import packages nothing');
+        assert.ok(result && result.error, 'Package is refused');
+        assert.deepEqual(fs.readdirSync(outDir), [], 'nothing was written (nothing silently left out)');
+      } finally {
+        fs.rmSync(outDir, { recursive: true, force: true });
+      }
+    }
   } finally {
-    if (after.token) await h.callIpcRaw('projects:package-review-closed', project.id, after.token);
+    if (after.token && !packaged) await h.callIpcRaw('projects:package-review-closed', project.id, after.token);
   }
 });
 
@@ -1260,14 +1275,16 @@ test(`OC-05 (${BACKEND}) one Package click on a Figma-only never-imported projec
   assert.equal((await setDecision(project.id, 'include', (await workspaceKey(project.id)).key)).success, true);
   const imported = h.figmaRows(await h.projectById(project.id));
   assert.equal(imported.length, 3);
-  const review = await h.callIpcRaw('projects:prepare-package-review', project.id);
-  assert.equal(typeof review.token, 'string', 'Package Review opens');
-  assert.deepEqual(review.files.map(file => file.name).sort(), imported.map(file => file.name).sort(),
-    'Package Review lists every Figma asset');
+  // The diagnostics setting is part of the reviewed settings, so it is set
+  // before the review is prepared (changing it afterwards retires the review).
   const diagnosticsBefore = (await h.callIpc('settings:get')).includeDiagnosticReport === true;
+  await h.callIpc('settings:update', 'includeDiagnosticReport', true);
   const outDir = fs.mkdtempSync(pathModule.join(h.TEST_HOME, 'oc05-out-'));
   try {
-    await h.callIpc('settings:update', 'includeDiagnosticReport', true);
+    const review = await h.callIpcRaw('projects:prepare-package-review', project.id);
+    assert.equal(typeof review.token, 'string', 'Package Review opens');
+    assert.deepEqual(review.files.map(file => file.name).sort(), imported.map(file => file.name).sort(),
+      'Package Review lists every Figma asset');
     const result = await h.callIpcRaw('projects:package', project.id, outDir, review.token);
     assert.equal(result.success, true, JSON.stringify(result && result.error));
     assert.equal(result.copiedCount, 3, 'the package is neither empty nor partial');

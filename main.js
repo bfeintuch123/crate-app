@@ -18196,8 +18196,12 @@ async function runFigmaFirstImportForScan(projectId) {
   if (reason === 'rate-limited') {
     const retryAt = getFigmaRateLimitRetryAt(projectId);
     const now = Date.now();
-    // A Scan Now refused by an active cooldown gives the poll's notice.
-    if (result.outcome === 'refused' && retryAt > now) applyFigmaFirstImportRateLimitNotice(projectId, retryAt, now);
+    // A Scan Now refused by an active cooldown gives the poll's notice and
+    // its progress line (pollFigmaForProjectCore's cooldown branch).
+    if (result.outcome === 'refused' && retryAt > now) {
+      emitFigmaScanProgress(projectId, { phase: 'waiting', retryAt });
+      applyFigmaFirstImportRateLimitNotice(projectId, retryAt, now);
+    }
     return {
       skipped: true,
       rateLimited: true,
@@ -18563,7 +18567,30 @@ function noteFigmaFirstImportDiscardReceipt(run) {
   } catch (error) {
     console.warn('[crate][figma] first-import receipt failed:', sanitizeFigmaRendererIssue(error));
   }
-  if (job.isRateLimited) return;
+  if (run.authFailed) {
+    // A token rejected after the read (a URL refresh answered 401): c5d9eab
+    // wrote the read's scope status in its head, then the connection status
+    // over it; the receipt keeps that order and writes no scan state.
+    try {
+      if (markProjectFigmaConnectionUnavailable(projectId)) sendToRenderer('project:updated', { projectId });
+    } catch (error) {
+      console.warn('[crate][figma] first-import receipt failed:', sanitizeFigmaRendererIssue(error));
+    }
+    return;
+  }
+  if (job.isRateLimited) {
+    // c5d9eab order (commitFigmaImportJob): the read's scope status first,
+    // then the rate-limit status over it, so the receipt never replaces it.
+    try {
+      if (Number.isSafeInteger(job.rateLimitRetryAt) && job.rateLimitRetryAt > 0 &&
+          updateFigmaSessionRateLimitWarning(projectId, job.rateLimitRetryAt)) {
+        sendToRenderer('project:updated', { projectId });
+      }
+    } catch (error) {
+      console.warn('[crate][figma] first-import receipt failed:', sanitizeFigmaRendererIssue(error));
+    }
+    return;
+  }
   try {
     noteFigmaReadWritten(projectId, job.readKeys, job.readSequence, job.readKeySequences);
     recordFigmaScanStateAfterRead({

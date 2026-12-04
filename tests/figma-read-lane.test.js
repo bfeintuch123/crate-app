@@ -1879,7 +1879,8 @@ test('fix 6 (Astra r5 High 3): only a tail that read its files ends an earlier i
   assert.deepEqual(await tail({ baselinePendingAt: null, hadUnfinishedFigmaImport: true, ...unread('paced') }), [], 'nor a stored answer');
   assert.deepEqual(await tail({ baselinePendingAt: null }), [], 'no first import and nothing unfinished: no project read');
   assert.match(extractTopLevelFunction('commitFigmaImportJob'),
-    /\(Number\.isSafeInteger\(outcome\.baselinePendingAt\) \|\| outcome\.baselineBeginDeferred === true \|\|\s*outcome\.hadUnfinishedFigmaImport === true\) &&\s*figmaOutcomeReadEveryFile\(outcome\)\) \{[\s\S]*?clearFigmaFirstImportRecord\(projectId, isCurrent\);/);
+    /\(Number\.isSafeInteger\(outcome\.baselinePendingAt\) \|\| outcome\.baselineBeginDeferred === true \|\|\s*outcome\.hadUnfinishedFigmaImport === true\) &&\s*figmaOutcomeReadEveryFile\(outcome\)\) \{[\s\S]*?clearFigmaFirstImportRecord\(projectId, isCurrent, getFigmaCompletelyReadFileKeys\(scanResult\.scopeEntries\)\);/,
+    'PR #385 P4: the same read rule; the tail retires only the files it read completely');
 });
 
 test('fix 6 (Astra r5 High 1, High 4): the write fence and the package path\'s record, in the source', () => {

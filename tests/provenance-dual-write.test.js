@@ -25166,6 +25166,12 @@ test('mixed Figma and native baseline waits for both complete sources and preser
     const asset = makeSyntheticFigmaAsset(fixture.fileKey, 'mixed');
     const partial = makeSyntheticFigmaScan(fixture.fileKey, [asset]);
     partial.errors = ['synthetic incomplete snapshot'];
+    // PR #385 (SFI): read completeness is per target (SCOPE-385 readComplete),
+    // so the incomplete snapshot carries the status the parser reports with
+    // such an error (parsers/figma.js: assetFetchStatus 'failed', reason
+    // 'incomplete').  Incomplete at c5d9eab as before (errors non-empty).
+    partial.scopeEntries[0].assetFetchStatus = 'failed';
+    partial.scopeEntries[0].assetFetchFailureReason = 'incomplete';
     await withSyntheticFigmaScans([partial, makeSyntheticFigmaScan(fixture.fileKey, [asset])],
       async () => syntheticFigmaAssetResponse(true), async () => {
         await metadataTestHooks.runFigmaPoll(fixture.projectId, fixture.activationToken);

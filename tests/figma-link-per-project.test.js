@@ -3515,13 +3515,10 @@ test('figmaSession snapshot reads tracked files from the project, not settings',
 });
 
 test('legacy Figma project without figmaScopeMode defaults its session to Current Page Only', async () => {
-  const project = await callIpc(
-    'projects:create',
-    'Legacy Missing Figma Scope',
-    'branding',
-    'current-page',
-    'https://www.figma.com/file/FIG22/Brand-Cloud?page-id=1%3A1'
-  );
+  // PR #385 (relay 2): creating with a link is a link save; the legacy
+  // edits below start after the creation's own work has ended.
+  nextFigmaScanResult = figmaScanResult([], []);
+  const project = await createConnectedFigmaProject('Legacy Missing Figma Scope');
 
   const legacy = (await callIpc('projects:get-all')).find(p => p.id === project.id);
   delete legacy.figmaScopeMode;
@@ -3537,13 +3534,10 @@ test('legacy Figma project without figmaScopeMode defaults its session to Curren
 });
 
 test('legacy Figma project with invalid figmaScopeMode defaults its session to Current Page Only', async () => {
-  const project = await callIpc(
-    'projects:create',
-    'Legacy Invalid Figma Scope',
-    'branding',
-    'current-page',
-    'https://www.figma.com/file/FIG22/Brand-Cloud?page-id=1%3A1'
-  );
+  // PR #385 (relay 2): creating with a link is a link save; the legacy
+  // edits below start after the creation's own work has ended.
+  nextFigmaScanResult = figmaScanResult([], []);
+  const project = await createConnectedFigmaProject('Legacy Invalid Figma Scope');
 
   const legacy = (await callIpc('projects:get-all')).find(p => p.id === project.id);
   legacy.figmaScopeMode = 'legacy-entire-file';
@@ -7380,11 +7374,13 @@ test('PR-4 structural round (Sol r4): a paused first import keeps its rows provi
     assert.equal(paused.assetBaseline?.decision ?? null, null);
 
     review = await callIpcRaw('projects:prepare-package-review', project.id);
-    // With nothing published the review is the unavailable "no files" one;
-    // it can never package (same guarantee, stated as for the other first-
-    // import regressions above).
-    assert.ok(!(review?.materializable === true && typeof review?.token === 'string'),
-      'an interrupted first import cannot authorize a Package Review');
+    // c5d9eab: "retained rows of an interrupted first import cannot authorize
+    // a Package Review".  Under SFI the interrupted import retains no row, so
+    // no review can carry or authorize any of them: the review (if one
+    // opens over this otherwise empty project, as for a never-scanned linked
+    // project at c5d9eab) lists nothing.
+    assert.equal((review?.files || []).length, 0,
+      'an interrupted first import leaves no row a Package Review could authorize');
   } finally {
     release();
     await scan;
