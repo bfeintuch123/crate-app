@@ -538,6 +538,44 @@ test('SQLite package: a paused project package aborts when the project is delete
   assert.equal((await runSyntheticPackage(missing.ctx, 5)).error, 'not_found', 'a missing project cannot start');
 });
 
+test('SQLite package: a direct status rewrite alone makes a paused project package stale, with nothing published', async t => {
+  // A paused project's lease holds no activation token, and these rewrites do
+  // not make it watching, so Watch generation, activation token and scope all
+  // stay as they were: only the status check can reject the package.
+  const STOP_AT = 25;
+  const rewrites = {
+    'per-project write to another status': ({ store }) => {
+      store.upsertProject({ ...store.getProjectById(PROJECT_ID), status: 'synthetic-other' });
+    },
+    'whole-list write that clears the status': ({ store }) => {
+      store.set('projects', store.get('projects').map(project => {
+        if (project.id !== PROJECT_ID) return project;
+        const { status, ...rest } = project;
+        return rest;
+      }));
+    },
+  };
+  for (const [name, rewrite] of Object.entries(rewrites)) {
+    for (const when of ['per-file check', 'publication guard']) {
+      const harness = createPackageHarness(t, syntheticProject({ status: 'paused' }));
+      const { ctx, store } = harness;
+      const sequence = ctx.watchingActivationSequence;
+      const result = when === 'per-file check'
+        ? await runSyntheticPackage(ctx, 100, index => { if (index === STOP_AT) rewrite(harness); })
+        : await runSyntheticPackage(ctx, 20, null, () => rewrite(harness));
+      const label = `${name} (${when})`;
+      assert.notEqual(store.getProjectStatusById(PROJECT_ID), 'paused', `${label}: the stored status changed`);
+      assert.notEqual(store.getProjectStatusById(PROJECT_ID), 'watching', `${label}: the project did not start watching`);
+      assert.equal(ctx.watchingActivationSequence, sequence, `${label}: Watch generation unchanged`);
+      assert.equal(ctx.watchingActivationTokens.get(PROJECT_ID), 'token-1', `${label}: activation token unchanged`);
+      assert.equal(ctx.illustratorActivationScopes.get(PROJECT_ID).revision, 1, `${label}: scope unchanged`);
+      assert.equal(result.error, 'stale_activation', label);
+      assert.equal(result.staged, when === 'per-file check' ? STOP_AT : 20, `${label}: rejected at the next check`);
+      assert.deepEqual(result.published, [], `${label}: no output published`);
+    }
+  }
+});
+
 test('SQLite package: a rolled-back status write does not stop the package, and unrelated writes do not either', async t => {
   const harness = createPackageHarness(t);
   const result = await runSyntheticPackage(harness.ctx, 100, index => {
@@ -626,6 +664,42 @@ test('CrateSqliteStore status lookup stays in step with load, save, replace, del
 
   store.close();
   assert.throws(() => store.getProjectStatusById('p1'), /closed/);
+});
+
+test('CrateSqliteStore status lookup forgets a project whose insertion was rolled back', t => {
+  const userData = makeUserDataDir(t);
+  const ids = ['p1', 'p2', 'p-new', 'p-new-list'];
+  let store = new CrateSqliteStore({ userDataRealPath: userData, defaults: { projects: [] } });
+  store.upsertProject({ id: 'p1', status: 'watching', files: [] });
+  store.upsertProject({ id: 'p2', status: 'paused', files: [] });
+
+  // Insert by a per-project write and by a whole-list write; both roll back.
+  assert.throws(() => store.transaction(() => {
+    store.upsertProject({ id: 'p-new', status: 'watching', files: [] });
+    assert.equal(store.getProjectStatusById('p-new'), 'watching', 'the insert was visible inside the transaction');
+    throw new Error('synthetic rollback');
+  }), /synthetic rollback/);
+  assert.throws(() => store.transaction(() => {
+    store.set('projects', [...store.get('projects'), { id: 'p-new-list', status: 'paused', files: [] }]);
+    assert.equal(store.getProjectStatusById('p-new-list'), 'paused', 'the insert was visible inside the transaction');
+    throw new Error('synthetic rollback');
+  }), /synthetic rollback/);
+
+  // Rollback reload.
+  assert.equal(store.getProjectStatusById('p-new'), undefined, 'a rolled-back insert is missing from the lookup');
+  assert.equal(store.getProjectStatusById('p-new-list'), undefined, 'a rolled-back insert is missing from the lookup');
+  assert.deepEqual(store.get('projects').map(project => project.id), ['p1', 'p2']);
+  assertStatusParity(store, ids, 'rolled-back insert');
+  assert.equal(store.getProjectStatusById('p1'), 'watching');
+  assert.equal(store.getProjectStatusById('p2'), 'paused');
+
+  // Load.
+  store.close();
+  store = new CrateSqliteStore({ userDataRealPath: userData, defaults: { projects: [] } });
+  t.after(() => store.close());
+  assert.equal(store.getProjectStatusById('p-new'), undefined);
+  assert.equal(store.getProjectStatusById('p-new-list'), undefined);
+  assertStatusParity(store, ids, 'reload after rolled-back insert');
 });
 
 test('CrateSqliteStore status lookup matches projects migrated from the legacy JSON store', t => {
