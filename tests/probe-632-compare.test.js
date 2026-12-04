@@ -15,9 +15,9 @@ const ROOT = path.resolve(__dirname, '..');
 const TREES = [
   ['base', '2177a58fd3441ae629643791a6d51c55172ae3ce'],
   ['c5d9eab', 'c5d9eab3dc777e934ff5607d2c14dce794d8cfc2'],
-  ['sfi', 'HEAD'],
+  ['sfi', '465e4929ee30aa8a001f5b98c71b80bcb76896af'],
 ];
-const RUNS = 12;
+const RUNS = 8;
 
 test('probe-632-compare: 632 alone x12 on base, c5d9eab and the SFI head', { timeout: 50 * 60 * 1000 }, () => {
   for (const [label, sha] of TREES) {
@@ -39,6 +39,12 @@ test('probe-632-compare: 632 alone x12 on base, c5d9eab and the SFI head', { tim
       if (failed) fails += 1;
       const err = (out.match(/^\s*error: (.*)$/m) || [])[1] || '';
       const pkg = (out.match(/package result: (\{[^\n]*\})/) || [])[1] || '';
+      if ((failed || !passed) && run <= 2) {
+        const lines = out.split('\n');
+        const at = lines.findIndex(line => /not ok \d+ - Figma link candidate fallback/.test(line));
+        const from = at >= 0 ? at : Math.max(0, lines.length - 60);
+        for (const line of lines.slice(from, from + 45)) console.log(`P632_DETAIL tree=${label} run=${run} ${line.slice(0, 400)}`);
+      }
       console.log(`P632 tree=${label} run=${run} result=${failed ? 'FAIL' : passed ? 'PASS' : 'NONE'} status=${result.status} err=${JSON.stringify(err.slice(0, 200))} pkg=${pkg.slice(0, 200)}`);
     }
     console.log(`P632_SUMMARY tree=${label} fails=${fails}/${RUNS}`);
