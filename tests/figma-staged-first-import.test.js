@@ -267,6 +267,45 @@ function counterDelta(before, after) {
   return delta;
 }
 
+
+// ---- fix10-stage probe (not committed): per-item stage timing and GC ----
+function startStageProbe(label) {
+  const { PerformanceObserver } = require('perf_hooks');
+  const gc = [];
+  const take = list => {
+    for (const entry of list.getEntries()) {
+      gc.push({ start: entry.startTime, ms: entry.duration, kind: entry.detail ? entry.detail.kind : entry.kind });
+    }
+  };
+  const observer = new PerformanceObserver(take);
+  observer.observe({ entryTypes: ['gc'] });
+  const probe = { chunks: [], current: null };
+  globalThis.__crateStageProbe = probe;
+  return {
+    stop() {
+      globalThis.__crateStageProbe = null;
+      try { if (typeof observer.takeRecords === 'function') for (const entry of observer.takeRecords()) take({ getEntries: () => [entry] }); } catch (_) {}
+      observer.disconnect();
+      const round = value => Math.round(value * 10) / 10;
+      let worst = null;
+      for (const [number, chunk] of probe.chunks.entries()) {
+        const inside = gc.filter(entry => entry.start < chunk.end && entry.start + entry.ms > chunk.start);
+        const gcMs = inside.reduce((sum, entry) => sum + entry.ms, 0);
+        if (!worst || chunk.rowsMs > worst.rowsMs) worst = { number, rowsMs: chunk.rowsMs, cpuMs: chunk.cpuMs, gcMs: round(gcMs) };
+        if (chunk.rowsMs > 80) {
+          const max = chunk.max ? Object.fromEntries(Object.entries(chunk.max).map(([key, value]) => [key, typeof value === 'number' ? round(value) : value])) : null;
+          console.log(`STAGE-PROBE ${label} chunk=${number} rowsMs=${chunk.rowsMs} items=${chunk.items} from=${chunk.firstIndex} cpuMs=${chunk.cpuMs}` +
+            ` gcMs=${round(gcMs)} gc=${JSON.stringify(inside.map(entry => ({ kind: entry.kind, ms: round(entry.ms), at: round(entry.start - chunk.start) })))}` +
+            ` maxItem=${JSON.stringify(max)}`);
+        }
+      }
+      const allGc = gc.reduce((sum, entry) => sum + entry.ms, 0);
+      console.log(`STAGE-PROBE ${label} summary chunks=${probe.chunks.length} over80=${probe.chunks.filter(chunk => chunk.rowsMs > 80).length}` +
+        ` worst=${JSON.stringify(worst)} gcEvents=${gc.length} gcTotalMs=${round(allGc)} majorGc=${gc.filter(entry => entry.kind === 4).length}`);
+    },
+  };
+}
+
 function assertRowWork(t, lines, label) {
   const stage = h.parseFirstImportLines(lines, 'stage');
   const stageIndex = h.parseFirstImportLines(lines, 'stage-index');
@@ -289,6 +328,8 @@ function assertRowWork(t, lines, label) {
 }
 
 test(`SP-01 (${BACKEND}) a 10k first import: every stage, delta, release and discard occurrence stays within 100 ms of row work`, SP_TIMEOUT, async (t) => {
+  const stageProbe = startStageProbe(`SP-01 ${BACKEND}`);
+  t.after(() => stageProbe.stop());
   // Success arm.
   const project = await h.createSfiProject('SP01 Success', 'FA');
   h.setToken('synthetic-token');
@@ -356,6 +397,8 @@ test(`SP-01 (${BACKEND}) a 10k first import: every stage, delta, release and dis
 // SP-02 is one test per fixture (each within the per-test timeout); every
 // part asserts exactly what the combined SP-02 asserted for its fixture.
 test(`SP-02a (${BACKEND}) a 10k release with a standing Skip, earlier rows and a full ledger`, SP_TIMEOUT, async (t) => {
+  const stageProbe = startStageProbe(`SP-02a ${BACKEND}`);
+  t.after(() => stageProbe.stop());
   // (a) Standing Skip, existing provenance (an earlier incomplete import of
   // 1,000 rows) and a ledger at its cap.
   const earlier = 1000;
@@ -402,6 +445,8 @@ test(`SP-02a (${BACKEND}) a 10k release with a standing Skip, earlier rows and a
 });
 
 test(`SP-02b (${BACKEND}) a 10k release with a pending decision`, SP_TIMEOUT, async (t) => {
+  const stageProbe = startStageProbe(`SP-02b ${BACKEND}`);
+  t.after(() => stageProbe.stop());
   // (b) A pending local decision.
   const pendingProject = await h.createSfiProject('SP02 Pending', 'FB');
   const localPath = `${h.TEST_HOME}/sp02-local-existing.png`;
@@ -422,6 +467,8 @@ test(`SP-02b (${BACKEND}) a 10k release with a pending decision`, SP_TIMEOUT, as
 });
 
 test(`SP-02c (${BACKEND}) a 10k release that meets a late conflict`, SP_TIMEOUT, async (t) => {
+  const stageProbe = startStageProbe(`SP-02c ${BACKEND}`);
+  t.after(() => stageProbe.stop());
   // (c) A late conflict: a local row takes the path of row 5,000 before the
   // release; the release appends 4,999 rows, throws and rolls them back.
   const conflictProject = await h.createSfiProject('SP02 Conflict', 'FC');

@@ -2561,7 +2561,17 @@ function pruneLiveEvidenceLedger(project, extraProtectedKey = null, stageIndex =
   // PR #385 (option B): a first import's private stage keeps its ledger in
   // eviction order, so each record evicts without sorting every entry.
   if (stageIndex && stageIndex.project === project && stageIndex.privateStageLedger === true) {
+    const probeItem = globalThis.__crateStageProbe && globalThis.__crateStageProbe.current;
+    const probeAt = probeItem ? performance.now() : 0;
+    const built = !stageIndex.ledgerOrder;
+    const before = Object.keys(ledger.candidates).length;
     prunePrivateFigmaStageLedger(ledger, extraProtectedKey, stageIndex);
+    if (probeItem) {
+      probeItem.prune += performance.now() - probeAt;
+      if (built) probeItem.orderBuilt = before;
+      const evicted = before - Object.keys(ledger.candidates).length;
+      if (evicted > probeItem.evicted) probeItem.evicted = evicted;
+    }
     return;
   }
 
@@ -3293,9 +3303,13 @@ function stageLiveObservedFile(project, fileEntry, observation = {}, stageIndex 
   };
   if (!isIllustratorScopedFileAllowed(project, fileEntry, observation)) return { decision: LIVE_CAPTURE_DECISIONS.IGNORE_EXCLUDED, changed: false, file: fileEntry, reason: 'illustrator-activation-scope', captureReason: 'illustrator-activation-scope', captureState: LIVE_CAPTURE_STATES.IGNORED, normalizedPath: normalizeTrackedFilePath(fileEntry && fileEntry.path) };
   const index = stageIndex?.project === project ? stageIndex : null;
+  const probeItem = index && globalThis.__crateStageProbe && globalThis.__crateStageProbe.current;
+  let probeAt = probeItem ? performance.now() : 0;
   const classification = classifyLiveObservedFile(project, fileEntry, observation, index);
+  if (probeItem) { const now = performance.now(); probeItem.classify += now - probeAt; probeAt = now; }
   const normalizedPath = classification.normalizedPath;
   const evidenceChanged = recordLiveEvidence(project, fileEntry, classification, index);
+  if (probeItem) { const now = performance.now(); probeItem.record += now - probeAt; probeAt = now; }
 
   if (classification.decision === LIVE_CAPTURE_DECISIONS.DIRECT_ADD) {
     const stagedFile = stripLiveCaptureMetadata(fileEntry);
@@ -3321,6 +3335,7 @@ function stageLiveObservedFile(project, fileEntry, observation = {}, stageIndex 
       project.files.push(stagedFile);
       if (candidateKey) index.acceptedKeys.add(candidateKey);
       if (normalizedPath && !index.firstFileByPath.has(normalizedPath)) index.firstFileByPath.set(normalizedPath, stagedFile);
+      if (probeItem) probeItem.admit += performance.now() - probeAt;
       return { ...classification, changed: true, evidenceChanged, file: stagedFile };
     }
     project.pendingFiles = project.pendingFiles.filter(file => (
@@ -19074,10 +19089,22 @@ function admitFigmaAssetChunkInto(run, items, start, { budgetMs = FIGMA_COMMIT_C
   let added = 0;
   let invariantBroken = false;
   const rowsStartedAt = Date.now();
+  const probe = globalThis.__crateStageProbe || null;
+  const probeChunk = probe ? { start: performance.now(), cpu: process.cpuUsage(), max: null, firstIndex: start } : null;
+  const probeFinish = () => {
+    if (!probe || !probe.current) return;
+    const item = probe.current;
+    probe.current = null;
+    item.ms = performance.now() - item.at;
+    delete item.at;
+    if (!probeChunk.max || item.ms > probeChunk.max.ms) probeChunk.max = item;
+  };
   withRealpathTurnMemo(() => {
     while (start + consumed < items.length && consumed < FIGMA_STAGE_CHUNK_MAX_ROWS &&
         (consumed === 0 || Date.now() - rowsStartedAt < budgetMs)) {
+      probeFinish();
       const item = items[start + consumed];
+      if (probe) probe.current = { index: start + consumed, at: performance.now(), pre: 0, classify: 0, record: 0, prune: 0, admit: 0, provenance: 0, evicted: 0, refused: false };
       consumed += 1;
       const { asset, figmaFileKey, figmaAssetIdentity, figmaAssetDedupKey, assetFormat, localPath } = item;
       const normalizedLocalPath = normalizeTrackedFilePath(localPath);
@@ -19098,6 +19125,7 @@ function admitFigmaAssetChunkInto(run, items, start, { budgetMs = FIGMA_COMMIT_C
         assetOrigin: 'existing',
       };
       const stageKey = getTrackedFileDedupKey(fileRecord);
+      if (probe && probe.current) probe.current.pre = performance.now() - probe.current.at;
       if (run.presentKeys.has(figmaAssetDedupKey) || index.pendingKeys.has(stageKey) ||
           index.acceptedKeys.has(stageKey) || index.firstFileByPath.has(normalizedLocalPath)) {
         run.failed += 1;
@@ -19114,6 +19142,7 @@ function admitFigmaAssetChunkInto(run, items, start, { budgetMs = FIGMA_COMMIT_C
         reason: 'figma-project-tracked-cloud',
       }, index);
       if (!staged.changed || staged.decision !== LIVE_CAPTURE_DECISIONS.DIRECT_ADD) {
+        if (probe && probe.current) probe.current.refused = true;
         run.failed += 1;
         const candidates = stage.liveEvidenceLedger && stage.liveEvidenceLedger.candidates;
         const actualKey = staged && staged.evidenceSummary && staged.evidenceSummary.evidenceKey;
@@ -19128,12 +19157,22 @@ function admitFigmaAssetChunkInto(run, items, start, { budgetMs = FIGMA_COMMIT_C
         }
         continue;
       }
+      const probeProvenanceAt = probe ? performance.now() : 0;
       recordFigmaAssetProvenance(stage, staged.file || fileRecord, asset, 'poll');
+      if (probe && probe.current) probe.current.provenance = performance.now() - probeProvenanceAt;
       item.normalizedLocalPath = normalizedLocalPath;
       item.stageKey = stageKey;
       added += 1;
     }
+    probeFinish();
   });
+  if (probe) {
+    const cpu = process.cpuUsage(probeChunk.cpu);
+    probe.chunks.push({
+      start: probeChunk.start, end: performance.now(), rowsMs: Date.now() - rowsStartedAt, items: consumed,
+      firstIndex: probeChunk.firstIndex, cpuMs: Math.round((cpu.user + cpu.system) / 100) / 10, max: probeChunk.max,
+    });
+  }
   return { consumed, added, invariantBroken, rowsMs: Date.now() - rowsStartedAt };
 }
 
