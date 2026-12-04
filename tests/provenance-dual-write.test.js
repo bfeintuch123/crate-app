@@ -1308,6 +1308,26 @@ module.exports.__crateMetadataTestHooks = {
   getActiveWatchingActivationToken(projectId) {
     return getActiveWatchingActivationToken(projectId);
   },
+  probeFigmaPrePackageState(projectId) {
+    const project = getProjects().find(item => item.id === projectId) || null;
+    const run = figmaFirstImportRuns.get(projectId) || null;
+    return {
+      now: Date.now(),
+      backoff: figmaRateLimitBackoffs.get(projectId) || null,
+      persistedRetryAt: (project && project.figmaSession && project.figmaSession.rateLimitRetryAt) || null,
+      retryAt: getFigmaRateLimitRetryAt(projectId, project),
+      scopePending: isFigmaScopeUpdatePending(projectId),
+      importState: classifyFigmaImportState(project),
+      run: run ? { id: run.id, phase: run.phase, ended: !!run.ended, trigger: run.trigger } : null,
+      transferBlock: figmaPackageTransferBlocks.get(projectId) || null,
+      trackedFiles: ((project && project.figmaTrackedFiles) || []).length,
+      sessionTracked: ((project && project.figmaSession && project.figmaSession.trackedFiles) || []).length,
+      sessionStartedAt: (project && project.figmaSession && project.figmaSession.startedAt) || null,
+      watchStartedAt: (project && project.watchStartedAt) || null,
+      activation: getActiveWatchingActivationToken(projectId),
+      intent: figmaFirstImportIntents.has(projectId),
+    };
+  },
   runFigmaPoll(projectId, activationToken) {
     // SFI (#385): a project's first import is started by the user, so on a
     // project that owes one this hook stands for Scan Now (which imports and
@@ -3080,8 +3100,10 @@ async function assertPrePackageAwaitRaceFailsClosed(awaitPoint, race) {
       };
     }
 
+    if (awaitPoint === 'figma') console.log(`PROBE-2964 before ${race} ${JSON.stringify(metadataTestHooks.probeFigmaPrePackageState(project.id))}`);
     const scanPromise = callIpc('projects:pre-package-scan', project.id);
     const firstResult = await Promise.race([awaitStarted.then(() => null), scanPromise]);
+    if (awaitPoint === 'figma') console.log(`PROBE-2964 after ${race} first=${JSON.stringify(firstResult)} ${JSON.stringify(metadataTestHooks.probeFigmaPrePackageState(project.id))}`);
     assert.equal(firstResult, null, `${awaitPoint}/${race} scan completed before deferred await`);
     if (race === 'same-token') {
       manualDialogFor([scopeDriftPath]);
