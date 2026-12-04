@@ -446,3 +446,318 @@ test(`SP-02 (${BACKEND}) 10k releases with a standing Skip, earlier rows and a f
   assert.equal(conflictParsed.discard.length, 1, 'the run is discarded, and the discard is timed');
   assert.equal(h.figmaRows(await h.projectById(conflictProject.id)).length, 0, 'the appended rows were rolled back');
 });
+
+// ---------- P6: start, intents, bytes, read completeness ----------
+const crypto = require('crypto');
+
+function sha256(filePath) {
+  return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+}
+
+function summaryLines(lines) {
+  return h.parseFirstImportLines(lines, 'summary').map(entry => entry.line);
+}
+
+function summaryReason(lines) {
+  const match = summaryLines(lines).map(line => /\breason=([^\s]+)/.exec(line)).filter(Boolean).pop();
+  return match ? match[1] : null;
+}
+
+function validLinkScope(scopeEntry) {
+  return {
+    valid: true,
+    scope: {
+      scopeMode: scopeEntry && scopeEntry.scopeMode === 'entire-file' ? 'entire-file' : 'current-page',
+      lockStatus: scopeEntry && scopeEntry.scopeMode === 'entire-file' ? 'entire-file' : 'locked',
+      lockedPageId: (scopeEntry && (scopeEntry.requestedPageId || scopeEntry.requestedNodeId)) || null,
+      lockedPageName: 'Verified Page',
+      statusReason: null,
+    },
+  };
+}
+
+test(`ST-01 (${BACKEND}) a start whose token lookup is held and then fails settles for its owner and for a caller that joined it`, async () => {
+  const project = await h.createSfiProject('ST01 Start', 'FA');
+  let releaseLookup;
+  const lookupGate = new Promise(resolve => { releaseLookup = resolve; });
+  let lookupStarted;
+  const lookupStartedPromise = new Promise(resolve => { lookupStarted = resolve; });
+  // Call 1 is figma:scan-now's run start (scan-now reads no token itself);
+  // the joining figma:scan-project handler reads one first (call 2).
+  h.setTokenLookup(async (call) => {
+    if (call === 1) {
+      lookupStarted();
+      await lookupGate;
+      throw new Error('synthetic keychain failure');
+    }
+    return 'synthetic-token';
+  });
+  h.setScanResult(h.sfiScanResult('FA', [h.sfiAsset('FA', 0)]));
+  const owner = h.callIpc('figma:scan-now');
+  await lookupStartedPromise;
+  assert.equal(h.sfi().runs.get(project.id)?.phase, 'starting');
+  const joiner = h.callIpc('figma:scan-project', project.id);
+  await h.sleep(20);
+  releaseLookup();
+  const settledWithin = (promise, ms) => Promise.race([
+    promise.then(value => ({ value })),
+    new Promise(resolve => setTimeout(() => resolve({ timedOut: true }), ms)),
+  ]);
+  const [ownerResult, joinerResult] = await Promise.all([settledWithin(owner, 3000), settledWithin(joiner, 3000)]);
+  assert.equal(ownerResult.timedOut, undefined, 'the owner settles');
+  assert.equal(joinerResult.timedOut, undefined, 'the joined caller settles');
+  assert.equal(joinerResult.value.success, false);
+  assert.equal(joinerResult.value.error, 'Figma not connected', 'existing, truthful copy: the token could not be read');
+  assert.equal(ownerResult.value.totalAddedCount, 0, 'Scan Now reports nothing added');
+  assert.equal(h.sfi().runs.has(project.id), false, 'no run is left behind');
+  assert.equal(h.figmaRows(await h.projectById(project.id)).length, 0);
+  assert.equal(h.sfi().classify(project.id), 'not-imported');
+});
+
+test(`ST-02 (${BACKEND}) a link save that commits while an older save's check is pending keeps its import intent when the older save finishes last`, async () => {
+  const project = await h.createSfiProject('ST02 Intent', 'FA');
+  h.setToken('synthetic-token');
+  h.setDownloadBytes();
+  let releaseOlder;
+  const olderGate = new Promise(resolve => { releaseOlder = resolve; });
+  h.setLinkValidation(async (fileKey, scopeEntry) => {
+    if (fileKey === 'FAOLD') await olderGate;
+    return validLinkScope(scopeEntry);
+  });
+  h.setScanResult(h.sfiScanResult('FB', [h.sfiAsset('FB', 0), h.sfiAsset('FB', 1)]));
+  const older = h.callIpc('projects:set-figma-link', project.id, {
+    action: 'replace', url: 'https://www.figma.com/file/FAOLD/Synthetic-File?page-id=1%3A1', scopeMode: 'current-page',
+  });
+  await h.sleep(20);
+  const newer = await h.callIpc('projects:set-figma-link', project.id, {
+    action: 'replace', url: 'https://www.figma.com/file/FB/Synthetic-File?page-id=1%3A1', scopeMode: 'current-page',
+  });
+  assert.equal(newer.success, true, 'the newer save commits');
+  releaseOlder();
+  const olderResult = await older;
+  assert.equal(olderResult.success, false, 'the older save is superseded');
+  // The older save finished last; the newer save's intent still starts its import.
+  const imported = await h.waitFor(async () => {
+    const current = await h.projectById(project.id);
+    return h.figmaRows(current).length === 2 ? current : null;
+  }, 'the committed link save imported its file', 5000);
+  assert.ok(h.figmaRows(imported).every(file => file.figmaFileKey === 'FB'));
+  assert.equal(h.sfi().intents.has(project.id), false, 'the intent was consumed by its run');
+});
+
+test(`BY-01 (${BACKEND}) a local row that takes a cache path during the network wait keeps its bytes`, async () => {
+  const project = await h.createSfiProject('BY01 Bytes', 'FA');
+  h.setToken('synthetic-token');
+  // Run 1 downloads FA 0 ("old"), then is discarded after staging.
+  h.setDownloadBytes(() => 'old');
+  h.setScanResult(h.sfiScanResult('FA', [h.sfiAsset('FA', 0)]));
+  const hold = holdBeforeDelta(project.id);
+  const first = h.callIpc('figma:scan-project', project.id);
+  const run = await hold.reached;
+  const cachePath = stagedRows(run)[0].path;
+  await h.callIpc('projects:pause', project.id);
+  hold.release();
+  await first;
+  assert.equal(fs.readFileSync(cachePath, 'utf8'), 'old');
+  const before = sha256(cachePath);
+  await h.callIpc('projects:start-watching', project.id);
+  h.setToken('synthetic-token');
+
+  // Run 2: its download of FA 0 waits on the network; meanwhile a local row
+  // starts referencing that cache file.  The new render has other bytes.
+  let releaseDownload;
+  const downloadGate = new Promise(resolve => { releaseDownload = resolve; });
+  let downloadStarted;
+  const downloadStartedPromise = new Promise(resolve => { downloadStarted = resolve; });
+  h.setFetchHandler(async () => {
+    downloadStarted();
+    await downloadGate;
+    return { ok: true, status: 200, buffer: async () => Buffer.from('newer render bytes'), json: async () => ({}) };
+  });
+  const second = h.callIpc('figma:scan-project', project.id);
+  await downloadStartedPromise;
+  h.sfi().mutate(project.id, (current) => {
+    current.files.push({ id: 'by01-local', path: cachePath, name: 'observed.png', ext: '.png', addedAt: Date.now(), source: 'manual' });
+    return current;
+  });
+  releaseDownload();
+  await second;
+  assert.equal(sha256(cachePath), before, 'bytes a row references are never replaced');
+  assert.equal(fs.readFileSync(cachePath, 'utf8'), 'old');
+  const after = await h.projectById(project.id);
+  assert.equal(h.figmaRows(after).length, 0, 'the refused item is not published');
+  assert.equal(after.files.filter(file => file.path === cachePath).length, 1, 'the local row is intact');
+  assert.equal(after.figmaAssetBaselineEstablishedAt, undefined, 'a failed item never completes the import');
+});
+
+test(`BY-02 (${BACKEND}) an unreferenced leftover is replaced through a temporary file, and a deleted project's run writes nothing`, async () => {
+  // An unreferenced leftover of a discarded run, with other bytes, is replaced.
+  const project = await h.createSfiProject('BY02 Leftover', 'FA');
+  h.setToken('synthetic-token');
+  h.setDownloadBytes(() => 'old');
+  h.setScanResult(h.sfiScanResult('FA', [h.sfiAsset('FA', 0)]));
+  const hold = holdBeforeDelta(project.id);
+  const first = h.callIpc('figma:scan-project', project.id);
+  const run = await hold.reached;
+  const cachePath = stagedRows(run)[0].path;
+  await h.callIpc('projects:pause', project.id);
+  hold.release();
+  await first;
+  await h.callIpc('projects:start-watching', project.id);
+  h.setToken('synthetic-token');
+  h.setDownloadBytes(() => 'fresh render');
+  assert.equal((await h.callIpc('figma:scan-project', project.id)).success, true);
+  assert.equal(fs.readFileSync(cachePath, 'utf8'), 'fresh render', 'the unreferenced leftover holds the fresh bytes');
+  const imported = await h.projectById(project.id);
+  assert.equal(h.figmaRows(imported).length, 1);
+  assert.equal(Number.isSafeInteger(imported.figmaAssetBaselineEstablishedAt), true);
+  const leftovers = fs.readdirSync(require('path').dirname(cachePath)).filter(name => name.includes('.tmp'));
+  assert.deepEqual(leftovers, [], 'no temporary file is left');
+
+  // A project deleted while its run downloads: the run writes nothing.
+  const doomed = await h.createSfiProject('BY02 Deleted', 'FB');
+  h.setToken('synthetic-token');
+  let releaseDownload;
+  const downloadGate = new Promise(resolve => { releaseDownload = resolve; });
+  let downloadStarted;
+  const downloadStartedPromise = new Promise(resolve => { downloadStarted = resolve; });
+  h.setFetchHandler(async () => {
+    downloadStarted();
+    await downloadGate;
+    return { ok: true, status: 200, buffer: async () => Buffer.from('late bytes'), json: async () => ({}) };
+  });
+  h.setScanResult(h.sfiScanResult('FB', [h.sfiAsset('FB', 0)]));
+  const doomedScan = h.callIpc('figma:scan-project', doomed.id);
+  await downloadStartedPromise;
+  await h.callIpc('projects:delete', doomed.id);
+  releaseDownload();
+  await doomedScan;
+  await h.waitFor(() => !h.sfi().runs.has(doomed.id), 'the run ends');
+  const doomedDir = require('path').join(h.TEST_HOME, '.crate', 'figma-assets', doomed.id);
+  const written = fs.existsSync(doomedDir) ? fs.readdirSync(doomedDir).filter(name => !name.startsWith('.')) : [];
+  assert.deepEqual(written, [], 'nothing is written for a deleted project');
+});
+
+test(`RC-01 (${BACKEND}) read completeness: a primary miss with a read fallback completes; mixed and truncated team reads do not`, async () => {
+  const project = await h.createSfiProject('RC01 Fallback', 'FA');
+  h.setToken('synthetic-token');
+  h.setDownloadBytes();
+  const fallbackAssets = [0, 1].map(index => h.sfiAsset('FAFALLBACK', index));
+  h.setScanResult({
+    files: [{ key: 'FAFALLBACK', name: 'Synthetic File FA', isTracked: true }],
+    assets: fallbackAssets,
+    errors: ['Synthetic primary candidate was not found.'],
+    warnings: [],
+    scopeEntries: [
+      h.sfiScopeEntry('FA', { fileFetchStatus: 'failed', fileFetchFailureReason: 'not-found', assetFetchStatus: null, lockStatus: 'unresolved', lockedPageId: null }),
+      h.sfiScopeEntry('FAFALLBACK', { primaryKey: 'FA' }),
+    ],
+  });
+  assert.equal((await h.callIpc('figma:scan-project', project.id)).success, true);
+  const after = await h.projectById(project.id);
+  assert.equal(h.figmaRows(after).length, 2);
+  assert.equal(Number.isSafeInteger(after.figmaAssetBaselineEstablishedAt), true,
+    'the resolved fallback read completes the import despite the missed primary\'s error');
+
+  const tracked = [{ key: 'FA', scopeMode: 'entire-file' }];
+  const explicitEntry = h.sfiScopeEntry('FA', { scopeMode: 'entire-file', lockStatus: 'entire-file', lockedPageId: null });
+  const teamEntry = h.sfiScopeEntry('TF1', { primaryKey: 'TF1', scopeMode: 'entire-file', lockStatus: 'entire-file', lockedPageId: null });
+  const files = [{ key: 'FA', isTracked: true }, { key: 'TF1' }];
+  const complete = input => h.sfi().readComplete(input);
+  assert.equal(complete({ scanResult: { files, scopeEntries: [explicitEntry, teamEntry] }, trackedFiles: tracked, teamIds: ['T1'] }), true,
+    'mixed explicit and team targets, all read');
+  assert.equal(complete({ scanResult: { files, scopeEntries: [explicitEntry] }, trackedFiles: tracked, teamIds: ['T1'] }), false,
+    'a listed team file that was not read');
+  assert.equal(complete({ scanResult: { files: [{ key: 'FA', isTracked: true }], scopeEntries: [explicitEntry] }, trackedFiles: tracked, teamIds: ['T1'] }), false,
+    'an empty team listing never completes');
+  const truncated = Array.from({ length: 20 }, (_, index) => ({ key: `TF${index}` }));
+  const truncatedEntries = truncated.map(file => h.sfiScopeEntry(file.key, { primaryKey: file.key, scopeMode: 'entire-file', lockStatus: 'entire-file', lockedPageId: null }));
+  assert.equal(complete({ scanResult: { files: truncated, scopeEntries: truncatedEntries }, trackedFiles: [], teamIds: ['T1'] }), false,
+    'a listing that may be truncated never completes');
+  assert.equal(complete({ scanResult: { files: [], scopeEntries: [] }, trackedFiles: [], teamIds: [] }), false, 'zero targets');
+  assert.equal(complete({ scanResult: { files, scopeEntries: [{ ...explicitEntry, readDecision: 'unchanged' }, teamEntry] }, trackedFiles: tracked, teamIds: ['T1'] }), false,
+    'a stored answer is not a current read');
+});
+
+test(`RC-02 (${BACKEND}) the zero-success and zero-new-row outcomes each have one state`, async () => {
+  const runCase = async (name, scanResult, { fetch = null, prepare = null } = {}) => {
+    const project = await h.createSfiProject(name, 'FA');
+    if (prepare) await prepare(project);
+    h.setToken('synthetic-token');
+    if (fetch) h.setFetchHandler(fetch);
+    else h.setDownloadBytes();
+    h.setScanResult(scanResult);
+    const { lines } = await h.captureFirstImportLogs(() => h.callIpc('figma:scan-project', project.id));
+    return { project, reason: summaryReason(lines), after: await h.projectById(project.id) };
+  };
+
+  const empty = await runCase('RC02 Empty', h.sfiScanResult('FA', []));
+  assert.equal(empty.reason, 'empty-document');
+  assert.equal(Number.isSafeInteger(empty.after.figmaAssetBaselineEstablishedAt), true, 'a new empty success establishes');
+  assert.equal(h.figmaRows(empty.after).length, 0);
+
+  const noTargets = await runCase('RC02 No Targets', { files: [], assets: [], errors: [], warnings: [], scopeEntries: [] });
+  assert.equal(noTargets.reason, 'no-targets');
+  assert.equal(noTargets.after.figmaAssetBaselineEstablishedAt, undefined);
+  assert.equal(noTargets.after.figmaAssetBaselinePendingAt, undefined, 'nothing written');
+
+  const limited = await runCase('RC02 Rate Limited', { ...h.sfiScanResult('FA', []), rateLimited: true, retryAfterMs: 60000 });
+  assert.equal(limited.reason, 'rate-limited');
+  assert.equal(limited.after.figmaAssetBaselineEstablishedAt, undefined);
+
+  const failed = await runCase('RC02 Failed', h.sfiScanResult('FA', [], { fileFetchStatus: 'failed', fileFetchFailureReason: 'request-failed', assetFetchStatus: null }));
+  assert.equal(failed.reason, 'read-failed');
+  assert.equal(failed.after.figmaAssetBaselineEstablishedAt, undefined);
+  assert.equal(failed.after.figmaAssetBaselinePendingAt, undefined, 'a zero-success failure writes nothing');
+
+  const nothing = await runCase('RC02 Nothing', h.sfiScanResult('FA', [h.sfiAsset('FA', 0)]), {
+    fetch: async () => ({ ok: false, status: 500, json: async () => ({}) }),
+  });
+  assert.equal(nothing.reason, 'nothing-imported');
+  assert.equal(h.figmaRows(nothing.after).length, 0);
+  assert.equal(nothing.after.figmaAssetBaselinePendingAt, undefined, 'all downloads failed: no write');
+
+  const reasons = new Set([empty.reason, noTargets.reason, limited.reason, failed.reason, nothing.reason]);
+  assert.equal(reasons.size, 5, 'five distinct outcomes');
+});
+
+test(`RC-03 (${BACKEND}) a render batch admits only the ids it requested`, async () => {
+  const { FigmaParser } = require('../parsers/figma');
+  const fileKey = 'RCRENDER';
+  const document = {
+    id: '0:0', type: 'DOCUMENT', name: 'Synthetic',
+    children: [{ id: '1:1', type: 'CANVAS', name: 'Page', children: [
+      { id: '2:1', type: 'RECTANGLE', name: 'Requested X', exportSettings: [{ format: 'PNG' }] },
+    ] }],
+  };
+  const respond = (status, payload) => ({
+    ok: status >= 200 && status < 300, status,
+    headers: { get: () => null },
+    buffer: async () => Buffer.from(JSON.stringify(payload)),
+    json: async () => payload,
+  });
+  const scanWith = async (images) => {
+    h.setFetchHandler(async (rawUrl) => {
+      const url = new URL(String(rawUrl));
+      const endpoint = `${url.pathname}${url.search}`;
+      if (endpoint === `/v1/files/${fileKey}/meta`) return respond(200, { file: { name: 'Synthetic', version: '1', last_touched_at: new Date().toISOString() } });
+      if (endpoint === `/v1/files/${fileKey}`) return respond(200, { document });
+      if (endpoint === `/v1/files/${fileKey}/images`) return respond(200, { meta: { images: {} } });
+      if (endpoint.startsWith(`/v1/images/${fileKey}?`)) return respond(200, { images });
+      return respond(404, {});
+    });
+    const parser = new (class extends FigmaParser { async getStoredToken() { return 'synthetic-token'; } })();
+    return parser.autoTrackScan({ fileKeys: [fileKey], scopeEntries: [{ key: fileKey, primaryKey: fileKey, scopeMode: 'entire-file' }], token: 'synthetic-token' });
+  };
+  // Request X, Figma answers Y only: Y is never admitted.
+  const swapped = await scanWith({ '9:9': 'https://cdn.figma.example/unrequested-y.png' });
+  assert.equal(swapped.assets.some(asset => asset.nodeId === '9:9'), false, 'an unrequested id is never admitted');
+  assert.equal(swapped.assets.length, 0);
+  assert.equal((swapped.scopeEntries || []).find(entry => entry.fileKey === fileKey)?.assetFetchStatus, 'failed');
+  // Request X, Figma answers X and Y: only X is admitted, and the file is incomplete.
+  const extra = await scanWith({ '2:1': 'https://cdn.figma.example/requested-x.png', '9:9': 'https://cdn.figma.example/unrequested-y.png' });
+  assert.deepEqual(extra.assets.map(asset => asset.nodeId), ['2:1']);
+  const entry = (extra.scopeEntries || []).find(item => item.fileKey === fileKey);
+  assert.equal(entry?.assetFetchStatus, 'failed');
+  assert.equal(entry?.assetFetchFailureReason, 'render-set-mismatch');
+});

@@ -366,8 +366,11 @@ let figmaScanInvocationCount = 0;
 let figmaScanDelayMs = 0;
 let useRealFigmaAutoTrackScan = false;
 let useRealFigmaLinkValidation = false;
+let tokenLookupOverride = null;
+let tokenLookupCalls = 0;
 class TestFigmaParser extends RealFigmaParser {
   async getStoredToken() {
+    if (typeof tokenLookupOverride === 'function') return tokenLookupOverride(++tokenLookupCalls);
     return storedFigmaToken;
   }
 
@@ -471,6 +474,7 @@ Module.prototype._compile = function compileWithSfiAccessors(content, filename) 
       ' recoverEffects: () => recoverFigmaFirstImportEffectsAtStartup(),' +
       ' mutate: (id, fn) => mutateProject(id, fn),' +
       ' readProject: (id) => getProjectByIdFast(id),' +
+      ' readComplete: (input) => isFigmaFirstImportReadComplete(input),' +
       ' counters: () => JSON.parse(JSON.stringify(figmaFirstImportCounters)),' +
       ' chunkMaxRows: FIGMA_STAGE_CHUNK_MAX_ROWS,' +
       ' backend: () => (typeof store?.getProjectById === "function" && typeof store?.upsertProject === "function") ? "sqlite" : "fallback",' +
@@ -600,6 +604,9 @@ function readStoredProjectIndependently(projectId) {
 
 async function resetSfiState() {
   storedFigmaToken = null;
+  tokenLookupOverride = null;
+  tokenLookupCalls = 0;
+  nextFigmaLinkValidation = null;
   nextFigmaScanResult = null;
   nextFigmaScanError = null;
   rendererMessages.length = 0;
@@ -683,6 +690,9 @@ module.exports = {
   sfi: () => globalThis.__crateSfiTest,
   setToken(value) { storedFigmaToken = value; },
   setScanResult(value) { nextFigmaScanResult = value; },
+  setTokenLookup(fn) { tokenLookupOverride = fn; tokenLookupCalls = 0; },
+  setLinkValidation(value) { nextFigmaLinkValidation = value; },
+  getStoredToken: () => storedFigmaToken,
   setScanDelayMs(value) { figmaScanDelayMs = value; },
   setFetchHandler(value) { fetchHandler = value; },
   setNotifications({ supported = true, windowVisible = false } = {}) {

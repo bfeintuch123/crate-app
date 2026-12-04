@@ -2904,8 +2904,16 @@ class FigmaParser extends BaseParser {
         );
 
         const resolvedBatchNodeIds = new Set();
+        // PR #385 (D-6): only an id this batch requested is admitted or
+        // stamped with the requested page; any other id fails the batch.
+        const requestedBatchNodeIds = new Set(batch);
+        let unexpectedBatchNodeId = false;
         if (imagesData.images) {
           for (const [nodeId, url] of Object.entries(imagesData.images)) {
+            if (!requestedBatchNodeIds.has(nodeId)) {
+              unexpectedBatchNodeId = true;
+              continue;
+            }
             if (url) {
               resolvedBatchNodeIds.add(nodeId);
               assets.push({
@@ -2923,10 +2931,13 @@ class FigmaParser extends BaseParser {
             }
           }
         }
-        if (resolvedBatchNodeIds.size < batch.length) {
+        if (resolvedBatchNodeIds.size < requestedBatchNodeIds.size) {
           assetFetchFailed = true;
           assetFetchFailureReason = assetFetchFailureReason || 'incomplete';
           errors.push('Rendered asset recovery did not return every tracked Figma asset.');
+        } else if (unexpectedBatchNodeId) {
+          assetFetchFailed = true;
+          assetFetchFailureReason = assetFetchFailureReason || 'render-set-mismatch';
         }
       } catch (err) {
         assetFetchFailed = true;
