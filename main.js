@@ -16201,16 +16201,33 @@ function getFigmaUnlinkedUnfinishedImportNotice(project) {
   return count === 1 ? FIGMA_UNFINISHED_UNLINKED_NOTICE_ONE : FIGMA_UNFINISHED_UNLINKED_NOTICE_MANY.replace('{count}', String(count));
 }
 
-// The file keys of an unfinished import that a finish of the linked files
-// removes; an unlinked file's key stays.
-function removeLinkedFigmaUnfinishedImportKeys(project) {
+// The file keys of an unfinished import that a finish removes.  PR #385
+// (P4): a key retires only when that exact file key is the actual resolved
+// file of a complete read (readFileKeys, from
+// getFigmaCompletelyReadFileKeys) and is linked now.  Being a candidate of a
+// locator, a team link, or a fallback is not enough; with no read set
+// nothing retires.  An unlinked file's key stays.
+function removeLinkedFigmaUnfinishedImportKeys(project, readFileKeys = null) {
   const keys = getFigmaUnfinishedImportFileKeys(project);
   if (keys.length === 0) return false;
-  const kept = keys.filter(key => !isFigmaFileKeyLinked(project, key));
+  const read = readFileKeys instanceof Set ? readFileKeys : new Set();
+  const kept = keys.filter(key => !(read.has(key) && isFigmaFileKeyLinked(project, key)));
   if (kept.length === keys.length) return false;
   if (kept.length > 0) project.figmaUnfinishedImportFileKeys = kept;
   else delete project.figmaUnfinishedImportFileKeys;
   return true;
+}
+
+// The file keys a read actually resolved and read completely (P4): the
+// only keys whose unfinished import that read can finish.
+function getFigmaCompletelyReadFileKeys(scopeEntries) {
+  const keys = new Set();
+  for (const entry of Array.isArray(scopeEntries) ? scopeEntries : []) {
+    if (entry && typeof isFigmaFirstImportTargetRead === 'function' && isFigmaFirstImportTargetRead(entry, null)) {
+      keys.add(entry.fileKey.trim());
+    }
+  }
+  return keys;
 }
 
 // Follow-up round (Astra r5 High 3): whether a poll's read completed for its
@@ -16227,7 +16244,7 @@ function figmaOutcomeReadEveryFile(outcome) {
 
 // Clears the first-import record (above) at a tail.  One project read; a
 // write only when the record is set.
-function clearFigmaFirstImportRecord(projectId, isCurrent = () => true) {
+function clearFigmaFirstImportRecord(projectId, isCurrent = () => true, readFileKeys = null) {
   const project = getProjectByIdFast(projectId);
   if (!project || (project.figmaFirstImportPendingAt === undefined && getFigmaUnfinishedImportFileKeys(project).length === 0)) return false;
   const result = mutateProject(projectId, (current) => {
@@ -16238,8 +16255,9 @@ function clearFigmaFirstImportRecord(projectId, isCurrent = () => true) {
       changed = true;
     }
     // Follow-up round (route A): only the linked files' imports finished
-    // here; an unlinked file's rows stay unfinished.
-    if (removeLinkedFigmaUnfinishedImportKeys(current)) changed = true;
+    // here; an unlinked file's rows stay unfinished.  PR #385 (P4): only the
+    // files this read resolved and read completely.
+    if (removeLinkedFigmaUnfinishedImportKeys(current, readFileKeys)) changed = true;
     return { changed };
   }, { persistIfChanged: true, trustResultChanged: true });
   return !!(result && result.changed);
@@ -16275,7 +16293,7 @@ function beginFigmaAssetBaselineScan(projectId, scanStartedAt = Date.now()) {
   }, { persistIfChanged: true, trustResultChanged: true });
 }
 
-function completeFigmaAssetBaselineScan(projectId, scanStartedAt = Date.now(), isCurrent = () => true, expectedPendingAt = null) {
+function completeFigmaAssetBaselineScan(projectId, scanStartedAt = Date.now(), isCurrent = () => true, expectedPendingAt = null, readFileKeys = null) {
   if (!isCurrent()) return null;
   const result = mutateProject(projectId, (project) => {
     if (!isCurrent()) return null;
@@ -16295,8 +16313,9 @@ function completeFigmaAssetBaselineScan(projectId, scanStartedAt = Date.now(), i
     // Structural round: the first import's rows are no longer provisional;
     // the Existing Assets choice is asked for (or applied) just below.
     delete project.figmaFirstImportPendingAt;
-    // Follow-up round (route A): for the linked files only.
-    removeLinkedFigmaUnfinishedImportKeys(project);
+    // Follow-up round (route A): for the linked files only.  PR #385 (P4):
+    // and only the files this read resolved and read completely.
+    removeLinkedFigmaUnfinishedImportKeys(project, readFileKeys);
     return { changed: true, status: 'established' };
   }, { persistIfChanged: true, trustResultChanged: true });
   if (result && isCurrent()) reconcileFigmaExistingAssetsDecision(projectId, isCurrent);
@@ -17632,7 +17651,8 @@ function commitFigmaImportJob(projectId, outcome, isCurrent) {
     // Structural round: the completion also ends the first import's
     // provisional record, in its own write.
     runAfterFigmaInitialSnapshot(projectId, outcome.activationToken, () => (
-      completeFigmaAssetBaselineScan(projectId, scanStartedAt, isCurrent, resolveFigmaBaselinePendingAt(projectId, outcome))
+      completeFigmaAssetBaselineScan(projectId, scanStartedAt, isCurrent, resolveFigmaBaselinePendingAt(projectId, outcome),
+        getFigmaCompletelyReadFileKeys(scanResult.scopeEntries))
     ));
   } else if ((Number.isSafeInteger(outcome.baselinePendingAt) || outcome.baselineBeginDeferred === true ||
       outcome.hadUnfinishedFigmaImport === true) &&
@@ -17643,7 +17663,7 @@ function commitFigmaImportJob(projectId, outcome, isCurrent) {
     // (Astra r5 High 3): only a tail that read its files.  A rate-limited or
     // rejected read, or one answered from stored state, never releases an
     // earlier interrupted import.
-    clearFigmaFirstImportRecord(projectId, isCurrent);
+    clearFigmaFirstImportRecord(projectId, isCurrent, getFigmaCompletelyReadFileKeys(scanResult.scopeEntries));
   }
   const addedCount = outcome.addedCount || 0;
   // PR-3.11: rows already in the project that this scan found again move
@@ -19147,10 +19167,10 @@ function establishFigmaBaselineInPlace(project, scanStartedAt, run = null) {
   removeFigmaUnfinishedImportKeysReadBy(project, run);
 }
 
-// The legacy (c5d9eab) unfinished-import keys that this release finishes.
+// The legacy (c5d9eab) unfinished-import keys that this release finishes:
+// only files this run resolved and read completely (P4).
 function removeFigmaUnfinishedImportKeysReadBy(project, run) {
-  void run;
-  return removeLinkedFigmaUnfinishedImportKeys(project);
+  return removeLinkedFigmaUnfinishedImportKeys(project, getFigmaCompletelyReadFileKeys(run ? run.scopeEntries : []));
 }
 
 // --- After commit ---
@@ -29153,7 +29173,8 @@ end if`;
               projectId,
               figmaBaselineScanStartedAt,
               () => operationCurrent() && isFigmaScopeCurrent(),
-              baselineScan.pendingAt
+              baselineScan.pendingAt,
+              getFigmaCompletelyReadFileKeys(figmaScanResult.scopeEntries)
             );
           }
         } else if (!isRateLimited && canEstablishFigmaBaseline) {
@@ -29161,7 +29182,8 @@ end if`;
             projectId,
             figmaBaselineScanStartedAt,
             () => operationCurrent() && isFigmaScopeCurrent(),
-            baselineScan.pendingAt
+            baselineScan.pendingAt,
+            getFigmaCompletelyReadFileKeys(figmaScanResult.scopeEntries)
           );
         }
         if (!operationCurrent()) return null;
@@ -29175,7 +29197,8 @@ end if`;
           // file finished, so a first import's rows (a poll's, whose tail
           // this scan may hold) are no longer provisional.  A complete
           // snapshot established the baseline above, with the choice.
-          clearFigmaFirstImportRecord(projectId, () => operationCurrent() && isFigmaScopeCurrent());
+          clearFigmaFirstImportRecord(projectId, () => operationCurrent() && isFigmaScopeCurrent(),
+            getFigmaCompletelyReadFileKeys(figmaScanResult.scopeEntries));
           const clearedRateLimit = clearFigmaRateLimitState(projectId);
           if (clearedRateLimit) sendToRenderer('project:updated', { projectId });
         } else if (figmaStillReadingBytes !== null) {

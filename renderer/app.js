@@ -6250,7 +6250,12 @@ function renderPackageReview(project, review, message = '', suppliedLease = null
   }
   const reviewMessage = $('#modal-package-review-message');
   if (reviewMessage) {
-    const visibleMessage = message || review.message || '';
+    // PR #385 (P4): a notice main requires on the review (review.message) is
+    // shown with any transient message (a layout or picture confirmation, a
+    // recovery line), never replaced by it.
+    const visibleMessage = [message, review.message]
+      .filter((value, index, all) => typeof value === 'string' && value && all.indexOf(value) === index)
+      .join(' ');
     reviewMessage.textContent = visibleMessage;
     reviewMessage.classList.remove('hidden');
     reviewMessage.classList.toggle('is-empty', !visibleMessage);

@@ -1924,17 +1924,20 @@ test('fix 6 (route A): unfinished rows of an unlinked file are left out with a n
   const other = project(['B']);
   assert.equal(api.isFigmaUnlinkedUnfinishedImportRow(other, other.files[0]), true);
   assert.equal(api.hasProvisionalFigmaImportRows({ ...other, figmaAssetBaselineEstablishedAt: 9 }), false);
+  // PR #385 (P4): a finish names the files its read resolved and read
+  // completely; only those (and linked) retire.
   const both = project(['B'], { figmaUnfinishedImportFileKeys: ['A', 'B'] });
-  assert.equal(api.removeLinkedFigmaUnfinishedImportKeys(both), true);
+  assert.equal(api.removeLinkedFigmaUnfinishedImportKeys(both, new Set(['A', 'B'])), true);
   assert.deepEqual(plain(both.figmaUnfinishedImportFileKeys), ['A'], 'only the linked file finished');
-  assert.equal(api.removeLinkedFigmaUnfinishedImportKeys(other), false, 'B was never unfinished; A stays');
+  assert.equal(api.removeLinkedFigmaUnfinishedImportKeys(other, new Set(['B'])), false, 'B was never unfinished; A stays');
   assert.deepEqual(plain(other.figmaUnfinishedImportFileKeys), ['A']);
   // The same file relinked: not left out any more, and held (still reading)
   // until its read finishes, even after another file set the baseline.
   const relinked = project(['A'], { figmaAssetBaselineEstablishedAt: 9 });
   assert.equal(api.isFigmaUnlinkedUnfinishedImportRow(relinked, relinked.files[0]), false);
   assert.equal(api.hasProvisionalFigmaImportRows(relinked), true);
-  assert.equal(api.removeLinkedFigmaUnfinishedImportKeys(relinked), true);
+  assert.equal(api.removeLinkedFigmaUnfinishedImportKeys(relinked), false, 'without a read of it, nothing finishes');
+  assert.equal(api.removeLinkedFigmaUnfinishedImportKeys(relinked, new Set(['A'])), true);
   assert.equal('figmaUnfinishedImportFileKeys' in relinked, false, 'its finish ends it');
   assert.equal(api.hasProvisionalFigmaImportRows(relinked), false);
   // A team link counts as linked.
@@ -1946,8 +1949,8 @@ test('fix 6 (route A): unfinished rows of an unlinked file are left out with a n
   assert.match(extractTopLevelFunction('issuePackageReviewSnapshot'), /\.\.\.\(unfinishedNotice \? \{ message: unfinishedNotice \} : \{\}\),/);
   assert.match(extractTopLevelFunction('createUnavailablePackageReview'), /getFigmaUnlinkedUnfinishedImportNotice\(manifest\.project\)\]\.filter\(Boolean\)\.join\(' '\)/);
   assert.match(MAIN, /const unfinishedNotice = getFigmaUnlinkedUnfinishedImportNotice\(manifest\.project\);\s*if \(unfinishedNotice\) errors\.push\(unfinishedNotice\);/);
-  assert.match(extractTopLevelFunction('completeFigmaAssetBaselineScan'), /delete project\.figmaFirstImportPendingAt;[\s\S]*?removeLinkedFigmaUnfinishedImportKeys\(project\);/);
-  assert.match(extractTopLevelFunction('clearFigmaFirstImportRecord'), /removeLinkedFigmaUnfinishedImportKeys\(current\)/);
+  assert.match(extractTopLevelFunction('completeFigmaAssetBaselineScan'), /delete project\.figmaFirstImportPendingAt;[\s\S]*?removeLinkedFigmaUnfinishedImportKeys\(project, readFileKeys\);/);
+  assert.match(extractTopLevelFunction('clearFigmaFirstImportRecord'), /removeLinkedFigmaUnfinishedImportKeys\(current, readFileKeys\)/);
   assert.match(extractTopLevelFunction('commitFigmaImportJob'), /outcome\.hadUnfinishedFigmaImport === true\) &&\s*figmaOutcomeReadEveryFile\(outcome\)\) \{/);
   const chunk = extractTopLevelFunction('insertDownloadedFigmaAssetChunk');
   const rowLoop = chunk.slice(chunk.indexOf('for (const item of items)'), chunk.indexOf('rowsMs = Date.now() - rowsStartedAt;'));

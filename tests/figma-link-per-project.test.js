@@ -7465,33 +7465,49 @@ test('PR-4 structural round (Astra r4 Medium): a versionless delayed poll preser
 // Regressions from Astra's round-5 probes (pr4/review/r5/astra/).  The
 // unlink probe (High 2) waits on Bryant's decision and is not here.
 
-async function interruptEntireFileFirstImport(recover, assertion) {
+// PR #385 (run 348): a staged first import publishes whole or not at all, so
+// it never leaves an interrupted import behind.  These regressions now seed
+// the state a c5d9eab-family build left (route A's legacy record): the rows
+// of an incomplete import, plus figmaFirstImportPendingAt and
+// figmaUnfinishedImportFileKeys written into the store.  Their assertions
+// are unchanged.
+async function seedInterruptedLegacyFirstImport(scopeMode, name, kept = 12) {
   storedFigmaToken = null;
-  const project = await callIpc('projects:create', 'Synthetic interrupted Entire File', 'branding', 'entire-file',
-    'https://www.figma.com/file/FIG22/Synthetic?page-id=1%3A1');
+  const url = 'https://www.figma.com/file/FIG22/Synthetic?page-id=1%3A1';
+  const project = await callIpc('projects:create', name, 'branding', scopeMode, url);
   await new Promise(resolve => originalSetTimeout(resolve, 20));
   storedFigmaToken = 'test-token';
   nextFigmaScanResult = existingDecisionSnapshot(26);
-  nextFigmaScanResult.scopeEntries = [{
-    ...LANE_SCOPE_ENTRY, scopeMode: 'entire-file', lockStatus: 'entire-file', lockedPageId: null,
-  }];
-  let release;
-  const last = new Promise(resolve => { release = resolve; });
+  if (scopeMode === 'entire-file') {
+    nextFigmaScanResult.scopeEntries = [{ ...LANE_SCOPE_ENTRY, scopeMode: 'entire-file', lockStatus: 'entire-file', lockedPageId: null }];
+  }
   setDistinctDecisionFigmaDownloadResponse();
   const serve = fetchHandler;
   fetchHandler = async (...args) => {
-    if (new URL(args[0]).pathname.endsWith('/initial-25.png')) await last;
+    const match = /\/initial-(\d+)\.png$/.exec(new URL(args[0]).pathname);
+    if (match && Number(match[1]) >= kept) return { ok: false, status: 500, buffer: async () => Buffer.alloc(0), json: async () => ({}) };
     return serve(...args);
   };
-  const scan = callIpc('figma:scan-project', project.id);
+  try {
+    assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+  } finally {
+    fetchHandler = serve;
+  }
+  const stored = fakeStoreInstance.data.projects.find(item => item.id === project.id);
+  stored.figmaFirstImportPendingAt = Date.now();
+  stored.figmaUnfinishedImportFileKeys = ['FIG22'];
+  await callIpc('projects:pause', project.id);
+  const partial = await projectById(project.id);
+  assert.equal(figmaAutoCount(partial), kept, 'the interrupted import\'s rows');
+  assert.equal(Number.isSafeInteger(partial.figmaAssetBaselineEstablishedAt), false);
+  return { project, partial, url };
+}
+
+async function interruptEntireFileFirstImport(recover, assertion) {
+  const { project, partial } = await seedInterruptedLegacyFirstImport('entire-file', 'Synthetic interrupted Entire File');
+  assert.ok(Number.isSafeInteger(partial.figmaFirstImportPendingAt));
   let review;
   try {
-    const partial = await waitForProjectWithin(project.id,
-      p => figmaAutoCount(p) > 0 && figmaAutoCount(p) < 26, 'the first batch landed', 5000);
-    assert.ok(Number.isSafeInteger(partial.figmaFirstImportPendingAt));
-    await callIpc('projects:pause', project.id);
-    release();
-    await scan;
     await recover(project.id);
     const after = await projectById(project.id);
     assert.equal(after.figmaScopeMode, 'entire-file');
@@ -7502,8 +7518,6 @@ async function interruptEntireFileFirstImport(recover, assertion) {
     assert.equal(typeof review?.token === 'string' && (review.files || []).some(f => partialNames.has(f.name)),
       false, assertion);
   } finally {
-    release();
-    await scan;
     if (review?.token) await callIpcRaw('projects:package-review-closed', project.id, review.token);
   }
 }
@@ -7598,31 +7612,7 @@ const unfinishedUnlinkedNotice = count => (count === 1
   : `${count} Figma assets didn’t finish importing and won’t be packaged. They’re still in your project. Reconnect the same Figma file to finish.`);
 
 async function interruptFirstImportThenUnlink(scopeMode, name) {
-  storedFigmaToken = null;
-  const url = 'https://www.figma.com/file/FIG22/Synthetic?page-id=1%3A1';
-  const project = await callIpc('projects:create', name, 'branding', scopeMode, url);
-  await new Promise(resolve => originalSetTimeout(resolve, 20));
-  storedFigmaToken = 'test-token';
-  nextFigmaScanResult = existingDecisionSnapshot(26);
-  if (scopeMode === 'entire-file') {
-    nextFigmaScanResult.scopeEntries = [{ ...LANE_SCOPE_ENTRY, scopeMode: 'entire-file', lockStatus: 'entire-file', lockedPageId: null }];
-  }
-  let release;
-  const last = new Promise(resolve => { release = resolve; });
-  setDistinctDecisionFigmaDownloadResponse();
-  const serve = fetchHandler;
-  fetchHandler = async (...args) => {
-    if (new URL(args[0]).pathname.endsWith('/initial-25.png')) await last;
-    return serve(...args);
-  };
-  const scan = callIpc('figma:scan-project', project.id);
-  try {
-    await waitForProjectWithin(project.id, p => figmaAutoCount(p) > 0 && figmaAutoCount(p) < 26, 'the first batch landed', 5000);
-    await callIpc('projects:pause', project.id);
-  } finally {
-    release();
-    await scan;
-  }
+  const { project, url } = await seedInterruptedLegacyFirstImport(scopeMode, name);
   const unlink = await callIpc('projects:set-figma-link', project.id, { action: 'remove' });
   assert.equal(unlink.success, true);
   const unlinked = await projectById(project.id);

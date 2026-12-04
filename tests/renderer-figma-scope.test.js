@@ -9880,3 +9880,53 @@ test('PR-5 fix: the progress line clears on scan end and account change, and a m
   renderer.clearFigmaScanProgressRow('p1');
   assert.equal(line.textContent, '');
 });
+
+// PR #385 (run 348, P4): the approved route-A notice main puts on a review
+// (review.message) is drawn independently of a transient confirmation such
+// as the layout change line, on a review that can package.
+test('UN-04 a refreshed review keeps its required notice beside a layout confirmation, with Package enabled', async () => {
+  const { document, elements } = createInteractiveRendererDom();
+  const notice = '3 Figma assets didn’t finish importing and won’t be packaged. They’re still in your project. Reconnect the same Figma file to finish.';
+  const layoutLine = 'Package organization changed. Review the updated destinations before packaging.';
+  const project = {
+    id: 'un04-project',
+    name: 'UN04 Project',
+    type: 'branding',
+    status: 'watching',
+    files: [{ name: 'UN04_Local.png', ext: '.png' }],
+  };
+  const review = {
+    token: '00000000-0000-4000-8000-000000000404',
+    projectId: project.id,
+    files: project.files,
+    totalFiles: 1,
+    materializable: true,
+    message: notice,
+    folderName: 'UN04 Project_2026-12-03',
+  };
+  const crateBridge = {
+    preScanSession: async () => ({ success: true }),
+    preparePackageReview: async () => review,
+    getProjects: async () => [project],
+    packageProject: async () => ({ error: 'package_failed' }),
+  };
+  const renderer = loadRendererHelpers(document, { crate: crateBridge });
+  renderer.testProject = project;
+  vm.runInContext(`
+    state.projects = [testProject];
+    state.selectedProjectId = testProject.id;
+    state.settings = { namingTemplate: '{Project}_{Date}' };
+    state.packageOutputPath = '/private/tmp/crate-synthetic-output';
+  `, renderer);
+  renderer.setupEventListeners();
+
+  // Initial display.
+  assert.equal(await renderer.showPackageModal({ runPreScan: false }), true);
+  assert.equal(elements['modal-package-review-message'].textContent, notice);
+  // Refreshed display after a layout change: both lines, Package enabled.
+  assert.equal(await renderer.showPackageModal({ successMessage: layoutLine, runPreScan: false }), true);
+  const shown = elements['modal-package-review-message'].textContent;
+  assert.ok(shown.includes(notice), 'the required notice is still shown');
+  assert.ok(shown.includes(layoutLine), 'the confirmation is shown too');
+  assert.equal(elements['btn-confirm-package'].disabled, false, 'Package stays enabled');
+});

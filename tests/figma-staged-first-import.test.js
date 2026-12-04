@@ -761,3 +761,88 @@ test(`RC-03 (${BACKEND}) a render batch admits only the ids it requested`, async
   assert.equal(entry?.assetFetchStatus, 'failed');
   assert.equal(entry?.assetFetchFailureReason, 'render-set-mismatch');
 });
+
+// ---------- P4: the approved unlink notice (route A) stays reliable ----------
+function legacyProject(trackedFiles, extra = {}) {
+  return {
+    id: 'legacy-synthetic',
+    figmaTrackedFiles: trackedFiles,
+    figmaSession: { teamIds: [] },
+    figmaFirstImportPendingAt: 5,
+    figmaUnfinishedImportFileKeys: ['FA'],
+    files: [{ source: 'figma-auto', assetOrigin: 'existing', figmaFileKey: 'FA', path: '/synthetic/fa-0.png' }],
+    pendingFiles: [],
+    ...extra,
+  };
+}
+
+function readEntry(fileKey, overrides = {}) {
+  return h.sfiScopeEntry(fileKey, { scopeMode: 'entire-file', lockStatus: 'entire-file', lockedPageId: null, ...overrides });
+}
+
+test(`UN-01 (${BACKEND}) a locator B with fallback A that completes by reading B never retires A's unfinished import`, () => {
+  const project = legacyProject([{ key: 'FB', candidateKeys: ['FA'], scopeMode: 'entire-file' }]);
+  assert.equal(h.sfi().retireUnfinished(project, [readEntry('FB', { primaryKey: 'FB' })]), false);
+  assert.deepEqual(JSON.parse(JSON.stringify(project.figmaUnfinishedImportFileKeys)), ['FA'], 'A was not the resolved file of the read');
+  // Control: the read that resolved A itself retires it.
+  assert.equal(h.sfi().retireUnfinished(project, [readEntry('FA', { primaryKey: 'FB' })]), true);
+  assert.equal(project.figmaUnfinishedImportFileKeys, undefined);
+});
+
+test(`UN-02 (${BACKEND}) a team listing that omits A never retires A's unfinished import`, () => {
+  const project = legacyProject([], { figmaSession: { teamIds: ['T1'] } });
+  assert.equal(h.sfi().retireUnfinished(project, [readEntry('FC', { primaryKey: 'FC' })]), false);
+  assert.deepEqual(JSON.parse(JSON.stringify(project.figmaUnfinishedImportFileKeys)), ['FA'], 'a team link alone does not finish A');
+});
+
+test(`UN-03 (${BACKEND}) only the exact file read completely finishes: failed, zero-asset and different-file tails, and the first-import release`, async () => {
+  // A failed document read of A keeps A.
+  const failedTail = legacyProject([{ key: 'FA', scopeMode: 'entire-file' }]);
+  assert.equal(h.sfi().retireUnfinished(failedTail, [readEntry('FA', { fileFetchStatus: 'failed', assetFetchStatus: null })]), false);
+  assert.deepEqual(JSON.parse(JSON.stringify(failedTail.figmaUnfinishedImportFileKeys)), ['FA']);
+  // A complete read of A that found zero assets finishes A.
+  const zeroAssets = legacyProject([{ key: 'FA', scopeMode: 'entire-file' }]);
+  assert.equal(h.sfi().retireUnfinished(zeroAssets, [readEntry('FA')]), true);
+  // An unlinked key survives a different file's success; the linked one finishes.
+  const mixed = legacyProject([{ key: 'FC', scopeMode: 'entire-file' }], { figmaUnfinishedImportFileKeys: ['FA', 'FC'] });
+  assert.equal(h.sfi().retireUnfinished(mixed, [readEntry('FC')]), true);
+  assert.deepEqual(JSON.parse(JSON.stringify(mixed.figmaUnfinishedImportFileKeys)), ['FA']);
+  // A stored answer (not a current read) finishes nothing.
+  const stored = legacyProject([{ key: 'FA', scopeMode: 'entire-file' }]);
+  assert.equal(h.sfi().retireUnfinished(stored, [readEntry('FA', { readDecision: 'unchanged' })]), false);
+  // The first-import release establishes from its own read: it finishes only
+  // the files that read resolved.
+  const released = legacyProject([{ key: 'FB', scopeMode: 'entire-file' }], { figmaUnfinishedImportFileKeys: ['FA', 'FB'] });
+  h.sfi().establishInPlace(released, [readEntry('FB')]);
+  assert.equal(released.figmaAssetBaselineEstablishedAt, 1000);
+  assert.equal(released.figmaFirstImportPendingAt, undefined);
+  assert.deepEqual(JSON.parse(JSON.stringify(released.figmaUnfinishedImportFileKeys)), ['FA'], 'never an unconditional retire');
+
+  // End to end: an established project relinked A -> B -> A keeps A's key
+  // until a read of A itself completes.
+  const project = await h.createSfiProject('UN03 Relink', 'FA');
+  h.setToken('synthetic-token');
+  h.setDownloadBytes();
+  h.setScanResult(h.sfiScanResult('FA', [h.sfiAsset('FA', 0)]));
+  assert.equal((await h.callIpc('figma:scan-project', project.id)).success, true);
+  h.sfi().mutate(project.id, (current) => {
+    current.figmaUnfinishedImportFileKeys = ['FA'];
+    return current;
+  });
+  h.setScanResult(h.sfiScanResult('FB', [h.sfiAsset('FB', 0)]));
+  assert.equal((await h.callIpc('projects:set-figma-link', project.id, {
+    action: 'replace', url: 'https://www.figma.com/file/FB/Synthetic-File?page-id=1%3A1', scopeMode: 'current-page',
+  })).success, true);
+  await h.callIpc('figma:scan-project', project.id);
+  assert.deepEqual((await h.projectById(project.id)).figmaUnfinishedImportFileKeys, ['FA'], 'reading B never finishes A');
+  h.setScanResult(h.sfiScanResult('FA', [h.sfiAsset('FA', 0), h.sfiAsset('FA', 1)]));
+  assert.equal((await h.callIpc('projects:set-figma-link', project.id, {
+    action: 'replace', url: 'https://www.figma.com/file/FA/Synthetic-File?page-id=1%3A1', scopeMode: 'current-page',
+  })).success, true);
+  await h.callIpc('figma:scan-project', project.id);
+  const relinked = await h.waitFor(async () => {
+    const current = await h.projectById(project.id);
+    return current.figmaUnfinishedImportFileKeys === undefined ? current : null;
+  }, 'a complete read of A itself finishes A', 5000);
+  assert.ok(relinked);
+});
