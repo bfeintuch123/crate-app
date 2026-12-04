@@ -630,6 +630,14 @@ Module.prototype._compile = function compileWithCleanupQueueAccessor(content, fi
     content += '\n;globalThis.__crateTestProjectCacheCleanupQueue = () => projectCacheCleanupQueue;\n';
     // PR #385: whether a project's first Figma import is running (read-only).
     content += '\n;globalThis.__crateTestFigmaFirstImportRunning = (id) => figmaFirstImportRuns.has(id);\n';
+    // PROBE-632 (not committed): the reviewed signature's parts, hashed.
+    content += '\n;globalThis.__probe632Parts = (id) => { const p = getProjects().find(x => x && x.id === id); if (!p) return null;' +
+      ' const h = v => require("crypto").createHash("sha256").update(JSON.stringify(v === undefined ? null : v)).digest("hex").slice(0, 12);' +
+      ' const scoped = getIllustratorScopedProjectView(p); const sc = getIllustratorActivationScope(id);' +
+      ' const keys = ["assetBaseline","workingSourceSelections","workingSourceVerification","psdExternalLinkProof","workingSourceRecovery","workingFileChoices","workingFileDirtyHolds","workingSourceLocators","excludedAssetKeys","fontHandoff","watchStartedAt","figmaSession","figmaAssetBaselinePendingAt","figmaAssetBaselineEstablishedAt","figmaFirstImportEffectsPendingAt"];' +
+      ' const out = { files: h(scoped && scoped.files), entries: h((scoped && scoped.files || []).map(f => getPackageReviewManifestEntry(f))),' +
+      ' scope: sc ? { revision: sc.revision, status: sc.status } : null, signature: getPackageSelectionInputSignature(p, true) };' +
+      ' for (const k of keys) out[k] = h(p[k]); return out; };\n';
     // PR-4 structural round (Astra r4 probe): a test may hold Package Review
     // preparation at its locator refresh.  Unset, the original is called
     // directly, with no extra turn.
@@ -2948,7 +2956,14 @@ test('Figma link candidate fallback can lock and stage assets without widening s
 
   const outputDir = fs.mkdtempSync(path.join(os.tmpdir(), 'crate-figma-fallback-package-'));
   try {
-    const packageResult = await callIpc('projects:package', project.id, outputDir);
+    const probeReview = await callIpcRaw('projects:prepare-package-review', project.id);
+    const probeBefore = globalThis.__probe632Parts(project.id);
+    const packageResult = probeReview && probeReview.token
+      ? await callIpcRaw('projects:package', project.id, outputDir, probeReview.token)
+      : probeReview;
+    const probeAfter = globalThis.__probe632Parts(project.id);
+    const probeChanged = Object.keys(probeBefore || {}).filter(key => JSON.stringify(probeBefore[key]) !== JSON.stringify((probeAfter || {})[key]));
+    console.log(`PROBE-632 result=${JSON.stringify(packageResult && packageResult.error)} changed=${JSON.stringify(probeChanged)} before=${JSON.stringify(probeBefore)} after=${JSON.stringify(probeAfter)}`);
     // The result is printed so an intermittent refusal names itself.
     assert.equal(packageResult && packageResult.success, true, `package result: ${JSON.stringify(packageResult && {
       error: packageResult.error, success: packageResult.success, copiedCount: packageResult.copiedCount })}`);
