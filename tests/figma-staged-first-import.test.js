@@ -980,3 +980,74 @@ test(`EA-05 (${BACKEND}) a standing choice applies only to the release's own row
         : 'Include adds nothing; the local row\'s Exclude stays');
   }
 });
+
+// ---------- Relay 1: one Package click (OC-) ----------
+// The renderer asks the package scan again while the click's import runs;
+// these tests drive the same IPC sequence one click makes.
+async function packageClickScan(projectId, { maxCalls = 50 } = {}) {
+  const answers = [];
+  for (let call = 0; call < maxCalls; call++) {
+    const answer = await h.callIpcRaw('projects:pre-package-scan', projectId);
+    answers.push(answer);
+    const outcome = answer && answer.figmaImport && answer.figmaImport.outcome;
+    if (outcome !== 'started' && outcome !== 'running') return { answer, answers };
+  }
+  assert.fail('the click\'s import never ended');
+}
+
+test(`OC-01 (${BACKEND}) one Package click imports a never-imported Figma file and continues to Package Review, downloading each asset once`, async () => {
+  const project = await h.createSfiProject('OC01 One Click', 'FA');
+  h.setToken('synthetic-token');
+  const downloads = [];
+  h.setFetchHandler(async (rawUrl) => {
+    downloads.push(String(rawUrl).split('?')[0]);
+    await h.sleep(5);
+    return { ok: true, status: 200, buffer: async () => Buffer.from(`synthetic ${String(rawUrl).split('?')[0]}`), json: async () => ({}) };
+  });
+  h.setScanResult(h.sfiScanResult('FA', [0, 1, 2].map(index => h.sfiAsset('FA', index))));
+  // The click's own import never blocks it: its scan call waits without the
+  // scan slot, then continues as the ordinary package scan.
+  const { answer, answers } = await packageClickScan(project.id);
+  assert.ok(answers.every(item => !item || item.error !== 'package_scan_incomplete'), 'the click never blocks itself');
+  assert.equal(answer && answer.error, undefined, 'the click continued as an ordinary package scan');
+  assert.equal(new Set(downloads).size, 3);
+  assert.equal(downloads.length, 3, 'each asset was downloaded once for the click');
+  const imported = await h.projectById(project.id);
+  assert.equal(h.figmaRows(imported).length, 3);
+  // The Existing Assets decision is the next step of the same click, then Review.
+  const decisionStep = await h.callIpcRaw('projects:prepare-package-review', project.id);
+  assert.equal(decisionStep.error, 'asset_baseline_decision_required');
+  const key = await workspaceKey(project.id);
+  assert.equal((await setDecision(project.id, 'include', key.key)).success, true);
+  const review = await h.callIpcRaw('projects:prepare-package-review', project.id);
+  try {
+    assert.equal(typeof review.token, 'string', 'Package Review opens');
+    assert.equal(review.files.length, 3, 'with every imported Figma asset: nothing left out');
+  } finally {
+    if (review.token) await h.callIpcRaw('projects:package-review-closed', project.id, review.token);
+  }
+});
+
+test(`OC-02 (${BACKEND}) a review is never prepared while the click's import runs, and a failed import packages nothing`, async () => {
+  const project = await h.createSfiProject('OC02 Failure', 'FA');
+  h.setToken('synthetic-token');
+  let releaseDownloads;
+  const gate = new Promise(resolve => { releaseDownloads = resolve; });
+  h.setFetchHandler(async () => {
+    await gate;
+    return { ok: false, status: 500, json: async () => ({}) };
+  });
+  h.setScanResult(h.sfiScanResult('FA', [h.sfiAsset('FA', 0)]));
+  const click = h.callIpcRaw('projects:pre-package-scan', project.id);
+  await h.waitFor(() => h.sfi().runs.get(project.id)?.phase === 'D', 'the import is downloading');
+  const during = await h.callIpcRaw('projects:prepare-package-review', project.id);
+  assert.equal(during.token, undefined, 'no review while the import runs');
+  assert.equal(during.error, 'figma_still_reading', 'the existing still-reading result');
+  assert.equal(Array.isArray(during.files), false, 'inventory-free');
+  releaseDownloads();
+  const first = await click;
+  const { answer } = (first && first.figmaImport) ? await packageClickScan(project.id) : { answer: first };
+  assert.match(String(answer && answer.error), /could not securely retrieve all Figma assets/i, 'the existing Figma retrieval failure');
+  const after = await h.callIpcRaw('projects:prepare-package-review', project.id);
+  assert.equal(after.token, undefined, 'no silent local-only review');
+});

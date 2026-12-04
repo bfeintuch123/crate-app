@@ -2339,6 +2339,9 @@ async function ensureProjectAssetWorkspace(project, { allowDisplayFallback = tru
 }
 
 let existingAssetsDecisionPaintedKey = null;
+// PR #385 (relay 1): a decision asked for by a Package click continues to
+// Package Review once it is made.
+let existingAssetsDecisionContinuesPackage = null;
 async function showExistingAssetsDecisionModal(project, packageRequestId = null) {
   const modal = $('#modal-existing-assets');
   if (!modal || !project) return;
@@ -2362,6 +2365,9 @@ async function showExistingAssetsDecisionModal(project, packageRequestId = null)
     // PR #385 (D-11): the batch painted here is the one a choice applies to.
     existingAssetsDecisionPaintedKey = state.assetWorkspace?.projectId === project.id
       ? state.assetWorkspace?.existingAssetsDecision?.key || null
+      : null;
+    existingAssetsDecisionContinuesPackage = packageRequestId !== null
+      ? { projectId: project.id, selectionEpoch }
       : null;
 
     if (modal.classList.contains('hidden')) {
@@ -2481,12 +2487,19 @@ async function submitExistingAssetsDecision(decision, { openReview = false } = {
     }
     state.projects = await getAccountCurrentProjects();
     if (!isCurrentDecision()) return false;
+    const continuePackage = existingAssetsDecisionContinuesPackage &&
+      existingAssetsDecisionContinuesPackage.projectId === projectId &&
+      existingAssetsDecisionContinuesPackage.selectionEpoch === modalSelectionEpoch;
+    existingAssetsDecisionContinuesPackage = null;
     hideExistingAssetsDecisionModal();
     if (state.selectedProjectId === projectId && isFilesTabActive()) {
       await renderFiles();
       if (openReview) openAssetReviewWorkspace();
     } else if (document.querySelector('#tab-projects')?.classList.contains('active')) {
       renderProjects();
+    }
+    if (continuePackage && state.selectedProjectId === projectId && projectSelectionEpoch === modalSelectionEpoch) {
+      await showPackageModal({ opener: $('#btn-package') });
     }
     return true;
   } catch (error) {
@@ -6463,6 +6476,13 @@ function getFigmaPackageRecoveryMessage(project) {
   }
 }
 
+// PR #385 (relay 1): a package scan answered by a first Figma import that is
+// still running.  Typed, inventory-free; never leads to prepare by itself.
+function isFigmaImportStillRunning(scanResult) {
+  const outcome = scanResult && scanResult.figmaImport && scanResult.figmaImport.outcome;
+  return outcome === 'started' || outcome === 'running';
+}
+
 // PR-3b-3: a package scan whose Figma read did not finish in its wait.  The
 // read goes on in the background, so trying again soon can succeed.
 const FIGMA_STILL_READING_ERROR_CODE = 'figma_still_reading';
@@ -6528,11 +6548,21 @@ async function showPackageModal({
   try {
     let preScanProofToken = null;
     if (runPreScan) {
-      const scanResult = await Promise.race([
+      let scanResult = await Promise.race([
         window.crate.preScanSession(projectId),
         new Promise(resolve => setTimeout(() => resolve(null), 12000))
       ]);
       if (!isCurrentRequest()) return false;
+      // PR #385 (relay 1): the click's Figma import is still running; the
+      // same click asks again until it ends (the button keeps "Preparing…",
+      // the project row shows the import's progress).
+      while (isFigmaImportStillRunning(scanResult)) {
+        scanResult = await Promise.race([
+          window.crate.preScanSession(projectId),
+          new Promise(resolve => setTimeout(() => resolve(null), 12000))
+        ]);
+        if (!isCurrentRequest()) return false;
+      }
       if (typeof scanResult?.proofHandoffToken === 'string' && scanResult.proofHandoffToken) {
         preScanProofToken = scanResult.proofHandoffToken;
       }
@@ -6741,11 +6771,18 @@ async function confirmPackage() {
     if (!isCurrentConfirmation()) return;
 
     if (!showPackageProgressModal()) return;
-    const scanResult = await Promise.race([
+    let scanResult = await Promise.race([
       window.crate.preScanSession(project.id),
       new Promise(resolve => setTimeout(() => resolve(null), 12000))
     ]);
     if (!isCurrentConfirmation()) return;
+    while (isFigmaImportStillRunning(scanResult)) {
+      scanResult = await Promise.race([
+        window.crate.preScanSession(project.id),
+        new Promise(resolve => setTimeout(() => resolve(null), 12000))
+      ]);
+      if (!isCurrentConfirmation()) return;
+    }
     const preScanProofToken = typeof scanResult?.proofHandoffToken === 'string' && scanResult.proofHandoffToken
       ? scanResult.proofHandoffToken
       : null;
@@ -6943,7 +6980,11 @@ function setupEventListeners() {
       await showExistingAssetsDecisionModal(project);
       return;
     }
-    if (!project || project.files.length === 0) {
+    // PR #385 (relay 1): a project whose first Figma import is owed or
+    // running packages through that import, even with no file yet.
+    const figmaImportState = project && project.figmaFirstImport ? project.figmaFirstImport.state : null;
+    const packagesThroughFigmaImport = figmaImportState === 'not-imported' || figmaImportState === 'importing';
+    if (!project || (project.files.length === 0 && !packagesThroughFigmaImport)) {
       showToast('No files captured. Add files to package.');
       return;
     }

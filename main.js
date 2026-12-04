@@ -19376,6 +19376,80 @@ async function waitForFigmaFirstImportPackageQuiet(run) {
   return isFigmaFirstImportRunCurrent(run) ? true : 'not-current';
 }
 
+// --- One Package click (relay 1) ---
+// How long one pre-scan call waits for the click's import before it answers
+// "running" (the renderer asks again at once, under its own 12 s limit).
+const FIGMA_PACKAGE_IMPORT_WAIT_SLICE_MS = 10 * 1000;
+
+function getFigmaFirstImportReadBytes(run) {
+  const owner = run && run.readOwner;
+  if (!owner || owner.closed || !owner.reads) return 0;
+  let bytes = 0;
+  for (const entry of owner.reads) bytes += Number.isSafeInteger(entry.bytesRead) ? entry.bytesRead : 0;
+  return bytes;
+}
+
+function figmaFirstImportPackageBlocked(projectId) {
+  figmaPackageTransferBlocks.set(projectId, FIGMA_PACKAGE_TRANSFER_ERROR);
+  const project = getProjectByIdFast(projectId);
+  const view = project ? getIllustratorScopedProjectView(project) : null;
+  return { files: view ? view.files : [], newCount: 0, error: FIGMA_PACKAGE_TRANSFER_ERROR };
+}
+
+// Returns null when the ordinary package scan should run now (no first
+// import owed, the project is paused (D-13 held) or incomplete (D-3 held),
+// or the click's own import has just been released complete: the scan's
+// Figma pass then reuses it after the version check, so the click reads the
+// document once).  Otherwise an inventory-free answer: still running, or the
+// existing failure result when the import could not finish.
+async function continuePackageThroughFigmaFirstImport(projectId) {
+  const project = getProjectByIdFast(projectId);
+  if (!project) return null;
+  const state = classifyFigmaImportState(project);
+  if (state !== 'not-imported' && state !== 'importing') return null;
+  if (getActiveWatchingActivationToken(projectId) === null) return null;
+  // Ordinary authorization before any status is disclosed.
+  const operation = captureProjectOperation(projectId);
+  if (!operation) return null;
+  try {
+    const { result, run } = await startOrJoinFigmaFirstImport(projectId, 'package');
+    if (result.outcome === 'not-owed') return null;
+    if (result.outcome === 'refused') {
+      if (result.reason === 'package-in-progress') {
+        return createPackageReviewErrorResult(projectId, 'package_scan_incomplete', {
+          failurePhase: 'pre-package-scan-in-flight',
+          phaseElapsedMs: 0,
+        }, false);
+      }
+      if (result.reason === 'rate-limited') {
+        updateFigmaSessionRateLimitWarning(projectId, getFigmaRateLimitRetryAt(projectId));
+        sendToRenderer('project:updated', { projectId });
+        return figmaFirstImportPackageBlocked(projectId);
+      }
+      if (result.reason === 'not-connected' || result.reason === 'lookup-failed' || result.reason === 'timeout') {
+        return figmaFirstImportPackageBlocked(projectId);
+      }
+      return null;
+    }
+    if (!run) return null;
+    let timer = null;
+    const outcome = await Promise.race([
+      run.finished.promise,
+      new Promise(resolve => { timer = setTimeout(() => resolve(null), FIGMA_PACKAGE_IMPORT_WAIT_SLICE_MS); }),
+    ]);
+    if (timer) clearTimeout(timer);
+    if (!operation.current()) return null;
+    if (!outcome) return { figmaImport: figmaFirstImportStatusResult(run, 'running') };
+    if (outcome.kind === 'released-complete') return null;
+    if (outcome.kind === 'discarded' && outcome.reason === 'not-current') return null;
+    // Released incomplete, or nothing could be imported: no package, with the
+    // existing message for a Figma retrieval that did not finish.
+    return figmaFirstImportPackageBlocked(projectId);
+  } finally {
+    operation.close();
+  }
+}
+
 // --- Link-save intents (a committed link save asks for the import) ---
 function recordFigmaFirstImportIntent(projectId) {
   const intent = {
@@ -28038,6 +28112,12 @@ async function runPackageScanPhase(operation, timeoutMs, work, onTimeout = null)
 }
 
 registerTrustedIpcHandler('projects:pre-package-scan', async (event, projectId) => {
+  // PR #385 (relay 1): one Package click on a project that has never imported
+  // its Figma file starts that import (or joins the one running) and then
+  // continues here as an ordinary package scan.  It never takes the scan
+  // slot while it waits, so it cannot block itself.
+  const firstImport = await continuePackageThroughFigmaFirstImport(projectId);
+  if (firstImport) return firstImport;
   if (scanInFlight.has(projectId)) {
     return createPackageReviewErrorResult(projectId, 'package_scan_incomplete', {
       failurePhase: 'pre-package-scan-in-flight',
@@ -32133,6 +32213,13 @@ registerTrustedIpcHandler('projects:prepare-package-review', async (event, proje
   // While a review is prepared, Figma commits for this project wait.
   beginPackageReviewPreparing(projectId);
   try {
+  // PR #385: never a review that silently leaves out a first import that is
+  // still running (inventory-free, existing "still reading" result).
+  const figmaImportRun = figmaFirstImportRuns.get(projectId);
+  if (figmaImportRun) {
+    if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(projectId, preScanProofToken);
+    return figmaStillReadingResult(getFigmaFirstImportReadBytes(figmaImportRun));
+  }
   const accountAuthorization = capturePackageReviewAuthorization();
   if (packageInFlight) {
     if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(projectId, preScanProofToken);

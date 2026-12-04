@@ -9930,3 +9930,65 @@ test('UN-04 a refreshed review keeps its required notice beside a layout confirm
   assert.ok(shown.includes(layoutLine), 'the confirmation is shown too');
   assert.equal(elements['btn-confirm-package'].disabled, false, 'Package stays enabled');
 });
+
+// PR #385 (relay 1): one Package click on a Figma-only project whose first
+// import is owed continues through the import (the button keeps its
+// existing "Preparing…" state) and opens Package Review with no second click.
+test('OC-03 one Package click on a never-imported Figma project asks again while its import runs, then prepares once', async () => {
+  const { document, elements } = createInteractiveRendererDom();
+  const project = {
+    id: 'oc03-project',
+    name: 'OC03 Project',
+    type: 'branding',
+    status: 'watching',
+    files: [],
+    figmaFirstImport: { state: 'not-imported', phase: null, done: null, total: null, epoch: 1 },
+  };
+  const importedProject = { ...project, files: [{ name: 'OC03 Figma.png', ext: '.png' }] };
+  delete importedProject.figmaFirstImport;
+  const answers = [
+    { figmaImport: { outcome: 'started', runId: 'fi-1', phase: 'R', epoch: 2 } },
+    { figmaImport: { outcome: 'running', runId: 'fi-1', phase: 'D', epoch: 3 } },
+    { success: true, files: importedProject.files, newCount: 1, proofHandoffToken: 'proof-oc03' },
+  ];
+  const preScanCalls = [];
+  const prepareCalls = [];
+  const toasts = [];
+  let currentProject = project;
+  const crateBridge = {
+    preScanSession: async (id) => {
+      preScanCalls.push(id);
+      const answer = answers.shift();
+      if (!answer.figmaImport) currentProject = importedProject;
+      return answer;
+    },
+    preparePackageReview: async (...args) => {
+      prepareCalls.push(args);
+      return {
+        token: '00000000-0000-4000-8000-000000000303',
+        projectId: project.id,
+        files: importedProject.files,
+        totalFiles: 1,
+        materializable: true,
+        folderName: 'OC03 Project_2026-12-03',
+      };
+    },
+    getProjects: async () => [currentProject],
+    packageProject: async () => ({ error: 'package_failed' }),
+  };
+  const renderer = loadRendererHelpers(document, { crate: crateBridge });
+  renderer.testProject = project;
+  vm.runInContext(`
+    state.projects = [testProject];
+    state.selectedProjectId = testProject.id;
+    state.settings = { namingTemplate: '{Project}_{Date}' };
+  `, renderer);
+  renderer.showToast = (message) => toasts.push(message);
+  renderer.setupEventListeners();
+  assert.equal(await renderer.showPackageModal(), true);
+  assert.equal(preScanCalls.length, 3, 'the same click asked again while the import ran');
+  assert.equal(prepareCalls.length, 1, 'prepared once, after the import');
+  assert.equal(prepareCalls[0][2] ?? prepareCalls[0][1], 'proof-oc03', 'with the ordinary scan\'s proof');
+  assert.equal(elements['modal-package'].classList.contains('hidden'), false, 'Package Review is open');
+  assert.equal(toasts.length, 0);
+});
