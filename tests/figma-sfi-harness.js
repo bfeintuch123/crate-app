@@ -471,6 +471,8 @@ Module.prototype._compile = function compileWithSfiAccessors(content, filename) 
       ' recoverEffects: () => recoverFigmaFirstImportEffectsAtStartup(),' +
       ' mutate: (id, fn) => mutateProject(id, fn),' +
       ' readProject: (id) => getProjectByIdFast(id),' +
+      ' counters: () => JSON.parse(JSON.stringify(figmaFirstImportCounters)),' +
+      ' chunkMaxRows: FIGMA_STAGE_CHUNK_MAX_ROWS,' +
       ' backend: () => (typeof store?.getProjectById === "function" && typeof store?.upsertProject === "function") ? "sqlite" : "fallback",' +
       ' };\n';
     content += '\n;{ const original = prepareFigmaFirstImportDelta; prepareFigmaFirstImportDelta = async function (run) {' +
@@ -611,6 +613,46 @@ async function resetSfiState() {
   await waitFor(() => globalThis.__crateSfiTest.runs.size === 0, 'no first-import run is left', 5000);
 }
 
+// Captures the first-import timing lines main.js prints while fn runs.
+async function captureFirstImportLogs(fn) {
+  const lines = [];
+  const original = console.log;
+  console.log = (...args) => {
+    const line = args.map(String).join(' ');
+    if (line.includes('(first-import)')) lines.push(line);
+    else original(...args);
+  };
+  try {
+    const result = await fn();
+    return { result, lines };
+  } finally {
+    console.log = original;
+  }
+}
+
+function parseFirstImportLines(lines, kind) {
+  const marker = `import ${kind} (first-import):`;
+  return lines.filter(line => line.includes(marker)).map(line => {
+    const field = name => {
+      const match = new RegExp(`\\b${name}=([^\\s]+)`).exec(line.slice(line.indexOf(marker)));
+      return match ? match[1] : null;
+    };
+    const number = name => (field(name) === null ? null : Number(field(name)));
+    return {
+      line,
+      rowsMs: number('rowsMs'),
+      ownersMs: number('ownersMs'),
+      ms: number('ms'),
+      items: number('items'),
+      rows: number('rows'),
+      realpath: number('realpath'),
+      outcome: field('outcome'),
+      reason: field('reason'),
+      step: field('step'),
+    };
+  });
+}
+
 function cleanupHarness() {
   os.homedir = originalHomedir;
   try { fs.rmSync(TEST_HOME, { recursive: true, force: true }); } catch (_) {}
@@ -634,6 +676,8 @@ module.exports = {
   readStoredProjectIndependently,
   resetSfiState,
   cleanupHarness,
+  captureFirstImportLogs,
+  parseFirstImportLines,
   rendererMessages,
   nativeNotifications,
   sfi: () => globalThis.__crateSfiTest,

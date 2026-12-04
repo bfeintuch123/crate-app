@@ -998,6 +998,8 @@ function normalizeTrackedFilePath(filePath) {
 
   // Canonicalize to the real on-disk path when possible so later scans can't
   // re-add the same file through an alternate alias (case, symlink, iCloud path, etc.).
+  // A staged first import's release counts these calls (PR #385, P5).
+  if (normalizeTrackedFilePath.realpathCounter) normalizeTrackedFilePath.realpathCounter.count += 1;
   let normalized;
   try {
     normalized = fs.realpathSync.native(resolvedPath).replace(/\/+$/, '').toLowerCase();
@@ -17737,6 +17739,27 @@ const figmaFirstImportEpochs = new Map(); // projectId -> paint epoch
 const figmaContainerRevisions = new Map(); // projectId -> { container: integer }
 const figmaContainerTracking = new Map(); // projectId -> staged runs counting writes
 let figmaFirstImportRunSequence = 0;
+// Independent counts (P5): every phase entered, every chunk and attempt, and
+// every end.  Tests compare them with the timed log lines, which must exist
+// for each counted segment.
+const figmaFirstImportCounters = {
+  runs: 0,
+  phases: { R: 0, D: 0, S: 0, W: 0 },
+  stageChunks: 0,
+  stageIndexChunks: 0,
+  deltaChunks: 0,
+  releaseAttempts: 0,
+  rebaseRounds: 0,
+  releases: 0,
+  discards: 0,
+};
+
+function noteFigmaFirstImportPhase(run, phase) {
+  run.phase = phase;
+  if (Object.prototype.hasOwnProperty.call(figmaFirstImportCounters.phases, phase)) figmaFirstImportCounters.phases[phase] += 1;
+  run.phaseCounts = run.phaseCounts || {};
+  run.phaseCounts[phase] = (run.phaseCounts[phase] || 0) + 1;
+}
 
 function getFigmaFirstImportEpoch(projectId) {
   return figmaFirstImportEpochs.get(projectId) || 0;
@@ -17994,7 +18017,8 @@ async function startOrJoinFigmaFirstImport(projectId, trigger, { intent = null }
     run.finished.resolve({ kind: 'refused', reason: startResult.reason });
     return { result: startResult, run: null };
   }
-  run.phase = 'R';
+  figmaFirstImportCounters.runs += 1;
+  noteFigmaFirstImportPhase(run, 'R');
   advanceFigmaFirstImportEpoch(projectId);
   invalidatePackageReviewForProject(projectId);
   sendToRenderer('project:updated', { projectId });
@@ -18079,19 +18103,33 @@ function endFigmaFirstImportRun(run, outcome) {
     run.tracking = false;
     stopFigmaContainerTracking(run.projectId);
   }
-  if (run.readOwner) closeFigmaReadOwner(run.readOwner);
   const released = outcome && (outcome.kind === 'released-complete' || outcome.kind === 'released-incomplete');
   // Discard drops the run's private references: the stage, its base, the
-  // prepared delta, the downloaded items and the held summaries.
+  // prepared delta, the downloaded items and the held summaries.  This is the
+  // timed row work; closing the read owner (aborting its requests) is timed
+  // on its own, and garbage collection happens later, outside both.
   run.stage = null;
   run.base = null;
   run.prepared = null;
+  run.stageIndex = null;
   run.items = [];
   run.heldSummaries = [];
-  if (!released) {
-    const rowsMs = Date.now() - discardStartedAt;
-    console.log(`[crate][figma] import discard (first-import): rowsMs=${rowsMs} reason=${outcome && outcome.reason ? outcome.reason : 'unknown'}`);
+  const rowsMs = Date.now() - discardStartedAt;
+  const ownersStartedAt = Date.now();
+  if (run.readOwner) closeFigmaReadOwner(run.readOwner);
+  const ownersMs = Date.now() - ownersStartedAt;
+  if (released) {
+    figmaFirstImportCounters.releases += 1;
+  } else {
+    figmaFirstImportCounters.discards += 1;
+    console.log(`[crate][figma] import discard (first-import): rowsMs=${rowsMs} ownersMs=${ownersMs} reason=${outcome && outcome.reason ? outcome.reason : 'unknown'}`);
   }
+  const phases = run.phaseCounts || {};
+  console.log(
+    `[crate][figma] import summary (first-import): outcome=${outcome && outcome.kind ? outcome.kind : 'unknown'} ` +
+    `phases=R${phases.R || 0}D${phases.D || 0}S${phases.S || 0}W${phases.W || 0} stageChunks=${run.stageChunks || 0} ` +
+    `deltaChunks=${run.deltaChunks || 0} releaseAttempts=${run.releaseAttempts || 0} rebases=${run.rebaseRounds || 0}`
+  );
   // The intent this run served is consumed however the run ended (a newer
   // link save records its own intent object, which is kept).
   if (run.intent && figmaFirstImportIntents.get(run.projectId) === run.intent) {
@@ -18159,7 +18197,7 @@ async function runFigmaFirstImportPhases(run) {
   run.readComplete = computeFigmaFirstImportReadComplete(run, job);
 
   // D: downloads into the owner-only cache; each finished batch joins run.items.
-  run.phase = 'D';
+  noteFigmaFirstImportPhase(run, 'D');
   advanceFigmaFirstImportEpoch(projectId);
   const ingestContext = createFigmaIngestContext(project);
   for (const asset of job.pendingAssets || []) {
@@ -18199,7 +18237,7 @@ async function runFigmaFirstImportPhases(run) {
   run.downloadsComplete = downloads.complete === true;
 
   // S: admission into the private stage, in bounded chunks.
-  run.phase = 'S';
+  noteFigmaFirstImportPhase(run, 'S');
   advanceFigmaFirstImportEpoch(projectId);
   const staged = await stageFigmaFirstImport(run);
   if (staged !== true) return discarded(staged || 'stage-failed');
@@ -18229,7 +18267,9 @@ async function runFigmaFirstImportPhases(run) {
   for (let round = 0; ; round++) {
     const waited = await waitForFigmaFirstImportPackageQuiet(run);
     if (waited !== true) return discarded(waited);
-    run.phase = 'W';
+    noteFigmaFirstImportPhase(run, 'W');
+    figmaFirstImportCounters.releaseAttempts += 1;
+    run.releaseAttempts = (run.releaseAttempts || 0) + 1;
     let release;
     try {
       release = releaseFigmaFirstImport(run);
@@ -18312,6 +18352,7 @@ async function stageFigmaFirstImport(run) {
     }
     const chunk = admitFigmaAssetChunkInto(run, items, position);
     run.stageChunks += 1;
+    figmaFirstImportCounters.stageChunks += 1;
     console.log(`[crate][figma] import stage (first-import): added=${chunk.added} items=${chunk.consumed} rowsMs=${chunk.rowsMs}`);
     if (chunk.invariantBroken) return 'stage-invariant';
     if (chunk.consumed === 0) {
@@ -18382,6 +18423,7 @@ async function buildFigmaFirstImportStageIndex(run) {
       }
     });
     const rowsMs = Date.now() - startedAt;
+    figmaFirstImportCounters.stageIndexChunks += 1;
     console.log(`[crate][figma] import stage-index (first-import): items=${count} rowsMs=${rowsMs}`);
     if (position < rows.length) await yieldFigmaFirstImportTurn(rowsMs);
   }
@@ -18498,6 +18540,8 @@ async function forEachFigmaReleaseChunk(run, label, length, fn) {
       }
     });
     const rowsMs = Date.now() - startedAt;
+    figmaFirstImportCounters.deltaChunks += 1;
+    run.deltaChunks = (run.deltaChunks || 0) + 1;
     console.log(`[crate][figma] import delta (first-import): step=${label} items=${count} rowsMs=${rowsMs}`);
     if (stop) return 'stopped';
     if (position < length) await yieldFigmaFirstImportTurn(rowsMs);
@@ -18635,6 +18679,7 @@ async function rebaseFigmaFirstImportDelta(run) {
   const current = JSON.parse(json);
   const moved = FIGMA_CONTAINER_NAMES.filter(name => revisions[name] !== run.validatedRevisions[name]);
   run.rebaseRounds = (run.rebaseRounds || 0) + 1;
+  figmaFirstImportCounters.rebaseRounds += 1;
   console.log(`[crate][figma] import rebase (first-import): round=${run.rebaseRounds} moved=${moved.join(',') || 'none'}`);
   if (outputPolicySignature !== run.outputPolicySignature) {
     // Package output folders changed: every run row is checked again.
@@ -18879,9 +18924,22 @@ function releaseFigmaFirstImport(run) {
     }
     return { changed: true };
   };
-  withFigmaScanStateTransaction(() => mutateFigmaReleaseProject(projectId, apply));
-  const elapsedMs = Date.now() - startedAt;
-  console.log(`[crate][figma] import release (first-import): rows=${appended} rowsMs=${rowsMs} ms=${elapsedMs} realpath=${realpathCalls} rebases=${run.rebaseRounds || 0}`);
+  // Every attempt is timed and logged, also one that throws (a rebase, a
+  // conflict or a failed write): its row work is gated like a committed one.
+  let attemptOutcome = 'committed';
+  try {
+    withFigmaScanStateTransaction(() => mutateFigmaReleaseProject(projectId, apply));
+  } catch (error) {
+    attemptOutcome = error && error._crateFigmaRelease ? error._crateFigmaRelease : 'write-failed';
+    appended = 0;
+    throw error;
+  } finally {
+    const elapsedMs = Date.now() - startedAt;
+    console.log(
+      `[crate][figma] import release (first-import): rows=${appended} rowsMs=${rowsMs} ms=${elapsedMs} ` +
+      `realpath=${realpathCalls} rebases=${run.rebaseRounds || 0} outcome=${attemptOutcome}`
+    );
+  }
   run.releaseRowsMs = rowsMs;
   return { committed: true, rows: appended, rowsMs, realpathCalls };
 }

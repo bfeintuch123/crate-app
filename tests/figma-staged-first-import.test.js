@@ -242,3 +242,207 @@ test(`UR-05 (${BACKEND}) a commit whose effects never ran is recovered from dura
   assert.equal(h.nativeNotifications.length, 1, 'the decision notice is shown once');
   assert.equal(h.sfi().recoverEffects(), 0, 'nothing is owed twice');
 });
+
+// ---------- P5: row work at 10k (SP-01, SP-02) ----------
+// The gate is test 713's row work: every stage chunk, delta chunk, release
+// attempt and discard of a 10k first import does at most 100 ms of row work,
+// on this backend.  Fixed costs (the stage's parse, the release's whole-
+// project normalize and write) are reported, not gated.  Counts come from
+// main.js's own counters, independent of the log lines they are checked
+// against, so a suppressed line is a failure.
+const SP_ROWS = 10000;
+const SP_ROW_WORK_LIMIT_MS = 100;
+const SP_TIMEOUT = { timeout: 900000 };
+
+function spAssets(fileKey, count, offset = 0) {
+  return Array.from({ length: count }, (_, index) => h.sfiAsset(fileKey, offset + index));
+}
+
+function counterDelta(before, after) {
+  const delta = {};
+  for (const key of Object.keys(after)) {
+    if (typeof after[key] === 'number') delta[key] = after[key] - (before[key] || 0);
+  }
+  return delta;
+}
+
+function assertRowWork(t, lines, label) {
+  const stage = h.parseFirstImportLines(lines, 'stage');
+  const stageIndex = h.parseFirstImportLines(lines, 'stage-index');
+  const delta = h.parseFirstImportLines(lines, 'delta');
+  const release = h.parseFirstImportLines(lines, 'release');
+  const discard = h.parseFirstImportLines(lines, 'discard');
+  const chunkMax = h.sfi().chunkMaxRows;
+  for (const [name, entries] of [['stage', stage], ['stage-index', stageIndex], ['delta', delta], ['release', release], ['discard', discard]]) {
+    for (const entry of entries) {
+      assert.equal(Number.isFinite(entry.rowsMs), true, `${label}: ${name} line has rowsMs`);
+      assert.ok(entry.rowsMs <= SP_ROW_WORK_LIMIT_MS, `${label}: ${name} row work ${entry.rowsMs} ms <= ${SP_ROW_WORK_LIMIT_MS} ms`);
+      if (entry.items !== null) assert.ok(entry.items <= chunkMax, `${label}: ${name} touched ${entry.items} rows <= ${chunkMax}`);
+    }
+  }
+  const max = entries => entries.reduce((value, entry) => Math.max(value, entry.rowsMs || 0), 0);
+  t.diagnostic(`${label} ${BACKEND}: stage max ${max(stage)} ms over ${stage.length}; stage-index max ${max(stageIndex)} ms; ` +
+    `delta max ${max(delta)} ms over ${delta.length}; release ${release.map(entry => `${entry.rowsMs}/${entry.ms} ms (${entry.outcome})`).join(', ')}; ` +
+    `discard ${discard.map(entry => `${entry.rowsMs} ms + owners ${entry.ownersMs} ms`).join(', ')}`);
+  return { stage, stageIndex, delta, release, discard };
+}
+
+test(`SP-01 (${BACKEND}) a 10k first import: every stage, delta, release and discard occurrence stays within 100 ms of row work`, SP_TIMEOUT, async (t) => {
+  // Success arm.
+  const project = await h.createSfiProject('SP01 Success', 'FA');
+  h.setToken('synthetic-token');
+  h.setDownloadBytes(() => 'x');
+  h.setScanResult(h.sfiScanResult('FA', spAssets('FA', SP_ROWS)));
+  const before = h.sfi().counters();
+  const { result, lines } = await h.captureFirstImportLogs(() => h.callIpc('figma:scan-project', project.id));
+  assert.equal(result.success, true);
+  const after = h.sfi().counters();
+  const delta = counterDelta(before, after);
+  const parsed = assertRowWork(t, lines, 'SP-01 success');
+  const stored = await h.projectById(project.id);
+  assert.equal(h.figmaRows(stored).length, SP_ROWS);
+  assert.equal(Number.isSafeInteger(stored.figmaAssetBaselineEstablishedAt), true);
+  // Independent counts: one counted stage chunk per stage line, one counted
+  // release attempt per release line, one release and no discard.
+  assert.equal(parsed.stage.length, delta.stageChunks, 'every counted stage chunk has its timed line');
+  assert.ok(parsed.stage.length >= Math.ceil(SP_ROWS / h.sfi().chunkMaxRows), 'the stage ran in bounded chunks');
+  assert.equal(parsed.delta.length, delta.deltaChunks, 'every counted delta chunk has its timed line');
+  assert.equal(parsed.release.length, delta.releaseAttempts, 'every release attempt has its timed line');
+  assert.equal(delta.releases, 1);
+  assert.equal(delta.discards, 0);
+  assert.equal(parsed.discard.length, 0);
+  assert.equal(parsed.release.length, 1, 'a quiet release needs one attempt');
+  assert.equal(parsed.release[0].outcome, 'committed');
+  assert.equal(parsed.release[0].rows, SP_ROWS);
+  // Deterministic: the release normalizes no path (nothing moved).
+  assert.equal(parsed.release[0].realpath, 0, 'no realpath call in the release turn');
+  t.diagnostic(`SP-01 success ${BACKEND}: release fixed cost ${parsed.release[0].ms - parsed.release[0].rowsMs} ms (not gated)`);
+
+  // Discard arm: the same size, stopped (paused) after staging.
+  const second = await h.createSfiProject('SP01 Discard', 'FB');
+  h.setToken('synthetic-token');
+  h.setScanResult(h.sfiScanResult('FB', spAssets('FB', SP_ROWS)));
+  const hold = (() => {
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    let reached;
+    const reachedPromise = new Promise(resolve => { reached = resolve; });
+    globalThis.__crateSfiBeforeDelta = (id) => {
+      if (id !== second.id) return null;
+      globalThis.__crateSfiBeforeDelta = null;
+      reached();
+      return gate;
+    };
+    return { reached: reachedPromise, release: () => release() };
+  })();
+  const discardBefore = h.sfi().counters();
+  const { lines: discardLines } = await h.captureFirstImportLogs(async () => {
+    const scan = h.callIpc('figma:scan-project', second.id);
+    await hold.reached;
+    await h.callIpc('projects:pause', second.id);
+    hold.release();
+    return scan;
+  });
+  const discardDelta = counterDelta(discardBefore, h.sfi().counters());
+  const discardParsed = assertRowWork(t, discardLines, 'SP-01 discard');
+  assert.equal(discardDelta.discards, 1);
+  assert.equal(discardParsed.discard.length, 1, 'the discard is timed');
+  assert.equal(discardParsed.release.length, 0);
+  const discarded = await h.projectById(second.id);
+  assert.equal(h.figmaRows(discarded).length, 0, 'a discarded stage publishes nothing');
+});
+
+test(`SP-02 (${BACKEND}) 10k releases with a standing Skip, earlier rows and a full ledger; with a pending decision; and a late conflict`, SP_TIMEOUT, async (t) => {
+  // (a) Standing Skip, existing provenance (an earlier incomplete import of
+  // 1,000 rows) and a ledger at its cap.
+  const earlier = 1000;
+  const skipProject = await h.createSfiProject('SP02 Skip', 'FA');
+  h.setToken('synthetic-token');
+  h.setFetchHandler(async (rawUrl) => (String(rawUrl).includes(`FA-${earlier}.png`)
+    ? { ok: false, status: 500, json: async () => ({}) }
+    : { ok: true, status: 200, buffer: async () => Buffer.from('x'), json: async () => ({}) }));
+  h.setScanResult(h.sfiScanResult('FA', spAssets('FA', earlier + 1)));
+  assert.equal((await h.callIpc('figma:scan-project', skipProject.id)).success, true);
+  assert.equal(h.figmaRows(await h.projectById(skipProject.id)).length, earlier);
+  h.sfi().mutate(skipProject.id, (current) => {
+    current.assetBaseline = { ...(current.assetBaseline || {}), status: 'skipped', decision: 'skip', establishedAt: Date.now() - 1000 };
+    if (!current.liveEvidenceLedger || typeof current.liveEvidenceLedger !== 'object') {
+      current.liveEvidenceLedger = { schemaVersion: 1, candidates: {} };
+    }
+    for (let index = 0; index < 500; index++) {
+      const key = `sp02-ledger-${String(index).padStart(4, '0')}`;
+      current.liveEvidenceLedger.candidates[key] = {
+        evidenceKey: key,
+        firstObservedAt: '2026-11-01T00:00:00.000Z',
+        strongestState: 'ignored',
+        observations: [],
+        updatedAt: '2026-11-01T00:00:00.000Z',
+      };
+    }
+    return current;
+  });
+  h.setDownloadBytes(() => 'x');
+  h.setScanResult(h.sfiScanResult('FA', spAssets('FA', SP_ROWS)));
+  const skipRun = await h.captureFirstImportLogs(() => h.callIpc('figma:scan-project', skipProject.id));
+  assert.equal(skipRun.result.success, true);
+  const skipParsed = assertRowWork(t, skipRun.lines, 'SP-02 standing Skip');
+  assert.equal(skipParsed.release.length >= 1, true);
+  assert.equal(skipParsed.release[skipParsed.release.length - 1].realpath, 0);
+  const skipped = await h.projectById(skipProject.id);
+  assert.equal(h.figmaRows(skipped).length, SP_ROWS);
+  const exclusionKeys = new Set(skipped.excludedAssetKeys || []);
+  const newRows = h.figmaRows(skipped).filter(file => !String(file.name || '').startsWith('x'));
+  assert.ok(exclusionKeys.size >= SP_ROWS - earlier, 'the standing Skip covered this release\'s rows');
+  void newRows;
+  const stored = h.readStoredProjectIndependently(skipProject.id);
+  assert.ok(Object.keys(stored.liveEvidenceLedger.candidates).length <= 500, 'the ledger stays within its cap');
+
+  // (b) A pending local decision.
+  const pendingProject = await h.createSfiProject('SP02 Pending', 'FB');
+  const localPath = `${h.TEST_HOME}/sp02-local-existing.png`;
+  fs.writeFileSync(localPath, 'synthetic local existing asset');
+  h.sfi().mutate(pendingProject.id, (current) => {
+    current.files.push({ id: 'sp02-local', path: localPath, name: 'sp02-local-existing.png', ext: '.png', addedAt: 1, source: 'manual', projectRole: 'asset', assetOrigin: 'existing' });
+    current.assetBaseline = { ...(current.assetBaseline || {}), status: 'decision-required', decision: null, establishedAt: Date.now() - 1000 };
+    return current;
+  });
+  h.setToken('synthetic-token');
+  h.setScanResult(h.sfiScanResult('FB', spAssets('FB', SP_ROWS)));
+  const pendingRun = await h.captureFirstImportLogs(() => h.callIpc('figma:scan-project', pendingProject.id));
+  assert.equal(pendingRun.result.success, true);
+  assertRowWork(t, pendingRun.lines, 'SP-02 pending decision');
+  assert.equal(h.figmaRows(await h.projectById(pendingProject.id)).length, SP_ROWS);
+
+  // (c) A late conflict: a local row takes the path of row 5,000 before the
+  // release; the release appends 4,999 rows, throws and rolls them back.
+  const conflictProject = await h.createSfiProject('SP02 Conflict', 'FC');
+  h.setToken('synthetic-token');
+  h.setScanResult(h.sfiScanResult('FC', spAssets('FC', SP_ROWS)));
+  let releaseGate;
+  const gate = new Promise(resolve => { releaseGate = resolve; });
+  let heldRun = null;
+  let reached;
+  const reachedPromise = new Promise(resolve => { reached = resolve; });
+  globalThis.__crateSfiBeforeDelta = (id, run) => {
+    if (id !== conflictProject.id) return null;
+    globalThis.__crateSfiBeforeDelta = null;
+    heldRun = run;
+    reached();
+    return gate;
+  };
+  const conflictRun = await h.captureFirstImportLogs(async () => {
+    const scan = h.callIpc('figma:scan-project', conflictProject.id);
+    await reachedPromise;
+    const collidingPath = heldRun.stage.files[heldRun.baseFileCount + 4999].path;
+    h.sfi().mutate(conflictProject.id, (current) => {
+      current.files.push({ id: 'sp02-conflict', path: collidingPath, name: 'local.png', ext: '.png', addedAt: Date.now(), source: 'manual' });
+      return current;
+    });
+    releaseGate();
+    return scan;
+  });
+  const conflictParsed = assertRowWork(t, conflictRun.lines, 'SP-02 late conflict');
+  assert.ok(conflictParsed.release.some(entry => entry.outcome === 'conflict'), 'the conflicting attempt is timed');
+  assert.equal(conflictParsed.discard.length, 1, 'the run is discarded, and the discard is timed');
+  assert.equal(h.figmaRows(await h.projectById(conflictProject.id)).length, 0, 'the appended rows were rolled back');
+});
