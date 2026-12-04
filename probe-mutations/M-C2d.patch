@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index 291f0c2..556e69f 100644
+--- a/main.js
++++ b/main.js
+@@ -13485,7 +13485,7 @@ function captureProjectOperation(projectId) {
+       return false;
+     }
+     const checkRead = read ? projectCheckReadFor(read, projectId) : null;
+-    if (!checkRead && typeof store?.getProjectStatusById === 'function') {
++    if (false && !checkRead && typeof store?.getProjectStatusById === 'function') {
+       // The SQLite store keeps each project's status column in memory, in step
+       // with every write and rollback. Existence and status are all this check
+       // needs, so it reads them without parsing every stored project; a

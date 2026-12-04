@@ -1,0 +1,10 @@
+# patch	test file	--test-name-pattern (companion PR #422, base = 185b7f1)
+M-C1a.patch	tests/sqlite-cache-status-fixes.test.js	^SQLite path: a no-op status poll
+M-C1b.patch	tests/sqlite-cache-status-fixes.test.js	^SQLite path: (a real change|mutateProject invalidates)
+M-C1c.patch	tests/sqlite-cache-status-fixes.test.js	^SQLite path: read normalization
+M-C1d.patch	tests/sqlite-cache-status-fixes.test.js	^Fallback paths keep invalidating
+M-C2a.patch	tests/sqlite-cache-status-fixes.test.js	^(CrateSqliteStore status lookup stays in step|SQLite package: pause, delete)
+M-C2b.patch	tests/sqlite-cache-status-fixes.test.js	^CrateSqliteStore status lookup stays in step
+M-C2c.patch	tests/sqlite-cache-status-fixes.test.js	^SQLite package: (pause, delete|a paused project package)
+M-C2d.patch	tests/sqlite-cache-status-fixes.test.js	^SQLite package: a 2,000-file package
+M-C2e.patch	tests/sqlite-cache-status-fixes.test.js	^SQLite package: (pause, delete|a paused project package)

@@ -1,0 +1,12 @@
+diff --git a/main.js b/main.js
+index 291f0c2..6d00538 100644
+--- a/main.js
++++ b/main.js
+@@ -13492,7 +13492,6 @@ function captureProjectOperation(projectId) {
+       // package checks this once per file. Account, generation, activation and
+       // scope are still checked here exactly as below.
+       const latestStatus = store.getProjectStatusById(projectId);
+-      if (latestStatus === undefined) return false;
+       const currentToken = latestStatus === 'watching'
+         ? watchingActivationTokens.get(projectId) ?? null
+         : null;
