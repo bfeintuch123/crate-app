@@ -7216,25 +7216,32 @@ test('PR-4 fix round 4 (Astra R3): a delayed unchanged poll preserves the later 
 });
 
 test('PR-4 fix round 4 (Astra R3): Package Review cannot authorize first-import rows before the existing-assets choice', async () => {
+  // PR #385 (run 348): a first import is staged privately and published by
+  // one release.  The oracle "a persisted first-scan chunk cannot authorize a
+  // review" becomes: while the import runs nothing of it is published and no
+  // review authorizes it; after its release the choice is required.
   storedFigmaToken = null;
   const project = await createLinkedFigmaProject('Synthetic first import');
   nextFigmaScanResult = existingDecisionSnapshot(26);
   let release;
   const gate = new Promise(resolve => { release = resolve; });
+  let lastRequested = false;
   setDistinctDecisionFigmaDownloadResponse();
   const baseFetch = fetchHandler;
   fetchHandler = async (url, options) => {
-    if (new URL(url).pathname.endsWith('/initial-25.png')) await gate;
+    if (new URL(url).pathname.endsWith('/initial-25.png')) {
+      lastRequested = true;
+      await gate;
+    }
     return baseFetch(url, options);
   };
   const scan = callIpc('figma:scan-project', project.id);
   let review;
   try {
-    const partial = await waitForProject(project.id, p => figmaAutoCount(p) > 0 &&
-      figmaAutoCount(p) < 26, 'a first-scan chunk is persisted');
-    assert.ok(Number.isSafeInteger(partial.figmaAssetBaselinePendingAt));
-    assert.equal(Number.isSafeInteger(partial.figmaAssetBaselineEstablishedAt), false);
-    assert.ok(partial.files.some(file => file.source === 'figma-auto' && file.assetOrigin === 'existing'));
+    await waitForCondition(() => lastRequested, 'the first import is downloading its last asset', 5000);
+    const during = await projectById(project.id);
+    assert.equal(figmaAutoCount(during), 0, 'nothing of the running first import is published');
+    assert.equal(Number.isSafeInteger(during.figmaAssetBaselineEstablishedAt), false);
     review = await callIpcRaw('projects:prepare-package-review', project.id);
     assert.ok(!(review.materializable === true && typeof review.token === 'string'),
       'Package Review issued a usable token before the first existing-assets choice');
@@ -7243,8 +7250,10 @@ test('PR-4 fix round 4 (Astra R3): Package Review cannot authorize first-import 
     release();
     await scan;
   }
-  await waitForProject(project.id, p => p.assetBaseline?.status === 'decision-required',
+  const decided = await waitForProject(project.id, p => p.assetBaseline?.status === 'decision-required',
     'the full first scan requires a choice');
+  assert.equal(figmaAutoCount(decided), 26, 'the release published every row at once');
+  assert.ok(decided.files.some(file => file.source === 'figma-auto' && file.assetOrigin === 'existing'));
   assert.equal((await callIpcRaw('projects:prepare-package-review', project.id)).error, 'asset_baseline_decision_required');
 });
 
@@ -7268,6 +7277,12 @@ async function waitForProjectWithin(projectId, predicate, message, timeoutMs) {
 }
 
 test('PR-4 structural round (Sol r4): a paused first import keeps its rows provisional, and resuming finalizes them', async () => {
+  // PR #385 (run 348): the SFI equivalent.  Pausing a first import discards
+  // its private stage (Bryant's rule: nothing was shown, nothing remains);
+  // resuming watching starts no background import; the user's next Scan Now
+  // imports everything in one release and asks for the choice.  The safety
+  // assertions (no review authorized by an interrupted first import; the
+  // choice before any review) are unchanged.
   storedFigmaToken = null;
   const project = await createLinkedFigmaProject('Synthetic paused first import');
   nextFigmaScanResult = existingDecisionSnapshot(26);
@@ -7275,19 +7290,21 @@ test('PR-4 structural round (Sol r4): a paused first import keeps its rows provi
   const downloadResponse = fetchHandler;
   let release;
   const lastDownload = new Promise(resolve => { release = resolve; });
+  let lastRequested = false;
   fetchHandler = async (url, options) => {
-    if (new URL(url).pathname.endsWith('/initial-25.png')) await lastDownload;
+    if (new URL(url).pathname.endsWith('/initial-25.png')) {
+      lastRequested = true;
+      await lastDownload;
+    }
     return downloadResponse(url, options);
   };
   let review;
   const scan = callIpc('figma:scan-project', project.id);
   try {
-    const partial = await waitForProject(project.id, current =>
-      figmaAutoCount(current) > 0 && figmaAutoCount(current) < 26,
-    'the first import has persisted a strict subset');
-    assert.ok(Number.isSafeInteger(partial.figmaAssetBaselinePendingAt));
-    assert.ok(Number.isSafeInteger(partial.figmaFirstImportPendingAt), 'its rows are marked provisional in their write');
-    assert.equal(Number.isSafeInteger(partial.figmaAssetBaselineEstablishedAt), false);
+    await waitForCondition(() => lastRequested, 'the first import is downloading its last asset', 5000);
+    const running = await projectById(project.id);
+    assert.equal(figmaAutoCount(running), 0, 'a running first import publishes nothing');
+    assert.equal(Number.isSafeInteger(running.figmaAssetBaselineEstablishedAt), false);
 
     await callIpc('projects:pause', project.id);
     release();
@@ -7295,24 +7312,29 @@ test('PR-4 structural round (Sol r4): a paused first import keeps its rows provi
 
     const paused = await projectById(project.id);
     assert.equal(paused.status, 'paused');
-    assert.equal(figmaAutoCount(paused), figmaAutoCount(partial), 'pausing keeps the rows as they are');
-    assert.equal(paused.figmaFirstImportPendingAt, partial.figmaFirstImportPendingAt, 'and keeps them provisional');
+    assert.equal(figmaAutoCount(paused), 0, 'pausing discards the private stage');
+    assert.equal(paused.figmaFirstImportPendingAt, undefined, 'no provisional record is ever written');
     assert.equal(paused.assetBaseline?.decision ?? null, null);
 
     review = await callIpcRaw('projects:prepare-package-review', project.id);
     assert.equal(typeof review?.token, 'undefined',
-      'retained rows of an interrupted first import cannot authorize a Package Review');
+      'an interrupted first import cannot authorize a Package Review');
   } finally {
     release();
     await scan;
     if (typeof review?.token === 'string') await callIpcRaw('projects:package-review-closed', project.id, review.token);
   }
 
-  // Resume: the next scan continues the import and finalizes the rows.
+  // Resume watching: no background import starts.
+  const readsBefore = figmaScanInvocationCount;
   await callIpc('projects:start-watching', project.id);
+  await new Promise(resolve => originalSetTimeout(resolve, 100));
+  assert.equal(figmaScanInvocationCount, readsBefore, 'resuming watching never imports a first import');
+  assert.equal(figmaAutoCount(await projectById(project.id)), 0);
+  // Scan Now imports everything in one release and asks for the choice.
   await callIpc('figma:scan-project', project.id);
   const resumed = await waitForProjectWithin(project.id, p => p.assetBaseline?.status === 'decision-required',
-    'the resumed import completes and asks for the Existing Assets choice', 5000);
+    'the explicit import completes and asks for the Existing Assets choice', 5000);
   assert.equal(figmaAutoCount(resumed), 26);
   assert.equal(resumed.figmaFirstImportPendingAt, undefined, 'no longer provisional');
   assert.equal(Number.isSafeInteger(resumed.figmaAssetBaselineEstablishedAt), true);
@@ -7320,6 +7342,10 @@ test('PR-4 structural round (Sol r4): a paused first import keeps its rows provi
 });
 
 test('PR-4 structural round (Astra r4 H1): a successful first import held before its tail cannot authorize its rows', async () => {
+  // PR #385 (run 348): the SFI equivalent of "rows written, tail not landed"
+  // is the release committed with its after-commit effects (the Existing
+  // Assets choice) still owed.  A review that starts right at the release
+  // (the same turn) must not authorize the rows; the choice follows.
   storedFigmaToken = null;
   const project = await createLinkedFigmaProject('Synthetic final row');
   nextFigmaScanResult = existingDecisionSnapshot(1);
@@ -7332,23 +7358,26 @@ test('PR-4 structural round (Astra r4 H1): a successful first import held before
   let scheduled = false;
   let reviewPromise;
   let review;
+  let atRelease = null;
   try {
     console.log = (...args) => {
       priorLog(...args);
-      if (!scheduled && String(args[0]).includes('import write (poll): added=1 items=1')) {
+      const line = String(args[0]);
+      if (!scheduled && line.includes('import release (first-import): rows=1') && line.includes('outcome=committed')) {
         scheduled = true;
-        // The whole row write returns first; the downloader still yields once
-        // after delivering its last batch, before the job's tail.
+        // The release has committed; its effects run in a later turn.
+        atRelease = fakeStoreInstance.data.projects.find(item => item.id === project.id);
+        atRelease = atRelease ? JSON.parse(JSON.stringify(atRelease)) : null;
         queueMicrotask(() => { reviewPromise = callIpcRaw('projects:prepare-package-review', project.id); });
       }
     };
     const scan = await callIpc('figma:scan-project', project.id);
     assert.equal(scan.success, true);
-    assert.ok(reviewPromise, 'the review started at the final row');
-    const persisted = await projectById(project.id);
-    assert.equal(figmaAutoCount(persisted), 1);
-    assert.equal(persisted.files.find(f => f.source === 'figma-auto').assetOrigin, 'existing');
-    assert.ok(Number.isSafeInteger(persisted.figmaFirstImportPendingAt), 'the tail has not landed');
+    assert.ok(reviewPromise, 'the review started at the release');
+    assert.ok(atRelease, 'the committed project was read at the release');
+    assert.equal(atRelease.files.filter(f => f.source === 'figma-auto').length, 1);
+    assert.equal(atRelease.files.find(f => f.source === 'figma-auto').assetOrigin, 'existing');
+    assert.ok(Number.isSafeInteger(atRelease.figmaFirstImportEffectsPendingAt), 'the effects had not run');
     resumePreparation();
     review = await reviewPromise;
     assert.ok(!(review.materializable === true && typeof review.token === 'string'),
@@ -7361,8 +7390,9 @@ test('PR-4 structural round (Astra r4 H1): a successful first import held before
     if (review?.token) await callIpcRaw('projects:package-review-closed', project.id, review.token);
   }
   const decided = await waitForProject(project.id, p => p.assetBaseline?.status === 'decision-required',
-    'releasing the preparation lets the completed snapshot present the choice');
+    'the completed snapshot presents the choice');
   assert.equal(decided.figmaFirstImportPendingAt, undefined);
+  assert.equal(decided.figmaFirstImportEffectsPendingAt, undefined);
   assert.equal((await callIpcRaw('projects:prepare-package-review', project.id)).error,
     'asset_baseline_decision_required');
 });
@@ -7376,6 +7406,12 @@ test('PR-4 structural round (Astra r4 H2): an in-flight CDN batch cannot write a
   const scope = (key, decision) => ({
     ...LANE_SCOPE_ENTRY, fileKey: key, primaryKey: key, readDecision: decision,
   });
+  // PR #385 (run 348): this regression is about a LATER import's job racing
+  // a newer package scan (first imports are staged and released whole).  The
+  // project's first import is an empty, complete read of both files.
+  nextFigmaScanResult = figmaScanResult([], [scope('FIG22', 'read'), scope('FIG33', 'read')]);
+  assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+  assert.equal(Number.isSafeInteger((await projectById(project.id)).figmaAssetBaselineEstablishedAt), true);
   const staleAsset = laneAsset('older-only');
   nextFigmaScanResult = figmaScanResult([staleAsset], [
     scope('FIG22', 'read'),
@@ -7550,6 +7586,11 @@ test('fix 6 (Astra r5 High 1): a late render never replaces the bytes of a newer
   const oldUrl = 'https://cdn.figma.example/older-render.png';
   const newUrl = 'https://cdn.figma.example/newer-render.png';
   const entry = { ...LANE_SCOPE_ENTRY, readDecision: 'read' };
+  // PR #385 (run 348): about a LATER import racing a newer package scan; the
+  // first import is an empty, complete read (first imports are staged whole).
+  nextFigmaScanResult = figmaScanResult([], [entry]);
+  assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+  assert.equal(Number.isSafeInteger((await projectById(project.id)).figmaAssetBaselineEstablishedAt), true);
   nextFigmaScanResult = figmaScanResult([{ ...render, url: oldUrl }], [entry]);
   let release;
   const hold = new Promise(resolve => { release = resolve; });
@@ -7593,11 +7634,20 @@ test('fix 6 (Astra r5 High 4): a first package scan that fails after a written b
   fetchHandler = async (...args) => (new URL(args[0]).pathname.endsWith('/initial-25.png')
     ? { ok: false, status: 500, buffer: async () => Buffer.alloc(0) }
     : serve(...args));
-  const scan = await callIpc('projects:pre-package-scan', project.id);
+  // PR #385 (run 348): the Package click starts the first import itself
+  // (one click); with one download failing, the import releases its
+  // successful rows together, incomplete, with the Figma baseline pending,
+  // and the click packages nothing.  Those rows still never authorize a
+  // review while that failure stands.
+  let scan = await callIpc('projects:pre-package-scan', project.id);
+  while (scan && scan.figmaImport && ['started', 'running'].includes(scan.figmaImport.outcome)) {
+    scan = await callIpc('projects:pre-package-scan', project.id);
+  }
   assert.match(scan.error, /could not securely retrieve all Figma assets/i);
   const failed = await projectById(project.id);
-  assert.equal(figmaAutoCount(failed), 25, 'one full batch was written');
-  assert.ok(Number.isSafeInteger(failed.figmaFirstImportPendingAt), 'its rows are provisional');
+  assert.equal(figmaAutoCount(failed), 25, 'the successful rows were released together');
+  assert.ok(Number.isSafeInteger(failed.figmaAssetBaselinePendingAt), 'the import is incomplete: baseline pending');
+  assert.equal(failed.figmaFirstImportPendingAt, undefined, 'no provisional record is written');
   assert.equal(failed.assetBaseline?.decision ?? null, null);
   assert.equal(Number.isSafeInteger(failed.figmaAssetBaselineEstablishedAt), false);
   let review;

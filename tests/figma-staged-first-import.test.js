@@ -1070,3 +1070,76 @@ test(`COPY (${BACKEND}) every new string is null until approved, and a null entr
   assert.ok(table, 'the renderer has the counterpart table');
   for (const key of keys) assert.match(table[1], new RegExp(`\\b${key}: null,`), `renderer ${key} is null`);
 });
+
+test(`OC-04 (${BACKEND}) at the HTTP boundary: one Package click reads the document once; a later click only checks the version`, async () => {
+  const project = await h.createSfiProject('OC04 Requests', 'FA');
+  const requests = [];
+  const respond = (status, payload) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: () => null },
+    buffer: async () => Buffer.from(JSON.stringify(payload)),
+    json: async () => payload,
+  });
+  const refs = [0, 1, 2].map(index => `img-oc04-${index}`);
+  const document = {
+    version: '7',
+    document: { id: '0:0', type: 'DOCUMENT', children: [{ id: '1:1', type: 'CANVAS', name: 'Page One',
+      children: refs.map((ref, index) => ({ id: `2:${index + 1}`, type: 'RECTANGLE', name: `Synthetic ${index}`, fills: [{ type: 'IMAGE', imageRef: ref }] })) }] },
+  };
+  // Every physical request is recorded here, at the fetch boundary (the real
+  // parser reads through it; no parser stub answers).
+  h.setFetchHandler(async (rawUrl) => {
+    const url = new URL(String(rawUrl));
+    if (url.hostname === 'cdn.figma.test') {
+      requests.push(`cdn:${url.pathname}`);
+      return { ok: true, status: 200, buffer: async () => Buffer.from(`synthetic ${url.pathname}`), json: async () => ({}) };
+    }
+    const endpoint = `${url.pathname}${url.search}`;
+    requests.push(endpoint);
+    if (endpoint === '/v1/files/FA/meta') {
+      return respond(200, { file: { name: 'Synthetic File FA', version: '7', last_touched_at: '2026-12-01T10:00:07Z' } });
+    }
+    if (endpoint === '/v1/files/FA' || endpoint === '/v1/files/FA?ids=1%3A1') return respond(200, document);
+    if (endpoint === '/v1/files/FA/images') {
+      return respond(200, { meta: { images: Object.fromEntries(refs.map(ref => [ref, `https://cdn.figma.test/${ref}.png`])) } });
+    }
+    return respond(404, {});
+  });
+  h.setUseRealAutoTrackScan(true);
+  h.setToken('synthetic-token');
+
+  // One click: the import's read is the click's only document read; the
+  // click's package scan then checks the version and reuses the import.
+  const { answer } = await packageClickScan(project.id);
+  assert.equal(answer && answer.error, undefined, 'the click continued to its package scan');
+  const isDocumentRead = endpoint => endpoint === '/v1/files/FA' || endpoint.startsWith('/v1/files/FA?');
+  assert.equal(requests.filter(isDocumentRead).length, 1, `exactly one document/page read for the click: ${JSON.stringify(requests)}`);
+  assert.equal(requests.filter(endpoint => endpoint === '/v1/files/FA/images').length, 1, 'one image map');
+  assert.equal(requests.filter(endpoint => endpoint.startsWith('cdn:')).length, refs.length, 'each asset downloaded once');
+  assert.equal(requests.filter(endpoint => endpoint === '/v1/files/FA/meta').length, 2,
+    'two version checks: the import\'s and the package scan\'s');
+  assert.deepEqual(requests.filter(endpoint => !isDocumentRead(endpoint) && !endpoint.startsWith('cdn:') &&
+    endpoint !== '/v1/files/FA/meta' && endpoint !== '/v1/files/FA/images'), [], 'no other Figma request');
+  assert.equal(h.figmaRows(await h.projectById(project.id)).length, refs.length);
+
+  // The decision, then Package Review: no Figma request at all.
+  const before = requests.length;
+  assert.equal((await h.callIpcRaw('projects:prepare-package-review', project.id)).error, 'asset_baseline_decision_required');
+  const key = await workspaceKey(project.id);
+  assert.equal((await setDecision(project.id, 'include', key.key)).success, true);
+  const review = await h.callIpcRaw('projects:prepare-package-review', project.id);
+  try {
+    assert.equal(typeof review.token, 'string');
+  } finally {
+    if (review.token) await h.callIpcRaw('projects:package-review-closed', project.id, review.token);
+  }
+  assert.equal(requests.length, before, 'review and decision make no Figma request');
+
+  // A later click after a finished, current import: the version check only.
+  requests.length = 0;
+  const later = await h.callIpcRaw('projects:pre-package-scan', project.id);
+  assert.equal(later && later.error, undefined);
+  assert.equal(later && later.figmaImport, undefined, 'no import is started');
+  assert.deepEqual(requests, ['/v1/files/FA/meta'], 'zero document reads: the version check only');
+});

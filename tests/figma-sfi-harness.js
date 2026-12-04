@@ -613,6 +613,8 @@ async function resetSfiState() {
   tokenLookupOverride = null;
   tokenLookupCalls = 0;
   nextFigmaLinkValidation = null;
+  useRealFigmaAutoTrackScan = false;
+  figmaScanDelayMs = 0;
   nextFigmaScanResult = null;
   nextFigmaScanError = null;
   rendererMessages.length = 0;
@@ -697,6 +699,8 @@ module.exports = {
   setToken(value) { storedFigmaToken = value; },
   setScanResult(value) { nextFigmaScanResult = value; },
   setTokenLookup(fn) { tokenLookupOverride = fn; tokenLookupCalls = 0; },
+  // The real parser's read, so requests reach the fake fetch (HTTP boundary).
+  setUseRealAutoTrackScan(value) { useRealFigmaAutoTrackScan = value === true; },
   setLinkValidation(value) { nextFigmaLinkValidation = value; },
   getStoredToken: () => storedFigmaToken,
   // A same-account generation change (the account session's own invalidate,

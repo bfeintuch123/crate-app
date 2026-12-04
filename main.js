@@ -19404,6 +19404,17 @@ function getFigmaSfiCopy(key) {
   return value;
 }
 
+// PR #385: a first import that a Package click released incomplete (its
+// subset published, the Figma baseline pending) never authorizes a review
+// while that click's failure stands (figmaPackageTransferBlocks); the next
+// complete read or a link change clears it.  Same guarantee as fix 6 (Astra
+// r5 High 4) for c5d9eab's provisional rows.
+function isFigmaFirstImportSubsetBlocked(project) {
+  if (!project || !figmaPackageTransferBlocks.has(project.id)) return false;
+  if (!projectLinksFigmaForImport(project) || hasEstablishedFigmaAssetBaseline(project)) return false;
+  return [...(project.files || []), ...(project.pendingFiles || [])].some(file => file && file.source === 'figma-auto');
+}
+
 // --- One Package click (relay 1) ---
 // How long one pre-scan call waits for the click's import before it answers
 // "running" (the renderer asks again at once, under its own 12 s limit).
@@ -32060,7 +32071,8 @@ async function issuePackageReviewSnapshot(projectId, manifest, destinationBindin
   // the state now are both checked.  A first scan that reached its tail
   // without a complete snapshot left no record (v2.4.x behaviour).
   if (hasProvisionalFigmaImportRows(manifest.project) ||
-      hasProvisionalFigmaImportRows(getProjectByIdFast(projectId))) {
+      hasProvisionalFigmaImportRows(getProjectByIdFast(projectId)) ||
+      isFigmaFirstImportSubsetBlocked(getProjectByIdFast(projectId))) {
     // Follow-up round (Astra r5 High 4): after a package scan that could not
     // read everything, its own message (the package would be refused for it
     // anyway); otherwise Crate is still reading the file.
@@ -32247,6 +32259,12 @@ registerTrustedIpcHandler('projects:prepare-package-review', async (event, proje
   if (figmaImportRun) {
     if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(projectId, preScanProofToken);
     return figmaStillReadingResult(getFigmaFirstImportReadBytes(figmaImportRun));
+  }
+  // A release whose after-commit effects have not run yet (the next turn, or
+  // a process that stopped in between): they run now, so the Existing Assets
+  // choice exists before any review of the released rows.
+  if (Number.isSafeInteger(getProjectByIdFast(projectId)?.figmaFirstImportEffectsPendingAt)) {
+    completeFigmaFirstImportDecisionEffects(projectId);
   }
   const accountAuthorization = capturePackageReviewAuthorization();
   if (packageInFlight) {
