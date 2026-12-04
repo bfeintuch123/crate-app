@@ -18,15 +18,16 @@ test.afterEach(() => h.resetSfiState());
 test.after(() => h.cleanupHarness());
 
 const BACKEND = h.SFI_BACKEND;
+const { NODE_TYPES } = require('../provenance');
 
 function cloudDocumentNodes(project) {
   return Object.values((project.provenance && project.provenance.nodes) || {})
-    .filter(node => node && node.type === 'cloud-document');
+    .filter(node => node && node.type === NODE_TYPES.CLOUD_DOCUMENT);
 }
 
 function resourceNodes(project) {
   return Object.values((project.provenance && project.provenance.nodes) || {})
-    .filter(node => node && node.type === 'embedded-resource');
+    .filter(node => node && node.type === NODE_TYPES.EMBEDDED_RESOURCE);
 }
 
 // Holds the next run of `projectId` after staging and before its delta.
@@ -889,7 +890,8 @@ test(`EA-01 (${BACKEND}) the settled batch can still be changed: Include, Skip, 
   assert.equal((await setDecision(project.id, 'skip', afterRestart.key)).success, true);
   // A legacy-included batch is changeable too.
   h.sfi().mutate(project.id, (current) => {
-    current.assetBaseline = { ...current.assetBaseline, status: 'legacy-included', decision: null };
+    // A valid legacy-included baseline carries decision 'include'.
+    current.assetBaseline = { ...current.assetBaseline, status: 'legacy-included', decision: 'include' };
     return current;
   });
   const legacy = await workspaceKey(project.id);
@@ -1049,7 +1051,12 @@ test(`OC-02 (${BACKEND}) a review is never prepared while the click's import run
   const { answer } = (first && first.figmaImport) ? await packageClickScan(project.id) : { answer: first };
   assert.match(String(answer && answer.error), /could not securely retrieve all Figma assets/i, 'the existing Figma retrieval failure');
   const after = await h.callIpcRaw('projects:prepare-package-review', project.id);
-  assert.equal(after.token, undefined, 'no silent local-only review');
+  try {
+    assert.ok(!(after.materializable === true && typeof after.token === 'string'), 'no review that could package (nothing silently left out)');
+    assert.equal((after.files || []).length, 0, 'nothing of the failed import is reviewed');
+  } finally {
+    if (after.token) await h.callIpcRaw('projects:package-review-closed', project.id, after.token);
+  }
 });
 
 

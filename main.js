@@ -16281,7 +16281,7 @@ function getFigmaUnlinkedUnfinishedImportNotice(project) {
 function removeLinkedFigmaUnfinishedImportKeys(project, readFileKeys = null) {
   const keys = getFigmaUnfinishedImportFileKeys(project);
   if (keys.length === 0) return false;
-  const read = readFileKeys instanceof Set ? readFileKeys : new Set();
+  const read = readFileKeys && typeof readFileKeys.has === 'function' ? readFileKeys : new Set();
   const kept = keys.filter(key => !(read.has(key) && isFigmaFileKeyLinked(project, key)));
   if (kept.length === keys.length) return false;
   if (kept.length > 0) project.figmaUnfinishedImportFileKeys = kept;
@@ -16294,9 +16294,13 @@ function removeLinkedFigmaUnfinishedImportKeys(project, readFileKeys = null) {
 function getFigmaCompletelyReadFileKeys(scopeEntries) {
   const keys = new Set();
   for (const entry of Array.isArray(scopeEntries) ? scopeEntries : []) {
-    if (entry && typeof isFigmaFirstImportTargetRead === 'function' && isFigmaFirstImportTargetRead(entry, null)) {
-      keys.add(entry.fileKey.trim());
-    }
+    if (!entry || typeof entry !== 'object') continue;
+    if (typeof entry.readDecision === 'string' && entry.readDecision !== 'read') continue;
+    if (entry.fileFetchStatus !== 'success' || entry.assetFetchStatus !== 'success') continue;
+    if (typeof entry.fileKey !== 'string' || !entry.fileKey.trim()) continue;
+    if (entry.scopeMode !== 'entire-file' &&
+        !(entry.lockStatus === 'locked' && typeof entry.lockedPageId === 'string' && entry.lockedPageId)) continue;
+    keys.add(entry.fileKey.trim());
   }
   return keys;
 }
@@ -16372,7 +16376,10 @@ function completeFigmaAssetBaselineScan(projectId, scanStartedAt = Date.now(), i
       // Older releases established the Figma origin boundary without the
       // shared decision. Repair only after another complete, current scan.
       if (expectedPendingAt !== null) return null;
-      return { changed: false, status: 'established' };
+      // PR #385 (P4): a complete read of a relinked file finishes its legacy
+      // unfinished import on an established project too (A -> B -> A).
+      const retired = removeLinkedFigmaUnfinishedImportKeys(project, readFileKeys);
+      return { changed: retired, status: 'established' };
     }
     if (!Number.isSafeInteger(expectedPendingAt) ||
         project.figmaAssetBaselinePendingAt !== expectedPendingAt) return null;
@@ -17054,6 +17061,23 @@ async function pollFigmaForProjectCore(projectId, isInitialScan = false, activat
   // committed link save's intent is the only thing honoured here.
   const figmaImportState = classifyFigmaImportState(project);
   if (isFigmaFirstImportOwed(figmaImportState) || figmaImportState === 'importing') {
+    if (figmaImportState !== 'importing') {
+      // Without a token the poll ends as it always did (polling stops, the
+      // project says Figma is not connected); an intent waits for the token.
+      const { FigmaParser } = require('./parsers/figma');
+      const ownedToken = await new FigmaParser().getStoredToken();
+      if (!isActiveWatchingProject(projectId, activationToken)) {
+        return { skipped: true, reason: 'watch-session-superseded' };
+      }
+      if (!ownedToken) {
+        stopFigmaPolling(projectId);
+        await submitFigmaCommit(projectId, {
+          ...captureFigmaCommitFence(projectId, activationToken),
+          kind: 'not-connected',
+        });
+        return { skipped: true, reason: 'not-connected' };
+      }
+    }
     const intent = figmaImportState === 'importing' ? null : takeCurrentFigmaFirstImportIntent(projectId);
     if (intent) void startFigmaFirstImport(projectId, 'link-save', { intent }).catch(() => {});
     return { skipped: true, reason: 'figma-first-import-owed' };
@@ -17991,21 +18015,6 @@ function isFigmaFirstImportOwed(state) {
   return state === 'not-imported' || state === 'incomplete';
 }
 
-// The view's import state: counts and phase only, never names or paths.
-function getFigmaFirstImportView(project) {
-  if (!project || typeof project !== 'object') return null;
-  const state = classifyFigmaImportState(project);
-  if (state === 'none' || state === 'established' || state === 'legacy-migratable') return null;
-  const run = figmaFirstImportRuns.get(project.id);
-  return {
-    state,
-    phase: run ? run.phase : null,
-    done: run && Number.isSafeInteger(run.progressDone) ? run.progressDone : null,
-    total: run && Number.isSafeInteger(run.progressTotal) ? run.progressTotal : null,
-    epoch: getFigmaFirstImportEpoch(project.id),
-  };
-}
-
 // --- Run currency ---
 function captureFigmaRunAccount() {
   try {
@@ -18167,7 +18176,8 @@ async function startOrJoinFigmaFirstImport(projectId, trigger, { intent = null }
   advanceFigmaFirstImportEpoch(projectId);
   invalidatePackageReviewForProject(projectId);
   sendToRenderer('project:updated', { projectId });
-  emitFigmaScanProgress(projectId, { phase: 'reading' });
+  // Progress starts when a document read starts (the read reports it), as
+  // for every poll: nothing is announced for a read that never happens.
   run.started.resolve(startResult);
   setImmediate(() => { void runFigmaFirstImport(run); });
   return { result: startResult, run };
@@ -18186,6 +18196,8 @@ async function runFigmaFirstImportForScan(projectId) {
   if (reason === 'rate-limited') {
     const retryAt = getFigmaRateLimitRetryAt(projectId);
     const now = Date.now();
+    // A Scan Now refused by an active cooldown gives the poll's notice.
+    if (result.outcome === 'refused' && retryAt > now) applyFigmaFirstImportRateLimitNotice(projectId, retryAt, now);
     return {
       skipped: true,
       rateLimited: true,
@@ -18254,6 +18266,9 @@ function endFigmaFirstImportRun(run, outcome) {
   }
   const released = outcome && (outcome.kind === 'released-complete' || outcome.kind === 'released-incomplete');
   const unlinkedBeforeRelease = !released && getFigmaScopeRevision(run.projectId) !== run.scopeRevision;
+  if (!released && !unlinkedBeforeRelease && outcome && outcome.reason !== 'not-current' && outcome.reason !== 'account') {
+    try { noteFigmaFirstImportDiscardReceipt(run); } catch (_) {}
+  }
   const downloadedPaths = unlinkedBeforeRelease
     ? (run.items || []).map(item => item && item.localPath).filter(Boolean)
     : [];
@@ -18353,8 +18368,10 @@ async function runFigmaFirstImportPhases(run) {
     return discarded('auth-failed');
   }
   if (job.isRateLimited) {
-    updateFigmaSessionRateLimitWarning(projectId, job.rateLimitRetryAt);
-    sendToRenderer('project:updated', { projectId });
+    // The same notice a rate-limited poll gave (warning, scan-complete with
+    // the retry time); its scope status is written as a receipt below.
+    applyFigmaFirstImportRateLimitNotice(projectId, job.rateLimitRetryAt, run.scanStartedAt);
+    run.scopeEntries = (job.scanResult && job.scanResult.scopeEntries) || [];
     return discarded('rate-limited');
   }
   run.scopeEntries = (job.scanResult && job.scanResult.scopeEntries) || [];
@@ -18405,7 +18422,8 @@ async function runFigmaFirstImportPhases(run) {
           .then(urls => figmaRefreshedUrlsByDedupKey(assets, urls))
           .catch((error) => {
             if (isFigmaFirstImportRunCurrent(run)) {
-              noteFigmaRefreshRejection(projectId, error, { activationToken: run.activationToken, packageScan: true });
+              const rejected = noteFigmaRefreshRejection(projectId, error, { activationToken: run.activationToken, packageScan: true });
+              if (rejected === 'auth') run.authFailed = true;
             }
             throw error;
           }),
@@ -18417,6 +18435,7 @@ async function runFigmaFirstImportPhases(run) {
       }
     );
   }
+  if (run.authFailed) return discarded('auth-failed');
   if (!isFigmaFirstImportRunCurrent(run) || downloads.aborted) return discarded('not-current');
   run.failed += downloads.counts && Number.isSafeInteger(downloads.counts.failed) ? downloads.counts.failed : 0;
   run.downloadsComplete = downloads.complete === true;
@@ -18452,18 +18471,37 @@ async function runFigmaFirstImportPhases(run) {
   }
 
   // W: the release, with at most FIGMA_RELEASE_MAX_REBASE_ROUNDS rebases.
-  for (let round = 0; ; round++) {
+  // Like every Figma write (#372), it runs in this project's watcher slot, so
+  // it never interleaves with a local snapshot or scan operation.
+  const slotDeadline = Date.now() + FIGMA_FIRST_IMPORT_PACKAGE_WAIT_MS;
+  for (let round = 0; ; ) {
     const waited = await waitForFigmaFirstImportPackageQuiet(run);
     if (waited !== true) return discarded(waited);
-    noteFigmaFirstImportPhase(run, 'W');
-    figmaFirstImportCounters.releaseAttempts += 1;
-    run.releaseAttempts = (run.releaseAttempts || 0) + 1;
-    let release;
-    try {
-      release = releaseFigmaFirstImport(run);
-    } catch (error) {
+    const slot = await runBackgroundWatcherOperation(projectId, 'figma-first-import-release', () => {
+      if (!isFigmaFirstImportRunCurrent(run)) return { releaseError: figmaReleaseError('not-current') };
+      noteFigmaFirstImportPhase(run, 'W');
+      figmaFirstImportCounters.releaseAttempts += 1;
+      run.releaseAttempts = (run.releaseAttempts || 0) + 1;
+      try {
+        return { released: releaseFigmaFirstImport(run) };
+      } catch (error) {
+        return { releaseError: error };
+      }
+    }, { awaitDeferred: true });
+    if (!slot || (!slot.released && !slot.releaseError)) {
+      // The slot is busy or refused (a coalesced operation, a package scan):
+      // ask again shortly, within the same bound as the package wait.
+      if (!isFigmaFirstImportRunCurrent(run)) return discarded('not-current');
+      if (Date.now() >= slotDeadline) return discarded('release-slot-timeout');
+      await new Promise(resolve => setTimeout(resolve, FIGMA_FIRST_IMPORT_PACKAGE_POLL_MS));
+      continue;
+    }
+    let release = slot.released || null;
+    if (slot.releaseError) {
+      const error = slot.releaseError;
       run.phase = 'S';
       if (error && error._crateFigmaRelease === 'rebase' && round < FIGMA_RELEASE_MAX_REBASE_ROUNDS) {
+        round += 1;
         const rebased = await rebaseFigmaFirstImportDelta(run);
         if (rebased !== true) return discarded(rebased || 'rebase-failed');
         if (!isFigmaFirstImportRunCurrent(run)) return discarded('not-current');
@@ -18488,6 +18526,99 @@ async function runFigmaFirstImportPhases(run) {
     scheduleFigmaFirstImportEffects(run, outcome);
     return outcome;
   }
+}
+
+function applyFigmaFirstImportRateLimitNotice(projectId, retryAt, scanStartedAt = Date.now()) {
+  if (!Number.isSafeInteger(retryAt) || retryAt <= 0) return;
+  const changed = updateFigmaSessionRateLimitWarning(projectId, retryAt);
+  if (changed) sendToRenderer('project:updated', { projectId });
+  applyFigmaNoticeOutcome(projectId, { kind: 'rate-limit-backoff', retryAt, scanStartedAt, warning: figmaRateLimitWarning() });
+}
+
+// A discarded run whose read finished (not superseded): Figma's answer is
+// written as a receipt, exactly the status a poll's read wrote before any
+// row (lock, page, fetch statuses, failure category, warning; the stored
+// scan state; a cleared backoff), and the renderer gets the same
+// scan-complete.  No row, provenance or history of the run is written.
+function noteFigmaFirstImportDiscardReceipt(run) {
+  const job = run.job;
+  if (!job || job.kind !== 'scan' || job.authFailed) return;
+  const projectId = run.projectId;
+  if (getFigmaScopeRevision(projectId) !== run.scopeRevision ||
+      figmaConnectionGeneration !== run.connectionGeneration ||
+      watchingActivationTokens.get(projectId) !== run.activationToken) return;
+  const scopeEntries = (job.scanResult && job.scanResult.scopeEntries) || [];
+  try {
+    const merged = mutateProject(projectId, (project) => {
+      const session = project.figmaSession;
+      let changed = false;
+      if (!(session && session.startedAt === project.watchStartedAt && session.scopeMode === getProjectFigmaScopeMode(project))) {
+        project.figmaSession = buildFigmaSessionSnapshot(project, store.get('settings') || {});
+        changed = true;
+      }
+      if (applyFigmaScopeEntriesToSessionInPlace(project, scopeEntries)) changed = true;
+      return { changed };
+    }, { persistIfChanged: true, trustResultChanged: true });
+    if (merged && merged.changed) sendToRenderer('project:updated', { projectId });
+  } catch (error) {
+    console.warn('[crate][figma] first-import receipt failed:', sanitizeFigmaRendererIssue(error));
+  }
+  if (job.isRateLimited) return;
+  try {
+    noteFigmaReadWritten(projectId, job.readKeys, job.readSequence, job.readKeySequences);
+    recordFigmaScanStateAfterRead({
+      projectId,
+      scopeEntries,
+      decisions: job.decisions || new Map(),
+      ingestionComplete: false,
+      manifests: job.manifests || null,
+      readSequence: job.readSequence,
+    });
+    if (!(figmaRateLimitBackoffSetAt.get(projectId) > run.scanStartedAt) && clearFigmaRateLimitState(projectId)) {
+      sendToRenderer('project:updated', { projectId });
+    }
+    figmaScanTimestamps.set(projectId, run.scanStartedAt);
+    sendFigmaFirstImportScanComplete(run, 0);
+  } catch (error) {
+    console.warn('[crate][figma] first-import receipt failed:', sanitizeFigmaRendererIssue(error));
+  }
+}
+
+// The scan-complete message a poll's tail sent, for a first import.
+function sendFigmaFirstImportScanComplete(run, addedCount) {
+  const projectId = run.projectId;
+  const job = run.job || {};
+  const scanResult = job.scanResult || { files: [], errors: [], warnings: [], scopeEntries: [] };
+  const files = Array.isArray(scanResult.files) ? scanResult.files : [];
+  const activeProject = getProjectByIdFast(projectId);
+  const activeWarnings = (((activeProject || {}).figmaSession || {}).warnings) || [];
+  const hasAssets = (job.assetsFound || 0) > 0;
+  if (!hasAssets) {
+    const errors = sanitizeFigmaRendererIssues(scanResult.errors || []);
+    const sessionWarning = sanitizeFigmaRendererIssue(activeWarnings[0] || (scanResult.warnings && scanResult.warnings[0]), null);
+    const noFiles = files.length === 0 && ((job.teamIds || []).length > 0 || (job.fileKeys || []).length > 0);
+    sendToRenderer('figma:scan-complete', {
+      projectId, filesFound: files.length, assetsFound: 0, addedCount: 0,
+      errors, timestamp: Date.now(),
+      warning: noFiles ? (sessionWarning || 'No recent Figma files found. Make sure your file was modified recently.') : sessionWarning,
+      candidateDiagnostics: job.candidateDiagnostics || null,
+    });
+    return;
+  }
+  const hasAssetFetchFailure = (scanResult.scopeEntries || []).some(entry => (
+    entry && (entry.fileFetchStatus !== 'success' || entry.assetFetchStatus !== 'success')
+  ));
+  const keepScanIssues = addedCount === 0 || hasAssetFetchFailure;
+  sendToRenderer('figma:scan-complete', {
+    projectId,
+    filesFound: files.length,
+    assetsFound: job.assetsFound || 0,
+    addedCount,
+    errors: keepScanIssues ? sanitizeFigmaRendererIssues(scanResult.errors || []) : [],
+    timestamp: Date.now(),
+    warning: sanitizeFigmaRendererIssue(activeWarnings[0] || (keepScanIssues ? (scanResult.warnings && scanResult.warnings[0]) : null), null),
+    candidateDiagnostics: job.candidateDiagnostics || null,
+  });
 }
 
 function noteFigmaFirstImportAuthReceipt(run) {
@@ -19078,13 +19209,11 @@ function mergeFigmaLedgerEntries(currentEntry, runEntry, baseJson) {
     const ms = Date.parse(observation && observation.observedAt);
     return Number.isFinite(ms) ? ms : 0;
   };
-  observations.sort((a, b) => observedAt(b) - observedAt(a));
-  const bound = Math.max(
-    (currentEntry.observations || []).length,
-    (runEntry.observations || []).length,
-    baseObservations.size
-  );
-  merged.observations = observations.slice(0, Math.max(bound, 1));
+  // The existing rule (recordLiveEvidence): oldest first, the newest
+  // MAX_LIVE_EVIDENCE_OBSERVATIONS_PER_CANDIDATE kept.
+  observations.sort((a, b) => observedAt(a) - observedAt(b));
+  void baseObservations;
+  merged.observations = observations.slice(-MAX_LIVE_EVIDENCE_OBSERVATIONS_PER_CANDIDATE);
   const currentRank = getLiveCaptureStateRank(normalizeLiveCaptureState(currentEntry.strongestState, LIVE_CAPTURE_STATES.IGNORED));
   const runRank = getLiveCaptureStateRank(normalizeLiveCaptureState(runEntry.strongestState, LIVE_CAPTURE_STATES.IGNORED));
   if (runRank > currentRank) merged.strongestState = runEntry.strongestState;
@@ -19283,6 +19412,8 @@ function scheduleFigmaFirstImportEffects(run, outcome) {
     accountGeneration: run.account ? run.account.generation : null,
   };
   // The run ends in the commit turn (its finally); the effects run later.
+  // Its held summaries are taken now (the end drops the run's references).
+  run.releasedSummaries = (run.heldSummaries || []).slice();
   setImmediate(() => {
     try {
       applyFigmaFirstImportEffects(run, outcome, fence);
@@ -19338,16 +19469,7 @@ function applyFigmaFirstImportEffects(run, outcome, fence) {
       lastFileActivity.set(projectId, Date.now());
       inactivityNotified.delete(projectId);
     }
-    sendToRenderer('figma:scan-complete', {
-      projectId,
-      filesFound: Array.isArray(job.scanResult?.files) ? job.scanResult.files.length : 0,
-      assetsFound: job.assetsFound || 0,
-      addedCount: outcome.rows || 0,
-      errors: outcome.kind === 'released-complete' ? [] : sanitizeFigmaRendererIssues(job.scanResult?.errors || []),
-      timestamp: Date.now(),
-      warning: null,
-      candidateDiagnostics: job.candidateDiagnostics || null,
-    });
+    sendFigmaFirstImportScanComplete(run, outcome.rows || 0);
   });
 }
 
@@ -19388,10 +19510,10 @@ function recoverFigmaFirstImportEffectsAtStartup() {
 // Document summaries a run's read completed are kept by the run and become
 // reusable only after its release (D3 reuse never sees a discarded run's read).
 function flushFigmaFirstImportSummaries(run) {
-  for (const held of run.heldSummaries || []) {
+  for (const held of run.releasedSummaries || []) {
     rememberFigmaDocumentSummary(run.projectId, held.identity, held.changeToken, held.fence, held.summary);
   }
-  run.heldSummaries = [];
+  run.releasedSummaries = [];
 }
 
 // The release waits while a package of this project is in flight (bounded).
@@ -19481,7 +19603,6 @@ async function continuePackageThroughFigmaFirstImport(projectId) {
     if (!operation.current()) return null;
     if (!outcome) return { figmaImport: figmaFirstImportStatusResult(run, 'running') };
     if (outcome.kind === 'released-complete') return null;
-    if (outcome.kind === 'discarded' && outcome.reason === 'not-current') return null;
     // Released incomplete, or nothing could be imported: no package, with the
     // existing message for a Figma retrieval that did not finish.
     return figmaFirstImportPackageBlocked(projectId);
@@ -27452,23 +27573,8 @@ registerTrustedIpcHandler('projects:get-all', () => {
     if (typeof bumpAllFigmaContainerRevisions === 'function') bumpAllFigmaContainerRevisions();
     for (const project of projects) scheduleNeedsSaveNotificationSync(project.id);
   }
-  return projects.map(project => withFigmaFirstImportViewFields(project, getIllustratorScopedProjectView(project)));
+  return projects.map(getIllustratorScopedProjectView);
 });
-
-// PR #385: the view of a project that owes or runs its first import, or
-// whose Existing Assets decision waits for its Figma population.  Counts and
-// states only; added only when they apply.
-function withFigmaFirstImportViewFields(project, view) {
-  if (!view || typeof view !== 'object') return view;
-  const figmaFirstImport = getFigmaFirstImportView(project);
-  const decisionDeferred = project?.assetBaseline?.status === 'decision-required' && !isExistingAssetsDecisionPresentable(project);
-  if (!figmaFirstImport && !decisionDeferred) return view;
-  return {
-    ...view,
-    ...(figmaFirstImport ? { figmaFirstImport } : {}),
-    ...(decisionDeferred ? { existingAssetsDecisionDeferred: true } : {}),
-  };
-}
 
 registerTrustedIpcHandler('projects:create', async (event, name, projectType = 'automatic', figmaScopeMode = FIGMA_SCOPE_CURRENT_PAGE, figmaUrl = null) => {
   const assertAccountCurrent = captureAccountAuthorization();
@@ -34560,8 +34666,8 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
   } finally {
     if (reviewedPackageSources) await reviewedPackageSources.close();
     if (packageActivation) packageActivation.close();
-    packageInFlight = false;
     packageInFlightProjectId = null;
+    packageInFlight = false;
     // Packaging held every project's Figma commits.
     retryPendingFigmaCommits(null);
   }

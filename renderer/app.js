@@ -6974,16 +6974,22 @@ function setupEventListeners() {
     if (!projectId) return;
 
     const project = state.projects.find(p => p.id === projectId);
-    // PR #385 (D-4): a decision waiting for its Figma population is not shown.
+    // PR #385: derived from the project view itself.  A project that links
+    // Figma and has not established its Figma baseline still owes (or runs)
+    // its first import: its Existing Assets decision waits for that
+    // population (D-4), and Package goes through the import (relay 1).
+    const linksFigma = !!project && ((project.figmaTrackedFiles || []).length > 0 ||
+      (project.figmaSession?.teamIds || []).length > 0);
+    const figmaBaselinePending = linksFigma && !Number.isSafeInteger(project.figmaAssetBaselineEstablishedAt);
     if (project && project.assetBaseline && project.assetBaseline.status === 'decision-required' &&
-        project.existingAssetsDecisionDeferred !== true) {
+        !figmaBaselinePending) {
       await showExistingAssetsDecisionModal(project);
       return;
     }
     // PR #385 (relay 1): a project whose first Figma import is owed or
     // running packages through that import, even with no file yet.
-    const figmaImportState = project && project.figmaFirstImport ? project.figmaFirstImport.state : null;
-    const packagesThroughFigmaImport = figmaImportState === 'not-imported' || figmaImportState === 'importing';
+    const packagesThroughFigmaImport = figmaBaselinePending && project.status === 'watching' &&
+      !(project.files || []).some(file => file && file.source === 'figma-auto');
     if (!project || (project.files.length === 0 && !packagesThroughFigmaImport)) {
       showToast('No files captured. Add files to package.');
       return;

@@ -19,6 +19,43 @@ const { createAutomaticPackageReviewCaller } = require('./package-review-ipc-hel
 
 const SFI_BACKEND = process.env.CRATE_SFI_BACKEND === 'sqlite' ? 'sqlite' : 'fallback';
 const originalSetTimeout = global.setTimeout;
+const originalSetInterval = global.setInterval;
+const originalClearInterval = global.clearInterval;
+const originalClearTimeout = global.clearTimeout;
+
+// main.js keeps app-lifetime timers (60 s Figma pollers, the inactivity
+// checker, watcher intervals).  The app ends them by quitting; a test file
+// must end them itself, or its process never exits (probe #396 hung here
+// after the last test).  Every timer is tracked and cleared at the end.
+const activeIntervals = new Set();
+const activeTimeouts = new Set();
+global.setInterval = function trackedSetInterval(fn, delay, ...args) {
+  const timer = originalSetInterval(fn, delay, ...args);
+  activeIntervals.add(timer);
+  return timer;
+};
+global.clearInterval = function trackedClearInterval(timer) {
+  activeIntervals.delete(timer);
+  return originalClearInterval(timer);
+};
+global.setTimeout = function trackedSetTimeout(fn, delay, ...args) {
+  let timer;
+  const wrapped = (...wrappedArgs) => {
+    activeTimeouts.delete(timer);
+    return fn(...wrappedArgs);
+  };
+  timer = originalSetTimeout(wrapped, delay, ...args);
+  activeTimeouts.add(timer);
+  return timer;
+};
+global.clearTimeout = function trackedClearTimeout(timer) {
+  activeTimeouts.delete(timer);
+  return originalClearTimeout(timer);
+};
+function clearTrackedTimers() {
+  for (const timer of [...activeIntervals]) global.clearInterval(timer);
+  for (const timer of [...activeTimeouts]) global.clearTimeout(timer);
+}
 const originalHomedir = os.homedir;
 const TEST_HOME = fs.mkdtempSync(path.join(os.tmpdir(), `crate-sfi-test-home-${SFI_BACKEND}-`));
 const TEST_USER_DATA = path.join(TEST_HOME, 'user-data');
@@ -668,6 +705,11 @@ function parseFirstImportLines(lines, kind) {
 }
 
 function cleanupHarness() {
+  clearTrackedTimers();
+  global.setInterval = originalSetInterval;
+  global.clearInterval = originalClearInterval;
+  global.setTimeout = originalSetTimeout;
+  global.clearTimeout = originalClearTimeout;
   os.homedir = originalHomedir;
   try { fs.rmSync(TEST_HOME, { recursive: true, force: true }); } catch (_) {}
 }

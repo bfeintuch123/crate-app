@@ -31,6 +31,7 @@ if (!BASE_REFERENCE) {
     '  openFigmaInitialSnapshotGate, settleFigmaInitialSnapshotGate, runAfterFigmaInitialSnapshot, dropFigmaInitialSnapshotGate,\n' +
     '  markFigmaTestScanInFlight(projectId, active) { if (active) scanInFlight.add(projectId); else scanInFlight.delete(projectId); },\n' +
     '  readFigmaScanStateRow, getFigmaScopeKey, advanceFigmaConnectionGeneration,\n' +
+    '  recordFigmaFirstImportIntent: (typeof recordFigmaFirstImportIntent === "function" ? recordFigmaFirstImportIntent : () => null),\n' +
     '  captureProjectOperation,\n  runScanOnOpen');
 }
 const compiled = new Module(harnessPath, module);
@@ -60,6 +61,12 @@ function fasterLinkingCases() {
     stored.figmaTrackedFiles = [{ key: FILE_KEY, requestedPageId: '1:1', requestedNodeId: null }];
     stored.figmaSession = null;
     roundTripFakeStore();
+    // PR #385 (run 348): the link written above stands for the user's
+    // committed link save, which asks for the first import; a paused project
+    // keeps the request until Start Watching (Bryant's approved trigger: a
+    // link save, never a background resume).  Start Watching then runs that
+    // import alongside the initial snapshot, which is what this suite checks.
+    if (!BASE_REFERENCE) metadataTestHooks.recordFigmaFirstImportIntent(created.id);
 
     let releaseSnapshot = null;
     const snapshotGate = figmaFirst ? new Promise(resolve => { releaseSnapshot = resolve; }) : null;

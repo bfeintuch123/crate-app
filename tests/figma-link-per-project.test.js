@@ -628,6 +628,8 @@ const mainCompile = Module.prototype._compile;
 Module.prototype._compile = function compileWithCleanupQueueAccessor(content, filename) {
   if (filename === mainPath) {
     content += '\n;globalThis.__crateTestProjectCacheCleanupQueue = () => projectCacheCleanupQueue;\n';
+    // PR #385: whether a project's first Figma import is running (read-only).
+    content += '\n;globalThis.__crateTestFigmaFirstImportRunning = (id) => figmaFirstImportRuns.has(id);\n';
     // PR-4 structural round (Astra r4 probe): a test may hold Package Review
     // preparation at its locator refresh.  Unset, the original is called
     // directly, with no extra turn.
@@ -1613,7 +1615,9 @@ test('a Figma scan for a replaced link cannot ingest old assets or establish the
   assert.equal(fresh.figmaTrackedFiles[0].key, 'FIG33');
   assert.equal(fresh.files.some(file => file.figmaAssetIdentity === staleAsset.imageRef), false);
   assert.equal(fresh.figmaAssetBaselineEstablishedAt, undefined);
-  assert.equal(Number.isSafeInteger(fresh.figmaAssetBaselinePendingAt), true);
+  // PR #385 (run 348): a first import that fails or is superseded is discarded whole; it writes no
+  // pending lock (c5d9eab's lock came from the read itself).  The baseline stays unestablished.
+  assert.equal(fresh.figmaAssetBaselinePendingAt, undefined);
 
   figmaScanDelayMs = 0;
   storedFigmaToken = 'test-token';
@@ -1671,7 +1675,9 @@ test('a Figma scan for a removed link cannot ingest the old assets or establish 
   assert.deepEqual(fresh.figmaTrackedFiles, []);
   assert.equal(fresh.files.some(file => file.figmaAssetIdentity === staleAsset.imageRef), false);
   assert.equal(fresh.figmaAssetBaselineEstablishedAt, undefined);
-  assert.equal(Number.isSafeInteger(fresh.figmaAssetBaselinePendingAt), true);
+  // PR #385 (run 348): a first import that fails or is superseded is discarded whole; it writes no
+  // pending lock (c5d9eab's lock came from the read itself).  The baseline stays unestablished.
+  assert.equal(fresh.figmaAssetBaselinePendingAt, undefined);
 });
 
 test('a scan that completes during replacement preflight is fenced from the old link', async () => {
@@ -1726,7 +1732,9 @@ test('a scan that completes during replacement preflight is fenced from the old 
   assert.equal(fresh.figmaTrackedFiles[0].key, 'FIG22');
   assert.equal(fresh.files.some(file => file.figmaAssetIdentity === 'img-preflight-window-old'), false);
   assert.equal(fresh.figmaAssetBaselineEstablishedAt, undefined);
-  assert.equal(Number.isSafeInteger(fresh.figmaAssetBaselinePendingAt), true);
+  // PR #385 (run 348): a first import that fails or is superseded is discarded whole; it writes no
+  // pending lock (c5d9eab's lock came from the read itself).  The baseline stays unestablished.
+  assert.equal(fresh.figmaAssetBaselinePendingAt, undefined);
 
   const newLinkAsset = {
     url: 'https://cdn.figma.example/new-link-first-asset.png',
@@ -3448,9 +3456,16 @@ test('Figma cooldown survives pause and restart until package-time recovery succ
   await new Promise(resolve => originalSetTimeout(resolve, Math.max(0, retryAt - Date.now()) + 30));
 
   const callsBeforeRecovery = figmaScanInvocationCount;
-  const recoveredPackageScan = await callIpc('projects:pre-package-scan', project.id);
+  let recoveredPackageScan = await callIpc('projects:pre-package-scan', project.id);
+  while (recoveredPackageScan && recoveredPackageScan.figmaImport) {
+    recoveredPackageScan = await callIpc('projects:pre-package-scan', project.id);
+  }
   assert.equal(recoveredPackageScan.error, undefined);
-  assert.equal(figmaScanInvocationCount, callsBeforeRecovery + 1);
+  // PR #385 (run 348): the click imports (one read), then its package scan
+  // checks the version and reuses that import.  This test's parser stub
+  // answers both through autoTrackScan, so it counts two; at the HTTP
+  // boundary the second is a version check only (OC-04).
+  assert.equal(figmaScanInvocationCount, callsBeforeRecovery + 2);
   assert.equal(fakeStoreInstance.get('usage.packagesThisMonth'), usageBeforeRecovery);
 
   const recoveredProject = (await callIpc('projects:get-all')).find(item => item.id === project.id);
@@ -3626,7 +3641,9 @@ test('package-time Current Page scope blocks when the Figma file fetch succeeds 
     assert.match(scan.error, /could not securely retrieve all Figma assets/i);
     const categorized = (await callIpc('projects:get-all')).find(item => item.id === project.id);
     assert.equal(categorized.figmaSession.trackedFiles[0].failureCategory, 'scope');
-    assert.equal(Number.isSafeInteger(categorized.figmaAssetBaselinePendingAt), true);
+    // PR #385 (run 348): a first import that fails or is superseded is discarded whole; it writes no
+    // pending lock (c5d9eab's lock came from the read itself).  The baseline stays unestablished.
+    assert.equal(categorized.figmaAssetBaselinePendingAt, undefined);
     assert.equal(categorized.figmaAssetBaselineEstablishedAt, undefined);
 
     const outputDir = path.join(tmpRoot, 'out');
@@ -3735,6 +3752,10 @@ test('explicit Current Page Only packages only locked-page Figma assets', async 
       'current-page',
       'https://www.figma.com/file/FIG22/Brand-Cloud?page-id=1%3A1'
     );
+    // PR #385 (run 348): creating with a link starts its first import (a link
+    // save); let it end before rows are added by hand.
+    await waitForCondition(() => !globalThis.__crateTestFigmaFirstImportRunning(project.id),
+      'the creation\'s first import ended', 3000);
     const inScopePath = path.join(tmpRoot, 'in-scope.png');
     const outOfScopePath = path.join(tmpRoot, 'out-of-scope.png');
     fs.writeFileSync(inScopePath, 'in scope asset');
@@ -4182,7 +4203,9 @@ test('pre-package Figma download failure blocks output until a clean retry succe
     const scan = await callIpc('projects:pre-package-scan', project.id);
     assert.match(scan.error, /could not securely retrieve all Figma assets/i);
     const failedProject = (await callIpc('projects:get-all')).find(item => item.id === project.id);
-    assert.equal(Number.isSafeInteger(failedProject.figmaAssetBaselinePendingAt), true);
+    // PR #385 (run 348): a first import that fails or is superseded is discarded whole; it writes no
+    // pending lock (c5d9eab's lock came from the read itself).  The baseline stays unestablished.
+    assert.equal(failedProject.figmaAssetBaselinePendingAt, undefined);
     assert.equal(failedProject.figmaAssetBaselineEstablishedAt, undefined);
 
     const outputDir = path.join(tmpRoot, 'blocked-output');
@@ -4324,7 +4347,9 @@ test('pre-package recovery requires one successful candidate for every tracked F
   const incompleteScan = await callIpc('projects:pre-package-scan', project.id);
   assert.match(incompleteScan.error, /could not securely retrieve all Figma assets/i);
   const incompleteProject = (await callIpc('projects:get-all')).find(item => item.id === project.id);
-  assert.equal(Number.isSafeInteger(incompleteProject.figmaAssetBaselinePendingAt), true);
+  // PR #385 (run 348): a first import that fails or is superseded is discarded whole; it writes no
+  // pending lock (c5d9eab's lock came from the read itself).  The baseline stays unestablished.
+  assert.equal(incompleteProject.figmaAssetBaselinePendingAt, undefined);
   assert.equal(incompleteProject.figmaAssetBaselineEstablishedAt, undefined);
 
   nextFigmaScanResult = figmaScanResult([], [
@@ -4370,7 +4395,9 @@ test('pre-package scan keeps the Figma transfer block when asset ingestion is in
   assert.equal(fs.existsSync(outputDir), false);
   const fresh = (await callIpc('projects:get-all')).find(item => item.id === project.id);
   assert.equal(fresh.files.length, 0);
-  assert.equal(Number.isSafeInteger(fresh.figmaAssetBaselinePendingAt), true);
+  // PR #385 (run 348): a first import that fails or is superseded is discarded whole; it writes no
+  // pending lock (c5d9eab's lock came from the read itself).  The baseline stays unestablished.
+  assert.equal(fresh.figmaAssetBaselinePendingAt, undefined);
   assert.equal(fresh.figmaAssetBaselineEstablishedAt, undefined);
 });
 
@@ -4692,8 +4719,9 @@ test('main-process Figma logs redact tracked URLs, signed URLs, and local asset 
   assert.match(output, /trackedFileCount=1/);
   assert.match(output, /"keyPresent":true/);
   // PR-4: per-asset lines became per-batch counts.
-  assert.match(output, /import batch \(poll\) 1: ready=1 downloaded=1/);
-  assert.match(output, /import write \(poll\): added=1 items=1/);
+  // PR #385 (run 348): the first import is staged and released once.
+  assert.match(output, /import batch \(first-import\) 1: ready=1 downloaded=1/);
+  assert.match(output, /import release \(first-import\): rows=1 /);
   assert.match(output, /\[redacted-url\]/);
   assert.doesNotMatch(output, /FIGLOG/);
   assert.doesNotMatch(
@@ -5146,6 +5174,12 @@ async function createConnectedFigmaProject(name, scopeMode = 'current-page') {
     'https://www.figma.com/file/FIG22/Brand-Cloud?page-id=1%3A1'
   );
   await new Promise(resolve => originalSetTimeout(resolve, 20));
+  // PR #385 (run 348): with a token, creating with a link starts the first
+  // import (a link save); tests begin after it has ended.
+  if (project && project.id) {
+    await waitForCondition(() => !globalThis.__crateTestFigmaFirstImportRunning(project.id),
+      'the creation\'s first import ended', 3000);
+  }
   return project;
 }
 
@@ -5565,13 +5599,19 @@ test('stored scan state survives the launch-time account check, and a real sign-
 test('after a 429 on the document, a later poll does not start a new cooldown from the stored result', async () => {
   const project = await createConnectedFigmaProject('Figma No Replayed Rate Limit');
   const apiRequests = [];
-  let limitDocument = true;
+  let limitDocument = false;
   useRealFigmaAutoTrackScan = true;
   fetchHandler = metaAndDocument(apiRequests, {
     '/v1/files/FIG22': () => (limitDocument
       ? figmaApiResponse(429, {}, { 'retry-after': '1' })
       : figmaApiResponse(200, EMPTY_PAGE_DOCUMENT)),
   });
+  // PR #385 (run 348): timers read only established projects (a first
+  // import is user-started), so the stored-result rule is checked on a
+  // later read: the first import is an empty, complete read.
+  assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+  assert.equal(Number.isSafeInteger((await projectById(project.id)).figmaAssetBaselineEstablishedAt), true);
+  limitDocument = true;
   const limited = await callIpc('figma:scan-project', project.id);
   assert.equal(limited.rateLimited, true);
   await new Promise(resolve => originalSetTimeout(resolve, 1200));
@@ -5613,11 +5653,18 @@ test('a failed image download keeps the file from being skipped as unchanged', a
   useRealFigmaAutoTrackScan = true;
   const imageDocument = { version: '7', document: { id: '0:0', type: 'DOCUMENT', children: [{ id: '1:1', type: 'CANVAS', name: 'Page One', children: [
     { id: '2:1', type: 'RECTANGLE', name: 'Hero', fills: [{ type: 'IMAGE', imageRef: 'img-hero' }] }] }] } };
+  let documentReady = false;
   fetchHandler = metaAndDocument(apiRequests, {
-    '/v1/files/FIG22': () => figmaApiResponse(200, imageDocument),
+    '/v1/files/FIG22': () => figmaApiResponse(200, documentReady ? imageDocument : EMPTY_PAGE_DOCUMENT),
     '/v1/files/FIG22/images': () => figmaApiResponse(200, { meta: { images: { 'img-hero': 'https://cdn.figma.example/hero.png' } } }),
     '/hero.png': () => figmaApiResponse(500, {}),
   });
+  // PR #385 (run 348): timers read only established projects, so the image
+  // whose download fails arrives in a later read (Scan Now); the first
+  // import is an empty, complete read.
+  assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+  assert.equal(Number.isSafeInteger((await projectById(project.id)).figmaAssetBaselineEstablishedAt), true);
+  documentReady = true;
   assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
   rendererMessages.length = 0;
   apiRequests.length = 0;
@@ -5883,6 +5930,8 @@ test('a background read held by a package scan never overwrites the package scan
   const project = await callIpc('projects:create', 'Figma Node Moved', 'branding', 'current-page',
     'https://www.figma.com/file/FIG22/Brand-Cloud?node-id=2-1');
   await new Promise(resolve => originalSetTimeout(resolve, 20));
+  await waitForCondition(() => !globalThis.__crateTestFigmaFirstImportRunning(project.id),
+    'the creation\'s first import ended', 3000);
   const pageEntry = (pageId, pageName) => ({ ...LANE_SCOPE_ENTRY, lockedPageId: pageId, lockedPageName: pageName });
   const pageAsset = (name, pageId, pageName) => ({ ...laneAsset(name), name: `Asset ${pageName}`, figmaPageId: pageId, figmaPageName: pageName });
   let releaseA;
@@ -5896,6 +5945,12 @@ test('a background read held by a package scan never overwrites the package scan
     if (String(rawUrl).includes('page-b')) { startedB = true; await gateB; }
     return { ok: true, status: 200, buffer: async () => Buffer.from(`bytes ${String(rawUrl).split('?')[0]}`), json: async () => ({}) };
   };
+  // PR #385 (run 348): a background read racing a package scan is a LATER
+  // import's (a first import is staged, and a Package click joins it), so
+  // the first import is an empty, complete read of Page A.
+  nextFigmaScanResult = figmaScanResult([], [pageEntry('1:1', 'Page A')]);
+  assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+  assert.equal(Number.isSafeInteger((await projectById(project.id)).figmaAssetBaselineEstablishedAt), true);
   try {
     // A background read finds node 2:1 on Page A and is downloading its asset.
     nextFigmaScanResult = figmaScanResult([pageAsset('page-a', '1:1', 'Page A')], [pageEntry('1:1', 'Page A')]);
@@ -7325,7 +7380,10 @@ test('PR-4 structural round (Sol r4): a paused first import keeps its rows provi
     assert.equal(paused.assetBaseline?.decision ?? null, null);
 
     review = await callIpcRaw('projects:prepare-package-review', project.id);
-    assert.equal(typeof review?.token, 'undefined',
+    // With nothing published the review is the unavailable "no files" one;
+    // it can never package (same guarantee, stated as for the other first-
+    // import regressions above).
+    assert.ok(!(review?.materializable === true && typeof review?.token === 'string'),
       'an interrupted first import cannot authorize a Package Review');
   } finally {
     release();

@@ -9942,10 +9942,10 @@ test('OC-03 one Package click on a never-imported Figma project asks again while
     type: 'branding',
     status: 'watching',
     files: [],
-    figmaFirstImport: { state: 'not-imported', phase: null, done: null, total: null, epoch: 1 },
+    // Links Figma, Figma baseline not established: its first import is owed.
+    figmaTrackedFiles: [{ key: 'FA', requestedPageId: '1:1' }],
   };
-  const importedProject = { ...project, files: [{ name: 'OC03 Figma.png', ext: '.png' }] };
-  delete importedProject.figmaFirstImport;
+  const importedProject = { ...project, files: [{ name: 'OC03 Figma.png', ext: '.png', source: 'figma-auto' }], figmaAssetBaselineEstablishedAt: 1 };
   const answers = [
     { figmaImport: { outcome: 'started', runId: 'fi-1', phase: 'R', epoch: 2 } },
     { figmaImport: { outcome: 'running', runId: 'fi-1', phase: 'D', epoch: 3 } },

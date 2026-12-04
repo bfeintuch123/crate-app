@@ -75,6 +75,8 @@ const LANE_FUNCTIONS = [
   'figmaKeyReadSequence', 'scheduleFigmaCommitContinuation',
   'getSupersededFigmaPrimaryKeys', 'applyFigmaReadOrder', 'isFigmaOutcomeWhollyStale', 'releaseHeldFigmaNotice',
   'noteFigmaImportStaleFileKeys', 'dropStaleFigmaImportItems', 'figmaOutcomeReadEveryFile',
+  // PR #385 (P4): the poll tail passes the files its read resolved.
+  'getFigmaCompletelyReadFileKeys',
 ];
 
 // Loads the lane and commit functions with a controllable world around them.
@@ -1570,7 +1572,18 @@ test('fix round 1 (Neon L2): a chunk that writes nothing ends the import instead
 });
 
 test('fix round 1 (Neon M1, Fable): the realpath memo wraps only the Figma chunk write, which touches no files', () => {
-  const calls = MAIN.match(/withRealpathTurnMemo\(/g) || [];
+  // PR #385: the staged first import's private, synchronous chunks also use
+  // the one-turn memo (no file is written inside them); outside them the
+  // memo still wraps only the chunk write.
+  const SFI_MEMO_USERS = ['buildFigmaFirstImportStageIndex', 'admitFigmaAssetChunkInto', 'forEachFigmaReleaseChunk', 'isFigmaCachePathReferenced'];
+  let outside = MAIN;
+  for (const name of SFI_MEMO_USERS) {
+    const body = extractTopLevelFunction(name);
+    assert.match(body, /withRealpathTurnMemo\(\(\) =>/, `${name} uses the memo`);
+    assert.doesNotMatch(body, /writeOwnerOnly|spawn|execFile|unlinkSync/, `${name} changes no file inside the memo`);
+    outside = outside.replace(body, '');
+  }
+  const calls = outside.match(/withRealpathTurnMemo\(/g) || [];
   assert.equal(calls.length, 2, 'the definition and one call');
   const chunk = extractTopLevelFunction('insertDownloadedFigmaAssetChunk');
   assert.match(chunk, /withRealpathTurnMemo\(\(\) => mutateProject\(/);
@@ -1651,7 +1664,8 @@ test('structural round: provisional first-import rows are decided by a record on
   const issue = extractTopLevelFunction('issuePackageReviewSnapshot');
   // Follow-up round (Astra r5 High 4): it refuses with the package scan's own
   // transfer message when one is set, else "still reading"; never a token.
-  assert.match(issue, /if \(hasProvisionalFigmaImportRows\(manifest\.project\) \|\|\s*hasProvisionalFigmaImportRows\(getProjectByIdFast\(projectId\)\)\) \{[\s\S]{0,300}?return \{ error: figmaPackageTransferBlocks\.get\(projectId\) \|\| FIGMA_STILL_READING_ERROR \};\s*\}\s*cleanExpiredPackageReviewTokens\(\);/);
+  // PR #385: plus a Package click's blocked incomplete first import.
+  assert.match(issue, /if \(hasProvisionalFigmaImportRows\(manifest\.project\) \|\|\s*hasProvisionalFigmaImportRows\(getProjectByIdFast\(projectId\)\) \|\|\s*isFigmaFirstImportSubsetBlocked\(getProjectByIdFast\(projectId\)\)\) \{[\s\S]{0,300}?return \{ error: figmaPackageTransferBlocks\.get\(projectId\) \|\| FIGMA_STILL_READING_ERROR \};\s*\}\s*cleanExpiredPackageReviewTokens\(\);/);
   assert.doesNotMatch(issue, /figmaPendingCommits|isFigmaCommitFenceCurrent|downloadsPending|importItems/);
   assert.doesNotMatch(MAIN, /function isFigmaImportJobRunning\(/, 'the job-inferred gate is gone');
 });
@@ -1703,7 +1717,7 @@ test('structural round: a poll chunk sets the record in the write that adds its 
   assert.match(extractTopLevelFunction('completeFigmaAssetBaselineScan'),
     /delete project\.figmaAssetBaselinePendingAt;[\s\S]*?delete project\.figmaFirstImportPendingAt;/);
   const prePackage = MAIN.slice(MAIN.indexOf("registerTrustedIpcHandler('projects:pre-package-scan'"));
-  assert.match(prePackage, /figmaIngestionComplete\s*\) \{\s*figmaPackageTransferBlocks\.delete\(projectId\);[\s\S]{0,500}?clearFigmaFirstImportRecord\(projectId, \(\) => operationCurrent\(\) && isFigmaScopeCurrent\(\)\);/);
+  assert.match(prePackage, /figmaIngestionComplete\s*\) \{\s*figmaPackageTransferBlocks\.delete\(projectId\);[\s\S]{0,500}?clearFigmaFirstImportRecord\(projectId, \(\) => operationCurrent\(\) && isFigmaScopeCurrent\(\),\s*getFigmaCompletelyReadFileKeys\(figmaScanResult\.scopeEntries\)\);/);
   assert.equal((MAIN.match(/clearFigmaFirstImportRecord\(/g) || []).length, 3, 'its definition and two tails (a poll, a package scan)');
   // The downloads end the job's wait however they end (round 4d).
   assert.match(MAIN, /downloads = await downloadFigmaAssetsForIngest\([\s\S]*?\} finally \{\s*\/\/ Round 4d[\s\S]*?job\.downloadsPending = false;\s*\}/);
