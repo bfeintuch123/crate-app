@@ -560,6 +560,45 @@ test(`ST-02 (${BACKEND}) a link save that commits while an older save's check is
   assert.equal(h.sfi().intents.has(project.id), false, 'the intent was consumed by its run');
 });
 
+test(`ST-03 (${BACKEND}) a start whose token lookup is held and then succeeds settles for its owner and for a caller that joined it, importing once`, async () => {
+  // The owner's check after its await never waits on its own start (M-ST-a
+  // joins it and deadlocks); ST-01's failed lookup settles before that check.
+  const project = await h.createSfiProject('ST03 Start', 'FA');
+  let releaseLookup;
+  const lookupGate = new Promise(resolve => { releaseLookup = resolve; });
+  let lookupStarted;
+  const lookupStartedPromise = new Promise(resolve => { lookupStarted = resolve; });
+  // Call 1 is figma:scan-now's run start; the joining figma:scan-project
+  // handler reads its own token first (call 2).
+  h.setTokenLookup(async (call) => {
+    if (call === 1) {
+      lookupStarted();
+      await lookupGate;
+    }
+    return 'synthetic-token';
+  });
+  h.setDownloadBytes();
+  h.setScanResult(h.sfiScanResult('FA', [h.sfiAsset('FA', 0)]));
+  const before = h.sfi().counters();
+  const owner = h.callIpc('figma:scan-now');
+  await lookupStartedPromise;
+  assert.equal(h.sfi().runs.get(project.id)?.phase, 'starting');
+  const joiner = h.callIpc('figma:scan-project', project.id);
+  await h.sleep(20);
+  releaseLookup();
+  const settledWithin = (promise, ms) => Promise.race([
+    promise.then(value => ({ value })),
+    new Promise(resolve => setTimeout(() => resolve({ timedOut: true }), ms)),
+  ]);
+  const [ownerResult, joinerResult] = await Promise.all([settledWithin(owner, 3000), settledWithin(joiner, 3000)]);
+  assert.equal(ownerResult.timedOut, undefined, 'the owner settles');
+  assert.equal(joinerResult.timedOut, undefined, 'the joined caller settles');
+  assert.equal(joinerResult.value.success, true, 'the joined caller reports the import');
+  assert.equal(h.figmaRows(await h.projectById(project.id)).length, 1, 'one import, one row');
+  assert.equal(counterDelta(before, h.sfi().counters()).releases, 1, 'one release for both callers');
+  assert.equal(h.sfi().runs.has(project.id), false, 'no run is left behind');
+});
+
 test(`BY-01 (${BACKEND}) a local row that takes a cache path during the network wait keeps its bytes`, async () => {
   const project = await h.createSfiProject('BY01 Bytes', 'FA');
   h.setToken('synthetic-token');
@@ -1046,6 +1085,37 @@ test(`EA-06 (${BACKEND}) a review prepared while a release's effects are still o
   }
 });
 
+test(`EA-07 (${BACKEND}) a review prepared while a release's effects are still owed presents the Existing Assets choice first, never a token`, async () => {
+  // The decision is one of the release's after-commit effects (UR-05): a
+  // review that starts before their turn completes them first (M-OC-d).
+  const project = await h.createSfiProject('EA07 Owed Decision', 'FA');
+  h.setToken('synthetic-token');
+  h.setDownloadBytes();
+  h.setScanResult(h.sfiScanResult('FA', [h.sfiAsset('FA', 0), h.sfiAsset('FA', 1)]));
+  let releaseEffects;
+  const effectsGate = new Promise(resolve => { releaseEffects = resolve; });
+  globalThis.__crateSfiHoldEffects = (id) => {
+    if (id !== project.id) return null;
+    globalThis.__crateSfiHoldEffects = null;
+    return effectsGate;
+  };
+  let review;
+  try {
+    assert.equal((await h.callIpc('figma:scan-project', project.id)).success, true);
+    const released = h.readStoredProjectIndependently(project.id);
+    assert.equal(h.figmaRows(released).length, 2);
+    assert.equal(Number.isSafeInteger(released.figmaFirstImportEffectsPendingAt), true, 'the release\'s effects are still owed');
+    assert.notEqual(released.assetBaseline && released.assetBaseline.status, 'decision-required', 'the decision effect has not run');
+    review = await h.callIpcRaw('projects:prepare-package-review', project.id);
+    assert.equal(typeof (review && review.token), 'undefined',
+      `the released rows yield no review token before their Existing Assets choice: ${JSON.stringify(review && review.error)}`);
+    assert.equal(review.error, 'asset_baseline_decision_required', 'the owed choice comes first');
+  } finally {
+    releaseEffects();
+    if (review && review.token) await h.callIpcRaw('projects:package-review-closed', project.id, review.token);
+  }
+});
+
 // ---------- Relay 1: one Package click (OC-) ----------
 // The renderer asks the package scan again while the click's import runs;
 // these tests drive the same IPC sequence one click makes.
@@ -1394,5 +1464,26 @@ test(`OC-05 (${BACKEND}) one Package click on a Figma-only never-imported projec
   } finally {
     await h.callIpc('settings:update', 'includeDiagnosticReport', diagnosticsBefore);
     fs.rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test(`OC-06 (${BACKEND}) a click whose import released only part of the file cannot authorize those rows while its failure stands`, async () => {
+  // Issuance refuses a blocked incomplete subset (M-OC-e): Package would be
+  // refused anyway, and the review must not list a partial Figma import.
+  const project = await h.createSfiProject('OC06 Partial', 'FA');
+  h.setToken('synthetic-token');
+  h.setFetchHandler(async (rawUrl) => (String(rawUrl).includes('FA-2.png')
+    ? { ok: false, status: 500, json: async () => ({}) }
+    : { ok: true, status: 200, buffer: async () => Buffer.from(`synthetic ${String(rawUrl).split('?')[0]}`), json: async () => ({}) }));
+  h.setScanResult(h.sfiScanResult('FA', [0, 1, 2].map(index => h.sfiAsset('FA', index))));
+  const { answer } = await packageClickScan(project.id);
+  assert.match(String(answer && answer.error), /could not securely retrieve all Figma assets/i, 'the click reports the failed retrieval');
+  assert.equal(h.figmaRows(await h.projectById(project.id)).length, 2, 'the incomplete release published the rows it had');
+  const review = await h.callIpcRaw('projects:prepare-package-review', project.id);
+  try {
+    assert.equal(typeof (review && review.token), 'undefined', 'a failed first package import cannot authorize its rows');
+    assert.match(String(review && review.error), /could not securely retrieve all Figma assets/i, 'with the failed retrieval\'s own message');
+  } finally {
+    if (review && review.token) await h.callIpcRaw('projects:package-review-closed', project.id, review.token);
   }
 });
