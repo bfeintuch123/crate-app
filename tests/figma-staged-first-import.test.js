@@ -412,6 +412,8 @@ test(`SP-02b (${BACKEND}) a 10k release with a pending decision`, SP_TIMEOUT, as
     return current;
   });
   h.setToken('synthetic-token');
+  // Self-contained: the harness resets downloads to failing between tests.
+  h.setDownloadBytes(() => 'x');
   h.setScanResult(h.sfiScanResult('FB', spAssets('FB', SP_ROWS)));
   const pendingRun = await h.captureFirstImportLogs(() => h.callIpc('figma:scan-project', pendingProject.id));
   assert.equal(pendingRun.result.success, true);
@@ -424,6 +426,8 @@ test(`SP-02c (${BACKEND}) a 10k release that meets a late conflict`, SP_TIMEOUT,
   // release; the release appends 4,999 rows, throws and rolls them back.
   const conflictProject = await h.createSfiProject('SP02 Conflict', 'FC');
   h.setToken('synthetic-token');
+  // Self-contained: the harness resets downloads to failing between tests.
+  h.setDownloadBytes(() => 'x');
   h.setScanResult(h.sfiScanResult('FC', spAssets('FC', SP_ROWS)));
   let releaseGate;
   const gate = new Promise(resolve => { releaseGate = resolve; });
@@ -439,7 +443,11 @@ test(`SP-02c (${BACKEND}) a 10k release that meets a late conflict`, SP_TIMEOUT,
   };
   const conflictRun = await h.captureFirstImportLogs(async () => {
     const scan = h.callIpc('figma:scan-project', conflictProject.id);
-    await reachedPromise;
+    // A run that ends before its delta never calls the hook: fail with that,
+    // instead of waiting for a hook that cannot fire.
+    const ended = scan.then(() => 'ended', () => 'ended');
+    assert.equal(await Promise.race([reachedPromise.then(() => 'reached'), ended]), 'reached',
+      'the late-conflict run reached its delta');
     const collidingPath = heldRun.stage.files[heldRun.baseFileCount + 4999].path;
     h.sfi().mutate(conflictProject.id, (current) => {
       current.files.push({ id: 'sp02-conflict', path: collidingPath, name: 'local.png', ext: '.png', addedAt: Date.now(), source: 'manual' });

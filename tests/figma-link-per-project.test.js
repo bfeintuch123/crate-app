@@ -2949,7 +2949,9 @@ test('Figma link candidate fallback can lock and stage assets without widening s
   const outputDir = fs.mkdtempSync(path.join(os.tmpdir(), 'crate-figma-fallback-package-'));
   try {
     const packageResult = await callIpc('projects:package', project.id, outputDir);
-    assert.equal(packageResult.success, true);
+    // The result is printed so an intermittent refusal names itself.
+    assert.equal(packageResult && packageResult.success, true, `package result: ${JSON.stringify(packageResult && {
+      error: packageResult.error, success: packageResult.success, copiedCount: packageResult.copiedCount })}`);
     assert.equal(packageResult.copiedCount, 1);
     assert.equal(fs.existsSync(path.join(packageFolder(outputDir, 'Phase2-link-candidate-fallback'), 'PNG', fresh.files[0].name)), true);
   } finally {
