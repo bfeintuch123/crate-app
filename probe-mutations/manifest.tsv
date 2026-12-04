@@ -1,0 +1,30 @@
+# patch	test file	--test-name-pattern (PR #385 run 348; base = local head)
+M-UR-a.patch	tests/figma-staged-first-import.test.js	^UR-01 
+M-UR-a.patch	tests/figma-staged-first-import-sqlite.test.js	^UR-01 
+M-UR-b.patch	tests/figma-staged-first-import.test.js	^UR-02 
+M-UR-c.patch	tests/figma-staged-first-import.test.js	^UR-03 
+M-UR-c.patch	tests/figma-staged-first-import-sqlite.test.js	^UR-03 
+M-UR-d.patch	tests/figma-staged-first-import.test.js	^UR-04 
+M-UR-e.patch	tests/figma-staged-first-import.test.js	^(UR-05|EA-04) 
+M-ST-a.patch	tests/figma-staged-first-import.test.js	^ST-01 
+M-ST-b.patch	tests/figma-staged-first-import.test.js	^ST-02 
+M-BY-a.patch	tests/figma-staged-first-import.test.js	^BY-01 
+M-RC-a.patch	tests/figma-staged-first-import.test.js	^RC-01 
+M-RC-b.patch	tests/figma-staged-first-import.test.js	^RC-02 
+M-RC-c.patch	tests/figma-staged-first-import.test.js	^RC-03 
+M-UN-a.patch	tests/figma-staged-first-import.test.js	^UN-0[12] 
+M-UN-b.patch	tests/figma-staged-first-import.test.js	^UN-03 
+M-UN-c.patch	tests/renderer-figma-scope.test.js	^UN-04 
+M-EA-a.patch	tests/figma-staged-first-import.test.js	^EA-01 
+M-EA-b.patch	tests/figma-staged-first-import.test.js	^EA-02 
+M-EA-c.patch	tests/figma-staged-first-import.test.js	^EA-05 
+M-OC-a.patch	tests/renderer-figma-scope.test.js	^OC-03 
+M-OC-b.patch	tests/figma-staged-first-import.test.js	^OC-02 
+M-OC-c.patch	tests/figma-staged-first-import.test.js	^OC-04 
+M-OC-d.patch	tests/figma-link-per-project.test.js	Astra r4 H1
+M-OC-e.patch	tests/figma-link-per-project.test.js	Astra r5 High 4
+M-UN-d.patch	tests/figma-staged-first-import.test.js	^UN-05 
+M-TR-a.patch	tests/figma-staged-first-import.test.js	^TR-02 
+M-OC-f.patch	tests/figma-staged-first-import.test.js	^OC-05 
+M-OC-g.patch	tests/provenance-dual-write.test.js	^one-click first import await aborts cleanly 
+M-EA-d.patch	tests/figma-staged-first-import.test.js	^EA-06 

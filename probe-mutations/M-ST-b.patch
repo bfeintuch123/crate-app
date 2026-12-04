@@ -1,0 +1,29 @@
+diff --git a/main.js b/main.js
+index cc744c4..20e92f4 100644
+--- a/main.js
++++ b/main.js
+@@ -27550,6 +27550,7 @@ registerTrustedIpcHandler('projects:set-figma-link', async (event, projectId, pa
+ 
+   assertAccountCurrent();
+   const linkUpdateRevision = beginFigmaScopeUpdate(projectId);
++  let committedReplacementForIntent = false;
+   try {
+     let figmaTrackedFiles = normalizeTrackedFigmaFiles(project.figmaTrackedFiles || []);
+     if (action === 'remove') {
+@@ -27603,7 +27604,7 @@ registerTrustedIpcHandler('projects:set-figma-link', async (event, projectId, pa
+     // intent is recorded here, at this save's own commit, so an older save
+     // that finishes last cannot lose it; it is drained when the link update
+     // set empties (the poll gate below starts the run).
+-    if (updated && action === 'replace') recordFigmaFirstImportIntent(projectId);
++    if (updated && action === 'replace') committedReplacementForIntent = true;
+     else if (updated && action === 'remove') {
+       figmaFirstImportIntents.delete(projectId);
+       // The Figma population is settled once no link remains: a waiting
+@@ -27626,6 +27627,7 @@ registerTrustedIpcHandler('projects:set-figma-link', async (event, projectId, pa
+     return { success: true, project: getIllustratorScopedProjectView(updated) };
+   } finally {
+     const allUpdatesFinished = finishFigmaScopeUpdate(projectId, linkUpdateRevision);
++    if (allUpdatesFinished && committedReplacementForIntent) recordFigmaFirstImportIntent(projectId);
+     if (allUpdatesFinished && figmaPollingRestartAfterScopeUpdate.delete(projectId)) {
+       const latestProject = getProjects().find((candidate) => candidate.id === projectId);
+       if (latestProject?.status === 'watching' && projectHasFigmaTrackedFiles(latestProject)) {

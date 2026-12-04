@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index cc744c4..0438bf6 100644
+--- a/main.js
++++ b/main.js
+@@ -19097,7 +19097,7 @@ function releaseFigmaFirstImport(run) {
+         if (prepared.conflictPaths.has(row.normalizedPath) || prepared.conflictStageKeys.has(row.stageKey) ||
+             (row.figmaKey && prepared.conflictFigmaKeys.has(row.figmaKey))) {
+           // Rows already appended to this candidate are rolled back with it.
+-          throw figmaReleaseError('conflict');
++          return { conflict: true };
+         }
+         proj.files.push(row.record);
+         appended += 1;

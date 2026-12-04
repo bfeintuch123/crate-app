@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index c7001e6..59c6ec8 100644
+--- a/main.js
++++ b/main.js
+@@ -18271,7 +18271,7 @@ function endFigmaFirstImportRun(run, outcome) {
+   const ownersStartedAt = Date.now();
+   if (run.readOwner) closeFigmaReadOwner(run.readOwner);
+   const ownersMs = Date.now() - ownersStartedAt;
+-  if (unlinkedBeforeRelease) {
++  if (false && unlinkedBeforeRelease) {
+     try { handleFigmaStageUnlinkDuringStaging(run, downloadedPaths); } catch (_) {}
+   }
+   if (released) {

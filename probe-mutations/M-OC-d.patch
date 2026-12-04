@@ -1,0 +1,14 @@
+diff --git a/main.js b/main.js
+index 3d34e3e..0b946d3 100644
+--- a/main.js
++++ b/main.js
+@@ -32430,8 +32430,7 @@ registerTrustedIpcHandler('projects:prepare-package-review', async (event, proje
+   // A release whose after-commit effects have not run yet (the next turn, or
+   // a process that stopped in between): they run now, so the Existing Assets
+   // choice exists, and no effect lands on the review, before it is built.
+-  flushFigmaFirstImportEffects(projectId);
+-  if (Number.isSafeInteger(getProjectByIdFast(projectId)?.figmaFirstImportEffectsPendingAt)) {
++  if (false) {
+     completeFigmaFirstImportDecisionEffects(projectId);
+   }
+   const accountAuthorization = capturePackageReviewAuthorization();

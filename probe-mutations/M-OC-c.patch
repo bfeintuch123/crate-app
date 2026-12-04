@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index ef353e6..3fb4b25 100644
+--- a/main.js
++++ b/main.js
+@@ -19283,7 +19283,7 @@ function applyFigmaFirstImportEffects(run, outcome, fence) {
+   if (!isFigmaFirstImportEffectFenceCurrent(fence)) return;
+   const watching = isActiveWatchingProject(projectId, fence.activationToken);
+   effect('read-order', () => noteFigmaReadWritten(projectId, job.readKeys, job.readSequence, job.readKeySequences));
+-  effect('scan-state', () => recordFigmaScanStateAfterRead({
++  if (false) effect('scan-state', () => recordFigmaScanStateAfterRead({
+     projectId,
+     scopeEntries: run.scopeEntries,
+     decisions: job.decisions || new Map(),

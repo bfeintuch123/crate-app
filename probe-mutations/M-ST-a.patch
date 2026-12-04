@@ -1,0 +1,14 @@
+diff --git a/main.js b/main.js
+index cc744c4..02521ff 100644
+--- a/main.js
++++ b/main.js
+@@ -18136,7 +18136,8 @@ async function startOrJoinFigmaFirstImport(projectId, trigger, { intent = null }
+     // activation and other owners.  It never waits on its own start.
+     if (settled && settled.figmaStartSettled) {
+       startResult = { outcome: 'refused', reason: settled.figmaStartSettled };
+-    } else if (figmaFirstImportRuns.get(projectId) !== run || !isFigmaFirstImportRunCurrent(run)) {
++    } else if (figmaFirstImportRuns.get(projectId) !== run || !isFigmaFirstImportRunCurrent(run) ||
++        (await startOrJoinFigmaFirstImport(projectId, trigger)).result.outcome !== 'running') {
+       startResult = { outcome: 'refused', reason: 'superseded' };
+     } else if (!run.token) {
+       startResult = { outcome: 'refused', reason: 'not-connected' };
