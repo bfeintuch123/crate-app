@@ -6192,6 +6192,14 @@ test('10,000 assets import in batches, resume after a forced interruption with z
   let interrupted = null;
   try {
     const project = await createLinkedFigmaProject('Figma Bulk Import');
+    // PR #385 (run 348): this test measures LATER imports, which keep their
+    // chunked writes and this gate.  A first import is staged and released
+    // whole (its gate is SP-01/SP-02 in figma-staged-first-import), so the
+    // project's first import here is an empty, complete read.
+    nextFigmaScanResult = figmaScanResult([], [LANE_SCOPE_ENTRY]);
+    assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+    assert.equal(Number.isSafeInteger((await projectById(project.id)).figmaAssetBaselineEstablishedAt), true,
+      'the empty first import established the baseline');
     await callIpc('projects:set-existing-assets-decision', project.id, 'include');
     fetchHandler = async (rawUrl) => {
       const key = String(rawUrl).split('?')[0];
