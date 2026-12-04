@@ -1309,7 +1309,11 @@ module.exports.__crateMetadataTestHooks = {
     return getActiveWatchingActivationToken(projectId);
   },
   runFigmaPoll(projectId, activationToken) {
-    return pollFigmaForProjectCore(projectId, true, activationToken, null);
+    // SFI (#385): a project's first import is started by the user, so on a
+    // project that owes one this hook stands for Scan Now (which imports and
+    // waits); otherwise it is the ordinary poll.
+    return runFigmaFirstImportForScan(projectId)
+      .then(result => result || pollFigmaForProjectCore(projectId, true, activationToken, null));
   },
   pollLsofForProject(projectId, activationToken) {
     return pollLsofForProject(projectId, activationToken);
