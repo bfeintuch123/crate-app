@@ -2558,6 +2558,12 @@ function pruneLiveEvidenceLedger(project, extraProtectedKey = null, stageIndex =
     ledger.schemaVersion = 1;
     return;
   }
+  // PR #385 (option B): a first import's private stage keeps its ledger in
+  // eviction order, so each record evicts without sorting every entry.
+  if (stageIndex && stageIndex.project === project && stageIndex.privateStageLedger === true) {
+    prunePrivateFigmaStageLedger(ledger, extraProtectedKey, stageIndex);
+    return;
+  }
 
   const entries = Object.entries(ledger.candidates);
   for (const [, entry] of entries) {
@@ -2593,6 +2599,199 @@ function pruneLiveEvidenceLedger(project, extraProtectedKey = null, stageIndex =
     }
   } finally {
     if (addedExtraKey) protectedKeys.delete(extraProtectedKey);
+  }
+  ledger.schemaVersion = 1;
+  ledger.candidateLimit = MAX_LIVE_EVIDENCE_CANDIDATES;
+  ledger.prunedAt = new Date().toISOString();
+}
+
+// --- PR #385 option B: the private stage's ledger order ---
+// The same result as pruneLiveEvidenceLedger, prune by prune: the same
+// comparator (priority, updatedAtMs, key localeCompare), whose ties a stable
+// sort leaves in the ledger's own key order (seq mirrors it: a new or re-added
+// key goes last, an updated key keeps its place); the same protected keys
+// (the base rows' keys, plus the just-recorded key, and any entry naming it
+// as its evidence key, for its own prune only); the same cap; evictions at
+// the same moments; and minimization of every entry written since the last
+// prune (an entry not written since is already minimized).  The order lives
+// on the run's stage index only and is dropped with it.
+function compareFigmaStageLedgerItems(a, b) {
+  return a.priority - b.priority ||
+    a.updatedAtMs - b.updatedAtMs ||
+    a.key.localeCompare(b.key) ||
+    a.seq - b.seq;
+}
+
+function figmaStageLedgerHeapSwap(order, i, j) {
+  const heap = order.heap;
+  const item = heap[i];
+  heap[i] = heap[j];
+  heap[j] = item;
+  order.position.set(heap[i].key, i);
+  order.position.set(heap[j].key, j);
+}
+
+function figmaStageLedgerHeapUp(order, index) {
+  while (index > 0) {
+    const parent = (index - 1) >> 1;
+    if (compareFigmaStageLedgerItems(order.heap[index], order.heap[parent]) >= 0) return;
+    figmaStageLedgerHeapSwap(order, index, parent);
+    index = parent;
+  }
+}
+
+function figmaStageLedgerHeapDown(order, index) {
+  const heap = order.heap;
+  for (;;) {
+    const left = index * 2 + 1;
+    const right = left + 1;
+    let smallest = index;
+    if (left < heap.length && compareFigmaStageLedgerItems(heap[left], heap[smallest]) < 0) smallest = left;
+    if (right < heap.length && compareFigmaStageLedgerItems(heap[right], heap[smallest]) < 0) smallest = right;
+    if (smallest === index) return;
+    figmaStageLedgerHeapSwap(order, index, smallest);
+    index = smallest;
+  }
+}
+
+function figmaStageLedgerHeapInsert(order, item) {
+  order.heap.push(item);
+  order.position.set(item.key, order.heap.length - 1);
+  figmaStageLedgerHeapUp(order, order.heap.length - 1);
+}
+
+// Takes an item out of the heap (it stays known to the order).
+function figmaStageLedgerHeapTake(order, key) {
+  const index = order.position.get(key);
+  if (index === undefined) return;
+  const last = order.heap.length - 1;
+  if (index !== last) figmaStageLedgerHeapSwap(order, index, last);
+  order.heap.pop();
+  order.position.delete(key);
+  if (index < order.heap.length) {
+    figmaStageLedgerHeapUp(order, index);
+    figmaStageLedgerHeapDown(order, index);
+  }
+}
+
+function setFigmaStageLedgerAlias(order, item, evidenceKey) {
+  if (item.alias) {
+    const keys = order.aliases.get(item.alias);
+    if (keys) {
+      keys.delete(item.key);
+      if (keys.size === 0) order.aliases.delete(item.alias);
+    }
+    item.alias = null;
+  }
+  if (typeof evidenceKey === 'string' && evidenceKey !== item.key) {
+    if (!order.aliases.has(evidenceKey)) order.aliases.set(evidenceKey, new Set());
+    order.aliases.get(evidenceKey).add(item.key);
+    item.alias = evidenceKey;
+  }
+}
+
+// The key's entry was written (created, updated or restored): place it.
+function putFigmaStageLedgerKey(order, index, key, entry) {
+  const priority = getLiveEvidencePrunePriority(entry, key, index.protectedKeys);
+  const updatedAtMs = getLiveEvidenceUpdatedAtMs(entry);
+  let item = order.items.get(key);
+  if (item) {
+    figmaStageLedgerHeapTake(order, key);
+    item.entry = entry;
+    item.priority = priority;
+    item.updatedAtMs = updatedAtMs;
+  } else {
+    item = { key, entry, priority, updatedAtMs, seq: ++order.seq, alias: null };
+    order.items.set(key, item);
+  }
+  setFigmaStageLedgerAlias(order, item, entry && entry.evidenceKey);
+  figmaStageLedgerHeapInsert(order, item);
+  order.dirty.add(key);
+}
+
+function dropFigmaStageLedgerKey(order, key) {
+  const item = order.items.get(key);
+  if (!item) return;
+  figmaStageLedgerHeapTake(order, key);
+  setFigmaStageLedgerAlias(order, item, null);
+  order.items.delete(key);
+  order.dirty.delete(key);
+}
+
+function createFigmaStageLedgerOrder(ledger, index) {
+  const order = {
+    candidates: ledger.candidates,
+    heap: [],
+    position: new Map(),
+    items: new Map(),
+    aliases: new Map(),
+    dirty: new Set(),
+    seq: 0,
+  };
+  for (const key of Object.keys(ledger.candidates)) putFigmaStageLedgerKey(order, index, key, ledger.candidates[key]);
+  return order;
+}
+
+// A stage ledger write outside a prune (a refused item's evidence restored
+// or removed): the order follows the ledger.
+function noteFigmaStageLedgerWrite(index, project, key) {
+  const order = index && index.ledgerOrder;
+  const ledger = project && project.liveEvidenceLedger;
+  if (!order || !ledger || order.candidates !== ledger.candidates || typeof key !== 'string') return;
+  if (Object.prototype.hasOwnProperty.call(ledger.candidates, key)) putFigmaStageLedgerKey(order, index, key, ledger.candidates[key]);
+  else dropFigmaStageLedgerKey(order, key);
+}
+
+function prunePrivateFigmaStageLedger(ledger, extraProtectedKey, index) {
+  let order = index.ledgerOrder;
+  if (!order || order.candidates !== ledger.candidates) {
+    order = index.ledgerOrder = createFigmaStageLedgerOrder(ledger, index);
+  } else if (typeof extraProtectedKey === 'string' && extraProtectedKey &&
+      Object.prototype.hasOwnProperty.call(ledger.candidates, extraProtectedKey)) {
+    // The record that called this prune wrote the key.
+    putFigmaStageLedgerKey(order, index, extraProtectedKey, ledger.candidates[extraProtectedKey]);
+  }
+  for (const key of order.dirty) minimizeIgnoredLiveEvidenceLedgerEntry(ledger.candidates[key]);
+  order.dirty.clear();
+  const count = order.items.size;
+  if (count <= MAX_LIVE_EVIDENCE_CANDIDATES) {
+    ledger.candidateLimit = MAX_LIVE_EVIDENCE_CANDIDATES;
+    return;
+  }
+  // The just-recorded key is protected for this prune only, as
+  // pruneLiveEvidenceLedger adds it to the protected set and removes it after.
+  const boosted = [];
+  if (typeof extraProtectedKey === 'string' && extraProtectedKey && !index.protectedKeys.has(extraProtectedKey)) {
+    const withExtra = { has: value => value === extraProtectedKey || index.protectedKeys.has(value) };
+    for (const key of [extraProtectedKey, ...(order.aliases.get(extraProtectedKey) || [])]) {
+      const item = order.items.get(key);
+      if (!item) continue;
+      figmaStageLedgerHeapTake(order, key);
+      boosted.push({ ...item, priority: getLiveEvidencePrunePriority(item.entry, key, withExtra), base: item });
+    }
+    boosted.sort(compareFigmaStageLedgerItems);
+  }
+  // The removeCount smallest of the whole order, in sorted order: a merge of
+  // the heap and the (small) boosted list.
+  const removeCount = count - MAX_LIVE_EVIDENCE_CANDIDATES;
+  let next = 0;
+  for (let removed = 0; removed < removeCount; removed++) {
+    const top = order.heap[0];
+    const own = next < boosted.length ? boosted[next] : null;
+    let victim;
+    if (top && (!own || compareFigmaStageLedgerItems(top, own) < 0)) {
+      victim = top.key;
+    } else if (own) {
+      victim = own.key;
+      next += 1;
+    } else {
+      break;
+    }
+    delete ledger.candidates[victim];
+    dropFigmaStageLedgerKey(order, victim);
+  }
+  for (let i = next; i < boosted.length; i++) {
+    if (order.items.get(boosted[i].key) === boosted[i].base) figmaStageLedgerHeapInsert(order, boosted[i].base);
   }
   ledger.schemaVersion = 1;
   ledger.candidateLimit = MAX_LIVE_EVIDENCE_CANDIDATES;
@@ -18823,6 +19022,9 @@ async function buildFigmaFirstImportStageIndex(run) {
     firstFileByPath: new Map(),
     protectedKeys: new Set(),
     batchDirectAdds: true,
+    // Option B: the stage ledger's eviction order (built at its first prune).
+    privateStageLedger: true,
+    ledgerOrder: null,
   };
   const stageFiles = run.stage.files;
   const stagePending = Array.isArray(run.stage.pendingFiles) ? run.stage.pendingFiles : [];
@@ -18919,10 +19121,7 @@ function admitFigmaAssetChunkInto(run, items, start, { budgetMs = FIGMA_COMMIT_C
           invariantBroken = true;
           break;
         }
-        if (candidates && evidenceKey) {
-          if (hadEvidence) candidates[evidenceKey] = JSON.parse(priorEvidence);
-          else delete candidates[evidenceKey];
-        }
+        if (candidates && evidenceKey) restoreRefusedFigmaStageEvidence(stage, index, evidenceKey, hadEvidence, priorEvidence);
         if ((Array.isArray(stage.pendingFiles) ? stage.pendingFiles.length : 0) !== pendingBefore) {
           invariantBroken = true;
           break;
@@ -18936,6 +19135,15 @@ function admitFigmaAssetChunkInto(run, items, start, { budgetMs = FIGMA_COMMIT_C
     }
   });
   return { consumed, added, invariantBroken, rowsMs: Date.now() - rowsStartedAt };
+}
+
+// A refused item's evidence: the entry it had before its record, or none.
+function restoreRefusedFigmaStageEvidence(stage, index, evidenceKey, hadEvidence, priorEvidence) {
+  const candidates = stage.liveEvidenceLedger && stage.liveEvidenceLedger.candidates;
+  if (!candidates || !evidenceKey) return;
+  if (hadEvidence) candidates[evidenceKey] = JSON.parse(priorEvidence);
+  else delete candidates[evidenceKey];
+  noteFigmaStageLedgerWrite(index, stage, evidenceKey);
 }
 
 // --- Delta preparation (private, bounded chunks) ---

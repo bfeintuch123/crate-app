@@ -520,6 +520,327 @@ test(`SP-03 (${BACKEND}) the release turn's work is bounded by counters: no real
   assert.equal(stored.files.length, SP03_BASE_ROWS + SP03_ROWS);
 });
 
+// ---------- Option B (relay 4): the private stage's ledger order (PH-) ----------
+// The reference is today's per-item prune itself (pruneLiveEvidenceLedger
+// with the stage index, privateStageLedger off); the new path keeps the
+// stage ledger in eviction order.  Both receive the same records through the
+// real recordLiveEvidence and the real refused-item restore, under a frozen
+// clock, and the ledgers (keys, key order, contents, metadata) are compared
+// after every operation.
+const PH_T0 = Date.parse('2026-12-01T10:00:00.000Z');
+const phIso = ms => new Date(ms).toISOString();
+
+function withFrozenClock(ms, fn) {
+  const RealDate = Date;
+  class FrozenDate extends RealDate {
+    constructor(...args) {
+      if (args.length === 0) super(ms);
+      else super(...args);
+    }
+    static now() { return ms; }
+  }
+  global.Date = FrozenDate;
+  try {
+    return fn();
+  } finally {
+    global.Date = RealDate;
+  }
+}
+
+function phRandom(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6D2B79F5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const phPick = (rand, values) => values[Math.floor(rand() * values.length)];
+const phKey = rand => Array.from({ length: 24 }, () => '0123456789abcdef'[Math.floor(rand() * 16)]).join('');
+
+function phSummary(key, { state, strength, at, names = false, reason = 'ph-record' }) {
+  const summary = {
+    schemaVersion: 1, evidenceKey: key, candidateExt: '.png', source: 'figma-cloud', observerMethod: 'figma-api',
+    evidenceStrength: strength, captureRecommendation: state, reason, needsSave: false, observedAt: at,
+  };
+  if (names) Object.assign(summary, { candidateName: `ph-${key.slice(0, 6)}.png`, sourceDocumentName: 'PH Source', sourceName: 'PH Source' });
+  return summary;
+}
+
+function phEntry(key, { state, strength, at, first = at, names = false, evidenceKey = key, observations = 1, withUpdatedAt = true }) {
+  const latest = phSummary(evidenceKey, { state, strength, at, names, reason: 'ph-base' });
+  return {
+    evidenceKey,
+    firstObservedAt: first,
+    strongestState: state,
+    observations: Array.from({ length: observations }, (_, index) => ({
+      observerMethod: 'figma-api', evidenceStrength: strength, captureState: state, reason: 'ph-base', observedAt: phIso(Date.parse(at) - index),
+    })),
+    latest,
+    ...(withUpdatedAt ? { updatedAt: at } : {}),
+  };
+}
+
+function runPhOps({ baseLedger, protectedKeys, ops }, privateMode) {
+  const sfi = h.sfi();
+  const stage = { id: 'ph-stage', name: 'PH', files: [], pendingFiles: [], liveEvidenceLedger: JSON.parse(JSON.stringify(baseLedger)) };
+  const index = {
+    project: stage, protectedKeys: new Set(protectedKeys), firstFileByPath: new Map(), acceptedKeys: new Set(),
+    pendingKeys: new Set(), batchDirectAdds: true, privateStageLedger: privateMode, ledgerOrder: null,
+  };
+  const after = [];
+  withFrozenClock(PH_T0, () => {
+    for (const op of ops) {
+      const candidates = stage.liveEvidenceLedger && stage.liveEvidenceLedger.candidates;
+      const had = !!(candidates && Object.prototype.hasOwnProperty.call(candidates, op.key));
+      const prior = had ? JSON.stringify(candidates[op.key]) : null;
+      const summary = phSummary(op.key, op);
+      sfi.recordEvidence(stage, { path: `/ph-stage/${op.key}.png`, name: `${op.key}.png`, ext: '.png', source: 'figma-auto' },
+        { evidence: { evidenceKeyHash: op.key, source: 'figma-cloud', evidenceStrength: op.strength, observerMethod: 'figma-api' }, evidenceSummary: summary },
+        index);
+      // The admission's restore of a refused item, after its own prune.
+      if (op.refuse) sfi.restoreRefused(stage, index, op.key, had, prior);
+      after.push(JSON.stringify(stage.liveEvidenceLedger));
+    }
+  });
+  return { after, stage };
+}
+
+function assertPhParity(label, fixture) {
+  const reference = runPhOps(fixture, false);
+  const staged = runPhOps(fixture, true);
+  const first = reference.after.findIndex((value, index) => value !== staged.after[index]);
+  const op = first >= 0 ? fixture.ops[first] : null;
+  assert.equal(first, -1, `${label}: the stage ledger differs from per-item pruning after operation ${first}` +
+    (op ? ` (${op.state}${op.refuse ? ', refused' : ''} at ${op.at}, key ${op.key.slice(0, 8)})` : ''));
+  assert.equal(staged.after.length, fixture.ops.length);
+  return JSON.parse(staged.after[staged.after.length - 1]);
+}
+
+function phStates() {
+  const S = h.sfi().liveStates;
+  const W = h.sfi().liveStrengths;
+  return { S, W, kinds: [
+    { state: S.IGNORED, strength: W.BROAD_APP_SIGNAL, names: true },
+    { state: S.OBSERVED, strength: W.BROAD_APP_SIGNAL },
+    { state: S.OBSERVED, strength: W.STRUCTURED_APP_DOCUMENT },
+    { state: S.PENDING, strength: W.STRUCTURED_APP_LINK },
+    { state: S.PACKAGE_READY, strength: W.STRUCTURED_APP_DOCUMENT },
+  ] };
+}
+
+test(`PH-01 (${BACKEND}) option B: same-millisecond ties over the cap evict exactly as per-item pruning, record by record`, () => {
+  const { kinds } = phStates();
+  const rand = phRandom(101);
+  const times = [phIso(PH_T0 - 2000), phIso(PH_T0 - 1000), phIso(PH_T0)];
+  const candidates = {};
+  for (let index = 0; index < 470; index++) {
+    const key = phKey(rand);
+    candidates[key] = phEntry(key, { ...phPick(rand, kinds), at: phPick(rand, times), withUpdatedAt: rand() > 0.1 });
+  }
+  const ops = Array.from({ length: 140 }, () => ({ key: phKey(rand), ...phPick(rand, kinds), at: rand() > 0.2 ? phIso(PH_T0) : times[1] }));
+  const final = assertPhParity('PH-01', { baseLedger: { schemaVersion: 1, candidates }, protectedKeys: [], ops });
+  assert.equal(Object.keys(final.candidates).length, h.sfi().maxCandidates, 'the cap holds');
+});
+
+test(`PH-02 (${BACKEND}) option B: protected base keys, entries naming a key, and the just-recorded key's own protection`, () => {
+  const { S, W, kinds } = phStates();
+  const rand = phRandom(202);
+  const candidates = {};
+  const protectedKeys = [];
+  // Protected base keys that would be the first evicted without protection.
+  for (let index = 0; index < 80; index++) {
+    const key = phKey(rand);
+    protectedKeys.push(key);
+    candidates[key] = phEntry(key, { state: S.IGNORED, strength: W.BROAD_APP_SIGNAL, at: phIso(PH_T0 - 900000 - index), names: true });
+  }
+  for (let index = 0; index < 397; index++) {
+    const key = phKey(rand);
+    candidates[key] = phEntry(key, { ...phPick(rand, kinds.slice(1)), at: phIso(PH_T0 - 1000 * (index % 3)) });
+  }
+  // Records of the lowest priority (IGNORED, older than every unprotected
+  // entry): each survives only through its own prune's protection.
+  const ops = [];
+  for (let index = 0; index < 90; index++) {
+    ops.push(index % 4 === 3
+      ? { key: phKey(rand), ...phPick(rand, kinds.slice(1)), at: phIso(PH_T0) }
+      : { key: phKey(rand), state: S.IGNORED, strength: W.BROAD_APP_SIGNAL, names: true, at: phIso(PH_T0 - 5000000 - index) });
+  }
+  // Base entries whose evidence key names a later record's key.
+  for (const op of ops.slice(10, 13)) {
+    const key = phKey(rand);
+    candidates[key] = phEntry(key, { state: S.IGNORED, strength: W.BROAD_APP_SIGNAL, at: phIso(PH_T0 - 6000000), evidenceKey: op.key });
+  }
+  const final = assertPhParity('PH-02 protection', { baseLedger: { schemaVersion: 1, candidates }, protectedKeys, ops });
+  for (const key of protectedKeys) assert.ok(Object.prototype.hasOwnProperty.call(final.candidates, key), 'every protected base key stays');
+
+  // More protected entries than the cap: they are evicted among themselves.
+  const crowded = {};
+  const crowdedKeys = [];
+  for (let index = 0; index < 510; index++) {
+    const key = phKey(rand);
+    crowdedKeys.push(key);
+    crowded[key] = phEntry(key, { ...phPick(rand, kinds), at: phPick(rand, [phIso(PH_T0 - 1000), phIso(PH_T0)]) });
+  }
+  const crowdedOps = Array.from({ length: 30 }, (_, index) => (index % 3 === 0
+    ? { key: phPick(rand, crowdedKeys), ...phPick(rand, kinds), at: phIso(PH_T0) }
+    : { key: phKey(rand), ...phPick(rand, kinds), at: phIso(PH_T0) }));
+  assertPhParity('PH-02 over-protected', { baseLedger: { schemaVersion: 1, candidates: crowded }, protectedKeys: crowdedKeys, ops: crowdedOps });
+});
+
+test(`PH-03 (${BACKEND}) option B: base history for a key evicted before that key is recorded again comes out as a fresh entry, as per-item`, () => {
+  const { S, W } = phStates();
+  const rand = phRandom(303);
+  const candidates = {};
+  const relinked = phKey(rand);
+  // The relinked path's history: the lowest priority and oldest, so the
+  // first eviction takes it.
+  candidates[relinked] = phEntry(relinked, {
+    state: S.IGNORED, strength: W.BROAD_APP_SIGNAL, at: phIso(PH_T0 - 9e9), first: phIso(PH_T0 - 9e9 - 5000), observations: 3,
+  });
+  for (let index = 0; index < 499; index++) {
+    const key = phKey(rand);
+    candidates[key] = phEntry(key, { state: S.OBSERVED, strength: W.STRUCTURED_APP_DOCUMENT, at: phIso(PH_T0 - 1000) });
+  }
+  const ops = [];
+  for (let index = 0; index < 5; index++) ops.push({ key: phKey(rand), state: S.PENDING, strength: W.STRUCTURED_APP_LINK, at: phIso(PH_T0) });
+  ops.push({ key: relinked, state: S.PENDING, strength: W.STRUCTURED_APP_LINK, at: phIso(PH_T0) });
+  const final = assertPhParity('PH-03', { baseLedger: { schemaVersion: 1, candidates }, protectedKeys: [], ops });
+  const entry = final.candidates[relinked];
+  assert.ok(entry, 'the relinked key is recorded');
+  assert.equal(entry.firstObservedAt, phIso(PH_T0), 'a fresh entry: its old history was evicted first');
+  assert.equal(entry.observations.length, 1);
+  assert.equal(entry.strongestState, S.PENDING);
+});
+
+test(`PH-04 (${BACKEND}) option B: refused items, re-records that move an entry, unchanged re-records and IGNORED minimization`, () => {
+  const { S, W, kinds } = phStates();
+  const rand = phRandom(404);
+  const times = [phIso(PH_T0 - 3000), phIso(PH_T0 - 1000), phIso(PH_T0)];
+  const candidates = {};
+  const pool = [];
+  for (let index = 0; index < 499; index++) {
+    const key = phKey(rand);
+    pool.push(key);
+    candidates[key] = phEntry(key, { ...phPick(rand, kinds), at: phPick(rand, times), withUpdatedAt: rand() > 0.15 });
+  }
+  const lastOp = new Map();
+  const ops = [];
+  for (let index = 0; index < 260; index++) {
+    const roll = rand();
+    let op;
+    if (roll < 0.45 || lastOp.size === 0) {
+      op = { key: phKey(rand), ...phPick(rand, kinds), at: phPick(rand, times) };
+      pool.push(op.key);
+    } else if (roll < 0.6) {
+      // A refused new item: its record's prune may evict another entry; the
+      // restore removes only its own key.
+      op = { key: phKey(rand), ...phPick(rand, kinds), at: phIso(PH_T0), refuse: true };
+    } else if (roll < 0.68) {
+      // A refused item whose key already had evidence: restored as it was.
+      op = { key: phPick(rand, pool), ...phPick(rand, kinds), at: phIso(PH_T0), refuse: true };
+    } else if (roll < 0.85) {
+      // A re-record that changes the entry's priority and time.
+      op = { key: phPick(rand, pool), ...phPick(rand, kinds), at: phPick(rand, times) };
+    } else {
+      // The same observation again, later (an unchanged re-record).
+      const [key, previous] = [...lastOp.entries()][Math.floor(rand() * lastOp.size)];
+      op = { ...previous, key, at: phIso(Date.parse(previous.at) + 1) };
+    }
+    if (!op.refuse) lastOp.set(op.key, op);
+    ops.push(op);
+  }
+  assert.ok(ops.some(op => op.refuse) && ops.some(op => op.state === S.IGNORED && op.names), 'the fixture has refusals and named IGNORED records');
+  assertPhParity('PH-04', { baseLedger: { schemaVersion: 1, candidates }, protectedKeys: pool.slice(0, 40), ops });
+  void W;
+});
+
+test(`PH-05 (${BACKEND}) option B: a real first import over a full ledger hands the release the same stage ledger as per-item pruning, including a relinked path`, async () => {
+  const project = await h.createSfiProject('PH05 Import', 'FA');
+  const sfi = h.sfi();
+  const { S, W, kinds } = phStates();
+  const pathModule = require('path');
+  const assets = spAssets('FA', 40);
+  const realHome = fs.realpathSync.native(h.TEST_HOME);
+  const onDisk = filePath => (filePath.startsWith(h.TEST_HOME) ? realHome + filePath.slice(h.TEST_HOME.length) : filePath);
+  const relinkKey = sfi.evidenceKeyFor(onDisk(sfi.cachePathFor(project.id, assets[assets.length - 1])));
+  const localDir = pathModule.join(h.TEST_HOME, `ph05-local-${project.id}`);
+  fs.mkdirSync(localDir, { recursive: true });
+  const localPaths = [0, 1, 2, 3, 4].map(index => pathModule.join(localDir, `local-${index}.png`));
+  for (const localPath of localPaths) fs.writeFileSync(localPath, 'synthetic local');
+  const rand = phRandom(505);
+  const candidates = {};
+  // Protected base rows' evidence, named and IGNORED (minimized at the first prune).
+  for (const localPath of localPaths) {
+    const key = sfi.evidenceKeyFor(localPath);
+    candidates[key] = phEntry(key, { state: S.IGNORED, strength: W.BROAD_APP_SIGNAL, at: phIso(PH_T0 - 9e6), names: true });
+  }
+  // The last asset's path was imported and removed before (a relink): its
+  // history is the oldest, lowest entry, evicted before that asset stages.
+  candidates[relinkKey] = phEntry(relinkKey, { state: S.IGNORED, strength: W.BROAD_APP_SIGNAL, at: phIso(PH_T0 - 9e9), observations: 3 });
+  for (let index = 0; index < 480; index++) {
+    const key = phKey(rand);
+    candidates[key] = phEntry(key, { ...phPick(rand, kinds), at: phPick(rand, [phIso(PH_T0 - 1000), phIso(PH_T0)]) });
+  }
+  h.sfi().mutate(project.id, (current) => {
+    for (const [index, localPath] of localPaths.entries()) {
+      current.files.push({ id: `ph05-local-${index}`, path: localPath, name: pathModule.basename(localPath), ext: '.png', addedAt: 1, source: 'manual' });
+    }
+    current.liveEvidenceLedger = { schemaVersion: 1, candidates };
+    return current;
+  });
+  const RealDate = Date;
+  class FrozenDate extends RealDate {
+    constructor(...args) {
+      if (args.length === 0) super(PH_T0);
+      else super(...args);
+    }
+    static now() { return PH_T0; }
+  }
+  global.Date = FrozenDate;
+  let stagedLedger;
+  let referenceLedger;
+  try {
+    h.setToken('synthetic-token');
+    h.setDownloadBytes(() => 'x');
+    h.setScanResult(h.sfiScanResult('FA', assets));
+    // Run A, the new order: held before its delta, then paused (discarded).
+    const holdA = holdBeforeDelta(project.id);
+    const scanA = h.callIpc('figma:scan-project', project.id);
+    const runA = await holdA.reached;
+    assert.equal(runA.stageIndex.privateStageLedger, true);
+    stagedLedger = JSON.stringify(runA.stage.liveEvidenceLedger);
+    await h.callIpc('projects:pause', project.id);
+    holdA.release();
+    await scanA;
+    await h.waitFor(() => !h.sfi().runs.has(project.id), 'run A ended');
+    assert.equal(h.figmaRows(await h.projectById(project.id)).length, 0, 'run A published nothing');
+    // Run B, today's per-item prune, over the same base.
+    globalThis.__crateSfiReferencePrune = true;
+    await h.callIpc('projects:start-watching', project.id);
+    const holdB = holdBeforeDelta(project.id);
+    const scanB = h.callIpc('figma:scan-project', project.id);
+    const runB = await holdB.reached;
+    assert.equal(runB.stageIndex.privateStageLedger, false);
+    referenceLedger = JSON.stringify(runB.stage.liveEvidenceLedger);
+    holdB.release();
+    await scanB;
+  } finally {
+    global.Date = RealDate;
+    globalThis.__crateSfiReferencePrune = null;
+  }
+  assert.equal(stagedLedger, referenceLedger, 'the stage ledger handed to the release is identical (keys, order, contents, metadata)');
+  const staged = JSON.parse(stagedLedger);
+  assert.equal(Object.keys(staged.candidates).length, h.sfi().maxCandidates, 'evictions happened');
+  const relinked = staged.candidates[relinkKey];
+  assert.ok(relinked, 'the relinked asset is recorded');
+  assert.equal(relinked.firstObservedAt, phIso(PH_T0), 'a fresh entry, as per-item pruning made it');
+  assert.equal(relinked.observations.length, 1);
+  assert.equal(h.figmaRows(await h.projectById(project.id)).length, assets.length, 'run B released the import');
+});
+
 // ---------- P6: start, intents, bytes, read completeness ----------
 const crypto = require('crypto');
 

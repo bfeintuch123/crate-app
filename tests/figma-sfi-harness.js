@@ -519,6 +519,14 @@ Module.prototype._compile = function compileWithSfiAccessors(content, filename) 
       ' counters: () => JSON.parse(JSON.stringify(figmaFirstImportCounters)),' +
       ' chunkMaxRows: FIGMA_STAGE_CHUNK_MAX_ROWS,' +
       ' backend: () => (typeof store?.getProjectById === "function" && typeof store?.upsertProject === "function") ? "sqlite" : "fallback",' +
+      // Option B parity (PH-): the record and the refused-item restore the
+      // stage uses, the evidence key of a path, and an asset's cache path.
+      ' recordEvidence: (project, file, classification, index) => recordLiveEvidence(project, file, classification, index),' +
+      ' restoreRefused: (stage, index, key, had, prior) => restoreRefusedFigmaStageEvidence(stage, index, key, had, prior),' +
+      ' liveStates: LIVE_CAPTURE_STATES, liveStrengths: LIVE_APP_EVIDENCE_STRENGTHS, maxCandidates: MAX_LIVE_EVIDENCE_CANDIDATES,' +
+      ' evidenceKeyFor: (filePath) => getLiveEvidenceKeyHash(normalizeTrackedFilePath(filePath)),' +
+      ' cachePathFor: (projectId, asset) => { const identity = getFigmaScanAssetIdentity(asset);' +
+      ' return require("path").join(figmaProjectCacheDirPath(projectId), createFigmaAssetCacheFileName(asset.figmaFileName + "_" + asset.name, identity.figmaAssetDedupKey) + "." + sanitizeFigmaAssetFormat(asset.format)); },' +
       ' };\n';
     content += '\n;globalThis.__crateTestMutateProject = (id, fn) => mutateProject(id, fn);\n';
     content += '\n;if (typeof prepareFigmaFirstImportDelta === "function") { const original = prepareFigmaFirstImportDelta; prepareFigmaFirstImportDelta = async function (run) {' +
@@ -530,6 +538,9 @@ Module.prototype._compile = function compileWithSfiAccessors(content, filename) 
     // promise once; an earlier apply by a review makes the held turn a no-op),
     // and a hook may run inside review issuance (a presentation built while
     // this project's review token is stored).
+    // PH-05: a run's stage may use today's per-item prune (the reference).
+    content += '\n;if (typeof buildFigmaFirstImportStageIndex === "function") { const original = buildFigmaFirstImportStageIndex; buildFigmaFirstImportStageIndex = async function (run) {' +
+      ' const index = await original(run); if (index && globalThis.__crateSfiReferencePrune) index.privateStageLedger = false; return index; }; }\n';
     content += '\n;if (typeof applyPendingFigmaFirstImportEffects === "function") { const original = applyPendingFigmaFirstImportEffects; applyPendingFigmaFirstImportEffects = function (run) {' +
       ' const hold = globalThis.__crateSfiHoldEffects && globalThis.__crateSfiHoldEffects(run && run.projectId);' +
       ' if (hold) { Promise.resolve(hold).then(() => original(run)); return undefined; } return original(run); }; }\n';
@@ -672,6 +683,7 @@ async function resetSfiState() {
   globalThis.__crateSfiSkipEffects = false;
   globalThis.__crateSfiHoldEffects = null;
   globalThis.__crateSfiDuringIssue = null;
+  globalThis.__crateSfiReferencePrune = null;
   fetchHandler = async () => ({ ok: false, status: 500, json: async () => ({}) });
   await callIpc('projects:delete-all');
   await waitFor(() => globalThis.__crateSfiTest.runs.size === 0, 'no first-import run is left', 5000);
