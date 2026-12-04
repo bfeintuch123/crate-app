@@ -12797,7 +12797,12 @@ function mutateProject(projectId, fn, { persistIfChanged = false, trustResultCha
     }
   }
   const heldPsdMembers = capturePsdReceiptHeldMembers(project);
-  if (typeof clearFileVisualProjectCache === 'function') clearFileVisualProjectCache(projectId);
+  // The whole-list fallback hands fn the stored objects themselves, so it
+  // invalidates before fn may change them in place. The per-project SQLite
+  // path hands fn a detached copy: nothing a reader can see changes until
+  // that copy is stored, so it invalidates only after a write that stored a
+  // different record (below). A no-op poll leaves in-flight results current.
+  if (!canUseSingleProjectPath && typeof clearFileVisualProjectCache === 'function') clearFileVisualProjectCache(projectId);
   // Background observers can legitimately return changed:false after running
   // their classification/provenance logic. The lsof and live-app observers
   // opt into the result-based fast path, and explicitly report evidenceChanged
@@ -12824,7 +12829,9 @@ function mutateProject(projectId, fn, { persistIfChanged = false, trustResultCha
   }
   if (shouldPersist) {
     if (canUseSingleProjectPath) {
-      store.upsertProject(project);
+      if (store.upsertProject(project) === true && typeof clearFileVisualProjectCache === 'function') {
+        clearFileVisualProjectCache(projectId);
+      }
     } else {
       store.set('projects', projects);
     }
@@ -13889,6 +13896,20 @@ function captureProjectOperation(projectId) {
       return false;
     }
     const checkRead = read ? projectCheckReadFor(read, projectId) : null;
+    if (!checkRead && typeof store?.getProjectStatusById === 'function') {
+      // The SQLite store keeps each project's status column in memory, in step
+      // with every write and rollback. Existence and status are all this check
+      // needs, so it reads them without parsing every stored project; a
+      // package checks this once per file. Account, generation, activation and
+      // scope are still checked here exactly as below.
+      const latestStatus = store.getProjectStatusById(projectId);
+      if (latestStatus === undefined) return false;
+      const currentToken = latestStatus === 'watching'
+        ? watchingActivationTokens.get(projectId) ?? null
+        : null;
+      return latestStatus === (typeof status === 'string' ? status : null) &&
+        watchingActivationSequence === generation && currentToken === activationToken;
+    }
     const latest = checkRead ? checkRead.project : getProjects().find(item => item && item.id === projectId);
     const currentToken = latest?.status === 'watching'
       ? watchingActivationTokens.get(projectId) ?? null
