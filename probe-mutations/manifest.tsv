@@ -1,0 +1,4 @@
+# patch	test file	--test-name-pattern (PR #385 run 348; base = local head)
+M-ST-a.patch	tests/figma-staged-first-import.test.js	^ST-03 
+M-OC-d.patch	tests/figma-staged-first-import.test.js	^EA-07 
+M-OC-e.patch	tests/figma-staged-first-import.test.js	^OC-06 
