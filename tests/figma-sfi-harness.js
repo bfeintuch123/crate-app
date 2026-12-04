@@ -526,6 +526,17 @@ Module.prototype._compile = function compileWithSfiAccessors(content, filename) 
       ' if (hold) await hold; return original(run); }; }\n';
     content += '\n;if (typeof applyFigmaFirstImportEffects === "function") { const original = applyFigmaFirstImportEffects; applyFigmaFirstImportEffects = function (...args) {' +
       ' if (globalThis.__crateSfiSkipEffects) return undefined; return original.apply(this, args); }; }\n';
+    // EA-06 seams: a release's effects turn may be held (the hook returns a
+    // promise once; an earlier apply by a review makes the held turn a no-op),
+    // and a hook may run inside review issuance (a presentation built while
+    // this project's review token is stored).
+    content += '\n;if (typeof applyPendingFigmaFirstImportEffects === "function") { const original = applyPendingFigmaFirstImportEffects; applyPendingFigmaFirstImportEffects = function (run) {' +
+      ' const hold = globalThis.__crateSfiHoldEffects && globalThis.__crateSfiHoldEffects(run && run.projectId);' +
+      ' if (hold) { Promise.resolve(hold).then(() => original(run)); return undefined; } return original(run); }; }\n';
+    content += '\n;if (typeof createRendererFilePresentation === "function") { const original = createRendererFilePresentation; createRendererFilePresentation = async function (...args) {' +
+      ' const hook = globalThis.__crateSfiDuringIssue; const id = args[0] && args[0].id;' +
+      ' if (hook && id && currentPackageReviewTokenByProject.has(id)) { globalThis.__crateSfiDuringIssue = null; await hook(id); }' +
+      ' return original.apply(this, args); }; }\n';
   }
   return mainCompile.call(this, content, filename);
 };
@@ -659,6 +670,8 @@ async function resetSfiState() {
   mainWindowVisible = true;
   globalThis.__crateSfiBeforeDelta = null;
   globalThis.__crateSfiSkipEffects = false;
+  globalThis.__crateSfiHoldEffects = null;
+  globalThis.__crateSfiDuringIssue = null;
   fetchHandler = async () => ({ ok: false, status: 500, json: async () => ({}) });
   await callIpc('projects:delete-all');
   await waitFor(() => globalThis.__crateSfiTest.runs.size === 0, 'no first-import run is left', 5000);

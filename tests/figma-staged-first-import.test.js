@@ -997,6 +997,55 @@ test(`EA-05 (${BACKEND}) a standing choice applies only to the release's own row
   }
 });
 
+// Probe #403/#404 (632): a release's after-commit effects (the rate-limit
+// clear, the review invalidation, the decision) were applied in their own
+// later turn; landing while a review was being issued they retired its token
+// ("package review changed").  A review now applies them before it is built.
+test(`EA-06 (${BACKEND}) a review prepared while a release's effects are still owed applies them first; its token survives and Package succeeds`, async () => {
+  const project = await h.createSfiProject('EA06 Owed Effects', 'FA');
+  // A standing choice, so the release asks no Existing Assets decision.
+  h.sfi().mutate(project.id, (current) => {
+    current.assetBaseline = { ...(current.assetBaseline || {}), status: 'included', decision: 'include', establishedAt: 1 };
+    return current;
+  });
+  h.setToken('synthetic-token');
+  h.setDownloadBytes(url => `ea06 bytes ${url}`);
+  h.setScanResult(h.sfiScanResult('FA', [0, 1, 2].map(index => h.sfiAsset('FA', index))));
+  // Hold the release's own effects turn.
+  let releaseEffects;
+  const effectsGate = new Promise(resolve => { releaseEffects = resolve; });
+  globalThis.__crateSfiHoldEffects = (id) => {
+    if (id !== project.id) return null;
+    globalThis.__crateSfiHoldEffects = null;
+    return effectsGate;
+  };
+  assert.equal((await h.callIpc('figma:scan-project', project.id)).success, true);
+  const released = await h.projectById(project.id);
+  assert.equal(h.figmaRows(released).length, 3);
+  assert.equal(Number.isSafeInteger(released.figmaFirstImportEffectsPendingAt), true, 'the release\'s effects are still owed');
+  // The held turn lands inside review issuance, after this project's token
+  // is stored (where the race retired it).
+  globalThis.__crateSfiDuringIssue = async () => {
+    releaseEffects();
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  const outDir = fs.mkdtempSync(require('path').join(h.TEST_HOME, 'ea06-out-'));
+  try {
+    const review = await h.callIpcRaw('projects:prepare-package-review', project.id);
+    assert.equal(globalThis.__crateSfiDuringIssue, null, 'the effects turn landed during issuance');
+    assert.equal(review && review.error, undefined, `prepare: ${JSON.stringify(review && review.error)}`);
+    assert.equal(typeof review.token, 'string', 'the review keeps its token');
+    const after = await h.projectById(project.id);
+    assert.equal(after.figmaFirstImportEffectsPendingAt, undefined, 'the effects ran before the review was built');
+    const result = await h.callIpcRaw('projects:package', project.id, outDir, review.token);
+    assert.equal(result && result.success, true, `package: ${JSON.stringify(result && result.error)}`);
+    assert.equal(result.copiedCount, 3);
+  } finally {
+    releaseEffects();
+    fs.rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
 // ---------- Relay 1: one Package click (OC-) ----------
 // The renderer asks the package scan again while the click's import runs;
 // these tests drive the same IPC sequence one click makes.

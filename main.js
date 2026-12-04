@@ -19441,15 +19441,39 @@ function scheduleFigmaFirstImportEffects(run, outcome) {
   // The run ends in the commit turn (its finally); the effects run later.
   // Its held summaries are taken now (the end drops the run's references).
   run.releasedSummaries = (run.heldSummaries || []).slice();
+  // Applied once: in their own turn, or earlier by a review that is prepared
+  // before that turn (flushFigmaFirstImportEffects), so no review is issued
+  // with a release's effects still to land on it.
+  run.pendingEffects = { outcome, fence, applied: false };
+  figmaFirstImportPendingEffectRuns.set(run.projectId, run);
   setImmediate(() => {
     try {
-      applyFigmaFirstImportEffects(run, outcome, fence);
-    } catch (error) {
-      console.warn('[crate][figma] first-import effects failed:', sanitizeFigmaRendererIssue(error));
+      applyPendingFigmaFirstImportEffects(run);
     } finally {
       run.finished.resolve(outcome);
     }
   });
+}
+
+const figmaFirstImportPendingEffectRuns = new Map(); // projectId -> released run whose effects are owed
+
+function applyPendingFigmaFirstImportEffects(run) {
+  const pending = run && run.pendingEffects;
+  if (!pending || pending.applied) return;
+  pending.applied = true;
+  if (figmaFirstImportPendingEffectRuns.get(run.projectId) === run) figmaFirstImportPendingEffectRuns.delete(run.projectId);
+  try {
+    applyFigmaFirstImportEffects(run, pending.outcome, pending.fence);
+  } catch (error) {
+    console.warn('[crate][figma] first-import effects failed:', sanitizeFigmaRendererIssue(error));
+  }
+}
+
+// A review is prepared only after the last release's effects have landed:
+// they run now, in this turn, if their own turn has not come yet.
+function flushFigmaFirstImportEffects(projectId) {
+  const run = figmaFirstImportPendingEffectRuns.get(projectId);
+  if (run) applyPendingFigmaFirstImportEffects(run);
 }
 
 function isFigmaFirstImportEffectFenceCurrent(fence) {
@@ -32405,7 +32429,8 @@ registerTrustedIpcHandler('projects:prepare-package-review', async (event, proje
   }
   // A release whose after-commit effects have not run yet (the next turn, or
   // a process that stopped in between): they run now, so the Existing Assets
-  // choice exists before any review of the released rows.
+  // choice exists, and no effect lands on the review, before it is built.
+  flushFigmaFirstImportEffects(projectId);
   if (Number.isSafeInteger(getProjectByIdFast(projectId)?.figmaFirstImportEffectsPendingAt)) {
     completeFigmaFirstImportDecisionEffects(projectId);
   }
