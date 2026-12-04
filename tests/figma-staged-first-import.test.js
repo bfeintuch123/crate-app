@@ -353,7 +353,9 @@ test(`SP-01 (${BACKEND}) a 10k first import: every stage, delta, release and dis
   assert.equal(h.figmaRows(discarded).length, 0, 'a discarded stage publishes nothing');
 });
 
-test(`SP-02 (${BACKEND}) 10k releases with a standing Skip, earlier rows and a full ledger; with a pending decision; and a late conflict`, SP_TIMEOUT, async (t) => {
+// SP-02 is one test per fixture (each within the per-test timeout); every
+// part asserts exactly what the combined SP-02 asserted for its fixture.
+test(`SP-02a (${BACKEND}) a 10k release with a standing Skip, earlier rows and a full ledger`, SP_TIMEOUT, async (t) => {
   // (a) Standing Skip, existing provenance (an earlier incomplete import of
   // 1,000 rows) and a ledger at its cap.
   const earlier = 1000;
@@ -397,7 +399,9 @@ test(`SP-02 (${BACKEND}) 10k releases with a standing Skip, earlier rows and a f
   void newRows;
   const stored = h.readStoredProjectIndependently(skipProject.id);
   assert.ok(Object.keys(stored.liveEvidenceLedger.candidates).length <= 500, 'the ledger stays within its cap');
+});
 
+test(`SP-02b (${BACKEND}) a 10k release with a pending decision`, SP_TIMEOUT, async (t) => {
   // (b) A pending local decision.
   const pendingProject = await h.createSfiProject('SP02 Pending', 'FB');
   const localPath = `${h.TEST_HOME}/sp02-local-existing.png`;
@@ -413,7 +417,9 @@ test(`SP-02 (${BACKEND}) 10k releases with a standing Skip, earlier rows and a f
   assert.equal(pendingRun.result.success, true);
   assertRowWork(t, pendingRun.lines, 'SP-02 pending decision');
   assert.equal(h.figmaRows(await h.projectById(pendingProject.id)).length, SP_ROWS);
+});
 
+test(`SP-02c (${BACKEND}) a 10k release that meets a late conflict`, SP_TIMEOUT, async (t) => {
   // (c) A late conflict: a local row takes the path of row 5,000 before the
   // release; the release appends 4,999 rows, throws and rolls them back.
   const conflictProject = await h.createSfiProject('SP02 Conflict', 'FC');
