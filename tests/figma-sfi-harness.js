@@ -477,7 +477,6 @@ Module.prototype._compile = function compileWithSfiAccessors(content, filename) 
       ' mutate: (id, fn) => mutateProject(id, fn),' +
       ' readProject: (id) => getProjectByIdFast(id),' +
       ' readComplete: (input) => isFigmaFirstImportReadComplete(input),' +
-      ' copy: FIGMA_SFI_COPY, getCopy: (key) => getFigmaSfiCopy(key),' +
       ' retireUnfinished: (project, scopeEntries) => removeLinkedFigmaUnfinishedImportKeys(project, getFigmaCompletelyReadFileKeys(scopeEntries)),' +
       ' establishInPlace: (project, scopeEntries) => establishFigmaBaselineInPlace(project, 1000, { scopeEntries }),' +
       ' counters: () => JSON.parse(JSON.stringify(figmaFirstImportCounters)),' +

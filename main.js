@@ -18253,6 +18253,10 @@ function endFigmaFirstImportRun(run, outcome) {
     stopFigmaContainerTracking(run.projectId);
   }
   const released = outcome && (outcome.kind === 'released-complete' || outcome.kind === 'released-incomplete');
+  const unlinkedBeforeRelease = !released && getFigmaScopeRevision(run.projectId) !== run.scopeRevision;
+  const downloadedPaths = unlinkedBeforeRelease
+    ? (run.items || []).map(item => item && item.localPath).filter(Boolean)
+    : [];
   // Discard drops the run's private references: the stage, its base, the
   // prepared delta, the downloaded items and the held summaries.  This is the
   // timed row work; closing the read owner (aborting its requests) is timed
@@ -18267,6 +18271,9 @@ function endFigmaFirstImportRun(run, outcome) {
   const ownersStartedAt = Date.now();
   if (run.readOwner) closeFigmaReadOwner(run.readOwner);
   const ownersMs = Date.now() - ownersStartedAt;
+  if (unlinkedBeforeRelease) {
+    try { handleFigmaStageUnlinkDuringStaging(run, downloadedPaths); } catch (_) {}
+  }
   if (released) {
     figmaFirstImportCounters.releases += 1;
   } else {
@@ -18595,10 +18602,7 @@ async function stageFigmaFirstImport(run) {
   let position = 0;
   run.stageChunks = 0;
   while (position < items.length) {
-    if (!isFigmaFirstImportRunCurrent(run)) {
-      if (getFigmaScopeRevision(projectId) !== run.scopeRevision) return handleFigmaStageUnlinkDuringStaging(run);
-      return 'not-current';
-    }
+    if (!isFigmaFirstImportRunCurrent(run)) return 'not-current';
     const chunk = admitFigmaAssetChunkInto(run, items, position);
     run.stageChunks += 1;
     figmaFirstImportCounters.stageChunks += 1;
@@ -18614,12 +18618,30 @@ async function stageFigmaFirstImport(run) {
   return true;
 }
 
-// HELD (D-8, S phase): what an unlink or link change while the run stages
-// does.  Until Bryant answers, the stage is discarded exactly as in R and D:
-// no rows, no notice.
-function handleFigmaStageUnlinkDuringStaging(run) {
-  void run;
-  return 'not-current';
+// D-8 (Bryant, relay 2): an unlink or link change before the release, in any
+// phase including S, discards only the unfinished, unpublished import: no
+// row, no new notice, and the files this run downloaded are removed unless a
+// current row references them (referenced bytes are never touched).  Rows
+// already in the project, and the route-A notice for legacy unfinished rows,
+// stay as they are.  Called by endFigmaFirstImportRun with the run's paths.
+function handleFigmaStageUnlinkDuringStaging(run, downloadedPaths = []) {
+  const projectId = run.projectId;
+  let cacheDir = null;
+  try { cacheDir = fs.realpathSync.native(figmaProjectCacheDirPath(projectId)); } catch (_) { return 0; }
+  let removed = 0;
+  for (const localPath of new Set(downloadedPaths)) {
+    if (typeof localPath !== 'string' || !localPath) continue;
+    try {
+      if (fs.realpathSync.native(path.dirname(localPath)) !== cacheDir) continue;
+      const stat = fs.lstatSync(localPath);
+      if (!stat.isFile() || stat.isSymbolicLink()) continue;
+      if (isFigmaCachePathReferenced(projectId, localPath)) continue;
+      fs.unlinkSync(localPath);
+      removed += 1;
+    } catch (_) {}
+  }
+  console.log(`[crate][figma] import unlink cleanup (first-import): removed=${removed} kept=${new Set(downloadedPaths).size - removed}`);
+  return removed;
 }
 
 function yieldFigmaFirstImportTurn(lastWorkMs = 0) {
@@ -19381,34 +19403,6 @@ async function waitForFigmaFirstImportPackageQuiet(run) {
     if (!isFigmaFirstImportRunCurrent(run)) return 'not-current';
   }
   return isFigmaFirstImportRunCurrent(run) ? true : 'not-current';
-}
-
-// --- New wording (held) ---
-// PR #385: every new user-facing string of this PR goes through this one
-// table (its renderer counterpart is FIGMA_SFI_COPY in renderer/app.js).
-// None is approved yet (WORDING.md's #385 table is held), so every entry is
-// null and getFigmaSfiCopy refuses to hand one out: a path that would show
-// or ship an unapproved string throws instead.  The keys are those the held
-// decisions need: D-3 (two actions after an incomplete import), D-5 (a
-// zero-source selection), D-13 (a paused project's import) and D-8 (an
-// unlink during staging, if Bryant chooses a notice).  The un-held work
-// uses existing approved strings only.
-const FIGMA_SFI_COPY = Object.freeze({
-  incompleteRetryAction: null,
-  incompletePackageImportedAction: null,
-  zeroSourceSelectionRefusal: null,
-  pausedImportRefusal: null,
-  stageUnlinkNotice: null,
-});
-
-function getFigmaSfiCopy(key) {
-  const value = Object.prototype.hasOwnProperty.call(FIGMA_SFI_COPY, key) ? FIGMA_SFI_COPY[key] : undefined;
-  if (typeof value !== 'string' || !value) {
-    const error = new Error(`figma-sfi-copy-unapproved:${key}`);
-    error._crateFigmaSfiCopy = key;
-    throw error;
-  }
-  return value;
 }
 
 // PR #385: a first import that a Package click released incomplete (its

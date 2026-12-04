@@ -1052,24 +1052,6 @@ test(`OC-02 (${BACKEND}) a review is never prepared while the click's import run
   assert.equal(after.token, undefined, 'no silent local-only review');
 });
 
-// ---------- Wording held: the one copy table ----------
-test(`COPY (${BACKEND}) every new string is null until approved, and a null entry is refused`, () => {
-  const copy = h.sfi().copy;
-  const keys = Object.keys(copy);
-  assert.deepEqual(keys.sort(), [
-    'incompletePackageImportedAction', 'incompleteRetryAction', 'pausedImportRefusal',
-    'stageUnlinkNotice', 'zeroSourceSelectionRefusal',
-  ]);
-  for (const key of keys) {
-    assert.equal(copy[key], null, `${key} is not approved yet`);
-    assert.throws(() => h.sfi().getCopy(key), /figma-sfi-copy-unapproved/, `${key} is refused`);
-  }
-  assert.throws(() => h.sfi().getCopy('unknownKey'), /figma-sfi-copy-unapproved/);
-  const rendererSource = fs.readFileSync(require('path').join(__dirname, '..', 'renderer', 'app.js'), 'utf8');
-  const table = /const FIGMA_SFI_COPY = Object\.freeze\(\{([\s\S]*?)\}\);/.exec(rendererSource);
-  assert.ok(table, 'the renderer has the counterpart table');
-  for (const key of keys) assert.match(table[1], new RegExp(`\\b${key}: null,`), `renderer ${key} is null`);
-});
 
 test(`OC-04 (${BACKEND}) at the HTTP boundary: one Package click reads the document once; a later click only checks the version`, async () => {
   const project = await h.createSfiProject('OC04 Requests', 'FA');
@@ -1142,4 +1124,162 @@ test(`OC-04 (${BACKEND}) at the HTTP boundary: one Package click reads the docum
   assert.equal(later && later.error, undefined);
   assert.equal(later && later.figmaImport, undefined, 'no import is started');
   assert.deepEqual(requests, ['/v1/files/FA/meta'], 'zero document reads: the version check only');
+});
+
+// ---------- Relay 2 (Bryant's approved choices) ----------
+const pathModule = require('path');
+
+test(`TR-01 (${BACKEND}) creating a project with a Figma link starts its first import (a link save) with no Scan Now`, async () => {
+  h.setToken('synthetic-token');
+  h.setDownloadBytes();
+  h.setScanResult(h.sfiScanResult('FA', [h.sfiAsset('FA', 0), h.sfiAsset('FA', 1)]));
+  const project = await h.callIpc('projects:create', 'TR01 Creation', 'branding', 'current-page',
+    'https://www.figma.com/file/FA/Synthetic-File?page-id=1%3A1');
+  assert.ok(project && project.id);
+  const imported = await h.waitFor(async () => {
+    const current = await h.projectById(project.id);
+    return current && h.figmaRows(current).length === 2 ? current : null;
+  }, 'the creation\'s link save imported the file', 5000);
+  assert.equal(Number.isSafeInteger(imported.figmaAssetBaselineEstablishedAt), true);
+  assert.equal(h.sfi().intents.has(project.id), false, 'the intent was consumed');
+});
+
+test(`TR-02 (${BACKEND}) an interrupted first import resumes only through Scan Now or Package, never in the background`, async () => {
+  const project = await h.createSfiProject('TR02 Resume', 'FA');
+  h.setToken('synthetic-token');
+  h.setDownloadBytes();
+  h.setScanResult(h.sfiScanResult('FA', [h.sfiAsset('FA', 0), h.sfiAsset('FA', 1)]));
+  const hold = holdBeforeDelta(project.id);
+  const first = h.callIpc('figma:scan-project', project.id);
+  await hold.reached;
+  await h.callIpc('projects:pause', project.id);
+  hold.release();
+  await first;
+  assert.equal(h.figmaRows(await h.projectById(project.id)).length, 0, 'the interrupted import left nothing');
+  const readsBefore = h.getScanInvocationCount();
+  await h.callIpc('projects:start-watching', project.id);
+  await h.sleep(200);
+  assert.equal(h.getScanInvocationCount(), readsBefore, 'resuming watching starts no read');
+  assert.equal(h.sfi().runs.has(project.id), false, 'and no import');
+  assert.equal(h.figmaRows(await h.projectById(project.id)).length, 0);
+  assert.equal((await h.callIpc('figma:scan-project', project.id)).success, true);
+  assert.equal(h.figmaRows(await h.projectById(project.id)).length, 2, 'Scan Now imports it');
+});
+
+test(`UN-05 (${BACKEND}) an unlink during staging discards only the unfinished import: no rows, no new notice, its unreferenced files removed, referenced bytes kept`, async () => {
+  // A fresh first import, unlinked through real IPC while it stages.
+  const project = await h.createSfiProject('UN05 Fresh', 'FA');
+  h.setToken('synthetic-token');
+  h.setDownloadBytes();
+  h.setScanResult(h.sfiScanResult('FA', [0, 1, 2].map(index => h.sfiAsset('FA', index))));
+  const hold = holdBeforeDelta(project.id);
+  const scan = h.callIpc('figma:scan-project', project.id);
+  const run = await hold.reached;
+  assert.equal(run.phase, 'S', 'the run is staging');
+  const paths = stagedRows(run).map(file => file.path);
+  assert.equal(paths.length, 3);
+  // One downloaded file is referenced by a local row: its bytes stay.
+  const referencedBefore = sha256(paths[0]);
+  h.sfi().mutate(project.id, (current) => {
+    current.files.push({ id: 'un05-local', path: paths[0], name: 'un05-local.png', ext: '.png', addedAt: Date.now(), source: 'manual' });
+    return current;
+  });
+  assert.equal((await h.callIpc('projects:set-figma-link', project.id, { action: 'remove' })).success, true);
+  hold.release();
+  await scan;
+  await h.waitFor(() => !h.sfi().runs.has(project.id), 'the run ended');
+  const after = await h.projectById(project.id);
+  assert.equal(h.figmaRows(after).length, 0, 'zero new rows');
+  assert.equal(after.figmaUnfinishedImportFileKeys, undefined, 'no unfinished record, so no new notice');
+  assert.equal(fs.existsSync(paths[1]), false, 'an unreferenced downloaded file is removed');
+  assert.equal(fs.existsSync(paths[2]), false);
+  assert.equal(sha256(paths[0]), referencedBefore, 'referenced bytes are untouched');
+  const review = await h.callIpcRaw('projects:prepare-package-review', project.id);
+  try {
+    assert.equal(String(review.message || '').includes('didn’t finish importing'), false, 'no new notice');
+  } finally {
+    if (review.token) await h.callIpcRaw('projects:package-review-closed', project.id, review.token);
+  }
+
+  // Legacy unfinished rows already in the project: the existing notice stays.
+  const legacy = await h.createSfiProject('UN05 Legacy', 'FB');
+  h.setToken('synthetic-token');
+  h.setFetchHandler(async (rawUrl) => (String(rawUrl).includes('FB-2.png')
+    ? { ok: false, status: 500, json: async () => ({}) }
+    : { ok: true, status: 200, buffer: async () => Buffer.from(`synthetic ${String(rawUrl).split('?')[0]}`), json: async () => ({}) }));
+  const legacyAssets = [0, 1, 2].map(index => h.sfiAsset('FB', index));
+  h.setScanResult(h.sfiScanResult('FB', legacyAssets));
+  assert.equal((await h.callIpc('figma:scan-project', legacy.id)).success, true);
+  h.sfi().mutate(legacy.id, (current) => {
+    current.figmaFirstImportPendingAt = Date.now();
+    current.figmaUnfinishedImportFileKeys = ['FB'];
+    return current;
+  });
+  const legacyRows = h.figmaRows(await h.projectById(legacy.id));
+  assert.equal(legacyRows.length, 2);
+  const legacyHashes = legacyRows.map(file => sha256(file.path));
+  h.setDownloadBytes();
+  const legacyHold = holdBeforeDelta(legacy.id);
+  const retry = h.callIpc('figma:scan-project', legacy.id);
+  const legacyRun = await legacyHold.reached;
+  const newPaths = stagedRows(legacyRun).map(file => file.path);
+  assert.equal(newPaths.length, 1, 'the retry stages the missing asset');
+  assert.equal((await h.callIpc('projects:set-figma-link', legacy.id, { action: 'remove' })).success, true);
+  legacyHold.release();
+  await retry;
+  await h.waitFor(() => !h.sfi().runs.has(legacy.id), 'the retry ended');
+  const legacyAfter = await h.projectById(legacy.id);
+  assert.equal(h.figmaRows(legacyAfter).length, 2, 'the legacy rows stay; nothing new');
+  assert.equal(fs.existsSync(newPaths[0]), false, 'the retry\'s unreferenced download is removed');
+  assert.deepEqual(h.figmaRows(legacyAfter).map(file => sha256(file.path)), legacyHashes, 'legacy bytes untouched');
+  const notice = '2 Figma assets didn’t finish importing and won’t be packaged. They’re still in your project. Reconnect the same Figma file to finish.';
+  const legacyReview = await h.callIpcRaw('projects:prepare-package-review', legacy.id);
+  try {
+    assert.ok(String(legacyReview.message || '').includes(notice), 'the existing route-A notice still shows');
+  } finally {
+    if (legacyReview.token) await h.callIpcRaw('projects:package-review-closed', legacy.id, legacyReview.token);
+  }
+});
+
+test(`OC-05 (${BACKEND}) one Package click on a Figma-only never-imported project packages its Figma assets`, async () => {
+  const project = await h.createSfiProject('OC05 Figma Only', 'FA');
+  assert.equal((await h.projectById(project.id)).files.length, 0, 'no local asset');
+  h.setToken('synthetic-token');
+  h.setDownloadBytes(url => `oc05 bytes ${url}`);
+  h.setScanResult(h.sfiScanResult('FA', [0, 1, 2].map(index => h.sfiAsset('FA', index))));
+  const { answer } = await packageClickScan(project.id);
+  assert.equal(answer && answer.error, undefined, 'the click continued to its package scan');
+  assert.equal((await h.callIpcRaw('projects:prepare-package-review', project.id)).error, 'asset_baseline_decision_required');
+  assert.equal((await setDecision(project.id, 'include', (await workspaceKey(project.id)).key)).success, true);
+  const imported = h.figmaRows(await h.projectById(project.id));
+  assert.equal(imported.length, 3);
+  const review = await h.callIpcRaw('projects:prepare-package-review', project.id);
+  assert.equal(typeof review.token, 'string', 'Package Review opens');
+  assert.deepEqual(review.files.map(file => file.name).sort(), imported.map(file => file.name).sort(),
+    'Package Review lists every Figma asset');
+  const diagnosticsBefore = (await h.callIpc('settings:get')).includeDiagnosticReport === true;
+  const outDir = fs.mkdtempSync(pathModule.join(h.TEST_HOME, 'oc05-out-'));
+  try {
+    await h.callIpc('settings:update', 'includeDiagnosticReport', true);
+    const result = await h.callIpcRaw('projects:package', project.id, outDir, review.token);
+    assert.equal(result.success, true, JSON.stringify(result && result.error));
+    assert.equal(result.copiedCount, 3, 'the package is neither empty nor partial');
+    const folder = fs.readdirSync(outDir).map(name => pathModule.join(outDir, name)).find(entry => fs.statSync(entry).isDirectory());
+    assert.ok(folder, 'a package folder was written');
+    const written = [];
+    const walk = dir => { for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = pathModule.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full); else written.push(full);
+    } };
+    walk(folder);
+    const writtenHashes = new Set(written.filter(file => !file.includes('Crate Diagnostics') && file.endsWith('.png')).map(sha256));
+    for (const file of imported) assert.ok(writtenHashes.has(sha256(file.path)), `${file.name} is in the output`);
+    const manifestFile = written.find(file => file.endsWith(pathModule.join('Crate Diagnostics', 'crate-provenance.json')));
+    assert.ok(manifestFile, 'the manifest was written');
+    const manifestText = fs.readFileSync(manifestFile, 'utf8');
+    for (const file of imported) assert.ok(manifestText.includes(file.name), `${file.name} is in the manifest`);
+  } finally {
+    await h.callIpc('settings:update', 'includeDiagnosticReport', diagnosticsBefore);
+    fs.rmSync(outDir, { recursive: true, force: true });
+  }
 });
