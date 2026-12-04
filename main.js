@@ -2561,7 +2561,17 @@ function pruneLiveEvidenceLedger(project, extraProtectedKey = null, stageIndex =
   // PR #385 (option B): a first import's private stage keeps its ledger in
   // eviction order, so each record evicts without sorting every entry.
   if (stageIndex && stageIndex.project === project && stageIndex.privateStageLedger === true) {
+    const probeItem = globalThis.__crateStageProbe && globalThis.__crateStageProbe.current;
+    const probeAt = probeItem ? performance.now() : 0;
+    const built = !stageIndex.ledgerOrder;
+    const before = probeItem ? Object.keys(ledger.candidates).length : 0;
     prunePrivateFigmaStageLedger(ledger, extraProtectedKey, stageIndex);
+    if (probeItem) {
+      probeItem.prune += performance.now() - probeAt;
+      if (built) probeItem.orderBuilt = before;
+      const evicted = before - Object.keys(ledger.candidates).length;
+      if (evicted > probeItem.evicted) probeItem.evicted = evicted;
+    }
     return;
   }
 
@@ -3293,9 +3303,13 @@ function stageLiveObservedFile(project, fileEntry, observation = {}, stageIndex 
   };
   if (!isIllustratorScopedFileAllowed(project, fileEntry, observation)) return { decision: LIVE_CAPTURE_DECISIONS.IGNORE_EXCLUDED, changed: false, file: fileEntry, reason: 'illustrator-activation-scope', captureReason: 'illustrator-activation-scope', captureState: LIVE_CAPTURE_STATES.IGNORED, normalizedPath: normalizeTrackedFilePath(fileEntry && fileEntry.path) };
   const index = stageIndex?.project === project ? stageIndex : null;
+  const probeItem = index && globalThis.__crateStageProbe && globalThis.__crateStageProbe.current;
+  let probeAt = probeItem ? performance.now() : 0;
   const classification = classifyLiveObservedFile(project, fileEntry, observation, index);
+  if (probeItem) { const now = performance.now(); probeItem.classify += now - probeAt; probeAt = now; }
   const normalizedPath = classification.normalizedPath;
   const evidenceChanged = recordLiveEvidence(project, fileEntry, classification, index);
+  if (probeItem) { const now = performance.now(); probeItem.record += now - probeAt; probeAt = now; }
 
   if (classification.decision === LIVE_CAPTURE_DECISIONS.DIRECT_ADD) {
     const stagedFile = stripLiveCaptureMetadata(fileEntry);
@@ -3321,6 +3335,7 @@ function stageLiveObservedFile(project, fileEntry, observation = {}, stageIndex 
       project.files.push(stagedFile);
       if (candidateKey) index.acceptedKeys.add(candidateKey);
       if (normalizedPath && !index.firstFileByPath.has(normalizedPath)) index.firstFileByPath.set(normalizedPath, stagedFile);
+      if (probeItem) probeItem.admit += performance.now() - probeAt;
       return { ...classification, changed: true, evidenceChanged, file: stagedFile };
     }
     project.pendingFiles = project.pendingFiles.filter(file => (
@@ -16906,11 +16921,13 @@ async function downloadFigmaAssetsForIngest(
   contextLabel = 'scan',
   activationToken = null,
   operationGuard = null,
-  { signal = null, onBatch = null, refreshUrls = null, onProgress = null, isItemStale = null } = {}
+  { signal = null, onBatch = null, refreshUrls = null, onProgress = null, isItemStale = null, diagBatchIsCurrent = null } = {}
 ) {
   // Checked once per batch (it reads the projects); each download checks the
   // cheap part (the watch session and the abort) instead.
-  const isCurrent = () => isBoundWatchingActivationCurrent(projectId, activationToken) &&
+  // DIAG PROBE ONLY (fix11, never merge): the 'noreread' arm replaces this
+  // batch check for a first import (CRATE_DIAG_NO_REREAD=1).
+  const isCurrent = typeof diagBatchIsCurrent === 'function' ? diagBatchIsCurrent : () => isBoundWatchingActivationCurrent(projectId, activationToken) &&
     (!operationGuard || operationGuard()) && !(signal && signal.aborted);
   const isCurrentForItem = () => (activationToken === null || watchingActivationTokens.get(projectId) === activationToken) &&
     !(signal && signal.aborted);
@@ -18104,7 +18121,19 @@ const figmaFirstImportCounters = {
   discards: 0,
 };
 
+// DIAG PROBE ONLY (fix11): phase marks (wall, CPU, memory) while a probe
+// child sets globalThis.__crateDiag.
+function diagFigmaFirstImportMark(run, label) {
+  const diag = globalThis.__crateDiag;
+  if (!diag || !run) return;
+  const cpu = process.cpuUsage();
+  const memory = process.memoryUsage();
+  diag.marks.push({ runId: run.id, label, at: performance.now(), cpuUs: cpu.user + cpu.system, heapUsed: memory.heapUsed, rss: memory.rss });
+  diag.phase = label;
+}
+
 function noteFigmaFirstImportPhase(run, phase) {
+  diagFigmaFirstImportMark(run, phase);
   run.phase = phase;
   if (Object.prototype.hasOwnProperty.call(figmaFirstImportCounters.phases, phase)) figmaFirstImportCounters.phases[phase] += 1;
   run.phaseCounts = run.phaseCounts || {};
@@ -18459,6 +18488,7 @@ async function runFigmaFirstImport(run) {
 
 function endFigmaFirstImportRun(run, outcome) {
   if (run.ended) return;
+  diagFigmaFirstImportMark(run, 'end');
   const discardStartedAt = Date.now();
   run.ended = true;
   run.outcome = outcome;
@@ -18517,6 +18547,7 @@ function endFigmaFirstImportRun(run, outcome) {
   if (!released && isActiveWatchingProject(run.projectId, run.activationToken)) {
     sendToRenderer('project:updated', { projectId: run.projectId });
   }
+  diagFigmaFirstImportMark(run, 'end-done');
   // A released run's callers are answered after its effects (below).
   if (!released) run.finished.resolve(outcome);
 }
@@ -18620,6 +18651,9 @@ async function runFigmaFirstImportPhases(run) {
       () => isFigmaFirstImportRunCurrent(run),
       {
         signal: run.readOwner.signal,
+        ...(process.env.CRATE_DIAG_NO_REREAD === '1'
+          ? { diagBatchIsCurrent: () => isFigmaFirstImportRunCurrent(run) && !(run.readOwner.signal && run.readOwner.signal.aborted) }
+          : {}),
         onProgress: (current, total) => reportScanProgress({ phase: 'importing', current, total }),
         refreshUrls: assets => run.parser.refreshFigmaAssetUrls(assets, run.token, { signal: run.readOwner.signal })
           .then(urls => figmaRefreshedUrlsByDedupKey(assets, urls))
@@ -18660,7 +18694,9 @@ async function runFigmaFirstImportPhases(run) {
   }
 
   // Delta: prepared privately, in bounded chunks.
+  diagFigmaFirstImportMark(run, 'delta');
   const prepared = await prepareFigmaFirstImportDelta(run);
+  diagFigmaFirstImportMark(run, 'wait');
   if (prepared !== true) return discarded(prepared || 'delta-failed');
   if (!isFigmaFirstImportRunCurrent(run)) return discarded('not-current');
 
@@ -18689,6 +18725,8 @@ async function runFigmaFirstImportPhases(run) {
         return { released: releaseFigmaFirstImport(run) };
       } catch (error) {
         return { releaseError: error };
+      } finally {
+        diagFigmaFirstImportMark(run, 'wait');
       }
     }, { awaitDeferred: true });
     if (!slot || (!slot.released && !slot.releaseError)) {
@@ -19074,10 +19112,30 @@ function admitFigmaAssetChunkInto(run, items, start, { budgetMs = FIGMA_COMMIT_C
   let added = 0;
   let invariantBroken = false;
   const rowsStartedAt = Date.now();
+  // DIAG PROBE ONLY (fix11): per-item and per-chunk staging telemetry.
+  const probe = globalThis.__crateStageProbe || null;
+  const probeChunk = probe ? {
+    start: performance.now(), cpu: process.cpuUsage(), heapBefore: process.memoryUsage().heapUsed, max: null, lastStart: null, firstIndex: start,
+  } : null;
+  const probeFinish = () => {
+    if (!probe || !probe.current) return;
+    const item = probe.current;
+    probe.current = null;
+    item.ms = performance.now() - item.at;
+    item.elapsedBeforeMs = item.at - probeChunk.start;
+    delete item.at;
+    if (!probeChunk.max || item.ms > probeChunk.max.ms) probeChunk.max = item;
+  };
   withRealpathTurnMemo(() => {
     while (start + consumed < items.length && consumed < FIGMA_STAGE_CHUNK_MAX_ROWS &&
         (consumed === 0 || Date.now() - rowsStartedAt < budgetMs)) {
+      probeFinish();
       const item = items[start + consumed];
+      if (probe) {
+        const at = performance.now();
+        probeChunk.lastStart = at;
+        probe.current = { index: start + consumed, at, pre: 0, classify: 0, record: 0, prune: 0, admit: 0, provenance: 0, evicted: 0, refused: false };
+      }
       consumed += 1;
       const { asset, figmaFileKey, figmaAssetIdentity, figmaAssetDedupKey, assetFormat, localPath } = item;
       const normalizedLocalPath = normalizeTrackedFilePath(localPath);
@@ -19098,6 +19156,7 @@ function admitFigmaAssetChunkInto(run, items, start, { budgetMs = FIGMA_COMMIT_C
         assetOrigin: 'existing',
       };
       const stageKey = getTrackedFileDedupKey(fileRecord);
+      if (probe && probe.current) probe.current.pre = performance.now() - probe.current.at;
       if (run.presentKeys.has(figmaAssetDedupKey) || index.pendingKeys.has(stageKey) ||
           index.acceptedKeys.has(stageKey) || index.firstFileByPath.has(normalizedLocalPath)) {
         run.failed += 1;
@@ -19114,6 +19173,7 @@ function admitFigmaAssetChunkInto(run, items, start, { budgetMs = FIGMA_COMMIT_C
         reason: 'figma-project-tracked-cloud',
       }, index);
       if (!staged.changed || staged.decision !== LIVE_CAPTURE_DECISIONS.DIRECT_ADD) {
+        if (probe && probe.current) probe.current.refused = true;
         run.failed += 1;
         const candidates = stage.liveEvidenceLedger && stage.liveEvidenceLedger.candidates;
         const actualKey = staged && staged.evidenceSummary && staged.evidenceSummary.evidenceKey;
@@ -19128,12 +19188,24 @@ function admitFigmaAssetChunkInto(run, items, start, { budgetMs = FIGMA_COMMIT_C
         }
         continue;
       }
+      const probeProvenanceAt = probe ? performance.now() : 0;
       recordFigmaAssetProvenance(stage, staged.file || fileRecord, asset, 'poll');
+      if (probe && probe.current) probe.current.provenance = performance.now() - probeProvenanceAt;
       item.normalizedLocalPath = normalizedLocalPath;
       item.stageKey = stageKey;
       added += 1;
     }
+    probeFinish();
   });
+  if (probe) {
+    const cpu = process.cpuUsage(probeChunk.cpu);
+    probe.chunks.push({
+      runId: run.id, start: probeChunk.start, end: performance.now(), rowsMs: Date.now() - rowsStartedAt, items: consumed,
+      firstIndex: probeChunk.firstIndex, cpuMs: Math.round((cpu.user + cpu.system) / 100) / 10,
+      elapsedBeforeLastItemMs: probeChunk.lastStart === null ? null : probeChunk.lastStart - probeChunk.start,
+      heapBefore: probeChunk.heapBefore, heapAfter: process.memoryUsage().heapUsed, max: probeChunk.max,
+    });
+  }
   return { consumed, added, invariantBroken, rowsMs: Date.now() - rowsStartedAt };
 }
 
