@@ -462,6 +462,64 @@ test(`SP-02c (${BACKEND}) a 10k release that meets a late conflict`, SP_TIMEOUT,
   assert.equal(h.figmaRows(await h.projectById(conflictProject.id)).length, 0, 'the appended rows were rolled back');
 });
 
+// Timing-free mutation target for the release turn (probe #408): the same
+// counters SP-01 checks, at a size that runs in seconds.  SP-01 stays the
+// timing gate.  Earlier rows are present so that an index rebuild in the
+// release turn would normalize them (M-SP-b), and rows are appended there
+// without normalizing (M-SP-a).
+const SP03_ROWS = 2000;
+const SP03_BASE_ROWS = 2000;
+test(`SP-03 (${BACKEND}) the release turn's work is bounded by counters: no realpath call or index rebuild in it, and every chunk within its row cap`, async () => {
+  const project = await h.createSfiProject('SP03 Counters', 'FA');
+  // Real files, so nothing prunes the earlier rows before the release.
+  const localDir = require('path').join(h.TEST_HOME, `sp03-local-${project.id}`);
+  fs.mkdirSync(localDir, { recursive: true });
+  const localPath = index => require('path').join(localDir, `local-${String(index).padStart(4, '0')}.png`);
+  for (let index = 0; index < SP03_BASE_ROWS; index++) fs.writeFileSync(localPath(index), 'synthetic local');
+  h.sfi().mutate(project.id, (current) => {
+    for (let index = 0; index < SP03_BASE_ROWS; index++) {
+      current.files.push({
+        id: `sp03-local-${index}`,
+        path: localPath(index),
+        name: `local-${index}.png`, ext: '.png', addedAt: 1, source: 'manual',
+      });
+    }
+    return current;
+  });
+  h.setToken('synthetic-token');
+  h.setDownloadBytes(() => 'x');
+  h.setScanResult(h.sfiScanResult('FA', spAssets('FA', SP03_ROWS)));
+  const before = h.sfi().counters();
+  const { result, lines } = await h.captureFirstImportLogs(() => h.callIpc('figma:scan-project', project.id));
+  assert.equal(result.success, true);
+  const delta = counterDelta(before, h.sfi().counters());
+  const chunkMax = h.sfi().chunkMaxRows;
+  const stage = h.parseFirstImportLines(lines, 'stage');
+  const stageIndex = h.parseFirstImportLines(lines, 'stage-index');
+  const deltaLines = h.parseFirstImportLines(lines, 'delta');
+  const release = h.parseFirstImportLines(lines, 'release');
+  for (const [name, entries] of [['stage', stage], ['stage-index', stageIndex], ['delta', deltaLines]]) {
+    for (const entry of entries) {
+      if (entry.items !== null) assert.ok(entry.items <= chunkMax, `${name} touched ${entry.items} rows <= ${chunkMax}`);
+    }
+  }
+  assert.equal(stage.length, delta.stageChunks, 'every counted stage chunk has its line');
+  assert.ok(stage.length >= Math.ceil(SP03_ROWS / chunkMax), 'the stage ran in bounded chunks');
+  assert.ok(stageIndex.length >= Math.ceil(SP03_BASE_ROWS / chunkMax), 'the earlier rows were indexed in bounded chunks, before the release');
+  assert.equal(deltaLines.length, delta.deltaChunks, 'every counted delta chunk has its line');
+  assert.equal(release.length, delta.releaseAttempts, 'every release attempt has its line');
+  assert.equal(delta.releases, 1);
+  assert.equal(release.length, 1, 'a quiet release needs one attempt');
+  assert.equal(release[0].outcome, 'committed');
+  assert.equal(release[0].rows, SP03_ROWS);
+  // Deterministic: the release turn normalizes no path (nothing moved), so
+  // neither its rows nor the project's earlier rows are walked there.
+  assert.equal(release[0].realpath, 0, 'no realpath call in the release turn');
+  const stored = await h.projectById(project.id);
+  assert.equal(h.figmaRows(stored).length, SP03_ROWS);
+  assert.equal(stored.files.length, SP03_BASE_ROWS + SP03_ROWS);
+});
+
 // ---------- P6: start, intents, bytes, read completeness ----------
 const crypto = require('crypto');
 
