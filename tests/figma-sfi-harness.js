@@ -467,7 +467,9 @@ Module.prototype._compile = function compileWithSfiAccessors(content, filename) 
     // Read-only accessors and two test seams, appended as main.js compiles
     // (the file on disk is unchanged).  A seam is a no-op unless a test sets it.
     content += '\n;globalThis.__crateTestProjectCacheCleanupQueue = () => projectCacheCleanupQueue;\n';
-    content += '\n;globalThis.__crateSfiTest = {' +
+    // Guarded, so the same harness also loads a tree without SFI (the 10k
+    // probe runs it against the base for parity).
+    content += '\n;globalThis.__crateSfiTest = (typeof figmaFirstImportRuns === "undefined") ? null : {' +
       ' runs: figmaFirstImportRuns, intents: figmaFirstImportIntents,' +
       ' revisions: (id) => getFigmaContainerRevisions(id),' +
       ' classify: (id) => classifyFigmaImportState(getProjectByIdFast(id)),' +
@@ -482,10 +484,11 @@ Module.prototype._compile = function compileWithSfiAccessors(content, filename) 
       ' chunkMaxRows: FIGMA_STAGE_CHUNK_MAX_ROWS,' +
       ' backend: () => (typeof store?.getProjectById === "function" && typeof store?.upsertProject === "function") ? "sqlite" : "fallback",' +
       ' };\n';
-    content += '\n;{ const original = prepareFigmaFirstImportDelta; prepareFigmaFirstImportDelta = async function (run) {' +
+    content += '\n;globalThis.__crateTestMutateProject = (id, fn) => mutateProject(id, fn);\n';
+    content += '\n;if (typeof prepareFigmaFirstImportDelta === "function") { const original = prepareFigmaFirstImportDelta; prepareFigmaFirstImportDelta = async function (run) {' +
       ' const hold = globalThis.__crateSfiBeforeDelta && globalThis.__crateSfiBeforeDelta(run.projectId, run);' +
       ' if (hold) await hold; return original(run); }; }\n';
-    content += '\n;{ const original = applyFigmaFirstImportEffects; applyFigmaFirstImportEffects = function (...args) {' +
+    content += '\n;if (typeof applyFigmaFirstImportEffects === "function") { const original = applyFigmaFirstImportEffects; applyFigmaFirstImportEffects = function (...args) {' +
       ' if (globalThis.__crateSfiSkipEffects) return undefined; return original.apply(this, args); }; }\n';
   }
   return mainCompile.call(this, content, filename);
@@ -495,7 +498,7 @@ try {
 } finally {
   Module.prototype._compile = mainCompile;
 }
-assert.ok(globalThis.__crateSfiTest, 'main.js SFI accessors');
+if (!process.env.CRATE_SFI_ALLOW_BASE) assert.ok(globalThis.__crateSfiTest, 'main.js SFI accessors');
 
 async function callIpcRaw(channel, ...args) {
   const fn = ipcHandlers.get(channel);
