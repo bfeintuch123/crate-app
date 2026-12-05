@@ -270,7 +270,7 @@ function baselineCases() {
     const source = f.paths[0].source;
     manualDialogFor([source]);
     assert.ok(Array.isArray(await callIpcRaw('projects:add-files', f.project.id, crypto.randomUUID())));
-    assert.equal((await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include')).success, true);
+    assert.equal((await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', f.project.id))?.existingAssetsDecision?.key)).success, true);
     f.state.opened = true; await f.live(); clearTrackedTimers();
     await metadataTestHooks.waitForWatcherIdle(f.project.id); clearTrackedTimers();
     const current = () => storeInstance.data.projects.find(p => p.id === f.project.id);
@@ -418,7 +418,7 @@ function baselineCases() {
     fs.renameSync(f.paths[0].source, source); f.paths[0].source = source;
     manualDialogFor([source]);
     assert.ok(Array.isArray(await callIpcRaw('projects:add-files', f.project.id, crypto.randomUUID())));
-    assert.equal((await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include')).success, true);
+    assert.equal((await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', f.project.id))?.existingAssetsDecision?.key)).success, true);
     const current = () => storeInstance.data.projects.find(p => p.id === f.project.id);
     const template = current().files.find(row => row.path === source); assert.ok(template);
     const sources = [source];
@@ -490,7 +490,7 @@ function baselineCases() {
     try {
       manualDialogFor(f.paths.map(p => p.source));
       assert.ok(Array.isArray(await callIpcRaw('projects:add-files', f.project.id, crypto.randomUUID())));
-      assert.equal((await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include')).success, true);
+      assert.equal((await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', f.project.id))?.existingAssetsDecision?.key)).success, true);
       const template = current().files.find(row => row.path === d.source);
       f.state.opened = true; await f.live(); clearTrackedTimers();
       await metadataTestHooks.waitForWatcherIdle(f.project.id); clearTrackedTimers();
@@ -700,7 +700,7 @@ function baselineCases() {
         manualDialogFor(f.paths.map(row => row.source));
         assert.ok(Array.isArray(await callIpcRaw('projects:add-files', f.project.id, crypto.randomUUID())));
         assert.equal(current().assetBaseline.status, 'decision-required');
-        assert.equal((await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include')).success, true);
+        assert.equal((await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', f.project.id))?.existingAssetsDecision?.key)).success, true);
         // These independent sources are intentional Keep both decisions, not
         // inferred successors. Refetch each revision after the preceding choice.
         for (const name of ['C.ai', 'D.ai']) {
@@ -843,7 +843,7 @@ function baselineCases() {
       try {
         manualDialogFor([a.source]);
         assert.ok(Array.isArray(await callIpcRaw('projects:add-files', f.project.id, crypto.randomUUID())));
-        assert.equal((await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include')).success, true);
+        assert.equal((await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', f.project.id))?.existingAssetsDecision?.key)).success, true);
         const baseline = structuredClone(current().assetBaseline), aBytes = fs.readFileSync(a.source);
         f.state.opened = true; f.state.visible = 1;
         await observeNegativeFixture(f); clearTrackedTimers();
@@ -899,7 +899,7 @@ function baselineCases() {
         const moved = path.join(outside, 'B.ai'); fs.renameSync(b.source, moved); b.source = moved;
         manualDialogFor([a.source]);
         assert.ok(Array.isArray(await callIpcRaw('projects:add-files', f.project.id, crypto.randomUUID())));
-        assert.equal((await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include')).success, true);
+        assert.equal((await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', f.project.id))?.existingAssetsDecision?.key)).success, true);
         manualDialogFor([b.source]);
         assert.ok(Array.isArray(await callIpcRaw('projects:add-files', f.project.id, crypto.randomUUID())));
         const choose = async source => {
@@ -1054,7 +1054,7 @@ function baselineCases() {
       assert.equal(fs.existsSync(entry.link), true);
     }
     assert.equal((await callIpcRaw('projects:prepare-package-review', p.id)).error, 'asset_baseline_decision_required');
-    assert.equal((await callIpcRaw('projects:set-existing-assets-decision', p.id, 'include')).success, true);
+    assert.equal((await callIpcRaw('projects:set-existing-assets-decision', p.id, 'include', (await callIpcRaw('projects:get-asset-workspace', p.id))?.existingAssetsDecision?.key)).success, true);
     const review = await callIpcRaw('projects:prepare-package-review', p.id);
     assert.equal(review.error, undefined);
     assert.equal(typeof review.token, 'string');
@@ -1124,7 +1124,7 @@ function baselineCases() {
           assertSourceAndLink(afterA, 0, 'existing');
           assert.equal(afterA.assetBaseline.status, 'decision-required');
           assert.ok(Number.isFinite(afterA.assetBaseline.establishedAt));
-          assert.equal((await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include')).success, true);
+          assert.equal((await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', f.project.id))?.existingAssetsDecision?.key)).success, true);
           beforeB = snapshot();
           chronology.push({ action: 'Include Existing', at: Date.now(), baseline: beforeB.assetBaseline });
           assert.equal(beforeB.assetBaseline.status, 'included');
@@ -1191,7 +1191,7 @@ function baselineCases() {
       assert.equal(initial.assetBaseline.status, 'decision-required');
       assert.ok(Number.isFinite(initial.assetBaseline.establishedAt));
       assert.equal(initial.files.find(file => file.path === f.paths[0].link)?.assetOrigin, 'existing');
-      assert.equal((await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include')).success, true);
+      assert.equal((await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', f.project.id))?.existingAssetsDecision?.key)).success, true);
       const baseline = current();
       await waitForCondition(() => Date.now() > baseline.assetBaseline.establishedAt, 'completed baseline clock did not advance');
       return { ...f, current, begin, add, scans, baseline,
@@ -2110,7 +2110,7 @@ function baselineCases() {
       assert.equal(failed.assetBaseline.status, 'awaiting-first-scan');
       assert.equal(failed.assetBaseline.failedRequiredSources.length, 1);
       assert.equal((await callIpcRaw('projects:prepare-package-review', f.project.id)).error, 'asset_baseline_scan_incomplete');
-      const early = await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include');
+      const early = await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', f.project.id))?.existingAssetsDecision?.key);
       assert.equal(early.success, false);
       assert.equal(early.error, 'asset_baseline_decision_unavailable');
       for (let i = 0; i < 3; i++) { await f.live(); await f.lsof(); }
@@ -2491,7 +2491,7 @@ function baselineCases() {
       assert.equal(assetOnly.semanticCounts.includedAssets, 0);
       assert.equal(assetOnly.semanticCounts.excludedAssets, 1);
       // Include All Existing while it is withheld keeps it for this exclusion.
-      await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include');
+      await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', f.project.id))?.existingAssetsDecision?.key);
       roundTripFakeStore();
       let current = await callIpcRaw('projects:get-asset-workspace', f.project.id);
       assert.equal(current.files.find(file => file.name === 'Link_0.png').included, true);
@@ -2673,7 +2673,7 @@ function baselineCases() {
     const f = await fixture();
     try {
       f.state.opened = true; await f.live(); await assertComplete(f);
-      await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include');
+      await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', f.project.id))?.existingAssetsDecision?.key);
       const workspace = await callIpcRaw('projects:get-asset-workspace', f.project.id);
       const row = workspace.files.find(file => file.name === 'Design_0.ai');
       await callIpcRaw('projects:set-working-source-selection', f.project.id, row.visualIdentity, { action: 'exclude', expectedRevision: 0 });
@@ -2701,7 +2701,7 @@ function baselineCases() {
           { id: entry.id, revision: entry.revision, choice: 'keep-both', predecessorIdentity: null })).success, true);
       }
       await assertComplete(f);
-      await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include');
+      await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', f.project.id))?.existingAssetsDecision?.key);
       const workspace = await callIpcRaw('projects:get-asset-workspace', f.project.id);
       const row = workspace.files.find(file => file.name === 'Design_0.ai');
       await callIpcRaw('projects:set-working-source-selection', f.project.id, row.visualIdentity, { action: 'exclude', expectedRevision: 0 });
@@ -3447,7 +3447,7 @@ function baselineCases() {
     if (viaAddFiles) {
       manualDialogFor(retrySiblingPath ? [f.filePath, retrySiblingPath] : [f.filePath]); await callIpcRaw('projects:add-files', f.project.id);
       if (f.current().assetBaseline.status === 'decision-required' && !(forcePending && !engageProducer)) {
-        await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include');
+        await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', f.project.id))?.existingAssetsDecision?.key);
       }
     }
     const rows = () => [...f.current().files, ...(f.current().pendingFiles || [])].filter(file => file.source === 'psd-embedded');
@@ -3506,7 +3506,7 @@ function baselineCases() {
     try {
       for (const filePath of [psdPath, aiPath]) {
         manualDialogFor([filePath]); await callIpcRaw('projects:add-files', created.id);
-        if (current().assetBaseline.status === 'decision-required') await callIpcRaw('projects:set-existing-assets-decision', created.id, 'include');
+        if (current().assetBaseline.status === 'decision-required') await callIpcRaw('projects:set-existing-assets-decision', created.id, 'include', (await callIpcRaw('projects:get-asset-workspace', created.id))?.existingAssetsDecision?.key);
       }
       for (let round = 0; round < 6; round++) {
         const pending = (await callIpcRaw('projects:get-asset-workspace', created.id)).workingFileChoices?.choices || [];
@@ -3742,7 +3742,7 @@ function baselineCases() {
   baselineTest('existing assets included through the existing-assets decision before an exclusion are withheld after it', { timeout: 120000 }, async () => {
     const f = await acceptedLinkFixture('existing', { acceptedOrigin: 'existing', baselineStatus: 'decision-required' });
     try {
-      const decided = await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include');
+      const decided = await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', f.project.id))?.existingAssetsDecision?.key);
       assert.equal(decided.success, true);
       assert.equal(f.stored('Accepted.png').acceptedPending, true);
       assert.equal(f.stored('Accepted.png').captureEvidence, undefined);
@@ -4428,7 +4428,7 @@ function baselineCases() {
           assert.ok(f.current().pendingFiles.some(row => row.fileId === output.fileId));
           await callIpcRaw('projects:reject-pending', f.project.id, output.path);
           assert.equal(f.rows().length, 0); assert.ok(f.current().excludedAssetKeys.includes(output.fileId));
-          await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include');
+          await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', f.project.id))?.existingAssetsDecision?.key);
         }
         const otherPath = path.join(TEST_HOME, 'Desktop', 'Engage-other.ai');
         fs.writeFileSync(otherPath, '%PDF-1.7\n%%EOF\n');
@@ -4481,7 +4481,7 @@ function baselineCases() {
         assert.equal(f.rows().length, 1, 'successful source retry borrows rather than readmits the output');
         assert.equal(f.rows()[0].path, original.path); assert.equal(f.rows()[0].fileId, original.fileId);
         assert.deepEqual(fs.readFileSync(original.path), embeddedPng);
-        await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include');
+        await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', f.project.id))?.existingAssetsDecision?.key);
         const workspace = await callIpcRaw('projects:get-asset-workspace', f.project.id);
         const other = workspace.files.find(row => row.name === path.basename(f.retrySiblingPath));
         await callIpcRaw('projects:set-working-source-selection', f.project.id, other.visualIdentity,
@@ -5767,7 +5767,7 @@ function excludedSourceMembershipCases() {
       const result = await callIpcRaw('projects:add-files', id);
       assert.notEqual(result?.success, false, JSON.stringify(result));
       if (current().assetBaseline?.status === 'decision-required') {
-        assert.equal((await callIpcRaw('projects:set-existing-assets-decision', id, 'include')).success, true);
+        assert.equal((await callIpcRaw('projects:set-existing-assets-decision', id, 'include', (await callIpcRaw('projects:get-asset-workspace', id))?.existingAssetsDecision?.key)).success, true);
       }
       await resolveChoices(id);
     };
@@ -5796,7 +5796,7 @@ function excludedSourceMembershipCases() {
       return names;
     };
     const toggle = async name => { const response = await callIpcRaw('projects:remove-file', id, (await fact(name)).visualIdentity); assert.ok(Array.isArray(response)); };
-    const bulk = async decision => { const response = await callIpcRaw('projects:set-existing-assets-decision', id, decision); assert.equal(response.success, true, JSON.stringify(response)); return response; };
+    const bulk = async decision => { const response = await callIpcRaw('projects:set-existing-assets-decision', id, decision, (await callIpcRaw('projects:get-asset-workspace', id))?.existingAssetsDecision?.key); assert.equal(response.success, true, JSON.stringify(response)); return response; };
     return { id, current, add, workspace, fact, stored, anyRowAt, select, selectionOf, review, reviewNames, written, toggle, bulk };
   }
   const withoutEmbedded = (list, embedded) => list.filter(name => !embedded || !matchName(name, embedded));

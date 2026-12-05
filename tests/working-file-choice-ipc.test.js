@@ -563,7 +563,7 @@ function cases() {
     const other = ws.workingFileChoices.choices[0];
     assert.equal((await callIpcRaw('projects:resolve-working-file-choice', f.id,
       { id: other.id, revision: other.revision, choice: 'keep-both', predecessorIdentity: null })).success, true);
-    await callIpcRaw('projects:set-existing-assets-decision', f.id, 'include');
+    await callIpcRaw('projects:set-existing-assets-decision', f.id, 'include', (await callIpcRaw('projects:get-asset-workspace', f.id))?.existingAssetsDecision?.key);
     ws = await f.workspace();
     assert.equal(ws.workingFileChoices.blocked, false);
     for (const name of ['A.ai', 'C.ai', 'D.ai', 'Other.ai']) assert.equal(ws.files.find(item => item.name === name).sourceSelection, 'selected');
@@ -1616,7 +1616,7 @@ function cases() {
     fs.writeFileSync(x, Buffer.alloc(600, 7)); fs.writeFileSync(a, '%PDF-1.7\n' + x + '\n%%EOF\n'); fs.writeFileSync(c, '%PDF-1.7\n%%EOF\n');
     for (const target of [a, c]) {
       manualDialogFor([target]); await callIpcRaw('projects:add-files', project.id);
-      if (stored().assetBaseline?.status === 'decision-required') assert.equal((await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include')).success, true);
+      if (stored().assetBaseline?.status === 'decision-required') assert.equal((await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', project.id))?.existingAssetsDecision?.key)).success, true);
     }
     for (const entry of (await workspace()).workingFileChoices.choices) {
       assert.equal((await callIpcRaw('projects:resolve-working-file-choice', project.id, { id: entry.id, revision: entry.revision, choice: 'keep-both', predecessorIdentity: null })).success, true);
@@ -1632,7 +1632,7 @@ function cases() {
     assert.equal(stored().files.find(item => item.path === x).assetOrigin, 'existing');
     await select('A.ai', 'exclude');
     assert.equal((await xRow()).included, false);
-    assert.equal((await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include')).success, true);
+    assert.equal((await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', project.id))?.existingAssetsDecision?.key)).success, true);
     const oldKey = key(stored().files.find(item => item.path === a)), revision = stored().workingSourceSelections[oldKey].revision;
     assert.deepEqual(stored().files.find(item => item.path === x).existingIncludeEpisode, { version: 1, owners: { [oldKey]: revision } });
     assert.equal((await xRow()).included, true);

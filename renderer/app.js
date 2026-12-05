@@ -2276,9 +2276,17 @@ function handleExistingAssetsDecisionKeydown(event) {
   focusable[event.shiftKey ? focusable.length - 1 : 0].focus();
 }
 
+let existingAssetsDecisionPaintedKey = null;
+// PR #385 (relay 1): a decision asked for by a Package click continues to
+// Package Review once it is made.
+let existingAssetsDecisionContinuesPackage = null;
 function hideExistingAssetsDecisionModal({ restoreFocus = true } = {}) {
   const modal = $('#modal-existing-assets');
   if (!modal) return;
+  // Correction 1 (F1, Neon): a closed prompt keeps no painted batch and no
+  // pending continuation into Package.
+  existingAssetsDecisionPaintedKey = null;
+  existingAssetsDecisionContinuesPackage = null;
   modal.classList.add('hidden');
   modal.removeEventListener('keydown', handleExistingAssetsDecisionKeydown);
   releaseModalLease('modal-existing-assets', existingAssetsModalSessionId);
@@ -2338,9 +2346,20 @@ async function ensureProjectAssetWorkspace(project, { allowDisplayFallback = tru
   }
 }
 
+// Correction 1 (F1): main decides when the Existing Assets choice can be shown
+// (no first Figma import owed or running, no provisional rows).  The renderer
+// presents it only from a workspace it loaded from main (never a display-only
+// fallback) that says presentable and carries the batch key.  Returns the
+// decision presentation, or null.
+function getPresentableExistingAssetsDecision(project, workspace) {
+  if (!project || !workspace || workspace.projectId !== project.id || displayOnlyAssetWorkspaces.has(workspace)) return null;
+  const decision = workspace.existingAssetsDecision;
+  return decision?.presentable === true && typeof decision.key === 'string' && decision.key ? decision : null;
+}
+
 async function showExistingAssetsDecisionModal(project, packageRequestId = null) {
   const modal = $('#modal-existing-assets');
-  if (!modal || !project) return;
+  if (!modal || !project) return false;
   const lease = claimModalLease('modal-existing-assets');
   if (!lease) return false;
   const sessionId = lease.sessionId;
@@ -2354,10 +2373,19 @@ async function showExistingAssetsDecisionModal(project, packageRequestId = null)
   );
   try {
     if (!isCurrentPackageRequest()) return false;
-    if (!await ensureProjectAssetWorkspace(project)) return false;
+    const workspace = await ensureProjectAssetWorkspace(project, { allowDisplayFallback: false });
+    if (!workspace) return false;
     if (!isCurrentPackageRequest()) return false;
+    // Correction 1 (F1): the one gate for every entry point.
+    const decision = state.assetWorkspace === workspace ? getPresentableExistingAssetsDecision(project, workspace) : null;
+    if (!decision) return false;
     const assets = getExistingAssetsForDecision(project);
     if (assets.length === 0) return false;
+    // PR #385 (D-11): the batch painted here is the one a choice applies to.
+    existingAssetsDecisionPaintedKey = decision.key;
+    existingAssetsDecisionContinuesPackage = packageRequestId !== null
+      ? { projectId: project.id, selectionEpoch }
+      : null;
 
     if (modal.classList.contains('hidden')) {
       existingAssetsDecisionOpener = document.activeElement;
@@ -2428,7 +2456,19 @@ async function syncExistingAssetsDecisionModal(project) {
     if (existingAssetsModalProjectId) hideExistingAssetsDecisionModal();
     return;
   }
-  if (existingAssetsModalProjectId === project.id && !$('#modal-existing-assets').classList.contains('hidden')) return;
+  const modal = $('#modal-existing-assets');
+  if (existingAssetsModalProjectId === project.id && !modal.classList.contains('hidden')) {
+    // Correction 1 (F1): an open prompt closes once main stops presenting the
+    // choice (a Figma link added, a first import starting), unless a choice
+    // for this project is in flight.
+    const decisionInFlight = () => existingAssetsDecisionRequest?.projectId === project.id;
+    if (decisionInFlight()) return;
+    const workspace = await ensureProjectAssetWorkspace(project, { allowDisplayFallback: false });
+    if (!workspace || state.assetWorkspace !== workspace) return;
+    if (existingAssetsModalProjectId !== project.id || modal.classList.contains('hidden') || decisionInFlight()) return;
+    if (!getPresentableExistingAssetsDecision(project, workspace)) hideExistingAssetsDecisionModal();
+    return;
+  }
   await showExistingAssetsDecisionModal(project);
 }
 
@@ -2464,20 +2504,34 @@ async function submitExistingAssetsDecision(decision, { openReview = false } = {
   buttons.forEach(button => { button.disabled = true; });
   try {
     if (!isCurrentDecision()) return false;
-    const result = await window.crate.setExistingAssetsDecision(projectId, decision);
+    // PR #385 (D-11): the key of the batch this dialog painted.
+    const populationKey = existingAssetsDecisionPaintedKey;
+    const result = populationKey
+      ? await window.crate.setExistingAssetsDecision(projectId, decision, populationKey)
+      : await window.crate.setExistingAssetsDecision(projectId, decision);
     if (!isCurrentDecision()) return false;
     if (!result || !result.success) {
       showToast('Crate could not save that choice. Try again.');
+      // Correction 1 (F1): main no longer presents this choice; the prompt
+      // closes rather than trapping the user.
+      if (result?.error === 'asset_baseline_decision_deferred') hideExistingAssetsDecisionModal();
       return false;
     }
     state.projects = await getAccountCurrentProjects();
     if (!isCurrentDecision()) return false;
+    const continuePackage = existingAssetsDecisionContinuesPackage &&
+      existingAssetsDecisionContinuesPackage.projectId === projectId &&
+      existingAssetsDecisionContinuesPackage.selectionEpoch === modalSelectionEpoch;
+    existingAssetsDecisionContinuesPackage = null;
     hideExistingAssetsDecisionModal();
     if (state.selectedProjectId === projectId && isFilesTabActive()) {
       await renderFiles();
       if (openReview) openAssetReviewWorkspace();
     } else if (document.querySelector('#tab-projects')?.classList.contains('active')) {
       renderProjects();
+    }
+    if (continuePackage && state.selectedProjectId === projectId && projectSelectionEpoch === modalSelectionEpoch) {
+      await showPackageModal({ opener: $('#btn-package') });
     }
     return true;
   } catch (error) {
@@ -2543,7 +2597,13 @@ async function submitExistingAssetsBatchDecision(decision) {
     buttons.forEach(button => { button.disabled = true; });
     restoreAssetReviewBatchControls(project);
     try {
-      const result = await window.crate.setExistingAssetsDecision(project.id, decision);
+      // PR #385 (D-11): the key of the batch the workspace painted.
+      const populationKey = state.assetWorkspace?.projectId === project.id
+        ? state.assetWorkspace?.existingAssetsDecision?.key || null
+        : null;
+      const result = populationKey
+        ? await window.crate.setExistingAssetsDecision(project.id, decision, populationKey)
+        : await window.crate.setExistingAssetsDecision(project.id, decision);
       if (!isCurrent()) return false;
       if (!result || result.success !== true) {
         showToast('Crate could not update Existing Assets. Try again.');
@@ -6250,7 +6310,12 @@ function renderPackageReview(project, review, message = '', suppliedLease = null
   }
   const reviewMessage = $('#modal-package-review-message');
   if (reviewMessage) {
-    const visibleMessage = message || review.message || '';
+    // PR #385 (P4): a notice main requires on the review (review.message) is
+    // shown with any transient message (a layout or picture confirmation, a
+    // recovery line), never replaced by it.
+    const visibleMessage = [message, review.message]
+      .filter((value, index, all) => typeof value === 'string' && value && all.indexOf(value) === index)
+      .join(' ');
     reviewMessage.textContent = visibleMessage;
     reviewMessage.classList.remove('hidden');
     reviewMessage.classList.toggle('is-empty', !visibleMessage);
@@ -6443,6 +6508,19 @@ function getFigmaPackageRecoveryMessage(project) {
   }
 }
 
+// PR #385 (relay 1): a package scan answered by a first Figma import that is
+// still running.  Typed, inventory-free; never leads to prepare by itself.
+function isFigmaImportStillRunning(scanResult) {
+  const outcome = scanResult && scanResult.figmaImport && scanResult.figmaImport.outcome;
+  return outcome === 'started' || outcome === 'running';
+}
+
+// Correction 1 (F5): the click's import was stopped by an explicit pause,
+// relink or similar while it waited.  Package resets; no review is opened.
+function isFigmaImportStopped(scanResult) {
+  return !!(scanResult && scanResult.figmaImport && scanResult.figmaImport.outcome === 'stopped');
+}
+
 // PR-3b-3: a package scan whose Figma read did not finish in its wait.  The
 // read goes on in the background, so trying again soon can succeed.
 const FIGMA_STILL_READING_ERROR_CODE = 'figma_still_reading';
@@ -6508,11 +6586,22 @@ async function showPackageModal({
   try {
     let preScanProofToken = null;
     if (runPreScan) {
-      const scanResult = await Promise.race([
+      let scanResult = await Promise.race([
         window.crate.preScanSession(projectId),
         new Promise(resolve => setTimeout(() => resolve(null), 12000))
       ]);
       if (!isCurrentRequest()) return false;
+      // PR #385 (relay 1): the click's Figma import is still running; the
+      // same click asks again until it ends (the button keeps "Preparing…",
+      // the project row shows the import's progress).
+      while (isFigmaImportStillRunning(scanResult)) {
+        scanResult = await Promise.race([
+          window.crate.preScanSession(projectId),
+          new Promise(resolve => setTimeout(() => resolve(null), 12000))
+        ]);
+        if (!isCurrentRequest()) return false;
+      }
+      if (isFigmaImportStopped(scanResult)) return false;
       if (typeof scanResult?.proofHandoffToken === 'string' && scanResult.proofHandoffToken) {
         preScanProofToken = scanResult.proofHandoffToken;
       }
@@ -6549,10 +6638,16 @@ async function showPackageModal({
         if (!isCurrentRequest()) return false;
         state.projects = refreshedProjects;
         project = state.projects.find(item => item.id === projectId) || project;
-        hidePackageReviewDialog({ restoreFocus: false, preserveOpener: true });
+        // Correction 1 (F1): the review steps aside for the prompt only when
+        // main presents the choice; otherwise the ordinary failure below.
         if (project?.assetBaseline?.status === 'decision-required') {
-          await showExistingAssetsDecisionModal(project, requestId);
-          return false;
+          const workspace = await ensureProjectAssetWorkspace(project, { allowDisplayFallback: false });
+          if (!isCurrentRequest()) return false;
+          if (state.assetWorkspace === workspace && getPresentableExistingAssetsDecision(project, workspace)) {
+            hidePackageReviewDialog({ restoreFocus: false, preserveOpener: true });
+            await showExistingAssetsDecisionModal(project, requestId);
+            return false;
+          }
         }
       }
       try {
@@ -6721,11 +6816,23 @@ async function confirmPackage() {
     if (!isCurrentConfirmation()) return;
 
     if (!showPackageProgressModal()) return;
-    const scanResult = await Promise.race([
+    let scanResult = await Promise.race([
       window.crate.preScanSession(project.id),
       new Promise(resolve => setTimeout(() => resolve(null), 12000))
     ]);
     if (!isCurrentConfirmation()) return;
+    while (isFigmaImportStillRunning(scanResult)) {
+      scanResult = await Promise.race([
+        window.crate.preScanSession(project.id),
+        new Promise(resolve => setTimeout(() => resolve(null), 12000))
+      ]);
+      if (!isCurrentConfirmation()) return;
+    }
+    if (isFigmaImportStopped(scanResult)) {
+      state.packageReviewToken = null;
+      notifyPackageReviewClosed(project.id, reviewToken);
+      return;
+    }
     const preScanProofToken = typeof scanResult?.proofHandoffToken === 'string' && scanResult.proofHandoffToken
       ? scanResult.proofHandoffToken
       : null;
@@ -6917,11 +7024,24 @@ function setupEventListeners() {
     if (!projectId) return;
 
     const project = state.projects.find(p => p.id === projectId);
-    if (project && project.assetBaseline && project.assetBaseline.status === 'decision-required') {
-      await showExistingAssetsDecisionModal(project);
+    // PR #385: derived from the project view itself.  A project that links
+    // Figma and has not established its Figma baseline still owes (or runs)
+    // its first import: its Existing Assets decision waits for that
+    // population (D-4), and Package goes through the import (relay 1).
+    const linksFigma = !!project && ((project.figmaTrackedFiles || []).length > 0 ||
+      (project.figmaSession?.teamIds || []).length > 0);
+    const figmaBaselinePending = linksFigma && !Number.isSafeInteger(project.figmaAssetBaselineEstablishedAt);
+    // Correction 1 (F1): Package continues when the prompt is not shown.
+    if (project && project.assetBaseline && project.assetBaseline.status === 'decision-required' &&
+        !figmaBaselinePending && await showExistingAssetsDecisionModal(project)) {
       return;
     }
-    if (!project || project.files.length === 0) {
+    if (state.selectedProjectId !== projectId) return;
+    // PR #385 (relay 1): a project whose first Figma import is owed or
+    // running packages through that import, even with no file yet.
+    const packagesThroughFigmaImport = figmaBaselinePending && project.status === 'watching' &&
+      !(project.files || []).some(file => file && file.source === 'figma-auto');
+    if (!project || (project.files.length === 0 && !packagesThroughFigmaImport)) {
       showToast('No files captured. Add files to package.');
       return;
     }
@@ -7563,8 +7683,14 @@ function setupMainProcessListeners() {
         hasModalInteraction()
       ) return;
       if (project.assetBaseline && project.assetBaseline.status === 'decision-required') {
-        await showExistingAssetsDecisionModal(project);
-        return;
+        // Correction 1 (F1): Package continues when the prompt is not shown
+        // (showPackageModal claims its own modal lease).
+        if (await showExistingAssetsDecisionModal(project)) return;
+        if (
+          triggerId !== notificationPackageTriggerId ||
+          state.selectedProjectId !== data.projectId ||
+          projectSelectionEpoch !== notificationSelectionEpoch
+        ) return;
       }
       await showPackageModal();
     } finally {

@@ -185,7 +185,7 @@ function checkReadCases() {
   }
   async function settleBaseline(projectId) {
     if (stored(projectId)?.assetBaseline?.status === 'decision-required') {
-      assert.equal((await callIpcRaw('projects:set-existing-assets-decision', projectId, 'include')).success, true);
+      assert.equal((await callIpcRaw('projects:set-existing-assets-decision', projectId, 'include', (await callIpcRaw('projects:get-asset-workspace', projectId))?.existingAssetsDecision?.key)).success, true);
     }
   }
   async function sourceRow(projectId, psdPath) {
