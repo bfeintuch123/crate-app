@@ -978,6 +978,251 @@ test(`ST-03 (${BACKEND}) a start whose token lookup is held and then succeeds se
   assert.equal(h.sfi().runs.has(project.id), false, 'no run is left behind');
 });
 
+// ---------- Correction 1, F2: stale runs leave at once; commit and end in one turn ----------
+// ST-04..07 are the briefed ST-03..07 (ST-01..03 exist), merged from Fable's
+// ST-04..06 and Neon's ST-03..07; UN-06 is Fable's UN-06 (Neon's ST-06).
+
+function settledWithin(promise, ms) {
+  return Promise.race([
+    promise.then(value => ({ value }), error => ({ error })),
+    new Promise(resolve => setTimeout(() => resolve({ timedOut: true }), ms)),
+  ]);
+}
+
+// A start whose token lookup is held (never released by the test), with a
+// caller that joined it.  Call 1 is figma:scan-now's run start; the joining
+// figma:scan-project handler reads its own token first (call 2).
+async function heldStart(name, fileKey = 'FA') {
+  const project = await h.createSfiProject(name, fileKey);
+  let releaseLookup;
+  const lookupGate = new Promise(resolve => { releaseLookup = resolve; });
+  let lookupStarted;
+  const lookupStartedPromise = new Promise(resolve => { lookupStarted = resolve; });
+  h.setTokenLookup(async (call) => {
+    if (call === 1) {
+      lookupStarted();
+      await lookupGate;
+    }
+    return 'synthetic-token';
+  });
+  h.setDownloadBytes();
+  h.setScanResult(h.sfiScanResult(fileKey, [h.sfiAsset(fileKey, 0)]));
+  const owner = h.callIpc('figma:scan-now');
+  await lookupStartedPromise;
+  assert.equal(h.sfi().runs.get(project.id)?.phase, 'starting');
+  const joiner = h.callIpc('figma:scan-project', project.id);
+  await h.sleep(20);
+  return { project, owner, joiner, releaseLookup };
+}
+
+function assertNoFirstImportState(projectId, label) {
+  const maps = h.sfi().maps();
+  for (const name of ['runs', 'intents', 'pendingEffects', 'containerRevisions', 'containerTracking', 'epochs']) {
+    assert.equal(maps[name].has(projectId), false, `${label}: no ${name} entry is left`);
+  }
+  if (maps.cleanupJobs) assert.equal(maps.cleanupJobs.has(projectId), false, `${label}: no cleanup job is left`);
+}
+
+test(`ST-04 (${BACKEND}) a held start settles at once for its owner and a joined caller on pause, unlink, relink, disconnect and delete; the registry is empty in the same turn`, async () => {
+  const actions = {
+    pause: (id) => h.callIpcRaw('projects:pause', id),
+    unlink: (id) => h.callIpcRaw('projects:set-figma-link', id, { action: 'remove' }),
+    relink: (id) => h.callIpcRaw('projects:set-figma-link', id, {
+      action: 'replace', url: 'https://www.figma.com/file/FB/Synthetic-File?page-id=1%3A1', scopeMode: 'current-page',
+    }),
+    disconnect: () => h.callIpcRaw('figma:disconnect'),
+    delete: (id) => h.callIpcRaw('projects:delete', id),
+  };
+  for (const [name, act] of Object.entries(actions)) {
+    const held = await heldStart(`ST04 ${name}`);
+    h.setLinkValidation(async (fileKey, scopeEntry) => validLinkScope(scopeEntry));
+    const acting = act(held.project.id);
+    // Every hook but disconnect's runs before its handler's first await.
+    if (name !== 'disconnect') assert.equal(h.sfi().runs.has(held.project.id), false, `${name}: the run left the registry in the hook's turn`);
+    await acting;
+    assert.equal(h.sfi().runs.has(held.project.id), false, `${name}: no run is registered`);
+    // The lookup is still held: only the discard can settle them.
+    const [ownerResult, joinerResult] = await Promise.all([settledWithin(held.owner, 1500), settledWithin(held.joiner, 1500)]);
+    assert.equal(ownerResult.timedOut, undefined, `${name}: the owner settles without its lookup`);
+    assert.equal(joinerResult.timedOut, undefined, `${name}: the joined caller settles without its lookup`);
+    held.releaseLookup();
+    await h.resetSfiState();
+  }
+});
+
+test(`ST-05 (${BACKEND}) a relink to B while A stages, with an instant link check, starts B's import at once`, async () => {
+  const project = await h.createSfiProject('ST05 Relink', 'FA');
+  h.setToken('synthetic-token');
+  h.setDownloadBytes();
+  h.setScanResult(h.sfiScanResult('FA', [h.sfiAsset('FA', 0), h.sfiAsset('FA', 1)]));
+  const hold = holdBeforeDelta(project.id);
+  const scanA = h.callIpc('figma:scan-project', project.id);
+  const runA = await hold.reached;
+  assert.equal(runA.phase, 'S', 'A is staging');
+  h.setLinkValidation(async (fileKey, scopeEntry) => validLinkScope(scopeEntry));
+  h.setScanResult(h.sfiScanResult('FB', [h.sfiAsset('FB', 0), h.sfiAsset('FB', 1), h.sfiAsset('FB', 2)]));
+  const saved = await h.callIpc('projects:set-figma-link', project.id, {
+    action: 'replace', url: 'https://www.figma.com/file/FB/Synthetic-File?page-id=1%3A1', scopeMode: 'current-page',
+  });
+  assert.equal(saved.success, true);
+  assert.equal(runA.ended, true, 'A ended when the link changed');
+  // A is still held at its gate: B must not wait for A's owner.
+  const imported = await h.waitFor(async () => {
+    const current = await h.projectById(project.id);
+    return h.figmaRows(current).length === 3 ? current : null;
+  }, 'B imported while A was still held', 5000);
+  assert.ok(h.figmaRows(imported).every(file => file.figmaFileKey === 'FB'), 'only B is published');
+  hold.release();
+  await scanA;
+  assert.equal(h.figmaRows(await h.projectById(project.id)).length, 3, 'A published nothing when released');
+});
+
+test(`ST-06 (${BACKEND}) pause, resume and Package back to back start a new run; a registered run that is no longer current is never joined`, async () => {
+  const project = await h.createSfiProject('ST06 Resume', 'FA');
+  h.setToken('synthetic-token');
+  h.setDownloadBytes();
+  h.setScanResult(h.sfiScanResult('FA', [h.sfiAsset('FA', 0)]));
+  const hold = holdBeforeDelta(project.id);
+  const scanA = h.callIpc('figma:scan-project', project.id);
+  const runA = await hold.reached;
+  await h.callIpcRaw('projects:pause', project.id);
+  await h.callIpcRaw('projects:start-watching', project.id);
+  h.setToken('synthetic-token');
+  const fresh = await settledWithin(h.callIpc('figma:scan-project', project.id), 5000);
+  assert.equal(fresh.timedOut, undefined, 'the new click does not wait for the stale run');
+  assert.equal(fresh.value.success, true);
+  assert.equal(h.figmaRows(await h.projectById(project.id)).length, 1, 'a new run imported');
+  assert.equal(runA.ended, true);
+  assert.equal(runA.outcome.kind, 'discarded', 'the stale run never released');
+  hold.release();
+  await scanA;
+
+  // The join guard alone: a registered run made stale with no hook announcing
+  // it (its connection generation no longer matches) is not joined.
+  const second = await h.createSfiProject('ST06 Guard', 'FB');
+  h.setToken('synthetic-token');
+  h.setScanResult(h.sfiScanResult('FB', [h.sfiAsset('FB', 0), h.sfiAsset('FB', 1)]));
+  const guardHold = holdBeforeDelta(second.id);
+  const staleScan = h.callIpc('figma:scan-project', second.id);
+  const staleRun = await guardHold.reached;
+  staleRun.connectionGeneration -= 1;
+  const joined = await settledWithin(h.callIpc('figma:scan-project', second.id), 5000);
+  assert.equal(joined.timedOut, undefined, 'the caller did not join the held stale run');
+  assert.equal(joined.value.success, true);
+  assert.equal(h.figmaRows(await h.projectById(second.id)).length, 2, 'a fresh run imported');
+  assert.equal(staleRun.ended, true, 'the stale run was discarded');
+  guardHold.release();
+  await staleScan;
+});
+
+test(`ST-07 (${BACKEND}) delete and delete-all clear every first-import map of the project: runs, intents, pending effects, container state and epochs`, async () => {
+  // Delete while staging.
+  const staging = await h.createSfiProject('ST07 Staging', 'FA');
+  h.setToken('synthetic-token');
+  h.setDownloadBytes();
+  h.setScanResult(h.sfiScanResult('FA', [h.sfiAsset('FA', 0)]));
+  const hold = holdBeforeDelta(staging.id);
+  const scan = h.callIpc('figma:scan-project', staging.id);
+  await hold.reached;
+  assert.equal(h.sfi().maps().containerTracking.has(staging.id), true, 'the staging run tracks container writes');
+  await h.callIpcRaw('projects:delete', staging.id);
+  assertNoFirstImportState(staging.id, 'delete');
+  hold.release();
+  await scan;
+  assertNoFirstImportState(staging.id, 'delete, after the owner continued');
+
+  // Delete-all with a release whose effects are still owed.
+  const owed = await h.createSfiProject('ST07 Owed', 'FB');
+  h.setToken('synthetic-token');
+  h.setScanResult(h.sfiScanResult('FB', [h.sfiAsset('FB', 0)]));
+  let releaseEffects;
+  globalThis.__crateSfiHoldEffects = (id) => (id === owed.id ? new Promise(resolve => { releaseEffects = resolve; }) : null);
+  assert.equal((await h.callIpc('figma:scan-project', owed.id)).success, true);
+  assert.equal(h.sfi().maps().pendingEffects.has(owed.id), true, 'the effects are owed');
+  await h.callIpcRaw('projects:delete-all');
+  assertNoFirstImportState(owed.id, 'delete-all');
+  globalThis.__crateSfiHoldEffects = null;
+  if (releaseEffects) releaseEffects();
+  await h.sleep(20);
+  assert.ok(!h.readStoredProjectIndependently(owed.id), 'no effect recreated the deleted project');
+});
+
+test(`UN-06 (${BACKEND}) an unlink while staging, with a local Existing Assets decision waiting, sends the decision notice once`, async () => {
+  h.setNotifications({ supported: true, windowVisible: false });
+  const project = await h.createSfiProject('UN06 Waiting', 'FA');
+  h.setToken('synthetic-token');
+  h.setDownloadBytes();
+  h.setScanResult(h.sfiScanResult('FA', [h.sfiAsset('FA', 0)]));
+  const localPath = require('path').join(h.TEST_HOME, 'Desktop', 'un06-local.png');
+  fs.mkdirSync(require('path').dirname(localPath), { recursive: true });
+  fs.writeFileSync(localPath, 'synthetic local bytes');
+  const hold = holdBeforeDelta(project.id);
+  const scan = h.callIpc('figma:scan-project', project.id);
+  await hold.reached;
+  h.sfi().mutate(project.id, (current) => {
+    current.files.push({ id: 'un06-local', path: localPath, name: 'un06-local.png', ext: '.png', addedAt: Date.now(), source: 'manual', assetOrigin: 'existing' });
+    current.assetBaseline = { schemaVersion: 1, status: 'decision-required', decision: null, establishedAt: Date.now() };
+    return current;
+  });
+  assert.equal(h.nativeNotifications.length, 0, 'not presentable while Figma is owed');
+  assert.equal((await h.callIpc('projects:set-figma-link', project.id, { action: 'remove' })).success, true);
+  assert.equal(h.nativeNotifications.length, 1, 'the waiting decision is announced when the link goes');
+  hold.release();
+  await scan;
+  await h.sleep(20);
+  assert.equal(h.nativeNotifications.length, 1, 'once');
+});
+
+test(`DL-01 (${BACKEND}) a delete while staging leaves no receipt, effect or cleanup afterwards`, async () => {
+  const project = await h.createSfiProject('DL01 Delete', 'FA');
+  h.setToken('synthetic-token');
+  h.setDownloadBytes();
+  h.setScanResult(h.sfiScanResult('FA', [0, 1].map(index => h.sfiAsset('FA', index))));
+  const hold = holdBeforeDelta(project.id);
+  const scan = h.callIpc('figma:scan-project', project.id);
+  const run = await hold.reached;
+  const { lines } = await h.captureFirstImportLogs(async () => {
+    await h.callIpcRaw('projects:delete', project.id);
+    hold.release();
+    await scan;
+    await h.sleep(20);
+  });
+  assert.equal(run.ended, true);
+  assert.equal(run.outcome.reason, 'not-current', 'no receipt is written for a deleted project');
+  assert.equal(lines.filter(line => line.includes('unlink cleanup') || line.includes('discard-cleanup')).length, 0, 'no cleanup runs for a deleted project');
+  assertNoFirstImportState(project.id, 'delete');
+  assert.ok(!h.readStoredProjectIndependently(project.id), 'nothing recreated the project');
+});
+
+test(`CM-01 (${BACKEND}) a pause landing right after the release commits: the run ends released and its effects run once`, async () => {
+  const project = await h.createSfiProject('CM01 Commit', 'FA');
+  h.setToken('synthetic-token');
+  h.setDownloadBytes();
+  h.setScanResult(h.sfiScanResult('FA', [h.sfiAsset('FA', 0), h.sfiAsset('FA', 1)]));
+  let run = null;
+  globalThis.__crateSfiBeforeDelta = (id, candidate) => { if (id === project.id) run = candidate; return null; };
+  let effectsApplied = 0;
+  globalThis.__crateSfiHoldEffects = (id) => { if (id === project.id) effectsApplied += 1; return null; };
+  let paused = null;
+  globalThis.__crateSfiAfterReleaseWork = (id) => { paused = h.callIpcRaw('projects:pause', id); };
+  const before = h.sfi().counters();
+  const { result, lines } = await h.captureFirstImportLogs(() => h.callIpcRaw('figma:scan-project', project.id));
+  await paused;
+  assert.ok(run, 'the run was observed');
+  assert.equal(run.outcome.kind, 'released-complete', 'the committed run ended released');
+  assert.equal(result.success, true, 'its caller is told the import ran');
+  const delta = counterDelta(before, h.sfi().counters());
+  assert.equal(delta.releases, 1);
+  assert.equal(delta.discards || 0, 0, 'never counted as discarded');
+  assert.ok(summaryLines(lines).every(line => line.includes('outcome=released-complete')), 'the summary says released');
+  await h.waitFor(() => run.pendingEffects && run.pendingEffects.applied, 'the effects ran');
+  await h.sleep(20);
+  assert.equal(effectsApplied, 1, 'the effects ran once');
+  const stored = h.readStoredProjectIndependently(project.id);
+  assert.equal(h.figmaRows(stored).length, 2);
+  assert.equal(stored.figmaFirstImportEffectsPendingAt, undefined, 'the durable mark is cleared');
+});
+
 test(`BY-01 (${BACKEND}) a local row that takes a cache path during the network wait keeps its bytes`, async () => {
   const project = await h.createSfiProject('BY01 Bytes', 'FA');
   h.setToken('synthetic-token');

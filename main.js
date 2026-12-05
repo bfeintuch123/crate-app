@@ -270,6 +270,8 @@ function initializeAccountSession() {
       (snapshot.state === 'error' && !nextAccountId) ||
       (previousAccountId && nextAccountId && previousAccountId !== nextAccountId)
     ) {
+      // SFI (#385): the account reason first, so the runs keep it.
+      if (typeof discardAllFigmaFirstImportRuns === 'function') discardAllFigmaFirstImportRuns('account');
       advanceFigmaConnectionGeneration();
       purgeAllFigmaScanState();
       clearFigmaRequestState();
@@ -3545,6 +3547,10 @@ function advanceFigmaConnectionGeneration() {
   closeFigmaReadOwners(null);
   // Read numbers of the old connection are not needed (Neon R2-L1).
   clearFigmaWrittenReadSequences(null);
+  // Correction 1 (F2): first imports of the old connection end now.
+  if (typeof figmaFirstImportRuns !== 'undefined') {
+    for (const projectId of [...figmaFirstImportRuns.keys()]) discardFigmaFirstImportRun(projectId, 'not-current');
+  }
   return figmaConnectionGeneration;
 }
 
@@ -12885,6 +12891,8 @@ function advanceFigmaScopeRevision(projectId) {
   // A link or scope change stops every read of the old link or scope.
   closeFigmaReadOwners(projectId);
   clearFigmaWrittenReadSequences(projectId);
+  // Correction 1 (F2): and the first import of the old link or scope, now.
+  if (typeof discardFigmaFirstImportRun === 'function') discardFigmaFirstImportRun(projectId, 'not-current');
   return revision;
 }
 function isFigmaScopeUpdatePending(projectId) {
@@ -18274,10 +18282,18 @@ async function startFigmaFirstImport(projectId, trigger, options = {}) {
 async function startOrJoinFigmaFirstImport(projectId, trigger, { intent = null } = {}) {
   const project = getProjectByIdFast(projectId);
   if (!project) return { result: { outcome: 'refused', reason: 'project-not-found' }, run: null };
-  const existing = figmaFirstImportRuns.get(projectId);
+  let existing = figmaFirstImportRuns.get(projectId);
+  // Correction 1 (F2): a run that is no longer current is never joined.
+  if (existing && !isFigmaFirstImportRunCurrent(existing)) {
+    discardFigmaFirstImportRun(projectId, 'not-current');
+    existing = null;
+  }
   if (existing) {
     if (existing.phase === 'starting') {
       const started = await existing.started.promise;
+      if (started.outcome === 'started' && !isFigmaFirstImportRunCurrent(existing)) {
+        return { result: { outcome: 'refused', reason: 'superseded' }, run: null };
+      }
       return started.outcome === 'started'
         ? { result: figmaFirstImportStatusResult(existing, 'running'), run: existing }
         : { result: started, run: null };
@@ -18449,12 +18465,16 @@ async function runFigmaFirstImport(run) {
   try {
     outcome = await runFigmaFirstImportPhases(run);
   } catch (error) {
-    console.warn('[crate][figma] first import ended:', sanitizeFigmaRendererIssue(error));
+    // A run a discard already ended has dropped its private state; its
+    // owner's late failure on that state is expected and says nothing new.
+    if (!run.ended) console.warn('[crate][figma] first import ended:', sanitizeFigmaRendererIssue(error));
     outcome = { kind: 'discarded', reason: 'error' };
   } finally {
     endFigmaFirstImportRun(run, outcome);
   }
-  return outcome;
+  // Correction 1 (F2): the outcome the run ended with (a release ends in its
+  // commit turn; a discard may have ended it first, with its own reason).
+  return run.outcome || outcome;
 }
 
 function endFigmaFirstImportRun(run, outcome) {
@@ -18685,11 +18705,21 @@ async function runFigmaFirstImportPhases(run) {
       noteFigmaFirstImportPhase(run, 'W');
       figmaFirstImportCounters.releaseAttempts += 1;
       run.releaseAttempts = (run.releaseAttempts || 0) + 1;
+      let release;
       try {
-        return { released: releaseFigmaFirstImport(run) };
+        release = releaseFigmaFirstImport(run);
       } catch (error) {
-        return { releaseError: error };
+        if (error && (error._crateFigmaRelease === 'rebase' || error._crateFigmaRelease === 'not-current')) {
+          return { releaseError: error };
+        }
+        // Before saying that nothing was added, read what was committed.
+        if (!isFigmaFirstImportReleaseCommitted(run)) return { releaseError: error };
+        release = { committed: true, recovered: true, rows: run.prepared.rows.length };
       }
+      // Correction 1 (F2 step 5): the outcome, the effects and the run's end
+      // happen in the commit turn, so a synchronous discard can never report
+      // a committed import as discarded or skip its effects.
+      return { released: release, outcome: finishFigmaFirstImportRelease(run, release) };
     }, { awaitDeferred: true });
     if (!slot || (!slot.released && !slot.releaseError)) {
       // The slot is busy or refused (a coalesced operation, a package scan):
@@ -18699,36 +18729,40 @@ async function runFigmaFirstImportPhases(run) {
       await new Promise(resolve => setTimeout(resolve, FIGMA_FIRST_IMPORT_PACKAGE_POLL_MS));
       continue;
     }
-    let release = slot.released || null;
-    if (slot.releaseError) {
-      const error = slot.releaseError;
-      run.phase = 'S';
-      if (error && error._crateFigmaRelease === 'rebase' && round < FIGMA_RELEASE_MAX_REBASE_ROUNDS) {
-        round += 1;
-        const rebased = await rebaseFigmaFirstImportDelta(run);
-        if (rebased !== true) return discarded(rebased || 'rebase-failed');
-        if (!isFigmaFirstImportRunCurrent(run)) return discarded('not-current');
-        continue;
-      }
-      if (error && error._crateFigmaRelease === 'rebase') return discarded('release-busy');
-      if (error && error._crateFigmaRelease === 'not-current') return discarded('not-current');
-      // Before saying that nothing was added, read what was committed.
-      if (isFigmaFirstImportReleaseCommitted(run)) {
-        release = { committed: true, recovered: true, rows: run.prepared.rows.length };
-      } else {
-        return discarded(error && error._crateFigmaRelease === 'conflict' ? 'conflict' : 'write-failed');
-      }
+    if (slot.released) return slot.outcome;
+    const error = slot.releaseError;
+    run.phase = 'S';
+    if (error && error._crateFigmaRelease === 'rebase' && round < FIGMA_RELEASE_MAX_REBASE_ROUNDS) {
+      round += 1;
+      const rebased = await rebaseFigmaFirstImportDelta(run);
+      if (rebased !== true) return discarded(rebased || 'rebase-failed');
+      if (!isFigmaFirstImportRunCurrent(run)) return discarded('not-current');
+      continue;
     }
-    const kind = run.readComplete && !run.prepared.presentInvalid && run.failed === 0 ? 'released-complete' : 'released-incomplete';
-    const outcome = {
-      kind,
-      reason: release.rows > 0 ? 'imported' : (run.prepared.presentInvalid ? 'present-removed' : run.zeroRowsReason),
-      rows: release.rows,
-      rowsMs: release.rowsMs,
-    };
-    scheduleFigmaFirstImportEffects(run, outcome);
-    return outcome;
+    if (error && error._crateFigmaRelease === 'rebase') return discarded('release-busy');
+    if (error && error._crateFigmaRelease === 'not-current') return discarded('not-current');
+    // The read-back in the commit turn found nothing committed.
+    return discarded(error && error._crateFigmaRelease === 'conflict' ? 'conflict' : 'write-failed');
   }
+}
+
+// Correction 1 (F2 step 5): runs inside the release's slot callback, in the
+// commit turn.  The outcome is computed before the end drops the prepared
+// delta; the effects are scheduled before the end takes the held summaries.
+function finishFigmaFirstImportRelease(run, release) {
+  const kind = run.readComplete && !run.prepared.presentInvalid && run.failed === 0 ? 'released-complete' : 'released-incomplete';
+  const outcome = {
+    kind,
+    reason: release.rows > 0 ? 'imported' : (run.prepared.presentInvalid ? 'present-removed' : run.zeroRowsReason),
+    rows: release.rows,
+    rowsMs: release.rowsMs,
+  };
+  try {
+    scheduleFigmaFirstImportEffects(run, outcome);
+  } finally {
+    endFigmaFirstImportRun(run, outcome);
+  }
+  return outcome;
 }
 
 function applyFigmaFirstImportRateLimitNotice(projectId, retryAt, scanStartedAt = Date.now()) {
@@ -19900,18 +19934,51 @@ function takeCurrentFigmaFirstImportIntent(projectId) {
   return intent;
 }
 
+// Correction 1 (F2): a run that stopped being current leaves the registry in
+// the same turn.  A starting run's start settles now (owner and joined
+// callers); a later phase ends through the idempotent endFigmaFirstImportRun.
+// The reason 'not-current' writes no receipt, as a run that finds itself
+// superseded does.  O(1).
+function discardFigmaFirstImportRun(projectId, reason = 'not-current') {
+  const run = figmaFirstImportRuns.get(projectId);
+  if (!run || run.ended) return false;
+  if (run.phase === 'starting') {
+    // The same refusal the owner's own check after its await gives a start
+    // that stopped being current ('superseded'); an account change keeps its
+    // reason.  Owner and joined callers settle now, not when the lookup does.
+    const startReason = reason === 'not-current' ? 'superseded' : reason;
+    figmaFirstImportRuns.delete(projectId);
+    run.ended = true;
+    run.outcome = { kind: 'refused', reason: startReason };
+    run.startCancelled.resolve(startReason);
+    run.started.resolve({ outcome: 'refused', reason: startReason });
+    run.finished.resolve({ kind: 'refused', reason: startReason });
+    return true;
+  }
+  endFigmaFirstImportRun(run, { kind: 'discarded', reason });
+  return true;
+}
+
+// Delete and delete-all: every first-import state of the project goes, and a
+// release's owed effects never run for a project that no longer exists.
+function dropFigmaFirstImportProjectState(projectId) {
+  discardFigmaFirstImportRun(projectId, 'not-current');
+  figmaFirstImportIntents.delete(projectId);
+  const pendingRun = figmaFirstImportPendingEffectRuns.get(projectId);
+  if (pendingRun && pendingRun.pendingEffects) pendingRun.pendingEffects.applied = true;
+  figmaFirstImportPendingEffectRuns.delete(projectId);
+  figmaContainerRevisions.delete(projectId);
+  figmaContainerTracking.delete(projectId);
+  figmaFirstImportEpochs.delete(projectId);
+  if (typeof cancelFigmaUnlinkCleanupJob === 'function') cancelFigmaUnlinkCleanupJob(projectId);
+}
+
 // Account change or sign-out: every run is discarded at once and every
 // intent is forgotten.
 function discardAllFigmaFirstImportRuns(reason = 'account') {
-  for (const run of [...figmaFirstImportRuns.values()]) {
-    if (run.phase === 'starting') {
-      // Its start settles now for the owner and every joined caller.
-      run.startCancelled.resolve(reason);
-      continue;
-    }
-    endFigmaFirstImportRun(run, { kind: 'discarded', reason });
-  }
+  for (const projectId of [...figmaFirstImportRuns.keys()]) discardFigmaFirstImportRun(projectId, reason);
   figmaFirstImportIntents.clear();
+  if (typeof cancelFigmaUnlinkCleanupJob === 'function') cancelFigmaUnlinkCleanupJob(null);
 }
 
 // ---------- Figma scan progress (plan PR-5.5) ----------
@@ -27659,6 +27726,8 @@ function stopWatching(projectId, { invalidateActivation = true } = {}) {
   if (invalidateActivation) {
     watchingActivationTokens.delete(projectId);
     dropFigmaInitialSnapshotGate(projectId);
+    // Correction 1 (F2): the project's first import ends with its activation.
+    discardFigmaFirstImportRun(projectId, 'not-current');
   }
   cancelWatcherCoordinator(projectId);
   acceptedSourceWatchSubscriptions.delete(projectId);
@@ -35019,6 +35088,9 @@ registerTrustedIpcHandler('projects:delete', (event, id) => {
   stopWatching(id);
   illustratorActivationScopes.delete(id);
   illustratorVerificationIncompleteByProject.delete(id);
+  // Correction 1 (F2): before the revision goes (a discard must not read a
+  // deleted revision as an unlink and clean up a deleted project's files).
+  dropFigmaFirstImportProjectState(id);
   figmaScopeRevisions.delete(id);
   pendingFigmaScopeUpdates.delete(id);
   // Release a connect check waiting on this project's edit (N1).
@@ -35085,6 +35157,12 @@ registerTrustedIpcHandler('projects:delete-all', () => {
   figmaPackageTransferBlocks.clear();
   figmaStillReadingProgress.clear();
   figmaRescanAfterLinkChange.clear();
+  // Correction 1 (F2): every first-import state goes, before the revisions do.
+  for (const projectId of new Set([
+    ...figmaFirstImportRuns.keys(), ...figmaFirstImportIntents.keys(),
+    ...figmaFirstImportPendingEffectRuns.keys(), ...figmaContainerRevisions.keys(),
+    ...figmaContainerTracking.keys(), ...figmaFirstImportEpochs.keys(),
+  ])) dropFigmaFirstImportProjectState(projectId);
   figmaScopeRevisions.clear();
   pendingFigmaScopeUpdates.clear();
   // No edit is pending any more: release anything waiting for one (N1).

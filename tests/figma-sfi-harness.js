@@ -527,6 +527,11 @@ Module.prototype._compile = function compileWithSfiAccessors(content, filename) 
       ' evidenceKeyFor: (filePath) => getLiveEvidenceKeyHash(normalizeTrackedFilePath(filePath)),' +
       ' cachePathFor: (projectId, asset) => { const identity = getFigmaScanAssetIdentity(asset);' +
       ' return require("path").join(figmaProjectCacheDirPath(projectId), createFigmaAssetCacheFileName(asset.figmaFileName + "_" + asset.name, identity.figmaAssetDedupKey) + "." + sanitizeFigmaAssetFormat(asset.format)); },' +
+      // Correction 1: every first-import map of a project, and the discard.
+      ' maps: () => ({ runs: figmaFirstImportRuns, intents: figmaFirstImportIntents, pendingEffects: figmaFirstImportPendingEffectRuns,' +
+      ' containerRevisions: figmaContainerRevisions, containerTracking: figmaContainerTracking, epochs: figmaFirstImportEpochs,' +
+      ' cleanupJobs: (typeof figmaUnlinkCleanupJobs === "undefined" ? null : figmaUnlinkCleanupJobs) }),' +
+      ' discard: (id, reason) => (typeof discardFigmaFirstImportRun === "function" ? discardFigmaFirstImportRun(id, reason) : null),' +
       ' };\n';
     content += '\n;globalThis.__crateTestMutateProject = (id, fn) => mutateProject(id, fn);\n';
     content += '\n;if (typeof prepareFigmaFirstImportDelta === "function") { const original = prepareFigmaFirstImportDelta; prepareFigmaFirstImportDelta = async function (run) {' +
@@ -544,6 +549,13 @@ Module.prototype._compile = function compileWithSfiAccessors(content, filename) 
     content += '\n;if (typeof applyPendingFigmaFirstImportEffects === "function") { const original = applyPendingFigmaFirstImportEffects; applyPendingFigmaFirstImportEffects = function (run) {' +
       ' const hold = globalThis.__crateSfiHoldEffects && globalThis.__crateSfiHoldEffects(run && run.projectId);' +
       ' if (hold) { Promise.resolve(hold).then(() => original(run)); return undefined; } return original(run); }; }\n';
+    // CM-01: a hook that runs in the release's own turn, right after its slot
+    // work returns a committed release (where a synchronous discard lands).
+    content += '\n;if (typeof runBackgroundWatcherOperation === "function") { const original = runBackgroundWatcherOperation; runBackgroundWatcherOperation = function (projectId, kind, work, options) {' +
+      ' const hook = globalThis.__crateSfiAfterReleaseWork; if (kind !== "figma-first-import-release" || !hook) return original(projectId, kind, work, options);' +
+      ' return original(projectId, kind, (...args) => { const result = work(...args);' +
+      ' if (result && result.released && globalThis.__crateSfiAfterReleaseWork === hook) { globalThis.__crateSfiAfterReleaseWork = null; hook(projectId, result); }' +
+      ' return result; }, options); }; }\n';
     content += '\n;if (typeof createRendererFilePresentation === "function") { const original = createRendererFilePresentation; createRendererFilePresentation = async function (...args) {' +
       ' const hook = globalThis.__crateSfiDuringIssue; const id = args[0] && args[0].id;' +
       ' if (hook && id && currentPackageReviewTokenByProject.has(id)) { globalThis.__crateSfiDuringIssue = null; await hook(id); }' +
@@ -684,6 +696,7 @@ async function resetSfiState() {
   globalThis.__crateSfiHoldEffects = null;
   globalThis.__crateSfiDuringIssue = null;
   globalThis.__crateSfiReferencePrune = null;
+  globalThis.__crateSfiAfterReleaseWork = null;
   fetchHandler = async () => ({ ok: false, status: 500, json: async () => ({}) });
   await callIpc('projects:delete-all');
   await waitFor(() => globalThis.__crateSfiTest.runs.size === 0, 'no first-import run is left', 5000);
