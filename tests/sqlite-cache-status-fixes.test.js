@@ -599,13 +599,13 @@ test('SQLite package: a missing status that becomes null is stale at the per-fil
     const result = when === 'per-file check'
       ? await runSyntheticPackage(ctx, 100, index => { if (index === 10) rewrite(); })
       : await runSyntheticPackage(ctx, 20, null, rewrite);
+    assert.equal(counts.statusLookups, 0, `${when}: a non-text status never uses the lookup`);
     assert.equal(Object.hasOwn(store.getProjectById(PROJECT_ID), 'status'), true, `${when}: the status is now stored`);
     assert.equal(store.getProjectById(PROJECT_ID).status, null, `${when}: as null`);
     assert.equal(store.getProjectStatusById(PROJECT_ID), null, `${when}: and still reads as null in the lookup`);
     assert.equal(result.error, 'stale_activation', when);
     assert.equal(result.staged, when === 'per-file check' ? 10 : 20, `${when}: rejected at the next check`);
     assert.deepEqual(result.published, [], `${when}: no output published`);
-    assert.equal(counts.statusLookups, 0, `${when}: a non-text status never uses the lookup`);
   }
 });
 
