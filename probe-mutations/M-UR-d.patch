@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index cc744c4..cbec113 100644
+--- a/main.js
++++ b/main.js
+@@ -19084,7 +19084,7 @@ function releaseFigmaFirstImport(run) {
+     if (!isFigmaFirstImportRunCurrent(run) || run.phase !== 'W') throw figmaReleaseError('not-current');
+     // Inputs that can change while the run stages are fenced by revision,
+     // also for a release that adds no rows.
+-    if (!figmaContainerRevisionsEqual(getFigmaContainerRevisions(projectId), run.validatedRevisions) ||
++    if (prepared.rows.length > 0 && !figmaContainerRevisionsEqual(getFigmaContainerRevisions(projectId), run.validatedRevisions) ||
+         JSON.stringify(getKnownPackageOutputPaths()) !== run.outputPolicySignature) {
+       throw figmaReleaseError('rebase');
+     }

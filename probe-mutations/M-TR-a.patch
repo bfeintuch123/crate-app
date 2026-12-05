@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index ad72040..592ce63 100644
+--- a/main.js
++++ b/main.js
+@@ -17079,7 +17079,7 @@ async function pollFigmaForProjectCore(projectId, isInitialScan = false, activat
+       }
+     }
+     const intent = figmaImportState === 'importing' ? null : takeCurrentFigmaFirstImportIntent(projectId);
+-    if (intent) void startFigmaFirstImport(projectId, 'link-save', { intent }).catch(() => {});
++    if (figmaImportState !== 'importing') void startFigmaFirstImport(projectId, 'link-save', { intent }).catch(() => {});
+     return { skipped: true, reason: 'figma-first-import-owed' };
+   }
+   const scanStartedAt = Date.now();

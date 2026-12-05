@@ -1,0 +1,15 @@
+diff --git a/main.js b/main.js
+index 06aeb7b..80d2925 100644
+--- a/main.js
++++ b/main.js
+@@ -20111,10 +20111,6 @@ function getFigmaFirstImportReviewRefusal(project) {
+   // not established its Figma baseline and has a recorded Figma failure is
+   // refused before Review with that failure.  With no recorded failure the
+   // paused path is unchanged (Package runs the existing pre-package pass).
+-  if (getActiveWatchingActivationToken(project.id) === null && projectLinksFigmaForImport(project) &&
+-      !hasEstablishedFigmaAssetBaseline(project) && figmaPackageTransferBlocks.has(project.id)) {
+-    return blocked();
+-  }
+   if (project.assetBaseline?.status === 'decision-required' && !isExistingAssetsDecisionPresentable(project)) {
+     return blocked();
+   }

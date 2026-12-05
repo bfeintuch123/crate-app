@@ -1,0 +1,14 @@
+diff --git a/main.js b/main.js
+index c23f66c..57b67aa 100644
+--- a/main.js
++++ b/main.js
+@@ -19028,7 +19028,8 @@ async function stageFigmaFirstImport(run) {
+ // already in the project, and the route-A notice for legacy unfinished rows,
+ // stay as they are.  Called by endFigmaFirstImportRun with the run's paths.
+ function handleFigmaStageUnlinkDuringStaging(run, downloadedPaths = []) {
+-  return scheduleFigmaUnlinkCleanup(run.projectId, downloadedPaths);
++  for (const item of downloadedPaths) { try { fs.unlinkSync(item); } catch (_) {} }
++  return null;
+ }
+ 
+ // Correction 1 (F3): the D-8 cleanup runs as a per-project job, in chunks

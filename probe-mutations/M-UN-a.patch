@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index ad72040..b7460f5 100644
+--- a/main.js
++++ b/main.js
+@@ -16282,7 +16282,7 @@ function removeLinkedFigmaUnfinishedImportKeys(project, readFileKeys = null) {
+   const keys = getFigmaUnfinishedImportFileKeys(project);
+   if (keys.length === 0) return false;
+   const read = readFileKeys && typeof readFileKeys.has === 'function' ? readFileKeys : new Set();
+-  const kept = keys.filter(key => !(read.has(key) && isFigmaFileKeyLinked(project, key)));
++  const kept = keys.filter(key => !isFigmaFileKeyLinked(project, key));
+   if (kept.length === keys.length) return false;
+   if (kept.length > 0) project.figmaUnfinishedImportFileKeys = kept;
+   else delete project.figmaUnfinishedImportFileKeys;

@@ -1,0 +1,15 @@
+diff --git a/main.js b/main.js
+index cc744c4..26ac5bd 100644
+--- a/main.js
++++ b/main.js
+@@ -19241,7 +19241,9 @@ function establishFigmaBaselineInPlace(project, scanStartedAt, run = null) {
+ // The legacy (c5d9eab) unfinished-import keys that this release finishes:
+ // only files this run resolved and read completely (P4).
+ function removeFigmaUnfinishedImportKeysReadBy(project, run) {
+-  return removeLinkedFigmaUnfinishedImportKeys(project, getFigmaCompletelyReadFileKeys(run ? run.scopeEntries : []));
++  void run;
++  delete project.figmaUnfinishedImportFileKeys;
++  return true;
+ }
+ 
+ // --- After commit ---

@@ -1,0 +1,42 @@
+diff --git a/renderer/app.js b/renderer/app.js
+index 598ed3f..cb4c630 100644
+--- a/renderer/app.js
++++ b/renderer/app.js
+@@ -6640,14 +6640,10 @@ async function showPackageModal({
+         project = state.projects.find(item => item.id === projectId) || project;
+         // Correction 1 (F1): the review steps aside for the prompt only when
+         // main presents the choice; otherwise the ordinary failure below.
++        hidePackageReviewDialog({ restoreFocus: false, preserveOpener: true });
+         if (project?.assetBaseline?.status === 'decision-required') {
+-          const workspace = await ensureProjectAssetWorkspace(project, { allowDisplayFallback: false });
+-          if (!isCurrentRequest()) return false;
+-          if (state.assetWorkspace === workspace && getPresentableExistingAssetsDecision(project, workspace)) {
+-            hidePackageReviewDialog({ restoreFocus: false, preserveOpener: true });
+-            await showExistingAssetsDecisionModal(project, requestId);
+-            return false;
+-          }
++          await showExistingAssetsDecisionModal(project, requestId);
++          return false;
+         }
+       }
+       try {
+@@ -7033,7 +7029,8 @@ function setupEventListeners() {
+     const figmaBaselinePending = linksFigma && !Number.isSafeInteger(project.figmaAssetBaselineEstablishedAt);
+     // Correction 1 (F1): Package continues when the prompt is not shown.
+     if (project && project.assetBaseline && project.assetBaseline.status === 'decision-required' &&
+-        !figmaBaselinePending && await showExistingAssetsDecisionModal(project)) {
++        !figmaBaselinePending) {
++      await showExistingAssetsDecisionModal(project);
+       return;
+     }
+     if (state.selectedProjectId !== projectId) return;
+@@ -7685,7 +7682,8 @@ function setupMainProcessListeners() {
+       if (project.assetBaseline && project.assetBaseline.status === 'decision-required') {
+         // Correction 1 (F1): Package continues when the prompt is not shown
+         // (showPackageModal claims its own modal lease).
+-        if (await showExistingAssetsDecisionModal(project)) return;
++        await showExistingAssetsDecisionModal(project);
++        return;
+         if (
+           triggerId !== notificationPackageTriggerId ||
+           state.selectedProjectId !== data.projectId ||

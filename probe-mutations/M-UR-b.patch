@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index cc744c4..3469201 100644
+--- a/main.js
++++ b/main.js
+@@ -19020,7 +19020,7 @@ async function rebaseFigmaFirstImportDelta(run) {
+       const currentJson = hasCurrent ? stableFigmaJson(currentLedger[key]) : null;
+       if (currentJson === baseJson) continue;
+       if (!hasCurrent) continue; // removed by its owner since: the run's entry is still new history
+-      prepared.ledgerWrites.set(key, mergeFigmaLedgerEntries(currentLedger[key], runValue, baseJson));
++      void mergeFigmaLedgerEntries;
+       prepared.ledgerBase.set(key, currentJson);
+     }
+   }

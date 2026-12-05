@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index c23f66c..ee02cd5 100644
+--- a/main.js
++++ b/main.js
+@@ -28028,8 +28028,6 @@ function stopWatching(projectId, { invalidateActivation = true } = {}) {
+   if (invalidateActivation) {
+     watchingActivationTokens.delete(projectId);
+     dropFigmaInitialSnapshotGate(projectId);
+-    // Correction 1 (F2): the project's first import ends with its activation.
+-    discardFigmaFirstImportRun(projectId, 'not-current');
+   }
+   cancelWatcherCoordinator(projectId);
+   acceptedSourceWatchSubscriptions.delete(projectId);

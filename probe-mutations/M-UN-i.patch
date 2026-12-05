@@ -1,0 +1,12 @@
+diff --git a/main.js b/main.js
+index c23f66c..de6899a 100644
+--- a/main.js
++++ b/main.js
+@@ -20270,7 +20270,6 @@ function dropFigmaFirstImportProjectState(projectId) {
+   figmaContainerRevisions.delete(projectId);
+   figmaContainerTracking.delete(projectId);
+   figmaFirstImportEpochs.delete(projectId);
+-  cancelFigmaUnlinkCleanupJob(projectId);
+ }
+ 
+ // Account change or sign-out: every run is discarded at once and every

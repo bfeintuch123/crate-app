@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index cc744c4..ea6bd93 100644
+--- a/main.js
++++ b/main.js
+@@ -18493,7 +18493,7 @@ function computeFigmaFirstImportReadComplete(run, job) {
+   if (!job || job.isRateLimited || job.authFailed) return false;
+   const project = getProjectByIdFast(run.projectId);
+   const session = getFigmaSessionForRead(project);
+-  return isFigmaFirstImportReadComplete({
++  return isCompleteFigmaAssetBaselineSnapshot(job.scanResult || {}, session && Array.isArray(session.trackedFiles) ? session.trackedFiles : []) && isFigmaFirstImportReadComplete({
+     scanResult: job.scanResult || {},
+     trackedFiles: session && Array.isArray(session.trackedFiles)
+       ? session.trackedFiles

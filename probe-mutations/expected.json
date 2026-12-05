@@ -1,0 +1,824 @@
+[
+ {
+  "id": "M-UR-a",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^UR-01 ",
+  "frags": [
+   "the release published the 26th row"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-UR-a",
+  "file": "tests/figma-staged-first-import-sqlite.test.js",
+  "pattern": "^UR-01 ",
+  "frags": [
+   "the release published the 26th row"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-UR-b",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^UR-02 ",
+  "frags": [
+   "the local observation is kept"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-UR-c",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^UR-03 ",
+  "frags": [
+   "no run row was published (the first row was rolled back)"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-UR-c",
+  "file": "tests/figma-staged-first-import-sqlite.test.js",
+  "pattern": "^UR-03 ",
+  "frags": [
+   "no run row was published (the first row was rolled back)"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-UR-d",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^UR-04 ",
+  "frags": [
+   "a row counted as present was removed: the release cannot certify completeness"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-UR-e",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^(UR-05|EA-04) ",
+  "frags": [
+   "the effects are owed in durable state"
+  ],
+  "lines": [
+   [
+    "tests/figma-staged-first-import.test.js",
+    302
+   ],
+   [
+    "tests/figma-staged-first-import.test.js",
+    1887
+   ]
+  ],
+  "ranges": [],
+  "note": "README: UR-05 mark / recovery count; EA-04 recovery count (message-less asserts at :302, :1887)"
+ },
+ {
+  "id": "M-SP-a",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^SP-03 ",
+  "frags": [
+   "no realpath call in the release turn"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-SP-b",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^SP-03 ",
+  "frags": [
+   "no realpath call in the release turn"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-ST-a",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^ST-03 ",
+  "frags": [
+   "the owner settles"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": "README: ST-03 bounded caller wait (3 s waitFor label); intended instrument per README"
+ },
+ {
+  "id": "M-ST-b",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^ST-02 ",
+  "frags": [
+   "the committed link save imported its file"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-BY-a",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^BY-01 ",
+  "frags": [
+   "bytes a row references are never replaced"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-RC-a",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^RC-01 ",
+  "frags": [
+   "the resolved fallback read completes the import despite the missed primary's error"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-RC-b",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^RC-02 ",
+  "frags": [
+   "five distinct outcomes"
+  ],
+  "lines": [
+   [
+    "tests/figma-staged-first-import.test.js",
+    1633
+   ],
+   [
+    "tests/figma-staged-first-import.test.js",
+    1638
+   ],
+   [
+    "tests/figma-staged-first-import.test.js",
+    1643
+   ],
+   [
+    "tests/figma-staged-first-import.test.js",
+    1647
+   ],
+   [
+    "tests/figma-staged-first-import.test.js",
+    1654
+   ]
+  ],
+  "ranges": [],
+  "note": "README: per-case reasons (message-less) / five distinct outcomes"
+ },
+ {
+  "id": "M-RC-c",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^RC-03 ",
+  "frags": [
+   "an unrequested id is never admitted"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-UN-a",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^UN-0[12] ",
+  "frags": [
+   "A was not the resolved file of the read",
+   "a team link alone does not finish A"
+  ],
+  "lines": [
+   [
+    "tests/figma-staged-first-import.test.js",
+    1732
+   ]
+  ],
+  "ranges": [],
+  "note": "README: UN-01 message; UN-02 (test only named): its two asserts :1732, :1733"
+ },
+ {
+  "id": "M-UN-b",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^UN-03 ",
+  "frags": [
+   "never an unconditional retire"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-UN-c",
+  "file": "tests/renderer-figma-scope.test.js",
+  "pattern": "^UN-04 ",
+  "frags": [
+   "the required notice is still shown"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-EA-a",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^EA-01 ",
+  "frags": [
+   "Include -> Skip"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-EA-b",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^EA-02 ",
+  "frags": [
+   "a per-row change makes the painted batch stale"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-EA-c",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^EA-05 ",
+  "frags": [
+   "Skip adds exactly this release's rows; the local row's Include stays"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-OC-a",
+  "file": "tests/renderer-figma-scope.test.js",
+  "pattern": "^OC-03 ",
+  "frags": [
+   "the same click asked again while the import ran"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-OC-b",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^OC-02 ",
+  "frags": [
+   "a refused review keeps the stored pending-effects mark"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": "Bryant (Stage 3): persisted marker assertion only"
+ },
+ {
+  "id": "M-OC-c",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^OC-04 ",
+  "frags": [
+   "exactly one document/page read for the click"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-OC-d",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^EA-07 ",
+  "frags": [
+   "the released rows yield no review token before their Existing Assets choice"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-OC-e",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^OC-06 ",
+  "frags": [
+   "a failed first package import cannot authorize its rows"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-UN-d",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^UN-05 ",
+  "frags": [
+   "an unreferenced downloaded file is removed"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-TR-a",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^TR-02 ",
+  "frags": [
+   "resuming watching starts no read"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-OC-f",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^OC-05 ",
+  "frags": [
+   "Package Review lists every Figma asset",
+   "the package is neither empty nor partial"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-OC-g",
+  "file": "tests/provenance-dual-write.test.js",
+  "pattern": "^one-click first import await aborts cleanly ",
+  "frags": [
+   "must answer the typed stopped result, not a stale scan payload"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": "README text \"must not return a stale scan payload\" is the non-first-import branch; the first-import branch (correction 1 F5) asserts this at provenance-dual-write :3125"
+ },
+ {
+  "id": "M-EA-d",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^EA-06 ",
+  "frags": [
+   "the review keeps its token"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-PH-a",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^PH-01 ",
+  "frags": [
+   "the stage ledger differs from per-item pruning after operation"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-PH-b",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^PH-02 ",
+  "frags": [
+   "the stage ledger differs from per-item pruning after operation"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-PH-c",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^PH-02 ",
+  "frags": [
+   "the stage ledger differs from per-item pruning after operation"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-PH-d",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^PH-03 ",
+  "frags": [
+   "the stage ledger differs from per-item pruning after operation"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": "README: PH-03 after operation 0 (the number is data, shown in the evidence)"
+ },
+ {
+  "id": "M-ST-c",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^ST-0[45] ",
+  "frags": [
+   "the run left the registry in the hook's turn",
+   "A ended when the link changed"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-ST-d",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^ST-04 ",
+  "frags": [
+   "no run is registered",
+   "the owner settles without its lookup"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-ST-e",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^ST-04 ",
+  "frags": [
+   "the run left the registry in the hook's turn"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-ST-f",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^ST-06 ",
+  "frags": [
+   "the caller did not join the held stale run"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-ST-g",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^(ST-07|DL-01) ",
+  "frags": [
+   " entry is left"
+  ],
+  "lines": [],
+  "ranges": [
+   [
+    "tests/figma-staged-first-import.test.js",
+    1436,
+    1456
+   ]
+  ],
+  "note": "README: ST-07 per-map message; DL-01 named only: any assertion in DL-01 body :1436-1456"
+ },
+ {
+  "id": "M-CM-a",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^CM-01 ",
+  "frags": [
+   "the committed run ended released"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-CM-a",
+  "file": "tests/figma-staged-first-import-sqlite.test.js",
+  "pattern": "^CM-01 ",
+  "frags": [
+   "the committed run ended released"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-UN-e",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^UN-07b ",
+  "frags": [
+   "store project reads inside cleanup chunks"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": "Bryant (Stage 3): deterministic read count on both stores (Stage 2 assertion), not the 100 ms step"
+ },
+ {
+  "id": "M-UN-e",
+  "file": "tests/figma-staged-first-import-sqlite.test.js",
+  "pattern": "^UN-07b ",
+  "frags": [
+   "store project reads inside cleanup chunks"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": "Bryant (Stage 3): deterministic read count on both stores (Stage 2 assertion), not the 100 ms step"
+ },
+ {
+  "id": "M-UN-f",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^UN-08 ",
+  "frags": [
+   "every path B downloaded is claimed",
+   "no file B downloaded was removed"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-UN-g",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^UN-09 ",
+  "frags": [
+   "the newly referenced file is kept"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-UN-h",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^UN-07a ",
+  "frags": [
+   "no file was removed in the discard turn; a job was pending"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-UN-i",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^UN-10 ",
+  "frags": [
+   "the job reports it stopped"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-UR-f",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^UR-0[67] ",
+  "frags": [
+   "the exclusion pass ran",
+   "the run ends as a conflict"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-UR-f",
+  "file": "tests/figma-staged-first-import-sqlite.test.js",
+  "pattern": "^UR-06 ",
+  "frags": [
+   "the exclusion pass ran",
+   "the run ends as a conflict"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-UR-g",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^(UR-06|UR-09) ",
+  "frags": [
+   "the run ends as a conflict"
+  ],
+  "lines": [
+   [
+    "tests/figma-staged-first-import.test.js",
+    460
+   ]
+  ],
+  "ranges": [],
+  "note": "README: UR-06 message; UR-09 equality with isAssetReviewFileExcluded at :460"
+ },
+ {
+  "id": "M-UR-h",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^UR-06 ",
+  "frags": [
+   "nothing is released",
+   "the run ends as a conflict"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-OC-h",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^OC-08 ",
+  "frags": [
+   "the click stopped during its wait",
+   "no block on the new link"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-OC-i",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^OC-08 ",
+  "frags": [
+   "the click stopped during its start"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-OC-j",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^OC-07 ",
+  "frags": [
+   "the existing retry message",
+   "the ordinary Figma pass never started"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-OC-k",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^OC-10 ",
+  "frags": [
+   "the existing \"still reading\" result",
+   "no folder is written"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-OC-l",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^OC-13 ",
+  "frags": [
+   "no token for a review that leaves Figma out"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-EA-e",
+  "file": "tests/renderer-figma-scope.test.js",
+  "pattern": "^EA-R1 ",
+  "frags": [
+   "no prompt from a file render"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-EA-f",
+  "file": "tests/renderer-figma-scope.test.js",
+  "pattern": "^EA-R1 ",
+  "frags": [
+   "the Package click continued to Package Review",
+   "the notification continued to Package Review",
+   "the ordinary failure is shown, not a hidden dialog"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-EA-g",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^EA-08 ",
+  "frags": [
+   "not the Existing Assets choice"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-EA-h",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^EA-09 ",
+  "frags": [
+   "the click opens nothing"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-EA-i",
+  "file": "tests/renderer-figma-scope.test.js",
+  "pattern": "^EA-R3 ",
+  "frags": [
+   "the prompt closes once main stops presenting it"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-EA-j",
+  "file": "tests/renderer-figma-scope.test.js",
+  "pattern": "^EA-R3 ",
+  "frags": [
+   "a deferred answer closes the prompt"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-OC-m",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^OC-14 ",
+  "frags": [
+   "no review",
+   "refused before Review with the recorded failure"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-OC-m",
+  "file": "tests/figma-staged-first-import-sqlite.test.js",
+  "pattern": "^OC-14 ",
+  "frags": [
+   "no review",
+   "refused before Review with the recorded failure"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-UN-j",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^UN-11 ",
+  "frags": [
+   "a read over the budget leaves room for one item"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-UN-j",
+  "file": "tests/figma-staged-first-import-sqlite.test.js",
+  "pattern": "^UN-11 ",
+  "frags": [
+   "a read over the budget leaves room for one item"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-UN-k",
+  "file": "tests/figma-staged-first-import.test.js",
+  "pattern": "^UN-12 ",
+  "frags": [
+   "no claim",
+   "its file is cleaned"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ },
+ {
+  "id": "M-UN-k",
+  "file": "tests/figma-staged-first-import-sqlite.test.js",
+  "pattern": "^UN-12 ",
+  "frags": [
+   "no claim",
+   "its file is cleaned"
+  ],
+  "lines": [],
+  "ranges": [],
+  "note": ""
+ }
+]

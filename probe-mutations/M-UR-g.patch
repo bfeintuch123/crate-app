@@ -1,0 +1,12 @@
+diff --git a/main.js b/main.js
+index c23f66c..812362e 100644
+--- a/main.js
++++ b/main.js
+@@ -19707,6 +19707,7 @@ function createFigmaRebaseExclusionTest(current) {
+   return (file) => {
+     const key = getAssetReviewExclusionKey(file);
+     if (key && keys.has(key)) return true;
++    return false;
+     if (!file || inferProjectFileRole(file) !== 'asset') return false;
+     if (content === null) content = getIndividualAssetContentExclusions(current);
+     if (!content.size) return false;

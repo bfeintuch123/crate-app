@@ -1,0 +1,12 @@
+diff --git a/main.js b/main.js
+index c7001e6..14b5206 100644
+--- a/main.js
++++ b/main.js
+@@ -19448,6 +19448,7 @@ async function continuePackageThroughFigmaFirstImport(projectId) {
+   const state = classifyFigmaImportState(project);
+   if (state !== 'not-imported' && state !== 'importing') return null;
+   if (getActiveWatchingActivationToken(projectId) === null) return null;
++  if ((project.files || []).length === 0) return { files: [], newCount: 0 };
+   // Ordinary authorization before any status is disclosed.
+   const operation = captureProjectOperation(projectId);
+   if (!operation) return null;

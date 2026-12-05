@@ -1,0 +1,14 @@
+diff --git a/renderer/app.js b/renderer/app.js
+index 598ed3f..157a825 100644
+--- a/renderer/app.js
++++ b/renderer/app.js
+@@ -2377,8 +2377,7 @@ async function showExistingAssetsDecisionModal(project, packageRequestId = null)
+     if (!workspace) return false;
+     if (!isCurrentPackageRequest()) return false;
+     // Correction 1 (F1): the one gate for every entry point.
+-    const decision = state.assetWorkspace === workspace ? getPresentableExistingAssetsDecision(project, workspace) : null;
+-    if (!decision) return false;
++    const decision = state.assetWorkspace?.existingAssetsDecision || {};
+     const assets = getExistingAssetsForDecision(project);
+     if (assets.length === 0) return false;
+     // PR #385 (D-11): the batch painted here is the one a choice applies to.
