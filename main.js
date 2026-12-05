@@ -16313,8 +16313,11 @@ async function downloadFigmaAssetResult(
     // v2.4.2: Use actual format from Figma API if available, fall back to png
     const ext = sanitizeFigmaAssetFormat(format);
     const safeName = createFigmaAssetCacheFileName(fileName, identityKey);
-    // Correction 1 (F3, option a): claimed before any disk touch, so a
-    // pending unlink cleanup never removes this download's file.
+    // Correction 2: a stopped download makes no claim and touches nothing,
+    // so its file stays cleanable.  Correction 1 (F3, option a): a current
+    // download claims in this same synchronous turn, before any disk touch,
+    // so a pending unlink cleanup never removes this download's file.
+    if (!isCurrent()) return { failure: 'failed' };
     if (typeof claimFigmaUnlinkCleanupPath === 'function') {
       claimFigmaUnlinkCleanupPath(projectId, path.join(figmaProjectCacheDirPath(projectId), `${safeName}.${ext}`));
     }
@@ -19072,8 +19075,9 @@ function handleFigmaStageUnlinkDuringStaging(run, downloadedPaths = []) {
 
 // Correction 1 (F3): the D-8 cleanup runs as a per-project job, in chunks
 // bounded like the stage (FIGMA_STAGE_CHUNK_MAX_ROWS, the 50 ms budget, then
-// a yield).  An index pass resolves each current row's path once (one project
-// read, walked in chunks).  Each unlink chunk reads the project once, indexes
+// a yield).  Correction 2: the budget counts from the chunk's start, so its
+// store read is inside it.  An index pass resolves each current row's path
+// once (one project read, walked in chunks).  Each unlink chunk reads the project once, indexes
 // the rows it has not seen, and only then, in that same synchronous turn,
 // tests and unlinks its paths: a path is removed only when that fresh read
 // shows no row referencing it (by resolved or by normalized path).  Path
@@ -19134,7 +19138,9 @@ function isFigmaUnlinkCleanupJobLive(job) {
   return !job.cancelled && figmaUnlinkCleanupJobs.get(job.projectId) === job;
 }
 
-function noteFigmaUnlinkCleanupChunk(step, { items, removed, kept, rowsMs, ms, realpath, reads }) {
+// Correction 2: rowsMs is the whole step, the store read included (the
+// gated figure); readMs only attributes the read's share of it.
+function noteFigmaUnlinkCleanupChunk(step, { items, removed, kept, rowsMs, ms, readMs, realpath, reads }) {
   figmaFirstImportCounters.discardCleanupChunks += 1;
   figmaFirstImportCounters.discardCleanupItems += items;
   figmaFirstImportCounters.discardCleanupRemoved += removed;
@@ -19142,7 +19148,7 @@ function noteFigmaUnlinkCleanupChunk(step, { items, removed, kept, rowsMs, ms, r
   figmaFirstImportCounters.discardCleanupReads += reads;
   console.log(
     `[crate][figma] import discard-cleanup (first-import): step=${step} items=${items} removed=${removed} kept=${kept} ` +
-    `rowsMs=${rowsMs} ms=${ms} realpath=${realpath} reads=${reads}`
+    `rowsMs=${rowsMs} ms=${ms} realpath=${realpath} reads=${reads} readMs=${readMs}`
   );
 }
 
@@ -19201,14 +19207,13 @@ async function runFigmaUnlinkCleanupJob(job) {
           readMs = Date.now() - startedAt;
           if (indexRows === null) return true;
         }
-        const rowsStartedAt = Date.now();
-        items = indexFigmaUnlinkCleanupRows(index, indexRows.slice(indexAt, indexAt + FIGMA_STAGE_CHUNK_MAX_ROWS), rowsStartedAt, FIGMA_STAGE_CHUNK_MAX_ROWS);
+        items = indexFigmaUnlinkCleanupRows(index, indexRows.slice(indexAt, indexAt + FIGMA_STAGE_CHUNK_MAX_ROWS), startedAt, FIGMA_STAGE_CHUNK_MAX_ROWS);
         indexAt += items;
         return false;
       });
       if (stop) return;
       const ms = Date.now() - startedAt;
-      noteFigmaUnlinkCleanupChunk('index', { items, removed: 0, kept: 0, rowsMs: ms - readMs, ms, realpath: counter.count, reads });
+      noteFigmaUnlinkCleanupChunk('index', { items, removed: 0, kept: 0, rowsMs: ms, ms, readMs, realpath: counter.count, reads });
       const finished = indexAt >= indexRows.length;
       await yieldFigmaFirstImportTurn(ms);
       if (finished) break;
@@ -19227,10 +19232,9 @@ async function runFigmaUnlinkCleanupJob(job) {
         const rows = readFigmaUnlinkCleanupRows(projectId);
         readMs = Date.now() - startedAt;
         if (rows === null) return true;
-        const rowsStartedAt = Date.now();
         const unseen = rows.filter(row => !index.seen.has(row.path));
         if (unseen.length > 0) {
-          const indexed = indexFigmaUnlinkCleanupRows(index, unseen, rowsStartedAt, FIGMA_STAGE_CHUNK_MAX_ROWS);
+          const indexed = indexFigmaUnlinkCleanupRows(index, unseen, startedAt, FIGMA_STAGE_CHUNK_MAX_ROWS);
           items += indexed;
           if (indexed < unseen.length) {
             // Not every current row is indexed yet: nothing is tested in
@@ -19249,7 +19253,7 @@ async function runFigmaUnlinkCleanupJob(job) {
         const directories = new Map();
         // Outside the realpath memo: files are removed here (I5).
         while (job.pending.length > 0 && items < FIGMA_STAGE_CHUNK_MAX_ROWS) {
-          if (items > 0 && Date.now() - rowsStartedAt >= FIGMA_COMMIT_CHUNK_BUDGET_MS) break;
+          if (items > 0 && Date.now() - startedAt >= FIGMA_COMMIT_CHUNK_BUDGET_MS) break;
           const localPath = job.pending.shift();
           job.queued.delete(localPath);
           items += 1;
@@ -19284,7 +19288,7 @@ async function runFigmaUnlinkCleanupJob(job) {
       job.removed += removed;
       job.kept += kept;
       const ms = Date.now() - startedAt;
-      noteFigmaUnlinkCleanupChunk(step, { items, removed, kept, rowsMs: ms - readMs, ms, realpath: counter.count, reads: 1 });
+      noteFigmaUnlinkCleanupChunk(step, { items, removed, kept, rowsMs: ms, ms, readMs, realpath: counter.count, reads: 1 });
       await yieldFigmaFirstImportTurn(ms);
     }
   } catch (error) {
