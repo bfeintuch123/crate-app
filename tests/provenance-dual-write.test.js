@@ -3118,7 +3118,15 @@ async function assertPrePackageAwaitRaceFailsClosed(awaitPoint, race, { firstImp
     releaseAwait();
     const result = await scanPromise;
 
-    assert.equal(result, null, `${awaitPoint}/${race} must not return a stale scan payload`);
+    if (firstImport) {
+      // PR #385 correction 1 (F5, Bryant's decision): a click stopped while it
+      // waits on its first import answers the typed stopped result, so
+      // Package resets with no Review; it carries no scan payload.
+      assert.deepStrictEqual(result, { figmaImport: { outcome: 'stopped' } },
+        `${awaitPoint}/${race} must answer the typed stopped result, not a stale scan payload`);
+    } else {
+      assert.equal(result, null, `${awaitPoint}/${race} must not return a stale scan payload`);
+    }
     const stored = storeInstance.data.projects.find(item => item.id === project.id);
     if (stored) {
       assert.equal(
@@ -3143,8 +3151,9 @@ async function assertPrePackageAwaitRaceFailsClosed(awaitPoint, race, { firstImp
       if (race === 'same-token') {
         // A local add of the same watch session is not a stop of the import
         // (its release rebases over it, SFI design): the import publishes its
-        // row once, complete.  The click itself still returns no payload
-        // (asserted above); its release's own events are not the scan's.
+        // row once, complete.  The click itself still returns no payload, only
+        // the typed stopped result (asserted above); its release's own events
+        // are not the scan's.
         assert.equal(figmaRows.length, 1, 'same-token: the import published its row once');
         projectEvents = [];
       } else {

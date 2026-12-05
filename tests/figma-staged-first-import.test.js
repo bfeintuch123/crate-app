@@ -2285,6 +2285,9 @@ test(`OC-10 (${BACKEND}) an older valid review token cannot package while the cl
 test(`OC-11 (${BACKEND}) a Figma-only project whose click stopped: no review and no package`, async () => {
   const project = await h.createSfiProject('OC11 Figma Only', 'FA');
   h.setToken('synthetic-token');
+  // The reset left the failing fetch (status 500): without bytes the run
+  // would end "nothing imported" before its delta.
+  h.setDownloadBytes();
   h.setScanResult(h.sfiScanResult('FA', [h.sfiAsset('FA', 0)]));
   h.setLinkValidation(async (fileKey, scopeEntry) => validLinkScope(scopeEntry));
   // The new link cannot import (no token any more), so the project stays owed.
