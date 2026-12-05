@@ -20093,9 +20093,11 @@ function isFigmaFirstImportSubsetBlocked(project) {
 // projects:package, so no review and no package silently leaves out Figma
 // (Figma-only projects with zero local assets included).  It refuses while a
 // first-import run exists (the existing "still reading" result), for a
-// watching, linked project that has not imported its file, and for an
-// Existing Assets decision that is owed but not presentable (both with the
-// existing retry message).  Returns the refusal, or null.
+// watching, linked project that has not imported its file, for a paused,
+// linked project with no Figma baseline and a recorded Figma failure
+// (correction 1B), and for an Existing Assets decision that is owed but not
+// presentable (all with the existing retry message).  Returns the refusal,
+// or null.
 function getFigmaFirstImportReviewRefusal(project) {
   if (!project) return null;
   const run = figmaFirstImportRuns.get(project.id);
@@ -20103,6 +20105,14 @@ function getFigmaFirstImportReviewRefusal(project) {
   const blocked = () => ({ error: figmaPackageTransferBlocks.get(project.id) || FIGMA_PACKAGE_TRANSFER_ERROR });
   if (getActiveWatchingActivationToken(project.id) !== null && projectLinksFigmaForImport(project) &&
       classifyFigmaImportState(project) === 'not-imported') {
+    return blocked();
+  }
+  // Correction 1B (approved, narrow): a paused project that links Figma, has
+  // not established its Figma baseline and has a recorded Figma failure is
+  // refused before Review with that failure.  With no recorded failure the
+  // paused path is unchanged (Package runs the existing pre-package pass).
+  if (getActiveWatchingActivationToken(project.id) === null && projectLinksFigmaForImport(project) &&
+      !hasEstablishedFigmaAssetBaseline(project) && figmaPackageTransferBlocks.has(project.id)) {
     return blocked();
   }
   if (project.assetBaseline?.status === 'decision-required' && !isExistingAssetsDecisionPresentable(project)) {

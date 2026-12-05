@@ -2337,6 +2337,49 @@ test(`OC-13 (${BACKEND}) a Figma link saved while a review is built: issuance re
   assert.equal(review.error, TRANSFER_ERROR);
 });
 
+test(`OC-14 (${BACKEND}) a paused, linked, never-imported project with a recorded Figma failure is refused before Review; with no recorded failure the paused path is unchanged`, async () => {
+  // Correction 1B (approved, narrow).  The first read fails (no asset can be
+  // downloaded: the reset's fetch answers 500), so the failure is recorded;
+  // then the project is paused.
+  const failed = await h.createSfiProject('OC14 Failed', 'FA');
+  addLocalAsset(failed.id, 'oc14-failed-local.png');
+  h.setToken('synthetic-token');
+  h.setScanResult(h.sfiScanResult('FA', [h.sfiAsset('FA', 0)]));
+  const { answer } = await packageClickScan(failed.id);
+  assert.equal(answer && answer.error, TRANSFER_ERROR, 'the first read failed with the existing retry message');
+  assert.equal(h.sfi().maps().transferBlocks.has(failed.id), true, 'the failure is recorded');
+  await h.callIpcRaw('projects:pause', failed.id);
+  assert.equal(Number.isSafeInteger(h.sfi().readProject(failed.id).figmaAssetBaselineEstablishedAt), false, 'linked, with no Figma baseline');
+  const refused = await h.callIpcRaw('projects:prepare-package-review', failed.id);
+  assert.equal(refused && refused.token, undefined, 'no review');
+  assert.equal(refused && refused.error, TRANSFER_ERROR, 'refused before Review with the recorded failure');
+  assert.equal(Array.isArray(refused && refused.files), false, 'inventory-free');
+  assert.equal(h.sfi().maps().reviewTokens.has(failed.id), false, 'no review token');
+  const outDir = fs.mkdtempSync(require('path').join(h.TEST_HOME, 'oc14-out-'));
+  try {
+    const packaged = await h.callIpc('projects:package', failed.id, outDir);
+    assert.notEqual(packaged && packaged.success, true, 'no package');
+    assert.deepEqual(fs.readdirSync(outDir), [], 'nothing was written');
+  } finally {
+    fs.rmSync(outDir, { recursive: true, force: true });
+  }
+  assert.equal(h.sfi().maps().reviewTokens.has(failed.id), false, 'still no review token');
+
+  // No recorded failure: the paused path is unchanged (D-13): a review of the
+  // local files, as before this round.
+  const plain = await h.createSfiProject('OC14 Plain', 'FA');
+  addLocalAsset(plain.id, 'oc14-plain-local.png');
+  await h.callIpcRaw('projects:pause', plain.id);
+  assert.equal(Number.isSafeInteger(h.sfi().readProject(plain.id).figmaAssetBaselineEstablishedAt), false, 'linked, with no Figma baseline');
+  assert.equal(h.sfi().maps().transferBlocks.has(plain.id), false, 'no recorded failure');
+  const review = await h.callIpcRaw('projects:prepare-package-review', plain.id);
+  try {
+    assert.equal(typeof review.token, 'string', `the paused path still opens Review: ${JSON.stringify(review && review.error)}`);
+  } finally {
+    if (review && review.token) await h.callIpcRaw('projects:package-review-closed', plain.id, review.token);
+  }
+});
+
 // ---------- Correction 1 (F1): main decides when the choice is presented ----------
 // A linked, never-imported project with a local Existing Assets decision
 // owed: main does not present the choice (D-4), so neither Package Review
