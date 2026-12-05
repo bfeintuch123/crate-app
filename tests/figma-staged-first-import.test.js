@@ -244,6 +244,162 @@ test(`UR-05 (${BACKEND}) a commit whose effects never ran is recovered from dura
   assert.equal(h.sfi().recoverEffects(), 0, 'nothing is owed twice');
 });
 
+// ---------- Correction 1, F4: an exclusion that covers a run row ends the run ----------
+// UR-06..08 are Fable's; UR-07 also covers Neon's unrelated-change case;
+// UR-09 pins the hoisted test against the canonical predicate.
+
+function writeLocalAsset(name, bytes) {
+  const filePath = require('path').join(h.TEST_HOME, 'Desktop', 'ur-local', name);
+  fs.mkdirSync(require('path').dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, bytes);
+  return filePath;
+}
+
+function excludeLocalRow(projectId, filePath, id) {
+  h.sfi().mutate(projectId, (current) => {
+    current.files.push({ id, path: filePath, name: require('path').basename(filePath), ext: '.png', addedAt: Date.now(), source: 'manual' });
+    current.excludedAssetKeys = [...(current.excludedAssetKeys || []), filePath];
+    return current;
+  });
+}
+
+function deltaSteps(lines, step) {
+  return h.parseFirstImportLines(lines, 'delta').filter(entry => entry.step === step);
+}
+
+test(`UR-06 (${BACKEND}) a local asset excluded while the run stages, with the bytes of a staged Figma asset: no release, zero rows, rolled back`, async () => {
+  const project = await h.createSfiProject('UR06 Content', 'FA');
+  h.setToken('synthetic-token');
+  h.setDownloadBytes(url => (url.includes('FA-0.png') ? 'ur06 shared bytes' : `ur06 bytes ${url}`));
+  h.setScanResult(h.sfiScanResult('FA', [0, 1, 2].map(index => h.sfiAsset('FA', index))));
+  const hold = holdBeforeDelta(project.id);
+  const before = h.sfi().counters();
+  const { lines } = await h.captureFirstImportLogs(async () => {
+    const scan = h.callIpc('figma:scan-project', project.id);
+    await hold.reached;
+    excludeLocalRow(project.id, writeLocalAsset('ur06-local.png', 'ur06 shared bytes'), 'ur06-local');
+    hold.release();
+    await scan;
+  });
+  const delta = counterDelta(before, h.sfi().counters());
+  assert.ok(deltaSteps(lines, 'rebase-exclusions').length >= 1, 'the exclusion pass ran');
+  for (const entry of deltaSteps(lines, 'rebase-exclusions')) assert.ok(entry.rowsMs <= SP_ROW_WORK_LIMIT_MS);
+  assert.equal(summaryReason(lines), 'conflict', 'the run ends as a conflict');
+  assert.equal(delta.releases, 0, 'nothing is released');
+  const after = await h.projectById(project.id);
+  assert.equal(h.figmaRows(after).length, 0, 'zero Figma rows');
+  assert.equal(resourceNodes(after).length, 0, 'no provenance of the run');
+  const stored = h.readStoredProjectIndependently(project.id);
+  assert.equal(stored.files.filter(file => file.source === 'figma-auto').length, 0, 'an independent read finds no run row');
+  assert.equal(stored.files.filter(file => file.id === 'ur06-local').length, 1, 'the local row is intact');
+  assert.equal(stored.figmaAssetBaselineEstablishedAt, undefined);
+  assert.equal(h.sfi().classify(project.id), 'not-imported');
+});
+
+test(`UR-07 (${BACKEND}) an unrelated exclusion change while the run stages: one rebase, then the same published result as a run with no change`, async () => {
+  const assetsFor = key => [0, 1, 2].map(index => h.sfiAsset(key, index));
+  const publish = async (name, change) => {
+    const project = await h.createSfiProject(name, 'FA');
+    h.setToken('synthetic-token');
+    h.setDownloadBytes(url => `ur07 bytes ${url.split('?')[0]}`);
+    h.setScanResult(h.sfiScanResult('FA', assetsFor('FA')));
+    const hold = holdBeforeDelta(project.id);
+    const before = h.sfi().counters();
+    const { lines } = await h.captureFirstImportLogs(async () => {
+      const scan = h.callIpc('figma:scan-project', project.id);
+      await hold.reached;
+      if (change) excludeLocalRow(project.id, writeLocalAsset(`${name}.png`, 'ur07 unrelated local bytes'), `${name}-local`);
+      hold.release();
+      await scan;
+    });
+    const rows = h.figmaRows(await h.projectById(project.id))
+      .map(file => [file.figmaFileKey, file.figmaNodeId, file.name, file.figmaPageId, sha256(file.path)].join('|')).sort();
+    return { project, rows, lines, delta: counterDelta(before, h.sfi().counters()) };
+  };
+  const control = await publish('UR07 Control', false);
+  const changed = await publish('UR07 Changed', true);
+  assert.equal(control.rows.length, 3);
+  assert.equal(control.delta.rebaseRounds, 0, 'the control releases without a rebase');
+  assert.equal(changed.delta.rebaseRounds, 1, 'exactly one rebase');
+  assert.ok(deltaSteps(changed.lines, 'rebase-exclusions').length >= 1, 'the exclusion pass ran');
+  assert.equal(changed.delta.releases, 1);
+  assert.deepEqual(changed.rows, control.rows, 'the same published rows and bytes');
+});
+
+test(`UR-08 (${BACKEND}) a Figma row covered by a content exclusion (B-3's end state) is not packaged`, async () => {
+  // Built directly, so the same test settles the question on the f804daa
+  // arm, where the run could publish through the gap: the release lands,
+  // then a local asset with the same bytes is excluded.
+  const project = await h.createSfiProject('UR08 Package', 'FA');
+  h.setToken('synthetic-token');
+  h.setDownloadBytes(url => (url.includes('FA-0.png') ? 'ur08 shared bytes' : `ur08 bytes ${url.split('?')[0]}`));
+  h.setScanResult(h.sfiScanResult('FA', [0, 1].map(index => h.sfiAsset('FA', index))));
+  assert.equal((await h.callIpc('figma:scan-project', project.id)).success, true);
+  await h.waitFor(async () => (await h.projectById(project.id)).assetBaseline?.status === 'decision-required',
+    'the first import asks for the Existing Assets choice');
+  assert.equal((await setDecision(project.id, 'include', (await workspaceKey(project.id)).key)).success, true);
+  const imported = h.figmaRows(await h.projectById(project.id));
+  assert.equal(imported.length, 2);
+  const covered = imported.find(file => fs.readFileSync(file.path, 'utf8') === 'ur08 shared bytes');
+  const other = imported.find(file => file !== covered);
+  excludeLocalRow(project.id, writeLocalAsset('ur08-local.png', 'ur08 shared bytes'), 'ur08-local');
+  const current = h.sfi().readProject(project.id);
+  assert.equal(h.sfi().isExcluded(current, covered), true, 'the canonical predicate excludes the covered row');
+  const outDir = fs.mkdtempSync(require('path').join(h.TEST_HOME, 'ur08-out-'));
+  try {
+    const review = await h.callIpcRaw('projects:prepare-package-review', project.id);
+    assert.equal(typeof review.token, 'string', JSON.stringify(review && review.error));
+    const result = await h.callIpcRaw('projects:package', project.id, outDir, review.token);
+    assert.equal(result.success, true, JSON.stringify(result && result.error));
+    const written = [];
+    const walk = dir => { for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = require('path').join(dir, entry.name);
+      if (entry.isDirectory()) walk(full); else written.push(full);
+    } };
+    walk(outDir);
+    const hashes = new Set(written.filter(file => !file.includes('Crate Diagnostics')).map(sha256));
+    assert.equal(hashes.has(sha256(covered.path)), false, 'the covered Figma row is not packaged');
+    assert.equal(hashes.has(sha256(other.path)), true, 'the other Figma row is packaged');
+  } finally {
+    fs.rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test(`UR-09 (${BACKEND}) the hoisted rebase exclusion test equals isAssetReviewFileExcluded on every row kind`, () => {
+  const shared = writeLocalAsset('ur09-shared.png', 'ur09 shared bytes');
+  const sameBytes = writeLocalAsset('ur09-same.png', 'ur09 shared bytes');
+  const keyed = writeLocalAsset('ur09-keyed.png', 'ur09 keyed bytes');
+  const plain = writeLocalAsset('ur09-plain.png', 'ur09 plain bytes');
+  const overridden = writeLocalAsset('ur09-override.png', 'ur09 shared bytes');
+  const rows = [
+    { id: 'r-shared', path: shared, name: 'ur09-shared.png', ext: '.png', source: 'manual' },
+    { id: 'r-same', path: sameBytes, name: 'ur09-same.png', ext: '.png', source: 'figma-auto' },
+    { id: 'r-keyed', path: keyed, name: 'ur09-keyed.png', ext: '.png', source: 'manual' },
+    { id: 'r-file-id', fileId: 'ur09-file-id', path: plain, name: 'ur09-plain.png', ext: '.png', source: 'manual' },
+    { id: 'r-plain', path: plain, name: 'ur09-plain.png', ext: '.png', source: 'figma-auto' },
+    { id: 'r-override', path: overridden, name: 'ur09-override.png', ext: '.png', source: 'figma-auto' },
+    { id: 'r-document', path: require('path').join(h.TEST_HOME, 'Desktop', 'ur-local', 'ur09.psd'), name: 'ur09.psd', ext: '.psd', source: 'manual' },
+    { id: 'r-missing', path: require('path').join(h.TEST_HOME, 'Desktop', 'ur-local', 'missing.png'), name: 'missing.png', ext: '.png', source: 'manual' },
+  ];
+  const overrideRow = rows.find(row => row.id === 'r-override');
+  const projects = [
+    { files: rows, excludedAssetKeys: [shared, keyed, 'ur09-file-id'] },
+    { files: rows, excludedAssetKeys: [keyed] },
+    { files: rows, excludedAssetKeys: [] },
+    { files: rows, excludedAssetKeys: [shared], assetBaseline: { status: 'skipped', decision: 'skip' } },
+  ];
+  // An individual include of the shared content on one row.
+  overrideRow.individualContentInclude = h.sfi().contentFingerprint(overrideRow);
+  assert.equal(typeof overrideRow.individualContentInclude, 'string', 'the fixture has a content fingerprint');
+  for (const [index, project] of projects.entries()) {
+    const hoisted = h.sfi().rebaseExclusionTest(project);
+    for (const row of rows) {
+      assert.equal(hoisted(row), h.sfi().isExcluded(project, row), `project ${index}, row ${row.id}`);
+    }
+  }
+  assert.equal(h.sfi().isExcluded(projects[0], rows[1]), true, 'the fixture covers a content exclusion');
+});
+
 // ---------- P5: row work at 10k (SP-01, SP-02) ----------
 // The gate is test 713's row work: every stage chunk, delta chunk, release
 // attempt and discard of a 10k first import does at most 100 ms of row work,

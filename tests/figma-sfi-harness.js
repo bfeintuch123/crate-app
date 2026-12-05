@@ -532,6 +532,10 @@ Module.prototype._compile = function compileWithSfiAccessors(content, filename) 
       ' containerRevisions: figmaContainerRevisions, containerTracking: figmaContainerTracking, epochs: figmaFirstImportEpochs,' +
       ' cleanupJobs: (typeof figmaUnlinkCleanupJobs === "undefined" ? null : figmaUnlinkCleanupJobs) }),' +
       ' discard: (id, reason) => (typeof discardFigmaFirstImportRun === "function" ? discardFigmaFirstImportRun(id, reason) : null),' +
+      // F4 (UR-09): the hoisted rebase exclusion test and the canonical predicate.
+      ' rebaseExclusionTest: (project) => (typeof createFigmaRebaseExclusionTest === "function" ? createFigmaRebaseExclusionTest(project) : null),' +
+      ' isExcluded: (project, file) => isAssetReviewFileExcluded(project, file),' +
+      ' contentFingerprint: (file) => getAssetReviewContentFingerprint(file),' +
       ' };\n';
     content += '\n;globalThis.__crateTestMutateProject = (id, fn) => mutateProject(id, fn);\n';
     content += '\n;if (typeof prepareFigmaFirstImportDelta === "function") { const original = prepareFigmaFirstImportDelta; prepareFigmaFirstImportDelta = async function (run) {' +

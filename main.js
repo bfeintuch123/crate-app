@@ -19588,6 +19588,19 @@ async function rebaseFigmaFirstImportDelta(run) {
     if (ok !== true) return 'not-current';
     run.outputPolicySignature = outputPolicySignature;
   }
+  // Correction 1 (F4): an exclusion that now covers a run row (by its key or
+  // its content) ends the run as a conflict; nothing is published and no row
+  // is pruned.  Checked when exclusions, rows or policy moved, and only when
+  // the project has exclusion keys (content exclusions need one too).
+  if ((moved.includes('exclusions') || moved.includes('files') || moved.includes('policy')) &&
+      Array.isArray(current.excludedAssetKeys) && current.excludedAssetKeys.length > 0) {
+    const excludedNow = createFigmaRebaseExclusionTest(current);
+    const ok = await forEachFigmaReleaseChunk(run, 'rebase-exclusions', prepared.rows.length, (i) => (
+      !excludedNow(prepared.rows[i].record)
+    ));
+    if (ok === 'stopped') return 'conflict';
+    if (ok !== true) return 'not-current';
+  }
   for (const container of ['files', 'pendingFiles']) {
     if (!moved.includes(container)) continue;
     const baseRows = Array.isArray(run.base[container]) ? run.base[container] : [];
@@ -19681,6 +19694,25 @@ async function rebaseFigmaFirstImportDelta(run) {
   }
   run.validatedRevisions = revisions;
   return true;
+}
+
+// Correction 1 (F4): isAssetReviewFileExcluded(current, file) with its two
+// sets hoisted out of the per-row call (the key set, and the content set of
+// individually excluded assets), so a pass over 10k rows does not rebuild
+// them per row.  The content set is built on first need, inside the first
+// timed chunk.  Equality with the canonical predicate is pinned (UR-09).
+function createFigmaRebaseExclusionTest(current) {
+  const keys = new Set(current?.excludedAssetKeys || []);
+  let content = null;
+  return (file) => {
+    const key = getAssetReviewExclusionKey(file);
+    if (key && keys.has(key)) return true;
+    if (!file || inferProjectFileRole(file) !== 'asset') return false;
+    if (content === null) content = getIndividualAssetContentExclusions(current);
+    if (!content.size) return false;
+    const fingerprint = getAssetReviewContentFingerprint(file);
+    return !!(fingerprint && fingerprint !== file.individualContentInclude && content.has(fingerprint));
+  };
 }
 
 // Both a local observer and the run changed one ledger entry: the
