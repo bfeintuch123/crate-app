@@ -495,17 +495,29 @@ function assertRowWork(t, lines, label) {
   const release = h.parseFirstImportLines(lines, 'release');
   const discard = h.parseFirstImportLines(lines, 'discard');
   const chunkMax = h.sfi().chunkMaxRows;
-  for (const [name, entries] of [['stage', stage], ['stage-index', stageIndex], ['delta', delta], ['release', release], ['discard', discard]]) {
+  const groups = [['stage', stage], ['stage-index', stageIndex], ['delta', delta], ['release', release], ['discard', discard]];
+  // Stage 2: the readings print before the assertions (the same summary
+  // line, plus one line per occurrence over the limit or without rowsMs), so
+  // a failing occurrence's numbers are in the log.  The assertions below are
+  // unchanged.
+  const max = entries => entries.reduce((value, entry) => Math.max(value, entry.rowsMs || 0), 0);
+  t.diagnostic(`${label} ${BACKEND}: stage max ${max(stage)} ms over ${stage.length}; stage-index max ${max(stageIndex)} ms; ` +
+    `delta max ${max(delta)} ms over ${delta.length}; release ${release.map(entry => `${entry.rowsMs}/${entry.ms} ms (${entry.outcome})`).join(', ')}; ` +
+    `discard ${discard.map(entry => `${entry.rowsMs} ms + owners ${entry.ownersMs} ms`).join(', ')}`);
+  for (const [name, entries] of groups) {
+    entries.forEach((entry, index) => {
+      if (Number.isFinite(entry.rowsMs) && entry.rowsMs <= SP_ROW_WORK_LIMIT_MS) return;
+      t.diagnostic(`${label} ${BACKEND}: ${name} occurrence ${index + 1} of ${entries.length} over ${SP_ROW_WORK_LIMIT_MS} ms: ` +
+        `rowsMs ${entry.rowsMs}${entry.ms !== null ? `, ms ${entry.ms}` : ''}, items ${entry.items}`);
+    });
+  }
+  for (const [name, entries] of groups) {
     for (const entry of entries) {
       assert.equal(Number.isFinite(entry.rowsMs), true, `${label}: ${name} line has rowsMs`);
       assert.ok(entry.rowsMs <= SP_ROW_WORK_LIMIT_MS, `${label}: ${name} row work ${entry.rowsMs} ms <= ${SP_ROW_WORK_LIMIT_MS} ms`);
       if (entry.items !== null) assert.ok(entry.items <= chunkMax, `${label}: ${name} touched ${entry.items} rows <= ${chunkMax}`);
     }
   }
-  const max = entries => entries.reduce((value, entry) => Math.max(value, entry.rowsMs || 0), 0);
-  t.diagnostic(`${label} ${BACKEND}: stage max ${max(stage)} ms over ${stage.length}; stage-index max ${max(stageIndex)} ms; ` +
-    `delta max ${max(delta)} ms over ${delta.length}; release ${release.map(entry => `${entry.rowsMs}/${entry.ms} ms (${entry.outcome})`).join(', ')}; ` +
-    `discard ${discard.map(entry => `${entry.rowsMs} ms + owners ${entry.ownersMs} ms`).join(', ')}`);
   return { stage, stageIndex, delta, release, discard };
 }
 
@@ -2077,6 +2089,38 @@ test(`OC-02 (${BACKEND}) a review is never prepared while the click's import run
   } finally {
     if (after.token && !packaged) await h.callIpcRaw('projects:package-review-closed', project.id, after.token);
   }
+
+  // Stage 2 (M-OC-b): a refused review keeps the stored pending-effects mark
+  // of an earlier import.  A second project carries the mark (an earlier
+  // release whose decision effects have not run) before its click.  While
+  // the click's import runs, prepare returns its still-reading answer first
+  // (main.js prepare handler), before it flushes owed effects or completes
+  // the decision effects, which would clear the mark and write the project.
+  const marked = await h.createSfiProject('OC02 Marked', 'FB');
+  h.setToken('synthetic-token');
+  const markAt = Date.now() - 60 * 1000;
+  h.sfi().mutate(marked.id, (current) => {
+    current.figmaFirstImportEffectsPendingAt = markAt;
+    return current;
+  });
+  assert.equal(h.readStoredProjectIndependently(marked.id).figmaFirstImportEffectsPendingAt, markAt, 'the earlier import\'s mark is stored');
+  let releaseMarked;
+  const markedGate = new Promise(resolve => { releaseMarked = trackGate(resolve); });
+  h.setFetchHandler(async () => {
+    await markedGate;
+    return { ok: false, status: 500, json: async () => ({}) };
+  });
+  h.setScanResult(h.sfiScanResult('FB', [h.sfiAsset('FB', 0)]));
+  const markedClick = h.callIpcRaw('projects:pre-package-scan', marked.id);
+  await h.waitFor(() => h.sfi().runs.get(marked.id)?.phase === 'D', 'the marked import is downloading');
+  assert.equal(h.readStoredProjectIndependently(marked.id).figmaFirstImportEffectsPendingAt, markAt, 'the click left the mark as it was');
+  const markedDuring = await h.callIpcRaw('projects:prepare-package-review', marked.id);
+  assert.equal(markedDuring.token, undefined, 'no review while the marked import runs');
+  assert.equal(markedDuring.error, 'figma_still_reading', 'the existing still-reading result');
+  assert.equal(h.readStoredProjectIndependently(marked.id).figmaFirstImportEffectsPendingAt, markAt, 'a refused review keeps the stored pending-effects mark');
+  releaseMarked();
+  const markedFirst = await markedClick;
+  if (markedFirst && markedFirst.figmaImport) await packageClickScan(marked.id);
 });
 
 
@@ -2802,6 +2846,7 @@ async function unlinkAt10k(t, { phase, existing }) {
     return unlinking;
   };
   const before = h.sfi().counters();
+  const storeReadsBefore = h.cleanupStoreReads();
   let hashes = null;
   const { lines } = await h.captureFirstImportLogs(async () => {
     if (phase === 'S') {
@@ -2836,6 +2881,31 @@ async function unlinkAt10k(t, { phase, existing }) {
   const delta = counterDelta(before, h.sfi().counters());
   const discard = h.parseFirstImportLines(lines, 'discard');
   const cleanup = cleanupEntries(lines);
+  // Stage 2: the store's own project reads inside the cleanup's chunks,
+  // counted at the store boundary by the harness (not the logged reads=).
+  const storeReads = h.cleanupStoreReads() - storeReadsBefore;
+  const loggedReads = cleanup.reduce((sum, entry) => sum + (entry.reads || 0), 0);
+  // Stage 2: the timing readings print before any timing assertion below.
+  const maxOf = (entries, field) => entries.reduce((value, entry) => Math.max(value, entry[field] || 0), 0);
+  t.diagnostic(`${label} ${BACKEND}: discard max ${maxOf(discard, 'rowsMs')} ms over ${discard.length}; cleanup chunks ${cleanup.length}, ` +
+    `max ${maxOf(cleanup, 'ms')} ms, read max ${maxOf(cleanup, 'readMs')} ms; store reads in chunks ${storeReads}, logged reads ${loggedReads}`);
+  discard.forEach((entry, index) => {
+    if (Number.isFinite(entry.rowsMs) && entry.rowsMs <= SP_ROW_WORK_LIMIT_MS) return;
+    t.diagnostic(`${label} ${BACKEND}: discard ${index + 1} of ${discard.length} over ${SP_ROW_WORK_LIMIT_MS} ms: rowsMs ${entry.rowsMs}`);
+  });
+  cleanup.forEach((entry, index) => {
+    if (Number.isFinite(entry.ms) && entry.ms <= SP_ROW_WORK_LIMIT_MS) return;
+    t.diagnostic(`${label} ${BACKEND}: cleanup ${entry.step} chunk ${index + 1} of ${cleanup.length} over ${SP_ROW_WORK_LIMIT_MS} ms: ` +
+      `ms ${entry.ms}, read ${entry.readMs} ms, items ${entry.items}`);
+  });
+  // Stage 2: one store read per chunk that reads.  In a cleanup chunk the
+  // only project read is readFigmaUnlinkCleanupRows (one store call: SQLite
+  // getProjectById, or the fallback's get('projects') through getProjects):
+  // the index pass reads in its first chunk only, and each unlink chunk reads
+  // once, first.  Every chunk that read logs it (reads=1), and none stops
+  // after its read here (the project and the cache directory stay).  So the
+  // count equals the logged reads; any extra read in a chunk breaks it.
+  assert.equal(storeReads, loggedReads, `${label}: store project reads inside cleanup chunks ${storeReads} = the chunks' logged reads ${loggedReads}`);
   for (const entry of discard) assert.ok(entry.rowsMs <= SP_ROW_WORK_LIMIT_MS, `${label}: discard row work ${entry.rowsMs} ms <= 100 ms`);
   assert.ok(cleanup.length > 0, `${label}: the cleanup ran in timed chunks`);
   assert.equal(cleanup.length, delta.discardCleanupChunks, `${label}: one timed line per counted chunk`);

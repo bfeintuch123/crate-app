@@ -342,6 +342,41 @@ if (SFI_BACKEND === 'sqlite') {
 }
 setStub('electron-store', () => FakeStore);
 
+// Stage 2 (UN-07): project reads counted at the store boundary, on both
+// stores: the JSON fallback's get('projects') and the SQLite store's
+// get('projects') and getProjectById (neither SQLite method calls the
+// other).  A read counts only while an unlink cleanup chunk is running,
+// which main.js reports through __crateSfiInCleanupChunk (the compile seam
+// below).  This never reads the product's logged reads= or its counters.
+let cleanupStoreReads = 0;
+function noteStoreProjectRead() {
+  const inCleanupChunk = globalThis.__crateSfiInCleanupChunk;
+  if (typeof inCleanupChunk === 'function' && inCleanupChunk()) cleanupStoreReads += 1;
+}
+{
+  const fakeGet = FakeStore.prototype.get;
+  FakeStore.prototype.get = function countedFakeStoreGet(key, ...rest) {
+    if (key === 'projects') noteStoreProjectRead();
+    return fakeGet.call(this, key, ...rest);
+  };
+}
+try {
+  const { CrateSqliteStore } = require('../parsers/sqlite-store');
+  const sqliteGet = CrateSqliteStore.prototype.get;
+  CrateSqliteStore.prototype.get = function countedSqliteGet(key, ...rest) {
+    if (key === 'projects') noteStoreProjectRead();
+    return sqliteGet.call(this, key, ...rest);
+  };
+  const sqliteGetById = CrateSqliteStore.prototype.getProjectById;
+  CrateSqliteStore.prototype.getProjectById = function countedSqliteGetProjectById(...args) {
+    noteStoreProjectRead();
+    return sqliteGetById.apply(this, args);
+  };
+} catch (error) {
+  // Without the SQLite module only the fallback runs (main.js does the same).
+  if (SFI_BACKEND === 'sqlite') throw error;
+}
+
 // chokidar — never actually watch.
 setStub('chokidar', () => ({ watch: () => ({ on: () => {}, close: () => {}, add: () => {}, unwatch: () => {} }) }));
 
@@ -587,6 +622,17 @@ Module.prototype._compile = function compileWithSfiAccessors(content, filename) 
       ' const hook = globalThis.__crateSfiBeforeCleanup; const hold = hook && hook(job.projectId, job); if (hold) await hold; return original(job); }; }\n';
     content += '\n;if (typeof readFigmaUnlinkCleanupRows === "function") { const original = readFigmaUnlinkCleanupRows; let reads = 0; readFigmaUnlinkCleanupRows = function (projectId) {' +
       ' const hook = globalThis.__crateSfiCleanupRead; if (hook) hook(projectId, ++reads); return original(projectId); }; }\n';
+    // Stage 2 (UN-07): "inside a cleanup chunk".  Every chunk of
+    // runFigmaUnlinkCleanupJob runs synchronously inside its countedChunk,
+    // which installs the job's own realpath counter object (one per job) on
+    // normalizeTrackedFilePath and restores the outer one after; the job's
+    // first chunk reads through readFigmaUnlinkCleanupRows with it installed.
+    // That object is remembered there, so a read is inside a cleanup chunk
+    // exactly when a remembered counter is installed.  The release installs
+    // its own counter and never calls readFigmaUnlinkCleanupRows.
+    content += '\n;if (typeof readFigmaUnlinkCleanupRows === "function" && typeof normalizeTrackedFilePath === "function") { const cleanupCounters = new WeakSet(); const original = readFigmaUnlinkCleanupRows; readFigmaUnlinkCleanupRows = function (projectId) {' +
+      ' const counter = normalizeTrackedFilePath.realpathCounter; if (counter && typeof counter === "object") cleanupCounters.add(counter); return original(projectId); };' +
+      ' globalThis.__crateSfiInCleanupChunk = () => { const counter = normalizeTrackedFilePath.realpathCounter; return !!(counter && typeof counter === "object" && cleanupCounters.has(counter)); }; }\n';
     // F5 seams: a click whose continuation falls through to the ordinary scan
     // (the backstop is then the only guard), and a hook awaited right before
     // a review is issued (the issuance guard is then the only guard).
@@ -834,6 +880,8 @@ module.exports = {
   rendererMessages,
   nativeNotifications,
   sfi: () => globalThis.__crateSfiTest,
+  // Stage 2 (UN-07): store project reads made inside unlink cleanup chunks.
+  cleanupStoreReads: () => cleanupStoreReads,
   setToken(value) { storedFigmaToken = value; },
   setScanResult(value) { nextFigmaScanResult = value; },
   setTokenLookup(fn) { tokenLookupOverride = fn; tokenLookupCalls = 0; },
