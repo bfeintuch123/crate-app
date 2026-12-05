@@ -12797,7 +12797,12 @@ function mutateProject(projectId, fn, { persistIfChanged = false, trustResultCha
     }
   }
   const heldPsdMembers = capturePsdReceiptHeldMembers(project);
-  if (typeof clearFileVisualProjectCache === 'function') clearFileVisualProjectCache(projectId);
+  // The whole-list fallback hands fn the stored objects themselves, so it
+  // invalidates before fn may change them in place. The per-project SQLite
+  // path hands fn a detached copy: nothing a reader can see changes until
+  // that copy is stored, so it invalidates only after a write that stored a
+  // different record (below). A no-op poll leaves in-flight results current.
+  if (!canUseSingleProjectPath && typeof clearFileVisualProjectCache === 'function') clearFileVisualProjectCache(projectId);
   // Background observers can legitimately return changed:false after running
   // their classification/provenance logic. The lsof and live-app observers
   // opt into the result-based fast path, and explicitly report evidenceChanged
@@ -12824,7 +12829,14 @@ function mutateProject(projectId, fn, { persistIfChanged = false, trustResultCha
   }
   if (shouldPersist) {
     if (canUseSingleProjectPath) {
-      store.upsertProject(project);
+      // Inside an outer store transaction (withFigmaScanStateTransaction),
+      // upsertProject returns true before that transaction commits, so this
+      // discard can come before the commit. If the outer transaction then
+      // rolls back, the discard was unneeded but conservative: in-flight
+      // visual builds retry and read the restored record.
+      if (store.upsertProject(project) === true && typeof clearFileVisualProjectCache === 'function') {
+        clearFileVisualProjectCache(projectId);
+      }
     } else {
       store.set('projects', projects);
     }
@@ -13879,7 +13891,12 @@ function captureProjectOperation(projectId) {
     : null;
   let scopeRevision = illustratorActivationScopes.get(projectId)?.revision;
   let open = true;
-  const baseCurrent = (read = null) => {
+  // Only the package handler's per-file check opts into the status lookup
+  // below (currentForPackageFileCheck), and only for a captured text status.
+  // Every other check, and that one for a missing, null or other non-text
+  // status or on a non-SQLite store, reads and normalizes the whole store.
+  const canUseStatusLookup = typeof status === 'string';
+  const baseCurrent = (read = null, useStatusLookup = false) => {
     if (!open) return false;
     try {
       assertAccountCurrent();
@@ -13889,6 +13906,21 @@ function captureProjectOperation(projectId) {
       return false;
     }
     const checkRead = read ? projectCheckReadFor(read, projectId) : null;
+    if (useStatusLookup && canUseStatusLookup && !checkRead &&
+        typeof store?.getProjectStatusById === 'function') {
+      // The SQLite store keeps each project's status column in memory, in step
+      // with every write and rollback. Against a captured text status, the
+      // lookup gives exactly the full comparison below: it returns that text
+      // only when the stored record has it, and undefined for a missing
+      // project. Account, generation, activation and scope are still checked.
+      const latestStatus = store.getProjectStatusById(projectId);
+      if (latestStatus === undefined) return false;
+      const currentToken = latestStatus === 'watching'
+        ? watchingActivationTokens.get(projectId) ?? null
+        : null;
+      return latestStatus === status &&
+        watchingActivationSequence === generation && currentToken === activationToken;
+    }
     const latest = checkRead ? checkRead.project : getProjects().find(item => item && item.id === projectId);
     const currentToken = latest?.status === 'watching'
       ? watchingActivationTokens.get(projectId) ?? null
@@ -13903,10 +13935,17 @@ function captureProjectOperation(projectId) {
       return baseCurrent(read) && (activationToken === null ||
         illustratorActivationScopes.get(projectId)?.revision === scopeRevision);
     },
+    // current(), for the package handler's per-file check only: a package
+    // checks once per file, so this may use the status lookup above.
+    currentForPackageFileCheck() {
+      return baseCurrent(null, true) && (activationToken === null ||
+        illustratorActivationScopes.get(projectId)?.revision === scopeRevision);
+    },
     // Account, status, generation and activation only. Used to retire an owned
     // pending receipt as a non-success, and to keep an "Assets need save" notice
     // clickable while its scope gains links; never to publish results.
-    currentIgnoringScope: baseCurrent,
+    // A wrapper, so no caller can pass the per-file opt-in through.
+    currentIgnoringScope: (read = null) => baseCurrent(read),
     adoptScope(scope) {
       if (activationToken === null) return baseCurrent();
       if (!baseCurrent() || illustratorActivationScopes.get(projectId) !== scope ||
@@ -34566,7 +34605,9 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
       createdAt: Date.now(),
     };
     packageWrites = createPackageWriteTransaction(stagingFolder);
-    const abortStalePackage = async () => isPackageActivationCurrent()
+    // The per-file check. The final check before publication, below, keeps
+    // the full isPackageActivationCurrent comparison.
+    const abortStalePackage = async () => packageActivation.currentForPackageFileCheck()
       ? null
       : await failPackage('stale_activation');
     if (
