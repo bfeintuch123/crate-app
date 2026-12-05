@@ -12,7 +12,8 @@
 const nodeTest = require('node:test');
 // Correction 2: every test has a timeout, so a hang fails that test by name
 // instead of running on to the guard's deadline.  It is above every wait a
-// test makes (at most 60 s); a test that sets its own timeout keeps it.
+// test makes (at most 60 s unless the caller passes its own bound); a test
+// that sets its own timeout keeps it.
 const DEFAULT_TEST_TIMEOUT_MS = 180 * 1000;
 function test(name, options, fn) {
   if (typeof options === 'function') return nodeTest(name, { timeout: DEFAULT_TEST_TIMEOUT_MS }, options);
@@ -44,10 +45,11 @@ test.after(() => h.cleanupHarness());
 
 // Correction 1B: a wait on a test gate fails with a message instead of
 // hanging.  With a project id it fails once that project has had a run and
-// then has none (the run ended before it got there); the backstop catches a
-// gate that nothing reaches at all.
+// then has none (the run ended before it got there); the backstop (60 s
+// unless the caller passes its own bound) catches a gate that nothing
+// reaches at all.
 const GATE_BACKSTOP_MS = 60 * 1000;
-async function reachOrFail(promise, label, projectId = null) {
+async function reachOrFail(promise, label, projectId = null, backstopMs = GATE_BACKSTOP_MS) {
   let state = null;
   promise.then(value => { state = { value }; }, error => { state = { error }; });
   const startedAt = Date.now();
@@ -64,7 +66,7 @@ async function reachOrFail(promise, label, projectId = null) {
         assert.fail(`${label}: the project's run ended before it got there`);
       }
     }
-    if (Date.now() - startedAt > GATE_BACKSTOP_MS) assert.fail(`${label}: nothing got there within ${GATE_BACKSTOP_MS / 1000} s`);
+    if (Date.now() - startedAt > backstopMs) assert.fail(`${label}: nothing got there within ${Math.round(backstopMs / 1000)} s`);
     await h.sleep(5);
   }
   if (state.error) throw state.error;
@@ -471,6 +473,8 @@ test(`UR-09 (${BACKEND}) the hoisted rebase exclusion test equals isAssetReviewF
 const SP_ROWS = 10000;
 const SP_ROW_WORK_LIMIT_MS = 100;
 const SP_TIMEOUT = { timeout: 900000 };
+// What SP-01 keeps of its budget for the steps after its long wait.
+const SP01_TAIL_MS = 30 * 1000;
 
 function spAssets(fileKey, count, offset = 0) {
   return Array.from({ length: count }, (_, index) => h.sfiAsset(fileKey, offset + index));
@@ -506,6 +510,7 @@ function assertRowWork(t, lines, label) {
 }
 
 test(`SP-01 (${BACKEND}) a 10k first import: every stage, delta, release and discard occurrence stays within 100 ms of row work`, SP_TIMEOUT, async (t) => {
+  const sp01StartedAt = Date.now();
   // Success arm.
   const project = await h.createSfiProject('SP01 Success', 'FA');
   h.setToken('synthetic-token');
@@ -556,7 +561,26 @@ test(`SP-01 (${BACKEND}) a 10k first import: every stage, delta, release and dis
   const discardBefore = h.sfi().counters();
   const { lines: discardLines } = await h.captureFirstImportLogs(async () => {
     const scan = h.callIpc('figma:scan-project', second.id);
-    await reachOrFail(hold.reached, 'SP-01: the discard arm reaches its delta', second.id);
+    // A 10k import with a 10k project already stored takes minutes on SQLite.
+    // The wait ends at once if the scan ends first, and otherwise is bounded
+    // by this test's own budget, so a hang fails here by name.
+    const ended = scan.then(result => ({ ended: result }), error => ({ ended: String(error && error.message) }));
+    const waitMs = Math.max(GATE_BACKSTOP_MS, SP_TIMEOUT.timeout - (Date.now() - sp01StartedAt) - SP01_TAIL_MS);
+    let first;
+    try {
+      first = await reachOrFail(Promise.race([hold.reached.then(() => 'reached'), ended]),
+        'SP-01: the discard arm reaches its delta', second.id, waitMs);
+    } catch (error) {
+      // Failure only: where the run was when the wait failed (cannot change pass or fail).
+      try {
+        const run = h.sfi().runs.get(second.id);
+        t.diagnostic(`SP-01 discard ${BACKEND}: the wait failed with the run ` + (run
+          ? `in phase ${run.phase}, ${run.progressDone}/${run.progressTotal} started, ${Array.isArray(run.items) ? run.items.length : '?'} downloaded`
+          : 'not registered'));
+      } catch (_) { /* the diagnostic never replaces the failure */ }
+      throw error;
+    }
+    assert.ok(first === 'reached', `SP-01: the discard arm's scan ended before its delta: ${String(JSON.stringify(first)).slice(0, 300)}`);
     await h.callIpc('projects:pause', second.id);
     hold.release();
     return scan;
