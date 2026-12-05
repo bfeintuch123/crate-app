@@ -193,7 +193,8 @@ function loadMainStateRules() {
     "const FIGMA_CONNECTION_STATUS_REASON = 'figma-connection-invalid';",
     ...['FIGMA_SCAN_STATE_MIN_PACE_MS', 'FIGMA_SCAN_STATE_MAX_PACE_MS', 'FIGMA_SCAN_STATE_NO_VERSION_BACKOFF_MS',
       'FIGMA_FETCH_STATUS_VALUES', 'FIGMA_TOO_LARGE_FAILURE_REASONS', 'FIGMA_BUSY_FAILURE_REASONS',
-      'FIGMA_SCOPE_FAILURE_STATUS_REASONS', 'FIGMA_REFUSAL_COOLDOWN_MS', 'FIGMA_REFUSAL_REASONS'].map(constant),
+      'FIGMA_SCOPE_FAILURE_STATUS_REASONS', 'FIGMA_REFUSAL_COOLDOWN_MS', 'FIGMA_REFUSAL_REASONS',
+      'FIGMA_MANIFEST_MAX_ITEMS'].map(constant),
     source.slice(memoryAdapterStart, memoryAdapterEnd),
     ...[
       'getFigmaScanStateStore', 'getFigmaScopeKey', 'normalizeFigmaChangeTokenForState', 'figmaChangeTokensMatch',
@@ -201,10 +202,11 @@ function loadMainStateRules() {
       'formatFigmaNextReadDelay', 'figmaRetryScopeEntry', 'createFigmaReadDecider', 'recordFigmaScanStateAfterRead',
       'clearFigmaAssetsCompleteForFileKeys', 'figmaScopeRank', 'normalizeFigmaFetchStatus',
       'normalizeFigmaFetchFailureReason', 'getFigmaTrackedFileScanStatus', 'figmaDeferredScopeEntry',
-      'getFigmaFailureCategory',
+      'getFigmaFailureCategory', 'normalizeFigmaScanManifest',
     ].map(name => extractTopLevelFunction(source, name)),
     'globalThis.rules = { createFigmaReadDecider, recordFigmaScanStateAfterRead, clearFigmaAssetsCompleteForFileKeys, '
-      + 'getFigmaScanStateStore, figmaChangeTokensMatch, getFigmaTrackedFileScanStatus, getFigmaScopeKey, getFigmaFailureCategory };',
+      + 'getFigmaScanStateStore, figmaChangeTokensMatch, getFigmaTrackedFileScanStatus, getFigmaScopeKey, getFigmaFailureCategory, '
+      + 'readFigmaScanStateRow, normalizeFigmaScanManifest };',
   ].join('\n');
   const context = {
     store: undefined,
@@ -223,7 +225,7 @@ const TRACKED = [{ key: 'KEY1', primaryKey: 'KEY1', scopeMode: 'current-page', r
 const TOKEN = { source: 'meta', version: '42', touchedAt: '2026-12-01T10:00:00Z' };
 const T0 = Date.UTC(2026, 11, 1, 12, 0, 0);
 
-function completeRead(rules, { now = T0, durationMs = 2000, assetFetchStatus = 'success', ingestionComplete = true, token = TOKEN } = {}) {
+function completeRead(rules, { now = T0, durationMs = 2000, assetFetchStatus = 'success', ingestionComplete = true, token = TOKEN, manifests = undefined, fileFetchStatus = 'success' } = {}) {
   const decider = rules.createFigmaReadDecider({ projectId: 'P1', scanTrackedFiles: TRACKED, trigger: 'manual', now });
   assert.equal(decider.decide({ fileKey: 'KEY1', primaryKey: 'KEY1', changeToken: token }), null, 'manual always reads');
   return rules.recordFigmaScanStateAfterRead({
@@ -231,10 +233,11 @@ function completeRead(rules, { now = T0, durationMs = 2000, assetFetchStatus = '
     decisions: decider.decisions,
     ingestionComplete,
     now,
+    manifests,
     scopeEntries: [{
       fileKey: 'KEY1', primaryKey: 'KEY1', readDecision: 'read', readDurationMs: durationMs, changeToken: token,
       scopeMode: 'current-page', lockStatus: 'locked', lockedPageId: '1:1', lockedPageName: 'Page One',
-      fileFetchStatus: 'success', assetFetchStatus,
+      fileFetchStatus, assetFetchStatus,
     }],
   });
 }
@@ -786,4 +789,39 @@ test('a version that changes on every poll causes at most one read per pacing in
     }
   }
   assert.deepEqual(readAt, [60_000, 120_000, 180_000], 'one read per 60 s interval, never one per poll');
+});
+
+// ---------- PR-4: the persisted manifest ----------
+
+// Values from the vm context have that context's prototypes.
+const plain = value => JSON.parse(JSON.stringify(value));
+
+test('a completed read stores its manifest of ids only; anything unreadable stores none (PR-4)', () => {
+  const row = rules => plain(rules.readFigmaScanStateRow('P1', 'KEY1', rules.getFigmaScopeKey(TRACKED[0])));
+  {
+    const rules = loadMainStateRules();
+    completeRead(rules, { manifests: { KEY1: [['r', 'a1b2c3'], ['n', '12:34'], ['n', 'I1:2;3:4']], OTHER: [['r', 'zz']] } });
+    assert.deepEqual(row(rules).manifest, { items: [['r', 'a1b2c3'], ['n', '12:34'], ['n', 'I1:2;3:4']] }, 'its own file only');
+  }
+  {
+    const rules = loadMainStateRules();
+    completeRead(rules, { manifests: { OTHER: [['r', 'zz']] } });
+    assert.deepEqual(row(rules).manifest, { items: [] }, 'a read that found nothing');
+  }
+  for (const [name, options] of Object.entries({
+    'no manifests (a rate-limited read)': { manifests: null },
+    'a document read that did not finish': { manifests: { KEY1: [['r', 'a1']] }, fileFetchStatus: 'failed' },
+    'a URL instead of an id': { manifests: { KEY1: [['r', 'a1'], ['r', 'https://cdn.figma.example/x.png?sig=1']] } },
+    'a name instead of an id': { manifests: { KEY1: [['n', 'Hero Image']] } },
+    'an unknown kind': { manifests: { KEY1: [['x', 'a1']] } },
+    'an id that is too long': { manifests: { KEY1: [['r', 'a'.repeat(257)]] } },
+  })) {
+    const rules = loadMainStateRules();
+    completeRead(rules, options);
+    assert.equal(row(rules).manifest, null, name);
+  }
+  const rules = loadMainStateRules();
+  assert.equal(rules.normalizeFigmaScanManifest({ items: Array.from({ length: 1_500_001 }, () => ['r', 'a']) }), null, 'over the item cap');
+  assert.equal(rules.normalizeFigmaScanManifest({ items: 'r:a' }), null);
+  assert.equal(rules.normalizeFigmaScanManifest(null), null);
 });

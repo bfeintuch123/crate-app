@@ -41,7 +41,10 @@ contextBridge.exposeInMainWorld('crate', {
   getFiles: (id) => ipcRenderer.invoke('projects:get-files', id),
   getAssetWorkspace: (projectId) => ipcRenderer.invoke('projects:get-asset-workspace', projectId),
   getFileVisual: (projectId, visualIdentity, visualRevision) => ipcRenderer.invoke('projects:get-file-visual', projectId, visualIdentity, visualRevision),
-  setExistingAssetsDecision: (projectId, decision) => ipcRenderer.invoke('projects:set-existing-assets-decision', projectId, decision),
+  // PR #385 (D-11): the key of the batch the user saw, when the caller has one.
+  setExistingAssetsDecision: (projectId, decision, populationKey) => (populationKey === undefined
+    ? ipcRenderer.invoke('projects:set-existing-assets-decision', projectId, decision)
+    : ipcRenderer.invoke('projects:set-existing-assets-decision', projectId, decision, populationKey)),
   setWorkingSourceSelection: (projectId, visualIdentity, request) => ipcRenderer.invoke('projects:set-working-source-selection', projectId, visualIdentity, request),
   resolveWorkingSourceContinuation: (projectId, request) => ipcRenderer.invoke('projects:resolve-working-source-continuation', projectId, request),
   resolveWorkingFileChoice: (projectId, request) => ipcRenderer.invoke('projects:resolve-working-file-choice', projectId, request),
