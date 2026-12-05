@@ -423,7 +423,27 @@ function loadRendererHelpers(document = createDocumentStub(), windowOverrides = 
       };
     };
   }
+  // Correction 1 (F1): main presents the Existing Assets choice in the
+  // workspace (presentable and the batch key); the renderer opens the prompt
+  // only from that.  These fixtures model a settled population with no Figma
+  // import owed, so a workspace read for a decision-required project carries
+  // main's presentation unless the test supplies its own.
+  if (context.window.crate && typeof context.window.crate.getAssetWorkspace === 'function') {
+    const readWorkspace = context.window.crate.getAssetWorkspace;
+    context.window.crate.getAssetWorkspace = async (projectId, ...rest) => {
+      const workspace = await readWorkspace(projectId, ...rest);
+      if (!workspace || typeof workspace !== 'object' || 'existingAssetsDecision' in workspace) return workspace;
+      const projects = vm.runInContext('state.projects', context) || [];
+      const project = projects.find(item => item && item.id === projectId);
+      if (project?.assetBaseline?.status !== 'decision-required') return workspace;
+      return { ...workspace, existingAssetsDecision: { presentable: true, key: syntheticPopulationKey(projectId) } };
+    };
+  }
   return context;
+}
+
+function syntheticPopulationKey(projectId) {
+  return `synthetic-population:${projectId}`;
 }
 
 function cloneTestValue(value) {
@@ -1185,7 +1205,7 @@ test('Figma initial choice includes explicitly and explains the already-included
   assert.equal(elements['btn-include-all-existing'].textContent, 'All Existing Included');
   assert.equal(elements['btn-include-all-existing'].getAttribute('aria-label'), 'All existing assets are already included');
   await elements['btn-include-existing-assets'].listeners.click[0]();
-  assert.deepEqual(decisions, [[project.id, 'include']]);
+  assert.deepEqual(decisions, [[project.id, 'include', syntheticPopulationKey(project.id)]]);
   assert.equal(elements['modal-existing-assets'].classList.contains('hidden'), true);
 });
 
@@ -1222,7 +1242,7 @@ test('repaired Figma decision includes partial and fully skipped assets in its c
       assert.equal(elements['existing-assets-modal-count'].textContent,
         `${skippedCount} of these assets currently excluded. This choice applies to all existing assets in the project.`);
       await elements[`btn-${decision}-existing-assets`].listeners.click[0]();
-      assert.deepEqual(decisions, [[project.id, decision]]);
+      assert.deepEqual(decisions, [[project.id, decision, syntheticPopulationKey(project.id)]]);
       assert.equal(elements['modal-existing-assets'].classList.contains('hidden'), true);
       assert.deepEqual(Array.from(vm.runInContext('state.projects[0].excludedAssetKeys', renderer)), saved.excludedAssetKeys);
     }
@@ -1342,7 +1362,7 @@ test('renderer persists Skip Existing and hides excluded assets without removing
 
   await renderer.submitExistingAssetsDecision('skip');
 
-  assert.deepEqual(decisions, [[project.id, 'skip']]);
+  assert.deepEqual(decisions, [[project.id, 'skip', syntheticPopulationKey(project.id)]]);
   assert.equal(elements['modal-existing-assets'].classList.contains('hidden'), true);
   assert.equal(elements['app-sidebar'].inert, false);
   assert.equal(elements['app-main'].inert, false);
@@ -9994,4 +10014,237 @@ test('OC-03 one Package click on a never-imported Figma project asks again while
   assert.equal(prepareCalls[0][2] ?? prepareCalls[0][1], 'proof-oc03', 'with the ordinary scan\'s proof');
   assert.equal(elements['modal-package'].classList.contains('hidden'), false, 'Package Review is open');
   assert.equal(toasts.length, 0);
+});
+
+// --- Correction 1 (F1): the Existing Assets prompt follows main ---
+// Main's workspace says whether the choice can be shown (presentable) and
+// carries the batch key.  These fixtures supply that presentation directly.
+async function settleF1Turns(count = 30) {
+  for (let index = 0; index < count; index += 1) await new Promise(resolve => setImmediate(resolve));
+}
+
+async function waitForF1(predicate, count = 300) {
+  for (let index = 0; index < count && !predicate(); index += 1) await new Promise(resolve => setImmediate(resolve));
+  return predicate();
+}
+
+function f1DecisionFixture({ id = 'f1-project', linked = true, presentable = false, workspaceAvailable = true } = {}) {
+  const { document, elements } = createInteractiveRendererDom();
+  const project = {
+    id,
+    name: 'F1 Synthetic',
+    type: 'branding',
+    status: 'watching',
+    files: [
+      { name: 'Working.ai', path: '/synthetic/Working.ai', ext: '.ai', assetOrigin: 'added', projectRole: 'source' },
+      { name: 'Existing.png', path: '/synthetic/Existing.png', ext: '.png', assetOrigin: 'existing', projectRole: 'asset' },
+    ],
+    pendingFiles: [],
+    excludedAssetKeys: [],
+    // linked: the project links Figma and has not established its Figma
+    // baseline (its first import is owed or running).  Not linked: main holds
+    // the choice back for another reason (provisional rows), so only the
+    // renderer's gate keeps the prompt closed.
+    ...(linked ? { figmaTrackedFiles: [{ status: 'tracked' }] } : {}),
+    assetBaseline: { status: 'decision-required', decision: null, establishedAt: 1 },
+  };
+  const current = { project, presentable, workspaceAvailable, review: null, decisionResult: { success: true } };
+  const calls = { workspace: 0, preScan: 0, prepare: 0, decisions: [] };
+  let packageTrigger = null;
+  const noOp = () => {};
+  const renderer = loadRendererHelpers(document, { crate: {
+    getProjects: async () => [current.project],
+    getAssetWorkspace: async projectId => {
+      calls.workspace += 1;
+      if (!current.workspaceAvailable) return null;
+      return {
+        projectId,
+        files: current.project.files,
+        pendingFiles: [],
+        // Main gives no presentation for a choice it holds back (null here,
+        // so the shared fixture presentation does not apply).
+        existingAssetsDecision: current.presentable ? { presentable: true, key: `f1-key:${projectId}` } : null,
+      };
+    },
+    preScanSession: async () => { calls.preScan += 1; return null; },
+    preparePackageReview: async () => { calls.prepare += 1; return current.review; },
+    setExistingAssetsDecision: async (...args) => {
+      calls.decisions.push(args);
+      return typeof current.decisionResult === 'function' ? current.decisionResult() : current.decisionResult;
+    },
+    onFilesUpdated: noOp,
+    onProjectUpdated: noOp,
+    onPendingFilesUpdated: noOp,
+    onPackageTrigger: handler => { packageTrigger = handler; },
+    onFigmaAuthError: noOp,
+    onFigmaScanStarted: noOp,
+    onFigmaScanComplete: noOp,
+    onFigmaScanError: noOp,
+  } }, {
+    setTimeout: (callback, delay, ...args) => setTimeout(callback, delay === 12000 ? 20 : delay, ...args),
+    clearTimeout,
+  });
+  renderer.testProject = project;
+  vm.runInContext(`
+    state.projects = [testProject];
+    state.selectedProjectId = testProject.id;
+    state.settings = { namingTemplate: '{Project}_{Date}' };
+  `, renderer);
+  document.querySelector('#tab-current-project').classList.add('active');
+  const promptOpen = () => !elements['modal-existing-assets'].classList.contains('hidden');
+  const packageOpen = () => !elements['modal-package'].classList.contains('hidden');
+  return {
+    document, elements, renderer, project, current, calls, promptOpen, packageOpen,
+    trigger: data => packageTrigger(data),
+    // The project the renderer holds now (refreshes replace the object).
+    held: () => vm.runInContext('state.projects', renderer).find(item => item.id === id),
+  };
+}
+
+test('EA-R1 a decision main does not present (Figma never imported, or held back) opens no prompt from any entry point; Package continues', async () => {
+  for (const linked of [true, false]) {
+    const label = linked ? 'linked, never imported' : 'held back by main';
+    // 1. A file render.
+    {
+      const f = f1DecisionFixture({ id: `ea-r1-render-${linked}`, linked });
+      await f.renderer.renderFiles();
+      await settleF1Turns();
+      assert.ok(f.calls.workspace >= 1, `${label}: the render read main's workspace`);
+      assert.equal(f.promptOpen(), false, `${label}: no prompt from a file render`);
+      assert.equal(vm.runInContext('existingAssetsDecisionPaintedKey', f.renderer), null);
+      // A direct ask is refused by the same gate.
+      assert.equal(await f.renderer.showExistingAssetsDecisionModal(f.held()), false);
+      assert.equal(f.promptOpen(), false);
+    }
+    // 2. A Package click: no prompt, Package continues to the review.
+    {
+      const f = f1DecisionFixture({ id: `ea-r1-click-${linked}`, linked });
+      f.renderer.setupEventListeners();
+      f.elements['btn-package'].click();
+      assert.equal(await waitForF1(() => f.calls.prepare > 0), true, `${label}: the Package click continued to Package Review`);
+      await settleF1Turns();
+      assert.equal(f.promptOpen(), false, `${label}: no prompt from a Package click`);
+      assert.equal(f.calls.preScan >= 1, true);
+    }
+    // 3. A package notification: no prompt, Package continues.
+    {
+      const f = f1DecisionFixture({ id: `ea-r1-notice-${linked}`, linked });
+      f.renderer.setupMainProcessListeners();
+      await f.trigger({ projectId: f.project.id });
+      await waitForF1(() => f.calls.prepare > 0);
+      await settleF1Turns();
+      assert.equal(f.promptOpen(), false, `${label}: no prompt from a package notification`);
+      assert.equal(f.calls.prepare, 1, `${label}: the notification continued to Package Review`);
+    }
+    // 4. The prepare branch: Package Review answers that the decision is
+    //    required (it was presentable when main built it), but main no longer
+    //    presents it.  The prompt is not shown; the ordinary failure is.
+    {
+      const f = f1DecisionFixture({ id: `ea-r1-prepare-${linked}`, linked });
+      f.current.review = { error: 'asset_baseline_decision_required' };
+      assert.equal(await f.renderer.showPackageModal(), false);
+      await settleF1Turns();
+      assert.equal(f.calls.prepare, 1);
+      assert.equal(f.promptOpen(), false, `${label}: no prompt from the prepare branch`);
+      assert.equal(f.packageOpen(), true, `${label}: the ordinary failure is shown, not a hidden dialog`);
+    }
+  }
+  // Neon: a display-only fallback workspace (main's workspace unavailable)
+  // never opens the prompt, even for a choice main would present.
+  {
+    const f = f1DecisionFixture({ id: 'ea-r1-display-only', linked: false, presentable: true, workspaceAvailable: false });
+    await f.renderer.renderFiles();
+    await settleF1Turns();
+    assert.equal(f.promptOpen(), false, 'no prompt from a display-only workspace');
+    assert.equal(await f.renderer.showExistingAssetsDecisionModal(f.held()), false);
+    // A presentation without a key is not enough either.
+    const keyless = f1DecisionFixture({ id: 'ea-r1-keyless', linked: false, presentable: true });
+    keyless.renderer.window.crate.getAssetWorkspace = async projectId => ({
+      projectId, files: keyless.current.project.files, pendingFiles: [],
+      existingAssetsDecision: { presentable: true, key: '' },
+    });
+    await keyless.renderer.renderFiles();
+    await settleF1Turns();
+    assert.equal(keyless.promptOpen(), false, 'no prompt without the batch key');
+  }
+});
+
+test('EA-R2 while the first import runs there is no prompt; it opens after the release\'s project update', async () => {
+  const f = f1DecisionFixture({ id: 'ea-r2-project', linked: true, presentable: false });
+  await f.renderer.renderFiles();
+  await settleF1Turns();
+  assert.equal(f.promptOpen(), false, 'no prompt while the import runs');
+  // The release lands: the Figma baseline is established and main presents
+  // the choice.  The renderer hears project:updated and refreshes.
+  f.current.project = { ...f.project, figmaAssetBaselineEstablishedAt: 2 };
+  f.current.presentable = true;
+  await f.renderer.refreshProjectState(f.project.id);
+  assert.equal(await waitForF1(() => f.promptOpen()), true, 'the prompt opens after the release');
+  assert.equal(vm.runInContext('existingAssetsModalProjectId', f.renderer), f.project.id);
+  assert.equal(vm.runInContext('existingAssetsDecisionPaintedKey', f.renderer), `f1-key:${f.project.id}`);
+});
+
+test('EA-R3 an open prompt closes when main stops presenting it (unless a choice is in flight) and on a deferred answer', async () => {
+  // 1. A Figma link added while the prompt is open: it closes.
+  {
+    const f = f1DecisionFixture({ id: 'ea-r3-link', linked: false, presentable: true });
+    await f.renderer.renderFiles();
+    assert.equal(await waitForF1(() => f.promptOpen()), true, 'the prompt is open');
+    f.current.project = { ...f.held(), figmaTrackedFiles: [{ status: 'tracked' }] };
+    f.current.presentable = false;
+    await f.renderer.refreshProjectState(f.project.id);
+    assert.equal(await waitForF1(() => !f.promptOpen()), true, 'the prompt closes once main stops presenting it');
+    assert.equal(vm.runInContext('existingAssetsModalProjectId', f.renderer), null);
+    assert.equal(vm.runInContext('existingAssetsDecisionPaintedKey', f.renderer), null);
+    assert.equal(vm.runInContext('activeModalLease', f.renderer), null);
+  }
+  // 2. A choice in flight keeps the prompt open through the same change;
+  //    main's deferred answer then closes it.
+  {
+    const f = f1DecisionFixture({ id: 'ea-r3-in-flight', linked: false, presentable: true });
+    await f.renderer.renderFiles();
+    assert.equal(await waitForF1(() => f.promptOpen()), true);
+    const answer = createDeferred();
+    f.current.decisionResult = () => answer.promise;
+    const pending = f.renderer.submitExistingAssetsDecision('include');
+    await settleF1Turns(5);
+    assert.equal(f.calls.decisions.length, 1);
+    assert.deepEqual(f.calls.decisions[0], [f.project.id, 'include', `f1-key:${f.project.id}`]);
+    f.current.project = { ...f.held(), figmaTrackedFiles: [{ status: 'tracked' }] };
+    f.current.presentable = false;
+    await f.renderer.syncExistingAssetsDecisionModal(f.held());
+    assert.equal(f.promptOpen(), true, 'a choice in flight keeps the prompt open');
+    answer.resolve({ success: false, error: 'asset_baseline_decision_deferred' });
+    assert.equal(await pending, false);
+    assert.equal(f.promptOpen(), false, 'a deferred answer closes the prompt');
+    assert.equal(vm.runInContext('existingAssetsModalProjectId', f.renderer), null);
+    assert.equal(vm.runInContext('existingAssetsDecisionRequest', f.renderer), null);
+    assert.equal(vm.runInContext('activeModalLease', f.renderer), null);
+  }
+  // 3. A prompt opened by a Package click: a deferred answer closes it and
+  //    leaves no continuation into Package behind (Neon).
+  {
+    const f = f1DecisionFixture({ id: 'ea-r3-package', linked: false, presentable: true });
+    f.current.review = { error: 'asset_baseline_decision_required' };
+    assert.equal(await f.renderer.showPackageModal(), false);
+    assert.equal(await waitForF1(() => f.promptOpen()), true, 'the prepare branch opened the prompt');
+    assert.notEqual(vm.runInContext('existingAssetsDecisionContinuesPackage', f.renderer), null);
+    f.current.decisionResult = { success: false, error: 'asset_baseline_decision_deferred' };
+    assert.equal(await f.renderer.submitExistingAssetsDecision('skip'), false);
+    assert.equal(f.promptOpen(), false);
+    assert.equal(vm.runInContext('existingAssetsDecisionContinuesPackage', f.renderer), null);
+    assert.equal(vm.runInContext('existingAssetsDecisionPaintedKey', f.renderer), null);
+    assert.equal(f.calls.prepare, 1, 'no Package Review follows a deferred answer');
+  }
+  // 4. Hiding the prompt any other way clears the painted key and the
+  //    continuation too.
+  {
+    const f = f1DecisionFixture({ id: 'ea-r3-hide', linked: false, presentable: true });
+    f.current.review = { error: 'asset_baseline_decision_required' };
+    await f.renderer.showPackageModal();
+    assert.equal(await waitForF1(() => f.promptOpen()), true);
+    f.renderer.hideExistingAssetsDecisionModal();
+    assert.equal(vm.runInContext('existingAssetsDecisionContinuesPackage', f.renderer), null);
+    assert.equal(vm.runInContext('existingAssetsDecisionPaintedKey', f.renderer), null);
+  }
 });

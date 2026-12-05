@@ -27039,6 +27039,8 @@ function notifyExistingAssetsDecision(projectId) {
       const current = getProjects().find(item => item.id === projectId);
       return existingAssetsNotifications.get(projectId) === entry && operation?.current() &&
         existingAssetsNotificationsEnabled() && current?.assetBaseline?.status === 'decision-required' &&
+        // Correction 1 (F1, Neon): a click opens only a choice main presents.
+        isExistingAssetsDecisionPresentable(current) &&
         current.assetBaseline.establishedAt === establishedAt && getExistingAssetReviewFiles(current).length > 0;
     } };
     const icon = getNotificationIconPath();

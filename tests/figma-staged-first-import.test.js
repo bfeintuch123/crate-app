@@ -2276,6 +2276,79 @@ test(`OC-13 (${BACKEND}) a Figma link saved while a review is built: issuance re
   assert.equal(review.error, TRANSFER_ERROR);
 });
 
+// ---------- Correction 1 (F1): main decides when the choice is presented ----------
+// A linked, never-imported project with a local Existing Assets decision
+// owed: main does not present the choice (D-4), so neither Package Review
+// nor a notice click opens it.
+function oweLocalDecision(projectId, name) {
+  const filePath = require('path').join(h.TEST_HOME, 'Desktop', 'ea-local', `${projectId}-${name}`);
+  fs.mkdirSync(require('path').dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, `local bytes ${name}`);
+  h.sfi().mutate(projectId, (current) => {
+    current.files.push({ id: `${name}-row`, path: filePath, name, ext: '.png', addedAt: Date.now(), source: 'manual', assetOrigin: 'existing' });
+    current.assetBaseline = { schemaVersion: 1, status: 'decision-required', decision: null, establishedAt: Date.now() };
+    return current;
+  });
+  return filePath;
+}
+
+test(`EA-08 (${BACKEND}) prepare on a decision main does not present answers with the Figma reason, not the Existing Assets choice`, async () => {
+  for (const paused of [false, true]) {
+    const project = await h.createSfiProject(`EA08 ${paused ? 'Paused' : 'Watching'}`, 'FA');
+    // No token: the link's first import cannot run, so it stays owed.
+    oweLocalDecision(project.id, `ea08-${paused ? 'paused' : 'watching'}.png`);
+    if (paused) await h.callIpcRaw('projects:pause', project.id);
+    const held = await h.projectById(project.id);
+    assert.equal(held.assetBaseline.status, 'decision-required');
+    assert.equal(held.status, paused ? 'paused' : 'watching');
+    assert.equal(h.sfi().runs.has(project.id), false, 'no run');
+    const workspace = await h.callIpcRaw('projects:get-asset-workspace', project.id);
+    // Main gives no presentation for a choice it holds back.
+    assert.notEqual(workspace && workspace.existingAssetsDecision && workspace.existingAssetsDecision.presentable, true,
+      'main does not present the choice');
+    const review = await h.callIpcRaw('projects:prepare-package-review', project.id);
+    assert.equal(review.token, undefined, 'no review');
+    assert.notEqual(review.error, 'asset_baseline_decision_required', 'not the Existing Assets choice');
+    assert.equal(review.error, TRANSFER_ERROR, 'the existing Figma retry message');
+    // Once the link goes, main presents the choice and prepare asks for it.
+    assert.equal((await h.callIpc('projects:set-figma-link', project.id, { action: 'remove' })).success, true);
+    assert.equal((await h.callIpcRaw('projects:get-asset-workspace', project.id)).existingAssetsDecision.presentable, true);
+    assert.equal((await h.callIpcRaw('projects:prepare-package-review', project.id)).error, 'asset_baseline_decision_required');
+  }
+});
+
+test(`EA-09 (${BACKEND}) a notice click opens only a choice main still presents (Neon)`, async () => {
+  h.setNotifications({ supported: true, windowVisible: false });
+  h.setLinkValidation(async (fileKey, scopeEntry) => validLinkScope(scopeEntry));
+  const reviews = () => h.rendererMessages.filter(message => message.channel === 'existing-assets:review');
+  // Control: the notice of a presented choice reaches the renderer on click.
+  const shown = await h.createSfiProject('EA09 Presented', 'FA');
+  oweLocalDecision(shown.id, 'ea09-shown.png');
+  assert.equal((await h.callIpc('projects:set-figma-link', shown.id, { action: 'remove' })).success, true);
+  const shownNotice = h.nativeNotifications.at(-1);
+  assert.ok(shownNotice, 'the waiting decision is announced when the link goes');
+  const before = reviews().length;
+  shownNotice.emit('click');
+  h.rendererStartupComplete();
+  assert.equal(reviews().length, before + 1, 'control: the click reaches the renderer');
+  // A link added after the notice: main no longer presents the choice, so
+  // the same click delivers nothing.
+  const held = await h.createSfiProject('EA09 Held', 'FA');
+  oweLocalDecision(held.id, 'ea09-held.png');
+  assert.equal((await h.callIpc('projects:set-figma-link', held.id, { action: 'remove' })).success, true);
+  const heldNotice = h.nativeNotifications.at(-1);
+  assert.notEqual(heldNotice, shownNotice, 'a notice for the second project');
+  assert.equal((await relinkToFB(held.id)).success, true);
+  await h.waitFor(() => !h.sfi().runs.has(held.id), 'no run');
+  const workspace = await h.callIpcRaw('projects:get-asset-workspace', held.id);
+  assert.notEqual(workspace && workspace.existingAssetsDecision && workspace.existingAssetsDecision.presentable, true,
+    'main holds the choice back');
+  const beforeHeld = reviews().length;
+  heldNotice.emit('click');
+  h.rendererStartupComplete();
+  assert.equal(reviews().length, beforeHeld, 'the click opens nothing');
+});
+
 const pathModule = require('path');
 
 test(`TR-01 (${BACKEND}) creating a project with a Figma link starts its first import (a link save) with no Scan Now`, async () => {

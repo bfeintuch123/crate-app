@@ -813,6 +813,13 @@ module.exports = {
   },
   setScanDelayMs(value) { figmaScanDelayMs = value; },
   setFetchHandler(value) { fetchHandler = value; },
+  // The renderer reports its startup data loaded (delivers a clicked
+  // Existing Assets notice), as figma-link-per-project does.
+  rendererStartupComplete() {
+    const handler = ipcEventHandlers.get('startup:renderer-startup-data-complete');
+    if (handler) handler({ sender: existingRendererWindow.webContents, senderFrame: trustedRendererMainFrame });
+    return !!handler;
+  },
   setNotifications({ supported = true, windowVisible = false } = {}) {
     nativeNotificationsSupported = supported;
     mainWindowVisible = windowVisible;
