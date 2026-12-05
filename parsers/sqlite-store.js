@@ -186,7 +186,7 @@ class CrateSqliteStore {
     }
 
     this.stmts = {
-      selectAllProjects: this.db.prepare('SELECT id, position, data_json FROM projects ORDER BY position ASC, rowid ASC'),
+      selectAllProjects: this.db.prepare('SELECT id, position, status, data_json FROM projects ORDER BY position ASC, rowid ASC'),
       selectProjectById: this.db.prepare('SELECT id, position, data_json FROM projects WHERE id = ?'),
       upsertProject: this.db.prepare(
         'INSERT INTO projects (id, position, status, updated_at, data_json) VALUES (?, ?, ?, ?, ?) '
@@ -243,6 +243,10 @@ class CrateSqliteStore {
     // Every public getter returns a fresh clone so caller mutations before commit
     // can never corrupt persisted state (matching electron-store's isolation contract).
     this.projectJsonById = new Map();
+    // Each project's `status` column, kept in step with projectJsonById on
+    // load, save, replace, delete and rollback reload. Liveness checks that
+    // need only existence and status read it without parsing project JSON.
+    this.projectStatusById = new Map();
     this.projectOrder = [];
     this.kvCache = new Map();
     this.statCacheWrites = 0;
@@ -253,10 +257,12 @@ class CrateSqliteStore {
 
   _hydrateMemoryCache() {
     this.projectJsonById.clear();
+    this.projectStatusById.clear();
     this.projectOrder = [];
     for (const row of this.stmts.selectAllProjects.all()) {
       this.projectOrder.push(row.id);
       this.projectJsonById.set(row.id, row.data_json);
+      this.projectStatusById.set(row.id, typeof row.status === 'string' ? row.status : null);
     }
     this.kvCache.clear();
   }
@@ -420,14 +426,16 @@ class CrateSqliteStore {
       const prevJson = this.projectJsonById.get(project.id);
       const prevPos = this.projectOrder.indexOf(project.id);
       if (prevJson !== json || prevPos !== position) {
+        const status = typeof project.status === 'string' ? project.status : null;
         this.stmts.upsertProject.run(
           project.id,
           position,
-          typeof project.status === 'string' ? project.status : null,
+          status,
           now,
           json
         );
         this.projectJsonById.set(project.id, json);
+        this.projectStatusById.set(project.id, status);
       }
     }
 
@@ -435,6 +443,7 @@ class CrateSqliteStore {
       if (!seenIds.has(existingId)) {
         this.stmts.deleteProjectById.run(existingId);
         this.projectJsonById.delete(existingId);
+        this.projectStatusById.delete(existingId);
       }
     }
     this.projectOrder = nextOrder;
@@ -448,6 +457,15 @@ class CrateSqliteStore {
     return JSON.parse(json);
   }
 
+  // The stored `status` column of one project, without parsing its JSON:
+  // undefined when no such project is stored, otherwise its status string, or
+  // null when the stored record has no string status.
+  getProjectStatusById(projectId) {
+    if (this.closed) throw new Error('SQLite store is closed.');
+    if (typeof projectId !== 'string' || !projectId) return undefined;
+    return this.projectStatusById.get(projectId);
+  }
+
   upsertProject(project) {
     if (this.closed) throw new Error('SQLite store is closed.');
     if (!project || typeof project !== 'object' || typeof project.id !== 'string' || !project.id) {
@@ -459,16 +477,18 @@ class CrateSqliteStore {
       return false;
     }
     const position = existingIndex >= 0 ? existingIndex : this.projectOrder.length;
+    const status = typeof project.status === 'string' ? project.status : null;
     this.transaction(() => {
       this.stmts.upsertProject.run(
         project.id,
         position,
-        typeof project.status === 'string' ? project.status : null,
+        status,
         Date.now(),
         json
       );
       if (existingIndex < 0) this.projectOrder.push(project.id);
       this.projectJsonById.set(project.id, json);
+      this.projectStatusById.set(project.id, status);
     });
     return true;
   }
@@ -535,6 +555,7 @@ class CrateSqliteStore {
       if (key === 'projects') {
         this.stmts.deleteAllProjects.run();
         this.projectJsonById.clear();
+        this.projectStatusById.clear();
         this.projectOrder = [];
         return;
       }
