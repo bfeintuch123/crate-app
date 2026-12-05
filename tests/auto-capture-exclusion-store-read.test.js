@@ -62,6 +62,8 @@ function load(state) {
   vm.runInContext([
     extractConstant('PROVENANCE_MANIFEST_FILENAME'),
     extractConstant('AUTO_CAPTURE_PACKAGE_OUTPUT_FOLDER_NAMES'),
+    // PR-4's exact-prefix check marks the lists getKnownPackageOutputPaths makes.
+    'const resolvedPackageOutputPathLists = new WeakSet();',
     ...['getAutoCapturePathSegments', 'isLikelyDatedPackageFolderName', 'isPathInsideOrEqual', 'getKnownPackageOutputPaths',
       'isAutoCaptureExcludedPath', 'pruneExcludedAutoCapturedFiles'].map(extractTopLevelFunction),
     BASE_PRUNE,
