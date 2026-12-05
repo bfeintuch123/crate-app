@@ -16274,6 +16274,11 @@ async function downloadFigmaAssetResult(
     // v2.4.2: Use actual format from Figma API if available, fall back to png
     const ext = sanitizeFigmaAssetFormat(format);
     const safeName = createFigmaAssetCacheFileName(fileName, identityKey);
+    // Correction 1 (F3, option a): claimed before any disk touch, so a
+    // pending unlink cleanup never removes this download's file.
+    if (typeof claimFigmaUnlinkCleanupPath === 'function') {
+      claimFigmaUnlinkCleanupPath(projectId, path.join(figmaProjectCacheDirPath(projectId), `${safeName}.${ext}`));
+    }
     const cachedPath = () => {
       const projectDir = ensureFigmaProjectAssetsDir(projectId);
       return { projectDir, localPath: path.join(projectDir, `${safeName}.${ext}`) };
@@ -18110,6 +18115,12 @@ const figmaFirstImportCounters = {
   rebaseRounds: 0,
   releases: 0,
   discards: 0,
+  // Correction 1 (F3): the unlink cleanup job's chunks and their work.
+  discardCleanupChunks: 0,
+  discardCleanupItems: 0,
+  discardCleanupRemoved: 0,
+  discardCleanupRealpath: 0,
+  discardCleanupReads: 0,
 };
 
 function noteFigmaFirstImportPhase(run, phase) {
@@ -18510,6 +18521,7 @@ function endFigmaFirstImportRun(run, outcome) {
   if (run.readOwner) closeFigmaReadOwner(run.readOwner);
   const ownersMs = Date.now() - ownersStartedAt;
   if (unlinkedBeforeRelease) {
+    // Correction 1 (F3): handed to the project's cleanup job; no path work here.
     try { handleFigmaStageUnlinkDuringStaging(run, downloadedPaths); } catch (_) {}
   }
   if (released) {
@@ -19016,23 +19028,237 @@ async function stageFigmaFirstImport(run) {
 // already in the project, and the route-A notice for legacy unfinished rows,
 // stay as they are.  Called by endFigmaFirstImportRun with the run's paths.
 function handleFigmaStageUnlinkDuringStaging(run, downloadedPaths = []) {
-  const projectId = run.projectId;
-  let cacheDir = null;
-  try { cacheDir = fs.realpathSync.native(figmaProjectCacheDirPath(projectId)); } catch (_) { return 0; }
-  let removed = 0;
-  for (const localPath of new Set(downloadedPaths)) {
-    if (typeof localPath !== 'string' || !localPath) continue;
-    try {
-      if (fs.realpathSync.native(path.dirname(localPath)) !== cacheDir) continue;
-      const stat = fs.lstatSync(localPath);
-      if (!stat.isFile() || stat.isSymbolicLink()) continue;
-      if (isFigmaCachePathReferenced(projectId, localPath)) continue;
-      fs.unlinkSync(localPath);
-      removed += 1;
-    } catch (_) {}
+  return scheduleFigmaUnlinkCleanup(run.projectId, downloadedPaths);
+}
+
+// Correction 1 (F3): the D-8 cleanup runs as a per-project job, in chunks
+// bounded like the stage (FIGMA_STAGE_CHUNK_MAX_ROWS, the 50 ms budget, then
+// a yield).  An index pass resolves each current row's path once (one project
+// read, walked in chunks).  Each unlink chunk reads the project once, indexes
+// the rows it has not seen, and only then, in that same synchronous turn,
+// tests and unlinks its paths: a path is removed only when that fresh read
+// shows no row referencing it (by resolved or by normalized path).  Path
+// normalization runs inside withRealpathTurnMemo; no file is changed there.
+// Relink safety (option a): while a job is pending, every download into the
+// project's cache claims its target path synchronously before touching disk,
+// and the job skips claimed paths.  The job stops on project delete,
+// delete-all and account change.
+const figmaUnlinkCleanupJobs = new Map(); // projectId -> job
+
+function scheduleFigmaUnlinkCleanup(projectId, downloadedPaths = []) {
+  const paths = [...new Set((downloadedPaths || []).filter(item => typeof item === 'string' && item))];
+  if (paths.length === 0) return null;
+  let job = figmaUnlinkCleanupJobs.get(projectId);
+  if (job) {
+    // A later discarded run's paths join the pending job.  Claims on them
+    // were that run's own (it started after the job did), so they are void.
+    for (const item of paths) {
+      job.claims.delete(path.resolve(item));
+      if (!job.queued.has(item)) {
+        job.queued.add(item);
+        job.pending.push(item);
+      }
+    }
+    return job;
   }
-  console.log(`[crate][figma] import unlink cleanup (first-import): removed=${removed} kept=${new Set(downloadedPaths).size - removed}`);
-  return removed;
+  job = {
+    projectId,
+    pending: paths.slice(),
+    queued: new Set(paths),
+    claims: new Set(),
+    cancelled: false,
+    removed: 0,
+    kept: 0,
+    done: createFigmaDeferred(),
+  };
+  figmaUnlinkCleanupJobs.set(projectId, job);
+  setImmediate(() => { void runFigmaUnlinkCleanupJob(job); });
+  return job;
+}
+
+// A download into a project's cache, before it touches disk (option a).
+function claimFigmaUnlinkCleanupPath(projectId, localPath) {
+  const job = figmaUnlinkCleanupJobs.get(projectId);
+  if (job && !job.cancelled && typeof localPath === 'string' && localPath) job.claims.add(path.resolve(localPath));
+}
+
+function cancelFigmaUnlinkCleanupJob(projectId = null) {
+  const jobs = projectId === null ? [...figmaUnlinkCleanupJobs.values()] : [figmaUnlinkCleanupJobs.get(projectId)].filter(Boolean);
+  for (const job of jobs) {
+    job.cancelled = true;
+    if (figmaUnlinkCleanupJobs.get(job.projectId) === job) figmaUnlinkCleanupJobs.delete(job.projectId);
+    job.done.resolve({ cancelled: true, removed: job.removed, kept: job.kept });
+  }
+}
+
+function isFigmaUnlinkCleanupJobLive(job) {
+  return !job.cancelled && figmaUnlinkCleanupJobs.get(job.projectId) === job;
+}
+
+function noteFigmaUnlinkCleanupChunk(step, { items, removed, kept, rowsMs, ms, realpath, reads }) {
+  figmaFirstImportCounters.discardCleanupChunks += 1;
+  figmaFirstImportCounters.discardCleanupItems += items;
+  figmaFirstImportCounters.discardCleanupRemoved += removed;
+  figmaFirstImportCounters.discardCleanupRealpath += realpath;
+  figmaFirstImportCounters.discardCleanupReads += reads;
+  console.log(
+    `[crate][figma] import discard-cleanup (first-import): step=${step} items=${items} removed=${removed} kept=${kept} ` +
+    `rowsMs=${rowsMs} ms=${ms} realpath=${realpath} reads=${reads}`
+  );
+}
+
+// Adds the rows not yet seen to the index, within the chunk's bounds.
+// Returns the number indexed; the caller compares it with rows.length.
+function indexFigmaUnlinkCleanupRows(index, rows, startedAt, maxRows) {
+  let indexed = 0;
+  withRealpathTurnMemo(() => {
+    for (const row of rows) {
+      if (indexed >= maxRows || (indexed > 0 && Date.now() - startedAt >= FIGMA_COMMIT_CHUNK_BUDGET_MS)) break;
+      index.seen.add(row.path);
+      index.resolved.add(path.resolve(row.path));
+      const normalized = normalizeTrackedFilePath(row.path);
+      if (normalized) index.normalized.add(normalized);
+      indexed += 1;
+    }
+  });
+  return indexed;
+}
+
+function readFigmaUnlinkCleanupRows(projectId) {
+  const project = getProjectByIdFast(projectId);
+  if (!project) return null;
+  return [...(project.files || []), ...(project.pendingFiles || [])]
+    .filter(row => row && typeof row.path === 'string' && row.path);
+}
+
+async function runFigmaUnlinkCleanupJob(job) {
+  const { projectId } = job;
+  const counter = { count: 0 };
+  // Counts this job's realpath calls (normalization and the cache directory).
+  const countedChunk = (fn) => {
+    const outer = normalizeTrackedFilePath.realpathCounter;
+    normalizeTrackedFilePath.realpathCounter = counter;
+    try {
+      return fn();
+    } finally {
+      normalizeTrackedFilePath.realpathCounter = outer;
+    }
+  };
+  const index = { seen: new Set(), resolved: new Set(), normalized: new Set() };
+  try {
+    // Index pass: one read, walked in bounded chunks.
+    let indexRows = null;
+    let indexAt = 0;
+    while (isFigmaUnlinkCleanupJobLive(job)) {
+      const startedAt = Date.now();
+      counter.count = 0;
+      let reads = 0;
+      let items = 0;
+      let readMs = 0;
+      const stop = countedChunk(() => {
+        if (indexRows === null) {
+          indexRows = readFigmaUnlinkCleanupRows(projectId);
+          reads = 1;
+          readMs = Date.now() - startedAt;
+          if (indexRows === null) return true;
+        }
+        const rowsStartedAt = Date.now();
+        items = indexFigmaUnlinkCleanupRows(index, indexRows.slice(indexAt, indexAt + FIGMA_STAGE_CHUNK_MAX_ROWS), rowsStartedAt, FIGMA_STAGE_CHUNK_MAX_ROWS);
+        indexAt += items;
+        return false;
+      });
+      if (stop) return;
+      const ms = Date.now() - startedAt;
+      noteFigmaUnlinkCleanupChunk('index', { items, removed: 0, kept: 0, rowsMs: ms - readMs, ms, realpath: counter.count, reads });
+      const finished = indexAt >= indexRows.length;
+      await yieldFigmaFirstImportTurn(ms);
+      if (finished) break;
+    }
+    indexRows = null;
+    // Unlink chunks: one fresh read each; new rows indexed before any test.
+    while (isFigmaUnlinkCleanupJobLive(job) && job.pending.length > 0) {
+      const startedAt = Date.now();
+      counter.count = 0;
+      let step = 'unlink';
+      let items = 0;
+      let removed = 0;
+      let kept = 0;
+      let readMs = 0;
+      const stop = countedChunk(() => {
+        const rows = readFigmaUnlinkCleanupRows(projectId);
+        readMs = Date.now() - startedAt;
+        if (rows === null) return true;
+        const rowsStartedAt = Date.now();
+        const unseen = rows.filter(row => !index.seen.has(row.path));
+        if (unseen.length > 0) {
+          const indexed = indexFigmaUnlinkCleanupRows(index, unseen, rowsStartedAt, FIGMA_STAGE_CHUNK_MAX_ROWS);
+          items += indexed;
+          if (indexed < unseen.length) {
+            // Not every current row is indexed yet: nothing is tested in
+            // this turn; the next chunk reads again.
+            step = 'index';
+            return false;
+          }
+        }
+        let cacheDir = null;
+        try {
+          if (normalizeTrackedFilePath.realpathCounter) normalizeTrackedFilePath.realpathCounter.count += 1;
+          cacheDir = fs.realpathSync.native(figmaProjectCacheDirPath(projectId));
+        } catch (_) {
+          return true;
+        }
+        const directories = new Map();
+        // Outside the realpath memo: files are removed here (I5).
+        while (job.pending.length > 0 && items < FIGMA_STAGE_CHUNK_MAX_ROWS) {
+          if (items > 0 && Date.now() - rowsStartedAt >= FIGMA_COMMIT_CHUNK_BUDGET_MS) break;
+          const localPath = job.pending.shift();
+          job.queued.delete(localPath);
+          items += 1;
+          try {
+            const resolved = path.resolve(localPath);
+            const directory = path.dirname(resolved);
+            if (!directories.has(directory)) {
+              if (normalizeTrackedFilePath.realpathCounter) normalizeTrackedFilePath.realpathCounter.count += 1;
+              let realDirectory = null;
+              try { realDirectory = fs.realpathSync.native(directory); } catch (_) { realDirectory = null; }
+              directories.set(directory, realDirectory);
+            }
+            if (directories.get(directory) !== cacheDir) { kept += 1; continue; }
+            const stat = fs.lstatSync(resolved);
+            if (!stat.isFile() || stat.isSymbolicLink()) { kept += 1; continue; }
+            // A regular file directly in the real cache directory: its real
+            // path is that directory plus its name (no realpath call needed).
+            const normalized = path.join(cacheDir, path.basename(resolved)).replace(/\/+$/, '').toLowerCase();
+            if (job.claims.has(resolved) || index.resolved.has(resolved) || index.normalized.has(normalized)) {
+              kept += 1;
+              continue;
+            }
+            fs.unlinkSync(resolved);
+            removed += 1;
+          } catch (_) {
+            kept += 1;
+          }
+        }
+        return false;
+      });
+      if (stop) return;
+      job.removed += removed;
+      job.kept += kept;
+      const ms = Date.now() - startedAt;
+      noteFigmaUnlinkCleanupChunk(step, { items, removed, kept, rowsMs: ms - readMs, ms, realpath: counter.count, reads: 1 });
+      await yieldFigmaFirstImportTurn(ms);
+    }
+  } catch (error) {
+    console.warn('[crate][figma] first-import cleanup stopped:', sanitizeFigmaRendererIssue(error));
+  } finally {
+    if (figmaUnlinkCleanupJobs.get(projectId) === job) {
+      figmaUnlinkCleanupJobs.delete(projectId);
+      if (!job.cancelled) {
+        console.log(`[crate][figma] import unlink cleanup (first-import): removed=${job.removed} kept=${job.kept}`);
+      }
+    }
+    job.done.resolve({ cancelled: job.cancelled, removed: job.removed, kept: job.kept });
+  }
 }
 
 function yieldFigmaFirstImportTurn(lastWorkMs = 0) {
@@ -19970,7 +20196,7 @@ function dropFigmaFirstImportProjectState(projectId) {
   figmaContainerRevisions.delete(projectId);
   figmaContainerTracking.delete(projectId);
   figmaFirstImportEpochs.delete(projectId);
-  if (typeof cancelFigmaUnlinkCleanupJob === 'function') cancelFigmaUnlinkCleanupJob(projectId);
+  cancelFigmaUnlinkCleanupJob(projectId);
 }
 
 // Account change or sign-out: every run is discarded at once and every
@@ -19978,7 +20204,7 @@ function dropFigmaFirstImportProjectState(projectId) {
 function discardAllFigmaFirstImportRuns(reason = 'account') {
   for (const projectId of [...figmaFirstImportRuns.keys()]) discardFigmaFirstImportRun(projectId, reason);
   figmaFirstImportIntents.clear();
-  if (typeof cancelFigmaUnlinkCleanupJob === 'function') cancelFigmaUnlinkCleanupJob(null);
+  cancelFigmaUnlinkCleanupJob(null);
 }
 
 // ---------- Figma scan progress (plan PR-5.5) ----------
@@ -35163,6 +35389,7 @@ registerTrustedIpcHandler('projects:delete-all', () => {
     ...figmaFirstImportPendingEffectRuns.keys(), ...figmaContainerRevisions.keys(),
     ...figmaContainerTracking.keys(), ...figmaFirstImportEpochs.keys(),
   ])) dropFigmaFirstImportProjectState(projectId);
+  cancelFigmaUnlinkCleanupJob(null);
   figmaScopeRevisions.clear();
   pendingFigmaScopeUpdates.clear();
   // No edit is pending any more: release anything waiting for one (N1).

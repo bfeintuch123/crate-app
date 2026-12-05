@@ -1967,6 +1967,8 @@ test(`UN-05 (${BACKEND}) an unlink during staging discards only the unfinished i
   hold.release();
   await scan;
   await h.waitFor(() => !h.sfi().runs.has(project.id), 'the run ended');
+  // Correction 1 (F3): the cleanup is a chunked job after the discard.
+  await h.waitFor(() => !h.sfi().maps().cleanupJobs.has(project.id), 'the cleanup job finished');
   const after = await h.projectById(project.id);
   assert.equal(h.figmaRows(after).length, 0, 'zero new rows');
   assert.equal(after.figmaUnfinishedImportFileKeys, undefined, 'no unfinished record, so no new notice');
@@ -2007,6 +2009,7 @@ test(`UN-05 (${BACKEND}) an unlink during staging discards only the unfinished i
   legacyHold.release();
   await retry;
   await h.waitFor(() => !h.sfi().runs.has(legacy.id), 'the retry ended');
+  await h.waitFor(() => !h.sfi().maps().cleanupJobs.has(legacy.id), 'the cleanup job finished');
   const legacyAfter = await h.projectById(legacy.id);
   assert.equal(h.figmaRows(legacyAfter).length, 2, 'the legacy rows stay; nothing new');
   assert.equal(fs.existsSync(newPaths[0]), false, 'the retry\'s unreferenced download is removed');
@@ -2017,6 +2020,261 @@ test(`UN-05 (${BACKEND}) an unlink during staging discards only the unfinished i
     assert.ok(String(legacyReview.message || '').includes(notice), 'the existing route-A notice still shows');
   } finally {
     if (legacyReview.token) await h.callIpcRaw('projects:package-review-closed', legacy.id, legacyReview.token);
+  }
+});
+
+// ---------- Correction 1, F3: the unlink cleanup is a bounded, relink-safe job ----------
+// UN-07 is Fable's UN-07 (Neon's SP-04) with the brief's 5,000 existing
+// rows; UN-08 is Fable's UN-08 (Neon's UN-06, the claimed path); UN-09 is
+// I1 (a row seen only by the fresh read); UN-10 is I6.  I5 is pinned in
+// tests/figma-read-lane.test.js (the memo users).
+
+const UN_ROWS = 10000;
+const UN_EXISTING = 5000;
+const UN_REFERENCED = 3;
+
+function cleanupEntries(lines) {
+  return h.parseFirstImportLines(lines, 'discard-cleanup').map(entry => {
+    const reads = /\breads=(\d+)/.exec(entry.line);
+    return { ...entry, reads: reads ? Number(reads[1]) : null };
+  });
+}
+
+function waitForCleanup(projectId, timeoutMs = 3000) {
+  return h.waitFor(() => !h.sfi().maps().cleanupJobs.has(projectId), 'the cleanup job finished', timeoutMs);
+}
+
+function seedExistingRows(projectId, count, label) {
+  if (count === 0) return;
+  const dir = require('path').join(h.TEST_HOME, 'Desktop', label);
+  h.sfi().mutate(projectId, (current) => {
+    const addedAt = Date.now();
+    for (let index = 0; index < count; index++) {
+      current.files.push({ id: `${label}-${index}`, path: require('path').join(dir, `local-${index}.png`), name: `local-${index}.png`, ext: '.png', addedAt, source: 'manual' });
+    }
+    return current;
+  });
+}
+
+function referenceRows(projectId, paths, label) {
+  h.sfi().mutate(projectId, (current) => {
+    paths.forEach((filePath, index) => {
+      current.files.push({ id: `${label}-ref-${index}`, path: filePath, name: `${label}-ref-${index}.png`, ext: '.png', addedAt: Date.now(), source: 'manual' });
+    });
+    return current;
+  });
+}
+
+async function unlinkAt10k(t, { phase, existing }) {
+  const label = `un07-${phase}-${existing}`;
+  const project = await h.createSfiProject(`UN07 ${phase} ${existing}`, 'FA');
+  seedExistingRows(project.id, existing, label);
+  h.setToken('synthetic-token');
+  h.setScanResult(h.sfiScanResult('FA', spAssets('FA', UN_ROWS)));
+  let handed = null;
+  let referenced = [];
+  let checkedDiscardTurn = false;
+  // The unlink, in one synchronous turn: the list the discard hands over is
+  // the run's items at that moment; referenced paths get local rows first.
+  const unlinkNow = () => {
+    const run = h.sfi().runs.get(project.id);
+    handed = [...new Set((run.items || []).map(item => item && item.localPath).filter(Boolean))];
+    referenced = handed.slice(0, UN_REFERENCED);
+    referenceRows(project.id, referenced, label);
+    const unlinking = h.callIpcRaw('projects:set-figma-link', project.id, { action: 'remove' });
+    // The discard turn did no path work: every handed file is still there.
+    checkedDiscardTurn = handed.every(filePath => fs.existsSync(filePath)) && h.sfi().maps().cleanupJobs.has(project.id);
+    return unlinking;
+  };
+  const before = h.sfi().counters();
+  let hashes = null;
+  const { lines } = await h.captureFirstImportLogs(async () => {
+    if (phase === 'S') {
+      h.setDownloadBytes(() => 'x');
+      const hold = holdBeforeDelta(project.id);
+      const scan = h.callIpc('figma:scan-project', project.id);
+      await hold.reached;
+      const unlinking = unlinkNow();
+      hashes = referenced.map(sha256);
+      await unlinking;
+      hold.release();
+      await scan;
+    } else {
+      let calls = 0;
+      let unlinking = null;
+      h.setFetchHandler(async (rawUrl) => {
+        calls += 1;
+        if (calls === UN_ROWS / 2 && !unlinking) {
+          unlinking = unlinkNow();
+          hashes = referenced.map(sha256);
+        }
+        return { ok: true, status: 200, buffer: async () => Buffer.from('x'), json: async () => ({}) };
+      });
+      await h.callIpc('figma:scan-project', project.id);
+      if (unlinking) await unlinking;
+    }
+    await h.waitFor(() => !h.sfi().runs.has(project.id), 'the run ended', 60000);
+    await waitForCleanup(project.id, 300000);
+  });
+  assert.ok(handed && handed.length > 0, `${label}: the discard handed downloaded files over`);
+  assert.equal(checkedDiscardTurn, true, `${label}: no file was removed in the discard turn; a job was pending`);
+  const delta = counterDelta(before, h.sfi().counters());
+  const discard = h.parseFirstImportLines(lines, 'discard');
+  const cleanup = cleanupEntries(lines);
+  for (const entry of discard) assert.ok(entry.rowsMs <= SP_ROW_WORK_LIMIT_MS, `${label}: discard row work ${entry.rowsMs} ms <= 100 ms`);
+  assert.ok(cleanup.length > 0, `${label}: the cleanup ran in timed chunks`);
+  assert.equal(cleanup.length, delta.discardCleanupChunks, `${label}: one timed line per counted chunk`);
+  const chunkMax = h.sfi().chunkMaxRows;
+  for (const entry of cleanup) {
+    assert.ok(entry.rowsMs <= SP_ROW_WORK_LIMIT_MS, `${label}: cleanup ${entry.step} row work ${entry.rowsMs} ms <= 100 ms`);
+    assert.ok(entry.items <= chunkMax, `${label}: cleanup ${entry.step} touched ${entry.items} <= ${chunkMax}`);
+  }
+  // I3: one realpath per row seen (plus the cache directory and one directory
+  // per unlink chunk), and one project read per chunk.
+  const after = await h.projectById(project.id);
+  const rowCount = (after.files || []).length + (after.pendingFiles || []).length;
+  const realpath = cleanup.reduce((sum, entry) => sum + (entry.realpath || 0), 0);
+  const reads = cleanup.reduce((sum, entry) => sum + (entry.reads || 0), 0);
+  assert.ok(realpath <= rowCount + 2 * cleanup.length, `${label}: realpath ${realpath} <= rows ${rowCount} + 2 x ${cleanup.length} chunks`);
+  assert.ok(reads >= 1 && reads <= cleanup.length, `${label}: project reads ${reads} <= chunks ${cleanup.length}`);
+  assert.equal(delta.discardCleanupReads, reads);
+  // D-8: unreferenced files of the handed list removed, referenced bytes kept.
+  assert.equal(h.figmaRows(after).length, 0, `${label}: nothing published`);
+  const unreferenced = handed.slice(UN_REFERENCED);
+  assert.equal(unreferenced.filter(filePath => fs.existsSync(filePath)).length, 0, `${label}: every unreferenced handed file is removed`);
+  assert.deepEqual(referenced.map(sha256), hashes, `${label}: referenced bytes are untouched`);
+  assert.equal(delta.discardCleanupRemoved, unreferenced.length);
+  // Reported only: files the batch in flight wrote before the unlink are not
+  // in the run's items (f804daa behaves the same; outside this round).
+  const cacheDir = require('path').dirname(handed[0]);
+  const leftovers = fs.existsSync(cacheDir) ? fs.readdirSync(cacheDir).filter(name => !name.startsWith('.')).length - referenced.length : 0;
+  const max = entries => entries.reduce((value, entry) => Math.max(value, entry.rowsMs || 0), 0);
+  t.diagnostic(`${label} ${BACKEND}: handed ${handed.length}, chunks ${cleanup.length} (max ${max(cleanup)} ms), realpath ${realpath}, reads ${reads}, ` +
+    `discard max ${max(discard)} ms, in-flight leftovers ${leftovers}`);
+}
+
+test(`UN-07a (${BACKEND}) a 10k unlink while staging, no existing rows: bounded, timed cleanup chunks; unreferenced files removed`, SP_TIMEOUT, (t) => unlinkAt10k(t, { phase: 'S', existing: 0 }));
+test(`UN-07b (${BACKEND}) a 10k unlink while staging, 5,000 existing rows: bounded, timed cleanup chunks; unreferenced files removed`, SP_TIMEOUT, (t) => unlinkAt10k(t, { phase: 'S', existing: UN_EXISTING }));
+test(`UN-07c (${BACKEND}) a 10k unlink while downloading, no existing rows: bounded, timed cleanup chunks; unreferenced files removed`, SP_TIMEOUT, (t) => unlinkAt10k(t, { phase: 'D', existing: 0 }));
+test(`UN-07d (${BACKEND}) a 10k unlink while downloading, 5,000 existing rows: bounded, timed cleanup chunks; unreferenced files removed`, SP_TIMEOUT, (t) => unlinkAt10k(t, { phase: 'D', existing: UN_EXISTING }));
+
+// A held cleanup job: it stays pending (downloads claim) until released.
+function holdCleanup(projectId) {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  let reached;
+  const reachedPromise = new Promise(resolve => { reached = resolve; });
+  globalThis.__crateSfiBeforeCleanup = (id, job) => {
+    if (id !== projectId) return null;
+    globalThis.__crateSfiBeforeCleanup = null;
+    reached(job);
+    return gate;
+  };
+  return { reached: reachedPromise, release: () => release() };
+}
+
+test(`UN-08 (${BACKEND}) a relink to the same file during the cleanup: every released row keeps its new bytes`, async () => {
+  const COUNT = 1200; // three unlink chunks
+  const project = await h.createSfiProject('UN08 Relink Same', 'FA');
+  h.setToken('synthetic-token');
+  h.setDownloadBytes(url => `old ${url.split('?')[0]}`);
+  const assets = spAssets('FA', COUNT);
+  h.setScanResult(h.sfiScanResult('FA', assets));
+  const holdA = holdBeforeDelta(project.id);
+  const scanA = h.callIpc('figma:scan-project', project.id);
+  const runA = await holdA.reached;
+  const aPaths = stagedRows(runA).map(file => file.path);
+  assert.equal(aPaths.length, COUNT);
+  // The relink discards A; its cleanup is held while B downloads and stages.
+  const cleanup = holdCleanup(project.id);
+  h.setDownloadBytes(url => `new ${url.split('?')[0]}`);
+  h.setLinkValidation(async (fileKey, scopeEntry) => validLinkScope(scopeEntry));
+  const holdB = holdBeforeDelta(project.id);
+  assert.equal((await h.callIpc('projects:set-figma-link', project.id, {
+    action: 'replace', url: 'https://www.figma.com/file/FA/Synthetic-File?page-id=1%3A1', scopeMode: 'current-page',
+  })).success, true);
+  await cleanup.reached;
+  const runB = await holdB.reached;
+  const bPaths = stagedRows(runB).map(file => file.path);
+  assert.deepEqual([...bPaths].sort(), [...aPaths].sort(), 'B downloads the same cache paths');
+  // The cleanup runs while B's rows are staged but not released.
+  cleanup.release();
+  await waitForCleanup(project.id, 60000);
+  assert.equal(bPaths.filter(filePath => !fs.existsSync(filePath)).length, 0, 'no file B downloaded was removed');
+  holdA.release();
+  await scanA;
+  holdB.release();
+  const imported = await h.waitFor(async () => {
+    const current = await h.projectById(project.id);
+    return h.figmaRows(current).length === COUNT ? current : null;
+  }, 'B released', 60000);
+  const expected = new Map(assets.map(asset => [h.sfi().cachePathFor(project.id, asset), crypto.createHash('sha256').update(`new ${asset.url.split('?')[0]}`).digest('hex')]));
+  for (const file of h.figmaRows(imported)) {
+    assert.equal(fs.existsSync(file.path), true, 'a released row has its file');
+    assert.equal(sha256(file.path), expected.get(file.path), 'with the bytes B downloaded');
+  }
+});
+
+test(`UN-09 (${BACKEND}) a row that takes a path after the index pass is seen by the chunk's fresh read and keeps its file`, async () => {
+  const project = await h.createSfiProject('UN09 Fresh Read', 'FA');
+  h.setToken('synthetic-token');
+  h.setDownloadBytes();
+  h.setScanResult(h.sfiScanResult('FA', spAssets('FA', 6)));
+  const hold = holdBeforeDelta(project.id);
+  const scan = h.callIpc('figma:scan-project', project.id);
+  const run = await hold.reached;
+  const paths = stagedRows(run).map(file => file.path);
+  const keptBefore = sha256(paths[2]);
+  // Read 1 is the index pass; right before read 2 (the first unlink chunk),
+  // a local row starts referencing one of the paths.
+  let projectReads = 0;
+  globalThis.__crateSfiCleanupRead = (id) => {
+    if (id !== project.id) return;
+    projectReads += 1;
+    if (projectReads !== 2) return;
+    globalThis.__crateSfiCleanupRead = null;
+    referenceRows(project.id, [paths[2]], 'un09');
+  };
+  const readsBefore = h.sfi().counters().discardCleanupReads;
+  assert.equal((await h.callIpc('projects:set-figma-link', project.id, { action: 'remove' })).success, true);
+  hold.release();
+  await scan;
+  await waitForCleanup(project.id);
+  assert.ok(h.sfi().counters().discardCleanupReads - readsBefore >= 2, 'an index read and an unlink-chunk read');
+  assert.equal(fs.existsSync(paths[2]), true, 'the newly referenced file is kept');
+  assert.equal(sha256(paths[2]), keptBefore);
+  assert.equal(paths.filter((filePath, index) => index !== 2 && fs.existsSync(filePath)).length, 0, 'the other files are removed');
+});
+
+test(`UN-10 (${BACKEND}) a delete or an account change during the cleanup stops the job`, async () => {
+  for (const stop of ['delete', 'account']) {
+    const project = await h.createSfiProject(`UN10 ${stop}`, 'FA');
+    h.setToken('synthetic-token');
+    h.setDownloadBytes();
+    h.setScanResult(h.sfiScanResult('FA', spAssets('FA', 4)));
+    const hold = holdBeforeDelta(project.id);
+    const scan = h.callIpc('figma:scan-project', project.id);
+    const run = await hold.reached;
+    const paths = stagedRows(run).map(file => file.path);
+    const cleanup = holdCleanup(project.id);
+    assert.equal((await h.callIpc('projects:set-figma-link', project.id, { action: 'remove' })).success, true);
+    const job = await cleanup.reached;
+    const { lines } = await h.captureFirstImportLogs(async () => {
+      if (stop === 'delete') await h.callIpcRaw('projects:delete', project.id);
+      else h.bumpAccountGeneration();
+      await h.waitFor(() => !h.sfi().maps().cleanupJobs.has(project.id), `${stop}: the job left the registry`);
+      cleanup.release();
+      const done = await job.done.promise;
+      assert.equal(done.cancelled, true, `${stop}: the job reports it stopped`);
+      hold.release();
+      await scan;
+      await h.sleep(30);
+    });
+    assert.equal(cleanupEntries(lines).length, 0, `${stop}: no cleanup chunk ran after the stop`);
+    if (stop === 'account') {
+      assert.equal(paths.filter(filePath => fs.existsSync(filePath)).length, paths.length, 'account: no file was removed after the stop');
+    }
+    await h.resetSfiState();
   }
 });
 

@@ -1575,7 +1575,10 @@ test('fix round 1 (Neon M1, Fable): the realpath memo wraps only the Figma chunk
   // PR #385: the staged first import's private, synchronous chunks also use
   // the one-turn memo (no file is written inside them); outside them the
   // memo still wraps only the chunk write.
-  const SFI_MEMO_USERS = ['buildFigmaFirstImportStageIndex', 'admitFigmaAssetChunkInto', 'forEachFigmaReleaseChunk', 'isFigmaCachePathReferenced'];
+  // Correction 1 (F3, I5): the unlink cleanup's row index uses the memo and
+  // changes no file; the job removes files outside it.
+  const SFI_MEMO_USERS = ['buildFigmaFirstImportStageIndex', 'admitFigmaAssetChunkInto', 'forEachFigmaReleaseChunk', 'isFigmaCachePathReferenced',
+    'indexFigmaUnlinkCleanupRows'];
   let outside = MAIN;
   for (const name of SFI_MEMO_USERS) {
     const body = extractTopLevelFunction(name);
@@ -1585,6 +1588,9 @@ test('fix round 1 (Neon M1, Fable): the realpath memo wraps only the Figma chunk
   }
   const calls = outside.match(/withRealpathTurnMemo\(/g) || [];
   assert.equal(calls.length, 2, 'the definition and one call');
+  const cleanupJob = extractTopLevelFunction('runFigmaUnlinkCleanupJob');
+  assert.match(cleanupJob, /fs\.unlinkSync\(/, 'the cleanup job removes files');
+  assert.doesNotMatch(cleanupJob, /withRealpathTurnMemo/, 'and never inside the memo (I5)');
   const chunk = extractTopLevelFunction('insertDownloadedFigmaAssetChunk');
   assert.match(chunk, /withRealpathTurnMemo\(\(\) => mutateProject\(/);
   assert.doesNotMatch(chunk, /\bfs\.|writeOwnerOnly|spawn|execFile|\bawait\b/, 'no filesystem change, child process or awaited work inside');

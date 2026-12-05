@@ -556,6 +556,13 @@ Module.prototype._compile = function compileWithSfiAccessors(content, filename) 
       ' return original(projectId, kind, (...args) => { const result = work(...args);' +
       ' if (result && result.released && globalThis.__crateSfiAfterReleaseWork === hook) { globalThis.__crateSfiAfterReleaseWork = null; hook(projectId, result); }' +
       ' return result; }, options); }; }\n';
+    // F3 seams: the unlink cleanup job may be held before it starts (it stays
+    // pending, so downloads claim their paths), and a hook may run right
+    // before each of its project reads, in the same synchronous turn.
+    content += '\n;if (typeof runFigmaUnlinkCleanupJob === "function") { const original = runFigmaUnlinkCleanupJob; runFigmaUnlinkCleanupJob = async function (job) {' +
+      ' const hook = globalThis.__crateSfiBeforeCleanup; const hold = hook && hook(job.projectId, job); if (hold) await hold; return original(job); }; }\n';
+    content += '\n;if (typeof readFigmaUnlinkCleanupRows === "function") { const original = readFigmaUnlinkCleanupRows; let reads = 0; readFigmaUnlinkCleanupRows = function (projectId) {' +
+      ' const hook = globalThis.__crateSfiCleanupRead; if (hook) hook(projectId, ++reads); return original(projectId); }; }\n';
     content += '\n;if (typeof createRendererFilePresentation === "function") { const original = createRendererFilePresentation; createRendererFilePresentation = async function (...args) {' +
       ' const hook = globalThis.__crateSfiDuringIssue; const id = args[0] && args[0].id;' +
       ' if (hook && id && currentPackageReviewTokenByProject.has(id)) { globalThis.__crateSfiDuringIssue = null; await hook(id); }' +
@@ -697,6 +704,8 @@ async function resetSfiState() {
   globalThis.__crateSfiDuringIssue = null;
   globalThis.__crateSfiReferencePrune = null;
   globalThis.__crateSfiAfterReleaseWork = null;
+  globalThis.__crateSfiBeforeCleanup = null;
+  globalThis.__crateSfiCleanupRead = null;
   fetchHandler = async () => ({ ok: false, status: 500, json: async () => ({}) });
   await callIpc('projects:delete-all');
   await waitFor(() => globalThis.__crateSfiTest.runs.size === 0, 'no first-import run is left', 5000);
