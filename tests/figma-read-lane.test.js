@@ -1671,7 +1671,26 @@ test('structural round: provisional first-import rows are decided by a record on
   // Follow-up round (Astra r5 High 4): it refuses with the package scan's own
   // transfer message when one is set, else "still reading"; never a token.
   // PR #385: plus a Package click's blocked incomplete first import.
-  assert.match(issue, /if \(hasProvisionalFigmaImportRows\(manifest\.project\) \|\|\s*hasProvisionalFigmaImportRows\(getProjectByIdFast\(projectId\)\) \|\|\s*isFigmaFirstImportSubsetBlocked\(getProjectByIdFast\(projectId\)\)\) \{[\s\S]{0,300}?return \{ error: figmaPackageTransferBlocks\.get\(projectId\) \|\| FIGMA_STILL_READING_ERROR \};\s*\}\s*cleanExpiredPackageReviewTokens\(\);/);
+  // Correction 1 (F5): then the one main-side predicate, before any token.
+  assert.match(issue, /if \(hasProvisionalFigmaImportRows\(manifest\.project\) \|\|\s*hasProvisionalFigmaImportRows\(getProjectByIdFast\(projectId\)\) \|\|\s*isFigmaFirstImportSubsetBlocked\(getProjectByIdFast\(projectId\)\)\) \{[\s\S]{0,300}?return \{ error: figmaPackageTransferBlocks\.get\(projectId\) \|\| FIGMA_STILL_READING_ERROR \};\s*\}\s*(?:\/\/[^\n]*\n\s*)*const figmaFirstImportRefusal = getFigmaFirstImportReviewRefusal\(getProjectByIdFast\(projectId\)\);\s*if \(figmaFirstImportRefusal\) return figmaFirstImportRefusal;\s*cleanExpiredPackageReviewTokens\(\);/);
+  // Prepare and projects:package refuse through the same predicate, before
+  // any review is built or any package is written.
+  const handlerSource = (channel) => {
+    const start = MAIN.indexOf(`registerTrustedIpcHandler('${channel}'`);
+    assert.notEqual(start, -1, channel);
+    return MAIN.slice(start, MAIN.indexOf('\nregisterTrustedIpcHandler(', start + 1));
+  };
+  const prepare = handlerSource('projects:prepare-package-review');
+  assert.match(prepare, /const figmaFirstImportRefusal = getFigmaFirstImportReviewRefusal\(getProjectByIdFast\(projectId\)\);\s*if \(figmaFirstImportRefusal\) \{[^{}]*return figmaFirstImportRefusal;\s*\}/);
+  assert.ok(prepare.indexOf('getFigmaFirstImportReviewRefusal(') < prepare.indexOf('capturePackageReviewAuthorization()'),
+    'prepare refuses before it builds a review');
+  const packageHandler = handlerSource('projects:package');
+  assert.match(packageHandler, /const figmaFirstImportRefusal = getFigmaFirstImportReviewRefusal\(getProjectByIdFast\(id\)\);\s*if \(figmaFirstImportRefusal\) \{[^{}]*return figmaFirstImportRefusal;\s*\}/);
+  // The predicate refuses while a first-import run exists and for a watching,
+  // linked project that has not imported its file.
+  const refusal = extractTopLevelFunction('getFigmaFirstImportReviewRefusal');
+  assert.match(refusal, /const run = figmaFirstImportRuns\.get\(project\.id\);\s*if \(run\) return figmaStillReadingResult\(/);
+  assert.match(refusal, /getActiveWatchingActivationToken\(project\.id\) !== null && projectLinksFigmaForImport\(project\) &&\s*classifyFigmaImportState\(project\) === 'not-imported'\) \{\s*return blocked\(\);/);
   assert.doesNotMatch(issue, /figmaPendingCommits|isFigmaCommitFenceCurrent|downloadsPending|importItems/);
   assert.doesNotMatch(MAIN, /function isFigmaImportJobRunning\(/, 'the job-inferred gate is gone');
 });
