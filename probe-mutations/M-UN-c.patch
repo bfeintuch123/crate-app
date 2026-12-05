@@ -1,0 +1,15 @@
+diff --git a/renderer/app.js b/renderer/app.js
+index c9217fa..be6fd25 100644
+--- a/renderer/app.js
++++ b/renderer/app.js
+@@ -6281,9 +6281,7 @@ function renderPackageReview(project, review, message = '', suppliedLease = null
+     // PR #385 (P4): a notice main requires on the review (review.message) is
+     // shown with any transient message (a layout or picture confirmation, a
+     // recovery line), never replaced by it.
+-    const visibleMessage = [message, review.message]
+-      .filter((value, index, all) => typeof value === 'string' && value && all.indexOf(value) === index)
+-      .join(' ');
++    const visibleMessage = message || review.message || '';
+     reviewMessage.textContent = visibleMessage;
+     reviewMessage.classList.remove('hidden');
+     reviewMessage.classList.toggle('is-empty', !visibleMessage);

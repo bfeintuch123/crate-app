@@ -1,0 +1,15 @@
+diff --git a/main.js b/main.js
+index 06aeb7b..44655a9 100644
+--- a/main.js
++++ b/main.js
+@@ -20115,9 +20115,7 @@ function getFigmaFirstImportReviewRefusal(project) {
+       !hasEstablishedFigmaAssetBaseline(project) && figmaPackageTransferBlocks.has(project.id)) {
+     return blocked();
+   }
+-  if (project.assetBaseline?.status === 'decision-required' && !isExistingAssetsDecisionPresentable(project)) {
+-    return blocked();
+-  }
++
+   return null;
+ }
+ 

@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index 2cb91c0..530fa14 100644
+--- a/main.js
++++ b/main.js
+@@ -2761,7 +2761,7 @@ function prunePrivateFigmaStageLedger(ledger, extraProtectedKey, index) {
+   // The just-recorded key is protected for this prune only, as
+   // pruneLiveEvidenceLedger adds it to the protected set and removes it after.
+   const boosted = [];
+-  if (typeof extraProtectedKey === 'string' && extraProtectedKey && !index.protectedKeys.has(extraProtectedKey)) {
++  if (false) {
+     const withExtra = { has: value => value === extraProtectedKey || index.protectedKeys.has(value) };
+     for (const key of [extraProtectedKey, ...(order.aliases.get(extraProtectedKey) || [])]) {
+       const item = order.items.get(key);

@@ -1,0 +1,35 @@
+diff --git a/main.js b/main.js
+index 0b431be..05b6ea5 100644
+--- a/main.js
++++ b/main.js
+@@ -19207,7 +19207,8 @@ async function runFigmaUnlinkCleanupJob(job) {
+           readMs = Date.now() - startedAt;
+           if (indexRows === null) return true;
+         }
+-        items = indexFigmaUnlinkCleanupRows(index, indexRows.slice(indexAt, indexAt + FIGMA_STAGE_CHUNK_MAX_ROWS), startedAt, FIGMA_STAGE_CHUNK_MAX_ROWS);
++        const budgetStartedAt = Date.now();
++        items = indexFigmaUnlinkCleanupRows(index, indexRows.slice(indexAt, indexAt + FIGMA_STAGE_CHUNK_MAX_ROWS), budgetStartedAt, FIGMA_STAGE_CHUNK_MAX_ROWS);
+         indexAt += items;
+         return false;
+       });
+@@ -19232,9 +19233,10 @@ async function runFigmaUnlinkCleanupJob(job) {
+         const rows = readFigmaUnlinkCleanupRows(projectId);
+         readMs = Date.now() - startedAt;
+         if (rows === null) return true;
++        const budgetStartedAt = Date.now();
+         const unseen = rows.filter(row => !index.seen.has(row.path));
+         if (unseen.length > 0) {
+-          const indexed = indexFigmaUnlinkCleanupRows(index, unseen, startedAt, FIGMA_STAGE_CHUNK_MAX_ROWS);
++          const indexed = indexFigmaUnlinkCleanupRows(index, unseen, budgetStartedAt, FIGMA_STAGE_CHUNK_MAX_ROWS);
+           items += indexed;
+           if (indexed < unseen.length) {
+             // Not every current row is indexed yet: nothing is tested in
+@@ -19253,7 +19255,7 @@ async function runFigmaUnlinkCleanupJob(job) {
+         const directories = new Map();
+         // Outside the realpath memo: files are removed here (I5).
+         while (job.pending.length > 0 && items < FIGMA_STAGE_CHUNK_MAX_ROWS) {
+-          if (items > 0 && Date.now() - startedAt >= FIGMA_COMMIT_CHUNK_BUDGET_MS) break;
++          if (items > 0 && Date.now() - budgetStartedAt >= FIGMA_COMMIT_CHUNK_BUDGET_MS) break;
+           const localPath = job.pending.shift();
+           job.queued.delete(localPath);
+           items += 1;

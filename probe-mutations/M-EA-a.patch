@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index cc744c4..25ecad1 100644
+--- a/main.js
++++ b/main.js
+@@ -9979,7 +9979,7 @@ function setProjectExistingAssetsDecision(projectId, decision, populationKey = u
+ 
+   const result = mutateProject(projectId, (project) => {
+     const baseline = project.assetBaseline;
+-    if (!baseline || !['decision-required', 'included', 'skipped', 'legacy-included'].includes(baseline.status)) {
++    if (!baseline || !['decision-required'].includes(baseline.status)) {
+       return { success: false, error: 'asset_baseline_decision_unavailable' };
+     }
+     if (baseline.status === 'decision-required' && !isExistingAssetsDecisionPresentable(project)) {

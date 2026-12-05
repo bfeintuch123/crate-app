@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index c23f66c..9e32f0e 100644
+--- a/main.js
++++ b/main.js
+@@ -29946,7 +29946,7 @@ end if`;
+       // watching project still owes (that import is staged, never ingested
+       // here).  Paused (D-13) and incomplete (D-3) projects keep their paths.
+       const firstImportState = classifyFigmaImportState(latestProject);
+-      if ((firstImportState === 'not-imported' || firstImportState === 'importing') &&
++      if (false && (firstImportState === 'not-imported' || firstImportState === 'importing') &&
+           getActiveWatchingActivationToken(projectId) !== null) {
+         figmaPackageError = FIGMA_PACKAGE_TRANSFER_ERROR;
+         figmaPackageTransferBlocks.set(projectId, figmaPackageError);

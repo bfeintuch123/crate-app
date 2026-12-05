@@ -1,0 +1,22 @@
+diff --git a/main.js b/main.js
+index c23f66c..bac74fa 100644
+--- a/main.js
++++ b/main.js
+@@ -18731,7 +18731,7 @@ async function runFigmaFirstImportPhases(run) {
+       // Correction 1 (F2 step 5): the outcome, the effects and the run's end
+       // happen in the commit turn, so a synchronous discard can never report
+       // a committed import as discarded or skip its effects.
+-      return { released: release, outcome: finishFigmaFirstImportRelease(run, release) };
++      return { released: release };
+     }, { awaitDeferred: true });
+     if (!slot || (!slot.released && !slot.releaseError)) {
+       // The slot is busy or refused (a coalesced operation, a package scan):
+@@ -18741,7 +18741,7 @@ async function runFigmaFirstImportPhases(run) {
+       await new Promise(resolve => setTimeout(resolve, FIGMA_FIRST_IMPORT_PACKAGE_POLL_MS));
+       continue;
+     }
+-    if (slot.released) return slot.outcome;
++    if (slot.released) return finishFigmaFirstImportRelease(run, slot.released);
+     const error = slot.releaseError;
+     run.phase = 'S';
+     if (error && error._crateFigmaRelease === 'rebase' && round < FIGMA_RELEASE_MAX_REBASE_ROUNDS) {

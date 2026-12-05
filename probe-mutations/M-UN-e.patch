@@ -1,0 +1,14 @@
+diff --git a/main.js b/main.js
+index c23f66c..a505fde 100644
+--- a/main.js
++++ b/main.js
+@@ -19229,7 +19229,8 @@ async function runFigmaUnlinkCleanupJob(job) {
+             // A regular file directly in the real cache directory: its real
+             // path is that directory plus its name (no realpath call needed).
+             const normalized = path.join(cacheDir, path.basename(resolved)).replace(/\/+$/, '').toLowerCase();
+-            if (job.claims.has(resolved) || index.resolved.has(resolved) || index.normalized.has(normalized)) {
++            if (job.claims.has(resolved) || index.resolved.has(resolved) || index.normalized.has(normalized) ||
++                ((getProjects().find(item => item.id === projectId) || {}).files || []).some(row => row && row.path === localPath)) {
+               kept += 1;
+               continue;
+             }

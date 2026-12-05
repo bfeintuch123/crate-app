@@ -1,0 +1,12 @@
+diff --git a/main.js b/main.js
+index cc744c4..94030bc 100644
+--- a/main.js
++++ b/main.js
+@@ -19092,6 +19092,7 @@ function releaseFigmaFirstImport(run) {
+     const previousCounter = normalizeTrackedFilePath.realpathCounter;
+     normalizeTrackedFilePath.realpathCounter = counter;
+     try {
++      createLiveObservedFileStageIndex(proj);
+       if (!Array.isArray(proj.files)) proj.files = [];
+       for (const row of prepared.rows) {
+         if (prepared.conflictPaths.has(row.normalizedPath) || prepared.conflictStageKeys.has(row.stageKey) ||

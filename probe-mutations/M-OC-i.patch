@@ -1,0 +1,24 @@
+diff --git a/main.js b/main.js
+index c23f66c..95e9e7b 100644
+--- a/main.js
++++ b/main.js
+@@ -20159,9 +20159,7 @@ async function continuePackageThroughFigmaFirstImport(projectId) {
+   // connection too (captureProjectOperation is unchanged).
+   const clickScopeRevision = getFigmaScopeRevision(projectId);
+   const clickConnectionGeneration = figmaConnectionGeneration;
+-  const clickCurrent = () => operation.current() &&
+-    getFigmaScopeRevision(projectId) === clickScopeRevision &&
+-    figmaConnectionGeneration === clickConnectionGeneration;
++  const clickCurrent = () => operation.current();
+   try {
+     const { result, run } = await startOrJoinFigmaFirstImport(projectId, 'package');
+     if (!clickCurrent()) return FIGMA_FIRST_IMPORT_CLICK_STOPPED;
+@@ -20183,7 +20181,7 @@ async function continuePackageThroughFigmaFirstImport(projectId) {
+         case 'paused':
+         case 'account':
+         case 'project-not-found':
+-          return FIGMA_FIRST_IMPORT_CLICK_STOPPED;
++          return null;
+         default:
+           // not-connected, lookup-failed, timeout, link-updating,
+           // figma-read-in-progress, start-failed and anything else: the

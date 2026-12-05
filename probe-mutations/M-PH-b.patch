@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index 2cb91c0..12b07e4 100644
+--- a/main.js
++++ b/main.js
+@@ -2692,7 +2692,7 @@ function setFigmaStageLedgerAlias(order, item, evidenceKey) {
+ 
+ // The key's entry was written (created, updated or restored): place it.
+ function putFigmaStageLedgerKey(order, index, key, entry) {
+-  const priority = getLiveEvidencePrunePriority(entry, key, index.protectedKeys);
++  const priority = getLiveEvidencePrunePriority(entry, key, new Set());
+   const updatedAtMs = getLiveEvidenceUpdatedAtMs(entry);
+   let item = order.items.get(key);
+   if (item) {

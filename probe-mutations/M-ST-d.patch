@@ -1,0 +1,12 @@
+diff --git a/main.js b/main.js
+index c23f66c..e77dc0e 100644
+--- a/main.js
++++ b/main.js
+@@ -3549,7 +3549,6 @@ function advanceFigmaConnectionGeneration() {
+   clearFigmaWrittenReadSequences(null);
+   // Correction 1 (F2): first imports of the old connection end now.
+   if (typeof figmaFirstImportRuns !== 'undefined') {
+-    for (const projectId of [...figmaFirstImportRuns.keys()]) discardFigmaFirstImportRun(projectId, 'not-current');
+   }
+   return figmaConnectionGeneration;
+ }

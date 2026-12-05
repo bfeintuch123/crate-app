@@ -1,0 +1,12 @@
+diff --git a/main.js b/main.js
+index c23f66c..94f8bba 100644
+--- a/main.js
++++ b/main.js
+@@ -35426,7 +35426,6 @@ registerTrustedIpcHandler('projects:delete', (event, id) => {
+   illustratorVerificationIncompleteByProject.delete(id);
+   // Correction 1 (F2): before the revision goes (a discard must not read a
+   // deleted revision as an unlink and clean up a deleted project's files).
+-  dropFigmaFirstImportProjectState(id);
+   figmaScopeRevisions.delete(id);
+   pendingFigmaScopeUpdates.delete(id);
+   // Release a connect check waiting on this project's edit (N1).

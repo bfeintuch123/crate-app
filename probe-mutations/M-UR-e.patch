@@ -1,0 +1,12 @@
+diff --git a/main.js b/main.js
+index cc744c4..0105f1f 100644
+--- a/main.js
++++ b/main.js
+@@ -19158,7 +19158,6 @@ function releaseFigmaFirstImport(run) {
+       }
+       // Effects after commit are recomputed from this durable mark at startup
+       // if the process stops before they run.
+-      proj.figmaFirstImportEffectsPendingAt = run.scanStartedAt;
+     } finally {
+       normalizeTrackedFilePath.realpathCounter = previousCounter;
+       rowsMs = Date.now() - rowsStartedAt;

@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index 0b431be..12b81c9 100644
+--- a/main.js
++++ b/main.js
+@@ -19229,7 +19229,7 @@ async function runFigmaUnlinkCleanupJob(job) {
+       let kept = 0;
+       let readMs = 0;
+       const stop = countedChunk(() => {
+-        const rows = readFigmaUnlinkCleanupRows(projectId);
++        const rows = [];
+         readMs = Date.now() - startedAt;
+         if (rows === null) return true;
+         const unseen = rows.filter(row => !index.seen.has(row.path));
