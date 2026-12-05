@@ -20089,6 +20089,28 @@ function isFigmaFirstImportSubsetBlocked(project) {
   return [...(project.files || []), ...(project.pendingFiles || [])].some(file => file && file.source === 'figma-auto');
 }
 
+// Correction 1 (F5): one main-side predicate, at prepare, at issuance and in
+// projects:package, so no review and no package silently leaves out Figma
+// (Figma-only projects with zero local assets included).  It refuses while a
+// first-import run exists (the existing "still reading" result), for a
+// watching, linked project that has not imported its file, and for an
+// Existing Assets decision that is owed but not presentable (both with the
+// existing retry message).  Returns the refusal, or null.
+function getFigmaFirstImportReviewRefusal(project) {
+  if (!project) return null;
+  const run = figmaFirstImportRuns.get(project.id);
+  if (run) return figmaStillReadingResult(getFigmaFirstImportReadBytes(run));
+  const blocked = () => ({ error: figmaPackageTransferBlocks.get(project.id) || FIGMA_PACKAGE_TRANSFER_ERROR });
+  if (getActiveWatchingActivationToken(project.id) !== null && projectLinksFigmaForImport(project) &&
+      classifyFigmaImportState(project) === 'not-imported') {
+    return blocked();
+  }
+  if (project.assetBaseline?.status === 'decision-required' && !isExistingAssetsDecisionPresentable(project)) {
+    return blocked();
+  }
+  return null;
+}
+
 // --- One Package click (relay 1) ---
 // How long one pre-scan call waits for the click's import before it answers
 // "running" (the renderer asks again at once, under its own 12 s limit).
@@ -20097,6 +20119,11 @@ const FIGMA_PACKAGE_IMPORT_WAIT_SLICE_MS = 10 * 1000;
 // operation stopped while it waited: the package scan ends with no payload
 // and never falls through to an ordinary scan of the changed project.
 const FIGMA_FIRST_IMPORT_CLICK_STOPPED = Object.freeze({ figmaFirstImportClickStopped: true });
+// Correction 1 (F5): what projects:pre-package-scan answers for it (Neon's
+// typed result); the renderer then resets Package and opens no review.
+function figmaFirstImportClickStoppedResult() {
+  return { figmaImport: { outcome: 'stopped' } };
+}
 
 function getFigmaFirstImportReadBytes(run) {
   const owner = run && run.readOwner;
@@ -20128,35 +20155,50 @@ async function continuePackageThroughFigmaFirstImport(projectId) {
   // Ordinary authorization before any status is disclosed.
   const operation = captureProjectOperation(projectId);
   if (!operation) return null;
+  // Correction 1 (F5): the click is fenced locally on its Figma link and
+  // connection too (captureProjectOperation is unchanged).
+  const clickScopeRevision = getFigmaScopeRevision(projectId);
+  const clickConnectionGeneration = figmaConnectionGeneration;
+  const clickCurrent = () => operation.current() &&
+    getFigmaScopeRevision(projectId) === clickScopeRevision &&
+    figmaConnectionGeneration === clickConnectionGeneration;
   try {
     const { result, run } = await startOrJoinFigmaFirstImport(projectId, 'package');
-    if (!operation.current()) return FIGMA_FIRST_IMPORT_CLICK_STOPPED;
+    if (!clickCurrent()) return FIGMA_FIRST_IMPORT_CLICK_STOPPED;
     if (result.outcome === 'not-owed') return null;
     if (result.outcome === 'refused') {
-      if (result.reason === 'package-in-progress') {
-        return createPackageReviewErrorResult(projectId, 'package_scan_incomplete', {
-          failurePhase: 'pre-package-scan-in-flight',
-          phaseElapsedMs: 0,
-        }, false);
+      // No refusal falls through to the ordinary scan of a project that owes
+      // its import (Fable's mapping, existing results only).
+      switch (result.reason) {
+        case 'package-in-progress':
+          return createPackageReviewErrorResult(projectId, 'package_scan_incomplete', {
+            failurePhase: 'pre-package-scan-in-flight',
+            phaseElapsedMs: 0,
+          }, false);
+        case 'rate-limited':
+          updateFigmaSessionRateLimitWarning(projectId, getFigmaRateLimitRetryAt(projectId));
+          sendToRenderer('project:updated', { projectId });
+          return figmaFirstImportPackageBlocked(projectId);
+        case 'superseded':
+        case 'paused':
+        case 'account':
+        case 'project-not-found':
+          return FIGMA_FIRST_IMPORT_CLICK_STOPPED;
+        default:
+          // not-connected, lookup-failed, timeout, link-updating,
+          // figma-read-in-progress, start-failed and anything else: the
+          // existing retry message (prepare answers the same for this project).
+          return figmaFirstImportPackageBlocked(projectId);
       }
-      if (result.reason === 'rate-limited') {
-        updateFigmaSessionRateLimitWarning(projectId, getFigmaRateLimitRetryAt(projectId));
-        sendToRenderer('project:updated', { projectId });
-        return figmaFirstImportPackageBlocked(projectId);
-      }
-      if (result.reason === 'not-connected' || result.reason === 'lookup-failed' || result.reason === 'timeout') {
-        return figmaFirstImportPackageBlocked(projectId);
-      }
-      return null;
     }
-    if (!run) return null;
+    if (!run) return figmaFirstImportPackageBlocked(projectId);
     let timer = null;
     const outcome = await Promise.race([
       run.finished.promise,
       new Promise(resolve => { timer = setTimeout(() => resolve(null), FIGMA_PACKAGE_IMPORT_WAIT_SLICE_MS); }),
     ]);
     if (timer) clearTimeout(timer);
-    if (!operation.current()) return FIGMA_FIRST_IMPORT_CLICK_STOPPED;
+    if (!clickCurrent()) return FIGMA_FIRST_IMPORT_CLICK_STOPPED;
     if (!outcome) return { figmaImport: figmaFirstImportStatusResult(run, 'running') };
     if (outcome.kind === 'released-complete') return null;
     // Released incomplete, or nothing could be imported: no package, with the
@@ -28857,7 +28899,7 @@ registerTrustedIpcHandler('projects:pre-package-scan', async (event, projectId) 
   const firstImport = await continuePackageThroughFigmaFirstImport(projectId);
   // A click stopped while it waited (pause, delete, another project, its
   // scope moved): no stale payload, as a stopped package scan returns.
-  if (firstImport === FIGMA_FIRST_IMPORT_CLICK_STOPPED) return null;
+  if (firstImport === FIGMA_FIRST_IMPORT_CLICK_STOPPED) return figmaFirstImportClickStoppedResult();
   if (firstImport) return firstImport;
   if (scanInFlight.has(projectId)) {
     return createPackageReviewErrorResult(projectId, 'package_scan_incomplete', {
@@ -29887,6 +29929,23 @@ end if`;
     if (teamIds.length > 0 || fileKeys.length > 0) {
       if (!operationCurrent()) return null;
       if (isFigmaScopeUpdatePending(projectId)) {
+        figmaPackageError = FIGMA_PACKAGE_TRANSFER_ERROR;
+        figmaPackageTransferBlocks.set(projectId, figmaPackageError);
+        project.files = deduplicateFiles(project.files);
+        clearFileVisualProjectCache(projectId);
+        const currentProject = getProjects().find(item => item.id === projectId) || project;
+        return {
+          files: getIllustratorScopedProjectView(currentProject).files,
+          newCount,
+          error: figmaPackageError,
+        };
+      }
+      // Correction 1 (F5): the ordinary scan never ingests a first import a
+      // watching project still owes (that import is staged, never ingested
+      // here).  Paused (D-13) and incomplete (D-3) projects keep their paths.
+      const firstImportState = classifyFigmaImportState(latestProject);
+      if ((firstImportState === 'not-imported' || firstImportState === 'importing') &&
+          getActiveWatchingActivationToken(projectId) !== null) {
         figmaPackageError = FIGMA_PACKAGE_TRANSFER_ERROR;
         figmaPackageTransferBlocks.set(projectId, figmaPackageError);
         project.files = deduplicateFiles(project.files);
@@ -32780,6 +32839,9 @@ async function issuePackageReviewSnapshot(projectId, manifest, destinationBindin
     // anyway); otherwise Crate is still reading the file.
     return { error: figmaPackageTransferBlocks.get(projectId) || FIGMA_STILL_READING_ERROR };
   }
+  // Correction 1 (F5): the same predicate as prepare and projects:package.
+  const figmaFirstImportRefusal = getFigmaFirstImportReviewRefusal(getProjectByIdFast(projectId));
+  if (figmaFirstImportRefusal) return figmaFirstImportRefusal;
   cleanExpiredPackageReviewTokens();
   invalidatePackageReviewForProject(projectId);
   const token = crypto.randomUUID();
@@ -32968,6 +33030,13 @@ registerTrustedIpcHandler('projects:prepare-package-review', async (event, proje
   flushFigmaFirstImportEffects(projectId);
   if (Number.isSafeInteger(getProjectByIdFast(projectId)?.figmaFirstImportEffectsPendingAt)) {
     completeFigmaFirstImportDecisionEffects(projectId);
+  }
+  // Correction 1 (F5, F1): the Figma reason comes before any Existing Assets
+  // answer (asset_baseline_decision_required is decided later, in the build).
+  const figmaFirstImportRefusal = getFigmaFirstImportReviewRefusal(getProjectByIdFast(projectId));
+  if (figmaFirstImportRefusal) {
+    if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(projectId, preScanProofToken);
+    return figmaFirstImportRefusal;
   }
   const accountAuthorization = capturePackageReviewAuthorization();
   if (packageInFlight) {
@@ -34794,6 +34863,13 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
   if (!isPackageActivationCurrent()) {
     if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(id, preScanProofToken);
     return { error: 'stale_activation' };
+  }
+  // Correction 1 (F5): the explicit package guard, the same predicate as
+  // prepare and issuance (an older valid token cannot package past it).
+  const figmaFirstImportRefusal = getFigmaFirstImportReviewRefusal(getProjectByIdFast(id));
+  if (figmaFirstImportRefusal) {
+    if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(id, preScanProofToken);
+    return figmaFirstImportRefusal;
   }
 
   const figmaPackageError = figmaPackageTransferBlocks.get(id);

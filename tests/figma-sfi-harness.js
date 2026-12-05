@@ -530,7 +530,8 @@ Module.prototype._compile = function compileWithSfiAccessors(content, filename) 
       // Correction 1: every first-import map of a project, and the discard.
       ' maps: () => ({ runs: figmaFirstImportRuns, intents: figmaFirstImportIntents, pendingEffects: figmaFirstImportPendingEffectRuns,' +
       ' containerRevisions: figmaContainerRevisions, containerTracking: figmaContainerTracking, epochs: figmaFirstImportEpochs,' +
-      ' cleanupJobs: (typeof figmaUnlinkCleanupJobs === "undefined" ? null : figmaUnlinkCleanupJobs) }),' +
+      ' cleanupJobs: (typeof figmaUnlinkCleanupJobs === "undefined" ? null : figmaUnlinkCleanupJobs),' +
+      ' transferBlocks: figmaPackageTransferBlocks, figmaInProgress, reviewTokens: currentPackageReviewTokenByProject }),' +
       ' discard: (id, reason) => (typeof discardFigmaFirstImportRun === "function" ? discardFigmaFirstImportRun(id, reason) : null),' +
       // F4 (UR-09): the hoisted rebase exclusion test and the canonical predicate.
       ' rebaseExclusionTest: (project) => (typeof createFigmaRebaseExclusionTest === "function" ? createFigmaRebaseExclusionTest(project) : null),' +
@@ -567,6 +568,13 @@ Module.prototype._compile = function compileWithSfiAccessors(content, filename) 
       ' const hook = globalThis.__crateSfiBeforeCleanup; const hold = hook && hook(job.projectId, job); if (hold) await hold; return original(job); }; }\n';
     content += '\n;if (typeof readFigmaUnlinkCleanupRows === "function") { const original = readFigmaUnlinkCleanupRows; let reads = 0; readFigmaUnlinkCleanupRows = function (projectId) {' +
       ' const hook = globalThis.__crateSfiCleanupRead; if (hook) hook(projectId, ++reads); return original(projectId); }; }\n';
+    // F5 seams: a click whose continuation falls through to the ordinary scan
+    // (the backstop is then the only guard), and a hook awaited right before
+    // a review is issued (the issuance guard is then the only guard).
+    content += '\n;if (typeof continuePackageThroughFigmaFirstImport === "function") { const original = continuePackageThroughFigmaFirstImport; continuePackageThroughFigmaFirstImport = async function (projectId) {' +
+      ' if (globalThis.__crateSfiBypassClick === projectId) return null; return original(projectId); }; }\n';
+    content += '\n;if (typeof issuePackageReviewSnapshot === "function") { const original = issuePackageReviewSnapshot; issuePackageReviewSnapshot = async function (projectId, ...rest) {' +
+      ' const hook = globalThis.__crateSfiBeforeIssue; if (hook) { globalThis.__crateSfiBeforeIssue = null; await hook(projectId); } return original(projectId, ...rest); }; }\n';
     content += '\n;if (typeof createRendererFilePresentation === "function") { const original = createRendererFilePresentation; createRendererFilePresentation = async function (...args) {' +
       ' const hook = globalThis.__crateSfiDuringIssue; const id = args[0] && args[0].id;' +
       ' if (hook && id && currentPackageReviewTokenByProject.has(id)) { globalThis.__crateSfiDuringIssue = null; await hook(id); }' +
@@ -710,6 +718,8 @@ async function resetSfiState() {
   globalThis.__crateSfiAfterReleaseWork = null;
   globalThis.__crateSfiBeforeCleanup = null;
   globalThis.__crateSfiCleanupRead = null;
+  globalThis.__crateSfiBypassClick = null;
+  globalThis.__crateSfiBeforeIssue = null;
   fetchHandler = async () => ({ ok: false, status: 500, json: async () => ({}) });
   await callIpc('projects:delete-all');
   await waitFor(() => globalThis.__crateSfiTest.runs.size === 0, 'no first-import run is left', 5000);

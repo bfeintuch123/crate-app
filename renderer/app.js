@@ -6483,6 +6483,12 @@ function isFigmaImportStillRunning(scanResult) {
   return outcome === 'started' || outcome === 'running';
 }
 
+// Correction 1 (F5): the click's import was stopped by an explicit pause,
+// relink or similar while it waited.  Package resets; no review is opened.
+function isFigmaImportStopped(scanResult) {
+  return !!(scanResult && scanResult.figmaImport && scanResult.figmaImport.outcome === 'stopped');
+}
+
 // PR-3b-3: a package scan whose Figma read did not finish in its wait.  The
 // read goes on in the background, so trying again soon can succeed.
 const FIGMA_STILL_READING_ERROR_CODE = 'figma_still_reading';
@@ -6563,6 +6569,7 @@ async function showPackageModal({
         ]);
         if (!isCurrentRequest()) return false;
       }
+      if (isFigmaImportStopped(scanResult)) return false;
       if (typeof scanResult?.proofHandoffToken === 'string' && scanResult.proofHandoffToken) {
         preScanProofToken = scanResult.proofHandoffToken;
       }
@@ -6782,6 +6789,11 @@ async function confirmPackage() {
         new Promise(resolve => setTimeout(() => resolve(null), 12000))
       ]);
       if (!isCurrentConfirmation()) return;
+    }
+    if (isFigmaImportStopped(scanResult)) {
+      state.packageReviewToken = null;
+      notifyPackageReviewClosed(project.id, reviewToken);
+      return;
     }
     const preScanProofToken = typeof scanResult?.proofHandoffToken === 'string' && scanResult.proofHandoffToken
       ? scanResult.proofHandoffToken

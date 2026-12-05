@@ -2062,6 +2062,220 @@ test(`OC-04 (${BACKEND}) at the HTTP boundary: one Package click reads the docum
 });
 
 // ---------- Relay 2 (Bryant's approved choices) ----------
+// ---------- Correction 1, F5: one Package click is checked through to the package ----------
+// OC-07..12 are Fable's; OC-13 covers the issuance guard on its own.
+
+const TRANSFER_ERROR = 'Crate could not securely retrieve all Figma assets. No package was written. Try again.';
+const STOPPED = { figmaImport: { outcome: 'stopped' } };
+
+async function capturePrePackageLines(fn) {
+  const lines = [];
+  const original = console.log;
+  console.log = (...args) => {
+    const line = args.map(String).join(' ');
+    if (line.includes('(pre-package)')) lines.push(line);
+    else original(...args);
+  };
+  try {
+    return { result: await fn(), lines };
+  } finally {
+    console.log = original;
+  }
+}
+
+function addLocalAsset(projectId, name) {
+  const filePath = require('path').join(h.TEST_HOME, 'Desktop', 'oc-local', `${projectId}-${name}`);
+  fs.mkdirSync(require('path').dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, `local bytes ${name}`);
+  h.sfi().mutate(projectId, (current) => {
+    current.files.push({ id: `${name}-row`, path: filePath, name, ext: '.png', addedAt: Date.now(), source: 'manual' });
+    return current;
+  });
+  return filePath;
+}
+
+const relinkToFB = (projectId) => h.callIpc('projects:set-figma-link', projectId, {
+  action: 'replace', url: 'https://www.figma.com/file/FB/Synthetic-File?page-id=1%3A1', scopeMode: 'current-page',
+});
+
+test(`OC-07 (${BACKEND}) a refused start on a never-imported project never enters the ordinary Figma ingest, and neither does a click that falls through`, async () => {
+  const cases = {
+    'not-connected': async () => {},
+    'link-updating': async (project) => {
+      let releaseCheck;
+      const gate = new Promise(resolve => { releaseCheck = resolve; });
+      h.setLinkValidation(async (fileKey, scopeEntry) => { await gate; return validLinkScope(scopeEntry); });
+      const saving = relinkToFB(project.id);
+      await h.sleep(20);
+      return async () => { releaseCheck(); await saving; };
+    },
+    'figma-read-in-progress': async (project) => {
+      h.sfi().maps().figmaInProgress.add(project.id);
+      return async () => { h.sfi().maps().figmaInProgress.delete(project.id); };
+    },
+    // The backstop alone: the click's continuation falls through.
+    'fall-through': async (project) => {
+      globalThis.__crateSfiBypassClick = project.id;
+      return async () => { globalThis.__crateSfiBypassClick = null; };
+    },
+  };
+  for (const [name, arrange] of Object.entries(cases)) {
+    const project = await h.createSfiProject(`OC07 ${name}`, 'FA');
+    if (name !== 'not-connected') h.setToken('synthetic-token');
+    h.setDownloadBytes();
+    h.setScanResult(h.sfiScanResult('FA', [h.sfiAsset('FA', 0)]));
+    const undo = await arrange(project);
+    const scansBefore = h.getScanInvocationCount();
+    const { result, lines } = await capturePrePackageLines(() => h.callIpcRaw('projects:pre-package-scan', project.id));
+    assert.equal(result && result.error, TRANSFER_ERROR, `${name}: the existing retry message`);
+    assert.equal(lines.filter(line => line.includes('scan config (pre-package)')).length, 0, `${name}: the ordinary Figma pass never started`);
+    if (name !== 'link-updating') assert.equal(h.getScanInvocationCount(), scansBefore, `${name}: no Figma read`);
+    assert.equal(h.figmaRows(await h.projectById(project.id)).length, 0, `${name}: nothing ingested`);
+    if (undo) await undo();
+    await h.resetSfiState();
+  }
+});
+
+test(`OC-08 (${BACKEND}) a scope change during the click's start or its wait stops the click; no block is left on the new link`, async () => {
+  // During the start (token lookup held).
+  const first = await h.createSfiProject('OC08 Start', 'FA');
+  let releaseLookup;
+  const lookupGate = new Promise(resolve => { releaseLookup = resolve; });
+  let lookupStarted;
+  const lookupStartedPromise = new Promise(resolve => { lookupStarted = resolve; });
+  h.setTokenLookup(async (call) => {
+    if (call === 1) { lookupStarted(); await lookupGate; }
+    return 'synthetic-token';
+  });
+  h.setDownloadBytes();
+  h.setScanResult(h.sfiScanResult('FA', [h.sfiAsset('FA', 0)]));
+  h.setLinkValidation(async (fileKey, scopeEntry) => validLinkScope(scopeEntry));
+  const click = h.callIpcRaw('projects:pre-package-scan', first.id);
+  await lookupStartedPromise;
+  h.setScanResult(h.sfiScanResult('FB', [h.sfiAsset('FB', 0)]));
+  assert.equal((await relinkToFB(first.id)).success, true);
+  assert.deepEqual(await click, STOPPED, 'the click stopped during its start');
+  assert.equal(h.sfi().maps().transferBlocks.has(first.id), false, 'no block on the new link');
+  releaseLookup();
+  await h.resetSfiState();
+
+  // During the wait (the run held while staging).
+  const second = await h.createSfiProject('OC08 Wait', 'FA');
+  h.setToken('synthetic-token');
+  h.setScanResult(h.sfiScanResult('FA', [h.sfiAsset('FA', 0)]));
+  h.setLinkValidation(async (fileKey, scopeEntry) => validLinkScope(scopeEntry));
+  const hold = holdBeforeDelta(second.id);
+  const waiting = h.callIpcRaw('projects:pre-package-scan', second.id);
+  await hold.reached;
+  h.setScanResult(h.sfiScanResult('FB', [h.sfiAsset('FB', 0)]));
+  assert.equal((await relinkToFB(second.id)).success, true);
+  assert.deepEqual(await waiting, STOPPED, 'the click stopped during its wait');
+  assert.equal(h.sfi().maps().transferBlocks.has(second.id), false, 'no block on the new link');
+  hold.release();
+});
+
+test(`OC-09 (${BACKEND}) a pause during the click's wait, with local files: the click stops and no review is issued by it`, async () => {
+  const project = await h.createSfiProject('OC09 Pause', 'FA');
+  addLocalAsset(project.id, 'oc09-local.png');
+  h.setToken('synthetic-token');
+  h.setDownloadBytes();
+  h.setScanResult(h.sfiScanResult('FA', [h.sfiAsset('FA', 0)]));
+  const hold = holdBeforeDelta(project.id);
+  const waiting = h.callIpcRaw('projects:pre-package-scan', project.id);
+  await hold.reached;
+  await h.callIpcRaw('projects:pause', project.id);
+  assert.deepEqual(await waiting, STOPPED, 'the click stopped');
+  assert.equal(h.sfi().maps().reviewTokens.has(project.id), false, 'no review token');
+  assert.equal(h.sfi().maps().transferBlocks.has(project.id), false, 'no block from a stopped click');
+  hold.release();
+});
+
+test(`OC-10 (${BACKEND}) an older valid review token cannot package while the click's start is held past the renderer's timeout`, async () => {
+  const project = await h.createSfiProject('OC10 Older Token', 'FA');
+  addLocalAsset(project.id, 'oc10-local.png');
+  // A review issued while paused (D-13 path), then watching again.
+  await h.callIpcRaw('projects:pause', project.id);
+  const review = await h.callIpcRaw('projects:prepare-package-review', project.id);
+  assert.equal(typeof review.token, 'string', `a review token: ${JSON.stringify(review && review.error)}`);
+  await h.callIpcRaw('projects:start-watching', project.id);
+  let releaseLookup;
+  const lookupGate = new Promise(resolve => { releaseLookup = resolve; });
+  let lookupStarted;
+  const lookupStartedPromise = new Promise(resolve => { lookupStarted = resolve; });
+  h.setTokenLookup(async (call) => {
+    if (call === 1) { lookupStarted(); await lookupGate; }
+    return 'synthetic-token';
+  });
+  h.setDownloadBytes();
+  h.setScanResult(h.sfiScanResult('FA', [h.sfiAsset('FA', 0)]));
+  const click = h.callIpcRaw('projects:pre-package-scan', project.id);
+  await lookupStartedPromise;
+  assert.equal(h.sfi().runs.get(project.id)?.phase, 'starting', 'the click\'s start is held');
+  // The renderer stopped waiting (12 s) and confirms the older review.
+  const outDir = require('path').join(h.TEST_HOME, 'oc10-out');
+  const result = await h.callIpcRaw('projects:package', project.id, outDir, review.token);
+  assert.notEqual(result && result.success, true, 'nothing is packaged');
+  assert.equal(result.error, 'figma_still_reading', 'the existing "still reading" result');
+  assert.equal(fs.existsSync(outDir), false, 'no folder is written');
+  releaseLookup();
+  await click;
+});
+
+test(`OC-11 (${BACKEND}) a Figma-only project whose click stopped: no review and no package`, async () => {
+  const project = await h.createSfiProject('OC11 Figma Only', 'FA');
+  h.setToken('synthetic-token');
+  h.setScanResult(h.sfiScanResult('FA', [h.sfiAsset('FA', 0)]));
+  h.setLinkValidation(async (fileKey, scopeEntry) => validLinkScope(scopeEntry));
+  // The new link cannot import (no token any more), so the project stays owed.
+  const hold = holdBeforeDelta(project.id);
+  const waiting = h.callIpcRaw('projects:pre-package-scan', project.id);
+  await hold.reached;
+  h.setToken(null);
+  assert.equal((await relinkToFB(project.id)).success, true);
+  assert.deepEqual(await waiting, STOPPED);
+  hold.release();
+  await h.waitFor(() => !h.sfi().runs.has(project.id), 'no run');
+  const review = await h.callIpcRaw('projects:prepare-package-review', project.id);
+  assert.equal(review.token, undefined, 'no review');
+  assert.equal(review.error, TRANSFER_ERROR, 'the existing retry message');
+  const outDir = require('path').join(h.TEST_HOME, 'oc11-out');
+  const result = await h.callIpcRaw('projects:package', project.id, outDir, review.token);
+  assert.notEqual(result && result.success, true, 'no package');
+  assert.equal(fs.existsSync(outDir), false);
+});
+
+test(`OC-12 (${BACKEND}) a click whose import failed with zero rows, on a project with local files: prepare refuses`, async () => {
+  const project = await h.createSfiProject('OC12 Failed', 'FA');
+  addLocalAsset(project.id, 'oc12-local.png');
+  h.setToken('synthetic-token');
+  h.setFetchHandler(async () => ({ ok: false, status: 500, json: async () => ({}) }));
+  h.setScanResult(h.sfiScanResult('FA', [h.sfiAsset('FA', 0), h.sfiAsset('FA', 1)]));
+  const scan = await h.callIpcRaw('projects:pre-package-scan', project.id);
+  assert.equal(scan && scan.error, TRANSFER_ERROR, 'the click reports the failure');
+  assert.equal(h.figmaRows(await h.projectById(project.id)).length, 0, 'zero rows');
+  const review = await h.callIpcRaw('projects:prepare-package-review', project.id);
+  assert.equal(review.token, undefined, 'no review that leaves Figma out');
+  assert.equal(review.error, TRANSFER_ERROR);
+});
+
+test(`OC-13 (${BACKEND}) a Figma link saved while a review is built: issuance refuses`, async () => {
+  const created = await h.callIpc('projects:create', 'OC13 Issuance', 'branding', 'current-page', null);
+  assert.ok(created && created.id);
+  addLocalAsset(created.id, 'oc13-local.png');
+  h.setLinkValidation(async (fileKey, scopeEntry) => validLinkScope(scopeEntry));
+  globalThis.__crateSfiBeforeIssue = async (projectId) => {
+    if (projectId !== created.id) return;
+    // No token: the link save's own import cannot start, so the project owes it.
+    assert.equal((await h.callIpc('projects:set-figma-link', created.id, {
+      action: 'replace', url: 'https://www.figma.com/file/FA/Synthetic-File?page-id=1%3A1', scopeMode: 'current-page',
+    })).success, true);
+  };
+  const review = await h.callIpcRaw('projects:prepare-package-review', created.id);
+  assert.equal(globalThis.__crateSfiBeforeIssue, null, 'the review reached issuance');
+  assert.equal(review.token, undefined, 'no token for a review that leaves Figma out');
+  assert.equal(review.error, TRANSFER_ERROR);
+});
+
 const pathModule = require('path');
 
 test(`TR-01 (${BACKEND}) creating a project with a Figma link starts its first import (a link save) with no Scan Now`, async () => {
