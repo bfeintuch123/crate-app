@@ -102,21 +102,34 @@ global.clearInterval = function trackedClearInterval(timer) {
   return originalClearInterval(timer);
 };
 
+// PR-7: timeout callbacks are recorded too, so a test can fire the shared
+// Figma request scheduler's timer.
+const activeTimeoutCallbacks = new Map();
+
 global.setTimeout = function trackedSetTimeout(fn, delay, ...args) {
   let timer;
   const wrapped = (...wrappedArgs) => {
     activeTimeouts.delete(timer);
+    activeTimeoutCallbacks.delete(timer);
     return fn(...wrappedArgs);
   };
   timer = originalSetTimeout(wrapped, delay, ...args);
   activeTimeouts.add(timer);
+  activeTimeoutCallbacks.set(timer, { fn, delay, args });
   return timer;
 };
 
 global.clearTimeout = function trackedClearTimeout(timer) {
   activeTimeouts.delete(timer);
+  activeTimeoutCallbacks.delete(timer);
   return originalClearTimeout(timer);
 };
+
+// The armed timer of the shared Figma request scheduler (plan PR-7), which
+// replaced the per-project 60 s interval.
+function figmaSchedulerTimers() {
+  return [...activeTimeoutCallbacks.values()].filter(entry => entry.fn && entry.fn.name === 'figmaRequestSchedulerFire');
+}
 
 function clearTrackedTimers() {
   for (const timer of [...activeIntervals]) {
@@ -320,7 +333,28 @@ class PackageTransactionUtilityProcessStub extends EventEmitter {
   }
 }
 
+// PR-7 fix round 3 (D5): the key of Crate's local rate-limit records is
+// protected with safeStorage.  This stand-in is reversible so tests can key
+// file hashes the way the app does; `fakeSafeStorageAvailable` turns it off.
+let fakeSafeStorageAvailable = true;
+let fakeQuotaSecretHex = null;
+const fakeSafeStorage = {
+  isEncryptionAvailable: () => fakeSafeStorageAvailable,
+  encryptString(text) {
+    if (/^[0-9a-f]{64}$/.test(text)) fakeQuotaSecretHex = text;
+    return Buffer.from(`fake-safe:${text}`, 'utf8');
+  },
+  decryptString(buffer) {
+    const text = Buffer.from(buffer).toString('utf8');
+    if (!text.startsWith('fake-safe:')) throw new Error('undecryptable');
+    const value = text.slice('fake-safe:'.length);
+    if (/^[0-9a-f]{64}$/.test(value)) fakeQuotaSecretHex = value;
+    return value;
+  },
+};
+
 const electronStub = {
+  safeStorage: fakeSafeStorage,
   app: {
     requestSingleInstanceLock: () => true,
     quit: () => { appQuitRequested = true; },
@@ -752,6 +786,63 @@ async function resetProjects() {
   }
 }
 
+// PR-7: Crate's local rate-limit records (fix round 3, version 3) are keyed
+// by HMACs of the Figma identity and of file keys.  Each test runs as its
+// own Figma identity; these helpers write and read its record.
+let testFigmaIdentity = null;
+function ensureTestQuotaSecret() {
+  if (fakeQuotaSecretHex) return;
+  const hex = crypto.randomBytes(32).toString('hex');
+  const secretPath = path.join(TEST_USER_DATA, 'secrets', 'figma-quota-key.bin');
+  fs.mkdirSync(path.dirname(secretPath), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(secretPath, fakeSafeStorage.encryptString(hex), { mode: 0o600 });
+}
+function testQuotaHash(kind, value) {
+  ensureTestQuotaSecret();
+  return crypto.createHmac('sha256', Buffer.from(fakeQuotaSecretHex, 'hex')).update(`${kind}:${value}`).digest('hex').slice(0, 16);
+}
+function testQuotaMonth(now = Date.now()) {
+  const date = new Date(now);
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
+}
+function setFigmaTestRateLimitPolicy({
+  seat = null, seatFiles = ['FIG22'], plans = {}, identity = testFigmaIdentity, cooldowns = {}, monthlyFiles = {}, readFiles = [],
+} = {}) {
+  const now = Date.now();
+  const files = Object.fromEntries(Object.entries(plans).map(([fileKey, plan]) => [testQuotaHash('file', fileKey), { plan, at: now }]));
+  const identityFiles = {};
+  for (const fileKey of seat ? seatFiles : []) identityFiles[testQuotaHash('file', fileKey)] = { seat, seatAt: now, readAt: null };
+  for (const fileKey of readFiles) {
+    const hash = testQuotaHash('file', fileKey);
+    identityFiles[hash] = { ...(identityFiles[hash] || { seat: null, seatAt: null }), readAt: now };
+  }
+  const monthly = {
+    month: testQuotaMonth(now),
+    files: Object.fromEntries(Object.entries(monthlyFiles).map(([fileKey, count]) => [testQuotaHash('file', fileKey), count])),
+    planTotals: {},
+  };
+  fakeStoreInstance.set('figmaQuotaRecords', {
+    version: 3,
+    current: identity,
+    files,
+    identities: identity ? { [identity]: { usedAt: now, cooldowns, files: identityFiles, monthly } } : {},
+    unkeyed: { cooldowns: identity ? {} : cooldowns, monthly: { month: testQuotaMonth(now), files: {}, planTotals: {} } },
+  });
+}
+function readTestQuotaRecords() {
+  return fakeStoreInstance.get('figmaQuotaRecords') || null;
+}
+function readTestQuotaIdentity(identity = testFigmaIdentity) {
+  const records = readTestQuotaRecords();
+  return records && records.identities ? records.identities[identity] || null : null;
+}
+
+// A Dev/Full seat on a Professional file (its own 429 said so): Crate may
+// read it on a timer.
+function openFigmaTier1ForTests(fileKey = 'FIG22') {
+  setFigmaTestRateLimitPolicy({ seat: 'high', seatFiles: [fileKey], plans: { [fileKey]: 'pro' } });
+}
+
 async function cleanupProjectsAndTimers() {
   armProjectsReadFailureAfterSet = false;
   remainingProjectsReadFailures = 0;
@@ -771,6 +862,18 @@ async function cleanupProjectsAndTimers() {
   fetchHandler = async () => ({ ok: false, status: 500, json: async () => ({}) });
   await callIpc('settings:update', 'includeDiagnosticReport', false);
   await callIpc('projects:delete-all');
+  // PR-7: the rate-limit records and request budgets belong to a Figma
+  // identity and outlive a test; each test starts with none, as a Figma
+  // identity of its own (its own per-minute budget).
+  fakeStoreInstance.delete('figmaRateLimitPolicy');
+  fakeStoreInstance.delete('figmaQuotaRecords');
+  fakeSafeStorageAvailable = true;
+  testFigmaIdentity = crypto.randomBytes(8).toString('hex');
+  nextFigmaTokenVerification = { valid: true, identity: testFigmaIdentity };
+  await callIpc('figma:connect', 'cleanup-token');
+  nextFigmaTokenVerification = { valid: true };
+  storedFigmaToken = null;
+  fakeStoreInstance.delete('figmaRequestState');
   removeUnsafeTestCacheEntries();
   await waitForCacheCleanupSettled();
   clearTrackedTimers();
@@ -3031,6 +3134,11 @@ test('a valid-at-creation Figma link records a persistent warning if the connect
   assert.equal(fs.existsSync(blockedOutput), false);
   assert.equal(fakeStoreInstance.get('usage.packagesThisMonth'), usageBeforeBlockedPackage);
 
+  // PR-7 fix round 3 (C7): a connect verifies the page only of a file open
+  // to background reads, as this one is (its own 429 showed a Dev/Full seat
+  // on a Professional plan); other files get a /meta check.
+  openFigmaTier1ForTests();
+  nextFigmaTokenVerification = { valid: true, identity: testFigmaIdentity };
   const validationCallsBeforeReconnect = figmaLinkValidationCalls.length;
   nextFigmaLinkValidation = { valid: false, reason: 'access-denied' };
   const inaccessibleReconnect = await callIpc('figma:connect', 'replacement-without-file-access');
@@ -5228,11 +5336,11 @@ async function fireFigmaPollTimerAndSettle(apiRequests) {
   // The poller starts after the project's first scan finishes.
   let pollers = [];
   for (let attempt = 0; attempt < 500; attempt++) {
-    pollers = [...activeIntervalCallbacks.values()].filter(entry => entry.delay === 60000);
+    pollers = figmaSchedulerTimers();
     if (pollers.length > 0) break;
     await new Promise(resolve => originalSetTimeout(resolve, 10));
   }
-  assert.equal(pollers.length, 1, 'one 60 s Figma poller is running');
+  assert.equal(pollers.length, 1, 'the shared Figma scheduler has a poll armed');
   const before = apiRequests.length;
   pollers[0].fn(...pollers[0].args);
   for (let attempt = 0; attempt < 100; attempt++) {
@@ -5243,6 +5351,8 @@ async function fireFigmaPollTimerAndSettle(apiRequests) {
 }
 
 test('an unchanged, completely read Figma file is polled with /meta only: no Tier 1, no /me', async () => {
+  // Timer reads of a changed file happen only where Figma's limits allow them.
+  openFigmaTier1ForTests();
   const apiRequests = [];
   let lastTouchedAt = '2026-12-01T10:00:00Z';
   useRealFigmaAutoTrackScan = true;
@@ -5439,7 +5549,10 @@ test('a scan still running when Figma is disconnected writes no Figma state afte
   assert.notEqual(fresh.figmaSession.trackedFiles[0].fileFetchStatus, 'success');
 });
 
-test('disconnecting and connecting a token purges stored scan state, so the file is read again', async () => {
+// PR-7 fix round 4 (Fable r4 L3, Z2): a connect by ANOTHER Figma identity
+// purges the stored scan state, so that identity reads the file itself; the
+// same identity reuses it (D3, tested below).
+test('connecting another Figma identity purges stored scan state, so the file is read again', async () => {
   const project = await createConnectedFigmaProject('Figma Reconnect Purge');
   const apiRequests = [];
   useRealFigmaAutoTrackScan = true;
@@ -5457,9 +5570,10 @@ test('disconnecting and connecting a token purges stored scan state, so the file
 
   await callIpc('figma:disconnect');
   apiRequests.length = 0;
+  nextFigmaTokenVerification = { valid: true, identity: crypto.randomBytes(8).toString('hex') };
   const connected = await callIpc('figma:connect', 'figd_synthetic_test_token');
   assert.equal(connected.success, true);
-  assert.equal(await waitForRequest(apiRequests, '/v1/files/FIG22'), true, 'the new token reads the file again');
+  assert.equal(await waitForRequest(apiRequests, '/v1/files/FIG22'), true, 'the other identity reads the file itself');
 });
 
 test('changing the scope purges stored scan state and reads at once', async () => {
@@ -5482,7 +5596,8 @@ test('changing the scope purges stored scan state and reads at once', async () =
 
 test('on a low seat a timer poll never reads the document, even before the first read', async () => {
   const project = await createConnectedFigmaProject('Figma Low Seat Timer');
-  fakeStoreInstance.set('figmaRequestState', { rateLimitType: 'low', noMetaAt: null, noMetaCheckedAt: null });
+  fakeStoreInstance.set('figmaRequestState', { rateLimitType: null, noMetaAt: null, noMetaCheckedAt: null });
+  setFigmaTestRateLimitPolicy({ seat: 'low' });
   const apiRequests = [];
   useRealFigmaAutoTrackScan = true;
   fetchHandler = recordingFetch(apiRequests, async (endpoint) => {
@@ -5535,17 +5650,28 @@ test('stored scan state survives the launch-time account check, and a real sign-
   await new Promise(resolve => originalSetTimeout(resolve, 100));
   assert.equal(apiRequests.includes('/v1/files/FIG22'), false, 'the same account keeps its stored state');
 
-  // A real sign-out purges; the next read downloads the document again
-  // (signing back in resumes watching, which reads at once).
-  apiRequests.length = 0;
-  testAccountSession.publish('signed_out', 'Signed out of Crate.', null);
-  restoreTestAccount();
-  if (!(await waitForRequest(apiRequests, '/v1/files/FIG22'))) {
-    await callIpc('projects:start-watching', project.id);
-    await waitForRequest(apiRequests, '/v1/files/FIG22');
-  }
-  assert.equal(apiRequests.includes('/v1/files/FIG22'), true);
+  // A real sign-out purges the stored scan state.  PR-7 fix round 3 (C8):
+  // the file this Figma identity already read is not read again on its own;
+  // the row says to use Scan Now, and Scan Now reads it.
+  await assertSignInPurgeWaitsForScanNow(project, apiRequests,
+    () => testAccountSession.publish('signed_out', 'Signed out of Crate.', null));
 });
+
+async function assertSignInPurgeWaitsForScanNow(project, apiRequests, leave) {
+  apiRequests.length = 0;
+  leave();
+  restoreTestAccount();
+  if (!(await waitForRequest(apiRequests, '/v1/files/FIG22/meta'))) {
+    await callIpc('projects:start-watching', project.id);
+    await waitForRequest(apiRequests, '/v1/files/FIG22/meta');
+  }
+  await new Promise(resolve => originalSetTimeout(resolve, 100));
+  assert.equal(apiRequests.includes('/v1/files/FIG22'), false, 'no automatic re-read after the sign-in');
+  const tracked = (await callIpc('projects:get-all')).find(item => item.id === project.id).figmaSession.trackedFiles[0];
+  assert.match(tracked.warning || '', /^Use Scan Now in Settings to read this Figma file/, 'the purge left no stored result');
+  assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+  assert.equal(apiRequests.includes('/v1/files/FIG22'), true, 'Scan Now reads it');
+}
 
 test('after a 429 on the document, a later poll does not start a new cooldown from the stored result', async () => {
   const project = await createConnectedFigmaProject('Figma No Replayed Rate Limit');
@@ -5616,7 +5742,8 @@ test('a failed image download keeps the file from being skipped as unchanged', a
 
 test('a low-seat timer never sends the Tier 1 depth=1 version request', async () => {
   const project = await createConnectedFigmaProject('Figma Low Seat No Depth');
-  fakeStoreInstance.set('figmaRequestState', { rateLimitType: 'low', noMetaAt: null, noMetaCheckedAt: null });
+  fakeStoreInstance.set('figmaRequestState', { rateLimitType: null, noMetaAt: null, noMetaCheckedAt: null });
+  setFigmaTestRateLimitPolicy({ seat: 'low' });
   const apiRequests = [];
   useRealFigmaAutoTrackScan = true;
   fetchHandler = metaAndDocument(apiRequests, { '/v1/files/FIG22/meta': () => figmaApiResponse(403, {}) });
@@ -5636,14 +5763,8 @@ test('an account error with no identity purges stored scan state', async () => {
   useRealFigmaAutoTrackScan = true;
   fetchHandler = metaAndDocument(apiRequests);
   assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
-  apiRequests.length = 0;
-  testAccountSession.publish('error', 'Saved sign-in could not be opened securely.', null);
-  restoreTestAccount();
-  if (!(await waitForRequest(apiRequests, '/v1/files/FIG22'))) {
-    await callIpc('projects:start-watching', project.id);
-    await waitForRequest(apiRequests, '/v1/files/FIG22');
-  }
-  assert.equal(apiRequests.includes('/v1/files/FIG22'), true, 'the purge makes the next scan read again');
+  await assertSignInPurgeWaitsForScanNow(project, apiRequests,
+    () => testAccountSession.publish('error', 'Saved sign-in could not be opened securely.', null));
 });
 
 test('a 401 on the document read stops polling even when /meta failed for another reason', async () => {
@@ -5657,13 +5778,14 @@ test('a 401 on the document read stops polling even when /meta failed for anothe
   rendererMessages.length = 0;
   await callIpc('figma:scan-project', project.id);
   assert.equal(rendererMessages.some(message => message.channel === 'figma:auth-error'), true);
-  assert.equal([...activeIntervalCallbacks.values()].filter(entry => entry.delay === 60000).length, 0, 'polling stopped');
+  assert.equal(figmaSchedulerTimers().length, 0, 'polling stopped');
 });
 
 test('a low-seat initial scan does not run the depth=1 check once no /meta is known', async () => {
   const apiRequests = [];
   useRealFigmaAutoTrackScan = true;
-  fakeStoreInstance.set('figmaRequestState', { rateLimitType: 'low', noMetaAt: Date.now(), noMetaCheckedAt: null });
+  fakeStoreInstance.set('figmaRequestState', { rateLimitType: null, noMetaAt: Date.now(), noMetaCheckedAt: null });
+  setFigmaTestRateLimitPolicy({ seat: 'low' });
   fetchHandler = metaAndDocument(apiRequests, { '/v1/files/FIG22/meta': () => figmaApiResponse(403, {}) });
   try {
     const project = await createConnectedFigmaProject('Figma Low Seat Initial No Meta');
@@ -5680,11 +5802,11 @@ test('a low-seat initial scan does not run the depth=1 check once no /meta is kn
 
 async function waitForFigmaPollTimer() {
   for (let attempt = 0; attempt < 500; attempt++) {
-    const pollers = [...activeIntervalCallbacks.values()].filter(entry => entry.delay === 60000);
+    const pollers = figmaSchedulerTimers();
     if (pollers.length > 0) return pollers[0];
     await new Promise(resolve => originalSetTimeout(resolve, 10));
   }
-  assert.fail('a 60 s Figma poller is running');
+  assert.fail('the shared Figma scheduler has a poll armed');
 }
 
 const LANE_DOCUMENT = {
@@ -5727,6 +5849,7 @@ function abortableFigmaFetch(apiRequests, aborted, { holdDocument = () => null }
 }
 
 test('a timer read runs off the watcher slot: a package scan drains during it, joins it, and the file is read once', async () => {
+  openFigmaTier1ForTests();
   const project = await createConnectedFigmaProject('Figma Lane Join');
   const poller = await waitForFigmaPollTimer();
   const apiRequests = [];
@@ -5948,7 +6071,8 @@ test('a low-seat timer deferral never replaces a held Scan Now read: its asset l
     assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
     await waitForProject(project.id, item => figmaAutoCount(item) === 1, 'the first asset is imported');
     await callIpc('projects:set-existing-assets-decision', project.id, 'include');
-    fakeStoreInstance.set('figmaRequestState', { rateLimitType: 'low', noMetaAt: null, noMetaCheckedAt: null });
+    fakeStoreInstance.set('figmaRequestState', { rateLimitType: null, noMetaAt: null, noMetaCheckedAt: null });
+    setFigmaTestRateLimitPolicy({ seat: 'low' });
     state.version = '8';
     state.images = ['img-a', 'img-b'];
     const review = await callIpcRaw('projects:prepare-package-review', project.id);
@@ -5981,7 +6105,8 @@ test('a timer result decided before a package scan\'s own pass does not land aft
   try {
     assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
     assert.equal(figmaAutoCount(await projectById(project.id)), 1);
-    fakeStoreInstance.set('figmaRequestState', { rateLimitType: 'low', noMetaAt: null, noMetaCheckedAt: null });
+    fakeStoreInstance.set('figmaRequestState', { rateLimitType: null, noMetaAt: null, noMetaCheckedAt: null });
+    setFigmaTestRateLimitPolicy({ seat: 'low' });
     state.version = '8';
     state.images = ['img-a', 'img-b'];
     apiRequests.length = 0;
@@ -6341,7 +6466,8 @@ test('a link check stores the page and version it resolved; a low seat still wai
   // A low seat: a timer or the first scan never reads.  The row the link
   // check wrote (never read, a depth=1 version) must not turn that into a
   // silent retry or a "file updated" note.
-  fakeStoreInstance.set('figmaRequestState', { rateLimitType: 'low', noMetaAt: null, noMetaCheckedAt: null });
+  fakeStoreInstance.set('figmaRequestState', { rateLimitType: null, noMetaAt: null, noMetaCheckedAt: null });
+  setFigmaTestRateLimitPolicy({ seat: 'low' });
   const apiRequests = [];
   useRealFigmaAutoTrackScan = true;
   fetchHandler = metaAndDocument(apiRequests);
@@ -6493,4 +6619,366 @@ test('a link edit that fails during a connect check does not throw away the chec
   const tracked = stored.figmaSession.trackedFiles[0];
   assert.notEqual(tracked.statusReason, 'figma-connection-invalid', 'the passing check clears "not connected"');
   await waitForActiveFigmaPollerCount(1);
+});
+
+// ---------- PR-7 "Shared Figma request scheduler" ----------
+
+test('PR-7: recurring Figma polls come from one shared scheduler timer, removed on pause, delete and disconnect', async () => {
+  const figmaIntervals = () => [...activeIntervalCallbacks.values()].filter(entry => entry.delay === 60000);
+  const waitForSchedulerTimers = async (expected, message) => {
+    await waitForCondition(() => figmaSchedulerTimers().length === expected, message);
+  };
+  const project = await createConnectedFigmaProject('PR-7 shared scheduler');
+  await waitForSchedulerTimers(1, 'the watching project is registered');
+  assert.equal(figmaIntervals().length, 0, 'no per-project 60 s interval');
+  const delay = figmaSchedulerTimers()[0].delay;
+  assert.ok(delay >= 54_000 && delay <= 66_000, `first poll due in ${delay} ms (60 s ± 10 %)`);
+
+  await callIpc('projects:pause', project.id);
+  await waitForSchedulerTimers(0, 'pause unregisters the project');
+
+  assert.ok(await callIpc('projects:start-watching', project.id));
+  await waitForSchedulerTimers(1, 'watching again registers it again');
+  await callIpc('projects:delete', project.id);
+  await waitForSchedulerTimers(0, 'delete unregisters the project');
+
+  await createConnectedFigmaProject('PR-7 shared scheduler disconnect');
+  await waitForSchedulerTimers(1, 'registered');
+  assert.equal((await callIpc('figma:disconnect')).success, true);
+  await waitForSchedulerTimers(0, 'disconnect clears the scheduler');
+  assert.equal(await getActiveFigmaPollerCount(), 0);
+});
+
+test('PR-7: Scan Now and a link change read at once whatever the timer budget', async () => {
+  const project = await createConnectedFigmaProject('PR-7 manual never waits');
+  const apiRequests = [];
+  useRealFigmaAutoTrackScan = true;
+  fetchHandler = metaAndDocument(apiRequests);
+  // Far more Scan Nows than the conservative tier 1 budget (6 a minute).
+  for (let index = 0; index < 9; index++) {
+    apiRequests.length = 0;
+    assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+    assert.equal(apiRequests.includes('/v1/files/FIG22'), true, `Scan Now ${index + 1} reads`);
+  }
+  apiRequests.length = 0;
+  const relinked = await callIpc('projects:set-figma-link', project.id, {
+    action: 'replace', url: 'https://www.figma.com/file/FIG22/Brand-Cloud?page-id=1%3A1', scopeMode: 'current-page',
+  });
+  assert.equal(relinked.success, true);
+  assert.equal(await waitForRequest(apiRequests, '/v1/files/FIG22'), true, 'the link change reads at once');
+});
+
+test('PR-7: quitting stops the shared scheduler', () => {
+  const mainSource = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+  const quit = mainSource.slice(mainSource.indexOf("app.on('before-quit'"), mainSource.indexOf("app.on('before-quit'") + 3000);
+  assert.match(quit, /figmaRequestScheduler\.stop\(\);/);
+  assert.equal(/setInterval\(\(\) => \{\s*pollFigmaForProject\(/.test(mainSource), false, 'no per-project Figma interval remains');
+});
+
+// ---------- PR-7 fix round 1 ----------
+
+test('B3/P4: reconnecting re-arms watching projects; the same Figma identity keeps an active cooldown; another is not held by it', async () => {
+  nextFigmaTokenVerification = { valid: true, identity: 'a0a0a0a0a0a0a0a1' };
+  assert.equal((await callIpc('figma:connect', 'token-A')).success, true);
+  const project = await createConnectedFigmaProject('PR-7 reconnect');
+  await waitForCondition(() => figmaSchedulerTimers().length === 1, 'the project is registered');
+  // A server cooldown of identity A (as a 429 records it).
+  setFigmaTestRateLimitPolicy({ identity: 'a0a0a0a0a0a0a0a1', cooldowns: { unknown: Date.now() + 20 * 60_000 } });
+
+  // The same identity reconnects: the cooldown stays, and the project is
+  // due when it ends (not stranded, not early).
+  assert.equal((await callIpc('figma:connect', 'token-A2')).success, true);
+  await waitForFigmaLinkChecksSettled();
+  assert.ok(readTestQuotaIdentity('a0a0a0a0a0a0a0a1').cooldowns.unknown > Date.now());
+  await waitForCondition(() => figmaSchedulerTimers().length === 1, 're-armed');
+  assert.ok(figmaSchedulerTimers()[0].delay >= 19 * 60_000, `due after the cooldown (${figmaSchedulerTimers()[0].delay} ms)`);
+
+  // Another identity: not held, due at the base interval; A's wait stays A's.
+  nextFigmaTokenVerification = { valid: true, identity: 'b0b0b0b0b0b0b0b2' };
+  assert.equal((await callIpc('figma:connect', 'token-B')).success, true);
+  await waitForFigmaLinkChecksSettled();
+  assert.deepEqual(readTestQuotaIdentity('b0b0b0b0b0b0b0b2').cooldowns, {});
+  assert.ok(readTestQuotaIdentity('a0a0a0a0a0a0a0a1').cooldowns.unknown > Date.now(), 'B does not clear A (B-R1)');
+  await waitForCondition(() => figmaSchedulerTimers().length === 1, 're-armed');
+  const delay = figmaSchedulerTimers()[0].delay;
+  assert.ok(delay >= 54_000 && delay <= 66_000, `due at the base interval (${delay} ms)`);
+  void project;
+});
+
+// ---------- PR-7 fix round 2 ----------
+
+test('Neon B2: a same-identity reconnect during a cooldown sends no link check and leaves the project polling', async () => {
+  nextFigmaTokenVerification = { valid: true, identity: 'c0c0c0c0c0c0c0c1' };
+  assert.equal((await callIpc('figma:connect', 'token-C')).success, true);
+  const project = await createConnectedFigmaProject('PR-7 r2 reconnect during cooldown');
+  await waitForCondition(() => figmaSchedulerTimers().length === 1, 'the project is registered');
+  setFigmaTestRateLimitPolicy({ identity: 'c0c0c0c0c0c0c0c1', cooldowns: { unknown: Date.now() + 20 * 60_000 } });
+  // Figma would refuse a check now.
+  nextFigmaLinkValidation = () => ({ valid: false, reason: 'rate-limited' });
+  figmaLinkValidationCalls = [];
+  assert.equal((await callIpc('figma:connect', 'token-C2')).success, true);
+  await waitForFigmaLinkChecksSettled();
+  assert.deepEqual(figmaLinkValidationCalls, [], 'no link check is sent during the cooldown');
+  await waitForCondition(() => figmaSchedulerTimers().length === 1, 'still registered');
+  assert.ok(figmaSchedulerTimers()[0].delay >= 19 * 60_000, `due when the cooldown ends (${figmaSchedulerTimers()[0].delay} ms)`);
+  const tracked = (await callIpc('projects:get-all')).find(item => item.id === project.id).figmaSession.trackedFiles[0];
+  assert.equal(tracked.statusReason, 'figma-current-page-rate-limited', 'it shows the wait, not "not connected"');
+});
+
+test('Neon B2 / Fable F5: a link check is not sent while Figma asked Crate to wait', async () => {
+  setFigmaTestRateLimitPolicy({ cooldowns: { unknown: Date.now() + 20 * 60_000 } });
+  figmaLinkValidationCalls = [];
+  const result = await callIpc(
+    'projects:create',
+    'PR-7 r2 link check during cooldown',
+    'branding',
+    'current-page',
+    'https://www.figma.com/file/FIG22/Brand-Cloud?page-id=1%3A1'
+  );
+  assert.deepEqual(result, { error: 'figma_rate_limited' });
+  assert.deepEqual(figmaLinkValidationCalls, [], 'nothing is sent');
+});
+
+test('C4: a 429 with no Retry-After holds the identity for the default wait; no link check on a same-identity reconnect', async () => {
+  nextFigmaTokenVerification = { valid: true, identity: 'c0c0c0c0c0c0c0c2' };
+  assert.equal((await callIpc('figma:connect', 'token-G')).success, true);
+  useRealFigmaAutoTrackScan = true;
+  fetchHandler = async () => figmaApiResponse(429, {});
+  const project = await createConnectedFigmaProject('PR-7 r2 project backoff');
+  await callIpc('figma:scan-project', project.id);
+  const wait = readTestQuotaIdentity('c0c0c0c0c0c0c0c2').cooldowns.unknown;
+  assert.ok(wait > Date.now() + 9 * 60_000 && wait <= Date.now() + 10 * 60_000, 'the identity waits the 10-minute default');
+  figmaLinkValidationCalls = [];
+  assert.equal((await callIpc('figma:connect', 'token-G2')).success, true);
+  await waitForFigmaLinkChecksSettled();
+  assert.deepEqual(figmaLinkValidationCalls, [], 'no link check while it waits');
+  await waitForCondition(() => figmaSchedulerTimers().length === 1, 'still registered');
+});
+
+test('Neon B2: a 429 on a connect link check never stops polling: the project waits, then polls again', async () => {
+  const project = await createConnectedFigmaProject('PR-7 r2 link check 429');
+  await waitForCondition(() => figmaSchedulerTimers().length === 1, 'the project is registered');
+  // After a disconnect nothing polls; the reconnect's check gets a 429.
+  await callIpc('figma:disconnect');
+  assert.equal(figmaSchedulerTimers().length, 0);
+  nextFigmaLinkValidation = () => ({ valid: false, reason: 'rate-limited' });
+  assert.equal((await callIpc('figma:connect', 'token-D')).success, true);
+  await waitForFigmaLinkChecksSettled();
+  await waitForCondition(() => figmaSchedulerTimers().length === 1, 'the project is registered again');
+  // Its next poll waits for the end of the wait; nothing is sent before.
+  figmaLinkValidationCalls = [];
+  const armed = figmaSchedulerTimers()[0];
+  armed.fn(...armed.args);
+  await waitForCondition(() => figmaSchedulerTimers().length === 1, 're-armed');
+  assert.ok(figmaSchedulerTimers()[0].delay >= 9 * 60_000, `due when the wait ends (${figmaSchedulerTimers()[0].delay} ms)`);
+  assert.deepEqual(figmaLinkValidationCalls, []);
+  const tracked = (await callIpc('projects:get-all')).find(item => item.id === project.id).figmaSession.trackedFiles[0];
+  assert.equal(tracked.statusReason, 'figma-current-page-rate-limited');
+  assert.doesNotMatch(tracked.warning || '', /not connected/);
+});
+
+// ---------- PR-7 fix round 3 ----------
+
+// Identity A, one project on FIG22 with 5 full reads this month, then a
+// genuine 429 (Starter plan, View seat, 20 minutes).  Returns what was sent.
+async function holdIdentityWithRealRetryAfter(identity, name) {
+  nextFigmaTokenVerification = { valid: true, identity };
+  assert.equal((await callIpc('figma:connect', `token-${identity}`)).success, true);
+  setFigmaTestRateLimitPolicy({ identity, monthlyFiles: { FIG22: 5 } });
+  const apiRequests = [];
+  useRealFigmaAutoTrackScan = true;
+  let limited = true;
+  fetchHandler = async (rawUrl) => {
+    const endpoint = figmaTestEndpoint(new URL(rawUrl));
+    apiRequests.push(endpoint);
+    if (limited) {
+      return figmaApiResponse(429, {}, { 'Retry-After': '1200', 'X-Figma-Plan-Tier': 'starter', 'X-Figma-Rate-Limit-Type': 'low' });
+    }
+    if (endpoint === '/v1/files/FIG22/meta') {
+      return figmaApiResponse(200, { file: { name: 'Brand Cloud', version: '7', last_touched_at: '2026-12-01T10:00:00Z' } });
+    }
+    return figmaApiResponse(200, { version: '7', document: { id: '0:0', type: 'DOCUMENT', children: [{ id: '1:1', type: 'CANVAS', name: 'Page One', children: [] }] } });
+  };
+  const project = await createConnectedFigmaProject(name);
+  await callIpc('figma:scan-project', project.id);
+  const record = readTestQuotaIdentity(identity);
+  assert.ok(record.cooldowns.starter > Date.now() + 15 * 60_000, 'the 429 holds identity A');
+  assert.equal(readTestQuotaRecords().files[testQuotaHash('file', 'FIG22')].plan, 'starter');
+  limited = false;
+  apiRequests.length = 0;
+  return { project, apiRequests };
+}
+
+function assertIdentityStillHeld(identity, apiRequests, label) {
+  const record = readTestQuotaIdentity(identity);
+  assert.ok(record && record.cooldowns.starter > Date.now() + 15 * 60_000, `${label}: the wait is kept`);
+  assert.equal(record.monthly.files[testQuotaHash('file', 'FIG22')], 5, `${label}: the month's count is kept`);
+  assert.deepEqual(apiRequests, [], `${label}: nothing is sent during the wait`);
+}
+
+test('B-R1 (a, b): a disconnect and reconnect, or a new token, of the same identity keep its wait and counts', async () => {
+  const { project, apiRequests } = await holdIdentityWithRealRetryAfter('a1a1a1a1a1a1a1a1', 'PR-7 r3 B-R1 ab');
+  await callIpc('figma:disconnect');
+  nextFigmaTokenVerification = { valid: true, identity: 'a1a1a1a1a1a1a1a1' };
+  assert.equal((await callIpc('figma:connect', 'same-token')).success, true);
+  await waitForFigmaLinkChecksSettled();
+  assert.equal((await callIpc('figma:scan-project', project.id)).rateLimited, true);
+  assertIdentityStillHeld('a1a1a1a1a1a1a1a1', apiRequests, '(a)');
+  assert.equal((await callIpc('figma:connect', 'new-token')).success, true);
+  await waitForFigmaLinkChecksSettled();
+  assert.equal((await callIpc('figma:scan-project', project.id)).rateLimited, true);
+  assertIdentityStillHeld('a1a1a1a1a1a1a1a1', apiRequests, '(b)');
+});
+
+test('B-R1 (c, d) and B-R2: a Crate sign-out or account switch keeps the wait and counts, before and after the reconnect', async () => {
+  for (const [label, leave] of [
+    ['(c) sign-out', () => {
+      testAccountSession.invalidate();
+      testAccountSession.accessToken = null;
+      testAccountSession.publish('signed_out', '', null);
+    }],
+    ['(d) account switch', () => testAccountSession.publish('signed_in', '', { id: 'another-test-account' })],
+  ]) {
+    const identity = label.startsWith('(c)') ? 'c3c3c3c3c3c3c3c3' : 'd4d4d4d4d4d4d4d4';
+    const { project, apiRequests } = await holdIdentityWithRealRetryAfter(identity, `PR-7 r3 B-R1 ${label}`);
+    try {
+      leave();
+    } finally {
+      restoreTestAccount();
+    }
+    assertIdentityStillHeld(identity, apiRequests, `${label}, before the reconnect`);
+    // A second project on the same file, before any reconnect: refused.
+    figmaLinkValidationCalls = [];
+    const second = await callIpc('projects:create', `PR-7 r3 second ${label}`, 'branding', 'current-page',
+      'https://www.figma.com/file/FIG22/Brand-Cloud?page-id=1%3A1');
+    assert.deepEqual(second, { error: 'figma_rate_limited' }, `${label}: a second project's link check waits`);
+    assert.deepEqual(figmaLinkValidationCalls, []);
+    nextFigmaTokenVerification = { valid: true, identity };
+    assert.equal((await callIpc('figma:connect', `token-again-${identity}`)).success, true);
+    await waitForFigmaLinkChecksSettled();
+    assert.equal((await callIpc('figma:scan-project', project.id)).rateLimited, true);
+    assertIdentityStillHeld(identity, apiRequests, `${label}, after the reconnect`);
+    // B-R2: deleting the project and linking the file again does not escape
+    // the plan's wait.
+    await callIpc('projects:delete', project.id);
+    figmaLinkValidationCalls = [];
+    const relinked = await callIpc('projects:create', `PR-7 r3 relink ${label}`, 'branding', 'current-page',
+      'https://www.figma.com/file/FIG22/Brand-Cloud?page-id=1%3A1');
+    assert.deepEqual(relinked, { error: 'figma_rate_limited' }, `${label}: a relink waits for the Starter wait`);
+    assert.deepEqual(figmaLinkValidationCalls, []);
+    assertIdentityStillHeld(identity, apiRequests, `${label}, after delete and relink`);
+    await callIpc('projects:delete-all');
+  }
+});
+
+test('B-R1 (e): identity A, then B, then A: B is not held and clears nothing; A is held again', async () => {
+  const { project, apiRequests } = await holdIdentityWithRealRetryAfter('e5e5e5e5e5e5e5e5', 'PR-7 r3 B-R1 e');
+  nextFigmaTokenVerification = { valid: true, identity: 'e6e6e6e6e6e6e6e6' };
+  assert.equal((await callIpc('figma:connect', 'token-B')).success, true);
+  await waitForFigmaLinkChecksSettled();
+  assert.equal((await callIpc('figma:scan-project', project.id)).success, true, 'B is not held by A\'s wait');
+  assert.ok(apiRequests.includes('/v1/files/FIG22/meta'));
+  apiRequests.length = 0;
+  nextFigmaTokenVerification = { valid: true, identity: 'e5e5e5e5e5e5e5e5' };
+  assert.equal((await callIpc('figma:connect', 'token-A-again')).success, true);
+  await waitForFigmaLinkChecksSettled();
+  assert.equal((await callIpc('figma:scan-project', project.id)).rateLimited, true);
+  assertIdentityStillHeld('e5e5e5e5e5e5e5e5', apiRequests, '(e)');
+});
+
+test('D3/C8: the same identity reconnecting, or signing in again, reads nothing it read before', async () => {
+  nextFigmaTokenVerification = { valid: true, identity: 'f7f7f7f7f7f7f7f7' };
+  assert.equal((await callIpc('figma:connect', 'token-F')).success, true);
+  const apiRequests = [];
+  useRealFigmaAutoTrackScan = true;
+  fetchHandler = async (rawUrl) => {
+    const endpoint = figmaTestEndpoint(new URL(rawUrl));
+    apiRequests.push(endpoint);
+    if (endpoint === '/v1/files/FIG22/meta') {
+      return figmaApiResponse(200, { file: { name: 'Brand Cloud', version: '7', last_touched_at: '2026-12-01T10:00:00Z' } });
+    }
+    return figmaApiResponse(200, { version: '7', document: { id: '0:0', type: 'DOCUMENT', children: [{ id: '1:1', type: 'CANVAS', name: 'Page One', children: [] }] } });
+  };
+  const project = await createConnectedFigmaProject('PR-7 r3 D3');
+  // The first scan of the new link has finished (it registers the poller).
+  await waitForCondition(() => figmaSchedulerTimers().length === 1, 'the first scan finished');
+  assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+  const tier1 = () => apiRequests.filter(endpoint => endpoint.startsWith('/v1/files/FIG22') && !endpoint.endsWith('/meta'));
+  assert.ok(tier1().length >= 1, 'Scan Now read the file');
+  for (const step of ['disconnect and reconnect', 'new token', 'sign-out and sign-in']) {
+    apiRequests.length = 0;
+    if (step === 'disconnect and reconnect') await callIpc('figma:disconnect');
+    if (step === 'sign-out and sign-in') {
+      try {
+        testAccountSession.invalidate();
+        testAccountSession.accessToken = null;
+        testAccountSession.publish('signed_out', '', null);
+      } finally {
+        restoreTestAccount();
+      }
+    }
+    nextFigmaTokenVerification = { valid: true, identity: 'f7f7f7f7f7f7f7f7' };
+    assert.equal((await callIpc('figma:connect', `token-${step}`)).success, true);
+    await waitForFigmaLinkChecksSettled();
+    await new Promise(resolve => originalSetTimeout(resolve, 100));
+    assert.deepEqual(tier1(), [], `${step}: no tier 1 request`);
+    if (step !== 'sign-out and sign-in') {
+      // D3: the same identity's stored result is reused, not "use Scan Now".
+      await waitForRequest(apiRequests, '/v1/files/FIG22/meta');
+      const trackedNow = () => fakeStoreInstance.data.projects.find(item => item.id === project.id).figmaSession.trackedFiles[0];
+      await waitForCondition(() => trackedNow().lockStatus === 'locked', `${step}: the stored page lock comes back`).catch(() => {});
+      const tracked = (await callIpc('projects:get-all')).find(item => item.id === project.id).figmaSession.trackedFiles[0];
+      assert.doesNotMatch(tracked.warning || '', /Use Scan Now/, `${step}: the stored result is reused`);
+      assert.equal(tracked.lockStatus, 'locked', `${step}: with its page`);
+    }
+  }
+  void project;
+});
+
+test('B-R4 / C7: a connect checks a file that is not open with /meta only, at any estimate; an open file gets its page check', async () => {
+  const project = await createConnectedFigmaProject('PR-7 r3 connect checks');
+  const reconnectChecks = async () => {
+    await callIpc('figma:disconnect');
+    figmaLinkValidationCalls = [];
+    nextFigmaTokenVerification = { valid: true, identity: testFigmaIdentity };
+    assert.equal((await callIpc('figma:connect', 'token-checks')).success, true);
+    await waitForFigmaLinkChecksSettled();
+    return figmaLinkValidationCalls.map(call => call.scopeEntry && call.scopeEntry.scopeMode);
+  };
+  const cases = [
+    ['unknown', {}],
+    ['capped, 3 left', { plans: { FIG22: 'starter' }, monthlyFiles: { FIG22: 3 } }],
+    ['capped, 0 left', { plans: { FIG22: 'starter' }, monthlyFiles: { FIG22: 6 } }],
+    ['View seat', { seat: 'low', plans: { FIG22: 'pro' } }],
+  ];
+  for (const [label, policy] of cases) {
+    setFigmaTestRateLimitPolicy(policy);
+    assert.deepEqual(await reconnectChecks(), ['entire-file'], `${label}: /meta only`);
+  }
+  openFigmaTier1ForTests();
+  assert.deepEqual(await reconnectChecks(), ['current-page'], 'open: the page is checked');
+  void project;
+});
+
+test('D4 / Y11: delete, delete-all and a Figma disconnect keep the rate-limit records; nothing in them is a raw key', async () => {
+  const first = await createConnectedFigmaProject('PR-7 r3 keep first');
+  setFigmaTestRateLimitPolicy({
+    seat: 'low', plans: { FIG22: 'starter' }, monthlyFiles: { FIG22: 2 },
+    cooldowns: { starter: Date.now() + 20 * 60_000 },
+  });
+  const before = JSON.stringify(readTestQuotaRecords());
+  await callIpc('projects:delete', first.id);
+  await callIpc('projects:delete-all');
+  await callIpc('figma:disconnect');
+  assert.equal(JSON.stringify(readTestQuotaRecords()), before, 'cooldowns, plans, seats and counts are kept');
+  for (const raw of ['FIG22', testFigmaIdentity === null ? 'none' : 'Brand-Cloud', 'test-token', '@']) {
+    assert.equal(before.includes(raw), false, `the records hold no ${raw}`);
+  }
+});
+
+test('D1: there is no Reset action for Figma usage', () => {
+  for (const channel of ipcHandlers.keys()) assert.doesNotMatch(channel, /reset/i, channel);
+  const rendererSources = ['renderer/index.html', 'renderer/app.js', 'preload.js']
+    .map(file => fs.readFileSync(path.join(__dirname, '..', file), 'utf8')).join('\n');
+  assert.doesNotMatch(rendererSources, /usage history|Reset Figma/i);
 });

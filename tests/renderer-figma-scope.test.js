@@ -4604,6 +4604,147 @@ test('Figma warning cards use source-backed recovery actions and keep zero-image
   }
 });
 
+// PR-7 rounds 5b and 5c (Bryant): a version check Figma refused at connect is
+// an informational note with its own texts, never blocked or unreadable.
+test('a refused Figma version check shows its own informational texts on every Figma surface', () => {
+  const note = "Crate couldn't check this file's version. Use Scan Now to read it.";
+  const forbidden = [/Blocked/, /Do not package/i, /could not read/i, /couldn't read/i, /not be captured/i, /reads it again soon/i];
+  const document = createDocumentStub();
+  const renderer = loadRendererHelpers(document);
+  const cardText = (warning, category) => {
+    const container = createElementStub();
+    container.ownerDocument = document;
+    container.append = (...children) => children.forEach(child => container.appendChild(child));
+    renderer.renderFigmaWarningCard(container, warning, null, category);
+    return getElementTreeText(container);
+  };
+  // The Figma card: its own heading, the note, Info; no second Scan Now line.
+  const card = cardText(note, 'figma-changed');
+  assert.equal(card.includes('Figma version not checked'), true);
+  assert.equal(card.includes(note), true);
+  assert.equal(card.includes('Info'), true);
+  assert.equal(card.includes('Figma scan note'), true);
+  assert.equal(card.includes('Figma file changed'), false);
+  assert.equal(card.includes('Use Scan Now in Settings to read the latest version now.'), false);
+  for (const pattern of forbidden) assert.doesNotMatch(card, pattern, `card: ${pattern}`);
+  // An ordinary changed file keeps the shared texts.
+  const changed = cardText('Figma file updated. Use Scan Now in Settings to read it.', 'figma-changed');
+  assert.equal(changed.includes('Figma file changed'), true);
+  assert.equal(changed.includes('Use Scan Now in Settings to read the latest version now.'), true);
+  // Package Review's Figma line: the note alone.
+  const project = warning => ({ figmaSession: { warnings: [warning], trackedFiles: [{ failureCategory: 'figma-changed', readDeferredReason: 'low-seat', warning }] } });
+  assert.equal(renderer.getProjectFigmaFailureCategory(project(note)), 'figma-changed');
+  assert.equal(renderer.getPackageReviewFigmaWarningLine(project(note)), note);
+  assert.equal(
+    renderer.getPackageReviewFigmaWarningLine(project('Figma file updated. Use Scan Now in Settings to read it.')),
+    'Figma file updated. Use Scan Now in Settings to read it. Use Scan Now in Settings to read the latest version now.'
+  );
+  // A real failure keeps its blocked texts.
+  const blocked = cardText('Crate could not read this Figma file. No Figma assets from this file will be captured in this scan.', 'file-access');
+  assert.equal(blocked.includes('Blocked'), true);
+  assert.equal(blocked.includes('Do not package yet'), true);
+});
+
+test('Figma source rows: a refused version check shows "Version not checked"; an ordinary change still shows "Changed"; a failure stays Blocked', () => {
+  const note = "Crate couldn't check this file's version. Use Scan Now to read it.";
+  const { document, elements } = createInteractiveRendererDom();
+  const project = {
+    id: 'figma-version-not-checked-rows',
+    figmaScopeMode: 'entire-file',
+    figmaTrackedFiles: [{ key: 'PRIVATE_V' }, { key: 'PRIVATE_W' }, { key: 'PRIVATE_X' }],
+    files: [],
+    pendingFiles: [],
+    excludedAssetKeys: [],
+  };
+  const renderer = loadRendererHelpers(document, { crate: {} });
+  renderer.renderAssetWorkspace(project, {
+    trackedFigmaFiles: [
+      { displayName: 'Unchecked File', figmaSourceIdentity: 'opaque-v', figmaScanStatus: 'waiting', figmaScanNote: 'version-not-checked' },
+      { displayName: 'Changed File', figmaSourceIdentity: 'opaque-w', figmaScanStatus: 'waiting' },
+      { displayName: 'Failed File', figmaSourceIdentity: 'opaque-x', figmaScanStatus: 'blocked' },
+    ],
+  }, []);
+  const rows = [...elements['project-file-list'].children];
+  const badgeOf = name => {
+    const row = rows.find(item => getElementTreeText(item).includes(name));
+    assert.ok(row, `${name} row is rendered`);
+    const findBadge = node => {
+      if (!node) return null;
+      if (String(node.className || '').includes('file-status-badge')) return node;
+      for (const child of node.children || []) {
+        const found = findBadge(child);
+        if (found) return found;
+      }
+      return null;
+    };
+    const badge = findBadge(row);
+    assert.ok(badge, `${name} has a status badge`);
+    return { label: badge.textContent, title: badge.title };
+  };
+  assert.deepEqual(badgeOf('Unchecked File'), { label: 'Version not checked', title: note });
+  assert.deepEqual(badgeOf('Changed File'), { label: 'Changed', title: 'This Figma file changed. Crate reads it again soon, or use Scan Now.' });
+  assert.equal(badgeOf('Failed File').label, 'Blocked');
+  assert.equal(rows.every(row => !String(row.dataset.renderKey).includes('PRIVATE_')), true);
+});
+
+// PR-7 fix round 6 (Neon r6 L2, N6-02): a source row built from imported
+// Figma assets shows the same badge as one built from the tracked-file
+// projection alone.
+test('Figma source rows built from imported assets also show "Version not checked" for a refused version check', () => {
+  const note = "Crate couldn't check this file's version. Use Scan Now to read it.";
+  const { document, elements } = createInteractiveRendererDom();
+  const project = {
+    id: 'figma-version-not-checked-materialized',
+    figmaScopeMode: 'entire-file',
+    figmaTrackedFiles: [{ key: 'PRIVATE_FILE_A' }, { key: 'PRIVATE_FILE_B' }],
+    files: [],
+    pendingFiles: [],
+    excludedAssetKeys: [],
+  };
+  const renderer = loadRendererHelpers(document, { crate: {} });
+  renderer.renderAssetWorkspace(project, {
+    trackedFigmaFiles: [
+      { displayName: 'Campaign A', figmaSourceIdentity: 'opaque-source-a', figmaScanStatus: 'waiting', figmaScanNote: 'version-not-checked' },
+      { displayName: 'Campaign B', figmaSourceIdentity: 'opaque-source-b', figmaScanStatus: 'waiting' },
+    ],
+  }, [
+    {
+      name: 'Campaign_A.png', ext: '.png', appFamily: 'figma', sourceName: 'Campaign A',
+      figmaSourceIdentity: 'opaque-source-a', projectRole: 'asset', assetOrigin: 'added',
+      visualIdentity: 'figma-asset-a', visualRevision: 'figma-a-r1',
+    },
+    {
+      name: 'Campaign_B.png', ext: '.png', appFamily: 'figma', sourceName: 'Campaign B',
+      figmaSourceIdentity: 'opaque-source-b', projectRole: 'asset', assetOrigin: 'added',
+      visualIdentity: 'figma-asset-b', visualRevision: 'figma-b-r1',
+    },
+  ]);
+  const rows = [...elements['project-file-list'].children];
+  const findBadge = node => {
+    if (!node) return null;
+    if (String(node.className || '').includes('file-status-badge')) return node;
+    for (const child of node.children || []) {
+      const found = findBadge(child);
+      if (found) return found;
+    }
+    return null;
+  };
+  const sourceBadgeOf = name => {
+    const badges = rows
+      .filter(row => getElementTreeText(row).includes(name))
+      .map(findBadge)
+      .filter(Boolean)
+      .map(badge => ({ label: badge.textContent, title: badge.title }));
+    assert.ok(badges.length > 0, `${name} has a status badge`);
+    return badges;
+  };
+  assert.deepEqual(sourceBadgeOf('Campaign A').filter(badge => badge.label === 'Version not checked'),
+    [{ label: 'Version not checked', title: note }], 'the source row built from its assets says so');
+  assert.equal(sourceBadgeOf('Campaign A').some(badge => badge.label === 'Changed'), false);
+  assert.equal(sourceBadgeOf('Campaign B').some(badge => badge.label === 'Changed'), true, 'an ordinary change still shows Changed');
+  assert.equal(rows.every(row => !String(row.dataset.renderKey).includes('PRIVATE_')), true);
+});
+
 test('Package Review recovery uses the persisted Figma failure category without changing the package gate', () => {
   const renderer = loadRendererHelpers();
   const error = 'Crate could not securely retrieve all Figma assets. No package was written. Try again.';
