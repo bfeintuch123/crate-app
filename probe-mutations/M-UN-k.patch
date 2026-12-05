@@ -1,0 +1,16 @@
+diff --git a/main.js b/main.js
+index 0b431be..9833c5c 100644
+--- a/main.js
++++ b/main.js
+@@ -16317,10 +16317,10 @@ async function downloadFigmaAssetResult(
+     // so its file stays cleanable.  Correction 1 (F3, option a): a current
+     // download claims in this same synchronous turn, before any disk touch,
+     // so a pending unlink cleanup never removes this download's file.
+-    if (!isCurrent()) return { failure: 'failed' };
+     if (typeof claimFigmaUnlinkCleanupPath === 'function') {
+       claimFigmaUnlinkCleanupPath(projectId, path.join(figmaProjectCacheDirPath(projectId), `${safeName}.${ext}`));
+     }
++    if (!isCurrent()) return { failure: 'failed' };
+     const cachedPath = () => {
+       const projectDir = ensureFigmaProjectAssetsDir(projectId);
+       return { projectDir, localPath: path.join(projectDir, `${safeName}.${ext}`) };

@@ -1,0 +1,12 @@
+diff --git a/renderer/app.js b/renderer/app.js
+index 598ed3f..05b4713 100644
+--- a/renderer/app.js
++++ b/renderer/app.js
+@@ -2514,7 +2514,6 @@ async function submitExistingAssetsDecision(decision, { openReview = false } = {
+       showToast('Crate could not save that choice. Try again.');
+       // Correction 1 (F1): main no longer presents this choice; the prompt
+       // closes rather than trapping the user.
+-      if (result?.error === 'asset_baseline_decision_deferred') hideExistingAssetsDecisionModal();
+       return false;
+     }
+     state.projects = await getAccountCurrentProjects();

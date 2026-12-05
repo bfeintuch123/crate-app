@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index c23f66c..2044172 100644
+--- a/main.js
++++ b/main.js
+@@ -32842,7 +32842,7 @@ async function issuePackageReviewSnapshot(projectId, manifest, destinationBindin
+     return { error: figmaPackageTransferBlocks.get(projectId) || FIGMA_STILL_READING_ERROR };
+   }
+   // Correction 1 (F5): the same predicate as prepare and projects:package.
+-  const figmaFirstImportRefusal = getFigmaFirstImportReviewRefusal(getProjectByIdFast(projectId));
++  const figmaFirstImportRefusal = null;
+   if (figmaFirstImportRefusal) return figmaFirstImportRefusal;
+   cleanExpiredPackageReviewTokens();
+   invalidatePackageReviewForProject(projectId);

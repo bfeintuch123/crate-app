@@ -1,0 +1,13 @@
+diff --git a/renderer/app.js b/renderer/app.js
+index c9217fa..b98f97a 100644
+--- a/renderer/app.js
++++ b/renderer/app.js
+@@ -6573,7 +6573,7 @@ async function showPackageModal({
+       // PR #385 (relay 1): the click's Figma import is still running; the
+       // same click asks again until it ends (the button keeps "Preparing…",
+       // the project row shows the import's progress).
+-      while (isFigmaImportStillRunning(scanResult)) {
++      while (false && isFigmaImportStillRunning(scanResult)) {
+         scanResult = await Promise.race([
+           window.crate.preScanSession(projectId),
+           new Promise(resolve => setTimeout(() => resolve(null), 12000))

@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index c23f66c..07da5ff 100644
+--- a/main.js
++++ b/main.js
+@@ -27039,8 +27039,6 @@ function notifyExistingAssetsDecision(projectId) {
+       const current = getProjects().find(item => item.id === projectId);
+       return existingAssetsNotifications.get(projectId) === entry && operation?.current() &&
+         existingAssetsNotificationsEnabled() && current?.assetBaseline?.status === 'decision-required' &&
+-        // Correction 1 (F1, Neon): a click opens only a choice main presents.
+-        isExistingAssetsDecisionPresentable(current) &&
+         current.assetBaseline.establishedAt === establishedAt && getExistingAssetReviewFiles(current).length > 0;
+     } };
+     const icon = getNotificationIconPath();

@@ -1,0 +1,12 @@
+diff --git a/renderer/app.js b/renderer/app.js
+index 598ed3f..c9b1172 100644
+--- a/renderer/app.js
++++ b/renderer/app.js
+@@ -2466,7 +2466,6 @@ async function syncExistingAssetsDecisionModal(project) {
+     const workspace = await ensureProjectAssetWorkspace(project, { allowDisplayFallback: false });
+     if (!workspace || state.assetWorkspace !== workspace) return;
+     if (existingAssetsModalProjectId !== project.id || modal.classList.contains('hidden') || decisionInFlight()) return;
+-    if (!getPresentableExistingAssetsDecision(project, workspace)) hideExistingAssetsDecisionModal();
+     return;
+   }
+   await showExistingAssetsDecisionModal(project);

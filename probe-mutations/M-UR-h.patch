@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index c23f66c..9990736 100644
+--- a/main.js
++++ b/main.js
+@@ -19596,7 +19596,7 @@ async function rebaseFigmaFirstImportDelta(run) {
+       Array.isArray(current.excludedAssetKeys) && current.excludedAssetKeys.length > 0) {
+     const excludedNow = createFigmaRebaseExclusionTest(current);
+     const ok = await forEachFigmaReleaseChunk(run, 'rebase-exclusions', prepared.rows.length, (i) => (
+-      !excludedNow(prepared.rows[i].record)
++      true || !excludedNow(prepared.rows[i].record)
+     ));
+     if (ok === 'stopped') return 'conflict';
+     if (ok !== true) return 'not-current';

@@ -1,0 +1,12 @@
+diff --git a/main.js b/main.js
+index 0b431be..289f3cd 100644
+--- a/main.js
++++ b/main.js
+@@ -16319,7 +16319,6 @@ async function downloadFigmaAssetResult(
+     // so a pending unlink cleanup never removes this download's file.
+     if (!isCurrent()) return { failure: 'failed' };
+     if (typeof claimFigmaUnlinkCleanupPath === 'function') {
+-      claimFigmaUnlinkCleanupPath(projectId, path.join(figmaProjectCacheDirPath(projectId), `${safeName}.${ext}`));
+     }
+     const cachedPath = () => {
+       const projectDir = ensureFigmaProjectAssetsDir(projectId);

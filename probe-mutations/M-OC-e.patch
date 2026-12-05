@@ -1,0 +1,14 @@
+diff --git a/main.js b/main.js
+index ef353e6..89ea3ee 100644
+--- a/main.js
++++ b/main.js
+@@ -32071,8 +32071,7 @@ async function issuePackageReviewSnapshot(projectId, manifest, destinationBindin
+   // the state now are both checked.  A first scan that reached its tail
+   // without a complete snapshot left no record (v2.4.x behaviour).
+   if (hasProvisionalFigmaImportRows(manifest.project) ||
+-      hasProvisionalFigmaImportRows(getProjectByIdFast(projectId)) ||
+-      isFigmaFirstImportSubsetBlocked(getProjectByIdFast(projectId))) {
++      hasProvisionalFigmaImportRows(getProjectByIdFast(projectId))) {
+     // Follow-up round (Astra r5 High 4): after a package scan that could not
+     // read everything, its own message (the package would be refused for it
+     // anyway); otherwise Crate is still reading the file.

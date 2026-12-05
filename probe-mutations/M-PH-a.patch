@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index 2cb91c0..56b506f 100644
+--- a/main.js
++++ b/main.js
+@@ -2618,7 +2618,7 @@ function pruneLiveEvidenceLedger(project, extraProtectedKey = null, stageIndex =
+ function compareFigmaStageLedgerItems(a, b) {
+   return a.priority - b.priority ||
+     a.updatedAtMs - b.updatedAtMs ||
+-    a.key.localeCompare(b.key) ||
++    b.key.localeCompare(a.key) ||
+     a.seq - b.seq;
+ }
+ 

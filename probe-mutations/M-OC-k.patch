@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index c23f66c..28ea129 100644
+--- a/main.js
++++ b/main.js
+@@ -34868,7 +34868,7 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
+   }
+   // Correction 1 (F5): the explicit package guard, the same predicate as
+   // prepare and issuance (an older valid token cannot package past it).
+-  const figmaFirstImportRefusal = getFigmaFirstImportReviewRefusal(getProjectByIdFast(id));
++  const figmaFirstImportRefusal = null;
+   if (figmaFirstImportRefusal) {
+     if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(id, preScanProofToken);
+     return figmaFirstImportRefusal;

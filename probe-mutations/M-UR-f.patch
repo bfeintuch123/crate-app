@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index c23f66c..4bc77c4 100644
+--- a/main.js
++++ b/main.js
+@@ -19592,7 +19592,7 @@ async function rebaseFigmaFirstImportDelta(run) {
+   // its content) ends the run as a conflict; nothing is published and no row
+   // is pruned.  Checked when exclusions, rows or policy moved, and only when
+   // the project has exclusion keys (content exclusions need one too).
+-  if ((moved.includes('exclusions') || moved.includes('files') || moved.includes('policy')) &&
++  if (false && (moved.includes('exclusions') || moved.includes('files') || moved.includes('policy')) &&
+       Array.isArray(current.excludedAssetKeys) && current.excludedAssetKeys.length > 0) {
+     const excludedNow = createFigmaRebaseExclusionTest(current);
+     const ok = await forEachFigmaReleaseChunk(run, 'rebase-exclusions', prepared.rows.length, (i) => (
