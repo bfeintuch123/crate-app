@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index ec7b84e..960e9a5 100644
+--- a/main.js
++++ b/main.js
+@@ -13485,7 +13485,7 @@ function captureProjectOperation(projectId) {
+   // Every other check, and that one for a missing, null or other non-text
+   // status or on a non-SQLite store, reads and normalizes the whole store.
+   const canUseStatusLookup = typeof status === 'string';
+-  const baseCurrent = (read = null, useStatusLookup = false) => {
++  const baseCurrent = (read = null, useStatusLookup = true) => {
+     if (!open) return false;
+     try {
+       assertAccountCurrent();

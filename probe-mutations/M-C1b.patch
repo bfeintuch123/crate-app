@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index ec7b84e..4070002 100644
+--- a/main.js
++++ b/main.js
+@@ -12432,7 +12432,7 @@ function mutateProject(projectId, fn, { persistIfChanged = false, trustResultCha
+       // discard can come before the commit. If the outer transaction then
+       // rolls back, the discard was unneeded but conservative: in-flight
+       // visual builds retry and read the restored record.
+-      if (store.upsertProject(project) === true && typeof clearFileVisualProjectCache === 'function') {
++      if (store.upsertProject(project) === true && false) {
+         clearFileVisualProjectCache(projectId);
+       }
+     } else {

@@ -1,0 +1,12 @@
+diff --git a/main.js b/main.js
+index ec7b84e..9536339 100644
+--- a/main.js
++++ b/main.js
+@@ -12386,7 +12386,6 @@ function mutateProject(projectId, fn, { persistIfChanged = false, trustResultCha
+     if (clearPersistedCurrentSessionFilesystemEvidence(project)) readNormalized = true;
+     if (normalizeProjectAssetReviewState(project)) readNormalized = true;
+     if (readNormalized) {
+-      clearFileVisualProjectCache(projectId);
+       store.upsertProject(project);
+     }
+   } else {

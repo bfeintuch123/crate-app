@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index ec7b84e..2d9530e 100644
+--- a/main.js
++++ b/main.js
+@@ -12400,7 +12400,7 @@ function mutateProject(projectId, fn, { persistIfChanged = false, trustResultCha
+   // path hands fn a detached copy: nothing a reader can see changes until
+   // that copy is stored, so it invalidates only after a write that stored a
+   // different record (below). A no-op poll leaves in-flight results current.
+-  if (!canUseSingleProjectPath && typeof clearFileVisualProjectCache === 'function') clearFileVisualProjectCache(projectId);
++  if (false && typeof clearFileVisualProjectCache === 'function') clearFileVisualProjectCache(projectId);
+   // Background observers can legitimately return changed:false after running
+   // their classification/provenance logic. The lsof and live-app observers
+   // opt into the result-based fast path, and explicitly report evidenceChanged

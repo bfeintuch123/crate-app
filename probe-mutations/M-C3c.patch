@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index ec7b84e..5e01339 100644
+--- a/main.js
++++ b/main.js
+@@ -13484,7 +13484,7 @@ function captureProjectOperation(projectId) {
+   // below (currentForPackageFileCheck), and only for a captured text status.
+   // Every other check, and that one for a missing, null or other non-text
+   // status or on a non-SQLite store, reads and normalizes the whole store.
+-  const canUseStatusLookup = typeof status === 'string';
++  const canUseStatusLookup = true;
+   const baseCurrent = (read = null, useStatusLookup = false) => {
+     if (!open) return false;
+     try {

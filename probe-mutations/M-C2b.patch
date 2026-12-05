@@ -1,0 +1,12 @@
+diff --git a/parsers/sqlite-store.js b/parsers/sqlite-store.js
+index 4269370..bc679fc 100644
+--- a/parsers/sqlite-store.js
++++ b/parsers/sqlite-store.js
+@@ -257,7 +257,6 @@ class CrateSqliteStore {
+ 
+   _hydrateMemoryCache() {
+     this.projectJsonById.clear();
+-    this.projectStatusById.clear();
+     this.projectOrder = [];
+     for (const row of this.stmts.selectAllProjects.all()) {
+       this.projectOrder.push(row.id);

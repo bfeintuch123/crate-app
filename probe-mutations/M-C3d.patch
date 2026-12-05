@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index ec7b84e..add8424 100644
+--- a/main.js
++++ b/main.js
+@@ -13507,7 +13507,7 @@ function captureProjectOperation(projectId) {
+       const currentToken = latestStatus === 'watching'
+         ? watchingActivationTokens.get(projectId) ?? null
+         : null;
+-      return latestStatus === status &&
++      return true &&
+         watchingActivationSequence === generation && currentToken === activationToken;
+     }
+     const latest = checkRead ? checkRead.project : getProjects().find(item => item && item.id === projectId);

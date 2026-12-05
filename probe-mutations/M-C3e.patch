@@ -1,0 +1,12 @@
+diff --git a/main.js b/main.js
+index ec7b84e..4a22a38 100644
+--- a/main.js
++++ b/main.js
+@@ -13503,7 +13503,6 @@ function captureProjectOperation(projectId) {
+       // only when the stored record has it, and undefined for a missing
+       // project. Account, generation, activation and scope are still checked.
+       const latestStatus = store.getProjectStatusById(projectId);
+-      if (latestStatus === undefined) return false;
+       const currentToken = latestStatus === 'watching'
+         ? watchingActivationTokens.get(projectId) ?? null
+         : null;

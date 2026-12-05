@@ -1,0 +1,13 @@
+diff --git a/main.js b/main.js
+index ec7b84e..c6ba1a4 100644
+--- a/main.js
++++ b/main.js
+@@ -31316,7 +31316,7 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
+     packageWrites = createPackageWriteTransaction(stagingFolder);
+     // The per-file check. The final check before publication, below, keeps
+     // the full isPackageActivationCurrent comparison.
+-    const abortStalePackage = async () => packageActivation.currentForPackageFileCheck()
++    const abortStalePackage = async () => isPackageActivationCurrent()
+       ? null
+       : await failPackage('stale_activation');
+     if (
