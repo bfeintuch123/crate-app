@@ -169,6 +169,11 @@ function createHarness(store, hooks = {}) {
     getWorkingSourceContinuationPresentation: () => null,
     getWorkingFileChoicePresentation: () => null,
     getWorkingSourceDisplayOrder: () => [],
+    // #385 adds the Existing Assets presentation to the workspace's return.
+    // It is synchronous, runs after both freshness windows, and reads neither
+    // the store nor the file-visual cache; null leaves the workspace exactly
+    // as #422 built it (no existingAssetsDecision field).
+    getExistingAssetsDecisionPresentation: () => null,
   };
   vm.runInNewContext(MAIN_SECTIONS, ctx);
   return { ctx, state };
@@ -359,7 +364,7 @@ test('Fallback paths keep invalidating before fn: whole-list store, and a two-ar
   assert.equal(store.getProjectById(PROJECT_ID).name, 'Listed');
 });
 
-test('The trusted-result mutateProject callers in main.js are exactly the 15 audited callers', () => {
+test('The trusted-result mutateProject callers in main.js are exactly the 19 audited callers', () => {
   // The SQLite path invalidates only when a trusted caller reports a change
   // that stores a different record. These are the callers that were audited
   // by hand for that contract; this test pins the list only, so a new caller
@@ -388,9 +393,16 @@ test('The trusted-result mutateProject callers in main.js are exactly the 15 aud
     'recordWorkingSourceContinuationCandidate',
     'resolveWorkingSourceContinuation',
     'pollLsofForProjectCore (whole-list fn)',
+    // #385: audited against this contract on the #422 merge (each reports
+    // every change it makes to its private copy, or under-reports only what
+    // is then neither stored nor cached).
+    'clearFigmaFirstImportRecord',
     'beginFigmaAssetBaselineScan',
     'completeFigmaAssetBaselineScan',
     'relabelFigmaAutoRows',
+    'insertDownloadedFigmaAssetChunk',
+    'noteFigmaFirstImportDiscardReceipt',
+    'completeFigmaFirstImportDecisionEffects',
     'applyLiveAppEvidenceRefresh',
     'pollLastUsedForProjectCore',
     'runScanOnSavePresentation',

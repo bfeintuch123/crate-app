@@ -385,7 +385,21 @@ setStub('child_process', () => ({
   fork: realChildProcessFork,
 }));
 
-let fetchHandler = async () => ({ ok: false, status: 500, json: async () => ({}) });
+// Correction 2: with no bytes set (after a reset), an asset download still
+// answers 500 as before, and is recorded; the next reset throws with it, so
+// a test that forgot its bytes fails by name instead of ending "nothing
+// imported" or waiting on a gate.  A test that wants failed downloads says so
+// (setDownloadsFail).  Only CDN asset requests are recorded.
+const downloadsWithoutBytes = [];
+function isAssetDownloadUrl(rawUrl) {
+  try { return new URL(String(rawUrl)).hostname.startsWith('cdn.'); } catch (_) { return false; }
+}
+const failedDownload = async () => ({ ok: false, status: 500, json: async () => ({}) });
+const noBytesSet = async (rawUrl) => {
+  if (isAssetDownloadUrl(rawUrl)) downloadsWithoutBytes.push(String(rawUrl).split('?')[0]);
+  return failedDownload();
+};
+let fetchHandler = noBytesSet;
 setStub('node-fetch', () => (...args) => fetchHandler(...args));
 
 // Figma parser — keep the real URL/scope parsing helpers, but make auth and
@@ -537,6 +551,11 @@ Module.prototype._compile = function compileWithSfiAccessors(content, filename) 
       ' rebaseExclusionTest: (project) => (typeof createFigmaRebaseExclusionTest === "function" ? createFigmaRebaseExclusionTest(project) : null),' +
       ' isExcluded: (project, file) => isAssetReviewFileExcluded(project, file),' +
       ' contentFingerprint: (file) => getAssetReviewContentFingerprint(file),' +
+      // Correction 2: one asset download into the project's cache, at the
+      // same path a run's download of that asset uses, with the caller's
+      // currency check (a straggler of a stopped run, or a current one).
+      ' download: (projectId, asset, options) => downloadFigmaAssetResult(asset.url, asset.figmaFileName + "_" + asset.name, projectId,' +
+      ' sanitizeFigmaAssetFormat(asset.format), null, null, null, getFigmaScanAssetIdentity(asset).figmaAssetDedupKey, null, options || {}),' +
       ' };\n';
     content += '\n;globalThis.__crateTestMutateProject = (id, fn) => mutateProject(id, fn);\n';
     content += '\n;if (typeof prepareFigmaFirstImportDelta === "function") { const original = prepareFigmaFirstImportDelta; prepareFigmaFirstImportDelta = async function (run) {' +
@@ -720,9 +739,26 @@ async function resetSfiState() {
   globalThis.__crateSfiCleanupRead = null;
   globalThis.__crateSfiBypassClick = null;
   globalThis.__crateSfiBeforeIssue = null;
-  fetchHandler = async () => ({ ok: false, status: 500, json: async () => ({}) });
+  fetchHandler = noBytesSet;
   await callIpc('projects:delete-all');
   await waitFor(() => globalThis.__crateSfiTest.runs.size === 0, 'no first-import run is left', 5000);
+  // Correction 2: nothing carries into the next test.  The folders a package
+  // scan's discovery walks are emptied, and every first-import map is
+  // cleared (delete-all already retires each project's entries).
+  for (const name of ['Desktop', 'Documents', 'Downloads']) {
+    fs.rmSync(path.join(TEST_HOME, name), { recursive: true, force: true });
+  }
+  const maps = globalThis.__crateSfiTest.maps();
+  if (maps.cleanupJobs) {
+    for (const job of maps.cleanupJobs.values()) job.cancelled = true;
+    maps.cleanupJobs.clear();
+  }
+  for (const name of ['intents', 'pendingEffects', 'containerRevisions', 'containerTracking', 'epochs']) maps[name].clear();
+  if (downloadsWithoutBytes.length > 0) {
+    const missed = downloadsWithoutBytes.splice(0);
+    throw new Error(`a download reached the fetch with no bytes set (call setDownloadBytes, setFetchHandler or setDownloadsFail): ${missed.slice(0, 3).join(', ')}` +
+      (missed.length > 3 ? ` and ${missed.length - 3} more` : ''));
+  }
 }
 
 // Captures the first-import timing lines main.js prints while fn runs.
@@ -813,6 +849,8 @@ module.exports = {
   },
   setScanDelayMs(value) { figmaScanDelayMs = value; },
   setFetchHandler(value) { fetchHandler = value; },
+  // Correction 2: every asset download fails (500), on purpose.
+  setDownloadsFail() { fetchHandler = failedDownload; },
   // The renderer reports its startup data loaded (delivers a clicked
   // Existing Assets notice), as figma-link-per-project does.
   rendererStartupComplete() {

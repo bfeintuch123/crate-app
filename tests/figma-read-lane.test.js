@@ -1922,6 +1922,24 @@ test('fix 6 (Astra r5 High 1, High 4): the write fence and the package path\'s r
     /return \{ error: figmaPackageTransferBlocks\.get\(projectId\) \|\| FIGMA_STILL_READING_ERROR \};/);
 });
 
+test('#385 correction 2: a download checks that it is current, then claims, in one synchronous step before any disk touch', () => {
+  const result = extractTopLevelFunction('downloadFigmaAssetResult');
+  const check = result.indexOf("if (!isCurrent()) return { failure: 'failed' };");
+  const claim = result.indexOf('claimFigmaUnlinkCleanupPath(projectId,');
+  assert.ok(check >= 0 && claim > check, 'the stop check comes before the claim');
+  assert.doesNotMatch(result.slice(check, claim), /\bawait\b|\bfs\./, 'nothing awaited or touched between them');
+  assert.ok(result.search(/\bfs\./) > claim, 'the claim comes before any disk touch');
+});
+
+test('#385 correction 2: each cleanup step has one clock, started before its store read, for the budget and the logged time', () => {
+  const job = extractTopLevelFunction('runFigmaUnlinkCleanupJob');
+  assert.doesNotMatch(job, /rowsStartedAt/, 'no second clock after the read');
+  assert.equal((job.match(/indexFigmaUnlinkCleanupRows\([\s\S]*?, startedAt, FIGMA_STAGE_CHUNK_MAX_ROWS\)/g) || []).length, 2,
+    'both index calls budget from the step start');
+  assert.match(job, /if \(items > 0 && Date\.now\(\) - startedAt >= FIGMA_COMMIT_CHUNK_BUDGET_MS\) break;/, 'the unlink loop too');
+  assert.equal((job.match(/rowsMs: ms, ms, readMs,/g) || []).length, 2, 'both logged steps report the whole step');
+});
+
 // Follow-up round, unlink (Bryant, route A): an unlinked file's unfinished
 // first-import rows are kept, left out of review and output with a notice,
 // and only a finish of that same file (relinked) ends them.
