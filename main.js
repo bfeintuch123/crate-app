@@ -4144,7 +4144,7 @@ function createFigmaReadDecider({
         // Route B r2 (S-3): a deferral made only because the pass is
         // background is not activity, so it never holds the scheduler at
         // its base interval.
-        return { reason: background && !lowSeat && mode === 'open' ? 'background-version-only' : 'retry-paced', scopeEntry: figmaRetryScopeEntry(readRow) };
+        return { reason: background ? 'background-version-only' : 'retry-paced', scopeEntry: figmaRetryScopeEntry(readRow) };
       }
       return {
         reason: lowSeat || mode === 'capped' ? 'low-seat' : 'scan-now-only',
@@ -17881,6 +17881,11 @@ async function pollFigmaForProjectCoreInner(projectId, isInitialScan, activation
   if (trigger !== 'manual' && !isCarriedFigmaIntentRegistered(projectId, intentState) &&
       takeCurrentFigmaFirstImportIntent(projectId)) {
     return { skipped: true, reason: 'figma-link-save-pending' };
+  }
+  // Route B r2 (D-10, D-21): a save made while this project is packaging
+  // only saves the link; its pass ends here and its intent is consumed.
+  if (intentState && packageInFlight && packageInFlightProjectId === projectId) {
+    return { skipped: true, reason: 'package-in-progress' };
   }
   const scanStartedAt = Date.now();
   const rateLimitRetryAt = getFigmaRateLimitRetryAt(projectId, project);
