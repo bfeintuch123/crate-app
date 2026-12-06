@@ -3126,7 +3126,8 @@ function schedulerCases() {
         await new Promise(resolve => setTimeout(resolve, 300));
         assert.deepEqual(tier1For(requests, key), [], `the connect restart reads nothing (D-20): ${JSON.stringify(apiOnly(requests))}`);
         assert.deepEqual(tier1For(requests, deadKey), [], 'the refused file got no depth=1 and no read');
-        assertInvariantV(requests, [deadKey, key], 'connect restart', { identification: 1 });
+        // The connect check and the restarted initial poll: two version checks.
+        assertInvariantV(requests, [deadKey, key], 'connect restart', { identification: 1, metaPerFile: 2 });
         assert.equal(rowFor(deadKey).warning, REFUSED_VERSION_NOTE);
         assert.notEqual((rowFor(key) || {}).warning, REFUSED_VERSION_NOTE);
         let workspace = await callIpcRaw('projects:get-asset-workspace', projectId);
@@ -3962,7 +3963,11 @@ function schedulerCases() {
   const r2Parked = () => metadataTestHooks.figmaRescanAfterLinkChangeForTest();
   const r2Settle = async (turns = 20) => { for (let i = 0; i < turns; i += 1) await new Promise(resolve => setImmediate(resolve)); };
   // Invariant V: a background pass sends {/meta} once per file, or nothing.
-  function assertInvariantV(requests, fileKeys, label, { identification = 0 } = {}) {
+  // #384 fix c2 (Neon/Fable blocker 3): `metaPerFile` stays 1 by default.
+  // Only a Connect path of an already-imported project passes 2: its connect
+  // check, then its restarted initial poll, each check the version once (as
+  // the Round 6 (a) case asserts directly).
+  function assertInvariantV(requests, fileKeys, label, { identification = 0, metaPerFile = 1 } = {}) {
     const sent = apiOnly(requests);
     const allowed = new Set(fileKeys.map(r2Meta));
     assert.ok(sent.filter(endpoint => endpoint === '/v1/me').length <= identification, `${label}: /me: ${JSON.stringify(sent)}`);
@@ -3971,7 +3976,7 @@ function schedulerCases() {
       assert.ok(allowed.has(endpoint), `${label}: background sent ${endpoint}: ${JSON.stringify(sent)}`);
     }
     for (const fileKey of fileKeys) {
-      assert.ok(sent.filter(endpoint => endpoint === r2Meta(fileKey)).length <= 1, `${label}: one /meta per file at most`);
+      assert.ok(sent.filter(endpoint => endpoint === r2Meta(fileKey)).length <= metaPerFile, `${label}: ${metaPerFile} /meta per file at most: ${JSON.stringify(sent)}`);
     }
   }
   function r2Buckets({ seats = {} } = {}) {
@@ -4393,18 +4398,29 @@ function schedulerCases() {
 
   // ---------- #384 fix c1 (MF-4): local assets during a real Figma wait ----------
   // Through real watcher admission (the project's own chokidar 'add'
-  // handler), not rows written into the store.  A genuine 429 on a creation's
-  // first read records a wait that holds every file of the identity; then a
-  // changed PSD and Illustrator file arrive in three watched projects.  The
-  // established linked project admits them as the no-link control does; the
-  // never-imported project records them and holds the Existing Assets prompt
-  // for its first import, as shipped (main.js isExistingAssetsDecisionPresentable).
+  // handler, with the files' real timestamps), not rows written into the
+  // store.  One genuine upstream 429 records one wait that holds every file
+  // of the identity.  #384 fix c2 (Neon/Fable blocker 2): the projects'
+  // watchers are then exercised one project at a time, each arm with its own
+  // fixture folder and settled before the next begins.  Each arm admits a
+  // changed PSD and an Illustrator file whose placed PNG already exists, so
+  // the first source scan asks the Existing Assets decision (the
+  // decision-required path, not a direct addition):
+  //   - the established linked project and the no-link control show the
+  //     decision and Include it, identically;
+  //   - the never-imported project records the files, but the decision is
+  //     held for its first import, as shipped (#385,
+  //     isExistingAssetsDecisionPresentable): Include is refused.
+  // The never-imported project is created first, because its creation's
+  // first read is the 429: once the wait exists a linked creation is
+  // refused before anything is sent (shipped preflight).
   // Mutant M-LOC-a (the wait holds the watcher slot, or local admission
   // consults the Figma wait) fails the established-versus-control comparison.
-  schedulerTest('#384 fix c1 MF-4 (M-LOC-a): during a real Figma wait, changed PSD and Illustrator files reach an established linked project as they reach a no-link control; a never-imported project records them and holds the prompt; nothing is sent to Figma', { timeout: 90000 }, async () => {
+  schedulerTest('#384 fix c1 MF-4 (M-LOC-a): during a real Figma wait, one project at a time, changed PSD and Illustrator files reach an established linked project through the Existing Assets decision as they reach a no-link control; a never-imported project records them and holds the decision; nothing is sent to Figma', { timeout: 120000 }, async () => {
     const newKey = 'MF4NEVERIMPORTEDKEY';
     const previousPsdFixture = currentPsdFixture;
-    const written = [];
+    const fixtureDirs = [];
+    const createdIds = [];
     await withRealParserProject('fix c1 MF-4 established', {
       respond: (endpoint) => {
         // The creation's first read gets a genuine 429 with no plan named.
@@ -4412,18 +4428,20 @@ function schedulerCases() {
         return answerFor(newKey)(endpoint);
       },
     }, async ({ projectId: linkedId, key, requests }) => {
-      const watcherOf = (projectId) => {
-        const record = watcherRecords.at(-1);
-        assert.ok(record && !record.closed, `setup: a live watcher for ${projectId}`);
-        return record;
+      // Each project's own watcher: the one its creation started.
+      const linkedWatcher = watcherRecords.at(-1);
+      assert.ok(linkedWatcher && !linkedWatcher.closed, 'setup: the established project\'s watcher');
+      const createWatched = async (create, label) => {
+        const before = watcherRecords.length;
+        const created = await create();
+        assert.ok(created && created.id, `setup: ${label} created: ${JSON.stringify(created)}`);
+        createdIds.push(created.id);
+        const started = watcherRecords.slice(before).filter(record => !record.closed);
+        assert.equal(started.length, 1, `setup: ${label} started exactly one watcher`);
+        return { projectId: created.id, watcher: started[0] };
       };
-      const linkedWatcher = watcherOf(linkedId);
-      const control = await createProject('fix c1 MF-4 no-link control');
-      const controlWatcher = watcherOf(control.id);
-      const created = await callIpcRaw('projects:create', 'fix c1 MF-4 never imported', 'branding', 'entire-file',
-        `https://www.figma.com/file/${newKey}/Design`);
-      assert.ok(created && created.id, JSON.stringify(created));
-      const newWatcher = watcherOf(created.id);
+      const neverImported = await createWatched(() => callIpcRaw('projects:create', 'fix c1 MF-4 never imported', 'branding',
+        'entire-file', `https://www.figma.com/file/${newKey}/Design`), 'the never-imported project');
       assert.ok(await waitFor(() => documentReadsOf(requests, newKey) >= 1, 5000), `setup: the creation's read was answered with a 429: ${JSON.stringify(apiOnly(requests))}`);
       await r2Settle(50);
       const until = metadataTestHooks.getFigmaPlanCooldownUntil(key);
@@ -4432,70 +4450,88 @@ function schedulerCases() {
       const linkedFigmaBefore = JSON.stringify((await getProject(linkedId)).figmaSession || null);
       currentPsdFixture = { children: [], linkedFiles: [] };
       requests.length = 0;
-      const admit = async (record, projectId, label) => {
-        const stored = storeInstance.data.projects.find(item => item.id === projectId);
+
+      // One arm: its own folder in a watched root, the placed PNG written
+      // first (it already exists when the Illustrator file is scanned), then
+      // the PSD and the Illustrator file through this project's watcher only.
+      const exercise = async (record, projectId, label) => {
+        fs.mkdirSync(path.join(TEST_HOME, 'Desktop'), { recursive: true });
+        const dir = fs.mkdtempSync(path.join(TEST_HOME, 'Desktop', `mf4-${label.replace(/\W+/g, '-')}-`));
+        fixtureDirs.push(dir);
         const files = {
-          psd: path.join(TEST_HOME, 'Desktop', `MF4 ${label} Poster.psd`),
-          ai: path.join(TEST_HOME, 'Desktop', `MF4 ${label} Logo.ai`),
+          png: path.join(dir, 'Placed Photo.png'),
+          psd: path.join(dir, 'Poster.psd'),
+          ai: path.join(dir, 'Logo.ai'),
         };
+        fs.writeFileSync(files.png, `synthetic placed bytes ${label}`);
         fs.writeFileSync(files.psd, `synthetic PSD bytes ${label}`);
-        writeSyntheticAiFile(files.ai, `synthetic Illustrator bytes ${label}`);
-        written.push(files.psd, files.ai);
-        const originalStat = fs.promises.stat;
-        fs.promises.stat = async function changedDuringWatch(candidatePath, ...args) {
-          if ([files.psd, files.ai].some(filePath => path.resolve(filePath) === path.resolve(candidatePath))) {
-            return { mtimeMs: stored.watchStartedAt + 1, birthtimeMs: stored.watchStartedAt + 1 };
-          }
-          return originalStat.call(fs.promises, candidatePath, ...args);
-        };
-        try {
-          await record.handlers.add(files.psd);
-          await record.handlers.add(files.ai);
-        } finally {
-          fs.promises.stat = originalStat;
-        }
+        writeSyntheticAiFile(files.ai, `synthetic illustrator link ${files.png}`);
+        await record.handlers.add(files.psd);
+        await record.handlers.add(files.ai);
         await r2Settle(20);
-        const project = await getProject(projectId);
-        const shape = (filePath) => {
+        const settled = await waitFor(async () => {
+          const project = await getProject(projectId);
+          return !!(project && (project.files || []).some(file => file.path === files.png));
+        }, 5000);
+        const shape = (project, filePath) => {
           const inFiles = (project.files || []).find(file => file.path === filePath) || null;
           const inPending = (project.pendingFiles || []).find(file => file.path === filePath) || null;
           const row = inFiles || inPending;
           return {
             where: inFiles ? 'files' : (inPending ? 'pending' : 'missing'),
             ext: row ? row.ext : null,
-            source: row ? row.source : null,
             assetOrigin: row ? row.assetOrigin || null : null,
             projectRole: row ? row.projectRole || null : null,
           };
         };
+        const before = await getProject(projectId);
         const workspace = await callIpcRaw('projects:get-asset-workspace', projectId);
+        const decisionView = workspace && workspace.existingAssetsDecision ? workspace.existingAssetsDecision : null;
+        const decision = await callIpcRaw('projects:set-existing-assets-decision', projectId, 'include', decisionView ? decisionView.key : undefined);
+        const after = await getProject(projectId);
         return {
-          psd: shape(files.psd),
-          ai: shape(files.ai),
-          baseline: project.assetBaseline ? project.assetBaseline.status : null,
-          presentable: !!(workspace && workspace.existingAssetsDecision && workspace.existingAssetsDecision.presentable === true),
+          settled,
+          psd: shape(before, files.psd),
+          ai: shape(before, files.ai),
+          png: shape(before, files.png),
+          baseline: before.assetBaseline ? before.assetBaseline.status : null,
+          presentable: !!(decisionView && decisionView.presentable === true),
+          decision: decision && decision.success === true ? 'included' : (decision && decision.error) || 'refused',
+          baselineAfter: after.assetBaseline ? after.assetBaseline.status : null,
+          pngAfter: shape(after, files.png),
         };
       };
       try {
-        const controlResult = await admit(controlWatcher, control.id, 'control');
-        const linkedResult = await admit(linkedWatcher, linkedId, 'established');
-        const newResult = await admit(newWatcher, created.id, 'never imported');
-        assert.notEqual(controlResult.psd.where, 'missing', `control: the PSD was admitted: ${JSON.stringify(controlResult)}`);
-        assert.notEqual(controlResult.ai.where, 'missing', `control: the Illustrator file was admitted: ${JSON.stringify(controlResult)}`);
-        assert.deepEqual(linkedResult, controlResult, 'the established linked project admits them exactly as the no-link control');
-        // The never-imported project records them; its prompt waits for the
-        // first import (as shipped), and the wait starts nothing.
+        const linkedResult = await exercise(linkedWatcher, linkedId, 'established');
+        const control = await createWatched(() => createProject('fix c1 MF-4 no-link control'), 'the no-link control');
+        const controlResult = await exercise(control.watcher, control.projectId, 'control');
+        const newResult = await exercise(neverImported.watcher, neverImported.projectId, 'never imported');
+
+        // The control: real local admission through the decision.
+        assert.equal(controlResult.settled, true, `control: the placed PNG was found: ${JSON.stringify(controlResult)}`);
+        assert.equal(controlResult.psd.where, 'files', `control: the PSD was admitted: ${JSON.stringify(controlResult)}`);
+        assert.equal(controlResult.ai.where, 'files', `control: the Illustrator file was admitted: ${JSON.stringify(controlResult)}`);
+        assert.equal(controlResult.png.assetOrigin, 'existing', `control: the placed PNG is an existing asset: ${JSON.stringify(controlResult)}`);
+        assert.equal(controlResult.baseline, 'decision-required', `control: the Existing Assets decision is asked: ${JSON.stringify(controlResult)}`);
+        assert.equal(controlResult.presentable, true);
+        assert.equal(controlResult.decision, 'included');
+        assert.equal(controlResult.baselineAfter, 'included');
+        // The established linked project, during the wait, exactly as the control.
+        assert.deepEqual(linkedResult, controlResult, 'the established linked project admits them, and takes the decision, exactly as the no-link control');
+        // The never-imported project records the files; its decision waits
+        // for the first import (as shipped), and the wait starts nothing.
         assert.notEqual(newResult.psd.where, 'missing', `never imported: the PSD was recorded: ${JSON.stringify(newResult)}`);
         assert.notEqual(newResult.ai.where, 'missing', `never imported: the Illustrator file was recorded: ${JSON.stringify(newResult)}`);
-        assert.equal(newResult.presentable, false, 'never imported: the Existing Assets prompt is held for the first import');
+        assert.equal(newResult.presentable, false, `never imported: the Existing Assets decision is held for the first import: ${JSON.stringify(newResult)}`);
+        assert.notEqual(newResult.decision, 'included', `never imported: Include is refused while the decision is held: ${JSON.stringify(newResult)}`);
+        assert.notEqual(newResult.baselineAfter, 'included', 'never imported: nothing was included');
         assert.deepEqual(apiOnly(requests), [], 'nothing was sent to Figma during the wait');
         assert.equal(metadataTestHooks.getFigmaPlanCooldownUntil(key), until, 'the deadline is unchanged');
         assert.equal(JSON.stringify((await getProject(linkedId)).figmaSession || null), linkedFigmaBefore, 'the linked project\'s Figma rows are untouched');
       } finally {
         currentPsdFixture = previousPsdFixture;
-        for (const filePath of written) fs.rmSync(filePath, { force: true });
-        await callIpcRaw('projects:delete', created.id);
-        await callIpcRaw('projects:delete', control.id);
+        for (const dir of fixtureDirs) fs.rmSync(dir, { recursive: true, force: true });
+        for (const projectId of createdIds) await callIpcRaw('projects:delete', projectId);
       }
     });
   });
@@ -4750,16 +4786,30 @@ function schedulerCases() {
     };
     try {
       Date.now = () => realNow() + offset;
-      // A genuine 429 with no plan: a wait that holds every file.
-      metadataTestHooks.handleFigmaApiRequest({ tier: 3, fileKey: null, status: 429, retryAfterMs: 2 * MINUTE });
+      // A genuine 429 with no plan: a wait that holds every file.  #384 fix
+      // c2 (Neon/Fable blocker 4): the wait (30 s) and the clock step (60 s)
+      // both stay inside the refresh's shared per-file budget (120 s,
+      // FIGMA_NETWORK_LIMITS.apiOperationTimeoutMs), so the batches after
+      // the step are decided and sent rather than stopped by the budget.
+      metadataTestHooks.handleFigmaApiRequest({ tier: 3, fileKey: null, status: 429, retryAfterMs: 30 * 1000 });
       const until = metadataTestHooks.getFigmaPlanCooldownUntil('R2REFRESHGATE');
       assert.ok(until > Date.now(), 'setup: the wait is recorded');
       const recordedBefore = JSON.stringify(metadataTestHooks.getFigmaRateLimitPolicy().record.cooldowns);
+      let afterRefusal = null;
       FigmaParser.configureSendGate((request) => {
         decisions += 1;
         const decision = metadataTestHooks.decideFigmaSend(request);
-        // The wait ends before the next batch is sent.
-        if (decisions === 1) offset = 3 * MINUTE;
+        if (decisions === 1) {
+          // Read the stored wait right after the refusal, before the clock
+          // moves (once the wait has ended it is no longer reported).
+          afterRefusal = {
+            allow: decision && decision.allow,
+            cooldowns: JSON.stringify(metadataTestHooks.getFigmaRateLimitPolicy().record.cooldowns),
+            until: metadataTestHooks.getFigmaPlanCooldownUntil('R2REFRESHGATE'),
+          };
+          // The wait ends before the next batch is sent.
+          offset = 60 * 1000;
+        }
         return decision;
       });
       const assets = Array.from({ length: 1200 }, (_, index) => ({ fileKey: 'R2REFRESHGATE', nodeId: `${index}:1` }));
@@ -4768,11 +4818,11 @@ function schedulerCases() {
       assert.equal(sent.length, 2, 'the batch the wait held was not sent; the two after it were');
       assert.equal(result.R2REFRESHGATE.nodes['0:1'], undefined, 'the held batch\'s assets were left out');
       assert.equal(Object.keys(result.R2REFRESHGATE.nodes).length, 700, 'the batches after the wait were refreshed');
-      // Read back at the time the wait was recorded.
-      offset = 0;
-      assert.equal(JSON.stringify(metadataTestHooks.getFigmaRateLimitPolicy().record.cooldowns), recordedBefore,
-        'the local refusal recorded no wait and moved no deadline');
-      assert.equal(metadataTestHooks.getFigmaPlanCooldownUntil('R2REFRESHGATE'), until, 'the deadline is unchanged');
+      // Read at the refusal, before the clock moved.
+      assert.ok(afterRefusal, 'the first batch was decided');
+      assert.equal(afterRefusal.allow, false, 'the recorded wait refused the first batch');
+      assert.equal(afterRefusal.cooldowns, recordedBefore, 'the local refusal recorded no wait and moved no deadline');
+      assert.equal(afterRefusal.until, until, 'the deadline is unchanged');
     } finally {
       Date.now = realNow;
       FigmaParser.configureSendGate(metadataTestHooks.decideFigmaSend);
@@ -4961,7 +5011,8 @@ function schedulerCases() {
         assert.equal((await callIpcRaw('figma:connect', 'figd_r2-reconnect-token')).success, true);
         assert.ok(await waitFor(async () => (await callIpcRaw('figma:status')).linkChecksPending === 0));
         await r2Settle(50);
-        assertInvariantV(requests.filter(endpoint => endpoint !== '/v1/me'), [key], 'reconnect');
+        // The connect check and the restarted initial poll: two version checks.
+        assertInvariantV(requests.filter(endpoint => endpoint !== '/v1/me'), [key], 'reconnect', { metaPerFile: 2 });
         assert.equal(apiOnly(requests).filter(endpoint => endpoint === '/v1/me').length, 1, 'the connect\'s own /me only');
         const row = storedRowFor(projectId, key);
         assert.equal(row && row.versionCheckRefused, true, `the note is shown: ${JSON.stringify(row)}`);

@@ -38,6 +38,12 @@ Module.prototype._compile = function compileWithReadRecordAccessors(content, fil
       // reads is gone; what a store wrote durably stays.
       ' restart: () => { figmaScanStateMemoryRows.clear(); forgetFigmaDocumentSummaries(); figmaRowReadSequences.clear(); },' +
       ' bumpConnectionGeneration: () => { figmaConnectionGeneration += 1; },' +
+      // #384 fix c2 (Neon/Fable blocker 1): what a fixture's 429 leaves
+      // behind, persisted (the quota records with their cooldowns, and the
+      // request state) and in memory (project backoffs), so a wait one test
+      // records never reaches the next test's fixtures.
+      ' resetFigmaWaits: () => { if (store && typeof store.delete === "function") store.delete(FIGMA_QUOTA_RECORDS_KEY);' +
+      ' clearFigmaRequestState(); figmaRateLimitBackoffs.clear(); },' +
       ' records: [],' +
       ' };\n';
     // The record turn: an optional hook before it, the store access failing
@@ -67,7 +73,11 @@ nodeTest.afterEach(async () => {
   globalThis.__crateReadRecordTurnThrows = false;
   globalThis.__crateReadRecordInTurn = false;
   rr().records.length = 0;
-  await h.resetSfiState();
+  try {
+    await h.resetSfiState();
+  } finally {
+    rr().resetFigmaWaits();
+  }
 });
 nodeTest.after(() => h.cleanupHarness());
 
