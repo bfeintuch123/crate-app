@@ -4928,6 +4928,61 @@ test('#384 r2 copy D: Connect refused while Figma asks Crate to wait', () => {
   assert.equal(appSource.includes('Try again shortly'), false);
 });
 
+// #384 fix c1 (FU-1, Neon): Connect's wait wording reads one clock.  The
+// caller's `now` decides both the bounds and the same-day format, so a
+// message is never worded against one time and bounded by another.
+test('#384 fix c1 FU-1: the Connect wait message uses the caller\'s clock throughout', () => {
+  const renderer = loadRendererHelpers();
+  const sameDay = retryAt => `Try again after ${new Date(retryAt).toLocaleString([], { hour: 'numeric', minute: '2-digit' })}.`;
+  const otherDay = retryAt => `Try again after ${new Date(retryAt).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}.`;
+  // A clock years from the real one, either way: the real Date.now() would
+  // put each wait outside the 31-day bound or in the past.
+  for (const now of [new Date(2031, 0, 15, 12, 0).getTime(), new Date(2021, 0, 15, 12, 0).getTime()]) {
+    const soon = now + 10 * 60_000;
+    assert.equal(renderer.formatFigmaRetryTime(soon, now), sameDay(soon));
+    assert.equal(renderer.getFigmaConnectWaitMessage(soon, now), `Figma is temporarily limiting connection checks. ${sameDay(soon)}`);
+    const later = now + 2 * 24 * 60 * 60_000;
+    assert.equal(renderer.formatFigmaRetryTime(later, now), otherDay(later), 'another day of the caller\'s clock');
+    assert.equal(renderer.getFigmaConnectWaitMessage(later, now), `Figma is temporarily limiting connection checks. ${otherDay(later)}`);
+    assert.equal(renderer.getFigmaConnectWaitMessage(now - 1, now), 'Figma was limiting connection checks. Try connecting again now.');
+  }
+  const appSource = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'app.js'), 'utf8');
+  const start = appSource.indexOf('function getFigmaConnectWaitMessage(');
+  assert.match(appSource.slice(start, appSource.indexOf('\n}', start)), /formatFigmaRetryTime\(retryAt, now\)/);
+});
+
+// #384 fix c1 (MF-5, Bryant's shared default, as C4 on the card): a Figma
+// file Crate has never read shows its note alone in Package Review, with no
+// action line, on a watching and a paused project.  A refused version check
+// still shows its own note alone, and a changed file keeps its action.
+test('#384 fix c1 MF-5: Package Review shows a never-read file\'s note with no action line', () => {
+  const document = createDocumentStub();
+  const renderer = loadRendererHelpers(document);
+  const project = (status, warning) => ({ status, figmaSession: { warnings: [warning], trackedFiles: [{ failureCategory: 'figma-changed', readDeferredReason: 'low-seat', warning }] } });
+  const neverRead = [
+    'Use Scan Now in Settings to read this Figma file.',
+    'Use Scan Now in Settings to read this Figma file; your Figma seat allows only a few full reads.',
+    "Use Scan Now in Settings to read this Figma file; this file's Figma plan allows only a few full reads a month.",
+  ];
+  for (const status of ['watching', 'paused']) {
+    for (const note of neverRead) {
+      const stored = project(status, note);
+      const line = renderer.getPackageReviewFigmaWarningLine(stored);
+      assert.equal(line, renderer.getFigmaProjectWarningText(note, stored), `${status}: the note alone: ${line}`);
+      assert.doesNotMatch(line, /latest version now/, `${status}: no action line`);
+    }
+    // Version not checked: unchanged (the note alone).
+    const versionNote = "Crate couldn't check this file's version. Use Scan Now in Settings to read it.";
+    const versionProject = project(status, versionNote);
+    assert.equal(renderer.getPackageReviewFigmaWarningLine(versionProject), renderer.getFigmaProjectWarningText(versionNote, versionProject));
+  }
+  // A file read before that changed keeps its action line.
+  assert.equal(
+    renderer.getPackageReviewFigmaWarningLine(project('watching', 'Figma file updated. Use Scan Now in Settings to read it.')),
+    'Figma file updated. Use Scan Now in Settings to read it. Use Scan Now in Settings to read the latest version now.'
+  );
+});
+
 test('#384 r2 copy E: the Settings-only hint for a token without file_metadata:read', () => {
   const html = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'index.html'), 'utf8');
   const hint = "Crate can't check for changes in the background with this Figma token. Use Scan Now, or reconnect with a token that has the file metadata (read) scope.";

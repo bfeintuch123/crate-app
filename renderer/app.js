@@ -1768,15 +1768,17 @@ function getProjectFigmaRateLimitRetryAt(project) {
     : null;
 }
 
-function formatFigmaRetryTime(retryAt) {
+// #384 fix c1 (FU-1): `now` is the caller's clock, so one message decides
+// every branch with one reading of it.
+function formatFigmaRetryTime(retryAt, now = Date.now()) {
   if (
     !Number.isSafeInteger(retryAt) ||
-    retryAt <= Date.now() ||
-    retryAt > Date.now() + (31 * 24 * 60 * 60 * 1000)
+    retryAt <= now ||
+    retryAt > now + (31 * 24 * 60 * 60 * 1000)
   ) return '';
   const retryDate = new Date(retryAt);
   if (!Number.isFinite(retryDate.getTime())) return '';
-  const today = new Date();
+  const today = new Date(now);
   const sameDay = retryDate.getFullYear() === today.getFullYear() &&
     retryDate.getMonth() === today.getMonth() &&
     retryDate.getDate() === today.getDate();
@@ -1789,7 +1791,7 @@ function formatFigmaRetryTime(retryAt) {
 // Route B r2 (D, approved by Bryant): Connect refused because Figma asked
 // Crate to wait.  `retryAt` is the wait's end when Crate knows it.
 function getFigmaConnectWaitMessage(retryAt, now = Date.now()) {
-  const retryText = formatFigmaRetryTime(retryAt);
+  const retryText = formatFigmaRetryTime(retryAt, now);
   if (retryText) return `Figma is temporarily limiting connection checks. ${retryText}`;
   if (Number.isSafeInteger(retryAt) && retryAt > 0 && retryAt <= now) {
     return 'Figma was limiting connection checks. Try connecting again now.';
@@ -6645,8 +6647,11 @@ function getPackageReviewFigmaWarningLine(project) {
   const retryAt = getProjectFigmaRateLimitRetryAt(project);
   const failureCategory = getProjectFigmaFailureCategory(project);
   const displayWarning = getFigmaWarningDisplayText(getFigmaProjectWarningText(warning, project), retryAt, failureCategory);
-  // Round 5c: the refused-version-check note is the whole line.
-  const recoveryAction = failureCategory === 'figma-changed' && isFigmaVersionNotCheckedNote(warning)
+  // Round 5c: the refused-version-check note is the whole line.  #384 fix
+  // c1 (MF-5, Bryant's shared default, as C4 on the card): so is the note
+  // of a file Crate has never read.
+  const recoveryAction = failureCategory === 'figma-changed' &&
+    (isFigmaVersionNotCheckedNote(warning) || isFigmaNeverReadNote(warning))
     ? ''
     : getFigmaFailureAction(failureCategory || 'unknown', retryAt, project);
   return [displayWarning, recoveryAction].filter(Boolean).join(' ');

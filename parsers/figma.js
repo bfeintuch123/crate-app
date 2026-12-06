@@ -1384,7 +1384,12 @@ class FigmaParser extends BaseParser {
         });
       }
     } catch (e) {
-      if (dispatch && dispatch.denial) throw figmaDispatchDenialError(endpoint, dispatch.denial, apiBudget);
+      // #384 fix c1 (MF-1): a URL refresh shares one budget per file across
+      // its requests; a request a wait kept from being sent does not mark
+      // that budget, so a later request is still decided at its own send.
+      if (dispatch && dispatch.denial) {
+        throw figmaDispatchDenialError(endpoint, dispatch.denial, options && options.refresh === true ? null : apiBudget);
+      }
       if (e && e._crateFigmaNetworkSafe) {
         throw safeFigmaParserError(figmaApiFailureMessage(endpoint), {
           reason: e.reason,
@@ -3481,7 +3486,8 @@ class FigmaParser extends BaseParser {
       else if (typeof asset.nodeId === 'string' && asset.nodeId) entry.nodes.add(asset.nodeId);
       byFile.set(fileKey, entry);
     }
-    const requestOptions = signal ? { signal } : {};
+    // #384 fix c1 (MF-1): see _fetchAPI's `refresh`.
+    const requestOptions = signal ? { signal, refresh: true } : { refresh: true };
     const result = {};
     for (const [fileKey, wanted] of byFile) {
       const budget = createByteBudget(FIGMA_NETWORK_LIMITS.apiOperationBytes, FIGMA_NETWORK_LIMITS.apiOperationTimeoutMs);

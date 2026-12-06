@@ -4095,7 +4095,7 @@ function hasFigmaCompletedReadRow(projectId, entry) {
 // scheduler tick, an initial poll, a save's poll that carries no intent).
 // It reads nothing: every file takes the branch a capped seat takes.
 function createFigmaReadDecider({
-  projectId, scanTrackedFiles, trigger, rateLimitType, now = Date.now(), tier1Mode = () => 'open', firstReadAllowed = () => true,
+  projectId, scanTrackedFiles, trigger, rateLimitType, now = Date.now(), tier1Mode = () => 'open',
   keepsVersionNote = () => false, background = false,
 }) {
   const decisions = new Map();
@@ -4106,7 +4106,7 @@ function createFigmaReadDecider({
   }
   // What to do for a tracked file whose resolved candidate has this token.
   // Returns null (read) or { reason, scopeEntry } (skip or defer).
-  const decideResolved = (tracked, row, resolvedToken, mode = 'open', resolvedKey = null, { firstReadCandidate = true } = {}) => {
+  const decideResolved = (tracked, row, resolvedToken, mode = 'open') => {
     // Changed only when a token from the same source says so; with no token
     // there is no evidence of a change.
     const changed = !!(row && normalizeFigmaChangeTokenForState(resolvedToken) &&
@@ -4122,19 +4122,15 @@ function createFigmaReadDecider({
     // not shown yet (Bryant, 2026-12-02).  Scan Now and pre-package still
     // read.
     const lowSeat = rateLimitType === 'low' || mode === 'capped-seat';
-    // Route B r2 (C1 rule 3): the seat test is kept and widened, never
-    // replaced: a user pass decides exactly as before (a low-seat creation
-    // still defers, LS-CAP (a)); a background pass on any seat takes this
-    // branch.
-    if (background || ((lowSeat || mode !== 'open') && (trigger === 'timer' || trigger === 'initial'))) {
+    // Route B r2 (C1 rule 3): a background pass on any seat takes this
+    // branch.  #384 fix c1 (MF-2, D-2, D-17): a user pass defers here only
+    // for a low seat on its 'initial' (creation) or timer rule (LS-CAP (a));
+    // a plan, an unknown mode, a missing identity or quota key, or an
+    // earlier read never defers a click or a save's own pass.
+    if (background || (lowSeat && (trigger === 'timer' || trigger === 'initial'))) {
       // A row only a link check wrote (never read) is no stored result: the
       // file still waits for its first read (plan PR-5.2).
       const readRow = row && Number.isSafeInteger(row.lastReadEndedAt) ? row : null;
-      // With the plan or seat unknown, the first scan of a file still runs.
-      // PR-7 round 10 (Sol S10-2): only for the tracked file's actual
-      // candidate; an unresolved alternate gets no first read from missing
-      // history alone.
-      if (!background && !lowSeat && mode === 'unknown' && trigger === 'initial' && !readRow && firstReadCandidate && firstReadAllowed(resolvedKey)) return null;
       const fewReads = lowSeat
         ? '; your Figma seat allows only a few full reads'
         : (mode === 'capped' ? "; this file's Figma plan allows only a few full reads a month" : '');
@@ -4225,15 +4221,14 @@ function createFigmaReadDecider({
       return { reason: 'version-not-checked', scopeEntry: figmaVersionNoteFields(tracked.scopeMode) };
     }
     const resolvedToken = fileKey === resolvedKey ? changeToken : allChangeTokens[resolvedKey];
-    const resolvedDecision = decideResolved(tracked, row, resolvedToken, tier1Mode(resolvedKey), resolvedKey);
+    const resolvedDecision = decideResolved(tracked, row, resolvedToken, tier1Mode(resolvedKey));
     if (!resolvedDecision) {
       // PR-7 round 9 (Astra r9 A2): on a timer or initial poll the candidate
-      // actually read is decided by its own mode and first-scan consent,
-      // never by its primary's: a capped alternate is not read in the
-      // background because its primary may be.  It is left out, as an
-      // alternate is whenever it is not read.
+      // actually read is decided by its own mode, never by its primary's: a
+      // low-seat alternate is not read because its primary may be.  It is
+      // left out, as an alternate is whenever it is not read.
       if (automatic && fileKey !== resolvedKey) {
-        const ownDecision = decideResolved(tracked, row, changeToken, tier1Mode(fileKey), fileKey, { firstReadCandidate: false });
+        const ownDecision = decideResolved(tracked, row, changeToken, tier1Mode(fileKey));
         if (ownDecision) return { omit: true, reason: ownDecision.reason };
       }
       return null;
@@ -4453,6 +4448,12 @@ function getFigmaTrackedFileScanStatus(sessionEntry, scanInFlight = false) {
   }
   if (sessionEntry && (sessionEntry.readDeferredReason === 'paced' || sessionEntry.readDeferredReason === 'low-seat')) {
     if (sessionEntry.fileFetchStatus === 'failed') return 'blocked';
+    // #384 fix c1 (R4, Bryant's shared default): a deferred file with no
+    // completed read is "Not scanned", not "Changed"; a refused version
+    // check keeps 'waiting' so it still shows "Version not checked".
+    if (normalizeFigmaFetchStatus(sessionEntry.fileFetchStatus) !== 'success' && !hasFigmaVersionRefusal(sessionEntry)) {
+      return 'pending';
+    }
     return 'waiting';
   }
   const fileFetchStatus = sessionEntry ? normalizeFigmaFetchStatus(sessionEntry.fileFetchStatus) : null;
@@ -18316,11 +18317,12 @@ async function readFigmaScanOutcome({
       projectId,
       scanTrackedFiles,
       trigger,
-      rateLimitType: null,
+      // #384 fix c1 (MF-2, R3c): the last seat a genuine 429 showed, as
+      // shipped; with a file's own low seat (tier1Mode) it defers a creation.
+      rateLimitType: requestState.rateLimitType,
       now: scanStartedAt,
       // Read when each file is decided, not from a snapshot (Neon M1).
       tier1Mode: (fileKey) => getFigmaTier1Mode(fileKey),
-      firstReadAllowed: (fileKey) => mayFirstRead(fileKey),
       keepsVersionNote,
       background,
     });
@@ -18433,6 +18435,11 @@ async function readFigmaScanOutcome({
     // Route B r2 (§4 rule 2): only a user pass proves the missing scope (a
     // background pass never falls back, so it cannot).
     if (scanResult.metaUnavailable === true && !background) requestStatePatch.noMetaAt = requestState.noMetaAt || Date.now();
+    // #384 fix c1 (MF-2, R3c): a genuine 429's seat type is kept, as shipped
+    // (base main.js:17663); a request refused locally carries no type.
+    if (scanResult.rateLimitType === 'low' || scanResult.rateLimitType === 'high') {
+      requestStatePatch.rateLimitType = scanResult.rateLimitType;
+    }
     if (Object.keys(requestStatePatch).length > 0) updateFigmaRequestState(requestStatePatch);
     const candidateDiagnostics = summarizeFigmaCandidateDiagnosticsForLog(scanResult.candidateDiagnostics);
     if (candidateDiagnostics) {
@@ -22579,6 +22586,15 @@ try {
   console.warn('[crate][figma] request observer unavailable:', sanitizeFigmaRendererIssue(error));
 }
 
+// #384 fix c1 (MF-2): a save's own pass started here decides as the same
+// save's first import does (runFigmaFirstImportPhases): a creation by the
+// 'initial' rule (a low seat waits for Scan Now, LS-CAP (a)), a link save by
+// 'link-change' (it reads its file).  No intent: a background initial poll.
+function getFigmaIntentPollOptions(intent) {
+  if (!intent) return {};
+  return { intent, trigger: intent.kind === 'creation' ? 'initial' : 'link-change' };
+}
+
 /**
  * Start Figma polling for a project.
  */
@@ -22603,7 +22619,7 @@ async function startFigmaPolling(projectId, activationToken = null, { intent = n
   try {
     // Preserve the one-time startup scan. Only recurring background ticks are
     // coalesced by the watcher coordinator.
-    initialResult = await pollFigmaForProjectCore(projectId, true, activationToken, null, intent ? { intent } : {});
+    initialResult = await pollFigmaForProjectCore(projectId, true, activationToken, null, getFigmaIntentPollOptions(intent));
   } finally {
     if (activationToken === null || watchingActivationTokens.get(projectId) === activationToken) {
       figmaPollerStarting.delete(projectId);
@@ -32205,7 +32221,7 @@ end if`;
           projectId,
           scanTrackedFiles,
           trigger: 'manual',
-          rateLimitType: null,
+          rateLimitType: getFigmaRequestState().rateLimitType,
           now: Date.now(),
         });
         let endPrePackageUserRead = () => {};
@@ -32288,6 +32304,12 @@ end if`;
         if (figmaScanResult.metaUnavailable === true && prePackageFencesCurrent() &&
             getFigmaRequestState().noMetaAt === null) {
           updateFigmaRequestState({ noMetaAt: Date.now() });
+        }
+        // #384 fix c1 (MF-2, R3c): a 429 here also tells Crate the seat type,
+        // as shipped (base main.js:30108), under the same fences.
+        if ((figmaScanResult.rateLimitType === 'low' || figmaScanResult.rateLimitType === 'high') &&
+            prePackageFencesCurrent()) {
+          updateFigmaRequestState({ rateLimitType: figmaScanResult.rateLimitType });
         }
         // A 429 here also tells Crate the seat and plan (the request observer).
         // A file this package scan read is noted for the first-scan rule (C8).
@@ -37967,12 +37989,12 @@ registerTrustedIpcHandler('figma:connect', async (event, token) => {
   clearFigmaRequestState();
   // PR-7 P4 and fix round 3: every Figma identity keeps its own record
   // (waits, monthly counts, seats); the connect only points at the adopted
-  // one, and nothing is deleted (B-R1).  The same identity also keeps its
-  // stored scan results, so nothing is read again (Bryant D3).  Another (or
-  // an unknown) identity shares no scan result and no project is held by a
-  // wait the previous one was given (Fable F2).  Either way every waiting
-  // project is due again at the base interval, but never before its own
-  // active wait ends.
+  // one, and nothing is deleted (B-R1).  Another (or an unknown) identity
+  // is held by no wait the previous one was given (Fable F2).  Either way
+  // every waiting project is due again at the base interval, but never
+  // before its own active wait ends.  Stored scan results do not survive a
+  // connect, the same identity included (D-5, below; #384 fix c1 comment
+  // correction, Fable reconcile item 76).
   const identity = adoptFigmaIdentity(verification.identity);
   // Route B r2 (D-5, approved): every connect purges all scan state, as
   // shipped; each linked file then needs one Scan Now or Package.  (C5 rule

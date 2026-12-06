@@ -3155,9 +3155,11 @@ test('a valid-at-creation Figma link records a persistent warning if the connect
   assert.equal(fs.existsSync(blockedOutput), false);
   assert.equal(fakeStoreInstance.get('usage.packagesThisMonth'), usageBeforeBlockedPackage);
 
-  // PR-7 fix round 3 (C7): a connect verifies the page only of a file open
-  // to background reads, as this one is (its own 429 showed a Dev/Full seat
-  // on a Professional plan); other files get a /meta check.
+  // Route B r2 (C1 rule 5, §4 rule 4, D-20; #384 fix c1 MF-3): a connect
+  // check sends /meta only, for every file, whatever the file's mode, and
+  // never resolves the page.  A refused /meta is the file's "Version not
+  // checked" note, not a broken connection: the disconnect's connection
+  // warning clears and a click shows the file's real status.
   openFigmaTier1ForTests();
   nextFigmaTokenVerification = { valid: true, identity: testFigmaIdentity };
   const validationCallsBeforeReconnect = figmaLinkValidationCalls.length;
@@ -3167,14 +3169,22 @@ test('a valid-at-creation Figma link records a persistent warning if the connect
   await waitForFigmaLinkChecksSettled();
   const stillBlocked = (await callIpc('projects:get-all')).find(item => item.id === project.id);
   assert.equal(stillBlocked.figmaSession.trackedFiles[0].lockStatus, 'unresolved');
-  assert.equal(stillBlocked.figmaSession.trackedFiles[0].statusReason, 'figma-connection-invalid');
-  assert.match(stillBlocked.figmaSession.warnings.join(' '), /Reconnect in Settings/);
+  assert.equal(stillBlocked.figmaSession.trackedFiles[0].statusReason, null, 'no file is called inaccessible on connect (D-20)');
+  assert.equal(stillBlocked.figmaSession.trackedFiles[0].warning,
+    "Crate couldn't check this file's version. Use Scan Now in Settings to read it.");
+  assert.equal(stillBlocked.figmaSession.trackedFiles[0].versionCheckRefused, true);
+  assert.equal(stillBlocked.figmaSession.sessionWarnings.includes(
+    'Figma is not connected. Reconnect in Settings. No Figma assets will be captured until the connection is restored.'
+  ), false, 'the disconnect\'s connection warning is cleared');
+  assert.doesNotMatch(stillBlocked.figmaSession.warnings.join(' '), /Reconnect in Settings/);
   assert.equal(figmaLinkValidationCalls.length, validationCallsBeforeReconnect + 1);
   const inaccessibleReconnectScan = await callIpc('projects:pre-package-scan', project.id);
   assert.match(inaccessibleReconnectScan.error, /could not securely retrieve all Figma assets/i);
   assert.equal(fakeStoreInstance.get('usage.packagesThisMonth'), usageBeforeBlockedPackage);
 
-  nextFigmaLinkValidation = { valid: true, scope: {
+  // The file's own /meta answers this time (metaAnswered), which alone ends
+  // the refusal.  The connect check still resolves no page (C1 rule 5).
+  nextFigmaLinkValidation = { valid: true, metaAnswered: true, scope: {
     scopeMode: 'current-page',
     lockStatus: 'locked',
     lockedPageId: '1:1',
@@ -3201,13 +3211,18 @@ test('a valid-at-creation Figma link records a persistent warning if the connect
   assert.equal(recovered.figmaSession.sessionWarnings.includes(
     'Figma is not connected. Reconnect in Settings. No Figma assets will be captured until the connection is restored.'
   ), false);
-  assert.equal(recovered.figmaSession.trackedFiles[0].lockStatus, 'locked');
-  assert.equal(recovered.figmaSession.trackedFiles[0].lockedPageName, 'Verified Replacement Page');
+  assert.equal(recovered.figmaSession.trackedFiles[0].lockStatus, 'unresolved', 'the page is resolved by a scan or Package, not by connect');
+  assert.equal(recovered.figmaSession.trackedFiles[0].lockedPageName, null);
   assert.equal(recovered.figmaSession.trackedFiles[0].statusReason, null);
+  assert.equal(recovered.figmaSession.trackedFiles[0].warning, null, 'an answered /meta ends the refusal');
+  assert.equal(recovered.figmaSession.trackedFiles[0].versionCheckRefused, undefined);
   assert.equal(figmaLinkValidationCalls.length, validationCallsBeforeReconnect + 2);
   const recoveredScan = await callIpc('projects:pre-package-scan', project.id);
   assert.equal(recoveredScan.error, undefined);
   assert.equal(fakeStoreInstance.get('usage.packagesThisMonth'), usageBeforeBlockedPackage);
+  const scanned = (await callIpc('projects:get-all')).find(item => item.id === project.id);
+  assert.equal(scanned.figmaSession.trackedFiles[0].lockStatus, 'locked', 'Package\'s read resolved the page');
+  assert.equal(scanned.figmaSession.trackedFiles[0].lockedPageName, 'Verified Replacement Page');
 });
 
 test('disconnecting Figma preserves linked project state and marks it blocked until reconnect', async () => {
@@ -5393,7 +5408,7 @@ async function fireFigmaPollTimerAndSettle(apiRequests) {
 }
 
 test('an unchanged, completely read Figma file is polled with /meta only: no Tier 1, no /me', async () => {
-  // Timer reads of a changed file happen only where Figma's limits allow them.
+  // An open file: even so, a timer only checks the version (route B r2).
   openFigmaTier1ForTests();
   const apiRequests = [];
   let lastTouchedAt = '2026-12-01T10:00:00Z';
@@ -5428,13 +5443,17 @@ test('an unchanged, completely read Figma file is polled with /meta only: no Tie
   let workspace = await callIpc('projects:get-asset-workspace', project.id);
   assert.equal(workspace.trackedFigmaFiles[0].figmaScanStatus, 'ready');
 
-  // The file changes right after a read: the next timer read waits for its pace.
+  // The file changes right after a read.  Route B r2 (C1 rule 3; #384 fix
+  // c1 MF-3): a timer never reads, even an open file; the row asks for Scan
+  // Now.  The file was read before, so it shows as changed (R4 keeps
+  // 'waiting' for a file with a completed read).
   lastTouchedAt = '2026-12-01T10:05:00Z';
   apiRequests.length = 0;
   await fireFigmaPollTimerAndSettle(apiRequests);
   assert.deepEqual(apiRequests, ['/v1/files/FIG22/meta']);
   fresh = (await callIpc('projects:get-all')).find(item => item.id === project.id);
-  assert.equal(fresh.figmaSession.trackedFiles[0].readDeferredReason, 'paced');
+  assert.equal(fresh.figmaSession.trackedFiles[0].readDeferredReason, 'low-seat');
+  assert.equal(fresh.figmaSession.trackedFiles[0].warning, 'Figma file updated. Use Scan Now in Settings to read it.');
   workspace = await callIpc('projects:get-asset-workspace', project.id);
   assert.equal(workspace.trackedFigmaFiles[0].figmaScanStatus, 'waiting');
 
@@ -5615,7 +5634,19 @@ test('connecting another Figma identity purges stored scan state, so the file is
   nextFigmaTokenVerification = { valid: true, identity: crypto.randomBytes(8).toString('hex') };
   const connected = await callIpc('figma:connect', 'figd_synthetic_test_token');
   assert.equal(connected.success, true);
-  assert.equal(await waitForRequest(apiRequests, '/v1/files/FIG22'), true, 'the other identity reads the file itself');
+  // Route B r2 (C1 rule 5, D-5; #384 fix c1 MF-3): the connect check and the
+  // restarted poll send /meta only; the purge leaves nothing read, so the
+  // row asks for Scan Now, and Scan Now is what reads the file.
+  await waitForFigmaLinkChecksSettled();
+  await fireFigmaPollTimerAndSettle(apiRequests);
+  assert.equal(apiRequests.includes('/v1/files/FIG22'), false, 'neither the connect nor a timer reads the document');
+  assert.ok(apiRequests.length > 0 && apiRequests.every(endpoint => endpoint === '/v1/files/FIG22/meta'),
+    `version checks only: ${JSON.stringify(apiRequests)}`);
+  const waiting = (await callIpc('projects:get-all')).find(item => item.id === project.id);
+  assert.match(waiting.figmaSession.trackedFiles[0].warning || '', /Use Scan Now/);
+  apiRequests.length = 0;
+  assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+  assert.equal(apiRequests.includes('/v1/files/FIG22'), true, 'Scan Now reads the file for the other identity');
 });
 
 test('changing the scope purges stored scan state and reads at once', async () => {
@@ -5906,13 +5937,15 @@ function abortableFigmaFetch(apiRequests, aborted, { holdDocument = () => null }
   };
 }
 
-test('a timer read runs off the watcher slot: a package scan drains during it, joins it, and the file is read once', async () => {
+// Route B r2 (C1; #384 fix c1 MF-3): a timer never reads a document, so the
+// racing read here is Scan Now's.  It reads off the watcher slot the same way
+// (pollFigmaForProjectCore); the drain, join and read-once checks are kept.
+test('a Scan Now read runs off the watcher slot: a package scan drains during it, joins it, and the file is read once', async () => {
   openFigmaTier1ForTests();
   const project = await createConnectedFigmaProject('Figma Lane Join');
-  const poller = await waitForFigmaPollTimer();
-  // PR #385 (run 348): timers read only established projects (a first import
-  // is user-started), so this later-import regression starts from a project
-  // whose Figma baseline is already established (no stored read).
+  // PR #385 (run 348): a first import is user-started and staged, so this
+  // later-import regression starts from a project whose Figma baseline is
+  // already established (no stored read).
   const storedProject = fakeStoreInstance.data.projects.find(item => item.id === project.id);
   storedProject.figmaAssetBaselineEstablishedAt = Date.now() - 1000;
   const apiRequests = [];
@@ -5922,11 +5955,11 @@ test('a timer read runs off the watcher slot: a package scan drains during it, j
   useRealFigmaAutoTrackScan = true;
   fetchHandler = abortableFigmaFetch(apiRequests, aborted, { holdDocument: () => documentGate });
 
-  poller.fn(...poller.args);
-  assert.equal(await waitForRequest(apiRequests, '/v1/files/FIG22'), true, 'the timer read is streaming');
+  const scanNow = callIpc('figma:scan-project', project.id);
+  assert.equal(await waitForRequest(apiRequests, '/v1/files/FIG22'), true, 'the Scan Now read is streaming');
   const packageScan = callIpc('projects:pre-package-scan', project.id);
   // The package scan's own version check proves its watcher drain finished
-  // while the timer read was still running (it used to wait for the slot).
+  // while the Scan Now read was still running (it used to wait for the slot).
   await waitForCondition(
     () => apiRequests.filter(endpoint => endpoint === '/v1/files/FIG22/meta').length >= 2,
     'the package scan passed its drain during the read',
@@ -5936,12 +5969,13 @@ test('a timer read runs off the watcher slot: a package scan drains during it, j
   releaseDocument();
   const result = await packageScan;
   assert.equal(result.error, undefined);
+  assert.equal((await scanNow).success, true);
   assert.equal(apiRequests.filter(endpoint => endpoint === '/v1/files/FIG22').length, 1, 'the package scan joined the read');
   assert.equal(apiRequests.filter(endpoint => endpoint === '/v1/files/FIG22/images').length, 1);
   assert.deepEqual(aborted, []);
   await waitForProject(project.id, item => figmaAutoCount(item) === 1, 'the asset is imported once');
   await new Promise(resolve => originalSetTimeout(resolve, 100));
-  assert.equal(figmaAutoCount(await projectById(project.id)), 1, 'the timer read commit does not duplicate it');
+  assert.equal(figmaAutoCount(await projectById(project.id)), 1, 'the Scan Now read commit does not duplicate it');
 });
 
 test('Scan Now during an open review writes nothing until the review is closed; an older or foreign close changes nothing', async () => {
@@ -6646,7 +6680,7 @@ for (const withPackageScan of [false, true]) {
       unchangedLanded,
       deferred: fresh.figmaSession.trackedFiles[0].readDeferredReason || null,
       status: workspace.trackedFigmaFiles[0].figmaScanStatus,
-    }, { unchangedLanded: true, deferred: 'paced', status: 'waiting' });
+    }, { unchangedLanded: true, deferred: 'low-seat', status: 'waiting' }, 'route B r2 (C1 rule 3; #384 fix c1 MF-3): a timer defers to Scan Now, never paces');
   });
 
   test(`fix round 1 (Fable B, ${label}): a low-seat timer poll tells the user to use Scan Now for a changed file`, async () => {
@@ -7513,7 +7547,10 @@ test('B-R1 (e): identity A, then B, then A: B is not held and clears nothing; A 
   assertIdentityStillHeld('e5e5e5e5e5e5e5e5', apiRequests, '(e)');
 });
 
-test('D3/C8: the same identity reconnecting, or signing in again, reads nothing it read before', async () => {
+// Route B r2 (D-5, approved; #384 fix c1 MF-3): every connect purges stored
+// scan state, as shipped, the same identity included.  A connect still sends
+// no tier 1 request; each linked file then asks for Scan Now, which reads it.
+test('D-5: the same identity reconnecting, or signing in again, sends no tier 1 request; the purged file asks for Scan Now, which reads it again', async () => {
   nextFigmaTokenVerification = { valid: true, identity: 'f7f7f7f7f7f7f7f7' };
   assert.equal((await callIpc('figma:connect', 'token-F')).success, true);
   const apiRequests = [];
@@ -7550,13 +7587,15 @@ test('D3/C8: the same identity reconnecting, or signing in again, reads nothing 
     await new Promise(resolve => originalSetTimeout(resolve, 100));
     assert.deepEqual(tier1(), [], `${step}: no tier 1 request`);
     if (step !== 'sign-out and sign-in') {
-      // D3: the same identity's stored result is reused, not "use Scan Now".
-      await waitForRequest(apiRequests, '/v1/files/FIG22/meta');
+      // D-5: nothing stored survives the connect, so the restarted
+      // (background) poll asks for Scan Now instead of reusing a result.
+      await fireFigmaPollTimerAndSettle(apiRequests);
+      assert.deepEqual(tier1(), [], `${step}: the restarted poll sends no tier 1 request either`);
       const trackedNow = () => fakeStoreInstance.data.projects.find(item => item.id === project.id).figmaSession.trackedFiles[0];
-      await waitForCondition(() => trackedNow().lockStatus === 'locked', `${step}: the stored page lock comes back`).catch(() => {});
-      const tracked = (await callIpc('projects:get-all')).find(item => item.id === project.id).figmaSession.trackedFiles[0];
-      assert.doesNotMatch(tracked.warning || '', /Use Scan Now/, `${step}: the stored result is reused`);
-      assert.equal(tracked.lockStatus, 'locked', `${step}: with its page`);
+      await waitForCondition(() => /Use Scan Now/.test(trackedNow().warning || ''), `${step}: the purged file asks for Scan Now`);
+      apiRequests.length = 0;
+      assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+      assert.ok(tier1().length >= 1, `${step}: Scan Now reads the file again`);
     }
   }
   void project;

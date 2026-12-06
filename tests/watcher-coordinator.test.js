@@ -406,7 +406,22 @@ test('one-time and manual scans preserve execution while recurring scans use the
     main.indexOf('async function startFigmaPolling'),
     main.indexOf('function stopFigmaPolling')
   );
-  assert.match(figmaStart, /initialResult = await pollFigmaForProjectCore\(projectId, true, activationToken, null\)/);
+  // Route B r2 (C5) and #384 fix c1 (MF-2, Fable M10): the initial pass
+  // carries the registered intent as a fifth argument, and only what the
+  // intent itself decides: its trigger ('initial' for a creation,
+  // 'link-change' for a link save), never 'manual' or any other option.
+  assert.match(figmaStart, /initialResult = await pollFigmaForProjectCore\(projectId, true, activationToken, null, getFigmaIntentPollOptions\(intent\)\)/);
+  {
+    const getFigmaIntentPollOptions = new Function(`${extractNamedFunction(main, 'getFigmaIntentPollOptions')}\nreturn getFigmaIntentPollOptions;`)();
+    assert.deepEqual(getFigmaIntentPollOptions(null), {});
+    assert.deepEqual(getFigmaIntentPollOptions(undefined), {});
+    const creation = { kind: 'creation' };
+    const linkSave = { kind: 'link-save' };
+    assert.deepEqual(getFigmaIntentPollOptions(creation), { intent: creation, trigger: 'initial' });
+    assert.deepEqual(getFigmaIntentPollOptions(linkSave), { intent: linkSave, trigger: 'link-change' });
+    assert.equal(getFigmaIntentPollOptions(creation).intent, creation, 'the intent itself, not a copy');
+    assert.deepEqual(Object.keys(getFigmaIntentPollOptions(linkSave)).sort(), ['intent', 'trigger']);
+  }
   // PR-7: recurring polls come from the shared request scheduler, which
   // runs the same recurring poll; no per-project interval remains.
   assert.match(figmaStart, /figmaRequestScheduler\.register\(projectId, activationToken\)/);
