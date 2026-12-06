@@ -11046,11 +11046,16 @@ function getFigmaScanRetryAfterMs(scanResult) {
 // When each backoff was set: a read that began before it must not clear it.
 const figmaRateLimitBackoffSetAt = new Map(); // projectId -> ms
 
+// Route B r2 (§3.2): the stored deadline is the maximum of the absolute
+// deadlines Figma gave.  A later distinct 429 may raise it; nothing re-arms
+// it from now or shortens it.
 function setFigmaRateLimitBackoff(projectId, retryAfterMs = null) {
+  const now = Date.now();
   const duration = normalizeFigmaRateLimitDuration(retryAfterMs) || FIGMA_RATE_LIMIT_BACKOFF_MS;
-  const retryAt = Date.now() + duration;
+  const existing = figmaRateLimitBackoffs.get(projectId);
+  const retryAt = Math.max(now + duration, Number.isSafeInteger(existing) && existing > now ? existing : 0);
   figmaRateLimitBackoffs.set(projectId, retryAt);
-  figmaRateLimitBackoffSetAt.set(projectId, Date.now());
+  figmaRateLimitBackoffSetAt.set(projectId, now);
   return retryAt;
 }
 
@@ -18009,7 +18014,8 @@ async function pollFigmaForProjectCoreInner(projectId, isInitialScan, activation
               refreshUrls: assets => parser.refreshFigmaAssetUrls(assets, token, { signal: readOwner.signal })
                 .then(urls => figmaRefreshedUrlsByDedupKey(assets, urls))
                 .catch((error) => {
-                  noteFigmaRefreshRejection(projectId, error, { activationToken, packageScan: false });
+                  // Route B r2 (C4 rule 3): only while this job is current.
+                  if (isJobCurrent()) noteFigmaRefreshRejection(projectId, error, { activationToken, packageScan: false });
                   throw error;
                 }),
               onBatch: (items) => {
@@ -32290,7 +32296,10 @@ end if`;
                 refreshUrls: assets => parser.refreshFigmaAssetUrls(assets, prePackageToken, { signal: downloadOwner.signal })
                   .then(urls => figmaRefreshedUrlsByDedupKey(assets, urls))
                   .catch((error) => {
-                    noteFigmaRefreshRejection(projectId, error, { activationToken: operation.activationToken, packageScan: true });
+                    // Route B r2 (C4 rule 3): only while this click is current.
+                    if (operationCurrent() && isFigmaScopeCurrent()) {
+                      noteFigmaRefreshRejection(projectId, error, { activationToken: operation.activationToken, packageScan: true });
+                    }
                     throw error;
                   }),
               }

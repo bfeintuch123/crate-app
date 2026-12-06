@@ -3499,6 +3499,9 @@ class FigmaParser extends BaseParser {
           for (const id of batch) if (typeof images[id] === 'string' && images[id]) fresh.nodes[id] = images[id];
         } catch (error) {
           if (isFigmaRefreshRejection(error)) throw error;
+          // Route B r2 (C4, D-4): a batch a live wait kept from being sent
+          // leaves its assets out; each later batch is asked for again.
+          if (getFigmaDispatchDenial(error)) continue;
           break;
         }
       }
