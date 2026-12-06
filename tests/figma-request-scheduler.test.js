@@ -4533,18 +4533,28 @@ function schedulerCases() {
             projectRole: row ? row.projectRole || null : null,
           };
         };
-        const before = await getProject(projectId);
+        // #384 fix c4 (1024): what the project shows before this test's own
+        // Include is taken now, as plain values.  The harness hands back the
+        // live project, so reading `before` after Include saw 'included'.
+        const beforeProject = await getProject(projectId);
+        const before = {
+          psd: shape(beforeProject, files.psd),
+          ai: shape(beforeProject, files.ai),
+          png: shape(beforeProject, files.png),
+          baseline: beforeProject.assetBaseline ? beforeProject.assetBaseline.status : null,
+        };
         const workspace = await callIpcRaw('projects:get-asset-workspace', projectId);
         const decisionView = workspace && workspace.existingAssetsDecision ? workspace.existingAssetsDecision : null;
+        before.presentable = !!(decisionView && decisionView.presentable === true);
         const decision = await callIpcRaw('projects:set-existing-assets-decision', projectId, 'include', decisionView ? decisionView.key : undefined);
         const after = await getProject(projectId);
         return {
           settled,
-          psd: shape(before, files.psd),
-          ai: shape(before, files.ai),
-          png: shape(before, files.png),
-          baseline: before.assetBaseline ? before.assetBaseline.status : null,
-          presentable: !!(decisionView && decisionView.presentable === true),
+          psd: before.psd,
+          ai: before.ai,
+          png: before.png,
+          baseline: before.baseline,
+          presentable: before.presentable,
           decision: decision && decision.success === true ? 'included' : (decision && decision.error) || 'refused',
           baselineAfter: after.assetBaseline ? after.assetBaseline.status : null,
           pngAfter: shape(after, files.png),

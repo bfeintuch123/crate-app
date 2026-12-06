@@ -15169,8 +15169,9 @@ function dropStaleFigmaImportItems(projectId, job, items) {
 // - a file it did not read (a stored or deferred entry) keeps its status
 //   but not its stored lock, which is older than the newer write's; and
 //   when a newer write supersedes this poll's own observation of the file,
-//   the entry is left out entirely (#384 fix c3, P2), so that write's
-//   warning, status and lock all stand;
+//   an entry that only repeats stored state ('unchanged',
+//   'no-version-backoff', 'scan-now-only') is left out entirely (#384 fix
+//   c3/c4, P2), so that write's warning, status and lock all stand;
 // - auth, rate-limit and seat results, notices, and every other file stay.
 // Returns 'drop' only when the outcome read files and all of them are stale,
 // with nothing else to say (the whole result is then stale, as before).
@@ -15214,7 +15215,8 @@ function applyFigmaReadOrder(projectId, outcome) {
       // poll's own observation; a delayed poll that observed before a newer
       // package read never puts its old lock and success back.
       kept.push(entry);
-    } else if (observationSuperseded.has(entry.primaryKey)) {
+    } else if ((FIGMA_STORED_ROW_READ_DECISIONS.has(entry.readDecision) || entry.readDecision === 'scan-now-only') &&
+        observationSuperseded.has(entry.primaryKey)) {
       // An unchanged entry only repeats the stored row's result.  When a
       // newer write supersedes this poll's own observation, the entry is left
       // out entirely, so that write's status, failure reason, warning and lock
@@ -15223,9 +15225,11 @@ function applyFigmaReadOrder(projectId, outcome) {
       // Structural round (Astra r4 Medium): the same rule for the other
       // decision that repeats the stored row whole, `no-version-backoff`
       // (figmaStoredScopeEntryFromRow).
-      // #384 fix c3 (P2): and for every other entry this poll did not read
-      // (a deferral such as 'scan-now-only' or 'low-seat'): one decided
-      // before the newer write never replaces its warning, status or lock.
+      // #384 fix c3/c4 (P2): and for route B r2's C6 'scan-now-only', which
+      // also only repeats stored state: one decided before the newer write
+      // never replaces its warning, status or lock.  Every other unread
+      // entry (a 'low-seat' deferral, a refusal cooldown's notice) keeps its
+      // note without its stored lock, as before.
     } else {
       const withoutLock = { ...entry };
       for (const field of FIGMA_LOCK_FIELDS) delete withoutLock[field];

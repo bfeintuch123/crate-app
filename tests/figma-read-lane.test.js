@@ -154,6 +154,15 @@ function loadLane({ now = () => Date.now() } = {}) {
     // Structural round: the tail's first-import record clear, recorded apart
     // from `calls` so the earlier write orders are unchanged.
     clearFigmaFirstImportRecord: (projectId) => { (world.firstImportCleared = world.firstImportCleared || []).push(projectId); return true; },
+    // #384 fix c4 (883): a rate-limited head ends the version refusals of
+    // the files whose own /meta answered (PR-7 round 9, main.js
+    // clearFigmaVersionRefusalsAnswered).  Recorded apart from `calls`, so
+    // the earlier write orders are unchanged; this harness's world holds no
+    // refused file, so, as the real function does then, it changes nothing.
+    clearFigmaVersionRefusalsAnswered: (projectId, answeredKeys) => {
+      (world.versionRefusalsCleared = world.versionRefusalsCleared || []).push([projectId, answeredKeys || null]);
+      return null;
+    },
     // PR-4 fix round 3: the tail's baseline step (no initial snapshot here).
     runAfterFigmaInitialSnapshot: (projectId, activationToken, work) => { work(); return 'ran'; },
     resolveFigmaBaselinePendingAt: () => 1,
