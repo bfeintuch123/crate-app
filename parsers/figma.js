@@ -3453,7 +3453,10 @@ class FigmaParser extends BaseParser {
         fileFetchFailureReason,
         ...(fileFetchSizeFacts ? { fileFetchSizeFacts } : {}),
         assetFetchStatus: 'not-attempted',
-        retryAfterMs
+        retryAfterMs,
+        // Route B r2 (P-4): the document request was refused locally and
+        // never sent; this file was not read.
+        ...(getFigmaDispatchDenial(e) ? { documentNotSent: true } : {})
       }
     });
   }
@@ -3872,7 +3875,7 @@ class FigmaParser extends BaseParser {
             assetFetchFailureReason: extractResult.scope.assetFetchFailureReason || null,
             fileFetchSizeFacts: normalizeFigmaSizeFacts(extractResult.scope.fileFetchSizeFacts),
             assetCount: Array.isArray(extractResult.assets) ? extractResult.assets.length : 0,
-            readDecision: reuseSummary ? 'reused' : 'read',
+            readDecision: reuseSummary ? 'reused' : (extractResult.scope.documentNotSent === true ? 'not-sent' : 'read'),
             changeSource: file.changeToken && file.changeToken.source ? file.changeToken.source : 'none',
             retryAfterMs: extractResult.scope.retryAfterMs || null
           });
@@ -3895,7 +3898,8 @@ class FigmaParser extends BaseParser {
             assetFetchFailureReason: extractResult.scope.assetFetchFailureReason || null,
             retryAfterMs: extractResult.scope.retryAfterMs || null,
             changeToken: normalizeFigmaChangeToken(file.changeToken),
-            readDecision: reuseSummary ? 'reused' : 'read',
+            // Route B r2 (P-4): 'read' only when a document request was sent.
+            readDecision: reuseSummary ? 'reused' : (extractResult.scope.documentNotSent === true ? 'not-sent' : 'read'),
             readDurationMs
           });
           if (

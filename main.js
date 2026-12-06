@@ -4423,6 +4423,36 @@ function recordFigmaScanStateAfterRead({
   return written;
 }
 
+// Route B r2 (C6, P-3/P-5/P-6): the Package pre-scan's read record, written
+// in a macrotask turn of its own.  A fence that moved, a row that moved, or
+// a failed write all mean "no record"; none fails the click.  Exposed for
+// T-SPD, which reports this turn's own duration.
+const figmaPrePackageRecordTimings = [];
+async function recordFigmaPrePackageReadState({
+  projectId, scopeEntries, decisions, ingestionComplete, manifests, readSequence, fencesCurrent,
+}) {
+  await new Promise(resolve => setImmediate(resolve));
+  if (typeof fencesCurrent === 'function' && !fencesCurrent()) return 0;
+  const startedAt = Date.now();
+  let written = 0;
+  try {
+    written = recordFigmaScanStateAfterRead({
+      projectId,
+      scopeEntries,
+      decisions,
+      ingestionComplete: ingestionComplete === true,
+      manifests,
+      readSequence,
+    });
+  } catch (error) {
+    console.warn('[crate][figma] package read record failed:', sanitizeFigmaRendererIssue(error));
+    written = 0;
+  }
+  figmaPrePackageRecordTimings.push(Math.max(0, Date.now() - startedAt));
+  if (figmaPrePackageRecordTimings.length > 50) figmaPrePackageRecordTimings.shift();
+  return written;
+}
+
 // Removing a figma-auto file means that file's assets are no longer complete.
 function clearFigmaAssetsCompleteForFileKeys(projectId, fileKeys) {
   const keys = new Set((fileKeys || []).filter(key => typeof key === 'string' && key));
@@ -32145,9 +32175,25 @@ end if`;
         // Neon M3): the read, and any URL refresh of its downloads.  Read
         // before the owner opens (fix round 2, Fable L4), so a failed read
         // never leaves an owner open.
+        // Route B r2 (Neon r2 item 4): the click's connection, captured before
+        // its read, fences what it learns about the token and its read record.
+        const prePackageConnectionGeneration = figmaConnectionGeneration;
+        const prePackageAccountGeneration = accountSession ? accountSession.generation : null;
+        const prePackageFencesCurrent = () => operationCurrent() && isFigmaScopeCurrent() &&
+          figmaConnectionGeneration === prePackageConnectionGeneration &&
+          (!accountSession || accountSession.generation === prePackageAccountGeneration);
         const prePackageToken = await parser.getStoredToken();
         const prePackageReadOwner = openFigmaReadOwner(projectId, 'pre-package');
         const prePackageReadSequence = nextFigmaReadSequence();
+        // Route B r2 (C6, P-2): what the inline decider saw for each
+        // candidate, as the poll decider records it.
+        const prePackageDecisions = new Map();
+        // Route B r2 (C7 rule 3): a token known to lack /meta goes straight to
+        // depth=1 here, as scans do.
+        const prePackageNoMeta = getFigmaRequestState().noMetaAt !== null;
+        // Route B r2 (C5 rule 3): Package reads the file itself; a link
+        // save's registered intent is deleted at its read.
+        figmaFirstImportIntents.delete(projectId);
         // D3 (PR-3b-3): after the live version check, a completed read of
         // that exact version is reused (image map and downloads only).  A
         // read that does not finish in its wait keeps running for next time;
@@ -32175,10 +32221,22 @@ end if`;
             fileKeys,
             scopeEntries: scanTrackedFiles,
             ...(prePackageToken ? { token: prePackageToken } : {}),
+            noMeta: prePackageNoMeta,
             signal: prePackageReadOwner.signal,
             decideFileRead: (request) => {
               const { fileKey, primaryKey, scopeEntry, changeToken } = request;
               if (!scopeEntry) return null;
+              {
+                const recordKey = primaryKey || fileKey;
+                const scopeKey = getFigmaScopeKey(scopeEntry);
+                const row = recordKey ? readFigmaScanStateRow(projectId, recordKey, scopeKey) : null;
+                prePackageDecisions.set(`${recordKey}\0${fileKey}`, {
+                  primaryKey: recordKey,
+                  scopeKey,
+                  rowUpdatedAt: row ? row.updatedAt : null,
+                  changeToken: normalizeFigmaChangeTokenForState(changeToken),
+                });
+              }
               // Everything is already imported and on disk: nothing to do.
               const complete = getCompleteFigmaImportDecision(projectId, {
                 primaryKey: primaryKey || fileKey,
@@ -32227,6 +32285,12 @@ end if`;
           };
         }
 
+        // Route B r2 (§4 rule 2): Package, a user action, may prove the token
+        // lacks /meta (a 403, then a readable depth=1), under its fences.
+        if (figmaScanResult.metaUnavailable === true && prePackageFencesCurrent() &&
+            getFigmaRequestState().noMetaAt === null) {
+          updateFigmaRequestState({ noMetaAt: Date.now() });
+        }
         // A 429 here also tells Crate the seat and plan (the request observer).
         // A file this package scan read is noted for the first-scan rule (C8).
         {
@@ -32345,6 +32409,23 @@ end if`;
             getFigmaCompletelyReadFileKeys(figmaScanResult.scopeEntries)
           );
         }
+        if (!operationCurrent()) return null;
+        // Route B r2 (C6, P-1 to P-6): the read record of this ordinary
+        // pre-scan, so a file Package just read is not shown as changed and
+        // read again on every click.  It runs in its own macrotask turn,
+        // after the downloads and ingest settled, outside every first-import
+        // turn (the 100 ms gate is untouched), and is never an input to this
+        // click's Review or publication.  Only entries whose document request
+        // was sent ('read') are written; each fence is checked in that turn.
+        await recordFigmaPrePackageReadState({
+          projectId,
+          scopeEntries: figmaScanResult.scopeEntries,
+          decisions: prePackageDecisions,
+          ingestionComplete: figmaIngestionComplete && !isRateLimited,
+          manifests: isRateLimited ? null : getFigmaAssetManifests(figmaScanResult.assets),
+          readSequence: prePackageReadSequence,
+          fencesCurrent: prePackageFencesCurrent,
+        });
         if (!operationCurrent()) return null;
         if (
           isFigmaScopeCurrent() &&
