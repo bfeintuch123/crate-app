@@ -1216,6 +1216,9 @@ module.exports.__crateMetadataTestHooks = {
   getAddFilesOwnership(projectId) {
     return { picker: pendingNativeAddFilesPickers.has(projectId), operations: activeAddFilesOperations.get(projectId)?.size || 0 };
   },
+  isFigmaFirstImportRunning(projectId) {
+    return figmaFirstImportRuns.has(projectId);
+  },
   getFigmaPackageTransferBlock(projectId) {
     return {
       present: figmaPackageTransferBlocks.has(projectId),
@@ -1309,7 +1312,11 @@ module.exports.__crateMetadataTestHooks = {
     return getActiveWatchingActivationToken(projectId);
   },
   runFigmaPoll(projectId, activationToken) {
-    return pollFigmaForProjectCore(projectId, true, activationToken, null);
+    // SFI (#385): a project's first import is started by the user, so on a
+    // project that owes one this hook stands for Scan Now (which imports and
+    // waits); otherwise it is the ordinary poll.
+    return runFigmaFirstImportForScan(projectId)
+      .then(result => result || pollFigmaForProjectCore(projectId, true, activationToken, null));
   },
   pollLsofForProject(projectId, activationToken) {
     return pollLsofForProject(projectId, activationToken);
@@ -1960,7 +1967,7 @@ function controlFileVisualWatcherTimers() {
 async function settleAssetBaselineForUnrelatedPackageTest(projectId) {
   const current = await getProject(projectId);
   if (current.assetBaseline?.status === 'decision-required') {
-    const decision = await callIpcRaw('projects:set-existing-assets-decision', projectId, 'include');
+    const decision = await callIpcRaw('projects:set-existing-assets-decision', projectId, 'include', (await callIpcRaw('projects:get-asset-workspace', projectId))?.existingAssetsDecision?.key);
     assert.equal(decision.success, true);
     return;
   }
@@ -2945,7 +2952,7 @@ async function assertPackageRootReplacementFailsClosed(lane, replacement) {
   }
 }
 
-async function assertPrePackageAwaitRaceFailsClosed(awaitPoint, race) {
+async function assertPrePackageAwaitRaceFailsClosed(awaitPoint, race, { firstImport = false } = {}) {
   resetTestHomeWorkspace();
   const originalReadFile = fs.promises.readFile;
   let releaseAwait = () => {};
@@ -3009,9 +3016,25 @@ async function assertPrePackageAwaitRaceFailsClosed(awaitPoint, race) {
           lockedPageName: 'Page 1',
         }],
       };
+      // PR #385 (SFI): this stored session is migrated into the project's
+      // Figma link, so the project links Figma.  These tests exercise an
+      // established project's pre-package Figma await (the c5d9eab pass,
+      // unchanged); a never-imported project's click takes its first
+      // import instead, covered by the first-import variant below.
+      if (!firstImport) stored.figmaAssetBaselineEstablishedAt = Date.now() - 1000;
+      else testFetchHandler = async () => syntheticFigmaAssetResponse(true);
       const { FigmaParser } = require('../parsers/figma');
       class DeferredFigmaParser extends FigmaParser {
+        async getStoredToken() {
+          return firstImport ? 'synthetic-figma-token' : super.getStoredToken();
+        }
+
         async autoTrackScan() {
+          // The click's first import reads here; the gate holds it.
+          if (firstImport) {
+            return gateResult(makeSyntheticFigmaScan('same-token-figma-file',
+              [makeSyntheticFigmaAsset('same-token-figma-file', `first-import-${race}`)]));
+          }
           return gateResult({
             assets: [],
             errors: [],
@@ -3095,7 +3118,15 @@ async function assertPrePackageAwaitRaceFailsClosed(awaitPoint, race) {
     releaseAwait();
     const result = await scanPromise;
 
-    assert.equal(result, null, `${awaitPoint}/${race} must not return a stale scan payload`);
+    if (firstImport) {
+      // PR #385 correction 1 (F5, Bryant's decision): a click stopped while it
+      // waits on its first import answers the typed stopped result, so
+      // Package resets with no Review; it carries no scan payload.
+      assert.deepStrictEqual(result, { figmaImport: { outcome: 'stopped' } },
+        `${awaitPoint}/${race} must answer the typed stopped result, not a stale scan payload`);
+    } else {
+      assert.equal(result, null, `${awaitPoint}/${race} must not return a stale scan payload`);
+    }
     const stored = storeInstance.data.projects.find(item => item.id === project.id);
     if (stored) {
       assert.equal(
@@ -3110,7 +3141,26 @@ async function assertPrePackageAwaitRaceFailsClosed(awaitPoint, race) {
       );
     }
     let projectEvents = testRendererEvents.filter(entry => entry.data && entry.data.projectId === project.id);
-    if (awaitPoint === 'figma' && race === 'b-a-b') {
+    if (firstImport) {
+      // The click's import: it ended (no stuck run), and a stopped click
+      // leaves no transfer block behind (nothing failed to transfer).
+      assert.equal(metadataTestHooks.isFigmaFirstImportRunning(project.id), false, `${race}: no import run is left`);
+      assert.equal(metadataTestHooks.getFigmaPackageTransferBlock(project.id).present, false,
+        `${race}: a stopped click leaves no transfer block`);
+      const figmaRows = stored ? [...stored.files, ...(stored.pendingFiles || [])].filter(file => file.source === 'figma-auto') : [];
+      if (race === 'same-token') {
+        // A local add of the same watch session is not a stop of the import
+        // (its release rebases over it, SFI design): the import publishes its
+        // row once, complete.  The click itself still returns no payload, only
+        // the typed stopped result (asserted above); its release's own events
+        // are not the scan's.
+        assert.equal(figmaRows.length, 1, 'same-token: the import published its row once');
+        projectEvents = [];
+      } else {
+        assert.equal(figmaRows.length, 0, `${race}: the stopped import published no row`);
+        if (stored) assert.equal(Number.isSafeInteger(stored.figmaAssetBaselineEstablishedAt), false);
+      }
+    } else if (awaitPoint === 'figma' && race === 'b-a-b') {
       // PR-3b-2: the NEW watch session's Figma notice (no token here) is a
       // Figma write, held while any package scan of the project is active,
       // and lands when the stale scan ends.  Exactly that notice, nothing
@@ -11088,7 +11138,7 @@ test('first dependable source scan requires an existing-assets decision and bind
     const blockedReview = await callIpcRaw('projects:prepare-package-review', project.id);
     assert.equal(blockedReview.error, 'asset_baseline_decision_required');
 
-    const skipped = await callIpcRaw('projects:set-existing-assets-decision', project.id, 'skip');
+    const skipped = await callIpcRaw('projects:set-existing-assets-decision', project.id, 'skip', (await callIpcRaw('projects:get-asset-workspace', project.id))?.existingAssetsDecision?.key);
     assert.equal(skipped.success, true);
     fresh = await getProject(project.id);
     assert.equal(fresh.assetBaseline.status, 'skipped');
@@ -11097,7 +11147,7 @@ test('first dependable source scan requires an existing-assets decision and bind
     const skippedReview = await callIpcRaw('projects:prepare-package-review', project.id);
     assert.deepEqual(skippedReview.files.map(file => file.name), ['Existing Project.ai']);
 
-    const included = await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include');
+    const included = await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', project.id))?.existingAssetsDecision?.key);
     assert.equal(included.success, true);
     fresh = await getProject(project.id);
     assert.equal(fresh.assetBaseline.status, 'included');
@@ -11141,7 +11191,7 @@ test('first dependable source scan requires an existing-assets decision and bind
     const excludedReview = await callIpcRaw('projects:prepare-package-review', project.id, outputDir);
     assert.deepEqual(excludedReview.files.map(file => file.name), ['Existing Project.ai']);
 
-    assert.equal((await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include')).success, true);
+    assert.equal((await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', project.id))?.existingAssetsDecision?.key)).success, true);
     fresh = await getProject(project.id);
     assert.equal(fresh.files.some(file => file.path === linkedPath), true);
     assert.deepEqual(fresh.excludedAssetKeys, []);
@@ -11151,7 +11201,7 @@ test('first dependable source scan requires an existing-assets decision and bind
       ['Existing Linked.png', 'Existing Project.ai']
     );
 
-    assert.equal((await callIpcRaw('projects:set-existing-assets-decision', project.id, 'skip')).success, true);
+    assert.equal((await callIpcRaw('projects:set-existing-assets-decision', project.id, 'skip', (await callIpcRaw('projects:get-asset-workspace', project.id))?.existingAssetsDecision?.key)).success, true);
     fresh = await getProject(project.id);
     assert.equal(fresh.files.some(file => file.path === linkedPath), true);
     assert.equal(fresh.excludedAssetKeys.includes(linkedPath), true);
@@ -11320,7 +11370,7 @@ test('migrated legacy-included projects support Include All and Skip All with au
     const skipped = await makeLegacyProject('Legacy Skip');
     const staleSkipReview = await callIpcRaw('projects:prepare-package-review', skipped.project.id, skipped.outputDir);
     assert.equal(staleSkipReview.materializable, true);
-    assert.equal((await callIpcRaw('projects:set-existing-assets-decision', skipped.project.id, 'skip')).success, true);
+    assert.equal((await callIpcRaw('projects:set-existing-assets-decision', skipped.project.id, 'skip', (await callIpcRaw('projects:get-asset-workspace', skipped.project.id))?.existingAssetsDecision?.key)).success, true);
     assert.equal(
       (await callIpcRaw('projects:package', skipped.project.id, skipped.outputDir, staleSkipReview.token)).error,
       'package_review_stale'
@@ -11334,7 +11384,7 @@ test('migrated legacy-included projects support Include All and Skip All with au
 
     const included = await makeLegacyProject('Legacy Include');
     const staleIncludeReview = await callIpcRaw('projects:prepare-package-review', included.project.id, included.outputDir);
-    assert.equal((await callIpcRaw('projects:set-existing-assets-decision', included.project.id, 'include')).success, true);
+    assert.equal((await callIpcRaw('projects:set-existing-assets-decision', included.project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', included.project.id))?.existingAssetsDecision?.key)).success, true);
     assert.equal(
       (await callIpcRaw('projects:package', included.project.id, included.outputDir, staleIncludeReview.token)).error,
       'package_review_stale'
@@ -11384,7 +11434,7 @@ test('Skip Existing excludes baseline PowerPoint media while later saved media r
     assert.equal(baselineMedia.assetBaselineSourcePath, sourcePath);
     assert.equal(typeof baselineMedia.presentationContentFingerprint, 'string');
 
-    const skipped = await callIpcRaw('projects:set-existing-assets-decision', project.id, 'skip');
+    const skipped = await callIpcRaw('projects:set-existing-assets-decision', project.id, 'skip', (await callIpcRaw('projects:get-asset-workspace', project.id))?.existingAssetsDecision?.key);
     assert.equal(skipped.success, true);
     let review = await callIpcRaw('projects:prepare-package-review', project.id);
     assert.deepEqual(review.files.map(file => file.name), ['Existing Deck.pptx']);
@@ -11454,7 +11504,7 @@ test('Skip Existing suppresses only baseline PowerPoint occurrences when later m
     );
     assert.equal(fresh.assetBaseline.presentationMediaOccurrences.length, 1);
 
-    const skipped = await callIpcRaw('projects:set-existing-assets-decision', project.id, 'skip');
+    const skipped = await callIpcRaw('projects:set-existing-assets-decision', project.id, 'skip', (await callIpcRaw('projects:get-asset-workspace', project.id))?.existingAssetsDecision?.key);
     assert.equal(skipped.success, true);
     setPowerPointUnzipFixture([
       { internalPath: 'ppt/media/image1.png', data: repeatedMedia },
@@ -11587,7 +11637,7 @@ test('Skip Existing excludes baseline Keynote media from review and physical out
     assert.equal(baselineMedia.assetOrigin, 'existing');
     assert.equal(baselineMedia.assetBaselineSourcePath, sourcePath);
 
-    const skipped = await callIpcRaw('projects:set-existing-assets-decision', project.id, 'skip');
+    const skipped = await callIpcRaw('projects:set-existing-assets-decision', project.id, 'skip', (await callIpcRaw('projects:get-asset-workspace', project.id))?.existingAssetsDecision?.key);
     assert.equal(skipped.success, true);
     const review = await callIpcRaw('projects:prepare-package-review', project.id, outputDir);
     assert.deepEqual(review.files.map(file => file.name), ['Existing Keynote.key']);
@@ -13847,7 +13897,7 @@ test('pre-baseline Photoshop polling cannot promote another open document into E
       [selectedLinkedPath]
     );
 
-    const decision = await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include');
+    const decision = await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', project.id))?.existingAssetsDecision?.key);
     assert.equal(decision.success, true);
     fresh = await getProject(project.id);
     assert.equal(fresh.files.some(file => file.path === unrelatedLinkedPath), false);
@@ -14140,7 +14190,7 @@ test('explicitly re-adding a discovered source promotes it to Added and scans it
     assert.equal(readdedSource.assetOrigin, 'added');
     assert.equal(nestedLinked.assetOrigin, 'existing');
 
-    const skipped = await callIpcRaw('projects:set-existing-assets-decision', project.id, 'skip');
+    const skipped = await callIpcRaw('projects:set-existing-assets-decision', project.id, 'skip', (await callIpcRaw('projects:get-asset-workspace', project.id))?.existingAssetsDecision?.key);
     assert.equal(skipped.success, true);
     const afterSkip = await getProject(project.id);
     assert.equal(afterSkip.excludedAssetKeys.includes(readdedSource.fileId || readdedSource.path), false);
@@ -14382,7 +14432,7 @@ test('Include Existing promotes the displayed existing pending cohort into Packa
     }];
     stored.assetBaseline = { schemaVersion: 1, status: 'decision-required', decision: null, establishedAt: Date.now() };
 
-    const decision = await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include');
+    const decision = await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', project.id))?.existingAssetsDecision?.key);
     assert.equal(decision.success, true);
     const fresh = await getProject(project.id);
     assert.deepEqual(fresh.pendingFiles, []);
@@ -14431,7 +14481,7 @@ test('invalid or premature existing-assets decisions fail closed without changin
   const before = structuredClone(await getProject(project.id));
 
   assert.deepEqual(
-    await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include'),
+    await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', project.id))?.existingAssetsDecision?.key),
     { success: false, error: 'asset_baseline_decision_unavailable' }
   );
   assert.deepEqual(
@@ -19771,7 +19821,7 @@ async function createIllustratorActivationScopeFixture(t, { deferSharedAcceptanc
   await callIpc('projects:pre-package-scan', project.id);
   const baseline = await getProject(project.id);
   assert.equal(baseline.assetBaseline.status, 'decision-required');
-  assert.equal((await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include')).success, true);
+  assert.equal((await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', project.id))?.existingAssetsDecision?.key)).success, true);
   const held = await callIpcRaw('projects:prepare-package-review', project.id);
   console.log('SCOPE_B1_B2_CHOICE_ERROR', held.error);
   assert.equal(held.error, 'working_file_choice_required');
@@ -21546,6 +21596,16 @@ for (const awaitPoint of ['metadata', 'photoshop', 'psd-parser', 'indesign', 'li
 for (const awaitPoint of ['metadata', 'photoshop', 'psd-parser', 'indesign', 'linked-file', 'figma']) {
   test(`pre-package ${awaitPoint} await aborts cleanly after same-token scope drift`, async () => {
     await assertPrePackageAwaitRaceFailsClosed(awaitPoint, 'same-token');
+  });
+}
+
+// PR #385 (relay 1): a Package click on a never-imported linked project waits
+// on its own first import.  Stopped while it waits, the click returns no
+// payload and never falls through to an ordinary scan; the import publishes
+// nothing, ends, and leaves no transfer block.
+for (const race of ['pause', 'delete', 'b-a-b', 'same-token']) {
+  test(`one-click first import await aborts cleanly after ${race}`, async () => {
+    await assertPrePackageAwaitRaceFailsClosed('figma', race, { firstImport: true });
   });
 }
 
@@ -25162,6 +25222,12 @@ test('mixed Figma and native baseline waits for both complete sources and preser
     const asset = makeSyntheticFigmaAsset(fixture.fileKey, 'mixed');
     const partial = makeSyntheticFigmaScan(fixture.fileKey, [asset]);
     partial.errors = ['synthetic incomplete snapshot'];
+    // PR #385 (SFI): read completeness is per target (SCOPE-385 readComplete),
+    // so the incomplete snapshot carries the status the parser reports with
+    // such an error (parsers/figma.js: assetFetchStatus 'failed', reason
+    // 'incomplete').  Incomplete at c5d9eab as before (errors non-empty).
+    partial.scopeEntries[0].assetFetchStatus = 'failed';
+    partial.scopeEntries[0].assetFetchFailureReason = 'incomplete';
     await withSyntheticFigmaScans([partial, makeSyntheticFigmaScan(fixture.fileKey, [asset])],
       async () => syntheticFigmaAssetResponse(true), async () => {
         await metadataTestHooks.runFigmaPoll(fixture.projectId, fixture.activationToken);
@@ -25169,7 +25235,7 @@ test('mixed Figma and native baseline waits for both complete sources and preser
         let current = await getProject(fixture.projectId);
         assert.equal(current.assetBaseline.status, 'awaiting-first-scan');
         assert.equal(current.figmaAssetBaselineEstablishedAt, undefined);
-        assert.equal((await callIpcRaw('projects:set-existing-assets-decision', fixture.projectId, 'skip')).success, false);
+        assert.equal((await callIpcRaw('projects:set-existing-assets-decision', fixture.projectId, 'skip', (await callIpcRaw('projects:get-asset-workspace', fixture.projectId))?.existingAssetsDecision?.key)).success, false);
         await metadataTestHooks.runFigmaPoll(fixture.projectId, fixture.activationToken);
         if (!nativeFirst) {
           current = await getProject(fixture.projectId);
@@ -25182,7 +25248,7 @@ test('mixed Figma and native baseline waits for both complete sources and preser
         }
         current = await getProject(fixture.projectId);
         assert.equal(current.assetBaseline.status, 'decision-required');
-        const skipped = await callIpcRaw('projects:set-existing-assets-decision', fixture.projectId, 'skip');
+        const skipped = await callIpcRaw('projects:set-existing-assets-decision', fixture.projectId, 'skip', (await callIpcRaw('projects:get-asset-workspace', fixture.projectId))?.existingAssetsDecision?.key);
         assert.equal(skipped.success, true);
         assert.equal(skipped.project.excludedAssetKeys.length, 2);
         assert.equal(skipped.project.excludedAssetKeys.includes(sourcePath), false);
@@ -25192,7 +25258,7 @@ test('mixed Figma and native baseline waits for both complete sources and preser
         current = await getProject(fixture.projectId);
         assert.deepEqual(current.excludedAssetKeys, keys);
         assert.ok(current.files.some(file => file.path === sourcePath));
-        const included = await callIpcRaw('projects:set-existing-assets-decision', fixture.projectId, 'include');
+        const included = await callIpcRaw('projects:set-existing-assets-decision', fixture.projectId, 'include', (await callIpcRaw('projects:get-asset-workspace', fixture.projectId))?.existingAssetsDecision?.key);
         assert.equal(included.success, true);
         assert.deepEqual(included.project.excludedAssetKeys, []);
       });
@@ -26226,7 +26292,7 @@ const sharedOwnerFileNames = files => files.map(file => path.basename(file.path)
 async function prepareSharedOwnerPackage(f) {
   await callIpc('projects:pre-package-scan', f.project.id);
   if ((await getProject(f.project.id)).assetBaseline?.status === 'decision-required') {
-    assert.equal((await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include')).success, true);
+    assert.equal((await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', f.project.id))?.existingAssetsDecision?.key)).success, true);
   }
 }
 
@@ -26680,7 +26746,7 @@ async function runMixedOriginSharedSession(prefix, { acceptedPlacesShared = true
   await callIpc('projects:add-files', project.id);
   await waitForProject(project.id, item => (item.files || []).some(file => file.path === sharedLink));
   if ((await getProject(project.id)).assetBaseline?.status === 'decision-required') {
-    assert.equal((await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include')).success, true);
+    assert.equal((await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', project.id))?.existingAssetsDecision?.key)).success, true);
   }
   rows = aRows;
   await poll();
@@ -27549,7 +27615,7 @@ test('legacy PSD freshness: actual embedded output plus retained external link p
       (item.files || []).some(file => file.path === sharedLink) &&
       (item.files || []).some(file => file.source === 'psd-embedded'));
     if ((await getProject(project.id)).assetBaseline?.status === 'decision-required') {
-      assert.equal((await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include')).success, true);
+      assert.equal((await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', project.id))?.existingAssetsDecision?.key)).success, true);
     }
     rows = aRows; await poll();
     rows = [...aRows, ...bRows]; await poll();
@@ -27786,7 +27852,7 @@ test('legacy PSD freshness: non-debounced open PSD re-Watch preserves embedded-o
       (item.files || []).some(file => file.path === sharedLink) &&
       (item.files || []).some(file => file.source === 'psd-embedded'));
     if ((await getProject(project.id)).assetBaseline?.status === 'decision-required') {
-      assert.equal((await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include')).success, true);
+      assert.equal((await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', project.id))?.existingAssetsDecision?.key)).success, true);
     }
     rows = aRows; await poll();
     rows = [...aRows, ...bRows]; await poll();
@@ -27984,7 +28050,7 @@ test('legacy PSD freshness: debounced open PSD re-Watch preserves embedded-outpu
       (item.files || []).some(file => file.path === sharedLink) &&
       (item.files || []).some(file => file.source === 'psd-embedded'));
     if ((await getProject(project.id)).assetBaseline?.status === 'decision-required') {
-      assert.equal((await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include')).success, true);
+      assert.equal((await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', project.id))?.existingAssetsDecision?.key)).success, true);
     }
     rows = aRows; await poll();
     rows = [...aRows, ...bRows]; await poll();
@@ -28096,7 +28162,7 @@ test('legacy PSD freshness: pre-package parse preserves valid external-link proo
       (item.files || []).some(file => file.path === sharedLink) &&
       (item.files || []).some(file => file.source === 'psd-embedded'));
     if ((await getProject(project.id)).assetBaseline?.status === 'decision-required') {
-      assert.equal((await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include')).success, true);
+      assert.equal((await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', project.id))?.existingAssetsDecision?.key)).success, true);
     }
     rows = aRows; await poll();
     rows = [...aRows, ...bRows]; await poll();
@@ -29417,7 +29483,7 @@ test('legacy PSD freshness: multi-source canonical retry reuses unchanged PSD pr
       (item.files || []).some(file => file.path === betaPsd)
     );
     if ((await getProject(project.id)).assetBaseline?.status === 'decision-required') {
-      assert.equal((await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include')).success, true);
+      assert.equal((await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', project.id))?.existingAssetsDecision?.key)).success, true);
     }
     const resolveAllWorkingFileChoices = async () => {
       for (let guard = 0; guard < 6; guard++) {

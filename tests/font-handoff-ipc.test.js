@@ -333,7 +333,7 @@ function cases() {
     stored.pendingFiles = [makePendingFile(file, 'lastused-scan')];
     const accepted = await callIpcRaw('projects:accept-pending', f.project.id, file);
     assert.ok(accepted.files.some(item => item.path === file), 'accepted into project files');
-    await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include');
+    await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', f.project.id))?.existingAssetsDecision?.key);
     const first = await review(f);
     const found = row(first, 'Found-Regular.otf');
     assert.equal(found.outcome, 'not-included');
@@ -586,7 +586,7 @@ function cases() {
     assert.equal(realSpawnSync('/usr/bin/zip', ['-q', '-r', deck, '.'], { cwd: stage }).status, 0);
     manualDialogFor([deck, font]);
     await callIpcRaw('projects:add-files', f.project.id);
-    await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include');
+    await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', f.project.id))?.existingAssetsDecision?.key);
     const result = await callIpcRaw('projects:prepare-package-review', f.project.id, f.out);
     assert.equal(result.materializable, false, JSON.stringify(result));
     assert.match(result.message || '', /links a font file/);
@@ -632,7 +632,7 @@ function cases() {
     const stored = storeInstance.data.projects.find(item => item.id === f.project.id);
     stored.pendingFiles = [makePendingFile(foundRestricted, 'lastused-scan')];
     await callIpcRaw('projects:accept-pending', f.project.id, foundRestricted);
-    await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include');
+    await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', f.project.id))?.existingAssetsDecision?.key);
     const first = await review(f);
     await callIpcRaw('fonts:set-row-choice', f.project.id, row(first, 'ClientSecret-Bold.otf').key, 'remove');
     const reviewResult = await review(f);
@@ -733,7 +733,7 @@ function cases() {
     fs.writeFileSync(png, createSyntheticPngBytes());
     manualDialogFor([restricted, open, png]);
     await callIpcRaw('projects:add-files', f.project.id);
-    await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include');
+    await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', f.project.id))?.existingAssetsDecision?.key);
     const reviewResult = await review(f);
     assert.equal(row(reviewResult, 'Hidden.otf​').reason, 'restricted');
     assert.ok(!reviewResult.files.some(item => /Hidden|Open/.test(item.name)), 'fonts are not ordinary outputs');
@@ -785,7 +785,7 @@ function cases() {
     fs.writeFileSync(photo, createSyntheticPngBytes());
     manualDialogFor([hidden, lock, open, photo]);
     await callIpcRaw('projects:add-files', f.project.id);
-    await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include');
+    await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', f.project.id))?.existingAssetsDecision?.key);
     const reviewResult = await review(f);
     assert.equal(row(reviewResult, 'Hidden.otf⠀').reason, 'restricted');
     assert.equal(row(reviewResult, 'Lock.ttf\u{1f512}').reason, 'restricted');
@@ -1730,11 +1730,11 @@ function cases() {
     const project = storedProject(f);
     project.assetBaseline = { schemaVersion: 1, status: 'decision-required', decision: null, establishedAt: null };
     project.pendingFiles = [...(project.pendingFiles || []), { ...makePendingFile(filePath, 'lastused-scan'), assetOrigin: 'existing', projectRole: 'asset' }];
-    assert.equal((await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include')).success, true);
+    assert.equal((await callIpcRaw('projects:set-existing-assets-decision', f.project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', f.project.id))?.existingAssetsDecision?.key)).success, true);
     assert.ok(storedProject(f).files.some(file => file.path === filePath && file.assetOrigin === 'existing'));
   }
   const writeFound = filePath => writeFont(filePath, { names: englishNames({ family: 'Found', style: 'Regular', postscriptName: 'Found-Regular' }) });
-  const existingDecision = async (f, decision) => assert.equal((await callIpcRaw('projects:set-existing-assets-decision', f.project.id, decision)).success, true);
+  const existingDecision = async (f, decision) => assert.equal((await callIpcRaw('projects:set-existing-assets-decision', f.project.id, decision, (await callIpcRaw('projects:get-asset-workspace', f.project.id))?.existingAssetsDecision?.key)).success, true);
   const rowChoice = async (f, key, choice) => assert.equal((await callIpcRaw('fonts:set-row-choice', f.project.id, key, choice)).success, true);
   const packagedNames = async f => {
     const { result } = await packageNow(f);

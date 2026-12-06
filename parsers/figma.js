@@ -348,6 +348,11 @@ function isFigmaScopedRequestRejected(error) {
     (error._crateFigmaApiStatus === 400 && error._crateFigmaApiFailureReason === 'status-400');
 }
 
+// A 429 or a 401 during a URL refresh (PR-4 fix round 1, Neon M3).
+function isFigmaRefreshRejection(error) {
+  return !!(error && error._crateFigmaParserSafe && (error._crateFigmaApiStatus === 429 || error._crateFigmaApiStatus === 401));
+}
+
 function isFigmaRefusal(error) {
   const reason = error && error._crateFigmaApiFailureReason;
   return reason === 'too-large' || reason === 'response-too-large';
@@ -3275,8 +3280,16 @@ class FigmaParser extends BaseParser {
         );
 
         const resolvedBatchNodeIds = new Set();
+        // PR #385 (D-6): only an id this batch requested is admitted or
+        // stamped with the requested page; any other id fails the batch.
+        const requestedBatchNodeIds = new Set(batch);
+        let unexpectedBatchNodeId = false;
         if (imagesData.images) {
           for (const [nodeId, url] of Object.entries(imagesData.images)) {
+            if (!requestedBatchNodeIds.has(nodeId)) {
+              unexpectedBatchNodeId = true;
+              continue;
+            }
             if (url) {
               resolvedBatchNodeIds.add(nodeId);
               assets.push({
@@ -3294,10 +3307,13 @@ class FigmaParser extends BaseParser {
             }
           }
         }
-        if (resolvedBatchNodeIds.size < batch.length) {
+        if (resolvedBatchNodeIds.size < requestedBatchNodeIds.size) {
           assetFetchFailed = true;
           assetFetchFailureReason = assetFetchFailureReason || 'incomplete';
           errors.push('Rendered asset recovery did not return every tracked Figma asset.');
+        } else if (unexpectedBatchNodeId) {
+          assetFetchFailed = true;
+          assetFetchFailureReason = assetFetchFailureReason || 'render-set-mismatch';
         }
       } catch (err) {
         assetFetchFailed = true;
@@ -3375,6 +3391,55 @@ class FigmaParser extends BaseParser {
         retryAfterMs
       }
     });
+  }
+
+  /**
+   * PR-4: fresh signed URLs for assets whose CDN URL expired (403 or 410).
+   * Image refs come from the image map (one request per file); render
+   * fallback nodes from /images/{key} (batches of 500).  Returns
+   * { [fileKey]: { refs: { ref: url }, nodes: { id: url } } }; a request that
+   * fails leaves its assets out.  URLs stay in memory.
+   */
+  async refreshFigmaAssetUrls(assets, token, { signal = null } = {}) {
+    const byFile = new Map();
+    for (const asset of Array.isArray(assets) ? assets : []) {
+      if (!asset) continue;
+      const fileKey = typeof asset.figmaFileKey === 'string' && asset.figmaFileKey ? asset.figmaFileKey : asset.fileKey;
+      if (typeof fileKey !== 'string' || !fileKey) continue;
+      const entry = byFile.get(fileKey) || { refs: new Set(), nodes: new Set() };
+      if (typeof asset.imageRef === 'string' && asset.imageRef) entry.refs.add(asset.imageRef);
+      else if (typeof asset.nodeId === 'string' && asset.nodeId) entry.nodes.add(asset.nodeId);
+      byFile.set(fileKey, entry);
+    }
+    const requestOptions = signal ? { signal } : {};
+    const result = {};
+    for (const [fileKey, wanted] of byFile) {
+      const budget = createByteBudget(FIGMA_NETWORK_LIMITS.apiOperationBytes, FIGMA_NETWORK_LIMITS.apiOperationTimeoutMs);
+      const fresh = { refs: {}, nodes: {} };
+      if (wanted.refs.size > 0) {
+        try {
+          const data = await this._fetchAPI(`/files/${fileKey}/images`, token, budget, requestOptions);
+          const map = (data && data.meta && data.meta.images) || (data && data.images) || {};
+          for (const ref of wanted.refs) if (typeof map[ref] === 'string' && map[ref]) fresh.refs[ref] = map[ref];
+        } catch (error) {
+          // PR-4 fix round 1 (Neon M3): a 429 or a rejected token is the
+          // caller's to handle (rate-limit or auth path), never swallowed.
+          if (isFigmaRefreshRejection(error)) throw error;
+        }
+      }
+      for (const batch of this._chunkArray([...wanted.nodes], 500)) {
+        try {
+          const data = await this._fetchAPI(`/images/${fileKey}?ids=${batch.join(',')}&format=png&scale=2`, token, budget, requestOptions);
+          const images = (data && data.images) || {};
+          for (const id of batch) if (typeof images[id] === 'string' && images[id]) fresh.nodes[id] = images[id];
+        } catch (error) {
+          if (isFigmaRefreshRejection(error)) throw error;
+          break;
+        }
+      }
+      result[fileKey] = fresh;
+    }
+    return result;
   }
 
   // D3: the image map and render step on a summary kept from a completed
@@ -3673,6 +3738,16 @@ class FigmaParser extends BaseParser {
             changeToken: normalizeFigmaChangeToken(file.changeToken),
             readDecision: typeof decision.reason === 'string' ? decision.reason : 'skipped'
           });
+          // PR-4 fix round 1 (Fable F2, Neon M2): a stored answer that
+          // resolves the tracked file (a complete reuse) ends its candidate
+          // keys exactly as a read does: a fallback key is never read.
+          if (
+            candidatePrimaryKey &&
+            stored.fileFetchStatus === 'success' &&
+            (stored.scopeMode !== 'current-page' || stored.lockStatus === 'locked')
+          ) {
+            resolvedPrimaryKeys.add(candidatePrimaryKey);
+          }
         };
         if (decision && decision.scopeEntry && typeof decision.scopeEntry === 'object') {
           reportStoredDecision(decision);

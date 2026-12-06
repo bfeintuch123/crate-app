@@ -21,7 +21,7 @@ function cases(){
   resetTestHomeWorkspace();realUnzip();const root=fs.mkdtempSync(path.join(TEST_HOME,'Desktop','portable-'));const image=path.join(root,'linked green.png');fs.writeFileSync(image,Buffer.from('green linked media'.repeat(80)));const source=deck(root,'Linked','file:////'+image.slice(1));const original=fs.readFileSync(source);const out=path.join(root,'out');fs.mkdirSync(out);
   storeInstance.data.settings.packageOutputLayoutMode=layout;
   const project=await createProject('Portable linked');await callIpcRaw('projects:pause',project.id);manualDialogFor([source]);await callIpcRaw('projects:add-files',project.id);
-  const included=await callIpcRaw('projects:set-existing-assets-decision',project.id,'include');assert.equal(included.success,true);
+  const included=await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', project.id))?.existingAssetsDecision?.key);assert.equal(included.success,true);
   const fresh=await getProject(project.id);assert.ok(fresh.files.some(f=>f.path===image),'external linked image discovered');
   const review=await callIpcRaw('projects:prepare-package-review',project.id,out);assert.equal(review.materializable,true,JSON.stringify(review));
   const result=await callIpcRaw('projects:package',project.id,out,review.token);assert.equal(result.success,true,JSON.stringify(result));assert.equal(result.copiedCount+result.embeddedCount,review.totalFiles);
@@ -29,7 +29,7 @@ function cases(){
  });
  for(const restored of [false,true])repairTest('excluded embedded image across reconstructed persisted deck identities, restored='+restored,async()=>{
   resetTestHomeWorkspace();realUnzip();const root=fs.mkdtempSync(path.join(TEST_HOME,'Desktop','exclude-'));const bytes=Buffer.from('excluded exact JPEG'.repeat(80));const a=deck(root,'A',null,[{name:'image2.jpeg',data:bytes}]);const c=deck(root,'C',null,[{name:'image2.jpeg',data:bytes}]);const out=path.join(root,'out');fs.mkdirSync(out);
-  const project=await createProject('Exclude across deck names');await callIpcRaw('projects:pause',project.id);manualDialogFor([a]);await callIpcRaw('projects:add-files',project.id);await callIpcRaw('projects:set-existing-assets-decision',project.id,'include');
+  const project=await createProject('Exclude across deck names');await callIpcRaw('projects:pause',project.id);manualDialogFor([a]);await callIpcRaw('projects:add-files',project.id);await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', project.id))?.existingAssetsDecision?.key);
   const stored=storeInstance.data.projects.find(p=>p.id===project.id);const asset=stored.files.find(f=>f.source==='scan-on-save-presentation');assert.ok(asset);await callIpcRaw('projects:remove-file',project.id,asset.fileId||asset.path);
   if(restored)await callIpcRaw('projects:remove-file',project.id,asset.fileId||asset.path);
   // Same persisted excluded output, selected document has a new disk identity.
@@ -46,7 +46,7 @@ function cases(){
  repairTest('changed linked image invalidates review, fresh review uses new bytes',async()=>{
   resetTestHomeWorkspace();realUnzip();const root=fs.mkdtempSync(path.join(TEST_HOME,'Desktop','changed-link-'));const image=path.join(root,'changed.png');fs.writeFileSync(image,'first saved image');
   const source=deck(root,'Changed','file:////'+image.slice(1));const out=path.join(root,'out');fs.mkdirSync(out);
-  const project=await createProject('Changed linked image');await callIpcRaw('projects:pause',project.id);manualDialogFor([source]);await callIpcRaw('projects:add-files',project.id);await callIpcRaw('projects:set-existing-assets-decision',project.id,'include');
+  const project=await createProject('Changed linked image');await callIpcRaw('projects:pause',project.id);manualDialogFor([source]);await callIpcRaw('projects:add-files',project.id);await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', project.id))?.existingAssetsDecision?.key);
   const review=await callIpcRaw('projects:prepare-package-review',project.id,out);assert.equal(review.materializable,true);
   fs.writeFileSync(image,'new saved image bytes');const stale=await callIpcRaw('projects:package',project.id,out,review.token);assert.equal(stale.error,'package_review_changed');assert.deepEqual(fs.readdirSync(out),[]);
   const fresh=await callIpcRaw('projects:prepare-package-review',project.id,out);assert.equal(fresh.materializable,true);const result=await callIpcRaw('projects:package',project.id,out,fresh.token);assert.equal(result.success,true,JSON.stringify(result));
@@ -63,7 +63,7 @@ function cases(){
  });
  repairTest('package review includes every planned media output and completion count agrees',async()=>{
   resetTestHomeWorkspace();realUnzip();const root=fs.mkdtempSync(path.join(TEST_HOME,'Desktop','late-derived-'));const source=deck(root,'Derived',null,[{name:'image1.jpeg',data:Buffer.from('derived JPEG'.repeat(100))}]);const out=path.join(root,'out');fs.mkdirSync(out);
-  const project=await createProject('Derived media count');await callIpcRaw('projects:pause',project.id);manualDialogFor([source]);await callIpcRaw('projects:add-files',project.id);await callIpcRaw('projects:set-existing-assets-decision',project.id,'include');const stored=storeInstance.data.projects.find(p=>p.id===project.id);stored.files=stored.files.filter(f=>f.path===source);
+  const project=await createProject('Derived media count');await callIpcRaw('projects:pause',project.id);manualDialogFor([source]);await callIpcRaw('projects:add-files',project.id);await callIpcRaw('projects:set-existing-assets-decision', project.id, 'include', (await callIpcRaw('projects:get-asset-workspace', project.id))?.existingAssetsDecision?.key);const stored=storeInstance.data.projects.find(p=>p.id===project.id);stored.files=stored.files.filter(f=>f.path===source);
   const review=await callIpcRaw('projects:prepare-package-review',project.id,out);assert.equal(review.materializable,true,JSON.stringify(review));assert.equal(review.files.length,2);assert.equal(review.totalFiles,2);const result=await callIpcRaw('projects:package',project.id,out,review.token);assert.equal(result.success,true,JSON.stringify(result));assert.equal(result.totalFiles,2);assert.equal(result.copiedCount+result.embeddedCount,review.totalFiles);
  });
 

@@ -449,7 +449,13 @@ test('image map: four branches, and a failed map never falls back to renders', a
     const { parser, requests } = loadParserWithFetch((endpoint) => {
       if (endpoint === '/files/K') return jsonResponse(documentPayload);
       if (endpoint === '/files/K/images') return mapResponse();
-      if (endpoint.startsWith('/images/K?')) return jsonResponse(render);
+      if (endpoint.startsWith('/images/K?')) {
+        // PR #385 D-6: a render answer is compared with the requested ids
+        // (an extra id makes the read incomplete), so the fixture answers
+        // the ids it was asked for, as Figma does.
+        const ids = (new URLSearchParams(endpoint.slice(endpoint.indexOf('?') + 1)).get('ids') || '').split(',');
+        return jsonResponse({ images: Object.fromEntries(Object.entries(render.images).filter(([id]) => ids.includes(id))) });
+      }
       return jsonResponse({}, 404);
     });
     const result = await quietly(() => parser.extractAssetsFromFileKey('K', null));
