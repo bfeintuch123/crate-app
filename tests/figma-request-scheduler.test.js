@@ -58,6 +58,14 @@ replaceExactlyOnce('  captureProjectOperation,\n  runScanOnOpen',
   // startup recovery makes), with the in-memory Figma state gone.
   '  async simulateWatchRestartForTest(projectId) { stopWatching(projectId); figmaRateLimitBackoffs.clear(); figmaQuotaKeyerCache = null; figmaRequestScheduler.resetBudget(); return startWatching(projectId, { preserveWatchStartedAt: true }); },\n' +
   "  runFigmaPollWithTrigger(projectId, activationToken, trigger) { return pollFigmaForProjectCore(projectId, trigger === 'initial', activationToken, null, { trigger }); },\n" +
+  // #384 Route B r2 (§6): the send gate, the seat read per identity, the
+  // wait store, the link-save intent registry, the parked passes, the
+  // package read record's turn timings and the scan-state rows (read only).
+  '  decideFigmaSend, getFigmaSeatForIdentity, setFigmaRateLimitBackoff, getFigmaRequestState,\n' +
+  '  figmaFirstImportIntentsForTest() { return figmaFirstImportIntents; },\n' +
+  '  figmaRescanAfterLinkChangeForTest() { return figmaRescanAfterLinkChange; },\n' +
+  '  figmaPrePackageRecordTimingsForTest() { return figmaPrePackageRecordTimings.slice(); },\n' +
+  '  figmaScanStateRowsForTest(projectId) { const rows = getFigmaScanStateStore().listFigmaScanState(projectId); return Array.isArray(rows) ? rows.map(row => ({ ...row })) : []; },\n' +
   '  captureProjectOperation,\n  runScanOnOpen');
 const compiled = new Module(harnessPath, module);
 compiled.filename = harnessPath;
@@ -68,6 +76,13 @@ function schedulerCases() {
   const { createFigmaRequestScheduler, FIGMA_RATE_LIMITS, getFigmaRatesPerMinute } = metadataTestHooks;
   const MINUTE = 60_000;
   const DAY = 24 * 60 * MINUTE;
+  // #384 Route B r2 (approved, C1 rules 2-5 and D-20): a background pass
+  // (timer, Start Watching, app start, a connect restart, the connect check)
+  // sends {/meta} or nothing, never a tier 1 request.  The cases marked with
+  // this reason pinned a background or connect-check tier 1 send that r2
+  // removes; their replacement is the Invariant V coverage (T-BG, T-2S)
+  // below.  Retiring them is listed for the reviewers in the r2 report.
+  const R2_RETIRED = (rule) => `#384 Route B r2 retires this case: ${rule}`;
 
   // A fake clock and timer queue.  `random` yields the given draws in turn.
   function createHarness({
@@ -471,10 +486,12 @@ function schedulerCases() {
     const sites = source.match(/fetchImpl:[^\n]*/g) || [];
     assert.ok(sites.length >= 4, `${sites.length} request sites`);
     for (const site of sites) assert.match(site, /observedFigmaFetch/, site);
-    // Only the candidate token's check opts out (Neon B3).
-    assert.equal(source.split('{ observe: false }').length - 1, 1);
-    const candidate = source.slice(source.indexOf('async verifyTokenCandidate('), source.indexOf('async verifyTokenCandidate(') + 1500);
-    assert.match(candidate, /\{ observe: false \}/);
+    // Only the candidate token's check opts out (Neon B3).  #384 Route B
+    // r2 (C2, D-15): its options also say whether it is the identification
+    // /me, so the opt-out is matched as an option, not as a whole literal.
+    assert.equal(source.split('observe: false,').length - 1, 1);
+    const candidate = source.slice(source.indexOf('async verifyTokenCandidate('), source.indexOf('async verifyTokenCandidate(') + 3000);
+    assert.match(candidate, /_fetchAPI\('\/me', candidate, null, \{\s*observe: false,/);
   });
 
   // ---------- wiring: the app's scheduler and policy ----------
@@ -679,7 +696,7 @@ function schedulerCases() {
     });
   });
 
-  schedulerTest('Bryant: the first scan of a never-read file still runs with the plan unknown; a low seat\'s does not', { timeout: 30000 }, async () => {
+  schedulerTest('Bryant: the first scan of a never-read file still runs with the plan unknown; a low seat\'s does not', { timeout: 30000, skip: R2_RETIRED('C1: a poll with trigger initial is background; a first read now comes from the first-import run, Scan Now, Package or the pass a save starts') }, async () => {
     await withRealParserProject('PR-7 r2 initial', {}, async ({ projectId, activationToken, key, requests, api }) => {
       await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'initial');
       assert.equal(apiOnly(requests).includes(`/v1/files/${key}`), true, 'the first scan reads');
@@ -2219,7 +2236,7 @@ function schedulerCases() {
     return reserve;
   }
 
-  schedulerTest('Round 9 (Astra R9 control): overlapping checks for one key keep refused and open callers distinct', { timeout: 30000 }, async () => {
+  schedulerTest('Round 9 (Astra R9 control): overlapping checks for one key keep refused and open callers distinct', { timeout: 30000, skip: R2_RETIRED('C1 rule 5 / D-20: the connect check never falls back to depth=1, so open and refused callers no longer differ') }, async () => {
     let release;
     const blocked = new Promise(resolve => { release = resolve; });
     let metaCalls = 0;
@@ -2298,7 +2315,7 @@ function schedulerCases() {
     });
   });
 
-  schedulerTest('Round 9 (Astra R9 A2): first-scan consent cannot read a capped alternate candidate', { timeout: 30000 }, async () => {
+  schedulerTest('Round 9 (Astra R9 A2): first-scan consent cannot read a capped alternate candidate', { timeout: 30000, skip: R2_RETIRED('C1: a poll with trigger initial is background and reads no primary either') }, async () => {
     const alternate = 'ASTRAR9CAPPED';
     await withRealParserProject('Astra R9 alternate consent', {
       respond(endpoint, { key }) {
@@ -2528,7 +2545,7 @@ function schedulerCases() {
     });
   }
 
-  schedulerTest('Round 9 (Sol R9 control): a refused reconnect cannot join a depth-enabled validation', { timeout: 20000 }, async () => {
+  schedulerTest('Round 9 (Sol R9 control): a refused reconnect cannot join a depth-enabled validation', { timeout: 20000, skip: R2_RETIRED('C1 rule 5 / D-20: no connect check is depth-enabled any more') }, async () => {
     let signalFirst;
     let releaseFirst;
     let metaCalls = 0;
@@ -2601,7 +2618,7 @@ function schedulerCases() {
   // decides.  Exactly one depth=1 is sent, the other is refused before it is
   // sent (its own file's note), and the reserve is intact before and after
   // the winner's response (it is charged once).
-  schedulerTest('Round 9: two reconnect workers, one token above the reserve and the winning depth=1 held in flight send one depth=1', { timeout: 30000 }, async () => {
+  schedulerTest('Round 9: two reconnect workers, one token above the reserve and the winning depth=1 held in flight send one depth=1', { timeout: 30000, skip: R2_RETIRED('C1 rule 5 / D-20: reconnect workers send no depth=1 (gate atomicity stays covered by the dispatch-gate case)') }, async () => {
     const otherKey = 'R9ATOMICOTHER';
     let metaCalls = 0;
     const depthStarted = [];
@@ -2723,7 +2740,7 @@ function schedulerCases() {
   // a file reads without the reserve.  Start Watching again on a file this
   // project already read is background work: a changed open file waits for
   // the budget and leaves the reserve.  Scan Now still reads.
-  schedulerTest('Round 9 (Sol S9-3, edge case 1): Start Watching again on a read, changed open file waits at the reserve; the first scan and Scan Now do not', { timeout: 60000 }, async () => {
+  schedulerTest('Round 9 (Sol S9-3, edge case 1): Start Watching again on a read, changed open file waits at the reserve; the first scan and Scan Now do not', { timeout: 60000, skip: R2_RETIRED('C1 rule 2: Start Watching never reads a document, at any budget') }, async () => {
     await withRealParserProject('R9 start watching again', {
       respond(endpoint) {
         if (endpoint === '/v1/me') return apiResponse(200, { id: astraUserId });
@@ -2769,11 +2786,9 @@ function schedulerCases() {
   });
 
   // Edge case 2 (approved): an open file whose link is deleted or no longer
-  // shared (/meta and depth=1 both refuse it) is that file's own status; the
-  // project keeps polling and its healthy sibling keeps its checks.  Round 10
-  // (Bryant): that status is the persistent connection warning, on that file
-  // only (as tests/figma-link-per-project.test.js :3088 records).
-  const FIGMA_CONNECTION_WARNING_R10 = 'Figma is not connected. Reconnect in Settings. No Figma assets will be captured until the connection is restored.';
+  // shared is that file's own status; the project keeps polling and its
+  // healthy sibling keeps its checks.  #384 Route B r2 (D-20): a background
+  // refusal is the "Version not checked" note on that file only.
   for (const status of [404, 403]) {
     schedulerTest(`Round 9 (edge case 2, ${status}): a dead open link does not stop its healthy sibling's polling`, { timeout: 60000 }, async () => {
       const dead = `R9DEADLINK${status}`;
@@ -2796,16 +2811,17 @@ function schedulerCases() {
           armed = true;
           requests.length = 0;
           await connectAstra();
-          assert.deepEqual(fileRequestsFor(requests, dead), [`/v1/files/${dead}/meta`, `/v1/files/${dead}?depth=1`],
-            `the open file's check fell back to depth=1: ${JSON.stringify(apiOnly(requests))}`);
+          // #384 Route B r2 (D-20, approved): the connect check sends /meta
+          // only, never depth=1, and a refused file shows the "Version not
+          // checked" note; only a user read can call it inaccessible.
+          assert.deepEqual(fileRequestsFor(requests, dead).filter(endpoint => endpoint !== `/v1/files/${dead}/meta`), [],
+            `the open file's check sent /meta only: ${JSON.stringify(apiOnly(requests))}`);
           assert.ok(scheduler.has(projectId), 'the project keeps polling');
           const deadRow = storedRowFor(projectId, dead);
-          assert.equal(deadRow && deadRow.statusReason, 'figma-connection-invalid', `the dead file's own warning: ${JSON.stringify(deadRow)}`);
-          assert.equal(deadRow.failureCategory, 'connection');
-          assert.equal(deadRow.warning, FIGMA_CONNECTION_WARNING_R10);
-          assert.notEqual(deadRow.versionCheckRefused, true, 'not the version note');
+          assert.equal(deadRow && deadRow.versionCheckRefused, true, `the dead file shows the version note: ${JSON.stringify(deadRow)}`);
+          assert.notEqual(deadRow.statusReason, 'figma-connection-invalid', 'no connection warning from a background refusal');
           const deadProject = storeInstance.data.projects.find(item => item.id === projectId);
-          assert.match(deadProject.figmaSession.warnings.join(' '), /Reconnect in Settings/, 'the warning shows for the project');
+          assert.doesNotMatch((deadProject.figmaSession.warnings || []).join(' '), /Reconnect in Settings/, 'no reconnect warning for the project');
           const healthyRow = storedRowFor(projectId, key);
           assert.notEqual(healthyRow && healthyRow.versionCheckRefused, true, 'the healthy file is not refused');
           assert.notEqual(healthyRow && healthyRow.statusReason, 'figma-connection-invalid', 'nor marked as disconnected');
@@ -3104,7 +3120,11 @@ function schedulerCases() {
     }
   });
 
-  schedulerTest('Round 6 (Neon r6 N6-04): an open file\'s connect check still falls back to depth=1 when its /meta is refused', { timeout: 30000 }, async () => {
+  // #384 Route B r2 (C1 rule 5, D-20, approved) replaces Round 6 N6-04: an
+  // open file's connect check no longer falls back to depth=1.  It sends
+  // /meta only; a refused /meta shows that file's "Version not checked"
+  // note, and the connect check never records noMetaAt.
+  schedulerTest('#384 r2 (D-20, was Round 6 N6-04): an open file\'s connect check sends /meta only when its /meta is refused, and shows the note', { timeout: 30000 }, async () => {
     await withRealParserProject('PR-7 r6 open connect', {
       respond: (endpoint, { key }) => {
         if (endpoint === '/v1/me') return apiResponse(200, { id: 'r6-open-connect-user' });
@@ -3120,19 +3140,11 @@ function schedulerCases() {
       try {
         assert.equal((await callIpcRaw('figma:connect', 'figd_r6-open-connect-token')).success, true);
         assert.ok(await waitFor(async () => (await callIpcRaw('figma:status')).linkChecksPending === 0));
-        assert.deepEqual(fileRequestsFor(requests, key), [`/v1/files/${key}/meta`, `/v1/files/${key}?depth=1`],
-          `the open file's check fell back to depth=1: ${JSON.stringify(apiOnly(requests))}`);
-        assert.equal((await callIpcRaw('figma:status')).metaScopeMissing, true, 'a readable file whose /meta is refused shows the token lacks it');
-        // Round 6 completion: this paused synthetic project has no Figma
-        // session (the harness creates it with none), and a connect check
-        // that passes leaves a missing session as it is
-        // (clearProjectFigmaConnectionUnavailable), as at bf609e0.  So no
-        // row is stored.  The refused path would have created one with the
-        // note.
+        assert.deepEqual(fileRequestsFor(requests, key), [`/v1/files/${key}/meta`],
+          `the open file's check sent /meta only: ${JSON.stringify(apiOnly(requests))}`);
+        assert.equal((await callIpcRaw('figma:status')).metaScopeMissing, false, 'the connect check records no noMetaAt');
         const row = storedRowOf(projectId);
-        assert.equal(row, null, `no row and no note for an open file: ${JSON.stringify(row)}`);
-        const entry = await workspaceEntryOf(projectId);
-        assert.equal(Object.prototype.hasOwnProperty.call(entry, 'figmaScanNote'), false, 'no badge field');
+        assert.equal(row && row.versionCheckRefused, true, `the refused file shows the note: ${JSON.stringify(row)}`);
       } finally {
         await callIpcRaw('figma:disconnect');
       }
@@ -3335,7 +3347,7 @@ function schedulerCases() {
     }
   }
 
-  schedulerTest('PR-7: a timer read waits for the shared budget, its reserve and user reads; Scan Now, a link change and the first scan never wait; Start Watching again does (round 9)', { timeout: 20000 }, async () => {
+  schedulerTest('PR-7: a timer read waits for the shared budget, its reserve and user reads; Scan Now, a link change and the first scan never wait; Start Watching again does (round 9)', { timeout: 20000, skip: R2_RETIRED('C1 rule 2 / S-4: a timer never reads, so its read budget has nothing to gate') }, async () => {
     const scheduler = metadataTestHooks.getFigmaRequestSchedulerForTest();
     const realNow = Date.now;
     try {
@@ -3498,7 +3510,7 @@ function schedulerCases() {
   }
 
   for (const kind of ['image-fill', 'render', 'current-page']) {
-    schedulerTest('Round 10 (Astra R10): timer honors a peer wait before the next ' + kind + ' request', { timeout: 30000 }, async () => {
+    schedulerTest('Round 10 (Astra R10): timer honors a peer wait before the next ' + kind + ' request', { timeout: 30000, skip: R2_RETIRED('C1 rule 2: a timer sends no document, node or render request') }, async () => {
       let started = false;
       await withRealParserProject('Astra R10 ' + kind, {
         respond(endpoint, { key, api }) {
@@ -3532,7 +3544,7 @@ function schedulerCases() {
     });
   }
 
-  schedulerTest('Round 10 (Astra R10): changed Current Page on Start Watching spends just one Tier 1 token', { timeout: 30000 }, async () => {
+  schedulerTest('Round 10 (Astra R10): changed Current Page on Start Watching spends just one Tier 1 token', { timeout: 30000, skip: R2_RETIRED('C1 rule 2: Start Watching spends no tier 1 token') }, async () => {
     // An export-only document: one page read and one Tier 1 render are
     // possible.  The page id is explicit, so there is no locator ambiguity.
     await withRealParserProject('Astra R10 page render reserve', {
@@ -3610,7 +3622,7 @@ function schedulerCases() {
     });
   });
 
-  schedulerTest('Round 10 (Astra R10): open sibling keeps its depth check when metadata is unavailable', { timeout: 30000 }, async () => {
+  schedulerTest('Round 10 (Astra R10): open sibling keeps its depth check when metadata is unavailable', { timeout: 30000, skip: R2_RETIRED('C1 rule 4: with noMetaAt set a background pass sends nothing (the 2-minute depth=1 rule is removed)') }, async () => {
     const capped = 'R10CAPPEDSIBLING';
     await withRealParserProject('Astra R10 mixed timer', {}, async ({ projectId, activationToken, key, requests }) => {
       const project = storeInstance.data.projects.find(item => item.id === projectId);
@@ -3628,7 +3640,7 @@ function schedulerCases() {
     });
   });
 
-  schedulerTest('Round 10 (Astra R10 control): reconnect rechecks a live wait between depth and streamed node lookup', { timeout: 30000 }, async () => {
+  schedulerTest('Round 10 (Astra R10 control): reconnect rechecks a live wait between depth and streamed node lookup', { timeout: 30000, skip: R2_RETIRED('C1 rule 5 / D-20: the connect check sends neither depth=1 nor ?ids=') }, async () => {
     await withRealParserProject('Astra R10 reconnect node', {
       respond(endpoint, { key }) {
         if (endpoint === '/v1/files/' + key + '?depth=1') {
@@ -3646,7 +3658,7 @@ function schedulerCases() {
     });
   });
 
-  schedulerTest('Round 10 (Astra R10): a later initial poll refunds the identity that reserved its tokens', { timeout: 30000 }, async () => {
+  schedulerTest('Round 10 (Astra R10): a later initial poll refunds the identity that reserved its tokens', { timeout: 30000, skip: R2_RETIRED('C1: a poll with trigger initial reads no document, so it reserves no tier 1 token to refund') }, async () => {
     let arm = false;
     let switched = false;
     let second;
@@ -3687,7 +3699,7 @@ function schedulerCases() {
   });
 
   for (const recovery of ['image-fill map', 'Tier 1 render']) {
-    schedulerTest(`Round 10 (Sol R10): a timer stops the ${recovery} when a peer starts a same-plan wait during the document read`, { timeout: 30000 }, async () => {
+    schedulerTest(`Round 10 (Sol R10): a timer stops the ${recovery} when a peer starts a same-plan wait during the document read`, { timeout: 30000, skip: R2_RETIRED('C1 rule 2: a timer sends no document read and no follow-up') }, async () => {
       let startWait = false;
       let learnedWait = 0;
       const peer = 'SOLR10SAMEPLANPEER';
@@ -3743,7 +3755,7 @@ function schedulerCases() {
     });
   }
 
-  schedulerTest('Round 10 (Sol R10): no read history does not give an unresolved unknown alternate its own first-scan consent', { timeout: 30000 }, async () => {
+  schedulerTest('Round 10 (Sol R10): no read history does not give an unresolved unknown alternate its own first-scan consent', { timeout: 30000, skip: R2_RETIRED('C1: a poll with trigger initial is background and reads no primary either') }, async () => {
     const alternate = 'SOLR10UNKNOWNALTERNATE';
     await withRealParserProject('Sol R10 unknown alternate', {
       respond(endpoint, { key }) {
@@ -3824,6 +3836,548 @@ function schedulerCases() {
     assert.equal(scheduler.available(1, 'pro'), capacity, 'B gets nothing back');
     identity = 'A';
     assert.equal(scheduler.available(1, 'pro'), capacity - 1, 'A paid exactly the one send');
+  });
+
+  // ---------------------------------------------------------------------
+  // #384 Route B r2 (design §6).  Written in the r2 writer round and NOT
+  // run there (Bryant: write the coverage, run nothing).  Synthetic only:
+  // fake tokens, the mocked Figma API above, no network.  The A-versus-B
+  // parity of T-PK (base 9678ad20 against the candidate), every mutant run,
+  // the SQLite arm of T-PK, the 10k arms and T-SPD belong to the hosted
+  // probe job, not to this file.
+  // ---------------------------------------------------------------------
+  const r2Meta = (fileKey) => `/v1/files/${fileKey}/meta`;
+  const r2Intents = () => metadataTestHooks.figmaFirstImportIntentsForTest();
+  const r2Parked = () => metadataTestHooks.figmaRescanAfterLinkChangeForTest();
+  const r2Settle = async (turns = 20) => { for (let i = 0; i < turns; i += 1) await new Promise(resolve => setImmediate(resolve)); };
+  // Invariant V: a background pass sends {/meta} once per file, or nothing.
+  function assertInvariantV(requests, fileKeys, label, { identification = 0 } = {}) {
+    const sent = apiOnly(requests);
+    const allowed = new Set(fileKeys.map(r2Meta));
+    assert.ok(sent.filter(endpoint => endpoint === '/v1/me').length <= identification, `${label}: /me: ${JSON.stringify(sent)}`);
+    for (const endpoint of sent) {
+      if (endpoint === '/v1/me') continue;
+      assert.ok(allowed.has(endpoint), `${label}: background sent ${endpoint}: ${JSON.stringify(sent)}`);
+    }
+    for (const fileKey of fileKeys) {
+      assert.ok(sent.filter(endpoint => endpoint === r2Meta(fileKey)).length <= 1, `${label}: one /meta per file at most`);
+    }
+  }
+  function r2Buckets({ seats = {} } = {}) {
+    let clock = 5_000_000;
+    let identity = null;
+    const scheduler = createFigmaRequestScheduler({
+      now: () => clock,
+      setTimer: () => 1,
+      clearTimer: () => {},
+      random: () => 0.5,
+      runPoll: async () => ({ addedCount: 0 }),
+      getSeat: (who, plan) => (who && Object.hasOwn(seats, who) ? seats[who] : null),
+      getIdentity: () => identity,
+    });
+    return { scheduler, as(who) { identity = who; return scheduler; }, advance(ms) { clock += ms; } };
+  }
+  const r2Document = (count, version) => ({ version, role: 'viewer', editorType: 'figma', lastModified: '2026-12-01T10:00:00Z', document: {
+    id: '0:0', type: 'DOCUMENT', children: [{ id: '1:1', type: 'CANVAS', name: 'Page', children: Array.from({ length: count }, (_, index) => ({
+      id: `2:${index + 1}`, type: 'RECTANGLE', name: `Asset ${index + 1}`, fills: [{ type: 'IMAGE', imageRef: `img-${index + 1}` }],
+    })) }],
+  } });
+  const r2ImageMap = (count) => ({ meta: { images: Object.fromEntries(Array.from({ length: count }, (_, index) => [`img-${index + 1}`, `https://cdn.figma.test/a${index + 1}.png`])) } });
+  function setTrackedFilesR2(projectId, keys, mode = 'entire-file') {
+    const project = storeInstance.data.projects.find(item => item.id === projectId);
+    project.figmaScopeMode = mode;
+    project.figmaTrackedFiles = keys.map(key => ({ key, requestedPageId: mode === 'current-page' ? '1:1' : null, requestedNodeId: null }));
+    project.figmaSession = null;
+    roundTripFakeStore();
+  }
+
+  // ---------- T-UNK: the unkeyed bucket (factory, fake clock) ----------
+
+  schedulerTest('#384 r2 T-UNK (U-4, U-5, M-U-c, M-U-g): twelve unkeyed sends leave a deficit a later bucket starts with, unclamped', () => {
+    const { scheduler, as } = r2Buckets({ seats: { X: 'high', Y: null } });
+    const fallback3 = FIGMA_RATE_LIMITS.perMinute.fallback[3];
+    as(null);
+    for (let index = 0; index < 12; index += 1) scheduler.charge(3, 1, null, 'none');
+    assert.equal(scheduler.available(3, null), fallback3 - 12, 'one unkeyed bucket, one debit per send');
+    const highPro = getFigmaRatesPerMinute('high', 'pro')[3];
+    assert.equal(as('X').available(3, 'pro'), highPro - 12, 'a new identity bucket starts at cap - D (not full)');
+    const plainY = getFigmaRatesPerMinute(null, null)[3];
+    assert.equal(as('Y').available(3, null), plainY - 12, 'and may start below zero (D is not clamped at capacity)');
+    // Identification moves nothing (M-U-d): adopting X later does not
+    // refill or transfer anything.
+    assert.equal(as('X').available(3, 'pro'), highPro - 12);
+  });
+
+  schedulerTest('#384 r2 T-UNK (U-4, U-8, M-U-b, M-U-e, M-U-f): an unkeyed send debits every identity bucket of its tier, at that bucket\'s own seat', () => {
+    const { scheduler, as } = r2Buckets({ seats: { X: 'high', Y: 'low' } });
+    const highPro = getFigmaRatesPerMinute('high', 'pro');
+    const lowPro = getFigmaRatesPerMinute('low', 'pro');
+    assert.ok(lowPro[3] < highPro[3], 'setup: the two seats pace tier 3 differently');
+    assert.equal(as('X').available(3, 'pro'), highPro[3], 'X starts full');
+    assert.equal(as('X').available(2, 'pro'), highPro[2], 'X tier 2 starts full');
+    // A low-seat identity is current while the unkeyed sends happen.
+    as('Y');
+    scheduler.charge(3, 1, 'starter', 'none');
+    scheduler.charge(3, 1, 'pro', 'none');
+    assert.equal(as('X').available(3, 'pro'), highPro[3] - 2, 'X paid both sends, refilled and capped at X\'s own seat (M-U-b, M-U-e)');
+    assert.equal(as('X').available(2, 'pro'), highPro[2], 'another tier is untouched');
+    as(null);
+    const fallback3 = FIGMA_RATE_LIMITS.perMinute.fallback[3];
+    assert.equal(scheduler.available(3, 'pro'), fallback3 - 2, 'one unkeyed bucket whatever the plan label (M-U-f)');
+    assert.equal(scheduler.available(3, 'starter'), fallback3 - 2);
+    // A keyed send debits its own bucket only (U-3).
+    as('X').charge(3, 1, 'pro', 'X');
+    assert.equal(as(null).available(3, null), fallback3 - 2, 'a keyed send never debits the unkeyed bucket');
+  });
+
+  schedulerTest('#384 r2 T-UNK (U-6, M-U-a): a deficit refills only by the linear rule; nothing refills it twice', () => {
+    const { scheduler, as, advance } = r2Buckets({ seats: { X: 'high' } });
+    const fallback3 = FIGMA_RATE_LIMITS.perMinute.fallback[3];
+    as(null);
+    for (let index = 0; index < 30; index += 1) scheduler.charge(3, 1, null, 'none');
+    advance(30_000);
+    const unkeyed = scheduler.available(3, null);
+    assert.ok(Math.abs(unkeyed - (fallback3 - 30 + fallback3 / 2)) < 1e-9, `half a minute refills half a minute's worth: ${unkeyed}`);
+    const highPro = getFigmaRatesPerMinute('high', 'pro')[3];
+    assert.ok(Math.abs(as('X').available(3, 'pro') - (highPro - (fallback3 - unkeyed))) < 1e-9, 'a bucket created now starts with the deficit as it stands now');
+  });
+
+  // ---------- T-CNT: one count per send ----------
+
+  schedulerTest('#384 r2 T-CNT (U-2, M-CNT-a): a Scan Now pass is debited once per physical send, at dispatch', { timeout: 20000 }, async () => {
+    await withRealParserProject('r2 T-CNT once', {}, async ({ projectId, activationToken, requests, scheduler }) => {
+      await withFrozenClock(async () => {
+        const before = { 1: scheduler.available(1, null), 2: scheduler.available(2, null), 3: scheduler.available(3, null) };
+        await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
+        const sent = apiOnly(requests);
+        const count = (pattern) => sent.filter(endpoint => pattern.test(endpoint)).length;
+        const meta = count(/^\/v1\/files\/[^/?]+\/meta$/);
+        const images = count(/^\/v1\/files\/[^/?]+\/images$/);
+        const documents = count(/^\/v1\/files\/[^/?]+(\?depth=1)?$/);
+        assert.ok(meta >= 1 && documents >= 1, `setup: a reading pass: ${JSON.stringify(sent)}`);
+        assert.equal(before[3] - scheduler.available(3, null), meta, 'tier 3: /meta once each');
+        assert.equal(before[2] - scheduler.available(2, null), meta + images, 'tier 2: /meta and the image map once each');
+        assert.equal(before[1] - scheduler.available(1, null), documents, 'tier 1: each document send once');
+      });
+    });
+  });
+
+  schedulerTest('#384 r2 T-CNT (U-1, M-CNT-b): a user send is debited to the sender captured at dispatch', { timeout: 20000 }, async () => {
+    let switchedTo = null;
+    await withRealParserProject('r2 T-CNT sender', {
+      respond: (endpoint, { key }) => {
+        if (endpoint === `/v1/files/${key}` && switchedTo === null) {
+          switchedTo = require('crypto').randomBytes(8).toString('hex');
+          metadataTestHooks.adoptFigmaIdentity(switchedTo);
+        }
+        return null;
+      },
+    }, async ({ projectId, activationToken, scheduler }) => {
+      const original = testIdentity;
+      await withFrozenClock(async () => {
+        const before = scheduler.available(1, null);
+        await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
+        assert.ok(switchedTo, 'setup: the identity changed while the document request was in flight');
+        assert.equal(scheduler.available(1, null), scheduler.capacity(1, null), 'the identity current at the response paid nothing');
+        metadataTestHooks.adoptFigmaIdentity(original);
+        assert.equal(before - scheduler.available(1, null), 1, 'the sender paid exactly one');
+      });
+    });
+  });
+
+  schedulerTest('#384 r2 T-CNT / T-UNK (D-15): a candidate /me is one unkeyed send; 100 failed candidates cost exactly 100 and never refuse a click', { timeout: 60000 }, async () => {
+    await withRealParserProject('r2 T-CNT candidate', {
+      respond: (endpoint) => (endpoint === '/v1/me' ? apiResponse(403, {}) : null),
+    }, async ({ projectId, activationToken, key, requests, scheduler }) => {
+      await withFrozenClock(async () => {
+        const fallback3 = FIGMA_RATE_LIMITS.perMinute.fallback[3];
+        const before = scheduler.available(3, null);
+        for (let index = 0; index < 100; index += 1) {
+          const result = await callIpcRaw('figma:connect', `figd_r2-candidate-${index}`);
+          assert.notEqual(result && result.success, true, 'setup: the candidate is refused');
+        }
+        assert.equal(apiOnly(requests).filter(endpoint => endpoint === '/v1/me').length, 100, 'each candidate sent once');
+        assert.equal(before - scheduler.available(3, null), 100, 'the current identity\'s bucket counts each unkeyed send once');
+        metadataTestHooks.adoptFigmaIdentity(null);
+        assert.equal(scheduler.available(3, null), fallback3 - 100, 'the one unkeyed bucket counts each once');
+        metadataTestHooks.adoptFigmaIdentity(testIdentity);
+        // U-7: a click never checks a bucket, however deep the debt.
+        requests.length = 0;
+        await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
+        assert.ok(tier1For(requests, key).length >= 1, `Scan Now still reads: ${JSON.stringify(apiOnly(requests))}`);
+      });
+    });
+  });
+
+  // ---------- T-BG: no background Tier 1 (Invariant V) ----------
+
+  for (const token of ['three-scope', 'two-scope-unknown', 'two-scope-known']) {
+    schedulerTest(`#384 r2 T-BG (Invariant V, M-BG-a..f): ${token} token, every seat, timer and initial: {/meta} or nothing`, { timeout: 180000 }, async () => {
+      for (const seat of [null, 'low', 'high']) {
+        for (const entry of ['timer', 'initial']) {
+          await withRealParserProject(`r2 T-BG ${token} ${seat} ${entry}`, {
+            respond: (endpoint, { key }) => (token !== 'three-scope' && endpoint === r2Meta(key) ? apiResponse(403, {}) : null),
+          }, async ({ projectId, activationToken, key, requests, api }) => {
+            const label = `${token}, seat ${seat}, ${entry}`;
+            if (seat) learnPolicy({ seat, plans: { [key]: 'pro' } });
+            await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
+            assert.ok(tier1For(requests, key).length >= 1, `${label}: setup: Scan Now read the file`);
+            if (token === 'two-scope-known') metadataTestHooks.updateFigmaRequestState({ noMetaAt: Date.now() });
+            if (token === 'two-scope-unknown') metadataTestHooks.updateFigmaRequestState({ noMetaAt: null });
+            api.version = String(Number(api.version) + 1);
+            requests.length = 0;
+            await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, entry);
+            assertInvariantV(requests, [key], label);
+            if (token === 'two-scope-known') {
+              assert.deepEqual(apiOnly(requests), [], `${label}: a token known to lack /meta sends nothing (rule 4; M-BG-c)`);
+            } else {
+              assert.equal(apiOnly(requests).filter(endpoint => endpoint === r2Meta(key)).length, 1, `${label}: one /meta`);
+            }
+            if (token === 'two-scope-unknown') {
+              assert.equal(metadataTestHooks.getFigmaRequestState().noMetaAt, null, `${label}: a background 403 sets no noMetaAt (M-2S-c)`);
+              assert.equal(apiOnly(requests).includes('/v1/me'), false, `${label}: no /me after a refused /meta (M-BG-e)`);
+            }
+            // S-2: the scheduler's cost for a tick never names tier 1.
+            const cost = metadataTestHooks.getFigmaPollVersionCost(projectId);
+            assert.equal(cost.costs.some(item => item.tier === 1), false, `${label}: no tier 1 in the tick cost`);
+            if (token === 'two-scope-known') assert.deepEqual(cost.costs, [], `${label}: a noMeta tick costs nothing`);
+          });
+        }
+      }
+    });
+  }
+
+  // ---------- T-WAIT: a genuine wait is always honoured ----------
+
+  schedulerTest('#384 r2 T-WAIT (§3.2, M-W-b): the stored wait is the latest deadline; a shorter later wait never shortens it', () => {
+    const projectId = 'r2-wait-max-synthetic';
+    const first = metadataTestHooks.setFigmaRateLimitBackoff(projectId, 300_000);
+    const second = metadataTestHooks.setFigmaRateLimitBackoff(projectId, 60_000);
+    assert.equal(second, first, 'a shorter wait keeps the later deadline');
+    const third = metadataTestHooks.setFigmaRateLimitBackoff(projectId, 600_000);
+    assert.ok(third > first, 'a longer wait raises it');
+    metadataTestHooks.simulateFigmaRestartForTest();
+  });
+
+  schedulerTest('#384 r2 T-WAIT (C2, M-W-e): a send inside a live wait is refused locally: no debit, and the deadline does not move', { timeout: 20000 }, async () => {
+    await withRealParserProject('r2 T-WAIT local', {}, async ({ key, scheduler }) => {
+      await withFrozenClock(async () => {
+        learnPolicy({ plans: { [key]: 'pro' }, cooldowns: { pro: Date.now() + 120_000 } });
+        const until = metadataTestHooks.getFigmaPlanCooldownUntil(key);
+        assert.ok(until > Date.now(), 'setup: a live wait');
+        const before = [1, 2, 3].map(tier => scheduler.available(tier, 'pro'));
+        for (const tier of [1, 2, 3]) {
+          const decision = metadataTestHooks.decideFigmaSend({ tier, fileKey: key });
+          assert.equal(decision.allow, false, `tier ${tier}: refused`);
+          assert.equal(decision.reason, 'wait');
+        }
+        assert.deepEqual([1, 2, 3].map(tier => scheduler.available(tier, 'pro')), before, 'nothing debited');
+        assert.equal(metadataTestHooks.getFigmaPlanCooldownUntil(key), until, 'the deadline did not move');
+      });
+    });
+  });
+
+  schedulerTest('#384 r2 T-WAIT (M-W-f): a recorded wait survives disconnect, reconnect, pause and Start Watching; no path sends inside it', { timeout: 60000 }, async () => {
+    await withRealParserProject('r2 T-WAIT survives', {
+      respond: (endpoint) => (endpoint === '/v1/me' ? apiResponse(200, { id: 'r2-wait-user' }) : null),
+    }, async ({ projectId, key, requests }) => {
+      metadataTestHooks.adoptFigmaIdentity(metadataTestHooks.getFigmaQuotaKeyer().identity('r2-wait-user'));
+      learnPolicy({ plans: { [key]: 'pro' }, cooldowns: { pro: Date.now() + 10 * MINUTE } });
+      requests.length = 0;
+      try {
+        await callIpcRaw('figma:disconnect');
+        assert.equal((await callIpcRaw('figma:connect', 'figd_r2-wait-token')).success, true);
+        assert.ok(await waitFor(async () => (await callIpcRaw('figma:status')).linkChecksPending === 0));
+        await callIpcRaw('projects:pause', projectId);
+        await callIpcRaw('projects:start-watching', projectId);
+        const token = metadataTestHooks.getActiveWatchingActivationToken(projectId);
+        await metadataTestHooks.runFigmaPollWithTrigger(projectId, token, 'timer');
+        await metadataTestHooks.runFigmaPollWithTrigger(projectId, token, 'manual');
+        await callIpcRaw('projects:pre-package-scan', projectId);
+        assert.deepEqual(fileRequestsFor(requests, key), [], `nothing reached the file inside the wait: ${JSON.stringify(apiOnly(requests))}`);
+        assert.ok(metadataTestHooks.getFigmaPlanCooldownUntil(key) > Date.now() + 5 * MINUTE, 'the wait is still recorded');
+      } finally {
+        await callIpcRaw('figma:disconnect');
+      }
+    });
+  });
+
+  schedulerTest('#384 r2 T-WAIT (C4, D-4, M-W-a): a refresh asks per batch; a batch a wait refuses is left out and not sent; a later batch is asked', { timeout: 20000 }, async () => {
+    const { FigmaParser } = require('../parsers/figma');
+    const previousFetchHandler = testFetchHandler;
+    const sent = [];
+    let decisions = 0;
+    testFetchHandler = async (rawUrl) => {
+      const url = new URL(rawUrl);
+      sent.push(`${url.pathname}${url.search}`);
+      const ids = (url.searchParams.get('ids') || '').split(',').filter(Boolean);
+      return apiResponse(200, { images: Object.fromEntries(ids.map(id => [id, `https://cdn.figma.test/${encodeURIComponent(id)}.png`])) });
+    };
+    FigmaParser.configureSendGate(() => {
+      decisions += 1;
+      return decisions === 2 ? { allow: false, reason: 'wait' } : { allow: true, charged: true, sender: 'none' };
+    });
+    try {
+      const assets = Array.from({ length: 1200 }, (_, index) => ({ fileKey: 'R2REFRESHKEY', nodeId: `${index}:1` }));
+      const result = await new FigmaParser().refreshFigmaAssetUrls(assets, 'synthetic-figma-token');
+      assert.equal(decisions, 3, 'every batch was decided');
+      assert.equal(sent.length, 2, 'batch 2 was refused locally and never sent');
+      const nodes = result.R2REFRESHKEY.nodes;
+      assert.equal(Object.keys(nodes).length, 700, 'batches 1 and 3 refreshed');
+      assert.equal(nodes['500:1'], undefined, 'batch 2\'s assets were left out');
+      assert.equal(typeof nodes['1000:1'], 'string', 'the batch after the refusal was asked');
+    } finally {
+      FigmaParser.configureSendGate(metadataTestHooks.decideFigmaSend);
+      testFetchHandler = previousFetchHandler;
+    }
+  });
+
+  // ---------- T-LS: the link-save intent handoff ----------
+
+  schedulerTest('#384 r2 T-LS (D-8): a save that changes nothing sends nothing, purges nothing and registers nothing', { timeout: 30000 }, async () => {
+    await withRealParserProject('r2 T-LS no-op', {}, async ({ projectId, activationToken, key, requests }) => {
+      await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
+      const stored = JSON.stringify(storedRowFor(projectId, key));
+      requests.length = 0;
+      const saved = await callIpcRaw('projects:set-figma-link', projectId, { action: 'preserve' });
+      assert.equal(saved && saved.success, true, JSON.stringify(saved));
+      await r2Settle();
+      assert.deepEqual(apiOnly(requests), [], 'no check, no read');
+      assert.equal(JSON.stringify(storedRowFor(projectId, key)), stored, 'no purge');
+      assert.equal(r2Intents().has(projectId), false, 'no intent');
+    });
+  });
+
+  schedulerTest('#384 r2 T-LS (D-21, M-LS-b): a save while paused saves the link only; Start Watching then reads nothing', { timeout: 30000 }, async () => {
+    await withRealParserProject('r2 T-LS paused', { respond: answerFor('R2LSPAUSEDKEY') }, async ({ projectId, requests }) => {
+      await callIpcRaw('projects:pause', projectId);
+      const saved = await callIpcRaw('projects:set-figma-link', projectId,
+        { url: 'https://www.figma.com/file/R2LSPAUSEDKEY/Design', scopeMode: 'entire-file' });
+      assert.equal(saved && saved.success, true, JSON.stringify(saved));
+      await r2Settle();
+      assert.equal(r2Intents().has(projectId), false, 'a paused save registers nothing');
+      requests.length = 0;
+      await callIpcRaw('projects:start-watching', projectId);
+      await r2Settle(50);
+      assert.deepEqual(tier1For(requests, 'R2LSPAUSEDKEY'), [], `Start Watching reads nothing: ${JSON.stringify(apiOnly(requests))}`);
+      assertInvariantV(requests, ['R2LSPAUSEDKEY'], 'Start Watching after a paused save');
+      assert.equal(r2Intents().has(projectId), false, 'registry empty');
+    });
+  });
+
+  schedulerTest('#384 r2 T-LS (rule 3, Invariant L): a save on a watched project reads once in its own pass; a later timer sends /meta only', { timeout: 60000 }, async () => {
+    await withRealParserProject('r2 T-LS own pass', { respond: answerFor('R2LSOWNKEY') }, async ({ projectId, requests }) => {
+      const saved = await callIpcRaw('projects:set-figma-link', projectId,
+        { url: 'https://www.figma.com/file/R2LSOWNKEY/Design', scopeMode: 'entire-file' });
+      assert.equal(saved && saved.success, true, JSON.stringify(saved));
+      assert.ok(await waitFor(() => tier1For(requests, 'R2LSOWNKEY').length >= 1), `the save's own pass read: ${JSON.stringify(apiOnly(requests))}`);
+      assert.ok(await waitFor(() => !r2Intents().has(projectId)), 'the intent was claimed or consumed (L2)');
+      requests.length = 0;
+      const token = metadataTestHooks.getActiveWatchingActivationToken(projectId);
+      await metadataTestHooks.runFigmaPollWithTrigger(projectId, token, 'timer');
+      assertInvariantV(requests, ['R2LSOWNKEY'], 'timer after the save');
+      assert.equal(r2Intents().has(projectId), false, 'registry empty');
+    });
+  });
+
+  schedulerTest('#384 r2 T-LS (rule 5, rule 7, M-LS-a, M-LS-b, M-LS-d): a save during a timer read parks; a pause retires the parked intent; the timer never takes it', { timeout: 60000 }, async () => {
+    let releaseMeta = null;
+    let held = false;
+    await withRealParserProject('r2 T-LS park', {
+      respond: async (endpoint, { key }) => {
+        if (endpoint === r2Meta(key) && !held) {
+          held = true;
+          await new Promise(resolve => { releaseMeta = resolve; });
+        }
+        return answerFor('R2LSPARKKEY')(endpoint);
+      },
+    }, async ({ projectId, activationToken, requests }) => {
+      const timer = metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'timer');
+      assert.ok(await waitFor(() => held && typeof releaseMeta === 'function'), 'setup: the timer is reading');
+      const saved = await callIpcRaw('projects:set-figma-link', projectId,
+        { url: 'https://www.figma.com/file/R2LSPARKKEY/Design', scopeMode: 'entire-file' });
+      assert.equal(saved && saved.success, true, JSON.stringify(saved));
+      assert.ok(await waitFor(() => r2Parked().has(projectId)), 'the save\'s pass parked behind the timer read');
+      assert.equal(r2Intents().has(projectId), true, 'the parked intent stays registered');
+      await callIpcRaw('projects:pause', projectId);
+      assert.equal(r2Parked().has(projectId), false, 'the pause dropped the parked pass');
+      assert.equal(r2Intents().has(projectId), false, 'and retired its intent');
+      requests.length = 0;
+      releaseMeta();
+      await timer;
+      await r2Settle(50);
+      assert.deepEqual(tier1For(requests, 'R2LSPARKKEY'), [], `nothing read the saved file: ${JSON.stringify(apiOnly(requests))}`);
+      assert.equal(r2Intents().has(projectId), false, 'registry empty');
+    });
+  });
+
+  schedulerTest('#384 r2 T-LS (rule 2, M-LS-h): two saves finishing out of order: the last finally hands the registered intent to one poll', { timeout: 60000 }, async () => {
+    let releaseFirst = null;
+    await withRealParserProject('r2 T-LS two saves', {
+      respond: async (endpoint) => {
+        if (endpoint.startsWith('/v1/files/R2LSFIRSTKEY')) {
+          if (!releaseFirst) await new Promise(resolve => { releaseFirst = resolve; });
+          return answerFor('R2LSFIRSTKEY')(endpoint);
+        }
+        return answerFor('R2LSSECONDKEY')(endpoint);
+      },
+    }, async ({ projectId, requests }) => {
+      const first = callIpcRaw('projects:set-figma-link', projectId, { url: 'https://www.figma.com/file/R2LSFIRSTKEY/Design', scopeMode: 'entire-file' });
+      assert.ok(await waitFor(() => typeof releaseFirst === 'function'), 'setup: save 1 is validating');
+      const second = await callIpcRaw('projects:set-figma-link', projectId, { url: 'https://www.figma.com/file/R2LSSECONDKEY/Design', scopeMode: 'entire-file' });
+      assert.equal(second && second.success, true, JSON.stringify(second));
+      assert.equal(tier1For(requests, 'R2LSSECONDKEY').length, 0, 'save 2\'s finally saw save 1 pending and started nothing');
+      releaseFirst();
+      await first;
+      assert.ok(await waitFor(() => tier1For(requests, 'R2LSSECONDKEY').length >= 1), `save 1's finally handed I2 to the poll: ${JSON.stringify(apiOnly(requests))}`);
+      assert.ok(await waitFor(() => !r2Intents().has(projectId)), 'registry empty');
+      assert.deepEqual(tier1For(requests, 'R2LSFIRSTKEY'), [], 'the superseded link is never read');
+    });
+  });
+
+  // ---------- T-2S / T-3S: token scopes ----------
+
+  for (const order of [[403, 200], [200, 403]]) {
+    schedulerTest(`#384 r2 T-2S (D-20, Neon r2 item 2, M-2S-e): the connect check sends /meta only to every file; [${order}] keeps each file's own result`, { timeout: 60000 }, async () => {
+      await withRealParserProject(`r2 T-2S connect ${order}`, {
+        respond: (endpoint, { key }) => {
+          if (endpoint === '/v1/me') return apiResponse(200, { id: 'r2-scope-user' });
+          if (endpoint === r2Meta(key)) return apiResponse(order[0], order[0] === 200 ? { file: { name: 'F', version: '7' } } : {});
+          if (endpoint === r2Meta('R2SECONDFILEKEY')) return apiResponse(order[1], order[1] === 200 ? { file: { name: 'F', version: '7' } } : {});
+          return null;
+        },
+      }, async ({ projectId, key, requests }) => {
+        metadataTestHooks.adoptFigmaIdentity(metadataTestHooks.getFigmaQuotaKeyer().identity('r2-scope-user'));
+        setTrackedFilesR2(projectId, [key, 'R2SECONDFILEKEY']);
+        await callIpcRaw('projects:pause', projectId);
+        requests.length = 0;
+        try {
+          assert.equal((await callIpcRaw('figma:connect', 'figd_r2-scope-token')).success, true);
+          assert.ok(await waitFor(async () => (await callIpcRaw('figma:status')).linkChecksPending === 0));
+          assert.deepEqual(fileRequestsFor(requests, key), [r2Meta(key)], `first file: /meta only: ${JSON.stringify(apiOnly(requests))}`);
+          assert.deepEqual(fileRequestsFor(requests, 'R2SECONDFILEKEY'), [r2Meta('R2SECONDFILEKEY')], 'second file still checked (M-2S-e)');
+          assert.equal(apiOnly(requests).filter(endpoint => endpoint === '/v1/me').length, 1, 'only the connect\'s own /me');
+          assert.equal(metadataTestHooks.getFigmaRequestState().noMetaAt, null, 'the connect check never sets noMetaAt');
+          const refusedKey = order[0] === 403 ? key : 'R2SECONDFILEKEY';
+          const answeredKey = order[0] === 403 ? 'R2SECONDFILEKEY' : key;
+          const refusedRow = storedRowFor(projectId, refusedKey);
+          assert.equal(refusedRow && refusedRow.versionCheckRefused, true, `the refused file shows the note: ${JSON.stringify(refusedRow)}`);
+          const answeredRow = storedRowFor(projectId, answeredKey);
+          assert.notEqual(answeredRow && answeredRow.versionCheckRefused, true, `the answered file keeps its own result: ${JSON.stringify(answeredRow)}`);
+        } finally {
+          await callIpcRaw('figma:disconnect');
+        }
+      });
+    });
+  }
+
+  for (const status of [403, 404]) {
+    schedulerTest(`#384 r2 T-2S (§4 rule 2, M-2S-f): a user pass whose /meta is ${status} falls back to ?depth=1; only a 403 then 200 sets noMetaAt`, { timeout: 30000 }, async () => {
+      await withRealParserProject(`r2 T-2S learn ${status}`, {
+        respond: (endpoint, { key }) => (endpoint === r2Meta(key) ? apiResponse(status, {}) : null),
+      }, async ({ projectId, activationToken, key, requests }) => {
+        await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
+        assert.ok(apiOnly(requests).includes(`/v1/files/${key}?depth=1`), `the user pass fell back: ${JSON.stringify(apiOnly(requests))}`);
+        const noMetaAt = metadataTestHooks.getFigmaRequestState().noMetaAt;
+        if (status === 403) assert.ok(Number.isSafeInteger(noMetaAt), 'a 403 then a 200 is proof');
+        else assert.equal(noMetaAt, null, 'a 404 proves nothing');
+      });
+    });
+  }
+
+  schedulerTest('#384 r2 T-2S / T-PK (C6, C7 rule 3): Package learns noMeta from a 403, then sends no /meta on the next click', { timeout: 60000 }, async () => {
+    await withRealParserProject('r2 T-2S package', {
+      respond: (endpoint, { key }) => (endpoint === r2Meta(key) ? apiResponse(403, {}) : null),
+    }, async ({ projectId, key, requests }) => {
+      await callIpcRaw('projects:pre-package-scan', projectId);
+      assert.ok(Number.isSafeInteger(metadataTestHooks.getFigmaRequestState().noMetaAt), `Package recorded noMeta: ${JSON.stringify(apiOnly(requests))}`);
+      requests.length = 0;
+      await callIpcRaw('projects:pre-package-scan', projectId);
+      assert.equal(apiOnly(requests).includes(r2Meta(key)), false, `the next click skips /meta: ${JSON.stringify(apiOnly(requests))}`);
+    });
+  });
+
+  schedulerTest('#384 r2 T-2S (§4 table): disconnect then reconnect: note shown, polling restarts, no /me and no ?depth=1 in the background', { timeout: 60000 }, async () => {
+    await withRealParserProject('r2 T-2S reconnect', {
+      respond: (endpoint, { key }) => {
+        if (endpoint === '/v1/me') return apiResponse(200, { id: 'r2-reconnect-user' });
+        if (endpoint === r2Meta(key)) return apiResponse(403, {});
+        return null;
+      },
+    }, async ({ projectId, key, requests, scheduler }) => {
+      metadataTestHooks.adoptFigmaIdentity(metadataTestHooks.getFigmaQuotaKeyer().identity('r2-reconnect-user'));
+      try {
+        await callIpcRaw('figma:disconnect');
+        requests.length = 0;
+        assert.equal((await callIpcRaw('figma:connect', 'figd_r2-reconnect-token')).success, true);
+        assert.ok(await waitFor(async () => (await callIpcRaw('figma:status')).linkChecksPending === 0));
+        await r2Settle(50);
+        assertInvariantV(requests.filter(endpoint => endpoint !== '/v1/me'), [key], 'reconnect');
+        assert.equal(apiOnly(requests).filter(endpoint => endpoint === '/v1/me').length, 1, 'the connect\'s own /me only');
+        const row = storedRowFor(projectId, key);
+        assert.equal(row && row.versionCheckRefused, true, `the note is shown: ${JSON.stringify(row)}`);
+        assert.equal(scheduler.has(projectId), true, 'polling restarted');
+        requests.length = 0;
+        await metadataTestHooks.runFigmaPollWithTrigger(projectId, metadataTestHooks.getActiveWatchingActivationToken(projectId), 'timer');
+        assertInvariantV(requests, [key], 'timer after reconnect');
+      } finally {
+        await callIpcRaw('figma:disconnect');
+      }
+    });
+  });
+
+  // ---------- T-PK: the Package read record (candidate side, fallback store) ----------
+
+  for (const count of [250, 1000]) {
+    schedulerTest(`#384 r2 T-PK (C6, P-1..P-5) at ${count} assets: a changed read is recorded in its own turn; the second click reads no document; Quick Package sends nothing`, { timeout: 240000 }, async () => {
+      await withRealParserProject(`r2 T-PK ${count}`, {
+        respond: (endpoint, { key, api }) => {
+          if (endpoint === `/v1/files/${key}`) return apiResponse(200, r2Document(count, api.version));
+          if (endpoint === `/v1/files/${key}/images`) return apiResponse(200, r2ImageMap(count));
+          return null;
+        },
+      }, async ({ projectId, activationToken, key, requests, api }) => {
+        await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
+        assert.ok(tier1For(requests, key).length >= 1, 'setup: Scan Now read the file');
+        api.version = String(Number(api.version) + 1);
+        const rowsBefore = JSON.stringify(metadataTestHooks.figmaScanStateRowsForTest(projectId));
+        const timingsBefore = metadataTestHooks.figmaPrePackageRecordTimingsForTest().length;
+        requests.length = 0;
+        await callIpcRaw('projects:pre-package-scan', projectId);
+        assert.ok(tier1For(requests, key).length >= 1, `the first click read the changed version: ${JSON.stringify(apiOnly(requests))}`);
+        assert.notEqual(JSON.stringify(metadataTestHooks.figmaScanStateRowsForTest(projectId)), rowsBefore, 'the read was recorded (P-3)');
+        assert.equal(metadataTestHooks.figmaPrePackageRecordTimingsForTest().length, timingsBefore + 1, 'in one record turn (T-SPD reads its duration)');
+        requests.length = 0;
+        await callIpcRaw('projects:pre-package-scan', projectId);
+        assert.deepEqual(tier1For(requests, key), [], `the second click reads no document: ${JSON.stringify(apiOnly(requests))}`);
+        // Quick Package control (#385): no Figma send, no row written.
+        const rowsNow = JSON.stringify(metadataTestHooks.figmaScanStateRowsForTest(projectId));
+        const quickDir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'crate-r2-quick-'));
+        const quickFile = path.join(quickDir, 'Synthetic master.txt');
+        fs.writeFileSync(quickFile, 'synthetic quick package input\n');
+        requests.length = 0;
+        try {
+          await callIpcRaw('v2:package-file', quickFile);
+          assert.deepEqual(apiOnly(requests), [], 'Quick Package sends nothing to Figma');
+          assert.equal(JSON.stringify(metadataTestHooks.figmaScanStateRowsForTest(projectId)), rowsNow, 'and writes no scan-state row');
+        } finally {
+          fs.rmSync(quickDir, { recursive: true, force: true });
+        }
+      });
+    });
+  }
+
+  schedulerTest('#384 r2 T-PK (P-4, M-PK-d): a pre-package pass inside a live wait sends nothing and records nothing', { timeout: 30000 }, async () => {
+    await withRealParserProject('r2 T-PK wait', {}, async ({ projectId, activationToken, key, requests, api }) => {
+      await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
+      api.version = String(Number(api.version) + 1);
+      learnPolicy({ plans: { [key]: 'pro' }, cooldowns: { pro: Date.now() + 10 * MINUTE } });
+      const rowsBefore = JSON.stringify(metadataTestHooks.figmaScanStateRowsForTest(projectId));
+      requests.length = 0;
+      await callIpcRaw('projects:pre-package-scan', projectId);
+      assert.deepEqual(fileRequestsFor(requests, key), [], 'nothing sent inside the wait');
+      assert.equal(JSON.stringify(metadataTestHooks.figmaScanStateRowsForTest(projectId)), rowsBefore, 'nothing recorded');
+    });
   });
 
   schedulerTest('PR-7: the app\'s scheduler is registered by Figma polling and leaves nothing behind', () => {

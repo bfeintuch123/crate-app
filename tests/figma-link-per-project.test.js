@@ -7562,7 +7562,7 @@ test('D3/C8: the same identity reconnecting, or signing in again, reads nothing 
   void project;
 });
 
-test('B-R4 / C7: a connect checks a file that is not open with /meta only, at any estimate; an open file gets its page check', async () => {
+test('B-R4 / C7 + #384 r2 D-20: a connect checks every file with /meta only, at any estimate, open or not', async () => {
   const project = await createConnectedFigmaProject('PR-7 r3 connect checks');
   const reconnectChecks = async () => {
     await callIpc('figma:disconnect');
@@ -7582,8 +7582,10 @@ test('B-R4 / C7: a connect checks a file that is not open with /meta only, at an
     setFigmaTestRateLimitPolicy(policy);
     assert.deepEqual(await reconnectChecks(), ['entire-file'], `${label}: /meta only`);
   }
+  // #384 Route B r2 (C1 rule 5, D-20, approved): an open file too is
+  // checked with /meta only; the connect check never reads a page.
   openFigmaTier1ForTests();
-  assert.deepEqual(await reconnectChecks(), ['current-page'], 'open: the page is checked');
+  assert.deepEqual(await reconnectChecks(), ['entire-file'], 'open: /meta only as well (r2)');
   void project;
 });
 

@@ -4707,6 +4707,78 @@ test('Figma source rows: a refused version check shows "Version not checked"; an
   assert.equal(rows.every(row => !String(row.dataset.renderKey).includes('PRIVATE_')), true);
 });
 
+// #384 Route B r2 (C2 and C4, approved by Bryant).  Written in the r2
+// writer round, not run there.  On a watching project the "Changed" tooltip
+// points to Scan Now (C2); a paused or no-status project keeps the held
+// tooltip pinned in the case above.  A file Crate has never read gets the
+// heading "Figma file not scanned" with no action line (C4); an ordinary
+// change keeps the shared texts.
+test('#384 r2 C2: a watching project\'s "Changed" tooltip points to Scan Now; a paused one keeps its held tooltip', () => {
+  const titleFor = (status) => {
+    const { document, elements } = createInteractiveRendererDom();
+    const project = {
+      id: `figma-r2-c2-${status || 'none'}`,
+      ...(status ? { status } : {}),
+      figmaScopeMode: 'entire-file',
+      figmaTrackedFiles: [{ key: 'PRIVATE_C2' }],
+      files: [],
+      pendingFiles: [],
+      excludedAssetKeys: [],
+    };
+    const renderer = loadRendererHelpers(document, { crate: {} });
+    renderer.renderAssetWorkspace(project, {
+      trackedFigmaFiles: [{ displayName: 'Changed File', figmaSourceIdentity: 'opaque-c2', figmaScanStatus: 'waiting' }],
+    }, []);
+    const rows = [...elements['project-file-list'].children];
+    const row = rows.find(item => getElementTreeText(item).includes('Changed File'));
+    assert.ok(row, 'the row is rendered');
+    const findBadge = node => {
+      if (!node) return null;
+      if (String(node.className || '').includes('file-status-badge')) return node;
+      for (const child of node.children || []) {
+        const found = findBadge(child);
+        if (found) return found;
+      }
+      return null;
+    };
+    const badge = findBadge(row);
+    assert.ok(badge, 'the row has a status badge');
+    assert.equal(badge.textContent, 'Changed');
+    return badge.title;
+  };
+  assert.equal(titleFor('watching'), 'This Figma file changed. Use Scan Now in Settings to read it.');
+  assert.equal(titleFor('paused'), 'This Figma file changed. Crate reads it again soon, or use Scan Now.');
+});
+
+test('#384 r2 C4: a never-read Figma file has the heading "Figma file not scanned" and no action line', () => {
+  const document = createDocumentStub();
+  const renderer = loadRendererHelpers(document);
+  const cardText = (warning, category) => {
+    const container = createElementStub();
+    container.ownerDocument = document;
+    container.append = (...children) => children.forEach(child => container.appendChild(child));
+    renderer.renderFigmaWarningCard(container, warning, null, category);
+    return getElementTreeText(container);
+  };
+  for (const warning of [
+    'Use Scan Now in Settings to read this Figma file.',
+    "Use Scan Now in Settings to read this Figma file; this file's Figma plan allows only a few full reads a month.",
+  ]) {
+    const card = cardText(warning, 'figma-changed');
+    assert.equal(card.includes('Figma file not scanned'), true, warning);
+    assert.equal(card.includes(warning), true, 'the row text is the body');
+    assert.equal(card.includes('Figma file changed'), false);
+    assert.equal(card.includes('Use Scan Now in Settings to read the latest version now.'), false, 'no action line');
+  }
+  // Controls: an ordinary change and a refused version check keep theirs.
+  const changed = cardText('Figma file updated. Use Scan Now in Settings to read it.', 'figma-changed');
+  assert.equal(changed.includes('Figma file changed'), true);
+  assert.equal(changed.includes('Figma file not scanned'), false);
+  const refused = cardText("Crate couldn't check this file's version. Use Scan Now to read it.", 'figma-changed');
+  assert.equal(refused.includes('Figma version not checked'), true);
+  assert.equal(refused.includes('Figma file not scanned'), false);
+});
+
 // PR-7 fix round 6 (Neon r6 L2, N6-02): a source row built from imported
 // Figma assets shows the same badge as one built from the tracked-file
 // projection alone.

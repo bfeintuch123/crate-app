@@ -364,7 +364,7 @@ test('Fallback paths keep invalidating before fn: whole-list store, and a two-ar
   assert.equal(store.getProjectById(PROJECT_ID).name, 'Listed');
 });
 
-test('The trusted-result mutateProject callers in main.js are exactly the 19 audited callers', () => {
+test('The trusted-result mutateProject callers in main.js are exactly the 20 audited callers', () => {
   // The SQLite path invalidates only when a trusted caller reports a change
   // that stores a different record. These are the callers that were audited
   // by hand for that contract; this test pins the list only, so a new caller
@@ -384,8 +384,12 @@ test('The trusted-result mutateProject callers in main.js are exactly the 19 aud
     const twoArgument = /mutateProject\(projectId, \([A-Za-z]+, [A-Za-z]+\) =>/.test(mainSource.slice(head, head + 80));
     callers.push(`${name}${twoArgument ? ' (whole-list fn)' : ''}`);
   }
-  assert.deepEqual(callers, [
+  const audited = [
     'recordLiveAppStatusBreadcrumb',
+    // #384 Route B r2: clears the "Version not checked" note of each file a
+    // read answered; it reports changed only when it deleted a refusal it
+    // found on the private copy (witnessed per store below).
+    'clearFigmaVersionRefusalsAnswered',
     'markProjectFigmaConnectionUnavailable',
     'clearProjectFigmaConnectionUnavailable',
     'mergeFigmaScopeEntriesIntoSession',
@@ -407,7 +411,59 @@ test('The trusted-result mutateProject callers in main.js are exactly the 19 aud
     'pollLastUsedForProjectCore',
     'runScanOnSavePresentation',
     'projects:pre-package-scan',
-  ]);
+  ];
+  assert.deepEqual(callers, audited);
+  // Cross-check against the bare literal count, so a caller the scope walk
+  // above misnames still changes the count.
+  assert.equal(mainSource.split('{ persistIfChanged: true, trustResultChanged: true })').length - 1, audited.length);
+  // #384 Route B r2 (C7): the connect check no longer calls a file
+  // inaccessible, and its trusted caller is gone.
+  assert.equal(mainSource.includes('markFigmaFileInaccessibleAfterConnect'), false);
+});
+
+// #384 Route B r2: the new trusted caller keeps the contract on both stores.
+// It reports changed only when it deleted a refusal, so a repeat call stores
+// nothing and, on the SQLite store, leaves the file-visual epoch alone.
+const VERSION_REFUSAL_SECTIONS = [
+  sliceMain('function hasFigmaVersionRefusal(', '// Keeps a refusal on a rebuilt or restored tracked-file entry.'),
+  sliceMain('function clearFigmaVersionRefusalsAnswered(', '// Route B r2 (§4 rule 4, D-20, approved)'),
+].join('\n');
+const refusalProject = () => syntheticProject({
+  figmaSession: {
+    trackedFiles: [
+      { key: 'synthetic-file-a', versionCheckRefused: true },
+      { key: 'synthetic-file-b', resolvedKey: 'synthetic-file-b2', versionCheckRefused: true },
+      { key: 'synthetic-file-c', versionCheckRefused: true },
+    ],
+  },
+});
+function witnessVersionRefusalClear(store, readBack) {
+  const { ctx } = createHarness(store);
+  vm.runInContext(VERSION_REFUSAL_SECTIONS, ctx);
+  const epoch = () => ctx.getFileVisualProjectCacheEpoch(PROJECT_ID);
+  const refused = () => readBack().figmaSession.trackedFiles.filter(file => file.versionCheckRefused === true).map(file => file.key);
+  assert.equal(ctx.clearFigmaVersionRefusalsAnswered(PROJECT_ID, []), null, 'nothing answered: no write at all');
+  const before = epoch();
+  ctx.clearFigmaVersionRefusalsAnswered(PROJECT_ID, ['synthetic-file-a', 'synthetic-file-b2', 'not-tracked']);
+  assert.deepEqual(refused(), ['synthetic-file-c'], 'only the answered files lose the note (resolved key first)');
+  const afterChange = epoch();
+  assert.ok(afterChange > before, 'a real change invalidates');
+  const stored = JSON.stringify(readBack());
+  ctx.clearFigmaVersionRefusalsAnswered(PROJECT_ID, ['synthetic-file-a', 'synthetic-file-b2']);
+  assert.equal(JSON.stringify(readBack()), stored, 'a repeat call stores nothing new');
+  return { epoch, afterChange };
+}
+
+test('#384 r2: clearFigmaVersionRefusalsAnswered keeps the trusted-result contract on the SQLite store', t => {
+  const store = openSqliteStore(t);
+  store.upsertProject(refusalProject());
+  const { epoch, afterChange } = witnessVersionRefusalClear(store, () => store.getProjectById(PROJECT_ID));
+  assert.equal(epoch(), afterChange, 'SQLite: a repeat call leaves the epoch alone');
+});
+
+test('#384 r2: clearFigmaVersionRefusalsAnswered keeps the trusted-result contract on the whole-list store', () => {
+  const store = createJsonStore([refusalProject()]);
+  witnessVersionRefusalClear(store, () => store.data.projects[0]);
 });
 
 // ---------------------------------------------------------------------------
