@@ -4456,6 +4456,14 @@ function schedulerCases() {
   // The never-imported project is created first, because its creation's
   // first read is the 429: once the wait exists a linked creation is
   // refused before anything is sent (shipped preflight).
+  // #384 fix c5 (Neon/Fable, run 47703153527): only one project watches at a
+  // time, and starting one pauses the others' watchers.  So each arm runs
+  // while its own project is the one watching, through the watcher that
+  // project's current session made: the never-imported project first (its
+  // creation's session), then the established linked project restarted by
+  // Start Watching during the wait, then the no-link control.  Each arm's
+  // result is taken while that project is current.  Requests are counted
+  // from the end of setup on, the restart's included; nothing is cleared.
   // Mutant M-LOC-a (the wait holds the watcher slot, or local admission
   // consults the Figma wait) fails the established-versus-control comparison.
   schedulerTest('#384 fix c1 MF-4 (M-LOC-a): during a real Figma wait, one project at a time, changed PSD and Illustrator files reach an established linked project through the Existing Assets decision as they reach a no-link control; a never-imported project records them and holds the decision; nothing is sent to Figma', { timeout: 120000 }, async () => {
@@ -4469,10 +4477,12 @@ function schedulerCases() {
         if (endpoint === `/v1/files/${newKey}`) return apiResponse(429, {}, { 'Retry-After': '600' });
         return answerFor(newKey)(endpoint);
       },
-    }, async ({ projectId: linkedId, key, requests }) => {
-      // Each project's own watcher: the one its creation started.
-      const linkedWatcher = watcherRecords.at(-1);
-      assert.ok(linkedWatcher && !linkedWatcher.closed, 'setup: the established project\'s watcher');
+    }, async ({ projectId: linkedId, key, requests, scheduler }) => {
+      // Each project's own watcher: the one its current session started.
+      const assertWatching = (projectId, record, label) => {
+        assert.ok(record && !record.closed, `setup: ${label}'s current watcher is open`);
+        assert.notEqual(metadataTestHooks.getActiveWatchingActivationToken(projectId), null, `setup: ${label} is the project watching`);
+      };
       const createWatched = async (create, label) => {
         const before = watcherRecords.length;
         const created = await create();
@@ -4489,9 +4499,9 @@ function schedulerCases() {
       const until = metadataTestHooks.getFigmaPlanCooldownUntil(key);
       assert.ok(until > Date.now() + 5 * MINUTE, 'setup: a real wait holds the established project\'s file too');
       assert.equal(metadataTestHooks.getFigmaPlanCooldownUntil(newKey), until, 'setup: the same wait');
-      const linkedFigmaBefore = JSON.stringify((await getProject(linkedId)).figmaSession || null);
       currentPsdFixture = { children: [], linkedFiles: [] };
-      requests.length = 0;
+      // Every request from here on is counted (the restart's included).
+      const sentBeforeArms = requests.length;
 
       // One arm: its own folder in a watched root, the placed PNG written
       // first (it already exists when the Illustrator file is scanned), then
@@ -4561,10 +4571,36 @@ function schedulerCases() {
         };
       };
       try {
-        const linkedResult = await exercise(linkedWatcher, linkedId, 'established');
-        const control = await createWatched(() => createProject('fix c1 MF-4 no-link control'), 'the no-link control');
-        const controlResult = await exercise(control.watcher, control.projectId, 'control');
+        // 1. The never-imported project, while its creation's session watches.
+        assertWatching(neverImported.projectId, neverImported.watcher, 'the never-imported project');
         const newResult = await exercise(neverImported.watcher, neverImported.projectId, 'never imported');
+
+        // 2. The established linked project, restarted through the real
+        // Start Watching during the wait, with the watcher that restart made.
+        const restartedFrom = watcherRecords.length;
+        await callIpcRaw('projects:start-watching', linkedId);
+        const restarted = watcherRecords.slice(restartedFrom).filter(record => !record.closed);
+        assert.equal(restarted.length, 1, 'setup: Start Watching started exactly one watcher for the linked project');
+        const linkedWatcher = restarted[0];
+        // The new session's first Figma poll has ended: only then does it
+        // register with the shared scheduler, under this session's own
+        // activation token.  Its initial snapshot then settles.
+        const restartToken = metadataTestHooks.getActiveWatchingActivationToken(linkedId);
+        assert.notEqual(restartToken, null, 'setup: the restart made a new watch session');
+        assert.ok(await waitFor(() => {
+          const entry = scheduler.entry(linkedId);
+          return !!entry && entry.activationToken === restartToken;
+        }, 10000), 'setup: the restarted session\'s first Figma poll ended');
+        await r2Settle(50);
+        assertWatching(linkedId, linkedWatcher, 'the established linked project');
+        const linkedFigmaBefore = JSON.stringify((await getProject(linkedId)).figmaSession || null);
+        const linkedResult = await exercise(linkedWatcher, linkedId, 'established');
+        const linkedFigmaAfter = JSON.stringify((await getProject(linkedId)).figmaSession || null);
+
+        // 3. The no-link control, while it is the project watching.
+        const control = await createWatched(() => createProject('fix c1 MF-4 no-link control'), 'the no-link control');
+        assertWatching(control.projectId, control.watcher, 'the no-link control');
+        const controlResult = await exercise(control.watcher, control.projectId, 'control');
 
         // The control: real local admission through the decision.
         assert.equal(controlResult.settled, true, `control: the placed PNG was found: ${JSON.stringify(controlResult)}`);
@@ -4584,9 +4620,9 @@ function schedulerCases() {
         assert.equal(newResult.presentable, false, `never imported: the Existing Assets decision is held for the first import: ${JSON.stringify(newResult)}`);
         assert.notEqual(newResult.decision, 'included', `never imported: Include is refused while the decision is held: ${JSON.stringify(newResult)}`);
         assert.notEqual(newResult.baselineAfter, 'included', 'never imported: nothing was included');
-        assert.deepEqual(apiOnly(requests), [], 'nothing was sent to Figma during the wait');
+        assert.deepEqual(apiOnly(requests.slice(sentBeforeArms)), [], 'nothing was sent to Figma during the wait, the linked project\'s restart included');
         assert.equal(metadataTestHooks.getFigmaPlanCooldownUntil(key), until, 'the deadline is unchanged');
-        assert.equal(JSON.stringify((await getProject(linkedId)).figmaSession || null), linkedFigmaBefore, 'the linked project\'s Figma rows are untouched');
+        assert.equal(linkedFigmaAfter, linkedFigmaBefore, 'the linked project\'s Figma rows are untouched by its local admissions');
       } finally {
         currentPsdFixture = previousPsdFixture;
         for (const dir of fixtureDirs) fs.rmSync(dir, { recursive: true, force: true });
