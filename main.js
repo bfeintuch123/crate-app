@@ -3655,52 +3655,25 @@ function clearFigmaVersionRefusalsAnswered(projectId, answeredKeys) {
   }, { persistIfChanged: true, trustResultChanged: true });
 }
 
-function markFigmaFileUnavailableAfterConnect(projectId, trackedFile, scopeMode, verifiedPreflights = []) {
+// Route B r2 (§4 rule 4, D-20, approved): after a connect check of every
+// tracked file, each file answered 200 keeps its own result (matched by
+// file, Neon r2 item 2), the connection warning the disconnect set is
+// cleared, and each file whose /meta was refused (403 or 404, alike) shows
+// the "Version not checked" note.  A 403 cannot tell a missing scope from
+// an unshared file without a tier 1 request, so no file is called
+// inaccessible here; a click shows the real status.
+function markFigmaFilesUnavailableAfterConnect(projectId, refusedFiles, scopeMode, verifiedPreflights = []) {
   ensureProjectFigmaSession(projectId);
-  // Fix round 7 (Astra A2): the files this connect checked before the
-  // refused one keep their own results (a 200 clears a file's note).
   const cleared = clearProjectFigmaConnectionUnavailable(projectId, verifiedPreflights);
-  const merged = mergeFigmaScopeEntriesIntoSession(projectId, [{
-    fileKey: trackedFile.key,
-    primaryKey: trackedFile.key,
-    ...figmaVersionNoteFields(scopeMode),
-  }]);
+  const files = (Array.isArray(refusedFiles) ? refusedFiles : []).filter(file => file && typeof file.key === 'string');
+  const merged = files.length > 0
+    ? mergeFigmaScopeEntriesIntoSession(projectId, files.map(trackedFile => ({
+      fileKey: trackedFile.key,
+      primaryKey: trackedFile.key,
+      ...figmaVersionNoteFields(scopeMode),
+    })))
+    : null;
   return !!(cleared || merged);
-}
-
-// PR-7 round 10 (Bryant): a connect check found an open file no longer
-// accessible (/meta and depth=1 both refused it).  The files checked before
-// it keep their own results; that file shows the persistent connection
-// warning (as test :3088 records), and nothing marks its healthy siblings.
-function markFigmaFileInaccessibleAfterConnect(projectId, trackedFile, verifiedPreflights = []) {
-  ensureProjectFigmaSession(projectId);
-  const cleared = clearProjectFigmaConnectionUnavailable(projectId, verifiedPreflights);
-  const marked = mutateProject(projectId, (project) => {
-    const session = project.figmaSession;
-    if (!session || !Array.isArray(session.trackedFiles)) return null;
-    const target = session.trackedFiles.find(entry => entry && entry.key === trackedFile.key);
-    if (!target) return null;
-    let changed = false;
-    const fields = {
-      statusReason: FIGMA_CONNECTION_STATUS_REASON,
-      failureCategory: 'connection',
-      warning: FIGMA_CONNECTION_WARNING,
-      ...(target.scopeMode === FIGMA_SCOPE_CURRENT_PAGE ? { lockStatus: 'unresolved', lockedPageId: null, lockedPageName: null } : {}),
-    };
-    for (const [field, value] of Object.entries(fields)) {
-      if (target[field] !== value) {
-        target[field] = value;
-        changed = true;
-      }
-    }
-    const warnings = rebuildFigmaSessionWarnings(session);
-    if (JSON.stringify(session.warnings || []) !== JSON.stringify(warnings)) {
-      session.warnings = warnings;
-      changed = true;
-    }
-    return changed ? { changed: true, figmaSession: session } : null;
-  }, { persistIfChanged: true, trustResultChanged: true });
-  return !!(cleared || marked);
 }
 
 // PR-7 fix round 6 (Neon B1c, Fable F1): a session rebuilt for a new watch
@@ -3798,22 +3771,12 @@ function startFigmaConnectPreflights() {
           holdForRateLimit(projectId, Math.max(getFigmaRateLimitRetryAt(projectId, latest), Number.isSafeInteger(preflight.retryAt) ? preflight.retryAt : 0));
           return;
         }
-        // PR-7 fix rounds 5 and 5b: a refused version check is not a broken
-        // connection either.  Only that file shows it, as an informational
-        // note; the token is not judged and the project keeps polling.
-        if (preflight.error === 'figma_file_unavailable' && preflight.failedFile) {
-          if (markFigmaFileUnavailableAfterConnect(projectId, preflight.failedFile, scopeModeOf(latest), preflight.verifiedPreflights || [])) {
-            sendToRenderer('project:updated', { projectId });
-          }
-          startFigmaPollingAfterLinkCheck(projectId);
-          return;
-        }
-        // PR-7 round 10 (Bryant): an open file that is no longer accessible
-        // shows the persistent connection warning; the files checked before
-        // it keep their results and the project keeps polling its healthy
-        // files.
-        if (preflight.error === 'figma_file_unavailable' && preflight.inaccessibleFile) {
-          if (markFigmaFileInaccessibleAfterConnect(projectId, preflight.inaccessibleFile, preflight.verifiedPreflights || [])) {
+        // PR-7 fix rounds 5 and 5b; route B r2 (§4 rule 4, D-20): a refused
+        // version check is not a broken connection.  Every tracked file was
+        // checked; each refused one shows the note, the others keep their
+        // results, the token is not judged and the project keeps polling.
+        if (preflight.error === 'figma_file_unavailable' && Array.isArray(preflight.refusedFiles) && preflight.refusedFiles.length > 0) {
+          if (markFigmaFilesUnavailableAfterConnect(projectId, preflight.refusedFiles, scopeModeOf(latest), preflight.verifiedPreflights || [])) {
             sendToRenderer('project:updated', { projectId });
           }
           startFigmaPollingAfterLinkCheck(projectId);
@@ -3824,11 +3787,8 @@ function startFigmaConnectPreflights() {
         stopFigmaPolling(projectId);
         return;
       }
-      for (const result of preflight.preflights) {
-        if (result && result.metaUnavailable === true && getFigmaRequestState().noMetaAt === null) {
-          updateFigmaRequestState({ noMetaAt: Date.now() });
-        }
-      }
+      // Route B r2 (§4 rule 2): the connect check sends /meta only, so it
+      // never proves a missing scope and never sets noMetaAt.
       const warningCleared = clearProjectFigmaConnectionUnavailable(projectId, preflight.preflights);
       if (warningCleared) sendToRenderer('project:updated', { projectId });
       startFigmaPollingAfterLinkCheck(projectId);
@@ -4739,7 +4699,6 @@ async function preflightTrackedFigmaLocator(locator, scopeMode, { signal = null,
 
   let finalError = 'figma_verification_failed';
   let fileUnavailableReason = null;
-  let fileInaccessibleReason = null;
   const deadlineAt = Date.now() + FIGMA_LINK_PREFLIGHT_DEADLINE_MS;
   // A token known to lack /meta goes straight to the depth=1 source.
   const noMeta = getFigmaRequestState().noMetaAt !== null;
@@ -4765,9 +4724,9 @@ async function preflightTrackedFigmaLocator(locator, scopeMode, { signal = null,
     // Round 9: this only plans the check (and its headroom is only looked
     // at); each tier 1 request is admitted again, and takes its token, when
     // it is sent.
-    const tier1Admitted = !connectCheck || decideFigmaTier1Admission({
-      fileKey: candidate.key, trigger: 'connect', refused, checkHeadroom: true,
-    }).tier1;
+    // Route B r2 (C1 rule 5): a connect check sends /meta only, in both
+    // scope modes and for every tracked file; never depth=1 or ?ids=.
+    const tier1Admitted = !connectCheck;
     if (connectCheck && !tier1Admitted) {
       const unverifiedPage = effectiveScopeMode === FIGMA_SCOPE_CURRENT_PAGE
         ? { scopeMode: FIGMA_SCOPE_CURRENT_PAGE, lockStatus: 'unresolved', lockedPageId: null, lockedPageName: null, statusReason: null }
@@ -4850,9 +4809,9 @@ async function preflightTrackedFigmaLocator(locator, scopeMode, { signal = null,
     // persistent connection warning, and the project's healthy files keep
     // polling (edge case 2).  A rejected token still is the connection's.
     // Other checks keep their existing handling.
-    if (error === 'figma_file_unavailable' && !fileUnavailableReason) {
-      if (noDepthFallback || (validation && validation.depthNotSent === true)) fileUnavailableReason = validation.reason;
-      else if (connectCheck && !fileInaccessibleReason) fileInaccessibleReason = validation.reason;
+    if (error === 'figma_file_unavailable' && !fileUnavailableReason &&
+        (noDepthFallback || (validation && validation.depthNotSent === true))) {
+      fileUnavailableReason = validation.reason;
     }
     if (
       error === 'figma_not_connected' ||
@@ -4871,9 +4830,6 @@ async function preflightTrackedFigmaLocator(locator, scopeMode, { signal = null,
     error: finalError,
     // PR-7 fix round 5: which access failure made the file unavailable.
     ...(finalError === 'figma_file_unavailable' && fileUnavailableReason ? { fileUnavailableReason } : {}),
-    // Round 10: an open file no longer accessible (only when no candidate
-    // got the version note instead).
-    ...(finalError === 'figma_file_unavailable' && !fileUnavailableReason && fileInaccessibleReason ? { fileInaccessibleReason } : {}),
   };
 }
 
@@ -4883,11 +4839,21 @@ async function preflightProjectFigmaConnection(project, { signal = null, connect
   const sessionFiles = project && project.figmaSession && Array.isArray(project.figmaSession.trackedFiles)
     ? project.figmaSession.trackedFiles
     : [];
+  // Route B r2 (§4 rule 4, Neon r2 item 2): every tracked file is checked;
+  // a refused /meta no longer stops the check.  Each result carries its
+  // tracked file's key, and a refused file keeps its slot (null), so a
+  // later file's 200 is never applied to an earlier refused file.
   const preflights = [];
+  const refusedFiles = [];
   for (const trackedFile of trackedFiles) {
     const refused = connectCheck && hasFigmaVersionRefusal(sessionFiles.find(entry => entry && entry.key === trackedFile.key));
     const preflight = await preflightTrackedFigmaLocator(trackedFile, scopeMode, { signal, connectCheck, refused });
     if (!preflight.success) {
+      if (connectCheck && preflight.error === 'figma_file_unavailable' && preflight.fileUnavailableReason) {
+        refusedFiles.push(trackedFile);
+        preflights.push(null);
+        continue;
+      }
       return {
         success: false,
         error: preflight.error,
@@ -4897,11 +4863,8 @@ async function preflightProjectFigmaConnection(project, { signal = null, connect
         verifiedPreflights: preflights.slice(),
         ...(preflight.fileUnavailableReason ? {
           failedFile: trackedFile,
+          refusedFiles: [...refusedFiles, trackedFile],
           fileUnavailableReason: preflight.fileUnavailableReason,
-        } : {}),
-        ...(preflight.fileInaccessibleReason ? {
-          inaccessibleFile: trackedFile,
-          fileInaccessibleReason: preflight.fileInaccessibleReason,
         } : {}),
         // PR-7 round 10 (Astra r10 F5): a wait is the wait of the candidate
         // actually checked (an alternate's included), never a default.
@@ -4910,7 +4873,16 @@ async function preflightProjectFigmaConnection(project, { signal = null, connect
         } : {}),
       };
     }
-    preflights.push(preflight);
+    preflights.push({ ...preflight, trackedKey: trackedFile.key });
+  }
+  if (refusedFiles.length > 0) {
+    return {
+      success: false,
+      error: 'figma_file_unavailable',
+      verifiedPreflights: preflights.slice(),
+      failedFile: refusedFiles[0],
+      refusedFiles,
+    };
   }
   return { success: true, preflights };
 }
@@ -5277,7 +5249,13 @@ function clearProjectFigmaConnectionUnavailable(projectId, verifiedPreflights = 
         trackedFile.warning === FIGMA_CONNECTION_WARNING;
       if (!connectionMarked && !hasFigmaVersionRefusal(trackedFile)) continue;
       const rebuiltReplacement = rebuilt.trackedFiles[index];
-      const verified = verifiedPreflights[index] || null;
+      // Route B r2 (Neon r2 item 2): a result is matched to its own tracked
+      // file (by key when the check recorded one; a refused file's slot is
+      // null), never to whichever file shares its position.
+      const keyed = Array.isArray(verifiedPreflights) && verifiedPreflights.some(item => item && typeof item.trackedKey === 'string');
+      const verified = keyed
+        ? (verifiedPreflights.find(item => item && item.trackedKey === trackedFile.key) || null)
+        : (verifiedPreflights[index] || null);
       if (!rebuiltReplacement || !verified || !verified.scope) continue;
       // The refusal goes only when this file's own /meta answered (a Current
       // Page depth check never ends it).  Without that, a lifted connection
