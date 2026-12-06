@@ -1029,7 +1029,9 @@ function schedulerCases() {
       const refused = await new FigmaParser().verifyTokenCandidate('candidate-token');
       assert.equal(refused.valid, false);
       assert.equal(JSON.stringify(storeInstance.get('figmaQuotaRecords')), before, 'no seat, plan or cooldown from a candidate');
-      assert.ok(Math.abs(scheduler.available(3, null) - tier3) < 0.01, 'and nothing charged');
+      // #384 r2 (D-15, approved): a dispatched candidate counts once, when
+      // it is sent; its 429 adds nothing.
+      assert.ok(Math.abs((tier3 - scheduler.available(3, null)) - 1) < 0.05, 'charged exactly once, at dispatch');
       testFetchHandler = async () => apiResponse(200, { id: '123456789' }, { 'X-Figma-Rate-Limit-Type': 'low' });
       const accepted = await new FigmaParser().verifyTokenCandidate('candidate-token', { identityKey: metadataTestHooks.getFigmaQuotaKeyer().identity });
       assert.match(accepted.identity, /^[0-9a-f]{16}$/);
@@ -1543,7 +1545,8 @@ function schedulerCases() {
     return !!(row && row.fileFetchStatus === 'success');
   });
 
-  const REFUSED_VERSION_NOTE = "Crate couldn't check this file's version. Use Scan Now to read it.";
+  // #384 r2 (F2, approved): the stored note names Settings.
+  const REFUSED_VERSION_NOTE = "Crate couldn't check this file's version. Use Scan Now in Settings to read it.";
   const workspaceEntryOf = async (projectId) => {
     const workspace = await callIpcRaw('projects:get-asset-workspace', projectId);
     return workspace && workspace.trackedFigmaFiles ? workspace.trackedFigmaFiles[0] || null : null;
@@ -4007,6 +4010,81 @@ function schedulerCases() {
         assert.ok(tier1For(requests, key).length >= 1, `Scan Now still reads: ${JSON.stringify(apiOnly(requests))}`);
       });
     });
+  });
+
+  // #384 r2 (D, D-2, D-3; approved by Bryant 2026-12-06).  Written in the
+  // copy round, not run there.  A wait Figma gave with no identity holds
+  // Connect before the token is identified: the check is not sent and costs
+  // nothing.  After the wait it is sent and counts once.  A wait of a known
+  // identity, and Crate's own counters, never hold it.
+  schedulerTest('#384 r2 D (D-3): a wait that holds every identity holds Connect; nothing is sent or charged; after it ends Connect checks once', { timeout: 30000 }, async () => {
+    const scheduler = metadataTestHooks.getFigmaRequestSchedulerForTest();
+    const previousFetchHandler = testFetchHandler;
+    const sent = [];
+    try {
+      resetPolicyState(scheduler);
+      metadataTestHooks.adoptFigmaIdentity(null);
+      testFetchHandler = async (rawUrl) => {
+        sent.push(new URL(rawUrl).pathname);
+        return apiResponse(403, {});
+      };
+      await withFrozenClock(async () => {
+        const until = Date.now() + 10 * MINUTE;
+        learnPolicy({ cooldowns: { unknown: until } });
+        const before = scheduler.available(3, null);
+        const held = await callIpcRaw('figma:connect', 'figd_r2-held-candidate');
+        assert.equal(held.success, false);
+        assert.equal(held.error, 'rate_limited');
+        assert.ok(Number.isSafeInteger(held.retryAt) && held.retryAt >= until - 1000 && held.retryAt <= until + 1000,
+          `the known deadline is returned: ${held.retryAt} vs ${until}`);
+        assert.deepEqual(sent, [], 'no token check inside the wait');
+        assert.equal(scheduler.available(3, null), before, 'a held check costs nothing');
+        const decision = metadataTestHooks.decideFigmaSend({ tier: 3, candidate: true });
+        assert.equal(decision.allow, false);
+        assert.equal(decision.reason, 'wait');
+        assert.equal(metadataTestHooks.getFigmaPlanCooldownUntil(null), until, 'the deadline did not move');
+        // After the wait has ended, the check is sent once and counts once
+        // (D-15).
+        await withFrozenClock(async () => {
+          assert.equal(metadataTestHooks.getFigmaPlanCooldownUntil(null), 0, 'setup: the wait has ended');
+          const fresh = scheduler.available(3, null);
+          const retried = await callIpcRaw('figma:connect', 'figd_r2-after-wait');
+          assert.equal(retried.error, 'invalid_token', 'after the wait the check is sent');
+          assert.deepEqual(sent, ['/v1/me']);
+          assert.equal(fresh - scheduler.available(3, null), 1, 'counted once');
+        }, 11 * MINUTE);
+      });
+    } finally {
+      testFetchHandler = previousFetchHandler;
+      resetPolicyState(scheduler);
+    }
+  });
+
+  schedulerTest('#384 r2 D (D-2): a known identity\'s wait or an empty local allowance never holds a Connect check', { timeout: 30000 }, async () => {
+    const scheduler = metadataTestHooks.getFigmaRequestSchedulerForTest();
+    const previousFetchHandler = testFetchHandler;
+    const sent = [];
+    try {
+      resetPolicyState(scheduler);
+      testFetchHandler = async (rawUrl) => {
+        sent.push(new URL(rawUrl).pathname);
+        return apiResponse(429, {});
+      };
+      // The current identity is held, by plan and with no plan; its bucket is empty.
+      learnPolicy({ cooldowns: { unknown: Date.now() + 10 * MINUTE, pro: Date.now() + 10 * MINUTE } });
+      for (let index = 0; index < 200; index += 1) scheduler.charge(3, 1, null, metadataTestHooks.getFigmaRateLimitPolicy().identity);
+      assert.ok(scheduler.available(3, null) < 0, 'setup: no local allowance left');
+      const result = await callIpcRaw('figma:connect', 'figd_r2-other-account');
+      assert.deepEqual(sent, ['/v1/me'], 'the check is sent');
+      assert.equal(result.error, 'rate_limited');
+      // Figma's own 429 named no wait: the message has no deadline, and the
+      // candidate records nothing (Neon B3).
+      assert.equal(result.retryAt, null);
+      assert.equal(storeInstance.get('figmaQuotaRecords').unkeyed.cooldowns.unknown || 0, 0, 'no wait recorded from a candidate');
+    } finally {
+      testFetchHandler = previousFetchHandler;
+      resetPolicyState(scheduler);
+    }
   });
 
   // ---------- T-BG: no background Tier 1 (Invariant V) ----------

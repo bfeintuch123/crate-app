@@ -197,39 +197,87 @@ const FIGMA_SCAN_STATUS_BADGES = Object.freeze({
   incomplete: { label: 'Incomplete', className: 'recovery figma-scan-incomplete', title: 'Figma did not return every image. Do not package yet.' },
   blocked: { label: 'Blocked', className: 'recovery figma-scan-blocked', title: 'Crate could not read this Figma file. See the Figma note for this project.' },
   scanning: { label: 'Scanning', className: 'protected figma-scan-scanning', title: 'Crate is reading this Figma file' },
-  pending: { label: 'Not scanned', className: 'protected figma-scan-pending', title: 'Crate has not read this Figma file yet' },
-  waiting: { label: 'Changed', className: 'protected figma-scan-waiting', title: 'This Figma file changed. Crate reads it again soon, or use Scan Now.' },
+  pending: { label: 'Not scanned', className: 'protected figma-scan-pending', title: 'Crate has no verified scan of this Figma file. Use Scan Now in Settings to read it.' },
+  waiting: { label: 'Changed', className: 'protected figma-scan-waiting', title: 'This Figma file changed. Use Scan Now in Settings to read it.' },
 });
 // PR-7 round 5c (Bryant): a version check Figma refused at connect.  Main
 // stores this note on the file's row and marks its workspace entry with the
 // fixed value 'version-not-checked'; these texts replace the shared
-// "changed" ones for that case only.
-const FIGMA_VERSION_CHECK_REFUSED_NOTE = "Crate couldn't check this file's version. Use Scan Now to read it.";
+// "changed" ones for that case only.  Route B r2 (F2, approved by Bryant):
+// the note names Settings; the note older versions stored is still read as
+// this note.
+const FIGMA_VERSION_CHECK_REFUSED_NOTE = "Crate couldn't check this file's version. Use Scan Now in Settings to read it.";
+const FIGMA_VERSION_CHECK_REFUSED_LEGACY_NOTE = "Crate couldn't check this file's version. Use Scan Now to read it.";
+// Route B r2 (copy A, B, C, F2, approved by Bryant): Settings' Scan Now
+// skips a project that is not watching, so on such a project the Figma
+// texts say how to read the file from there.  The stored texts stay the
+// watching ones; the paused ones are chosen when they are shown, so a row
+// stored before a pause (or by an older version) shows the right text.
+const FIGMA_PAUSED_READ_ACTION = 'Package the project, or click Start Watching and use Scan Now in Settings.';
+const FIGMA_VERSION_CHECK_REFUSED_PAUSED_NOTE = `Crate couldn't check this file's version. ${FIGMA_PAUSED_READ_ACTION}`;
 const FIGMA_VERSION_NOT_CHECKED_BADGE = Object.freeze({
   label: 'Version not checked',
   className: 'protected figma-scan-waiting',
   title: FIGMA_VERSION_CHECK_REFUSED_NOTE,
 });
 // Route B r2 (C2, approved by Bryant): Crate no longer reads a changed file
-// by itself, so on a watching project the "Changed" tooltip points to Scan
-// Now.  A paused project keeps its existing tooltip (its wording is held).
+// by itself, so the "Changed" tooltip points to Scan Now.
 const FIGMA_CHANGED_WATCHING_TITLE = 'This Figma file changed. Use Scan Now in Settings to read it.';
+const FIGMA_CHANGED_PAUSED_TITLE = `This Figma file changed. ${FIGMA_PAUSED_READ_ACTION}`;
+const FIGMA_NOT_SCANNED_PAUSED_TITLE = `Crate has no verified scan of this Figma file. ${FIGMA_PAUSED_READ_ACTION}`;
+function isFigmaProjectNotWatching(project) {
+  return !!project && typeof project === 'object' && typeof project.status === 'string' && project.status !== 'watching';
+}
 function getFigmaSourceStatusBadge(file, project = null) {
   if (!file || !FIGMA_SCAN_STATUS_BADGES[file.figmaScanStatus]) return null;
-  if (file.figmaScanStatus === 'waiting' && file.figmaScanNote === 'version-not-checked') return FIGMA_VERSION_NOT_CHECKED_BADGE;
-  if (file.figmaScanStatus === 'waiting' && project && project.status === 'watching') {
-    return { ...FIGMA_SCAN_STATUS_BADGES.waiting, title: FIGMA_CHANGED_WATCHING_TITLE };
+  const paused = isFigmaProjectNotWatching(project);
+  if (file.figmaScanStatus === 'waiting' && file.figmaScanNote === 'version-not-checked') {
+    return paused ? { ...FIGMA_VERSION_NOT_CHECKED_BADGE, title: FIGMA_VERSION_CHECK_REFUSED_PAUSED_NOTE } : FIGMA_VERSION_NOT_CHECKED_BADGE;
+  }
+  if (file.figmaScanStatus === 'waiting') {
+    return { ...FIGMA_SCAN_STATUS_BADGES.waiting, title: paused ? FIGMA_CHANGED_PAUSED_TITLE : FIGMA_CHANGED_WATCHING_TITLE };
+  }
+  if (file.figmaScanStatus === 'pending' && paused) {
+    return { ...FIGMA_SCAN_STATUS_BADGES.pending, title: FIGMA_NOT_SCANNED_PAUSED_TITLE };
   }
   return FIGMA_SCAN_STATUS_BADGES[file.figmaScanStatus];
 }
 function isFigmaVersionNotCheckedNote(warning) {
-  return typeof warning === 'string' && warning.trim() === FIGMA_VERSION_CHECK_REFUSED_NOTE;
+  const text = typeof warning === 'string' ? warning.trim() : '';
+  return text === FIGMA_VERSION_CHECK_REFUSED_NOTE ||
+    text === FIGMA_VERSION_CHECK_REFUSED_LEGACY_NOTE ||
+    text === FIGMA_VERSION_CHECK_REFUSED_PAUSED_NOTE;
 }
 // Route B r2 (C4, approved by Bryant): the row text of a Figma file Crate
 // has never read (with or without the capped-seat or capped-plan suffix).
+// B (approved): on a project that is not watching, the same row starts with
+// the paused prefix; the suffix is kept.
 const FIGMA_NEVER_READ_NOTE_PREFIX = 'Use Scan Now in Settings to read this Figma file';
+const FIGMA_NEVER_READ_PAUSED_PREFIX = 'To read this Figma file, package the project, or click Start Watching and use Scan Now in Settings';
 function isFigmaNeverReadNote(warning) {
-  return typeof warning === 'string' && warning.trim().startsWith(FIGMA_NEVER_READ_NOTE_PREFIX);
+  const text = typeof warning === 'string' ? warning.trim() : '';
+  return text.startsWith(FIGMA_NEVER_READ_NOTE_PREFIX) || text.startsWith(FIGMA_NEVER_READ_PAUSED_PREFIX);
+}
+// C (approved): a busy or timed-out read is not tried again by itself.  The
+// saved message says to use Scan Now; an older saved message still promises
+// the next scan and is shown with the Scan Now sentence.
+const FIGMA_RETRY_LEGACY_SENTENCE = 'Crate will try again on the next scan.';
+const FIGMA_RETRY_WATCHING_SENTENCE = 'Use Scan Now in Settings to try again.';
+const FIGMA_RETRY_PAUSED_SENTENCE = 'To try again, package the project, or click Start Watching and use Scan Now in Settings.';
+const FIGMA_RETRY_CARD_LINE = 'If it keeps failing, check the Figma link.';
+// A project's stored Figma note as it is shown for that project.
+function getFigmaProjectWarningText(warning, project = null) {
+  const message = typeof warning === 'string' ? warning.trim() : '';
+  if (!message) return '';
+  const paused = isFigmaProjectNotWatching(project);
+  if (isFigmaVersionNotCheckedNote(message)) {
+    return paused ? FIGMA_VERSION_CHECK_REFUSED_PAUSED_NOTE : FIGMA_VERSION_CHECK_REFUSED_NOTE;
+  }
+  if (message.startsWith(FIGMA_NEVER_READ_NOTE_PREFIX)) {
+    return paused ? `${FIGMA_NEVER_READ_PAUSED_PREFIX}${message.slice(FIGMA_NEVER_READ_NOTE_PREFIX.length)}` : message;
+  }
+  const current = message.replace(FIGMA_RETRY_LEGACY_SENTENCE, FIGMA_RETRY_WATCHING_SENTENCE);
+  return paused ? current.replace(FIGMA_RETRY_WATCHING_SENTENCE, FIGMA_RETRY_PAUSED_SENTENCE) : current;
 }
 // Row text for a figma:scan-progress payload (plan PR-5.5).  The payload has
 // counts and times only; a wait that has passed shows nothing.
@@ -559,6 +607,12 @@ function getRendererItemSignature(item) {
     captureState: item.captureState || '',
     visualIdentity: getFileVisualIdentity(item) || '',
     visualRevision: getFileVisualRevision(item) || '',
+    // Route B r2 (copy A, C2, F2): a Figma source's tooltip depends on
+    // whether its project is watching, so a pause or Start Watching rebuilds
+    // the row.
+    figmaProjectNotWatching: item.virtualFigmaSource === true
+      ? isFigmaProjectNotWatching(state.projects.find(project => project.id === state.selectedProjectId))
+      : null,
   });
 }
 
@@ -1732,6 +1786,17 @@ function formatFigmaRetryTime(retryAt) {
   return `Try again after ${formatted}.`;
 }
 
+// Route B r2 (D, approved by Bryant): Connect refused because Figma asked
+// Crate to wait.  `retryAt` is the wait's end when Crate knows it.
+function getFigmaConnectWaitMessage(retryAt, now = Date.now()) {
+  const retryText = formatFigmaRetryTime(retryAt);
+  if (retryText) return `Figma is temporarily limiting connection checks. ${retryText}`;
+  if (Number.isSafeInteger(retryAt) && retryAt > 0 && retryAt <= now) {
+    return 'Figma was limiting connection checks. Try connecting again now.';
+  }
+  return 'Figma is temporarily limiting connection checks. Wait for the cooldown, then try again.';
+}
+
 function getFigmaWarningDisplayText(warning, retryAt = null, failureCategory = null) {
   const message = typeof warning === 'string' ? warning.trim() : '';
   if (!message) return '';
@@ -1742,7 +1807,7 @@ function getFigmaWarningDisplayText(warning, retryAt = null, failureCategory = n
   return retryText ? `${message} ${retryText}` : message;
 }
 
-function getFigmaFailureAction(category, retryAt = null) {
+function getFigmaFailureAction(category, retryAt = null, project = null) {
   switch (category) {
     case 'connection':
       return 'Reconnect Figma in Settings.';
@@ -1755,7 +1820,8 @@ function getFigmaFailureAction(category, retryAt = null) {
     case 'too-large':
       return 'Crate cannot read Figma files this large yet. Remove this Figma link before packaging, or use a smaller file.';
     case 'figma-busy':
-      return 'Crate will try again on the next scan. You can also use Scan Now in Settings.';
+      // Route B r2 (C, approved): Crate does not try again by itself.
+      return `${isFigmaProjectNotWatching(project) ? FIGMA_RETRY_PAUSED_SENTENCE : FIGMA_RETRY_WATCHING_SENTENCE} ${FIGMA_RETRY_CARD_LINE}`;
     case 'figma-changed':
       return 'Use Scan Now in Settings to read the latest version now.';
     case 'informational':
@@ -1781,9 +1847,9 @@ function getFigmaFailureTitle(category) {
   }
 }
 
-function renderFigmaWarningCard(container, warning, retryAt = null, failureCategory = null) {
+function renderFigmaWarningCard(container, warning, retryAt = null, failureCategory = null, project = null) {
   if (!container) return;
-  const message = typeof warning === 'string' ? warning.trim() : '';
+  const message = getFigmaProjectWarningText(warning, project);
   container.innerHTML = '';
   container.className = 'figma-warning-card hidden';
 
@@ -1803,7 +1869,7 @@ function renderFigmaWarningCard(container, warning, retryAt = null, failureCateg
   const title = versionNotChecked
     ? 'Figma version not checked'
     : (neverRead ? 'Figma file not scanned' : getFigmaFailureTitle(category));
-  const action = versionNotChecked || neverRead ? '' : getFigmaFailureAction(category, retryAt);
+  const action = versionNotChecked || neverRead ? '' : getFigmaFailureAction(category, retryAt, project);
 
   container.classList.remove('hidden');
 
@@ -1935,7 +2001,8 @@ async function renderFiles(renderOptions = {}) {
       figmaWarningText,
       warning,
       getProjectFigmaRateLimitRetryAt(project),
-      getProjectFigmaFailureCategory(project)
+      getProjectFigmaFailureCategory(project),
+      project
     );
   }
 
@@ -6577,11 +6644,11 @@ function getPackageReviewFigmaWarningLine(project) {
   if (!warning) return '';
   const retryAt = getProjectFigmaRateLimitRetryAt(project);
   const failureCategory = getProjectFigmaFailureCategory(project);
-  const displayWarning = getFigmaWarningDisplayText(warning, retryAt, failureCategory);
+  const displayWarning = getFigmaWarningDisplayText(getFigmaProjectWarningText(warning, project), retryAt, failureCategory);
   // Round 5c: the refused-version-check note is the whole line.
   const recoveryAction = failureCategory === 'figma-changed' && isFigmaVersionNotCheckedNote(warning)
     ? ''
-    : getFigmaFailureAction(failureCategory || 'unknown', retryAt);
+    : getFigmaFailureAction(failureCategory || 'unknown', retryAt, project);
   return [displayWarning, recoveryAction].filter(Boolean).join(' ');
 }
 
@@ -7308,7 +7375,7 @@ function setupEventListeners() {
       } else if (result.error === 'invalid_token') {
         showToast('Figma could not verify that connection. Check it and try again.');
       } else if (result.error === 'rate_limited') {
-        showToast('Figma is temporarily limiting connection checks. Try again shortly.');
+        showToast(getFigmaConnectWaitMessage(result.retryAt));
       } else if (result.error === 'secure_storage_unavailable') {
         showToast('Crate could not protect that connection on this Mac. Unlock your Mac and try again.');
       } else {

@@ -3577,8 +3577,11 @@ function getFigmaConnectPreflightsPending() {
 // version (Bryant, option 1): the connection warning is lifted and the file
 // shows an informational note, the same path as the other "Use Scan Now"
 // rows.  Nothing is read on its own; a Scan Now that then fails shows the
-// usual blocked status, and packaging still reads the file first.
-const FIGMA_VERSION_CHECK_REFUSED_NOTE = "Crate couldn't check this file's version. Use Scan Now to read it.";
+// usual blocked status, and packaging still reads the file first.  Route B
+// r2 (F2, approved by Bryant): the note names Settings.  The renderer shows
+// the paused wording on a project that is not watching, and still reads the
+// note older versions stored.
+const FIGMA_VERSION_CHECK_REFUSED_NOTE = "Crate couldn't check this file's version. Use Scan Now in Settings to read it.";
 
 function scopeModeOf(project) {
   return getProjectFigmaScopeMode(project);
@@ -21372,7 +21375,9 @@ function getFigmaRatesPerMinute(seat, plan) {
   return FIGMA_RATE_LIMITS.perMinute.fallback;
 }
 
-// The parser's promise for a file Figma did not finish sending in time.
+// The parser's former promise for a file Figma did not finish sending in
+// time (route B r2 copy C replaced it with the Scan Now sentence); kept so a
+// result from an older parser text is still rewritten.
 const FIGMA_NEXT_SCAN_RETRY_SENTENCE = 'Crate will try again on the next scan.';
 const FIGMA_SCAN_NOW_RETRY_SENTENCE = 'Use Scan Now in Settings to try again.';
 // A read that stalled or dropped (Bryant D2: not retried unless open).
@@ -21923,16 +21928,26 @@ function getFigmaProjectPlanCooldownUntil(project) {
 // - Otherwise the send is debited once, now, to the sender captured now:
 //   the current identity, or `none` (U-1).  `/meta` keeps its tier 3 +
 //   tier 2 debit.  Settlement never debits again.
-// - A candidate token check (connect) is debited to `none` and is not held
-//   by a wait (its refusal wording is held copy); the identification `/me`
-//   is debited to `none` and does honour a wait.
+// - A candidate token check (connect) is debited to `none`.  Its identity
+//   is not known yet, so it is held only by a wait that holds every
+//   identity (D-3): one Figma answered with no identity and no plan (with
+//   no key, every wait, as for any send).  A held check is not sent and
+//   costs nothing; Crate's own counters never hold it (D-2).  The
+//   identification `/me` is debited to `none` and honours a wait as before.
+function getFigmaUnidentifiedCooldownUntil(policy = getFigmaRateLimitPolicy(), now = Date.now()) {
+  if (!policy.keyer) return getFigmaPlanCooldownUntil(null, policy, now);
+  const record = policy.records && policy.records.unkeyed;
+  const until = record && record.cooldowns ? record.cooldowns.unknown || 0 : 0;
+  return until > now ? until : 0;
+}
+
 function decideFigmaSend({ tier = null, fileKey = null, precharged = false, candidate = false, identification = false } = {}) {
   const now = Date.now();
   const policy = getFigmaRateLimitPolicy(now);
-  if (!candidate || identification) {
-    const until = getFigmaPlanCooldownUntil(fileKey, policy, now);
-    if (until) return { allow: false, reason: 'wait', until };
-  }
+  const until = candidate && !identification
+    ? getFigmaUnidentifiedCooldownUntil(policy, now)
+    : getFigmaPlanCooldownUntil(fileKey, policy, now);
+  if (until) return { allow: false, reason: 'wait', until };
   const sender = candidate ? 'none' : (policy.identity || 'none');
   if (precharged) return { allow: true, sender };
   if (tier === 1 || tier === 2 || tier === 3) {
@@ -37900,8 +37915,8 @@ registerTrustedIpcHandler('figma:status', async () => {
 
   return {
     connected: !!token,
-    // The token cannot read /meta (no file metadata scope): Crate checks for
-    // changes with a slower request.  Counts nothing private.
+    // The token cannot read /meta (no file metadata scope), proved by a
+    // click (r2 §4): Settings shows hint C3.  Counts nothing private.
     metaScopeMissing: !!token && getFigmaRequestState().noMetaAt !== null,
     autoTracking: !!token && trackingProjects.length > 0,
     activeProjectCount: trackingProjects.length,
@@ -37925,6 +37940,16 @@ registerTrustedIpcHandler('figma:connect', async (event, token) => {
     const error = verification.reason === 'invalid-token' || verification.reason === 'access-denied'
       ? 'invalid_token'
       : (verification.reason === 'rate-limited' ? 'rate_limited' : 'verification_failed');
+    if (error === 'rate_limited') {
+      // Route B r2 (D, D-3): when the wait ends, if Crate knows.  A check a
+      // live wait held was not sent; its wait is the recorded one.  A sent
+      // check Figma refused names its own wait, or none.  Either way the
+      // candidate records nothing (Neon B3).
+      const retryAfterMs = Number.isSafeInteger(verification.retryAfterMs) && verification.retryAfterMs > 0
+        ? verification.retryAfterMs
+        : null;
+      return { success: false, error, retryAt: retryAfterMs === null ? null : Date.now() + retryAfterMs };
+    }
     return { success: false, error };
   }
 

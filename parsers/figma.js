@@ -169,7 +169,8 @@ function createFigmaDispatch(gate, { candidate = false, identification = false }
   // read's wait and budget, which may take its token); then the send gate
   // checks the live wait and debits the send once, unless the caller's gate
   // already took its token.  `candidate` is a token check before connect:
-  // it is debited to no identity and never held by a wait.
+  // it is debited to no identity and held only by a wait that holds every
+  // identity (main decides which; r2 D-3).
   const composed = (request) => {
     const decision = local ? local(request) : null;
     if (decision && decision.allow === false) return decision;
@@ -832,7 +833,8 @@ function figmaFileFetchFailureWarning(isCurrentPage, failureReason) {
     return `This Figma file is too large for Crate to read right now. ${tail}`;
   }
   if (FIGMA_BUSY_REASONS.has(failureReason)) {
-    return `Figma did not finish sending this file in time. Crate will try again on the next scan. ${tail}`;
+    // Route B r2 (C, approved by Bryant): Crate does not try again by itself.
+    return `Figma did not finish sending this file in time. Use Scan Now in Settings to try again. ${tail}`;
   }
   if (failureReason === 'status-400') {
     return `Figma declined to send this file. Very large files can cause this. ${tail}`;

@@ -4607,7 +4607,7 @@ test('Figma warning cards use source-backed recovery actions and keep zero-image
     ['file-access', 'Figma file access required', 'Check access or replace the Figma link, then try again.', 'Blocked'],
     ['scope', 'Figma page or layer link required', 'Use the exact Figma page or layer link, or replace the Figma link, then try again.', 'Blocked'],
     ['too-large', 'Figma file too large to read', 'Crate cannot read Figma files this large yet. Remove this Figma link before packaging, or use a smaller file.', 'Blocked'],
-    ['figma-busy', 'Figma did not respond in time', 'Crate will try again on the next scan. You can also use Scan Now in Settings.', 'Blocked'],
+    ['figma-busy', 'Figma did not respond in time', 'Use Scan Now in Settings to try again. If it keeps failing, check the Figma link.', 'Blocked'],
     ['unknown', 'Figma scan needs attention', 'Use Scan Now in Settings to try again. If it keeps failing, check the Figma link.', 'Blocked'],
     ['informational', 'No exportable Figma assets', 'This page has no exportable image assets.', 'Info'],
   ];
@@ -4627,7 +4627,7 @@ test('Figma warning cards use source-backed recovery actions and keep zero-image
 // PR-7 rounds 5b and 5c (Bryant): a version check Figma refused at connect is
 // an informational note with its own texts, never blocked or unreadable.
 test('a refused Figma version check shows its own informational texts on every Figma surface', () => {
-  const note = "Crate couldn't check this file's version. Use Scan Now to read it.";
+  const note = "Crate couldn't check this file's version. Use Scan Now in Settings to read it.";
   const forbidden = [/Blocked/, /Do not package/i, /could not read/i, /couldn't read/i, /not be captured/i, /reads it again soon/i];
   const document = createDocumentStub();
   const renderer = loadRendererHelpers(document);
@@ -4647,6 +4647,10 @@ test('a refused Figma version check shows its own informational texts on every F
   assert.equal(card.includes('Figma file changed'), false);
   assert.equal(card.includes('Use Scan Now in Settings to read the latest version now.'), false);
   for (const pattern of forbidden) assert.doesNotMatch(card, pattern, `card: ${pattern}`);
+  // #384 r2 (F2): the note an older version stored shows as today's note.
+  const legacy = cardText("Crate couldn't check this file's version. Use Scan Now to read it.", 'figma-changed');
+  assert.equal(legacy.includes('Figma version not checked'), true);
+  assert.equal(legacy.includes(note), true, 'the stored legacy note shows the approved wording');
   // An ordinary changed file keeps the shared texts.
   const changed = cardText('Figma file updated. Use Scan Now in Settings to read it.', 'figma-changed');
   assert.equal(changed.includes('Figma file changed'), true);
@@ -4666,7 +4670,7 @@ test('a refused Figma version check shows its own informational texts on every F
 });
 
 test('Figma source rows: a refused version check shows "Version not checked"; an ordinary change still shows "Changed"; a failure stays Blocked', () => {
-  const note = "Crate couldn't check this file's version. Use Scan Now to read it.";
+  const note = "Crate couldn't check this file's version. Use Scan Now in Settings to read it.";
   const { document, elements } = createInteractiveRendererDom();
   const project = {
     id: 'figma-version-not-checked-rows',
@@ -4702,18 +4706,18 @@ test('Figma source rows: a refused version check shows "Version not checked"; an
     return { label: badge.textContent, title: badge.title };
   };
   assert.deepEqual(badgeOf('Unchecked File'), { label: 'Version not checked', title: note });
-  assert.deepEqual(badgeOf('Changed File'), { label: 'Changed', title: 'This Figma file changed. Crate reads it again soon, or use Scan Now.' });
+  assert.deepEqual(badgeOf('Changed File'), { label: 'Changed', title: 'This Figma file changed. Use Scan Now in Settings to read it.' });
   assert.equal(badgeOf('Failed File').label, 'Blocked');
   assert.equal(rows.every(row => !String(row.dataset.renderKey).includes('PRIVATE_')), true);
 });
 
 // #384 Route B r2 (C2 and C4, approved by Bryant).  Written in the r2
-// writer round, not run there.  On a watching project the "Changed" tooltip
-// points to Scan Now (C2); a paused or no-status project keeps the held
-// tooltip pinned in the case above.  A file Crate has never read gets the
+// writer rounds, not run there.  On a watching project the "Changed" tooltip
+// points to Scan Now (C2); a paused one says how to read it from there
+// (C2-p, approved 2026-12-06).  A file Crate has never read gets the
 // heading "Figma file not scanned" with no action line (C4); an ordinary
 // change keeps the shared texts.
-test('#384 r2 C2: a watching project\'s "Changed" tooltip points to Scan Now; a paused one keeps its held tooltip', () => {
+test('#384 r2 C2: a watching project\'s "Changed" tooltip points to Scan Now; a paused one says to package or Start Watching', () => {
   const titleFor = (status) => {
     const { document, elements } = createInteractiveRendererDom();
     const project = {
@@ -4747,7 +4751,8 @@ test('#384 r2 C2: a watching project\'s "Changed" tooltip points to Scan Now; a 
     return badge.title;
   };
   assert.equal(titleFor('watching'), 'This Figma file changed. Use Scan Now in Settings to read it.');
-  assert.equal(titleFor('paused'), 'This Figma file changed. Crate reads it again soon, or use Scan Now.');
+  assert.equal(titleFor('paused'), 'This Figma file changed. Package the project, or click Start Watching and use Scan Now in Settings.');
+  assert.equal(titleFor(null), 'This Figma file changed. Use Scan Now in Settings to read it.', 'no status: the watching text');
 });
 
 test('#384 r2 C4: a never-read Figma file has the heading "Figma file not scanned" and no action line', () => {
@@ -4763,6 +4768,7 @@ test('#384 r2 C4: a never-read Figma file has the heading "Figma file not scanne
   for (const warning of [
     'Use Scan Now in Settings to read this Figma file.',
     "Use Scan Now in Settings to read this Figma file; this file's Figma plan allows only a few full reads a month.",
+    'To read this Figma file, package the project, or click Start Watching and use Scan Now in Settings.',
   ]) {
     const card = cardText(warning, 'figma-changed');
     assert.equal(card.includes('Figma file not scanned'), true, warning);
@@ -4779,11 +4785,164 @@ test('#384 r2 C4: a never-read Figma file has the heading "Figma file not scanne
   assert.equal(refused.includes('Figma file not scanned'), false);
 });
 
+// #384 Route B r2 held copy A, B, C, D, E and F2 (approved by Bryant,
+// 2026-12-06).  Written in the copy round, not run there.  Settings' Scan
+// Now skips a project that is not watching, so its texts say to package or
+// Start Watching; a watching project, or no project context, keeps the
+// Scan Now texts.
+const R2_PAUSED_READ = 'Package the project, or click Start Watching and use Scan Now in Settings.';
+const r2Project = status => ({ id: `figma-r2-copy-${status}`, status });
+const r2CardText = (renderer, document, warning, category, project) => {
+  const container = createElementStub();
+  container.ownerDocument = document;
+  container.append = (...children) => children.forEach(child => container.appendChild(child));
+  renderer.renderFigmaWarningCard(container, warning, null, category, project);
+  return getElementTreeText(container);
+};
+
+test('#384 r2 copy A and F2: Figma badge tooltips on a watching and a paused project', () => {
+  const renderer = loadRendererHelpers();
+  const badge = (file, status) => {
+    const result = renderer.getFigmaSourceStatusBadge(file, status === undefined ? null : r2Project(status));
+    return { label: result.label, title: result.title };
+  };
+  for (const status of [undefined, 'watching']) {
+    assert.deepEqual(badge({ figmaScanStatus: 'pending' }, status),
+      { label: 'Not scanned', title: 'Crate has no verified scan of this Figma file. Use Scan Now in Settings to read it.' });
+    assert.deepEqual(badge({ figmaScanStatus: 'waiting' }, status),
+      { label: 'Changed', title: 'This Figma file changed. Use Scan Now in Settings to read it.' }, 'C2 is kept');
+    assert.deepEqual(badge({ figmaScanStatus: 'waiting', figmaScanNote: 'version-not-checked' }, status),
+      { label: 'Version not checked', title: "Crate couldn't check this file's version. Use Scan Now in Settings to read it." });
+  }
+  for (const status of ['paused', 'packaged']) {
+    assert.deepEqual(badge({ figmaScanStatus: 'pending' }, status),
+      { label: 'Not scanned', title: `Crate has no verified scan of this Figma file. ${R2_PAUSED_READ}` });
+    assert.deepEqual(badge({ figmaScanStatus: 'waiting' }, status),
+      { label: 'Changed', title: `This Figma file changed. ${R2_PAUSED_READ}` });
+    assert.deepEqual(badge({ figmaScanStatus: 'waiting', figmaScanNote: 'version-not-checked' }, status),
+      { label: 'Version not checked', title: `Crate couldn't check this file's version. ${R2_PAUSED_READ}` });
+  }
+  // The other badges do not depend on the project.
+  assert.equal(badge({ figmaScanStatus: 'ready' }, 'paused').title, badge({ figmaScanStatus: 'ready' }, 'watching').title);
+  assert.equal(badge({ figmaScanStatus: 'blocked' }, 'paused').label, 'Blocked');
+});
+
+test('#384 r2 copy A: pausing a project rebuilds its Figma source row, so the tooltip follows the project', () => {
+  const renderer = loadRendererHelpers();
+  const item = { name: 'Figma file', virtualFigmaSource: true, figmaScanStatus: 'waiting' };
+  const signatureFor = (status) => {
+    vm.runInContext(`state.projects = [{ id: 'figma-r2-signature', status: ${JSON.stringify(status)} }]; state.selectedProjectId = 'figma-r2-signature';`, renderer);
+    return renderer.getRendererItemSignature(item);
+  };
+  assert.notEqual(signatureFor('watching'), signatureFor('paused'));
+  const local = { name: 'Local.png', ext: '.png' };
+  vm.runInContext("state.projects = [{ id: 'figma-r2-signature', status: 'watching' }];", renderer);
+  const watching = renderer.getRendererItemSignature(local);
+  vm.runInContext("state.projects = [{ id: 'figma-r2-signature', status: 'paused' }];", renderer);
+  assert.equal(renderer.getRendererItemSignature(local), watching, 'a non-Figma row is unaffected');
+});
+
+test('#384 r2 copy B: the never-read row on a paused project says to package or Start Watching; suffixes are kept', () => {
+  const document = createDocumentStub();
+  const renderer = loadRendererHelpers(document);
+  const rows = [
+    ['', '.'],
+    ['; your Figma seat allows only a few full reads', '; your Figma seat allows only a few full reads.'],
+    ["; this file's Figma plan allows only a few full reads a month", "; this file's Figma plan allows only a few full reads a month."],
+  ];
+  for (const [suffix, ending] of rows) {
+    const stored = `Use Scan Now in Settings to read this Figma file${suffix}.`;
+    assert.equal(renderer.getFigmaProjectWarningText(stored, r2Project('watching')), stored, 'watching: unchanged');
+    assert.equal(renderer.getFigmaProjectWarningText(stored, null), stored, 'no project: unchanged');
+    const paused = `To read this Figma file, package the project, or click Start Watching and use Scan Now in Settings${ending}`;
+    assert.equal(renderer.getFigmaProjectWarningText(stored, r2Project('paused')), paused);
+    // C4 is kept: the paused row has the same heading and no action line.
+    const card = r2CardText(renderer, document, stored, 'figma-changed', r2Project('paused'));
+    assert.equal(card.includes('Figma file not scanned'), true);
+    assert.equal(card.includes(paused), true, 'the paused row text is the body');
+    assert.equal(card.includes(stored), false);
+    assert.equal(card.includes('Use Scan Now in Settings to read the latest version now.'), false, 'no action line');
+  }
+});
+
+test('#384 r2 copy C: a busy or timed-out read says to use Scan Now (watching) or to package or Start Watching (paused)', () => {
+  const document = createDocumentStub();
+  const renderer = loadRendererHelpers(document);
+  const tail = 'No Figma assets from this file will be captured in this scan.';
+  const saved = `Figma did not finish sending this file in time. Use Scan Now in Settings to try again. ${tail}`;
+  const legacy = `Figma did not finish sending this file in time. Crate will try again on the next scan. ${tail}`;
+  const pausedSentence = 'To try again, package the project, or click Start Watching and use Scan Now in Settings.';
+  for (const stored of [saved, legacy]) {
+    assert.equal(renderer.getFigmaProjectWarningText(stored, r2Project('watching')), saved, 'watching: the Scan Now sentence');
+    assert.equal(renderer.getFigmaProjectWarningText(stored, null), saved);
+    assert.equal(renderer.getFigmaProjectWarningText(stored, r2Project('paused')),
+      `Figma did not finish sending this file in time. ${pausedSentence} ${tail}`);
+  }
+  // The card: the action line and the kept "If it keeps failing" line.
+  const watchingCard = r2CardText(renderer, document, legacy, 'figma-busy', r2Project('watching'));
+  assert.equal(watchingCard.includes('Use Scan Now in Settings to try again. If it keeps failing, check the Figma link.'), true);
+  assert.doesNotMatch(watchingCard, /next scan/);
+  const pausedCard = r2CardText(renderer, document, saved, 'figma-busy', r2Project('paused'));
+  assert.equal(pausedCard.includes(`${pausedSentence} If it keeps failing, check the Figma link.`), true);
+  assert.equal(pausedCard.includes('Use Scan Now in Settings to try again.'), false, 'a paused project is never told to use Scan Now alone');
+  // Package Review's Figma line follows the project too.
+  const project = status => ({ status, figmaSession: { warnings: [legacy], trackedFiles: [{ failureCategory: 'figma-busy', warning: legacy }] } });
+  assert.doesNotMatch(renderer.getPackageReviewFigmaWarningLine(project('watching')), /next scan|To try again/);
+  assert.doesNotMatch(renderer.getPackageReviewFigmaWarningLine(project('paused')), /next scan|Use Scan Now in Settings to try again/);
+  // The parser saves the Scan Now sentence; the old promise is gone.
+  const parserSource = fs.readFileSync(path.join(__dirname, '..', 'parsers', 'figma.js'), 'utf8');
+  assert.equal(parserSource.includes('Figma did not finish sending this file in time. Use Scan Now in Settings to try again.'), true);
+  assert.equal(parserSource.includes('Crate will try again on the next scan.'), false);
+});
+
+test('#384 r2 copy F2: a version Crate could not check, on a watching and a paused project', () => {
+  const document = createDocumentStub();
+  const renderer = loadRendererHelpers(document);
+  const watching = "Crate couldn't check this file's version. Use Scan Now in Settings to read it.";
+  const paused = `Crate couldn't check this file's version. ${R2_PAUSED_READ}`;
+  for (const stored of [watching, "Crate couldn't check this file's version. Use Scan Now to read it."]) {
+    assert.equal(renderer.getFigmaProjectWarningText(stored, r2Project('watching')), watching);
+    assert.equal(renderer.getFigmaProjectWarningText(stored, r2Project('paused')), paused);
+    const card = r2CardText(renderer, document, stored, 'figma-changed', r2Project('paused'));
+    assert.equal(card.includes('Figma version not checked'), true, 'the heading is kept');
+    assert.equal(card.includes(paused), true);
+    assert.equal(card.includes('Use Scan Now in Settings to read the latest version now.'), false);
+  }
+  const project = { status: 'paused', figmaSession: { warnings: [watching], trackedFiles: [{ failureCategory: 'figma-changed', warning: watching }] } };
+  assert.equal(renderer.getPackageReviewFigmaWarningLine(project), paused, 'the note alone');
+});
+
+test('#384 r2 copy D: Connect refused while Figma asks Crate to wait', () => {
+  const renderer = loadRendererHelpers();
+  const now = Date.now();
+  const known = renderer.getFigmaConnectWaitMessage(now + 10 * 60_000, now);
+  assert.match(known, /^Figma is temporarily limiting connection checks\. Try again after [^.]+\.$/);
+  assert.equal(known.split('Try again after').length - 1, 1, 'the time appears once');
+  for (const unknown of [null, undefined, 'soon', now + 40 * 24 * 60 * 60_000]) {
+    assert.equal(renderer.getFigmaConnectWaitMessage(unknown, now),
+      'Figma is temporarily limiting connection checks. Wait for the cooldown, then try again.');
+  }
+  assert.equal(renderer.getFigmaConnectWaitMessage(now - 1, now), 'Figma was limiting connection checks. Try connecting again now.');
+  const appSource = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'app.js'), 'utf8');
+  assert.equal(appSource.includes('showToast(getFigmaConnectWaitMessage(result.retryAt));'), true);
+  assert.equal(appSource.includes('Try again shortly'), false);
+});
+
+test('#384 r2 copy E: the Settings-only hint for a token without file_metadata:read', () => {
+  const html = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'index.html'), 'utf8');
+  const hint = "Crate can't check for changes in the background with this Figma token. Use Scan Now, or reconnect with a token that has the file metadata (read) scope.";
+  assert.equal(html.split(hint).length - 1, 1, 'one hint, in Settings');
+  assert.match(html, new RegExp(`id="figma-scope-hint"[^>]*>${hint.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}</div>`));
+  assert.equal(html.includes('less often'), false);
+  const appSource = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'app.js'), 'utf8');
+  assert.equal(appSource.includes('file metadata (read)'), false, 'no per-row hint');
+});
+
 // PR-7 fix round 6 (Neon r6 L2, N6-02): a source row built from imported
 // Figma assets shows the same badge as one built from the tracked-file
 // projection alone.
 test('Figma source rows built from imported assets also show "Version not checked" for a refused version check', () => {
-  const note = "Crate couldn't check this file's version. Use Scan Now to read it.";
+  const note = "Crate couldn't check this file's version. Use Scan Now in Settings to read it.";
   const { document, elements } = createInteractiveRendererDom();
   const project = {
     id: 'figma-version-not-checked-materialized',
