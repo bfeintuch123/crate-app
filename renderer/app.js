@@ -210,13 +210,26 @@ const FIGMA_VERSION_NOT_CHECKED_BADGE = Object.freeze({
   className: 'protected figma-scan-waiting',
   title: FIGMA_VERSION_CHECK_REFUSED_NOTE,
 });
-function getFigmaSourceStatusBadge(file) {
+// Route B r2 (C2, approved by Bryant): Crate no longer reads a changed file
+// by itself, so on a watching project the "Changed" tooltip points to Scan
+// Now.  A paused project keeps its existing tooltip (its wording is held).
+const FIGMA_CHANGED_WATCHING_TITLE = 'This Figma file changed. Use Scan Now in Settings to read it.';
+function getFigmaSourceStatusBadge(file, project = null) {
   if (!file || !FIGMA_SCAN_STATUS_BADGES[file.figmaScanStatus]) return null;
   if (file.figmaScanStatus === 'waiting' && file.figmaScanNote === 'version-not-checked') return FIGMA_VERSION_NOT_CHECKED_BADGE;
+  if (file.figmaScanStatus === 'waiting' && project && project.status === 'watching') {
+    return { ...FIGMA_SCAN_STATUS_BADGES.waiting, title: FIGMA_CHANGED_WATCHING_TITLE };
+  }
   return FIGMA_SCAN_STATUS_BADGES[file.figmaScanStatus];
 }
 function isFigmaVersionNotCheckedNote(warning) {
   return typeof warning === 'string' && warning.trim() === FIGMA_VERSION_CHECK_REFUSED_NOTE;
+}
+// Route B r2 (C4, approved by Bryant): the row text of a Figma file Crate
+// has never read (with or without the capped-seat or capped-plan suffix).
+const FIGMA_NEVER_READ_NOTE_PREFIX = 'Use Scan Now in Settings to read this Figma file';
+function isFigmaNeverReadNote(warning) {
+  return typeof warning === 'string' && warning.trim().startsWith(FIGMA_NEVER_READ_NOTE_PREFIX);
 }
 // Row text for a figma:scan-progress payload (plan PR-5.5).  The payload has
 // counts and times only; a wait that has passed shows nothing.
@@ -1784,8 +1797,13 @@ function renderFigmaWarningCard(container, warning, retryAt = null, failureCateg
   // Round 5c: a refused version check has its own heading; the note already
   // says to use Scan Now, so no second Scan Now line.
   const versionNotChecked = category === 'figma-changed' && isFigmaVersionNotCheckedNote(message);
-  const title = versionNotChecked ? 'Figma version not checked' : getFigmaFailureTitle(category);
-  const action = versionNotChecked ? '' : getFigmaFailureAction(category, retryAt);
+  // Route B r2 (C4, approved): a file Crate has never read has its own
+  // heading; the row text is the body and there is no action line.
+  const neverRead = category === 'figma-changed' && !versionNotChecked && isFigmaNeverReadNote(message);
+  const title = versionNotChecked
+    ? 'Figma version not checked'
+    : (neverRead ? 'Figma file not scanned' : getFigmaFailureTitle(category));
+  const action = versionNotChecked || neverRead ? '' : getFigmaFailureAction(category, retryAt);
 
   container.classList.remove('hidden');
 
@@ -3776,7 +3794,7 @@ function createAssetFileRow(
     appendAssetFileRemovalAction(row, project, file, { recovery: true });
   } else if (protectedSource && file.virtualFigmaSource === true && FIGMA_SCAN_STATUS_BADGES[file.figmaScanStatus]) {
     // A Figma source is "Ready" only when the last scan read it completely.
-    const badge = getFigmaSourceStatusBadge(file);
+    const badge = getFigmaSourceStatusBadge(file, project);
     appendFileStatusBadge(row, badge.label, badge.className, badge.title);
   } else if (protectedSource) {
     appendFileStatusBadge(row, file.selectionUnavailable ? 'Unavailable' : 'Ready', 'protected', file.selectionUnavailable ? 'Refresh the project to check this working file’s selection.' : 'Working files are always included');
