@@ -56,6 +56,11 @@ const FIGMA_API_BASE = 'https://api.figma.com/v1';
 const FIGMA_PLAN_TIERS = new Set(['enterprise', 'org', 'pro', 'starter', 'student']);
 let configuredFigmaRequestObserver = null;
 let configuredFigmaStreamRetryPolicy = null;
+// Route B r2 (C2): main's one send gate.  Every authenticated Figma API send
+// passes it once, at dispatch: a live wait Figma asked for refuses the send
+// locally (no wire request, no debit, no new deadline), and an admitted send
+// is debited once, then, to the sender it captures.  See createFigmaDispatch.
+let configuredFigmaSendGate = null;
 
 function figmaStreamRetryAllowed(endpoint) {
   const policy = configuredFigmaStreamRetryPolicy;
@@ -124,6 +129,9 @@ function notifyFigmaRequestObserver(info, response, observation = null) {
       rateLimitType: normalizeFigmaRateLimitType(header('x-figma-rate-limit-type')),
       // PR-7 round 9: the send was already charged when it was admitted.
       ...(observation && observation.precharged === true ? { precharged: true } : {}),
+      // Route B r2 (C2): who sent it, captured at dispatch; a 429 settles
+      // for that sender, whoever is current when the response arrives.
+      ...(observation && typeof observation.sender === 'string' ? { sender: observation.sender } : {}),
     });
   } catch (_) {
     // An observer failure never affects the request.
@@ -153,8 +161,29 @@ function observedFigmaFetch(rawUrl, options, observation = null) {
 // the send.  Only a request's first send is decided (a redirect hop belongs
 // to the same request).  A refused send is never made, never reported to the
 // observer and costs nothing; the request fails with a local denial.
-function createFigmaDispatch(gate) {
-  return typeof gate === 'function' ? { gate, decided: false, denial: null } : null;
+function createFigmaDispatch(gate, { candidate = false, identification = false } = {}) {
+  const local = typeof gate === 'function' ? gate : null;
+  const send = typeof configuredFigmaSendGate === 'function' ? configuredFigmaSendGate : null;
+  if (!local && !send) return null;
+  // Route B r2 (C2): the caller's own gate decides first (a background
+  // read's wait and budget, which may take its token); then the send gate
+  // checks the live wait and debits the send once, unless the caller's gate
+  // already took its token.  `candidate` is a token check before connect:
+  // it is debited to no identity and never held by a wait.
+  const composed = (request) => {
+    const decision = local ? local(request) : null;
+    if (decision && decision.allow === false) return decision;
+    if (!send) return decision;
+    const precharged = !!(decision && decision.charged === true);
+    const sendDecision = send({ ...request, precharged, candidate: candidate === true, identification: identification === true });
+    if (sendDecision && sendDecision.allow === false) return sendDecision;
+    return {
+      allow: true,
+      charged: precharged || !!(sendDecision && sendDecision.charged === true),
+      ...(sendDecision && typeof sendDecision.sender === 'string' ? { sender: sendDecision.sender } : {}),
+    };
+  };
+  return { gate: composed, decided: false, denial: null };
 }
 
 function figmaDispatchFetch(fetchImpl, dispatch) {
@@ -188,7 +217,9 @@ function figmaDispatchFetch(fetchImpl, dispatch) {
         };
         throw new Error('Crate did not send this Figma request.');
       }
-      if (decision && decision.charged === true) observation = { precharged: true };
+      if (decision && decision.charged === true) {
+        observation = { precharged: true, ...(typeof decision.sender === 'string' ? { sender: decision.sender } : {}) };
+      }
     }
     return fetchImpl(rawUrl, init, observation);
   };
@@ -1065,6 +1096,14 @@ class FigmaParser extends BaseParser {
     configuredFigmaStreamRetryPolicy = policy;
   }
 
+  // Route B r2 (C2): main's send gate (see createFigmaDispatch).
+  static configureSendGate(gate) {
+    if (gate !== null && typeof gate !== 'function') {
+      throw new TypeError('Figma send gate must be a function.');
+    }
+    configuredFigmaSendGate = gate;
+  }
+
   static configureRequestObserver(observer) {
     if (observer !== null && typeof observer !== 'function') {
       throw new TypeError('Figma request observer must be a function.');
@@ -1304,13 +1343,19 @@ class FigmaParser extends BaseParser {
   async _fetchAPI(endpoint, token, apiBudget = null, options = {}) {
     assertFigmaScanNotRateLimited(apiBudget, endpoint);
     const url = `${FIGMA_API_BASE}${endpoint}`;
-    // PR-7 round 9: a background request's own dispatch decision.
-    const dispatch = options && options.observe !== false ? createFigmaDispatch(options.dispatchGate) : null;
+    // PR-7 round 9: a background request's own dispatch decision.  Route B
+    // r2 (C2, D-15): a candidate token's check passes the send gate too, so
+    // a dispatched check counts as one request (to no identity).
+    const candidateCheck = !!(options && options.observe === false);
+    const dispatch = createFigmaDispatch(candidateCheck ? null : options && options.dispatchGate, {
+      candidate: candidateCheck,
+      identification: candidateCheck && options.identification === true,
+    });
     try {
       const { response, buffer, errorBody } = await fetchBufferWithLimits({
         // Only a candidate token's check (`observe: false`) is not reported:
         // its limits are not yet those of the connected identity (Neon B3).
-        fetchImpl: options && options.observe === false ? fetch : figmaDispatchFetch(observedFigmaFetch, dispatch),
+        fetchImpl: candidateCheck ? figmaDispatchFetch(fetch, dispatch) : figmaDispatchFetch(observedFigmaFetch, dispatch),
         url,
         headers: { 'X-Figma-Token': token },
         signal: options && options.signal,
@@ -1940,7 +1985,10 @@ class FigmaParser extends BaseParser {
     try {
       // Not reported to the request observer: a candidate that fails, or
       // belongs to another Figma account, changes nothing (Neon B3).
-      const me = await this._fetchAPI('/me', candidate, null, { observe: false });
+      const me = await this._fetchAPI('/me', candidate, null, {
+        observe: false,
+        identification: !!(options && options.identification === true),
+      });
       // Whose rate limits these are (PR-7 P4): the caller's keyer turns the
       // Figma user id into a keyed digest (an HMAC with a per-install secret,
       // fix round 3).  Only that digest leaves the parser, never the id.
@@ -1960,7 +2008,16 @@ class FigmaParser extends BaseParser {
         ? figmaApiFailureReasonFromStatus(error._crateFigmaApiStatus)
         : classifyFigmaParserFailure(error);
       // A 429 carries how long Figma asked Crate to wait (PR-7 fix round 4).
-      if (reason === 'rate-limited') return { valid: false, reason, retryAfterMs: getFigmaParserRetryAfterMs(error) || null };
+      // Route B r2: a check a live wait kept from being sent says so (it is
+      // not a new 429 and records nothing).
+      if (reason === 'rate-limited') {
+        return {
+          valid: false,
+          reason,
+          retryAfterMs: getFigmaParserRetryAfterMs(error) || null,
+          ...(getFigmaDispatchDenial(error) === 'wait' ? { notSent: true } : {}),
+        };
+      }
       return { valid: false, reason };
     }
   }
@@ -2018,6 +2075,10 @@ class FigmaParser extends BaseParser {
         let changeToken = null;
         let metaUnavailable = false;
         let metaRefused = false;
+        // Route B r2 (§4 rule 2, Neon 3): a 404 on /meta still falls back for
+        // this check, but only a 403 followed by a readable depth=1 shows the
+        // token lacks the /meta scope.
+        let metaScopeMissing = false;
         if (!(options && options.noMeta === true)) {
           try {
             const meta = await this._fetchAPI(`/files/${fileKey}/meta`, token, apiBudget, requestOptions);
@@ -2032,7 +2093,10 @@ class FigmaParser extends BaseParser {
             if (metaReason !== 'access-denied' && metaReason !== 'file-not-found') throw metaError;
             metaUnavailable = true;
             metaRefused = metaReason === 'access-denied';
+            metaScopeMissing = metaRefused;
           }
+        } else {
+          metaScopeMissing = true;
         }
         // PR-7 fix rounds 4 and 5: a caller that may not spend tier 1 (a
         // connect check of a file that is not open) gets no depth=1
@@ -2073,7 +2137,7 @@ class FigmaParser extends BaseParser {
           }
           throw depthError;
         }
-        return { valid: true, scope: entireFileLinkScope(), changeToken, metaUnavailable };
+        return { valid: true, scope: entireFileLinkScope(), changeToken, metaUnavailable: metaScopeMissing };
       }
 
       const requestedPageId = FigmaParser.normalizeNodeId(scopeEntry && scopeEntry.requestedPageId);
@@ -2416,9 +2480,10 @@ class FigmaParser extends BaseParser {
         if (diagnostic && typeof diagnostic === 'object') diagnostic.metadataRefused = true;
         return recordFailure(metaErr);
       }
-      // 403/404 on /meta: try the Tier 1 depth=1 source once.
+      // 403/404 on /meta: try the Tier 1 depth=1 source once.  Route B r2
+      // (§4 rule 2, Neon 3): only a 403 marks the token as lacking /meta.
       try {
-        return await depthOneMetadata(true);
+        return await depthOneMetadata(metaReason === 'access-denied');
       } catch (e) {
         // PR-7 round 9: refused when it was to be sent: exactly as a file
         // that gets no fallback (nothing was sent).
@@ -3567,7 +3632,11 @@ class FigmaParser extends BaseParser {
       return result;
     }
 
-    const teamIds = options.teamIds || [];
+    // Route B r2 (C1): a background pass is a version check only: one /meta
+    // per tracked file, no depth=1 fallback, no team listing (D-11) and no
+    // /me after a refused /meta.  Main also decides no read for it.
+    const backgroundVersionOnly = options.backgroundVersionOnly === true;
+    const teamIds = backgroundVersionOnly ? [] : (options.teamIds || []);
     const fileKeys = options.fileKeys || [];
     const scopeEntries = Array.isArray(options.scopeEntries) ? options.scopeEntries : [];
     const scopeEntriesByKey = new Map(
@@ -3591,7 +3660,7 @@ class FigmaParser extends BaseParser {
       token,
       signal: options.signal || null,
       noMeta: options.noMeta === true,
-      noDepthFallback: options.noDepthFallback === true,
+      noDepthFallback: options.noDepthFallback === true || backgroundVersionOnly,
       noDepthFallbackKeys: Array.isArray(options.noDepthFallbackKeys) ? options.noDepthFallbackKeys : [],
       // PR-7 round 9: version discovery only; document reads are decided by
       // main's read decision (decideFileRead) as before.
@@ -3616,7 +3685,10 @@ class FigmaParser extends BaseParser {
     // When every tracked file refused both version requests (403/404), ask
     // /me once whether the token itself was rejected, as scans did before.
     const trackedMetadataFailures = metadataDiagnostics.filter(diagnostic => diagnostic && diagnostic.metadataStatus === 'failed');
+    // Route B r2 (§4 rule 1): never for a background pass, whose refused
+    // /meta is only that file's note; a user pass still asks.
     if (
+      !backgroundVersionOnly &&
       fileKeys.length > 0 &&
       trackedMetadataFailures.length === metadataDiagnostics.length &&
       trackedMetadataFailures.length > 0 &&
