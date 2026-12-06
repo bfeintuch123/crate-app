@@ -664,6 +664,10 @@ Module.prototype._compile = function compileWithCleanupQueueAccessor(content, fi
     content += '\n;globalThis.__crateTestProjectCacheCleanupQueue = () => projectCacheCleanupQueue;\n';
     // PR #385: whether a project's first Figma import is running (read-only).
     content += '\n;globalThis.__crateTestFigmaFirstImportRunning = (id) => figmaFirstImportRuns.has(id);\n';
+    // #384 fix c3 (Neon/Fable Group B): the shared scheduler's existing
+    // resetBudget(), so a test that fires the 60 s tick with no time elapsed
+    // starts that tick with the budget it was written under.
+    content += '\n;globalThis.__crateTestResetFigmaBudget = () => figmaRequestScheduler.resetBudget();\n';
     // PR-4 structural round (Astra r4 probe): a test may hold Package Review
     // preparation at its locator refresh.  Unset, the original is called
     // directly, with no extra turn.
@@ -5407,6 +5411,15 @@ async function fireFigmaPollTimerAndSettle(apiRequests) {
   await new Promise(resolve => originalSetTimeout(resolve, 40));
 }
 
+// #384 fix c3 (Neon/Fable Group B): route B r2 charges the shared request
+// budget, and a simulated tick here fires with no time elapsed, so nothing
+// refills it.  The tests below that fire ticks this way clear it explicitly
+// before each tick (the existing product method), instead of moving a clock
+// they were never written for.  Nothing else about the tick changes.
+function resetFigmaRequestBudgetBeforeTick() {
+  globalThis.__crateTestResetFigmaBudget();
+}
+
 test('an unchanged, completely read Figma file is polled with /meta only: no Tier 1, no /me', async () => {
   // An open file: even so, a timer only checks the version (route B r2).
   openFigmaTier1ForTests();
@@ -5821,6 +5834,7 @@ test('a failed image download keeps the file from being skipped as unchanged', a
   assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
   rendererMessages.length = 0;
   apiRequests.length = 0;
+  resetFigmaRequestBudgetBeforeTick();
   await fireFigmaPollTimerAndSettle(apiRequests);
   const complete = rendererMessages.filter(message => message.channel === 'figma:scan-complete').pop();
   assert.ok(complete, 'the timer poll completed');
@@ -5881,6 +5895,27 @@ test('a low-seat initial scan does not run the depth=1 check once no /meta is kn
     await new Promise(resolve => originalSetTimeout(resolve, 200));
     assert.equal(apiRequests.includes('/v1/files/FIG22?depth=1'), false);
     assert.equal(apiRequests.includes('/v1/files/FIG22'), false);
+    void project;
+  } finally {
+    fakeStoreInstance.delete('figmaRequestState');
+  }
+});
+
+// #384 fix c3 (P1, second arm): with no /meta known, a low-seat creation
+// asks /meta; when Figma refuses it (403) the creation sends no Tier 1
+// depth=1 fallback, as at base (base main.js:17644), and reads nothing.
+test('#384 fix c3 (P1): a low-seat creation whose /meta is refused (403) sends no depth=1 fallback', async () => {
+  const apiRequests = [];
+  useRealFigmaAutoTrackScan = true;
+  fakeStoreInstance.set('figmaRequestState', { rateLimitType: null, noMetaAt: null, noMetaCheckedAt: null });
+  setFigmaTestRateLimitPolicy({ seat: 'low' });
+  fetchHandler = metaAndDocument(apiRequests, { '/v1/files/FIG22/meta': () => figmaApiResponse(403, {}) });
+  try {
+    const project = await createConnectedFigmaProject('Figma Low Seat Creation Meta Refused');
+    await new Promise(resolve => originalSetTimeout(resolve, 200));
+    assert.equal(apiRequests.includes('/v1/files/FIG22/meta'), true, `the creation asked /meta: ${JSON.stringify(apiRequests)}`);
+    assert.equal(apiRequests.includes('/v1/files/FIG22?depth=1'), false, `no depth=1 fallback: ${JSON.stringify(apiRequests)}`);
+    assert.equal(apiRequests.includes('/v1/files/FIG22'), false, 'no document read');
     void project;
   } finally {
     fakeStoreInstance.delete('figmaRequestState');
@@ -6667,11 +6702,13 @@ for (const withPackageScan of [false, true]) {
     if (withPackageScan) assert.equal((await callIpc('projects:pre-package-scan', project.id)).error, undefined);
 
     const before = rendererMessages.length;
+    resetFigmaRequestBudgetBeforeTick();
     await fireFigmaPollTimerAndSettle(apiRequests);
     await new Promise(resolve => originalSetTimeout(resolve, 150));
     const unchangedLanded = rendererMessages.slice(before).some(message => message.channel === 'figma:scan-complete');
 
     state.version = '8';
+    resetFigmaRequestBudgetBeforeTick();
     await fireFigmaPollTimerAndSettle(apiRequests);
     await new Promise(resolve => originalSetTimeout(resolve, 150));
     const fresh = await projectById(project.id);
@@ -6697,6 +6734,7 @@ for (const withPackageScan of [false, true]) {
       fakeStoreInstance.set('figmaRequestState', { rateLimitType: 'low', noMetaAt: null, noMetaCheckedAt: null });
       state.version = '8';
       state.images = ['img-a', 'img-b'];
+      resetFigmaRequestBudgetBeforeTick();
       await fireFigmaPollTimerAndSettle(apiRequests);
       await new Promise(resolve => originalSetTimeout(resolve, 150));
       const tracked = (await projectById(project.id)).figmaSession.trackedFiles[0];
@@ -6719,6 +6757,7 @@ for (const withPackageScan of [false, true]) {
     if (withPackageScan) assert.equal((await callIpc('projects:pre-package-scan', project.id)).error, undefined);
     fetchHandler = recordingFetch(apiRequests, async () => figmaApiResponse(401, {}));
     rendererMessages.length = 0;
+    resetFigmaRequestBudgetBeforeTick();
     poller.fn(...poller.args);
     await new Promise(resolve => originalSetTimeout(resolve, 400));
     assert.deepEqual({
@@ -6739,6 +6778,7 @@ for (const withPackageScan of [false, true]) {
     if (withPackageScan) assert.equal((await callIpc('projects:pre-package-scan', project.id)).error, undefined);
     fetchHandler = recordingFetch(apiRequests, async () => figmaApiResponse(429, {}, { 'Retry-After': '120' }));
     rendererMessages.length = 0;
+    resetFigmaRequestBudgetBeforeTick();
     poller.fn(...poller.args);
     await new Promise(resolve => originalSetTimeout(resolve, 400));
     const complete = rendererMessages.filter(message => message.channel === 'figma:scan-complete').pop();
@@ -7589,6 +7629,7 @@ test('D-5: the same identity reconnecting, or signing in again, sends no tier 1 
     if (step !== 'sign-out and sign-in') {
       // D-5: nothing stored survives the connect, so the restarted
       // (background) poll asks for Scan Now instead of reusing a result.
+      resetFigmaRequestBudgetBeforeTick();
       await fireFigmaPollTimerAndSettle(apiRequests);
       assert.deepEqual(tier1(), [], `${step}: the restarted poll sends no tier 1 request either`);
       const trackedNow = () => fakeStoreInstance.data.projects.find(item => item.id === project.id).figmaSession.trackedFiles[0];

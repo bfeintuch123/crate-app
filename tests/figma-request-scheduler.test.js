@@ -66,6 +66,9 @@ replaceExactlyOnce('  captureProjectOperation,\n  runScanOnOpen',
   '  figmaRescanAfterLinkChangeForTest() { return figmaRescanAfterLinkChange; },\n' +
   '  figmaPrePackageRecordTimingsForTest() { return figmaPrePackageRecordTimings.slice(); },\n' +
   '  figmaScanStateRowsForTest(projectId) { const rows = getFigmaScanStateStore().listFigmaScanState(projectId); return Array.isArray(rows) ? rows.map(row => ({ ...row })) : []; },\n' +
+  // #384 fix c3 (Neon/Fable T-LS): a Figma read in progress for a project,
+  // set directly (the flag a running poll holds, main.js figmaInProgress).
+  '  setFigmaInProgressForTest(projectId, active) { if (active) figmaInProgress.add(projectId); else figmaInProgress.delete(projectId); },\n' +
   '  captureProjectOperation,\n  runScanOnOpen');
 const compiled = new Module(harnessPath, module);
 compiled.filename = harnessPath;
@@ -85,9 +88,11 @@ function schedulerCases() {
   const R2_RETIRED = (rule) => `#384 Route B r2 retires this case: ${rule}`;
 
   // A fake clock and timer queue.  `random` yields the given draws in turn.
+  // #384 fix c3 (Neon/Fable): `identity` is opt-in (default none, the shared
+  // unkeyed bucket of route B r2 C3); a test of a seat's own rates names one.
   function createHarness({
     draws = [0.5], seat = null, retryAt = () => 0, cost = () => ({ tier: 3, count: 1, plan: null }),
-    poll, userReadPending = () => false,
+    poll, userReadPending = () => false, identity = null,
   } = {}) {
     let clock = 1_000_000;
     let drawIndex = 0;
@@ -109,6 +114,7 @@ function schedulerCases() {
         return poll ? poll(projectId, scheduler, clock) : { addedCount: 0 };
       },
       getSeat: () => state.seat,
+      getIdentity: () => identity,
       getRetryAt: retryAt,
       getVersionCost: cost,
       isUserReadPending: userReadPending,
@@ -205,6 +211,7 @@ function schedulerCases() {
       let wanted = 0;
       const h = createHarness({
         seat,
+        identity: 'test-identity',
         cost: () => ({ tier: 3, count: 1, plan }),
         draws: Array.from({ length: 97 }, (_, index) => (index * 13 % 97) / 97),
         poll: (projectId, scheduler) => {
@@ -270,7 +277,7 @@ function schedulerCases() {
   });
 
   schedulerTest('PR-7: an idle bucket refills only to one minute\'s worth (no burst after a quiet hour)', async () => {
-    const h = createHarness({ seat: 'high' });
+    const h = createHarness({ seat: 'high', identity: 'test-identity' });
     const perMinute = getFigmaRatesPerMinute('high', 'pro')[1];
     h.scheduler.charge(1, perMinute, 'pro');
     assert.equal(h.scheduler.available(1, 'pro'), 0);
@@ -376,7 +383,7 @@ function schedulerCases() {
 
   schedulerTest('P3: timer work yields to a user-initiated read and leaves a reserve; clear() keeps the budget (P4)', async () => {
     let pending = true;
-    const h = createHarness({ userReadPending: () => pending });
+    const h = createHarness({ userReadPending: () => pending, identity: 'test-identity' });
     h.scheduler.register('p1', 1);
     await h.advance(MINUTE + 10_000);
     assert.equal(h.polls.length, 0, 'a user read is in flight');
@@ -2007,7 +2014,10 @@ function schedulerCases() {
       respond(endpoint, { key }) {
         if (endpoint === '/v1/me') return apiResponse(200, { id: astraUserId });
         if (!restored && endpoint === `/v1/files/${key}/meta`) return apiResponse(404, {});
-        if (endpoint === `/v1/files/${sibling}/meta`) return apiResponse(429, {}, { 'Retry-After': '30' });
+        // #384 fix c3 (Neon/Fable): the sibling's 429 only on the reconnect
+        // under test; a wait from the first connect would hold that
+        // reconnect's checks (the refusal-then-wait case is its own test).
+        if (restored && endpoint === `/v1/files/${sibling}/meta`) return apiResponse(429, {}, { 'Retry-After': '30' });
         return null;
       },
     }, async ({ key, projectId, requests }) => {
@@ -2176,7 +2186,9 @@ function schedulerCases() {
       respond(endpoint, { key }) {
         if (endpoint === '/v1/me') return apiResponse(200, { id: astraUserId });
         if (!restored && endpoint === `/v1/files/${key}/meta`) return apiResponse(404, {});
-        if (endpoint === `/v1/files/${sibling}/meta`) {
+        // #384 fix c3 (Neon/Fable): as in Astra r8 A2, the sibling's 429
+        // only on the reconnect under test.
+        if (restored && endpoint === `/v1/files/${sibling}/meta`) {
           return apiResponse(429, {}, { 'Retry-After': '120' });
         }
         return null;
@@ -2197,6 +2209,36 @@ function schedulerCases() {
         assert.deepEqual(fileRequestsFor(requests, sibling), [`/v1/files/${sibling}/meta`]);
         assert.ok(metadataTestHooks.getFigmaRateLimitRetryAt(projectId) > Date.now(), 'the wait is still in force');
         assert.equal(storedRowOf(projectId).versionCheckRefused, undefined, 'this file answered 200 before the wait');
+      } finally {
+        await callIpcRaw('figma:disconnect');
+      }
+    });
+  });
+
+  // #384 fix c3 (P3): [404, 429] in one Connect.  The first file's /meta is
+  // refused, then the sibling's check meets a 429: the refusal found before
+  // the wait is kept (its "Version not checked" note), and the wait shows on
+  // top.  No new cooldown is stored by Connect itself (R1).
+  schedulerTest('#384 fix c3 (P3): a Connect refusal found before a sibling 429 keeps its note, and the wait shows', { timeout: 60000 }, async () => {
+    const sibling = 'C3P3SIBLING';
+    await withRealParserProject('c3 P3 refusal then wait', {
+      respond(endpoint, { key }) {
+        if (endpoint === '/v1/me') return apiResponse(200, { id: astraUserId });
+        if (endpoint === `/v1/files/${key}/meta`) return apiResponse(404, {});
+        if (endpoint === `/v1/files/${sibling}/meta`) return apiResponse(429, {}, { 'Retry-After': '30' });
+        return null;
+      },
+    }, async ({ key, projectId, requests }) => {
+      await pauseWithLinksR8(projectId, [key, sibling], 'entire-file');
+      requests.length = 0;
+      try {
+        await connectAstra();
+        assert.deepEqual(fileRequestsFor(requests, key), [`/v1/files/${key}/meta`], 'the first file: /meta only, refused');
+        assert.deepEqual(fileRequestsFor(requests, sibling), [`/v1/files/${sibling}/meta`], 'the sibling: /meta only, told to wait');
+        const row = storedRowOf(projectId);
+        assert.equal(row && row.versionCheckRefused, true, `the refusal found before the wait is kept: ${JSON.stringify(row)}`);
+        assert.ok(metadataTestHooks.getFigmaRateLimitRetryAt(projectId) > Date.now(), 'the wait is in force');
+        assert.equal((await workspaceEntryOf(projectId)).figmaScanStatus, 'blocked');
       } finally {
         await callIpcRaw('figma:disconnect');
       }
@@ -4453,21 +4495,28 @@ function schedulerCases() {
 
       // One arm: its own folder in a watched root, the placed PNG written
       // first (it already exists when the Illustrator file is scanned), then
-      // the PSD and the Illustrator file through this project's watcher only.
+      // the Illustrator file and the PSD through this project's watcher only.
       const exercise = async (record, projectId, label) => {
         fs.mkdirSync(path.join(TEST_HOME, 'Desktop'), { recursive: true });
         const dir = fs.mkdtempSync(path.join(TEST_HOME, 'Desktop', `mf4-${label.replace(/\W+/g, '-')}-`));
         fixtureDirs.push(dir);
+        // #384 fix c3 (Neon/Fable): a placed asset is found only under a
+        // real home path (the linked-asset matcher reads /Users/...), as the
+        // shared Existing Assets tests place theirs; removed in finally.
+        const placedDir = fs.mkdtempSync(path.join(originalHomedir(), 'crate-mf4-placed-asset-test-'));
+        fixtureDirs.push(placedDir);
         const files = {
-          png: path.join(dir, 'Placed Photo.png'),
+          png: path.join(placedDir, 'Placed Photo.png'),
           psd: path.join(dir, 'Poster.psd'),
           ai: path.join(dir, 'Logo.ai'),
         };
         fs.writeFileSync(files.png, `synthetic placed bytes ${label}`);
         fs.writeFileSync(files.psd, `synthetic PSD bytes ${label}`);
         writeSyntheticAiFile(files.ai, `synthetic illustrator link ${files.png}`);
-        await record.handlers.add(files.psd);
+        // #384 fix c3 (Neon/Fable): the Illustrator file first, so its scan
+        // finds the placed PNG before the PSD's admission.
         await record.handlers.add(files.ai);
+        await record.handlers.add(files.psd);
         await r2Settle(20);
         const settled = await waitFor(async () => {
           const project = await getProject(projectId);
@@ -4879,31 +4928,31 @@ function schedulerCases() {
     });
   });
 
-  schedulerTest('#384 r2 T-LS (rule 5, rule 7, M-LS-a, M-LS-b, M-LS-d): a save during a timer read parks; a pause retires the parked intent; the timer never takes it', { timeout: 60000 }, async () => {
-    let releaseMeta = null;
-    let held = false;
-    await withRealParserProject('r2 T-LS park', {
-      respond: async (endpoint, { key }) => {
-        if (endpoint === r2Meta(key) && !held) {
-          held = true;
-          await new Promise(resolve => { releaseMeta = resolve; });
-        }
-        return answerFor('R2LSPARKKEY')(endpoint);
-      },
-    }, async ({ projectId, activationToken, requests }) => {
-      const timer = metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'timer');
-      assert.ok(await waitFor(() => held && typeof releaseMeta === 'function'), 'setup: the timer is reading');
-      const saved = await callIpcRaw('projects:set-figma-link', projectId,
-        { url: 'https://www.figma.com/file/R2LSPARKKEY/Design', scopeMode: 'entire-file' });
-      assert.equal(saved && saved.success, true, JSON.stringify(saved));
-      assert.ok(await waitFor(() => r2Parked().has(projectId)), 'the save\'s pass parked behind the timer read');
-      assert.equal(r2Intents().has(projectId), true, 'the parked intent stays registered');
-      await callIpcRaw('projects:pause', projectId);
-      assert.equal(r2Parked().has(projectId), false, 'the pause dropped the parked pass');
-      assert.equal(r2Intents().has(projectId), false, 'and retired its intent');
-      requests.length = 0;
-      releaseMeta();
-      await timer;
+  // #384 fix c3 (Neon/Fable T-LS): the read in progress is set directly
+  // (setFigmaInProgressForTest), so the save meets it deterministically; a
+  // timer pass during that read is the timer that must not take the intent.
+  // Follow-up, not in this cycle: the real window where a timer's read waits
+  // for its head commit in the watcher slot (main.js headCommit).
+  schedulerTest('#384 r2 T-LS (rule 5, rule 7, M-LS-a, M-LS-b, M-LS-d): a save during a read in progress parks; a timer then never takes it; a pause retires the parked intent', { timeout: 60000 }, async () => {
+    await withRealParserProject('r2 T-LS park', { respond: answerFor('R2LSPARKKEY') }, async ({ projectId, activationToken, requests }) => {
+      metadataTestHooks.setFigmaInProgressForTest(projectId, true);
+      try {
+        requests.length = 0;
+        const saved = await callIpcRaw('projects:set-figma-link', projectId,
+          { url: 'https://www.figma.com/file/R2LSPARKKEY/Design', scopeMode: 'entire-file' });
+        assert.equal(saved && saved.success, true, JSON.stringify(saved));
+        assert.ok(await waitFor(() => r2Parked().has(projectId)), 'the save\'s pass parked behind the read in progress');
+        assert.equal(r2Intents().has(projectId), true, 'the parked intent stays registered');
+        const timer = await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'timer');
+        assert.equal(timer && timer.reason, 'in-progress', `the timer yields to the read in progress: ${JSON.stringify(timer)}`);
+        assert.equal(r2Parked().has(projectId), true, 'the timer did not take the parked pass');
+        assert.equal(r2Intents().has(projectId), true, 'nor its intent');
+        await callIpcRaw('projects:pause', projectId);
+        assert.equal(r2Parked().has(projectId), false, 'the pause dropped the parked pass');
+        assert.equal(r2Intents().has(projectId), false, 'and retired its intent');
+      } finally {
+        metadataTestHooks.setFigmaInProgressForTest(projectId, false);
+      }
       await r2Settle(50);
       assert.deepEqual(tier1For(requests, 'R2LSPARKKEY'), [], `nothing read the saved file: ${JSON.stringify(apiOnly(requests))}`);
       assert.equal(r2Intents().has(projectId), false, 'registry empty');

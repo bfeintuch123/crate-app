@@ -341,7 +341,8 @@ test('main-process integration points remain scoped to lag-only coordinator', ()
   assert.match(main, /const watcherDeferredOperations = new Map\(\)/);
   assert.match(main, /function deferWatcherOperation\(/);
   assert.match(main, /function scheduleDeferredWatcherOperation\(/);
-  assert.match(main, /pollFigmaForProjectCore\(projectId, true, activationToken, null\)/);
+  // #384 route B r2: the startup poll carries the intent's poll options.
+  assert.match(main, /pollFigmaForProjectCore\(projectId, true, activationToken, null, getFigmaIntentPollOptions\(intent\)\)/);
   assert.match(main, /pollPsForProjectCore\(projectId, activationToken, null\)/);
   assert.match(main, /const LSOF_POLL_MS = 3000;/);
   assert.match(main, /const LIVE_APP_REFRESH_INTERVAL_MS = 10000;/);

@@ -3767,7 +3767,14 @@ function startFigmaConnectPreflights() {
         // The files this check answered before the wait keep their results
         // (structural round, Astra r8 A2, Sol S4); the wait shows on top.
         if (preflight.error === 'figma_rate_limited') {
-          if (Array.isArray(preflight.verifiedPreflights) && preflight.verifiedPreflights.length > 0 &&
+          // #384 fix c3 (P3): a file refused before the wait shows its
+          // "Version not checked" note (route B r2 §4 rule 4, D-20) before
+          // the wait is applied on top; no new cooldown is stored (R1).
+          if (Array.isArray(preflight.refusedFiles) && preflight.refusedFiles.length > 0) {
+            if (markFigmaFilesUnavailableAfterConnect(projectId, preflight.refusedFiles, scopeModeOf(latest), preflight.verifiedPreflights || [])) {
+              sendToRenderer('project:updated', { projectId });
+            }
+          } else if (Array.isArray(preflight.verifiedPreflights) && preflight.verifiedPreflights.length > 0 &&
               clearProjectFigmaConnectionUnavailable(projectId, preflight.verifiedPreflights)) {
             sendToRenderer('project:updated', { projectId });
           }
@@ -4236,7 +4243,10 @@ function createFigmaReadDecider({
     // Fix round 6 (Fable M1): a stored result shown because the version
     // check was refused is not a file waiting to be read, so it does not
     // keep the poll at its base interval.  What it shows is unchanged.
-    if (automatic && metadataRefused === true && resolvedDecision.reason === 'retry-paced' &&
+    // #384 fix c3 (P4): the same for route B r2's background deferral
+    // ('background-version-only'), which S-3 already keeps inactive.
+    if (automatic && metadataRefused === true &&
+        (resolvedDecision.reason === 'retry-paced' || resolvedDecision.reason === 'background-version-only') &&
         !Number.isSafeInteger(resolvedDecision.waitUntil)) {
       resolvedDecision.reason = 'version-check-refused';
     }
@@ -4869,7 +4879,12 @@ async function preflightProjectFigmaConnection(project, { signal = null, connect
           failedFile: trackedFile,
           refusedFiles: [...refusedFiles, trackedFile],
           fileUnavailableReason: preflight.fileUnavailableReason,
-        } : {}),
+        } : (refusedFiles.length > 0 ? {
+          // #384 fix c3 (P3): the refusals collected before it (a later
+          // wait or 429 included) are kept too, so Connect can still show
+          // each refused file's note.
+          refusedFiles: refusedFiles.slice(),
+        } : {})),
         // PR-7 round 10 (Astra r10 F5): a wait is the wait of the candidate
         // actually checked (an alternate's included), never a default.
         ...(preflight.error === 'figma_rate_limited' ? {
@@ -15152,7 +15167,10 @@ function dropStaleFigmaImportItems(projectId, job, items) {
 // - a file this outcome READ, which a newer read has written since, is taken
 //   out (its scope entry, its assets, its manifest, its labels, its row);
 // - a file it did not read (a stored or deferred entry) keeps its status
-//   but not its stored lock, which is older than the newer write's;
+//   but not its stored lock, which is older than the newer write's; and
+//   when a newer write supersedes this poll's own observation of the file,
+//   the entry is left out entirely (#384 fix c3, P2), so that write's
+//   warning, status and lock all stand;
 // - auth, rate-limit and seat results, notices, and every other file stay.
 // Returns 'drop' only when the outcome read files and all of them are stale,
 // with nothing else to say (the whole result is then stale, as before).
@@ -15196,7 +15214,7 @@ function applyFigmaReadOrder(projectId, outcome) {
       // poll's own observation; a delayed poll that observed before a newer
       // package read never puts its old lock and success back.
       kept.push(entry);
-    } else if (FIGMA_STORED_ROW_READ_DECISIONS.has(entry.readDecision) && observationSuperseded.has(entry.primaryKey)) {
+    } else if (observationSuperseded.has(entry.primaryKey)) {
       // An unchanged entry only repeats the stored row's result.  When a
       // newer write supersedes this poll's own observation, the entry is left
       // out entirely, so that write's status, failure reason, warning and lock
@@ -15205,6 +15223,9 @@ function applyFigmaReadOrder(projectId, outcome) {
       // Structural round (Astra r4 Medium): the same rule for the other
       // decision that repeats the stored row whole, `no-version-backoff`
       // (figmaStoredScopeEntryFromRow).
+      // #384 fix c3 (P2): and for every other entry this poll did not read
+      // (a deferral such as 'scan-now-only' or 'low-seat'): one decided
+      // before the newer write never replaces its warning, status or lock.
     } else {
       const withoutLock = { ...entry };
       for (const field of FIGMA_LOCK_FIELDS) delete withoutLock[field];
@@ -18310,7 +18331,18 @@ async function readFigmaScanOutcome({
     // Route B r2 (C1 rule 4): a token known to lack /meta sends nothing in
     // the background (the 2-minute depth=1 rule is gone).  A user pass goes
     // straight to depth=1.
-    if (noMeta && background) {
+    // #384 fix c3 (P1): except on a low seat's 'initial' (creation) or timer
+    // rule, as at base (base main.js:17608 and :17644): a low-seat candidate
+    // (the read decider's own rule) gets no Tier 1 version check, neither
+    // depth=1 with no /meta known nor the depth=1 fallback after a refused
+    // /meta.  A low rate-limit type skips the whole scan, as at base; a
+    // file's own capped seat leaves that file out of depth=1 (below), so its
+    // creation still shows the read decider's Scan Now deferral.
+    const lowSeatRule = trigger === 'timer' || trigger === 'initial';
+    const lowSeatScanKeys = lowSeatRule
+      ? fileKeys.filter(key => requestState.rateLimitType === 'low' || getFigmaTier1Mode(key) === 'capped-seat')
+      : [];
+    if (noMeta && (background || (lowSeatRule && requestState.rateLimitType === 'low'))) {
       return { result: { skipped: true, reason: 'version-source-paced' } };
     }
     const readDecider = createFigmaReadDecider({
@@ -18389,8 +18421,9 @@ async function readFigmaScanOutcome({
       backgroundVersionOnly: background,
       // PR-7 round 10 (Astra r10 F4): each candidate's own admission decides
       // its depth=1 fallback; no project-wide flag (every tracked candidate
-      // has an entry in this list).
-      noDepthFallbackKeys: tier1DeniedScanKeys,
+      // has an entry in this list).  #384 fix c3 (P1): with each low-seat
+      // candidate of a creation or timer pass.
+      noDepthFallbackKeys: [...new Set([...tier1DeniedScanKeys, ...lowSeatScanKeys])],
       ...(dispatchGate ? { dispatchGate } : {}),
       ...(readDispatchGate ? { readDispatchGate } : {}),
       token,

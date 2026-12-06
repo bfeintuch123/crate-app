@@ -246,6 +246,9 @@ test(`T-PK MF-6 (${BACKEND}) a record error is swallowed: Package still succeeds
   console.warn = (...args) => { warnings.push(args.map(String).join(' ')); };
   let answer;
   try {
+    // #384 fix c3 (Neon/Fable): only this click's record turn is counted,
+    // not the one the import click above already reported.
+    rr().records.length = 0;
     requests.length = 0;
     answer = await h.callIpcRaw('projects:pre-package-scan', project.id);
   } finally {
@@ -269,7 +272,15 @@ for (const fence of ['connection', 'account']) {
     };
     rr().records.length = 0;
     requests.length = 0;
-    await h.callIpcRaw('projects:pre-package-scan', project.id);
+    const click = h.callIpcRaw('projects:pre-package-scan', project.id);
+    if (fence === 'account') {
+      // #384 fix c3 (Neon/Fable): an account change during the click ends
+      // it with the shipped sign-in error (the account fence), and still
+      // nothing is recorded.
+      await assert.rejects(click, /Sign in to Crate to use your workspace\./);
+    } else {
+      await click;
+    }
     assert.equal(globalThis.__crateReadRecordBeforeTurn, null, 'the record turn was reached');
     assert.equal(requests.filter(isDocumentRead).length, 1, 'the click read the changed version');
     assert.deepEqual(rr().records.map(record => record.written), [0], 'the fence moved, so the turn wrote nothing');

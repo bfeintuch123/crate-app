@@ -77,6 +77,9 @@ const LANE_FUNCTIONS = [
   'noteFigmaImportStaleFileKeys', 'dropStaleFigmaImportItems', 'figmaOutcomeReadEveryFile',
   // PR #385 (P4): the poll tail passes the files its read resolved.
   'getFigmaCompletelyReadFileKeys',
+  // #384 fix c3 (Neon/Fable): the refused-version-check count a commit's
+  // activity check reads (main.js), missing from this isolated harness.
+  'getFigmaRefusedVersionCheckCount',
 ];
 
 // Loads the lane and commit functions with a controllable world around them.
@@ -1221,7 +1224,9 @@ test('a package scan skips the downloads only when every manifest asset is impor
   assert.equal(decide('P1', query), null);
   // The pre-package decider asks this first, before 3b-3's summary reuse.
   const prePackage = MAIN.slice(MAIN.indexOf("registerTrustedIpcHandler('projects:pre-package-scan'"));
-  assert.match(prePackage, /const complete = getCompleteFigmaImportDecision\(projectId, \{[\s\S]{0,300}?\}\);\s*if \(complete\) return complete;\s*const reuseSummary = getReusableFigmaDocumentSummary/);
+  // #384 fix c3 (Neon/Fable): the pre-package wait gate (PR-7 P3) sits
+  // between the two, and nothing else does.
+  assert.match(prePackage, /const complete = getCompleteFigmaImportDecision\(projectId, \{[\s\S]{0,300}?\}\);\s*if \(complete\) return complete;\s*(?:\/\/[^\n]*\n\s*)*const limited = gateFigmaReadForRateLimits\(\{[\s\S]{0,200}?\}\);\s*if \(limited\) return limited;\s*const reuseSummary = getReusableFigmaDocumentSummary/);
 });
 
 // ---------- PR-4: downloads and the progress hook ----------
