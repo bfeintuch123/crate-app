@@ -1071,6 +1071,11 @@ Module._extensions['.js'] = function loadMainWithMetadataTestHooks(module, filen
   if (filename !== mainModulePath) return originalJavaScriptLoader(module, filename);
   let source = fs.readFileSync(filename, 'utf8');
   const workspaceSelectionAnchors = [
+    '  const packageFiles = await selectProjectFilesForPackagingSnapshot(project, {\n' +
+    '    scopedProject,\n' +
+    '    pathOf: preSelectionPathOf,\n' +
+    '    exclusionContext: preSelectionExclusionContext,\n' +
+    '  });',
     '  const packageFiles = await selectProjectFilesForPackagingSnapshot(project);',
     '  const packageFiles = await selectProjectFilesForPackaging(project);',
   ].filter(anchor => source.split(anchor).length - 1 === 1);
