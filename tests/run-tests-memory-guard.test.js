@@ -1,5 +1,5 @@
 'use strict';
-const test = require('./test-slice-helper').sliceTest(require('node:test'), 'run-tests-memory-guard', 6);
+const test = require('./test-slice-helper').sliceTest(require('node:test'), 'run-tests-memory-guard', 4);
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');

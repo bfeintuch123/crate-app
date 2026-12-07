@@ -4,7 +4,7 @@
 const fs = require('node:fs'), path = require('node:path'), Module = require('node:module');
 const harnessPath = path.join(__dirname, 'provenance-dual-write.test.js');
 let harness = fs.readFileSync(harnessPath, 'utf8');
-harness = harness.replace("const test = require('node:test');", "const choiceTest = require('./test-slice-helper').sliceTest(require('node:test'), 'working-file-choice-ipc', 3); const test = new Proxy(choiceTest, { apply() {} });");
+harness = harness.replace("const test = require('node:test');", "const choiceTest = require('./test-slice-helper').sliceTest(require('node:test'), 'working-file-choice-ipc', 2); const test = new Proxy(choiceTest, { apply() {} });");
 harness = harness.replace("fs.mkdtempSync(path.join(os.tmpdir(), 'crate-provenance-dual-write-home-'))", "fs.mkdtempSync(path.join(path.dirname(MAIN_UNDER_TEST_ROOT), 'choice-synthetic-home-'))");
 harness = harness.replace('  captureProjectOperation,\n  runScanOnOpen', '  refreshWorkingSourceLocators, clearDocumentIdentityCache() { workingSourceDocumentIdentityCache.clear(); }, getAssetBaselineSourceRecoveryRouteKey, stageLiveObservedFile, mutateProject, pollPsForProject, readOwnerOnlyCacheFileSync, hardenOwnerOnlyCacheFileSync, ensurePresentationAssetsDir, getWorkingSourceSelection, getWorkingSourceVerification, getWorkingFileChoicePresentation, getWorkingSourceMembership,\n  captureProjectOperation,\n  runScanOnOpen');
 harness = harness.replace('                  psd: fixture,', '                  psd: fixture, framing: require("../parsers/add-files-psd-worker").inspectPsdLinkFraming(fs.readFileSync(filePath)),');

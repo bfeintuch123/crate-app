@@ -9,11 +9,7 @@
 // tests/figma-staged-first-import-sqlite.test.js (CRATE_SFI_BACKEND=sqlite).
 'use strict';
 
-const rawNodeTest = require('node:test');
-const sfiSuiteName = process.env.CRATE_SFI_BACKEND === 'sqlite'
-  ? 'figma-staged-first-import-sqlite'
-  : 'figma-staged-first-import';
-const nodeTest = require('./test-slice-helper').sliceTest(rawNodeTest, sfiSuiteName, 4);
+const nodeTest = require('node:test');
 // Correction 2: every test has a timeout, so a hang fails that test by name
 // instead of running on to the guard's deadline.  It is above every wait a
 // test makes (at most 60 s unless the caller passes its own bound); a test
