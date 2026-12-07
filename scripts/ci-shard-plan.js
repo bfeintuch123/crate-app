@@ -21,12 +21,16 @@ const CHROME_PINNED_FILES = new Set([
   'tests/ui-stability-responsive-geometry.test.js',
 ]);
 
-// Timing-sensitive 10k-asset SFI suites enforce a 100ms per-chunk row-work
-// gate. Pinning each backend to its own shard and running it solo eliminates
-// cross-process APFS contention without relaxing any timing assertion.
+// Timing-sensitive 10k-asset SFI suites (100ms per-chunk row-work gate) and
+// OS process-table memory-guard suites (50ms sampler timing) run solo before
+// concurrent tests on their assigned shard to avoid cross-process contention.
 const SOLO_TIMING_FILES = [
   'tests/figma-staged-first-import-sqlite.test.js',
   'tests/figma-staged-first-import.test.js',
+  'tests/run-tests-memory-guard.test.js',
+  'tests/run-tests-memory-guard.part-2.test.js',
+  'tests/run-tests-memory-guard.part-3.test.js',
+  'tests/run-tests-memory-guard.part-4.test.js',
 ];
 
 function sha256Lines(lines) {
@@ -128,16 +132,21 @@ function buildShardPlan(files, totalShards, timings = {}, seed = 'default') {
     assigned.add(file);
   }
 
-  // 2. Pin solo timing-gate suites to distinct non-Chrome shards when available.
+  // 2. Pin solo timing-gate suites to the least-loaded non-Chrome shard so
+  // each runs without concurrent CPU/APFS/process-table contention.
   const presentSolo = SOLO_TIMING_FILES.filter(f => files.includes(f) && !assigned.has(f));
-  presentSolo.forEach((file, idx) => {
-    const targetIdx = totalShards > 1 ? ((idx + 1) % totalShards) : 0;
+  for (const file of presentSolo) {
+    const candidates = totalShards > 1 ? shards.slice(1) : shards;
+    let best = candidates[0];
+    for (let i = 1; i < candidates.length; i += 1) {
+      if (candidates[i].estimatedWallSeconds < best.estimatedWallSeconds) best = candidates[i];
+    }
     const dur = durationOf(file);
-    shards[targetIdx].soloFiles.push(file);
-    shards[targetIdx].estimatedCpuSeconds += dur;
-    shards[targetIdx].estimatedWallSeconds += dur;
+    best.soloFiles.push(file);
+    best.estimatedCpuSeconds += dur;
+    best.estimatedWallSeconds += dur;
     assigned.add(file);
-  });
+  }
 
   // 3. Wall-time-aware LPT bin packing for remaining concurrent files.
   const unpinned = files
