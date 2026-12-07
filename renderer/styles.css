@@ -3152,6 +3152,12 @@ body {
   backdrop-filter: blur(12px);
 }
 
+/* .app-content already supplies the outer glass blur; disable the nested blur on
+   #files-view so Review Assets scroll/hover repaints avoid redundant compositor readbacks. */
+#files-view {
+  backdrop-filter: none;
+}
+
 #projects-list,
 #files-view,
 #new-project-form,
