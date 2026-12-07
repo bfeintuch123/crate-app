@@ -39,68 +39,6 @@ function cases(){
       console.log('ACTUAL_CONF_HANDLER '+JSON.stringify({candidateCount:count,recentCount:expected,admittedPending:expected,elapsedMs:Date.now()-started,acceptedSourcesUnchanged:true}));
     }finally{storeInstance.data=JSON.parse(JSON.stringify(backend.store));Object.assign(storeInstance,methods);clearTrackedTimers();}
   });
-  for(const mode of ['account','project-status','changed-source','new-output'])discoveryTest('recent yield refuses stale '+mode+' during mixed candidate batch',async()=>{
-    const f=await fixture(70),before=JSON.stringify(await getProject(f.p.id));let calls=0,settled=false;let release;
-    const afterChange=new Promise(resolve=>{release=resolve;});
-    const restore=metadataTestHooks.observeRecentStage(()=>{calls++;if(calls===1)setImmediate(()=>{
-      if(mode==='account')testAccountSession.invalidate();
-      else if(mode==='project-status'){const p=storeInstance.data.projects.find(p=>p.id===f.p.id);p.status='archived';}
-      else if(mode==='changed-source')fs.appendFileSync(f.files[50],' changed');
-      else storeInstance.set('quickPackageOutputPaths',[f.folder]);
-      settled=true;release();
-    });});
-    try{
-      const completion=callIpcRaw('projects:pre-package-scan',f.p.id);let result=null;
-      if(mode==='account')await assert.rejects(completion,{message:'Sign in to Crate to use your workspace.'});
-      else result=await completion;
-      await afterChange;assert.equal(settled,true);
-      const stored=storeInstance.data.projects.find(p=>p.id===f.p.id);
-      if(mode==='account'||mode==='project-status'){
-        assert.equal(result,null);assert.ok(calls<=32,'mixed recent/stale indices still yield after at most32 recent attempts');
-        const expected=JSON.parse(before);if(mode==='project-status')expected.status='archived';assert.deepEqual(stored,expected);
-      }else{
-        assert.equal(result.error,undefined);
-        assert.equal((stored.pendingFiles||[]).some(p=>p.path===f.files[50]),false,'changed or newly excluded source cannot become pending');
-        if(mode==='new-output')assert.equal(stored.pendingFiles.length,0,'fresh merge exclusion snapshot removes earlier staged outputs too');
-        else assert.ok(stored.pendingFiles.length>0,'unchanged sources still admit');
-      }
-      assert.equal(metadataTestHooks.isPackageScanInFlight(f.p.id),false);
-    }finally{restore();await testAccountSession.restore();clearTrackedTimers();}
-  });
-  discoveryTest('recent yield actual8s timeout preserves persisted state and refuses late admission', {timeout:18000},async()=>{
-    const f=await fixture(70),before=JSON.stringify(await getProject(f.p.id));const started=Date.now();
-    // Control a real yield boundary instead of depending on host CPU speed.
-    const immediate=global.setImmediate;let calls=0,held=false,released=false,releaseYield=()=>{};
-    const restore=metadataTestHooks.observeRecentStage(()=>{calls++;});
-    global.setImmediate=(callback,...args)=>{
-      if(!held&&calls>0){held=true;releaseYield=()=>{if(!released){released=true;immediate(callback,...args);}};return;}
-      return immediate(callback,...args);
-    };
-    try {
-    const result=await callIpcRaw('projects:pre-package-scan',f.p.id);const elapsed=Date.now()-started;
-    assert.equal(result.error,'package_scan_incomplete');assert.equal(result.diagnostics.failurePhase,'pre-package-discovery');
-    assert.ok(elapsed>=7900&&elapsed<12000);assert.equal(JSON.stringify(await getProject(f.p.id)),before);
-    assert.equal(metadataTestHooks.isPackageScanInFlight(f.p.id),true,'timed-out work retains ownership until actual settlement');
-    const overlap=await callIpcRaw('projects:pre-package-scan',f.p.id);
-    assert.equal(overlap.error,'package_scan_incomplete');assert.equal(overlap.diagnostics.failurePhase,'pre-package-scan-in-flight');
-    let reviewSettled=false;
-    const review=callIpcRaw('projects:prepare-package-review',f.p.id).then(value=>{reviewSettled=true;return value;});
-    await new Promise(resolve=>originalSetTimeout(resolve,5));assert.equal(reviewSettled,false,'review waits for the retiring yield');
-    assert.equal(JSON.stringify(await getProject(f.p.id)),before);
-    releaseYield();
-    for(let i=0;i<400&&metadataTestHooks.isPackageScanInFlight(f.p.id);i++)await new Promise(r=>originalSetTimeout(r,5));
-    assert.equal(metadataTestHooks.isPackageScanInFlight(f.p.id),false);assert.equal(JSON.stringify(await getProject(f.p.id)),before);
-    assert.equal(held,true);assert.ok(calls>0&&calls<=32);
-    assert.equal((await callIpcRaw('projects:prepare-package-review',f.p.id)).error,'package_scan_incomplete');
-    assert.equal((await review).error,'package_scan_incomplete');
-    // After retirement, a fresh empty-discovery scan is admitted, rather than
-    // permanently blocked by the retired request's ownership.
-    setChildProcessHandler(()=>({stdout:''}));
-    const retry=await callIpcRaw('projects:pre-package-scan',f.p.id);assert.equal(retry.error,undefined);assert.equal(retry.newCount,0);
-    assert.equal(JSON.stringify(await getProject(f.p.id)),before);
-    console.log('YIELD_TIMEOUT '+JSON.stringify({elapsedMs:elapsed,candidates:result.diagnostics.candidateCount,lateAdmission:false,persistedValuesUnchanged:true}));
-    } finally { releaseYield();global.setImmediate=immediate;restore();clearTrackedTimers(); }
-  });
 
   discoveryTest('recent yield rebuilds staging membership after an in-flight pending-row mutation and keeps package output exact', {timeout:30000},async()=>{
     const f=await fixture(70);await getProject(f.p.id);

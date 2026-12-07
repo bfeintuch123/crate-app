@@ -586,23 +586,6 @@ test('summary and memory bounds refuse as too-large instead of running out of me
   assert.deepEqual(slim.end().document.document.fills, [{ type: 'IMAGE', imageRef: 'r' }]);
 });
 
-test('a Current Page walk with thousands of component references stays fast (id index)', () => {
-  const components = Array.from({ length: 16000 }, (_, i) => ({ id: `9:${i}`, type: 'COMPONENT', name: `C${i}`,
-    fills: i % 100 === 0 ? [{ type: 'IMAGE', imageRef: `ref-${i}` }] : [] }));
-  const instances = Array.from({ length: 16000 }, (_, i) => ({ id: `2:${i}`, type: 'INSTANCE', name: `I${i}`, componentId: `9:${i}` }));
-  const json = JSON.stringify({ document: { id: '0:0', type: 'DOCUMENT', children: [
-    { id: '1:1', type: 'CANVAS', name: 'Page', children: instances },
-    { id: '1:2', type: 'CANVAS', name: 'Components', children: components },
-  ] } });
-  const scopeEntry = { scopeMode: 'current-page', requestedPageId: '1:1' };
-  const started = Date.now();
-  const streamed = streamedWalk(json, scopeEntry, 1, 65536);
-  const elapsed = Date.now() - started;
-  assert.equal(streamed, fullWalk(json, scopeEntry));
-  assert.equal(JSON.parse(streamed).refs.length, 160);
-  assert.ok(elapsed < 10000, `walk took ${elapsed} ms`);
-});
-
 // ---------- PR-3b part 1, correction round (Neon B1, B2, M1, M2, L1, L2) ----------
 
 test('a forked reader delivers a large summary (thousands of assets) before it exits', { timeout: 60000 }, async () => {

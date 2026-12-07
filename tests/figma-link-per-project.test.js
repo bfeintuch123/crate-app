@@ -6447,7 +6447,7 @@ test('10,000 assets import in batches, resume after a forced interruption with z
     const project = await createLinkedFigmaProject('Figma Bulk Import');
     // PR #385 (run 348): this test measures LATER imports, which keep their
     // chunked writes and this gate.  A first import is staged and released
-    // whole (its gate is SP-01/SP-02 in figma-staged-first-import), so the
+    // whole (its gate is SP-02a/SP-02c in figma-staged-first-import), so the
     // project's first import here is an empty, complete read.
     nextFigmaScanResult = figmaScanResult([], [LANE_SCOPE_ENTRY]);
     assert.equal((await callIpc('figma:scan-project', project.id)).success, true);

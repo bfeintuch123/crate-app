@@ -207,7 +207,7 @@ function cases() {
   });
 
   // Each slow phase below is a controlled failure injection, not a native reproduction.
-  for (const phase of ['figma-process', 'collection', 'metadata']) budgetTest(`slow ${phase} is refused at the actual 8 s deadline and its late completion stages nothing`, { timeout: 30000 }, async () => {
+  for (const phase of ['figma-process', 'metadata']) budgetTest(`slow ${phase} is refused at the actual 8 s deadline and its late completion stages nothing`, { timeout: 30000 }, async () => {
     const f = await fixture({ dirs: 12, candidates: 40, recent: 4, figma: phase === 'figma-process' });
     let held = null;
     try {

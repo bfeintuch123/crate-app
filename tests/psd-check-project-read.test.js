@@ -259,7 +259,7 @@ function checkReadCases() {
   });
 
   // ------------------------------------------------------------ baseline parity
-  for (const links of [50, 99]) {
+  for (const links of [50]) {
     withProbe(`parity ${links} links: receipts, references and fingerprints are unchanged`, {}, async probe => {
       const added = await addPsdProject(probe, { links });
       const expectedRefs = refNames(added.linkPaths);

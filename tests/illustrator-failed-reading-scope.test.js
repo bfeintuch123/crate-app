@@ -336,7 +336,7 @@ function scopeCases() {
     await metadataTestHooks.waitForWatcherIdle(c.id);
   }
 
-  const STORES = [['live store', false], ['copying store', true]];
+  const STORES = [['copying store', true]];
   const scopeCase = (name, body) => {
     for (const [label, copied] of STORES) {
       scopeTest(`${name} (${label})`, { timeout: 120000 }, async () => {

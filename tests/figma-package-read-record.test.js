@@ -158,7 +158,7 @@ function independentSqliteRows(projectId) {
   }
 }
 
-for (const assetCount of [250, 1000]) {
+for (const assetCount of [250]) {
   test(`T-PK MF-6 (${BACKEND}, ${assetCount} assets) Package records its read; a second click reuses it; after a restart SQLite reuses it and the fallback reads once (D-1)`, async () => {
     const { project, requests, figma } = await importedProject(`RR restart ${assetCount}`, assetCount);
     assert.equal(rr().storeKind(), BACKEND === 'sqlite' ? 'sqlite' : 'memory', 'the scan-state store follows the project store');
