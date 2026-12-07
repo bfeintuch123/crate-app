@@ -391,14 +391,15 @@ test('lsof child parser work remains inside the capture-critical operation and p
   assert.match(packagePause, /waitForLsofIdle\(projectId\)/);
 });
 
-test('lsof output exclusion is resolved from the fresh mutation collection', () => {
+test('lsof output exclusion is resolved fresh inside the single-project mutation', () => {
   const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
   const start = main.indexOf('function pollLsofForProjectCore');
   const end = main.indexOf('function pollLsofForProject(', start);
   const source = main.slice(start, end);
   assert.doesNotMatch(source, /watcherProjectCollection|watcherOutputPaths/);
-  assert.match(source, /mutateProject\(projectId, \(proj, projectsAtMutation\)/);
-  assert.match(source, /projectCollection: projectsAtMutation/);
+  assert.match(source, /mutateProject\(projectId, \(proj\) =>/);
+  assert.match(source, /freshOutputPaths = getKnownPackageOutputPaths\(\)/);
+  assert.match(source, /outputPaths: freshOutputPaths/);
 });
 
 test('one-time and manual scans preserve execution while recurring scans use the coordinator', () => {

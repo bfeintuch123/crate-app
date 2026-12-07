@@ -396,7 +396,7 @@ test('The trusted-result mutateProject callers in main.js are exactly the 20 aud
     'refreshWorkingSourceLocators',
     'recordWorkingSourceContinuationCandidate',
     'resolveWorkingSourceContinuation',
-    'pollLsofForProjectCore (whole-list fn)',
+    'pollLsofForProjectCore',
     // #385: audited against this contract on the #422 merge (each reports
     // every change it makes to its private copy, or under-reports only what
     // is then neither stored nor cached).
