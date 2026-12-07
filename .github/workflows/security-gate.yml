@@ -168,19 +168,19 @@ jobs:
         run: |
           set -euo pipefail
           started_at=$(date +%s)
-          solo_files=()
-          while IFS= read -r line; do
-            [[ -n "$line" ]] && solo_files+=("$line")
-          done < "$RUNNER_TEMP/crate-shard-solo.txt"
-          if [ "${#solo_files[@]}" -gt 0 ]; then
-            node scripts/run-tests.js --deadline-seconds=420 --test-concurrency=1 "${solo_files[@]}"
-          fi
           files=()
           while IFS= read -r line; do
             [[ -n "$line" ]] && files+=("$line")
           done < "$RUNNER_TEMP/crate-shard-files.txt"
           if [ "${#files[@]}" -gt 0 ]; then
             node scripts/run-tests.js --deadline-seconds=720 --test-concurrency=3 "${files[@]}"
+          fi
+          solo_files=()
+          while IFS= read -r line; do
+            [[ -n "$line" ]] && solo_files+=("$line")
+          done < "$RUNNER_TEMP/crate-shard-solo.txt"
+          if [ "${#solo_files[@]}" -gt 0 ]; then
+            node scripts/run-tests.js --deadline-seconds=420 --test-concurrency=1 "${solo_files[@]}"
           fi
           elapsed=$(( $(date +%s) - started_at ))
           node scripts/ci-shard-plan.js mark-executed \

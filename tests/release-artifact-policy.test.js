@@ -4537,7 +4537,7 @@ test('CI source gate is least privilege, pinned, sharded with coverage proof, an
   const shardTimeoutMinutes = Number(/^    timeout-minutes: (\d+)$/mu.exec(shardJobBlock)[1]);
   const suiteDeadlines = [...shardJobBlock.matchAll(/--deadline-seconds=(\d+)/gu)].map(match => Number(match[1]));
   assert.equal(shardTimeoutMinutes, 15);
-  assert.deepEqual(suiteDeadlines, [420, 720]);
+  assert.deepEqual(suiteDeadlines, [720, 420]);
   assert.ok(shardTimeoutMinutes * 60 - Math.max(...suiteDeadlines) >= 120);
   assert.match(workflow, /NODE_OPTIONS: ''/u);
   assert.match(workflow, /NODE_PATH: ''/u);
