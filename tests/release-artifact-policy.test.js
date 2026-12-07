@@ -4492,7 +4492,7 @@ test('CLI wiring propagates release mode, revision, proof output, and exit statu
   assert.equal(exitCodes.at(-1), 2);
 });
 
-test('CI source gate is least privilege, pinned, serial, and release inert', () => {
+test('CI source gate is least privilege, pinned, sharded with coverage proof, and release inert', () => {
   const workflowPath = path.join(ROOT, '.github', 'workflows', 'security-gate.yml');
   const workflow = fs.readFileSync(workflowPath, 'utf8');
 
@@ -4520,25 +4520,29 @@ test('CI source gate is least privilege, pinned, serial, and release inert', () 
   assert.match(workflow, /fetch-depth: 0/u);
   assert.match(workflow, /actions\/checkout@11bd71901bbe5b1630ceea73d27597364c9af683/u);
   assert.match(workflow, /actions\/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020/u);
+  assert.match(workflow, /actions\/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9/u);
+  assert.match(workflow, /actions\/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333/u);
   const actionReferences = [...workflow.matchAll(/^\s*uses:\s*[^\s@]+@([^\s#]+).*$/gmu)]
     .map(match => match[1]);
-  assert.equal(actionReferences.length, 2);
+  assert.equal(actionReferences.length, 6);
   assert.equal(actionReferences.every(reference => /^[a-f0-9]{40}$/u.test(reference)), true);
   assert.match(workflow, /runs-on: macos-15/u);
   assert.match(workflow, /node-version: 22\.23\.1/u);
-  assert.match(workflow, /^  source-security:\n    name: Source security and regression suite$/mu);
-  // The job's time limit and the memory guard's deadline for the suite are set
-  // together. The deadline stays at least two minutes inside the limit, which
-  // covers the steps before the suite and the guard's own cleanup, so that a
-  // suite that takes too long ends with the guard's report (exit 124) and not
-  // with a cancelled job.
-  assert.equal([...workflow.matchAll(/timeout-minutes:/gu)].length, 1);
-  const jobTimeoutMinutes = Number(/^    timeout-minutes: (\d+)$/mu.exec(workflow)[1]);
-  const suiteDeadlines = [...workflow.matchAll(/--deadline-seconds=(\d+)/gu)].map(match => Number(match[1]));
-  assert.equal(jobTimeoutMinutes, 60);
-  assert.deepEqual(suiteDeadlines, [3400]);
-  assert.ok(jobTimeoutMinutes * 60 - suiteDeadlines[0] >= 120);
-  assert.doesNotMatch(workflow, /^\s{4}(?:if|continue-on-error):/mu);
+  assert.match(workflow, /^  test-shard:\n    name: Source shard \$\{\{ matrix\.shard \}\}\/5$/mu);
+  assert.match(workflow, /^  source-security:\n    name: Source security and regression suite\n    needs: \[test-shard\]\n    if: always\(\)$/mu);
+  const shardJobBlock = workflow.slice(workflow.indexOf('  test-shard:'), workflow.indexOf('  source-security:'));
+  const gateJobBlock = workflow.slice(workflow.indexOf('  source-security:'));
+  assert.doesNotMatch(workflow, /continue-on-error/u);
+  assert.deepEqual(
+    [...workflow.matchAll(/^ {4}if:.*$/gmu)].map(match => match[0]),
+    ['    if: always()']
+  );
+  assert.doesNotMatch(shardJobBlock, /^\s{4}(?:if|continue-on-error):/mu);
+  const shardTimeoutMinutes = Number(/^    timeout-minutes: (\d+)$/mu.exec(shardJobBlock)[1]);
+  const suiteDeadlines = [...shardJobBlock.matchAll(/--deadline-seconds=(\d+)/gu)].map(match => Number(match[1]));
+  assert.equal(shardTimeoutMinutes, 15);
+  assert.deepEqual(suiteDeadlines, [420, 720]);
+  assert.ok(shardTimeoutMinutes * 60 - Math.max(...suiteDeadlines) >= 120);
   assert.match(workflow, /NODE_OPTIONS: ''/u);
   assert.match(workflow, /NODE_PATH: ''/u);
   assert.match(workflow, /npm_config_cache: \$\{\{ runner\.temp \}\}\/crate-npm-cache/u);
@@ -4559,9 +4563,9 @@ test('CI source gate is least privilege, pinned, serial, and release inert', () 
   assert.match(workflow, /npm_config_registry: https:\/\/registry\.npmjs\.org\//u);
   assert.match(workflow, /npm_config_strict_ssl: 'true'/u);
   assert.doesNotMatch(workflow, /^\s+cache: npm$/mu);
-  const stepNames = [...workflow.matchAll(/^\s{6}- name: (.+)$/gmu)]
+  const shardStepNames = [...shardJobBlock.matchAll(/^\s{6}- name: (.+)$/gmu)]
     .map(match => match[1]);
-  assert.deepEqual(stepNames, [
+  assert.deepEqual(shardStepNames, [
     'Check out source',
     'Scrub checkout credentials and map legacy gitlinks',
     'Reject pull-request whitespace errors',
@@ -4575,8 +4579,20 @@ test('CI source gate is least privilege, pinned, serial, and release inert', () 
     'Check security verifier syntax',
     'Install authenticated fixed Chrome for Testing',
     'Authenticate installed release verifier toolchain',
-    'Run complete serial source suite',
+    'Plan balanced test shard',
+    'Run assigned source suite shard',
     'Verify fixed Chrome for Testing remained unchanged',
+    'Upload shard coverage manifest',
+  ]);
+  const gateStepNames = [...gateJobBlock.matchAll(/^\s{6}- name: (.+)$/gmu)]
+    .map(match => match[1]);
+  assert.deepEqual(gateStepNames, [
+    'Require all source shards to pass',
+    'Check out source for coverage proof',
+    'Scrub gate checkout credentials and map legacy gitlinks',
+    'Download shard coverage manifests',
+    'Prove all tracked tests ran across shards',
+    'Record main branch shard timings',
   ]);
   assert.doesNotMatch(workflow, /^\s{6}- (?!name:)/mu);
   assert.equal(
@@ -4679,12 +4695,18 @@ test('CI source gate is least privilege, pinned, serial, and release inert', () 
       '',
     ].join('\n'));
   }
-  assert.deepEqual(
-    runs.get('Run complete serial source suite'),
-    ['node scripts/run-tests.js --deadline-seconds=3400 --test-concurrency=2 tests/*.test.js']
-  );
-  assert.equal(workflowStepBlock(workflow, 'Check security verifier syntax'), [
+  assert.equal(workflowStepBlock(shardJobBlock, 'Check out source'), [
+    '      - name: Check out source',
+    '        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2',
+    '        with:',
+    '          persist-credentials: true',
+    '          fetch-depth: 0',
+    '          submodules: false',
+    '',
+  ].join('\n'));
+  assert.equal(workflowStepBlock(shardJobBlock, 'Check security verifier syntax'), [
     '      - name: Check security verifier syntax',
+    '        if: matrix.shard == 1',
     '        run: |',
     '          node --check main.js',
     '          node --check preload.js',
@@ -4698,6 +4720,8 @@ test('CI source gate is least privilege, pinned, serial, and release inert', () 
     '          node --check parsers/package-safety.js',
     '          node --check parsers/package-transaction-worker.js',
     '          node --check scripts/ci-chrome.js',
+    '          node --check scripts/ci-shard-plan.js',
+    '          node --check scripts/ci-syntax-check.js',
     '          node --check scripts/install-approved-canvas-prebuild.js',
     '          node --check scripts/run-tests.js',
     '          node --check scripts/verify-app-contents.js',
@@ -4706,61 +4730,165 @@ test('CI source gate is least privilege, pinned, serial, and release inert', () 
     '          node --check scripts/verify-macos-release-app.js',
     '          node --check scripts/run-macos-release-proof.js',
     '          node --check scripts/version-crate-site-assets.js',
-    '          node scripts/version-crate-site-assets.js --check',
+    '          node scripts/ci-syntax-check.js',
     '',
   ].join('\n'));
-  assert.equal(workflowStepBlock(workflow, 'Install authenticated fixed Chrome for Testing'), [
+  assert.equal(workflowStepBlock(shardJobBlock, 'Install authenticated fixed Chrome for Testing'), [
     '      - name: Install authenticated fixed Chrome for Testing',
+    '        if: matrix.shard == 1',
     '        run: node scripts/ci-chrome.js install "$RUNNER_TEMP/crate-ci-chrome"',
     '',
   ].join('\n'));
-  assert.equal(workflowStepBlock(workflow, 'Authenticate installed release verifier toolchain'), [
+  assert.equal(workflowStepBlock(shardJobBlock, 'Authenticate installed release verifier toolchain'), [
     '      - name: Authenticate installed release verifier toolchain',
+    '        if: matrix.shard == 1',
     '        env:',
     "          CRATE_VERIFY_LIVE_TOOLCHAIN: '1'",
     '          npm_config_cache: ${{ runner.temp }}/crate-npm-cache',
     '        run: node scripts/run-tests.js --test-concurrency=1 tests/release-toolchain-integration.test.js',
     '',
   ].join('\n'));
-  assert.equal(workflowStepBlock(workflow, 'Run complete serial source suite'), [
-    '      - name: Run complete serial source suite',
-    '        env:',
-    '          npm_config_cache: ${{ runner.temp }}/crate-npm-cache',
-    "          CRATE_UI_TEST_BROWSER_PIN: '1'",
-    '          CRATE_UI_TEST_BROWSER: ${{ runner.temp }}/crate-ci-chrome/payload/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing',
-    '        run: node scripts/run-tests.js --deadline-seconds=3400 --test-concurrency=2 tests/*.test.js',
+  assert.equal(workflowStepBlock(shardJobBlock, 'Plan balanced test shard'), [
+    '      - name: Plan balanced test shard',
+    '        run: >-',
+    '          node scripts/ci-shard-plan.js plan',
+    '          --shard "${{ matrix.shard }}"',
+    '          --total 5',
+    '          --seed "${{ github.sha }}"',
+    '          --out "$RUNNER_TEMP/crate-shard-files.txt"',
+    '          --solo-out "$RUNNER_TEMP/crate-shard-solo.txt"',
+    '          --manifest "$RUNNER_TEMP/shard-${{ matrix.shard }}.json"',
     '',
   ].join('\n'));
-  assert.equal(workflowStepBlock(workflow, 'Verify fixed Chrome for Testing remained unchanged'), [
+  assert.equal(workflowStepBlock(shardJobBlock, 'Run assigned source suite shard'), [
+    '      - name: Run assigned source suite shard',
+    '        env:',
+    '          npm_config_cache: ${{ runner.temp }}/crate-npm-cache',
+    "          CRATE_UI_TEST_BROWSER_PIN: ${{ matrix.shard == 1 && '1' || '' }}",
+    "          CRATE_UI_TEST_BROWSER: ${{ matrix.shard == 1 && format('{0}/crate-ci-chrome/payload/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing', runner.temp) || '' }}",
+    '        shell: bash',
+    '        run: |',
+    '          set -euo pipefail',
+    '          started_at=$(date +%s)',
+    '          solo_files=()',
+    '          while IFS= read -r line; do',
+    '            [[ -n "$line" ]] && solo_files+=("$line")',
+    '          done < "$RUNNER_TEMP/crate-shard-solo.txt"',
+    '          if [ "${#solo_files[@]}" -gt 0 ]; then',
+    '            node scripts/run-tests.js --deadline-seconds=420 --test-concurrency=1 "${solo_files[@]}"',
+    '          fi',
+    '          files=()',
+    '          while IFS= read -r line; do',
+    '            [[ -n "$line" ]] && files+=("$line")',
+    '          done < "$RUNNER_TEMP/crate-shard-files.txt"',
+    '          if [ "${#files[@]}" -gt 0 ]; then',
+    '            node scripts/run-tests.js --deadline-seconds=720 --test-concurrency=3 "${files[@]}"',
+    '          fi',
+    '          elapsed=$(( $(date +%s) - started_at ))',
+    '          node scripts/ci-shard-plan.js mark-executed \\',
+    '            --manifest "$RUNNER_TEMP/shard-${{ matrix.shard }}.json" \\',
+    '            --duration-seconds "$elapsed" \\',
+    '            --budget-seconds 480',
+    '',
+  ].join('\n'));
+  assert.equal(workflowStepBlock(shardJobBlock, 'Verify fixed Chrome for Testing remained unchanged'), [
     '      - name: Verify fixed Chrome for Testing remained unchanged',
-    '        if: always()',
+    '        if: always() && matrix.shard == 1',
     '        run: node scripts/ci-chrome.js verify "$RUNNER_TEMP/crate-ci-chrome"',
+    '',
+  ].join('\n'));
+  assert.equal(workflowStepBlock(shardJobBlock, 'Upload shard coverage manifest'), [
+    '      - name: Upload shard coverage manifest',
+    '        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2',
+    '        with:',
+    '          name: crate-shard-manifest-${{ matrix.shard }}',
+    '          path: ${{ runner.temp }}/shard-${{ matrix.shard }}.json',
+    '          retention-days: 7',
+    '',
+    '',
+  ].join('\n'));
+  assert.equal(workflowStepBlock(gateJobBlock, 'Require all source shards to pass'), [
+    '      - name: Require all source shards to pass',
+    '        run: test "${{ needs.test-shard.result }}" = "success"',
+    '',
+  ].join('\n'));
+  assert.equal(workflowStepBlock(gateJobBlock, 'Check out source for coverage proof'), [
+    '      - name: Check out source for coverage proof',
+    '        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2',
+    '        with:',
+    '          persist-credentials: true',
+    '          fetch-depth: 1',
+    '          filter: blob:none',
+    '          submodules: false',
+    '',
+  ].join('\n'));
+  assert.equal(workflowStepBlock(gateJobBlock, 'Scrub gate checkout credentials and map legacy gitlinks'), [
+    '      - name: Scrub gate checkout credentials and map legacy gitlinks',
+    '        run: |',
+    '          test ! -e .gitmodules && test ! -L .gitmodules',
+    '          git config --file .gitmodules submodule.crate-web.path crate-web',
+    '          git config --file .gitmodules submodule.crate-web.url ./crate-web',
+    '          git config --file .gitmodules submodule.mission-control.path mission-control',
+    '          git config --file .gitmodules submodule.mission-control.url ./mission-control',
+    "          git config --local --get-regexp '^http\\..*\\.extraheader$' >/dev/null",
+    '          git config --local --unset-all http.https://github.com/.extraheader',
+    "          ! git config --local --name-only --get-regexp '^http\\..*\\.extraheader$' >/dev/null",
+    '',
+  ].join('\n'));
+  assert.equal(workflowStepBlock(gateJobBlock, 'Download shard coverage manifests'), [
+    '      - name: Download shard coverage manifests',
+    '        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2',
+    '        with:',
+    '          pattern: crate-shard-manifest-*',
+    '          path: ${{ runner.temp }}/crate-manifests',
+    '',
+  ].join('\n'));
+  assert.equal(workflowStepBlock(gateJobBlock, 'Prove all tracked tests ran across shards'), [
+    '      - name: Prove all tracked tests ran across shards',
+    '        run: >-',
+    '          node scripts/ci-shard-plan.js verify-coverage',
+    '          --total 5',
+    '          --manifests-dir "$RUNNER_TEMP/crate-manifests"',
+    '          --summary-out "$RUNNER_TEMP/crate-ci-timings-summary.json"',
+    '',
+  ].join('\n'));
+  assert.equal(workflowStepBlock(gateJobBlock, 'Record main branch shard timings'), [
+    '      - name: Record main branch shard timings',
+    "        if: github.event_name == 'push' && github.ref == 'refs/heads/v2.4.x'",
+    '        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2',
+    '        with:',
+    '          name: crate-v2.4.x-shard-timings',
+    '          path: ${{ runner.temp }}/crate-ci-timings-summary.json',
+    '          retention-days: 30',
     '',
   ].join('\n'));
   assert.equal(
     workflow.indexOf('- name: Check security verifier syntax') <
       workflow.indexOf('- name: Install authenticated fixed Chrome for Testing') &&
       workflow.indexOf('- name: Install authenticated fixed Chrome for Testing') <
-        workflow.indexOf('- name: Run complete serial source suite') &&
-      workflow.indexOf('- name: Run complete serial source suite') <
+        workflow.indexOf('- name: Run assigned source suite shard') &&
+      workflow.indexOf('- name: Run assigned source suite shard') <
         workflow.indexOf('- name: Verify fixed Chrome for Testing remained unchanged'),
     true
   );
-  for (const stepName of [
-    'Check out source',
-    'Scrub checkout credentials and map legacy gitlinks',
-    'Reject repository package-manager configuration',
-    'Prepare isolated npm configuration',
-    'Set up Node.js',
-    'Install frozen dependencies',
-    'Reject high-severity dependency findings',
-    'Verify dependency lifecycle policy',
-    'Check security verifier syntax',
-    'Install authenticated fixed Chrome for Testing',
-    'Authenticate installed release verifier toolchain',
-    'Run complete serial source suite',
+  for (const [scopeBlock, stepName] of [
+    [shardJobBlock, 'Check out source'],
+    [shardJobBlock, 'Scrub checkout credentials and map legacy gitlinks'],
+    [shardJobBlock, 'Reject repository package-manager configuration'],
+    [shardJobBlock, 'Prepare isolated npm configuration'],
+    [shardJobBlock, 'Set up Node.js'],
+    [shardJobBlock, 'Install frozen dependencies'],
+    [shardJobBlock, 'Reject high-severity dependency findings'],
+    [shardJobBlock, 'Verify dependency lifecycle policy'],
+    [shardJobBlock, 'Plan balanced test shard'],
+    [shardJobBlock, 'Upload shard coverage manifest'],
+    [gateJobBlock, 'Require all source shards to pass'],
+    [gateJobBlock, 'Check out source for coverage proof'],
+    [gateJobBlock, 'Scrub gate checkout credentials and map legacy gitlinks'],
+    [gateJobBlock, 'Download shard coverage manifests'],
+    [gateJobBlock, 'Prove all tracked tests ran across shards'],
   ]) {
-    const block = workflowStepBlock(workflow, stepName);
+    const block = workflowStepBlock(scopeBlock, stepName);
     assert.notEqual(block, '');
     assert.doesNotMatch(block, /^\s+(?:if|continue-on-error|shell):/mu, stepName);
   }
@@ -4796,7 +4924,7 @@ test('CI source gate is least privilege, pinned, serial, and release inert', () 
     workflow.indexOf('- name: Install frozen dependencies') <
       workflow.indexOf('- name: Authenticate installed release verifier toolchain') &&
       workflow.indexOf('- name: Authenticate installed release verifier toolchain') <
-        workflow.indexOf('- name: Run complete serial source suite'),
+        workflow.indexOf('- name: Run assigned source suite shard'),
     true
   );
   const spoofedWorkflow = workflow.replace(

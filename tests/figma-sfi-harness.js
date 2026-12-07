@@ -788,6 +788,12 @@ async function resetSfiState() {
   fetchHandler = noBytesSet;
   await callIpc('projects:delete-all');
   await waitFor(() => globalThis.__crateSfiTest.runs.size === 0, 'no first-import run is left', 5000);
+  // Drain deferred cache cleanup queued by projects:delete-all before the next
+  // test starts so a 10k-file APFS unlink pass never runs concurrently with
+  // the next test's 100 ms row-work gate (e.g., SP-02a -> SP-02c).
+  if (typeof globalThis.__crateTestProjectCacheCleanupQueue === 'function') {
+    await globalThis.__crateTestProjectCacheCleanupQueue();
+  }
   // Correction 2: nothing carries into the next test.  The folders a package
   // scan's discovery walks are emptied, and every first-import map is
   // cleared (delete-all already retires each project's entries).
