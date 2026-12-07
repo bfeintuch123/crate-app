@@ -4510,6 +4510,7 @@ test('CI source gate is least privilege, pinned, sharded with coverage proof, an
     '        with:',
     '          persist-credentials: true',
     '          fetch-depth: 0',
+    '          filter: blob:none',
     '          submodules: false',
     '',
   ].join('\n'));
@@ -4522,9 +4523,10 @@ test('CI source gate is least privilege, pinned, sharded with coverage proof, an
   assert.match(workflow, /actions\/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020/u);
   assert.match(workflow, /actions\/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9/u);
   assert.match(workflow, /actions\/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333/u);
+  assert.match(workflow, /actions\/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9/u);
   const actionReferences = [...workflow.matchAll(/^\s*uses:\s*[^\s@]+@([^\s#]+).*$/gmu)]
     .map(match => match[1]);
-  assert.equal(actionReferences.length, 6);
+  assert.equal(actionReferences.length, 8);
   assert.equal(actionReferences.every(reference => /^[a-f0-9]{40}$/u.test(reference)), true);
   assert.match(workflow, /runs-on: macos-15/u);
   assert.match(workflow, /node-version: 22\.23\.1/u);
@@ -4567,10 +4569,12 @@ test('CI source gate is least privilege, pinned, sharded with coverage proof, an
     'Reject repository package-manager configuration',
     'Prepare isolated npm configuration',
     'Set up Node.js',
+    'Restore integrity-verified npm tarball cache',
     'Install frozen dependencies',
     'Reject high-severity dependency findings',
     'Verify dependency lifecycle policy',
     'Check security verifier syntax',
+    'Restore SHA-256-verified Chrome archive cache',
     'Install authenticated fixed Chrome for Testing',
     'Authenticate installed release verifier toolchain',
     'Plan balanced test shard',
@@ -4651,7 +4655,7 @@ test('CI source gate is least privilege, pinned, sharded with coverage proof, an
   ].join('\n'));
   assert.deepEqual(
     runs.get('Install frozen dependencies'),
-    ['npm ci --ignore-scripts --registry=https://registry.npmjs.org/']
+    ['npm ci --ignore-scripts --prefer-offline --registry=https://registry.npmjs.org/']
   );
   assert.deepEqual(
     runs.get('Verify dependency lifecycle policy'),
@@ -4678,7 +4682,7 @@ test('CI source gate is least privilege, pinned, sharded with coverage proof, an
     'Reject high-severity dependency findings',
   ]) {
     const command = stepName === 'Install frozen dependencies'
-      ? 'npm ci --ignore-scripts --registry=https://registry.npmjs.org/'
+      ? 'npm ci --ignore-scripts --prefer-offline --registry=https://registry.npmjs.org/'
       : 'node scripts/verify-dependency-audit.js';
     assert.equal(workflowStepBlock(workflow, stepName), [
       `      - name: ${stepName}`,
@@ -4700,7 +4704,7 @@ test('CI source gate is least privilege, pinned, sharded with coverage proof, an
   );
   assert.match(
     workflowStepBlock(workflow, 'Install authenticated fixed Chrome for Testing'),
-    /run: node scripts\/ci-chrome\.js install "\$RUNNER_TEMP\/crate-ci-chrome"/u
+    /node scripts\/ci-chrome\.js install "\$RUNNER_TEMP\/crate-ci-chrome"/u
   );
   assert.match(
     workflowStepBlock(workflow, 'Authenticate installed release verifier toolchain'),
