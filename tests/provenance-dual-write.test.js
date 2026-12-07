@@ -1,4 +1,5 @@
 const test = require('node:test');
+if (require('./test-slice-helper').maybeRecompileSliced(module, test, 'provenance-dual-write', 6)) return;
 const assert = require('./bounded-assert');
 const Module = require('module');
 const crypto = require('crypto');
