@@ -1486,6 +1486,19 @@ test('fix round 1 (Neon B2): an asset the REAL batch byte budget stops is carrie
         hardenOwnerOnlyCacheFileSync: () => true,
         cacheSafetyError: () => new Error('cache'),
         writeOwnerOnlyCacheFileSync: (filePath, buffer) => fs.writeFileSync(filePath, buffer),
+        readOwnerOnlyCacheFileAsync: async (filePath) => ({ bytes: await fs.promises.readFile(filePath), stat: fs.statSync(filePath) }),
+        stageOwnerOnlyCacheFileAsync: async (filePath, buffer) => {
+          const tempPath = `${filePath}.tmp`;
+          await fs.promises.writeFile(tempPath, buffer);
+          return { tempPath, writtenIdentity: null, committed: false };
+        },
+        commitStagedOwnerOnlyCacheFileSync: (staged, filePath) => {
+          fs.renameSync(staged.tempPath, filePath);
+          staged.committed = true;
+        },
+        cleanupOwnedCacheFilePathSync: (cleanupPath) => {
+          try { fs.unlinkSync(cleanupPath); } catch (_) {}
+        },
       };
       vm.createContext(context);
       vm.runInContext([
@@ -1927,9 +1940,9 @@ test('fix 6 (Astra r5 High 1, High 4): the write fence and the package path\'s r
   assert.match(ingest, /isCurrent: typeof isItemStale === 'function'\s*\? \(\) => isCurrentForItem\(\) && !isItemStale\(item\)\s*: isCurrentForItem,/);
   // The poll fences by its job's own read number, fallback keys included.
   assert.match(MAIN, /isItemStale: item => noteFigmaImportStaleFileKeys\(projectId, job\)\.has\(item\.figmaFileKey\),/);
-  // The check is the last thing before the synchronous write to the final path.
+  // The check is the last thing before the synchronous commit to the final path.
   const result = extractTopLevelFunction('downloadFigmaAssetResult');
-  assert.match(result, /if \(!isCurrent\(\)\) return \{ failure: 'failed' \};\s*\/\/ Always through a temporary file and a rename[\s\S]*?\n\s*writeOwnerOnlyCacheFileSync\(localPath, buffer/);
+  assert.match(result, /if \(!isCurrent\(\)\) return \{ failure: 'failed' \};\s*\/\/ Always through a temporary file and a rename[\s\S]*?\n\s*commitStagedOwnerOnlyCacheFileSync\(staged, localPath, projectDir/);
   assert.match(extractTopLevelFunction('ingestFigmaAssetsIntoProject'),
     /insertDownloadedFigmaAssetChunk\(projectId, remaining, contextLabel, isCurrent, \{ firstImportRecord: true \}\)/);
   assert.match(extractTopLevelFunction('issuePackageReviewSnapshot'),

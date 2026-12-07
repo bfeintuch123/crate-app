@@ -247,6 +247,17 @@ class CrateSqliteStore {
     // load, save, replace, delete and rollback reload. Liveness checks that
     // need only existence and status read it without parsing project JSON.
     this.projectStatusById = new Map();
+    // Monotonic per-project revision counter kept in step with projectJsonById
+    // on load, save, replace, delete and rollback reload, so caches can check
+    // whether a project changed without object-reference equality or JSON parse.
+    this._projectRevisionSeq = 0;
+    this.projectRevisionById = new Map();
+    // Each project's trimmed outputPath string (or null), kept in step with
+    // projectJsonById so output-folder exclusion checks avoid parsing all projects.
+    this.projectOutputPathById = new Map();
+    // Whether each project has a truthy workingSourceLocators field, so
+    // background pollers avoid parsing project JSON when none exists.
+    this.projectHasWorkingSourceLocatorsById = new Map();
     this.projectOrder = [];
     this.kvCache = new Map();
     this.statCacheWrites = 0;
@@ -258,11 +269,26 @@ class CrateSqliteStore {
   _hydrateMemoryCache() {
     this.projectJsonById.clear();
     this.projectStatusById.clear();
+    this.projectRevisionById.clear();
+    this.projectOutputPathById.clear();
+    this.projectHasWorkingSourceLocatorsById.clear();
     this.projectOrder = [];
     for (const row of this.stmts.selectAllProjects.all()) {
       this.projectOrder.push(row.id);
       this.projectJsonById.set(row.id, row.data_json);
       this.projectStatusById.set(row.id, typeof row.status === 'string' ? row.status : null);
+      this.projectRevisionById.set(row.id, ++this._projectRevisionSeq);
+      let outputPath = null;
+      let hasWorkingSourceLocators = false;
+      try {
+        const parsed = JSON.parse(row.data_json);
+        if (parsed && typeof parsed.outputPath === 'string' && parsed.outputPath.trim()) {
+          outputPath = parsed.outputPath;
+        }
+        hasWorkingSourceLocators = Boolean(parsed && parsed.workingSourceLocators);
+      } catch (_) {}
+      this.projectOutputPathById.set(row.id, outputPath);
+      this.projectHasWorkingSourceLocatorsById.set(row.id, hasWorkingSourceLocators);
     }
     this.kvCache.clear();
   }
@@ -427,6 +453,9 @@ class CrateSqliteStore {
       const prevPos = this.projectOrder.indexOf(project.id);
       if (prevJson !== json || prevPos !== position) {
         const status = typeof project.status === 'string' ? project.status : null;
+        const outputPath = typeof project.outputPath === 'string' && project.outputPath.trim()
+          ? project.outputPath
+          : null;
         this.stmts.upsertProject.run(
           project.id,
           position,
@@ -436,6 +465,9 @@ class CrateSqliteStore {
         );
         this.projectJsonById.set(project.id, json);
         this.projectStatusById.set(project.id, status);
+        this.projectRevisionById.set(project.id, ++this._projectRevisionSeq);
+        this.projectOutputPathById.set(project.id, outputPath);
+        this.projectHasWorkingSourceLocatorsById.set(project.id, Boolean(project.workingSourceLocators));
       }
     }
 
@@ -444,6 +476,9 @@ class CrateSqliteStore {
         this.stmts.deleteProjectById.run(existingId);
         this.projectJsonById.delete(existingId);
         this.projectStatusById.delete(existingId);
+        this.projectRevisionById.delete(existingId);
+        this.projectOutputPathById.delete(existingId);
+        this.projectHasWorkingSourceLocatorsById.delete(existingId);
       }
     }
     this.projectOrder = nextOrder;
@@ -466,6 +501,45 @@ class CrateSqliteStore {
     return this.projectStatusById.get(projectId);
   }
 
+  // Returns the id of the sole project whose stored `status` column is
+  // 'watching', or null when zero or multiple projects are watching.
+  // Separate from getProjectStatusById so callers do not perturb its counters.
+  getSoleWatchingProjectId() {
+    if (this.closed) throw new Error('SQLite store is closed.');
+    let watchingId = null;
+    for (const [id, status] of this.projectStatusById.entries()) {
+      if (status !== 'watching') continue;
+      if (watchingId !== null) return null;
+      watchingId = id;
+    }
+    return watchingId;
+  }
+
+  // Monotonic per-project revision number, or null when no such project exists.
+  getProjectRevisionById(projectId) {
+    if (this.closed) throw new Error('SQLite store is closed.');
+    if (typeof projectId !== 'string' || !projectId) return null;
+    const rev = this.projectRevisionById.get(projectId);
+    return rev === undefined ? null : rev;
+  }
+
+  // Known non-empty project outputPath values without parsing all project JSON.
+  getProjectOutputPaths() {
+    if (this.closed) throw new Error('SQLite store is closed.');
+    const paths = [];
+    for (const id of this.projectOrder) {
+      const outputPath = this.projectOutputPathById.get(id);
+      if (outputPath) paths.push(outputPath);
+    }
+    return paths;
+  }
+
+  hasWorkingSourceLocators(projectId) {
+    if (this.closed) throw new Error('SQLite store is closed.');
+    if (typeof projectId !== 'string' || !projectId) return false;
+    return this.projectHasWorkingSourceLocatorsById.get(projectId) === true;
+  }
+
   upsertProject(project) {
     if (this.closed) throw new Error('SQLite store is closed.');
     if (!project || typeof project !== 'object' || typeof project.id !== 'string' || !project.id) {
@@ -478,6 +552,9 @@ class CrateSqliteStore {
     }
     const position = existingIndex >= 0 ? existingIndex : this.projectOrder.length;
     const status = typeof project.status === 'string' ? project.status : null;
+    const outputPath = typeof project.outputPath === 'string' && project.outputPath.trim()
+      ? project.outputPath
+      : null;
     this.transaction(() => {
       this.stmts.upsertProject.run(
         project.id,
@@ -489,6 +566,9 @@ class CrateSqliteStore {
       if (existingIndex < 0) this.projectOrder.push(project.id);
       this.projectJsonById.set(project.id, json);
       this.projectStatusById.set(project.id, status);
+      this.projectRevisionById.set(project.id, ++this._projectRevisionSeq);
+      this.projectOutputPathById.set(project.id, outputPath);
+      this.projectHasWorkingSourceLocatorsById.set(project.id, Boolean(project.workingSourceLocators));
     });
     return true;
   }
@@ -556,6 +636,9 @@ class CrateSqliteStore {
         this.stmts.deleteAllProjects.run();
         this.projectJsonById.clear();
         this.projectStatusById.clear();
+        this.projectRevisionById.clear();
+        this.projectOutputPathById.clear();
+        this.projectHasWorkingSourceLocatorsById.clear();
         this.projectOrder = [];
         return;
       }

@@ -1366,11 +1366,18 @@ function isPathInsideOrEqual(parentDir, filePath) {
   return relativePath === '' || (!!relativePath && !relativePath.startsWith('..') && !path.isAbsolute(relativePath));
 }
 
-function getKnownPackageOutputPaths(projects = getProjects()) {
+function getKnownPackageOutputPaths(projects = undefined) {
   const paths = [];
-  for (const project of Array.isArray(projects) ? projects : []) {
-    if (project && typeof project.outputPath === 'string' && project.outputPath.trim()) {
-      paths.push(project.outputPath);
+  if (projects === undefined && store && typeof store.getProjectOutputPaths === 'function') {
+    for (const outputPath of store.getProjectOutputPaths()) {
+      if (typeof outputPath === 'string' && outputPath.trim()) paths.push(outputPath);
+    }
+  } else {
+    const sourceProjects = projects === undefined ? getProjects() : projects;
+    for (const project of Array.isArray(sourceProjects) ? sourceProjects : []) {
+      if (project && typeof project.outputPath === 'string' && project.outputPath.trim()) {
+        paths.push(project.outputPath);
+      }
     }
   }
   const quickPackageOutputs = store && typeof store.get === 'function'
@@ -1407,7 +1414,11 @@ function rememberGeneratedPackageOutputPath(outputPath) {
   }
 }
 
-function isAutoCaptureExcludedPath(filePath, projects = getProjects(), outputPaths = null) {
+function isAutoCaptureExcludedPath(
+  filePath,
+  projects = (store && typeof store.getProjectOutputPaths === 'function' ? undefined : getProjects()),
+  outputPaths = null
+) {
   if (typeof filePath !== 'string' || !filePath.trim()) return true;
 
   const segments = getAutoCapturePathSegments(filePath);
@@ -1824,7 +1835,7 @@ function clearPersistedCurrentSessionFilesystemEvidence(project) {
   return changed;
 }
 
-function normalizeAutoCaptureProjectState(project, stageContext = null) {
+function normalizeAutoCaptureProjectState(project, stageContext = null, outputPaths = null, resolvedPathsOut = null) {
   if (!project || typeof project !== 'object') return false;
   const context = stageContext?.project === project ? stageContext : null;
   let changed = clearPersistedCurrentSessionFilesystemEvidence(project);
@@ -1834,7 +1845,14 @@ function normalizeAutoCaptureProjectState(project, stageContext = null) {
   // that were read before any key was computed, so they do not touch the disk. A key is reused only for the same
   // row object with the same raw path, and nothing here is kept after this function returns.
   const rowKeys = new Map();
-  const rememberRowKey = file => { const key = getTrackedFileDedupKey(file); rowKeys.set(file, { rawPath: file.path, key }); return key; };
+  const rememberRowKey = file => {
+    const key = getTrackedFileDedupKey(file);
+    rowKeys.set(file, { rawPath: file.path, key });
+    if (resolvedPathsOut && file && !isScanOnSaveEmbeddedPsdFile(file) && typeof file.path === 'string') {
+      resolvedPathsOut.set(file.path, key);
+    }
+    return key;
+  };
   const rowKeyOf = file => { const known = rowKeys.get(file); return known && known.rawPath === file.path ? known.key : getTrackedFileDedupKey(file); };
 
   if (!Array.isArray(project.files)) {
@@ -1842,7 +1860,7 @@ function normalizeAutoCaptureProjectState(project, stageContext = null) {
     changed = true;
   } else {
     const beforeLength = project.files.length;
-    if (pruneExcludedAutoCapturedFiles(project)) changed = true;
+    if (pruneExcludedAutoCapturedFiles(project, outputPaths)) changed = true;
     if (cleanupBroadObserverProjectState(project)) changed = true;
     project.files = deduplicateFiles(project.files, rememberRowKey);
     if (project.files.length !== beforeLength) changed = true;
@@ -3179,9 +3197,13 @@ function classifyLiveObservedFile(project, fileEntry, observation = {}, stageInd
 
   const index = stageIndex?.project === project ? stageIndex : null;
   const evidence = normalizeLiveEvidence(project, fileEntry, observation, normalizedPath, index?.context);
-  const excludedByGeneratedOutput = index ? index.context.isExcluded(fileEntry.path) : observation.projectCollection
-    ? isAutoCaptureExcludedPath(fileEntry.path, observation.projectCollection)
-    : isAutoCaptureExcludedPath(fileEntry.path);
+  const excludedByGeneratedOutput = index
+    ? index.context.isExcluded(fileEntry.path)
+    : observation.outputPaths
+      ? isAutoCaptureExcludedPath(fileEntry.path, [], observation.outputPaths)
+      : observation.projectCollection
+        ? isAutoCaptureExcludedPath(fileEntry.path, observation.projectCollection)
+        : isAutoCaptureExcludedPath(fileEntry.path);
   if (excludedByGeneratedOutput) {
     const reason = 'crate-output-path';
     return {
@@ -3395,7 +3417,7 @@ function stageLiveObservedFile(project, fileEntry, observation = {}, stageIndex 
   return { ...classification, changed: false, evidenceChanged, file: fileEntry };
 }
 
-function pruneExcludedAutoCapturedFiles(project) {
+function pruneExcludedAutoCapturedFiles(project, precomputedOutputPaths = null) {
   if (!project || !Array.isArray(project.files)) return false;
 
   const before = project.files.length;
@@ -3403,10 +3425,10 @@ function pruneExcludedAutoCapturedFiles(project) {
   // per row: the default argument of isAutoCaptureExcludedPath re-read and
   // re-normalized every project for each row.  Nothing in this filter
   // changes the store, and the list lives only for this call.
-  let outputPaths = null;
+  let outputPaths = precomputedOutputPaths;
   project.files = project.files.filter(file => {
     if (!file || file.source === 'manual-browse' || file.source === 'manual') return true;
-    if (outputPaths === null) outputPaths = getKnownPackageOutputPaths(getProjects());
+    if (outputPaths === null) outputPaths = getKnownPackageOutputPaths();
     return !isAutoCaptureExcludedPath(file.path, [], outputPaths);
   });
   return project.files.length !== before;
@@ -6107,18 +6129,20 @@ function getValidPsdExtractionReceiptParent(row) {
   return receipt.parentPath;
 }
 
-function getWorkingSourceMembership(project, packageFiles = null) {
+function getWorkingSourceMembership(project, packageFiles = null, options = null) {
   // Path lookups for this one synchronous call: each raw path is resolved once and each route key hashed once
   // (the key of a logical embedded row still resolves its parent itself). The table is local to the call and
   // nothing reads it afterwards. getExcludedOwnerSelections, which callers run after this returns, and the two
   // helpers it uses (ownerCandidateKeys, recordedOwnerKeys) resolve paths themselves.
   const resolvedPaths = new Map(), routeKeys = new Map();
-  const pathOf = rawPath => {
-    if (typeof rawPath !== 'string') return normalizeTrackedFilePath(rawPath);
-    let resolved = resolvedPaths.get(rawPath);
-    if (resolved === undefined) { resolved = normalizeTrackedFilePath(rawPath); resolvedPaths.set(rawPath, resolved); }
-    return resolved;
-  };
+  const pathOf = typeof options?.pathOf === 'function'
+    ? options.pathOf
+    : rawPath => {
+      if (typeof rawPath !== 'string') return normalizeTrackedFilePath(rawPath);
+      let resolved = resolvedPaths.get(rawPath);
+      if (resolved === undefined) { resolved = normalizeTrackedFilePath(rawPath); resolvedPaths.set(rawPath, resolved); }
+      return resolved;
+    };
   const dedupKeyOf = file => getTrackedFileDedupKey(file, pathOf);
   const routeKeyOf = file => {
     const sourceKey = dedupKeyOf(file);
@@ -6127,7 +6151,10 @@ function getWorkingSourceMembership(project, packageFiles = null) {
   };
   const selectionOf = file => getWorkingSourceSelection(project, file, routeKeyOf(file));
   const verificationOf = file => getWorkingSourceVerification(project, file, routeKeyOf(file));
-  const scopedProject = getIllustratorScopedProjectView(project);
+  const scopedProject = options?.scopedProject || getIllustratorScopedProjectView(project, pathOf);
+  const exclusionContext = options?.exclusionContext?.project === project
+    ? options.exclusionContext
+    : (typeof createAssetReviewExclusionContext === 'function' ? createAssetReviewExclusionContext(project) : null);
   const files = deduplicateFiles(scopedProject?.files || [], dedupKeyOf);
   const engaged = hasWorkingSourceSelectionState(project);
   // Whether the exclusion rule below applies to this project. Kept separate
@@ -6274,7 +6301,7 @@ function getWorkingSourceMembership(project, packageFiles = null) {
   const keptAsRequired = key => requiredByPath.has(key) && (engaged || recoveryGuardPaths.has(key));
   const reviewExcludedMemo = new Map();
   const isReviewExcluded = file => {
-    if (!reviewExcludedMemo.has(file)) reviewExcludedMemo.set(file, isAssetReviewFileExcluded(project, file));
+    if (!reviewExcludedMemo.has(file)) reviewExcludedMemo.set(file, isAssetReviewFileExcluded(project, file, exclusionContext));
     return reviewExcludedMemo.get(file);
   };
   const unretainedExcludedRoots = new Map(), excludedDocuments = new Map(), excludedAssetDocumentKeys = new Set();
@@ -6499,7 +6526,7 @@ function getWorkingSourceMembership(project, packageFiles = null) {
         : file.source === 'psd-embedded' && !file.psdResource ? file.assetBaselineSourcePath : null;
       const parent = pathOf(legacyParent);
       if (parent && (facts.get(dedupKeyOf(file))?.included ||
-          (!(files.includes(file)) && !isAssetReviewFileExcluded(project, file) && includedSourcePaths.has(parent)))) {
+          (!(files.includes(file)) && !isAssetReviewFileExcluded(project, file, exclusionContext) && includedSourcePaths.has(parent)))) {
         includedLegacyParentPaths.add(parent);
       }
     }
@@ -6543,15 +6570,20 @@ function getWorkingSourceMembership(project, packageFiles = null) {
 }
 
 // Fence disk-dependent presentation facts after the earlier byte hashes.
-function captureWorkingSourcePresentationDiskInput(files, membership) {
+function captureWorkingSourcePresentationDiskInput(files, membership, pathOf = null) {
   const paths = new Set();
   for (const file of files) {
     const sourcePath = isScanOnSaveEmbeddedPsdFile(file) ? file.parentPsd || file.path : file.path;
     if (typeof sourcePath === 'string' && path.isAbsolute(sourcePath)) paths.add(sourcePath);
   }
   for (const required of membership.requiredByPath.values()) paths.add(required.path);
+  // Fresh per-call parent directory cache: each unique parent directory is
+  // statted and realpathed once per fence call (pre- and post-await fences
+  // still verify parents independently to catch swaps across the await).
+  const parentCache = new Map();
+  const fingerprintOptions = typeof pathOf === 'function' ? { parentCache, pathOf } : { parentCache };
   return crypto.createHash('sha256').update(JSON.stringify({
-    disk: [...paths].sort().map(sourcePath => [sourcePath, getPackageReviewSourceFingerprint(sourcePath)]),
+    disk: [...paths].sort().map(sourcePath => [sourcePath, getPackageReviewSourceFingerprint(sourcePath, fingerprintOptions)]),
     facts: [...membership.facts], counts: membership.counts, blocked: membership.blocked,
   })).digest('hex');
 }
@@ -7815,7 +7847,7 @@ function getWorkingFileChoicePresentation(project) {
   const summary = { version: 1, blocked: hasWorkingSourceRecoveryHold(project) || obligations.blocked, remaining: obligations.pending.length,
     limited: obligations.pending.length > 128, recoveryRequired: obligations.invalid,
     recoveryRevision: obligations.invalid ? getWorkingFileChoiceRecoveryRevision(project) : null };
-  if (obligations.invalid) return { ...summary, choices: [] };
+  if (obligations.invalid || obligations.pending.length === 0) return { ...summary, choices: [] };
   const files = getIllustratorScopedProjectView(project)?.files || [];
   const byKey = new Map();
   for (const file of files) {
@@ -8283,8 +8315,9 @@ function createWorkingMediaAttribution(project, sourcePath) {
 
 // Display current verified relationships independently from historical capture
 // labels and from the conservative package-obligation graph. No selection change.
-function getCurrentWorkingFileAttribution(project) {
-  const files = getIllustratorScopedProjectView(project)?.files || [];
+function getCurrentWorkingFileAttribution(project, scopedProjectOverride = null, pathOfOverride = null) {
+  const pathOf = typeof pathOfOverride === 'function' ? pathOfOverride : normalizeTrackedFilePath;
+  const files = (scopedProjectOverride || getIllustratorScopedProjectView(project, pathOf))?.files || [];
   const edges = new Map(), result = new Map();
   for (const file of files.filter(isWorkingSourceFile)) {
     const receipt = getWorkingSourceVerification(project, file);
@@ -8295,13 +8328,13 @@ function getCurrentWorkingFileAttribution(project) {
         const identity = row && typeof row.path === 'string' && getWorkingMediaDiskIdentity(row.path);
         return identity && row.identity && Object.entries(identity).every(([key, value]) => row.identity[key] === value);
       }).map(row => row.path) : [];
-    edges.set(normalizeTrackedFilePath(file.path), [...(receipt.requiredReferences || []).map(ref => ref.path),
+    edges.set(pathOf(file.path), [...(receipt.requiredReferences || []).map(ref => ref.path),
       ...(receipt.requiredEmbeddedOutputs || []).map(output => output.path), ...mediaPaths]);
   }
   for (const root of files.filter(file => isWorkingSourceFile(file) && getWorkingSourceSelection(project, file).state === 'selected')) {
-    const rootPath = normalizeTrackedFilePath(root.path), seen = new Set([rootPath]), queue = [rootPath];
+    const rootPath = pathOf(root.path), seen = new Set([rootPath]), queue = [rootPath];
     for (let i = 0; i < queue.length; i++) for (const target of edges.get(queue[i]) || []) {
-      const key = normalizeTrackedFilePath(target);
+      const key = pathOf(target);
       if (!key || seen.has(key)) continue;
       seen.add(key); queue.push(key);
       const parents = result.get(key) || new Map();
@@ -8618,10 +8651,11 @@ function isWorkingSourceContinuationDecisionCurrent(project, current) {
     decision.successorSelectionRevision === getWorkingSourceSelection(project, current.successor).revision;
 }
 
-function getWorkingSourceContinuationPresentation(project, packageFiles = null) {
-  const candidates = [], packageKeys = packageFiles && new Set(packageFiles.map(file => getAssetBaselineSourceRecoveryRouteKey(project, file)));
-  const membership = getWorkingSourceMembership(project);
+function getWorkingSourceContinuationPresentation(project, packageFiles = null, membershipOverride = null) {
   const identities = Object.keys(project?.workingSourceContinuations?.pairs || {}).slice(0, 256);
+  if (identities.length === 0) return { version: WORKING_SOURCE_CONTINUATION_VERSION, capability: 'pair-choice-v1', candidates: [] };
+  const candidates = [], packageKeys = packageFiles && new Set(packageFiles.map(file => getAssetBaselineSourceRecoveryRouteKey(project, file)));
+  const membership = membershipOverride || getWorkingSourceMembership(project);
   const route = pair => JSON.stringify([pair.predecessorKey, pair.successorKey]);
   const currentRoutes = new Set(identities.map(identity => getCurrentWorkingSourceContinuationPair(project, identity))
     .filter(Boolean).map(current => route(current.pair)));
@@ -9174,10 +9208,23 @@ function getCurrentFileVisualProjectCache(projectId, project) {
     !cache ||
     cache.epoch !== getFileVisualProjectCacheEpoch(projectId) ||
     cache.generation !== fileVisualProjectCacheGeneration ||
+    cache.illustratorScope !== getIllustratorActivationScope(projectId)
+  ) return null;
+  if (typeof store?.getProjectRevisionById === 'function') {
+    const currentRevision = store.getProjectRevisionById(projectId);
+    if (
+      cache.projectRevision === null ||
+      cache.projectRevision === undefined ||
+      currentRevision === null ||
+      cache.projectRevision !== currentRevision ||
+      (project && project.id !== projectId)
+    ) return null;
+    return cache;
+  }
+  if (
     cache.project !== project ||
     cache.files !== project?.files ||
-    cache.pendingFiles !== project?.pendingFiles ||
-    cache.illustratorScope !== getIllustratorActivationScope(projectId)
+    cache.pendingFiles !== project?.pendingFiles
   ) return null;
   return cache;
 }
@@ -9250,13 +9297,20 @@ async function createProjectFileVisualRevision(projectId, file) {
   }
 }
 
-async function createRendererFilePresentation(project, file, membership = getWorkingSourceMembership(project), attribution = null) {
+async function createRendererFilePresentation(project, file, membership = getWorkingSourceMembership(project), attribution = null, options = null) {
+  const pathOf = typeof options?.pathOf === 'function' ? options.pathOf : normalizeTrackedFilePath;
+  const exclusionContext = options?.exclusionContext || null;
+  const figmaSourceIdentityCache = options?.figmaSourceIdentityCache instanceof Map ? options.figmaSourceIdentityCache : null;
   const ext = (file?.ext || path.extname(file?.path || file?.name || '') || '').toLowerCase();
   const captureEvidence = file?.captureEvidence && typeof file.captureEvidence === 'object'
     ? file.captureEvidence
     : {};
-  const evidenceKey = typeof file?.path === 'string' && file.path
-    ? getLiveEvidenceKeyHash(normalizeTrackedFilePath(file.path))
+  const isEmbeddedPsd = isScanOnSaveEmbeddedPsdFile(file);
+  const normalizedFilePath = typeof file?.path === 'string' && file.path
+    ? pathOf(file.path)
+    : '';
+  const evidenceKey = normalizedFilePath
+    ? getLiveEvidenceKeyHash(normalizedFilePath)
     : null;
   const ledgerEvidence = evidenceKey && project?.liveEvidenceLedger?.candidates?.[evidenceKey]?.latest;
   const scopedAppFamily = getScopedFileAppFamily(project, file);
@@ -9281,9 +9335,19 @@ async function createRendererFilePresentation(project, file, membership = getWor
   const figmaFileKey = typeof file?.figmaFileKey === 'string' && file.figmaFileKey.trim()
     ? file.figmaFileKey.trim()
     : (typeof file?.fileKey === 'string' && file.fileKey.trim() ? file.fileKey.trim() : null);
-  const figmaSourceIdentity = appFamily === 'figma'
-    ? createFigmaSourceIdentity(project.id, figmaFileKey)
+  let figmaSourceIdentity = null;
+  if (appFamily === 'figma' && figmaFileKey) {
+    if (figmaSourceIdentityCache && figmaSourceIdentityCache.has(figmaFileKey)) {
+      figmaSourceIdentity = figmaSourceIdentityCache.get(figmaFileKey);
+    } else {
+      figmaSourceIdentity = createFigmaSourceIdentity(project.id, figmaFileKey);
+      if (figmaSourceIdentityCache) figmaSourceIdentityCache.set(figmaFileKey, figmaSourceIdentity);
+    }
+  }
+  const requiredSources = !isEmbeddedPsd && normalizedFilePath
+    ? membership.requiredByPath?.get(normalizedFilePath)?.sources
     : null;
+  const dedupKey = isEmbeddedPsd ? getTrackedFileDedupKey(file) : normalizedFilePath;
   return {
     name: typeof file?.name === 'string' && file.name ? file.name : 'Untitled file',
     ext,
@@ -9291,19 +9355,19 @@ async function createRendererFilePresentation(project, file, membership = getWor
     linked: DEPENDENCY_CAPTURE_SOURCES.has(getFileCaptureSource(file)),
     appFamily,
     sourceName,
-    ...(attribution && !isScanOnSaveEmbeddedPsdFile(file) ? { currentWorkingSources: [...(attribution.get(normalizeTrackedFilePath(file.path)) || [])].map(([identity, name]) => ({ identity, name })) } : {}),
+    ...(attribution && !isEmbeddedPsd ? { currentWorkingSources: [...(attribution.get(normalizedFilePath) || [])].map(([identity, name]) => ({ identity, name })) } : {}),
     ...(figmaSourceIdentity ? { figmaSourceIdentity } : {}),
-    ...(!isScanOnSaveEmbeddedPsdFile(file) && membership.requiredByPath?.get(normalizeTrackedFilePath(file?.path))?.sources.size ? {
+    ...(requiredSources?.size ? {
       // Presentation-only grouping uses existing dependency identities, never names.
-      requiredSourceIdentities: [...membership.requiredByPath.get(normalizeTrackedFilePath(file.path)).sources.values()]
+      requiredSourceIdentities: [...requiredSources.values()]
         .map(source => createProjectFileVisualIdentity(project.id, source)).filter(Boolean),
     } : {}),
     assetOrigin: ASSET_ORIGINS.has(file?.assetOrigin) ? file.assetOrigin : null,
     projectRole: PROJECT_FILE_ROLES.has(file?.projectRole) ? file.projectRole : inferProjectFileRole(file),
     protectedSource: isProjectAssetBaselineSource(file),
-    ...(membership.facts.get(getTrackedFileDedupKey(file)) || {}),
+    ...(membership.facts.get(dedupKey) || {}),
     sourceRecoveryAllowed: await isFailedRequiredAssetBaselineSource(project, file),
-    excluded: isAssetReviewFileExcluded(project, file),
+    excluded: isAssetReviewFileExcluded(project, file, exclusionContext),
     visualIdentity: createProjectFileVisualIdentity(project.id, file),
     visualRevision: await createProjectFileVisualRevision(project.id, file),
   };
@@ -9330,36 +9394,70 @@ function getWorkingSourceDisplayOrder(project) {
 
 async function getProjectAssetWorkspace(projectId, retryCount = 0) {
   if (typeof projectId !== 'string' || !projectId || projectId.length > 128) return null;
+  const makeSyncPathOf = () => {
+    if (typeof normalizeTrackedFilePath !== 'function') return null;
+    const cache = new Map();
+    return rawPath => {
+      if (typeof rawPath !== 'string') return normalizeTrackedFilePath(rawPath);
+      let resolved = cache.get(rawPath);
+      if (resolved === undefined) {
+        resolved = normalizeTrackedFilePath(rawPath);
+        cache.set(rawPath, resolved);
+      }
+      return resolved;
+    };
+  };
+  const makeExclusionContext = targetProject => ({
+    project: targetProject,
+    excludedKeys: new Set(targetProject?.excludedAssetKeys || []),
+    individualContentExclusions: null,
+  });
   const workspaceAccountGeneration = accountSession?.generation;
   await refreshWorkingSourceLocators(projectId);
   await refreshWorkingSourceVerification(projectId);
   const project = getProjectByIdFast(projectId);
-  const scopedProject = project && getIllustratorScopedProjectView(project);
+  const projectRevision = typeof store?.getProjectRevisionById === 'function'
+    ? store.getProjectRevisionById(projectId)
+    : null;
+  const preSelectionPathOf = makeSyncPathOf();
+  const scopedProject = project && getIllustratorScopedProjectView(project, preSelectionPathOf);
   if (!project || !scopedProject) return null;
   const projectFiles = project.files;
   const projectPendingFiles = project.pendingFiles;
   const projectExcludedPendingFiles = project.excludedPendingFiles;
-  const selectionSignature = getPackageSelectionInputSignature(project);
+  const selectionSignature = getPackageSelectionInputSignature(project, false, scopedProject);
   const illustratorScope = getIllustratorActivationScope(projectId);
   const cacheEpoch = getFileVisualProjectCacheEpoch(projectId);
   const cacheGeneration = fileVisualProjectCacheGeneration;
   const workspaceActivationToken = getActiveWatchingActivationToken(projectId);
   const workspaceSubscription = acceptedSourceWatchSubscriptions.get(projectId);
-  const packageFiles = await selectProjectFilesForPackagingSnapshot(project);
+  const preSelectionExclusionContext = makeExclusionContext(project);
+  const packageFiles = await selectProjectFilesForPackagingSnapshot(project, {
+    scopedProject,
+    pathOf: preSelectionPathOf,
+    exclusionContext: preSelectionExclusionContext,
+  });
 
   // Filtering can await source-session evidence. Revalidate the exact state
   // captured above before using its result or building presentation data.
   const currentProjectAfterSelection = getProjectByIdFast(projectId);
+  const postSelectionRevision = typeof store?.getProjectRevisionById === 'function'
+    ? store.getProjectRevisionById(projectId)
+    : null;
+  const postSelectionPathOf = makeSyncPathOf();
+  const scopedProjectAfterSelection = currentProjectAfterSelection
+    && getIllustratorScopedProjectView(currentProjectAfterSelection, postSelectionPathOf);
   const selectionProjectionIsFresh = (
     accountSession?.generation === workspaceAccountGeneration && accountSession?.canUseWorkspace() &&
     getActiveWatchingActivationToken(projectId) === workspaceActivationToken &&
     acceptedSourceWatchSubscriptions.get(projectId) === workspaceSubscription &&
     getFileVisualProjectCacheEpoch(projectId) === cacheEpoch &&
     fileVisualProjectCacheGeneration === cacheGeneration &&
+    (projectRevision === null || postSelectionRevision === projectRevision) &&
     project.files === projectFiles &&
     project.pendingFiles === projectPendingFiles &&
     project.excludedPendingFiles === projectExcludedPendingFiles &&
-    selectionSignature === getPackageSelectionInputSignature(currentProjectAfterSelection) &&
+    selectionSignature === getPackageSelectionInputSignature(currentProjectAfterSelection, false, scopedProjectAfterSelection) &&
     getIllustratorActivationScope(projectId) === illustratorScope &&
     currentProjectAfterSelection
   );
@@ -9370,23 +9468,38 @@ async function getProjectAssetWorkspace(projectId, retryCount = 0) {
 
   // Disk-dependent attribution must observe the same post-filter source state
   // as membership and presentation. The selector can await while files change.
-  const attribution = getCurrentWorkingFileAttribution(currentProjectAfterSelection);
-  const membership = getWorkingSourceMembership(project, packageFiles);
+  const postSelectionExclusionContext = makeExclusionContext(project);
+  const attribution = getCurrentWorkingFileAttribution(
+    currentProjectAfterSelection,
+    scopedProjectAfterSelection,
+    postSelectionPathOf
+  );
+  const membership = getWorkingSourceMembership(project, packageFiles, {
+    scopedProject,
+    pathOf: postSelectionPathOf,
+    exclusionContext: postSelectionExclusionContext,
+  });
   const presentedFiles = [...(scopedProject.files || []), ...(scopedProject.pendingFiles || [])];
-  const diskInput = captureWorkingSourcePresentationDiskInput(presentedFiles, membership);
+  const diskInput = captureWorkingSourcePresentationDiskInput(presentedFiles, membership, postSelectionPathOf);
+  const figmaSourceIdentityCache = new Map();
+  const presentationOptions = {
+    pathOf: postSelectionPathOf,
+    exclusionContext: postSelectionExclusionContext,
+    figmaSourceIdentityCache,
+  };
   const files = await Promise.all((scopedProject.files || []).map(async (file, sourceIndex) => ({
-    ...(await createRendererFilePresentation(project, file, membership, attribution)),
+    ...(await createRendererFilePresentation(project, file, membership, attribution, presentationOptions)),
     sourceIndex,
   })));
   const pendingFiles = await Promise.all((scopedProject.pendingFiles || []).map(async (file, sourceIndex) => ({
-    ...(await createRendererFilePresentation(project, file, membership, attribution)),
+    ...(await createRendererFilePresentation(project, file, membership, attribution, presentationOptions)),
     sourceIndex,
   })));
   // Excluded Needs Review records: Excluded rows of Added origin with one [+].
   // They are never working files or package members until Include accepts them.
   const excludedPendingEntries = getProjectedExcludedPendingEntries(project, scopedProject);
   const excludedPendingFiles = await Promise.all(excludedPendingEntries.map(async (entry, sourceIndex) => ({
-    ...(await createRendererFilePresentation(project, entry, membership, null)),
+    ...(await createRendererFilePresentation(project, entry, membership, null, presentationOptions)),
     assetOrigin: 'added',
     projectRole: 'asset',
     protectedSource: false,
@@ -9419,26 +9532,46 @@ async function getProjectAssetWorkspace(projectId, retryCount = 0) {
   // after a concurrent project update. Retry once so the renderer receives a
   // current snapshot; repeated churn fails closed instead of returning stale data.
   const currentProject = getProjectByIdFast(projectId);
+  const postPresentationRevision = typeof store?.getProjectRevisionById === 'function'
+    ? store.getProjectRevisionById(projectId)
+    : null;
+  // Fresh synchronous window after the presentation awaits: never reuse earlier paths.
+  const postPresentationPathOf = makeSyncPathOf();
+  const scopedCurrentProject = currentProject
+    && getIllustratorScopedProjectView(currentProject, postPresentationPathOf);
+  const postPresentationExclusionContext = currentProject ? makeExclusionContext(currentProject) : null;
   const workspaceIsFresh = (
     accountSession?.generation === workspaceAccountGeneration && accountSession?.canUseWorkspace() &&
     getActiveWatchingActivationToken(projectId) === workspaceActivationToken &&
     acceptedSourceWatchSubscriptions.get(projectId) === workspaceSubscription &&
     getFileVisualProjectCacheEpoch(projectId) === cacheEpoch &&
     fileVisualProjectCacheGeneration === cacheGeneration &&
+    (projectRevision === null || postPresentationRevision === projectRevision) &&
     project.files === projectFiles &&
     project.pendingFiles === projectPendingFiles &&
     project.excludedPendingFiles === projectExcludedPendingFiles &&
-    selectionSignature === getPackageSelectionInputSignature(currentProject) &&
+    selectionSignature === getPackageSelectionInputSignature(currentProject, false, scopedCurrentProject) &&
     getIllustratorActivationScope(projectId) === illustratorScope &&
-    currentProject && diskInput === captureWorkingSourcePresentationDiskInput(presentedFiles,
-      getWorkingSourceMembership(currentProject, packageFiles))
+    currentProject && diskInput === captureWorkingSourcePresentationDiskInput(
+      presentedFiles,
+      getWorkingSourceMembership(currentProject, packageFiles, {
+        scopedProject: scopedCurrentProject,
+        pathOf: postPresentationPathOf,
+        exclusionContext: postPresentationExclusionContext,
+      }),
+      postPresentationPathOf
+    )
   );
   if (!workspaceIsFresh) {
     if (accountSession?.generation !== workspaceAccountGeneration || !accountSession?.canUseWorkspace()) return null;
     return retryCount < 2 ? getProjectAssetWorkspace(projectId, retryCount + 1) : null;
   }
   syncAcceptedSourceWatchSubscriptions(projectId);
-  const watchMembership = getWorkingSourceMembership(currentProject);
+  const watchMembership = getWorkingSourceMembership(currentProject, null, {
+    scopedProject: scopedCurrentProject,
+    pathOf: postPresentationPathOf,
+    exclusionContext: postPresentationExclusionContext,
+  });
   for (const [index, file] of (scopedProject.files || []).entries()) {
     files[index].watchCoverage = getWorkingSourceWatchCoverage(currentProject, file, watchMembership);
   }
@@ -9449,6 +9582,7 @@ async function getProjectAssetWorkspace(projectId, retryCount = 0) {
     fileVisualProjectCache.set(projectId, {
       epoch: cacheEpoch,
       generation: cacheGeneration,
+      projectRevision,
       project,
       files: projectFiles,
       pendingFiles: projectPendingFiles,
@@ -9465,7 +9599,15 @@ async function getProjectAssetWorkspace(projectId, retryCount = 0) {
       ? trackedFile.key.trim()
       : null;
     const displayName = sanitizeRendererSourceName(trackedFile?.displayName || trackedFile?.name) || 'Figma file';
-    const figmaSourceIdentity = createFigmaSourceIdentity(project.id, figmaFileKey);
+    let figmaSourceIdentity = null;
+    if (figmaFileKey) {
+      if (figmaSourceIdentityCache.has(figmaFileKey)) {
+        figmaSourceIdentity = figmaSourceIdentityCache.get(figmaFileKey);
+      } else {
+        figmaSourceIdentity = createFigmaSourceIdentity(project.id, figmaFileKey);
+        figmaSourceIdentityCache.set(figmaFileKey, figmaSourceIdentity);
+      }
+    }
     let sessionEntry = null;
     try {
       sessionEntry = trackedFile && typeof trackedFile === 'object'
@@ -9498,12 +9640,14 @@ async function getProjectAssetWorkspace(projectId, retryCount = 0) {
     watchCoverage: { accountGeneration: workspaceAccountGeneration,
       activationToken: workspaceActivationToken, exactPathLimit: MAX_ACCEPTED_SOURCE_WATCH_PATHS,
       nativeDelivery: 'unverified' },
-    sourceContinuation: getWorkingSourceContinuationPresentation(project),
+    sourceContinuation: getWorkingSourceContinuationPresentation(project, null, watchMembership),
     workingFileChoices: getWorkingFileChoicePresentation(project),
     workingSourceDisplayOrder: getWorkingSourceDisplayOrder(project),
     // PR #385 (P3): what the Existing Assets controls may do, and the key of
     // the batch shown (sent back with a choice).
-    ...((existingAssetsDecision => (existingAssetsDecision ? { existingAssetsDecision } : {}))(getExistingAssetsDecisionPresentation(project))),
+    ...((existingAssetsDecision => (existingAssetsDecision ? { existingAssetsDecision } : {}))(
+      getExistingAssetsDecisionPresentation(currentProject, watchMembership, postPresentationExclusionContext, postPresentationPathOf)
+    )),
   };
 }
 
@@ -9536,7 +9680,11 @@ function resolveProjectOwnedFileVisualRecord(projectId, visualIdentity, projectO
     typeof projectId !== 'string' || projectId.length === 0 || projectId.length > 128 ||
     typeof visualIdentity !== 'string' || !FILE_VISUAL_ID_PATTERN.test(visualIdentity)
   ) return null;
-  const project = projectOverride || getProjects().find(item => item && item.id === projectId);
+  if (!projectOverride && typeof store?.getProjectRevisionById === 'function') {
+    const fastCached = getCurrentFileVisualProjectCache(projectId, null);
+    if (fastCached) return fastCached.visualRecords.get(visualIdentity)?.file || null;
+  }
+  const project = projectOverride || getProjectByIdFast(projectId);
   const cached = getCurrentFileVisualProjectCache(projectId, project);
   if (cached) return cached.visualRecords.get(visualIdentity)?.file || null;
   const scopedProject = project && getIllustratorScopedProjectView(project);
@@ -9954,6 +10102,29 @@ function getProjectOwnedFileVisualRequestError({
   requestProject,
   requestFile,
 }) {
+  const usesRevisionCache = typeof store?.getProjectRevisionById === 'function';
+  if (usesRevisionCache && typeof projectId === 'string') {
+    const fastCache = getCurrentFileVisualProjectCache(projectId, null);
+    if (fastCache) {
+      const fastRecord = fastCache.visualRecords.get(visualIdentity);
+      if (!fastRecord) return { error: 'not_found' };
+      const currentFile = fastRecord.file;
+      const identityChanged = (
+        fastCache.project?.id !== requestProject?.id ||
+        currentFile.name !== requestFile?.name ||
+        currentFile.path !== requestFile?.path ||
+        currentFile.addedAt !== requestFile?.addedAt ||
+        currentFile.assetOrigin !== requestFile?.assetOrigin ||
+        currentFile.projectRole !== requestFile?.projectRole
+      );
+      if (
+        getFileVisualProjectCacheEpoch(projectId) !== requestEpoch ||
+        identityChanged ||
+        fastRecord.visualRevision !== visualRevision
+      ) return { error: 'stale_visual' };
+      return null;
+    }
+  }
   const usesPerProjectStore = typeof store?.getProjectById === 'function';
   let currentProject = null;
   if (typeof projectId === 'string') {
@@ -9995,10 +10166,17 @@ function getProjectOwnedFileVisualRequestError({
 }
 
 async function getProjectOwnedFileVisual(projectId, visualIdentity, visualRevision) {
-  const project = typeof projectId === 'string' ? getProjects().find(item => item && item.id === projectId) : null;
-  const cached = getCurrentFileVisualProjectCache(projectId, project);
+  let cached = typeof projectId === 'string' && typeof store?.getProjectRevisionById === 'function'
+    ? getCurrentFileVisualProjectCache(projectId, null)
+    : null;
+  const project = cached
+    ? cached.project
+    : (typeof projectId === 'string' ? getProjectByIdFast(projectId) : null);
+  if (!cached) cached = getCurrentFileVisualProjectCache(projectId, project);
   const cachedRecord = cached?.visualRecords.get(visualIdentity) || null;
-  const file = resolveProjectOwnedFileVisualRecord(projectId, visualIdentity, project);
+  const file = cachedRecord
+    ? cachedRecord.file
+    : resolveProjectOwnedFileVisualRecord(projectId, visualIdentity, project);
   if (!file) return { error: 'not_found' };
   const requestEpoch = getFileVisualProjectCacheEpoch(projectId);
   if (
@@ -10074,21 +10252,38 @@ function getAssetReviewContentFingerprint(file) {
     return value;
   } catch (_) { return null; }
 }
-function getIndividualAssetContentExclusions(project) {
-  const excluded = new Set(project?.excludedAssetKeys || []), values = new Set();
+function createAssetReviewExclusionContext(project) {
+  return {
+    project,
+    excludedKeys: new Set(project?.excludedAssetKeys || []),
+    individualContentExclusions: null,
+  };
+}
+function getIndividualAssetContentExclusions(project, exclusionContext = null) {
+  const ctx = exclusionContext && exclusionContext.project === project ? exclusionContext : null;
+  if (ctx && ctx.individualContentExclusions !== null) return ctx.individualContentExclusions;
+  const excluded = ctx ? ctx.excludedKeys : new Set(project?.excludedAssetKeys || []);
+  const values = new Set();
+  if (excluded.size === 0) {
+    if (ctx) ctx.individualContentExclusions = values;
+    return values;
+  }
   for (const file of project?.files || []) {
     if (!excluded.has(getAssetReviewExclusionKey(file)) || inferProjectFileRole(file) !== 'asset') continue;
     if (project.assetBaseline?.decision === 'skip' && file.assetOrigin === 'existing' && !file.individualContentExclusion) continue;
     const fingerprint = file.individualContentExclusion || getAssetReviewContentFingerprint(file);
     if (isPackageContentFingerprint(fingerprint)) values.add(fingerprint);
   }
+  if (ctx) ctx.individualContentExclusions = values;
   return values;
 }
-function isAssetReviewFileExcluded(project, file) {
+function isAssetReviewFileExcluded(project, file, exclusionContext = null) {
+  const ctx = exclusionContext && exclusionContext.project === project ? exclusionContext : null;
   const key = getAssetReviewExclusionKey(file);
-  if (key && new Set(project?.excludedAssetKeys || []).has(key)) return true;
+  const excludedKeys = ctx ? ctx.excludedKeys : new Set(project?.excludedAssetKeys || []);
+  if (key && excludedKeys.has(key)) return true;
   if (!file || inferProjectFileRole(file) !== 'asset') return false;
-  const excluded = getIndividualAssetContentExclusions(project);
+  const excluded = getIndividualAssetContentExclusions(project, ctx);
   if (!excluded.size) return false;
   const fingerprint = getAssetReviewContentFingerprint(file);
   return !!(fingerprint && fingerprint !== file.individualContentInclude && excluded.has(fingerprint));
@@ -10097,9 +10292,9 @@ function isAssetReviewFileExcluded(project, file) {
 // Whether the package leaves this row out, by the same test as
 // selectProjectFilesForPackagingSnapshot: its working-source fact is not
 // included, or it is excluded for review and not kept as a required dependency.
-function isAssetEffectivelyExcluded(project, membership, file) {
-  const fact = membership?.facts.get(getTrackedFileDedupKey(file));
-  return (!!fact && !fact.included) || (isAssetReviewFileExcluded(project, file) && !fact?.includedAsDependency);
+function isAssetEffectivelyExcluded(project, membership, file, exclusionContext = null, pathOf = null) {
+  const fact = membership?.facts.get(getTrackedFileDedupKey(file, pathOf));
+  return (!!fact && !fact.included) || (isAssetReviewFileExcluded(project, file, exclusionContext) && !fact?.includedAsDependency);
 }
 
 function getProjectAssetBaselineSourceKeys(project, startedAt) {
@@ -10641,15 +10836,30 @@ function canChangeSettledExistingAssetsBatch(project) {
 // overrides through effective exclusion, label, page and scope).  It is
 // derived from the project itself, so no normalization can lose it, and any
 // change that alters what the batch does changes the key.
-function computeExistingAssetsPopulationKey(project) {
+function computeExistingAssetsPopulationKey(project, membershipOverride = null, exclusionContextOverride = null, pathOfOverride = null) {
   if (!project || !project.assetBaseline) return null;
   const baseline = project.assetBaseline;
   const members = getExistingAssetReviewFiles(project);
-  let membership = null;
-  try { membership = getWorkingSourceMembership(project); } catch (_) { membership = null; }
+  const exclusionContext = exclusionContextOverride?.project === project
+    ? exclusionContextOverride
+    : (typeof createAssetReviewExclusionContext === 'function' ? createAssetReviewExclusionContext(project) : null);
+  let pathOf = typeof pathOfOverride === 'function' ? pathOfOverride : null;
+  if (!pathOf) {
+    const resolvedPaths = new Map();
+    pathOf = rawPath => {
+      if (typeof rawPath !== 'string') return normalizeTrackedFilePath(rawPath);
+      let resolved = resolvedPaths.get(rawPath);
+      if (resolved === undefined) { resolved = normalizeTrackedFilePath(rawPath); resolvedPaths.set(rawPath, resolved); }
+      return resolved;
+    };
+  }
+  let membership = membershipOverride;
+  if (!membership) {
+    try { membership = getWorkingSourceMembership(project, null, { pathOf, exclusionContext }); } catch (_) { membership = null; }
+  }
   const rows = members.map(file => {
     let excluded = null;
-    try { excluded = membership ? isAssetEffectivelyExcluded(project, membership, file) === true : null; } catch (_) { excluded = null; }
+    try { excluded = membership ? isAssetEffectivelyExcluded(project, membership, file, exclusionContext, pathOf) === true : null; } catch (_) { excluded = null; }
     return [
       getAssetReviewExclusionKey(file) || '',
       excluded,
@@ -10669,11 +10879,11 @@ function computeExistingAssetsPopulationKey(project) {
   ])).digest('hex').slice(0, 32);
 }
 
-function getExistingAssetsDecisionPresentation(project) {
+function getExistingAssetsDecisionPresentation(project, membershipOverride = null, exclusionContextOverride = null, pathOfOverride = null) {
   if (!project || !project.assetBaseline) return null;
   const presentable = isExistingAssetsDecisionPresentable(project);
   if (!presentable && !canChangeSettledExistingAssetsBatch(project)) return null;
-  return { presentable, key: computeExistingAssetsPopulationKey(project) };
+  return { presentable, key: computeExistingAssetsPopulationKey(project, membershipOverride, exclusionContextOverride, pathOfOverride) };
 }
 
 function setProjectExistingAssetsDecision(projectId, decision, populationKey = undefined, { requireKey = false } = {}) {
@@ -10717,9 +10927,12 @@ function setProjectExistingAssetsDecision(projectId, decision, populationKey = u
       : [];
     let fontsExcludedBefore = null;
     if (fontCandidates.length) {
-      const membership = getWorkingSourceMembership(project);
+      const beforeExclusionContext = typeof createAssetReviewExclusionContext === 'function'
+        ? createAssetReviewExclusionContext(project)
+        : null;
+      const membership = getWorkingSourceMembership(project, null, { exclusionContext: beforeExclusionContext });
       fontsExcludedBefore = new Set(fontCandidates
-        .filter(file => isAssetEffectivelyExcluded(project, membership, file))
+        .filter(file => isAssetEffectivelyExcluded(project, membership, file, beforeExclusionContext))
         .map(getTrackedFileDedupKey)
         .filter(Boolean));
     }
@@ -10769,13 +10982,18 @@ function setProjectExistingAssetsDecision(projectId, decision, populationKey = u
     // Include while existing assets are withheld with an excluded working file
     // keeps them for that exclusion only (see getExistingIncludeEpisodeOwners).
     // Skip is the later bulk choice and ends any such keep.
+    const postMutationExclusionContext = typeof createAssetReviewExclusionContext === 'function'
+      ? createAssetReviewExclusionContext(project)
+      : null;
     if (hasWorkingSourceSelectionState(project)) {
-      const membership = decision === 'include' ? getWorkingSourceMembership(project) : null;
+      const membership = decision === 'include'
+        ? getWorkingSourceMembership(project, null, { exclusionContext: postMutationExclusionContext })
+        : null;
       for (const file of getExistingAssetReviewFiles(project)) {
         if (!project.files.includes(file)) continue;
         if (!membership) { delete file.existingIncludeEpisode; continue; }
         const fact = membership.facts.get(getTrackedFileDedupKey(file));
-        if (fact?.excludedSourceOnly !== true || fact.included || isAssetReviewFileExcluded(project, file)) continue;
+        if (fact?.excludedSourceOnly !== true || fact.included || isAssetReviewFileExcluded(project, file, postMutationExclusionContext)) continue;
         const owners = membership.getExcludedOwnerSelections(file), count = Object.keys(owners).length;
         if (count > MAX_EXISTING_INCLUDE_EPISODE_OWNERS) {
           file.existingIncludeEpisode = { version: 1, ownersDigest: getExistingIncludeEpisodeDigest(owners), ownerCount: count };
@@ -10783,9 +11001,9 @@ function setProjectExistingAssetsDecision(projectId, decision, populationKey = u
       }
     }
     if (fontsExcludedBefore?.size) {
-      const membership = getWorkingSourceMembership(project);
+      const membership = getWorkingSourceMembership(project, null, { exclusionContext: postMutationExclusionContext });
       const restored = (project.files || []).filter(file => typeof file?.path === 'string' && isGatedFontPath(file.path) &&
-        fontsExcludedBefore.has(getTrackedFileDedupKey(file)) && !isAssetEffectivelyExcluded(project, membership, file));
+        fontsExcludedBefore.has(getTrackedFileDedupKey(file)) && !isAssetEffectivelyExcluded(project, membership, file, postMutationExclusionContext));
       clearFontRowExclusionChoices(project, restored.map(file => file.path));
     }
     return { success: true };
@@ -10795,7 +11013,7 @@ function setProjectExistingAssetsDecision(projectId, decision, populationKey = u
   closeExistingAssetsNotifications(projectId);
   invalidatePackageReviewForProject(projectId);
   sendToRenderer('project:updated', { projectId });
-  const project = getProjects().find(item => item.id === projectId);
+  const project = getProjectByIdFast(projectId);
   return { success: true, project: getIllustratorScopedProjectView(project) };
 }
 
@@ -11326,15 +11544,30 @@ async function selectProjectFilesForPackaging(project) {
   return selectProjectFilesForPackagingSnapshot(project);
 }
 
-async function selectProjectFilesForPackagingSnapshot(project) {
-  const dedupedFiles = deduplicateFiles(getIllustratorScopedProjectView(project).files || []);
+async function selectProjectFilesForPackagingSnapshot(project, options = null) {
+  const resolvedPaths = new Map();
+  let pathOf = typeof options?.pathOf === 'function'
+    ? options.pathOf
+    : rawPath => {
+      if (typeof rawPath !== 'string') return normalizeTrackedFilePath(rawPath);
+      let resolved = resolvedPaths.get(rawPath);
+      if (resolved === undefined) { resolved = normalizeTrackedFilePath(rawPath); resolvedPaths.set(rawPath, resolved); }
+      return resolved;
+    };
+  let dedupKeyOf = file => getTrackedFileDedupKey(file, pathOf);
+  const scopedProject = options?.scopedProject || getIllustratorScopedProjectView(project, pathOf);
+  const exclusionContext = options?.exclusionContext?.project === project
+    ? options.exclusionContext
+    : (typeof createAssetReviewExclusionContext === 'function' ? createAssetReviewExclusionContext(project) : null);
+  const dedupedFiles = deduplicateFiles(scopedProject.files || [], dedupKeyOf);
   const packageFiles = [];
-  const membership = getWorkingSourceMembership(project);
+  const membership = getWorkingSourceMembership(project, null, { scopedProject, pathOf, exclusionContext });
+  let awaitedDuringSelection = false;
 
   for (const file of dedupedFiles) {
-    const fact = membership.facts.get(getTrackedFileDedupKey(file));
+    const fact = membership.facts.get(dedupKeyOf(file));
     if (fact && !fact.included) continue;
-    if (isAssetReviewFileExcluded(project, file) && !fact?.includedAsDependency) {
+    if (isAssetReviewFileExcluded(project, file, exclusionContext) && !fact?.includedAsDependency) {
       continue;
     }
 
@@ -11368,6 +11601,7 @@ async function selectProjectFilesForPackagingSnapshot(project) {
       continue;
     }
 
+    awaitedDuringSelection = true;
     if (await shouldKeepObservedSourceFileForPackaging(file, project)) {
       packageFiles.push(file);
       continue;
@@ -11381,8 +11615,12 @@ async function selectProjectFilesForPackagingSnapshot(project) {
 
   // Selection preserves independent working roots. Untouched projects keep
   // their established auto-captured source-master filtering.
-  return deduplicateFiles(hasWorkingSourceSelectionState(project)
-    ? packageFiles : deduplicatePackageSourceMastersForOutput(project, packageFiles));
+  const finalFiles = hasWorkingSourceSelectionState(project)
+    ? packageFiles
+    : deduplicatePackageSourceMastersForOutput(project, packageFiles);
+  return awaitedDuringSelection
+    ? deduplicateFiles(finalFiles)
+    : deduplicateFiles(finalFiles, dedupKeyOf);
 }
 
 // projectType remains accepted for compatibility with persisted and older callers,
@@ -13670,10 +13908,20 @@ function syncAcceptedSourceWatchSubscriptions(projectId) {
   if (!isAcceptedSourceWatchSubscriptionCurrent(projectId, subscription)) return;
   const project = getFreshActiveWatchingProject(projectId, subscription.activationToken);
   if (!project) return;
-  const membership = getWorkingSourceMembership(project);
+  const hasAnyWorkingSource = Array.isArray(project.files) && project.files.some(isWorkingSourceFile);
+  if (!hasAnyWorkingSource && subscription.paths.size === 0) return;
+  const resolvedPaths = new Map();
+  const pathOf = rawPath => {
+    if (typeof rawPath !== 'string') return normalizeTrackedFilePath(rawPath);
+    let resolved = resolvedPaths.get(rawPath);
+    if (resolved === undefined) { resolved = normalizeTrackedFilePath(rawPath); resolvedPaths.set(rawPath, resolved); }
+    return resolved;
+  };
+  const scopedProject = getIllustratorScopedProjectView(project, pathOf);
+  const membership = getWorkingSourceMembership(project, null, { scopedProject, pathOf });
   const eligible = new Map();
-  for (const file of getIllustratorScopedProjectView(project)?.files || []) {
-    if (!isWorkingSourceFile(file) || membership.facts.get(getTrackedFileDedupKey(file))?.included !== true) continue;
+  for (const file of scopedProject?.files || []) {
+    if (!isWorkingSourceFile(file) || membership.facts.get(getTrackedFileDedupKey(file, pathOf))?.included !== true) continue;
     const qualified = qualifyWorkingSourceWatchPath(file);
     if (qualified.status || isWithinDefaultWatchRoots(subscription, qualified.sourcePath)) continue;
     eligible.set(qualified.sourcePath, qualified.physicalPath);
@@ -14374,6 +14622,9 @@ function isActiveWatchingProject(projectId, activationToken = null, read = null)
   }
   const checkRead = read ? projectCheckReadFor(read, projectId) : null;
   if (checkRead) return checkRead.soleWatchingProjectId === projectId;
+  if (!read && store && typeof store.getSoleWatchingProjectId === 'function') {
+    return store.getSoleWatchingProjectId() === projectId;
+  }
   const watchingProjects = getProjects().filter(project => project && project.status === 'watching');
   return watchingProjects.length === 1 && watchingProjects[0].id === projectId;
 }
@@ -15546,13 +15797,12 @@ function getRunningDesignAppPids(callback) {
 function pollLsofForProjectCore(projectId, activationToken = null, onComplete = () => {}, watcherGeneration = null) {
   if (lsofInProgress.has(projectId)) { onComplete(); return; } // skip if already running for this project
 
-  const project = getProjects().find(p => p.id === projectId);
-  if (!project || !isActiveWatchingProject(projectId, activationToken)) { onComplete(); return; }
+  if (!isActiveWatchingProject(projectId, activationToken)) { onComplete(); return; }
 
   lsofInProgress.add(projectId);
 
   getRunningDesignAppPids((pids, pidToCmd) => {
-    if (!getFreshActiveWatchingProject(projectId, activationToken)) {
+    if (!isActiveWatchingProject(projectId, activationToken)) {
       finishLsofPoll(projectId, onComplete);
       return;
     }
@@ -15585,12 +15835,21 @@ function pollLsofForProjectCore(projectId, activationToken = null, onComplete = 
     const handleLsofOutput = async (err, stdout) => {
       const parserScans = [];
       try {
-      const latestProject = getFreshActiveWatchingProject(projectId, activationToken);
       if (
         !stdout ||
-        !latestProject ||
+        !isActiveWatchingProject(projectId, activationToken) ||
         (watcherGeneration !== null && !getWatcherCoordinator(projectId).isCurrent(projectId, watcherGeneration))
       ) return;
+
+      let latestProject = null;
+      let latestProjectLoaded = false;
+      const ensureLatestProject = () => {
+        if (!latestProjectLoaded) {
+          latestProjectLoaded = true;
+          latestProject = getFreshActiveWatchingProject(projectId, activationToken);
+        }
+        return latestProject;
+      };
 
       const parsedLines = stdout.trim().split('\n');
       let illustratorScopeProjectFilePaths = null;
@@ -15622,11 +15881,13 @@ function pollLsofForProjectCore(projectId, activationToken = null, onComplete = 
 
         const ext = path.extname(filePath).toLowerCase();
         if (!SCAN_ON_OPEN_EXTENSIONS.has(ext)) continue;
+        const scopedProjectForFirstPass = ensureLatestProject();
+        if (!scopedProjectForFirstPass) return;
         const processIdentity = currentPid ? getDesignAppProcessIdentity(pidToCmd.get(currentPid) || '') : null;
         if (processIdentity && processIdentity.appFamily === 'illustrator' && !illustratorScopeProjectFilePaths) {
-          illustratorScopeProjectFilePaths = createIllustratorProjectFilePathSnapshot(latestProject.files || []);
+          illustratorScopeProjectFilePaths = createIllustratorProjectFilePathSnapshot(scopedProjectForFirstPass.files || []);
         }
-        if (!isIllustratorScopedFileAllowed(latestProject, buildAutoCaptureFileEntry(filePath, 'lsof', { ext }),
+        if (!isIllustratorScopedFileAllowed(scopedProjectForFirstPass, buildAutoCaptureFileEntry(filePath, 'lsof', { ext }),
           { appFamily: processIdentity && processIdentity.appFamily, projectFilePaths: illustratorScopeProjectFilePaths })) continue;
         if (SCAN_ON_OPEN_EXTENSIONS.has(ext) && currentPid) {
           if (!currentPollFiles.has(filePath)) currentPollFiles.set(filePath, new Set());
@@ -15685,11 +15946,88 @@ function pollLsofForProjectCore(projectId, activationToken = null, onComplete = 
       currentPid = null;
       currentType = null;
 
-      if (project.workingSourceLocators) await refreshWorkingSourceLocators(projectId, parsedLines.filter(line => line.startsWith('n')).map(line => line.slice(1)),
+      const hasLocators = store && typeof store.hasWorkingSourceLocators === 'function'
+        ? store.hasWorkingSourceLocators(projectId)
+        : Boolean(ensureLatestProject()?.workingSourceLocators);
+      if (hasLocators) await refreshWorkingSourceLocators(projectId, parsedLines.filter(line => line.startsWith('n')).map(line => line.slice(1)),
         () => watcherGeneration === null || getWatcherCoordinator(projectId).isCurrent(projectId, watcherGeneration));
       if (!isActiveWatchingProject(projectId, activationToken) ||
           (watcherGeneration !== null && !getWatcherCoordinator(projectId).isCurrent(projectId, watcherGeneration))) return;
-      const result = mutateProject(projectId, (proj, projectsAtMutation) => {
+
+      // Pre-filter stateless lsof lines before reading/mutating the project so
+      // empty-candidate ticks (e.g. browser/cache handles from Figma Desktop)
+      // avoid parsing project JSON or resolving every tracked project path.
+      const secondPassCandidates = [];
+      for (const line of parsedLines) {
+        if (line.length === 0) continue;
+        const tag = line[0];
+        const value = line.slice(1);
+
+        if (tag === 'p') {
+          currentPid = parseInt(value);
+          currentType = null;
+          continue;
+        }
+        if (tag === 'f') {
+          currentType = null;
+          continue;
+        }
+        if (tag === 't') {
+          currentType = value;
+          continue;
+        }
+        if (tag !== 'n') continue;
+        if (currentType !== 'REG') {
+          currentType = null;
+          continue;
+        }
+
+        const filePath = value;
+        currentType = null;
+
+        if (!filePath.startsWith(home + '/')) continue;
+        const ext = path.extname(filePath).toLowerCase();
+        if (filePath.startsWith(home + '/Library/')) {
+          if (ext !== '.fig') continue;
+        }
+        if (filePath.includes('/.')) continue;
+        if (filePath.includes('.app/Contents/')) continue;
+
+        const processCommand = currentPid ? pidToCmd.get(currentPid) || '' : '';
+        if (!isAllowedLsofPathForApp(filePath, processCommand, home)) continue;
+
+        const basename = path.basename(filePath);
+        if (basename.startsWith('~$')) continue;
+        if (!DESIGN_FILE_EXTENSIONS.has(ext)) continue;
+
+        const isInAllowedDir = filePath.startsWith(home + '/Desktop/') ||
+                               filePath.startsWith(home + '/Documents/') ||
+                               filePath.startsWith(home + '/Downloads/');
+
+        // v2.5.3: Stricter filtering for image files captured via lsof.
+        // Preview, Quick Look, Finder, and Spotlight open images for thumbnails —
+        // these are NOT real design-app usage. Only capture images if:
+        //   (a) the file is in ~/Desktop, ~/Documents, or ~/Downloads
+        //   (b) AND the process is NOT a known thumbnail/preview app
+        if (LSOF_IMAGE_EXTENSIONS.has(ext)) {
+          if (!isInAllowedDir) continue;
+          // v2.5.4: Skip macOS screenshots — always named "Screenshot..." or "Screen Shot..."
+          if (/^Screen.?Shot/i.test(basename)) continue;
+          if (LSOF_SKIP_APPS.some(app => processCommand.includes(app))) continue;
+        }
+
+        secondPassCandidates.push({
+          filePath,
+          ext,
+          pid: currentPid,
+          processCommand,
+          isInAllowedDir,
+        });
+      }
+
+      if (secondPassCandidates.length === 0) return;
+
+      const result = mutateProject(projectId, (proj) => {
         if (!isActiveWatchingProject(projectId, activationToken)) return { changed: false };
 
         const phaseProjectFiles = proj.files || [];
@@ -15723,105 +16061,38 @@ function pollLsofForProjectCore(projectId, activationToken = null, onComplete = 
         }
 
         let changed = false;
+        let freshOutputPaths = null;
 
-        for (const line of parsedLines) {
-          if (line.length === 0) continue;
-          const tag = line[0];
-          const value = line.slice(1);
-
-          if (tag === 'p') {
-            currentPid = parseInt(value);
-            currentType = null;
-            continue;
-          }
-          if (tag === 'f') {
-            currentType = null;
-            continue;
-          }
-
-          if (tag === 't') {
-            currentType = value;
-            continue;
-          }
-
-          if (tag !== 'n') continue;
-          if (currentType !== 'REG') {
-            currentType = null;
-            continue;
-          }
-
-          const filePath = value;
-          currentType = null;
-
-          if (!filePath.startsWith(home + '/')) continue;
-          if (filePath.startsWith(home + '/Library/')) {
-            if (path.extname(filePath).toLowerCase() !== '.fig') continue;
-          }
-          if (filePath.includes('/.')) continue;
-          if (filePath.includes('.app/Contents/')) continue;
-
-          const processCommand = currentPid ? pidToCmd.get(currentPid) || '' : '';
-          if (!isAllowedLsofPathForApp(filePath, processCommand, home)) continue;
-
-          // Presentation source files are broad lsof evidence, not package-ready proof.
-          // Let them reach the central policy as pending/observed candidates so an
-          // after-watch open can be visible without reintroducing direct-add contamination.
+        for (const candidate of secondPassCandidates) {
+          const { filePath, ext, pid, processCommand, isInAllowedDir } = candidate;
 
           // v2.5.3: Directory scoping — reject lsof hits outside project root.
           // v2.6.4: Also exempt files in Desktop/Documents/Downloads — these are the user's
           // intentional workspace dirs (same ones chokidar watches). Scoping was dropping images
           // dragged from ~/Downloads into Figma because ~/Downloads is outside the project root.
-          const extForScope = path.extname(filePath).toLowerCase();
-          const isInAllowedDirForScope = filePath.startsWith(home + '/Desktop/') ||
-                                          filePath.startsWith(home + '/Documents/') ||
-                                          filePath.startsWith(home + '/Downloads/');
-          if (projectRoot !== null && !isInAllowedDirForScope && !filePath.startsWith(projectRoot + '/')) continue;
-
-          const normalizedFilePath = normalizeTrackedFilePath(filePath);
-          if (existingPaths.has(normalizedFilePath)) continue;
-          if (pendingPaths.has(normalizedFilePath)) continue;
-
-          if (path.basename(filePath).startsWith('~$')) continue;
-
-          const ext = path.extname(filePath).toLowerCase();
-          if (!DESIGN_FILE_EXTENSIONS.has(ext)) continue;
+          if (projectRoot !== null && !isInAllowedDir && !filePath.startsWith(projectRoot + '/')) continue;
 
           // New project guard: when no file anchors exist yet, only allow primary
           // design source files to seed the project. This prevents stale open image
           // handles (e.g. old Figma cache assets) from populating a brand-new project.
           if (projectRoot === null && !PRIMARY_DESIGN_EXTENSIONS.has(ext)) continue;
 
-          // v2.5.3: Stricter filtering for image files captured via lsof.
-          // Preview, Quick Look, Finder, and Spotlight open images for thumbnails —
-          // these are NOT real design-app usage. Only capture images if:
-          //   (a) the file is in ~/Desktop, ~/Documents, or ~/Downloads
-          //   (b) AND the process is NOT a known thumbnail/preview app
-          if (LSOF_IMAGE_EXTENSIONS.has(ext)) {
-            const isInAllowedDir = filePath.startsWith(home + '/Desktop/') ||
-                                   filePath.startsWith(home + '/Documents/') ||
-                                   filePath.startsWith(home + '/Downloads/');
-            if (!isInAllowedDir) continue;
-
-            // v2.5.4: Skip macOS screenshots — always named "Screenshot..." or "Screen Shot..."
-            // Design apps (e.g. Keynote) can briefly open screenshots during thumbnail/paste
-            // operations, causing false captures. Screenshots are never intentional project assets.
-            const basename = path.basename(filePath);
-            if (/^Screen.?Shot/i.test(basename)) continue;
-
-            const cmd = currentPid ? pidToCmd.get(currentPid) || '' : '';
-            if (LSOF_SKIP_APPS.some(app => cmd.includes(app))) {
-              continue;
-            }
-          }
+          const normalizedFilePath = normalizeTrackedFilePath(filePath);
+          if (existingPaths.has(normalizedFilePath)) continue;
+          if (pendingPaths.has(normalizedFilePath)) continue;
 
           // v2.2.2: Removed presentation mtime filter — old files on disk placed
           // mid-session should be captured when opened by a design app.
 
-          const processIdentity = currentPid
+          const processIdentity = pid
             ? getDesignAppProcessIdentity(processCommand)
             : null;
           const isPrimarySource = PRIMARY_DESIGN_EXTENSIONS.has(ext);
           const fileEntry = buildAutoCaptureFileEntry(filePath, 'lsof', { ext });
+          // Resolve generated outputs fresh at mutation time so an output selected
+          // while lsof was running is excluded from this poll, while keeping
+          // mutateProject on the 1-arg single-project SQLite fast path.
+          if (freshOutputPaths === null) freshOutputPaths = getKnownPackageOutputPaths();
           const staged = stageLiveObservedFile(proj, fileEntry, {
             forcePending: true,
             reason: isPrimarySource ? 'opened-after-watch' : 'app-file-observed',
@@ -15829,17 +16100,14 @@ function pollLsofForProjectCore(projectId, activationToken = null, onComplete = 
             captureState: isPrimarySource ? LIVE_CAPTURE_STATES.OBSERVED : LIVE_CAPTURE_STATES.PENDING,
             appFamily: processIdentity ? processIdentity.appFamily : 'generic',
             projectFilePaths: phaseProjectFilePaths,
-            // Resolve generated outputs from the same fresh collection being
-            // mutated. An output selected while lsof was running must be
-            // excluded from this poll.
-            projectCollection: projectsAtMutation,
+            outputPaths: freshOutputPaths,
           });
           if (staged.evidenceChanged) changed = true;
           if (!staged.changed) continue;
           if (staged.decision === LIVE_CAPTURE_DECISIONS.DIRECT_ADD) {
             recordLsofAcceptedFileProvenance(proj, fileEntry, {
               method: 'poll',
-              pid: currentPid,
+              pid,
               command: processCommand,
             });
             existingPaths.add(normalizedFilePath);
@@ -16785,6 +17053,191 @@ function readOwnerOnlyCacheFileSync(filePath, cacheDir, label, mode = OWNER_ONLY
   }
 }
 
+function cleanupOwnedCacheFilePathSync(cleanupPath, writtenIdentity) {
+  if (!cleanupPath || !writtenIdentity) return;
+  try {
+    const cleanupStat = fs.lstatSync(cleanupPath);
+    if (
+      !cleanupStat.isSymbolicLink() &&
+      cleanupStat.isFile() &&
+      cleanupStat.nlink === 1 &&
+      cleanupStat.dev === writtenIdentity.dev &&
+      cleanupStat.ino === writtenIdentity.ino
+    ) {
+      fs.unlinkSync(cleanupPath);
+    }
+  } catch (_) {}
+}
+
+async function readOwnerOnlyCacheFileAsync(filePath, cacheDir, label, mode = OWNER_ONLY_FILE_MODE) {
+  if (!isDirectCacheChild(cacheDir, filePath)) {
+    throw cacheSafetyError(label, 'containment');
+  }
+  const directoryIdentity = captureCacheDirectoryIdentity(cacheDir, `${label}-directory`);
+  let handle = null;
+  try {
+    const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+    handle = await fs.promises.open(filePath, openFlags);
+    const preStat = assertCacheFileDescriptorIdentity(handle.fd, filePath, directoryIdentity, label);
+    // Avoid changing ctime when the verified descriptor already has the required mode.
+    if ((preStat.mode & 0o777) !== mode) {
+      fs.fchmodSync(handle.fd, mode);
+      const hardenedStat = assertCacheFileDescriptorIdentity(handle.fd, filePath, directoryIdentity, label);
+      if ((hardenedStat.mode & 0o777) !== mode) {
+        throw cacheSafetyError(label, 'permissions');
+      }
+    }
+    const bytes = await handle.readFile();
+    const postStat = assertCacheFileDescriptorIdentity(handle.fd, filePath, directoryIdentity, label);
+    if (
+      postStat.dev !== preStat.dev ||
+      postStat.ino !== preStat.ino ||
+      postStat.size !== bytes.length ||
+      postStat.mtimeMs !== preStat.mtimeMs ||
+      postStat.ctimeMs !== preStat.ctimeMs ||
+      (postStat.mode & 0o777) !== mode
+    ) {
+      throw cacheSafetyError(label, 'changed');
+    }
+    return { bytes, stat: postStat };
+  } catch (error) {
+    if (error && error.message && error.message.startsWith('Unsafe cache path:')) throw error;
+    throw cacheSafetyError(label, 'unavailable');
+  } finally {
+    if (handle) {
+      try { await handle.close(); } catch (_) {}
+    }
+  }
+}
+
+// Stage 1 of async owner-only cache writes: creates the private temp file,
+// hardens permissions, and writes payload bytes off the main event loop.
+// Stage 2 (commitStagedOwnerOnlyCacheFileSync) performs the same-turn ownership
+// verification and atomic rename.
+async function stageOwnerOnlyCacheFileAsync(filePath, data, cacheDir, mode = OWNER_ONLY_FILE_MODE) {
+  if (!isDirectCacheChild(cacheDir, filePath)) {
+    throw cacheSafetyError('cache-file', 'containment');
+  }
+  // Fail closed on an unsafe existing target before staging any temp file.
+  getVerifiedCacheFileStatSync(filePath, cacheDir, 'cache-file');
+  const tempPath = safeCacheTempPath(filePath);
+  const directoryIdentity = captureCacheDirectoryIdentity(cacheDir, 'cache-file-directory');
+  const expectedSize = Buffer.byteLength(data);
+  let handle = null;
+  let createdByThisWrite = false;
+  let writtenIdentity = null;
+  try {
+    const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW || 0);
+    handle = await fs.promises.open(tempPath, flags, mode);
+    createdByThisWrite = true;
+    writtenIdentity = fs.fstatSync(handle.fd);
+    assertCacheFileDescriptorIdentity(handle.fd, tempPath, directoryIdentity, 'cache-file');
+    // Use fs.fchmodSync on the open descriptor to defeat umask and preserve
+    // permission-enforcement hooks.
+    fs.fchmodSync(handle.fd, mode);
+    const hardenedStat = assertCacheFileDescriptorIdentity(handle.fd, tempPath, directoryIdentity, 'cache-file');
+    if ((hardenedStat.mode & 0o777) !== mode) {
+      throw cacheSafetyError('cache-file', 'permissions');
+    }
+    await handle.writeFile(data);
+    const postWriteStat = assertCacheFileDescriptorIdentity(handle.fd, tempPath, directoryIdentity, 'cache-file');
+    if (
+      postWriteStat.dev !== writtenIdentity.dev ||
+      postWriteStat.ino !== writtenIdentity.ino ||
+      postWriteStat.size !== expectedSize ||
+      (postWriteStat.mode & 0o777) !== mode
+    ) {
+      throw cacheSafetyError('cache-file', 'changed');
+    }
+    await handle.close();
+    handle = null;
+    return {
+      tempPath,
+      cacheDir,
+      directoryIdentity,
+      writtenIdentity: { dev: writtenIdentity.dev, ino: writtenIdentity.ino },
+      expectedSize,
+      mode,
+      committed: false,
+    };
+  } catch (error) {
+    if (handle) {
+      try { await handle.close(); } catch (_) {}
+      handle = null;
+    }
+    if (createdByThisWrite && writtenIdentity) {
+      cleanupOwnedCacheFilePathSync(tempPath, writtenIdentity);
+    }
+    if (error && error.message && error.message.startsWith('Unsafe cache path:')) throw error;
+    throw cacheSafetyError('cache-file', 'write_failed');
+  }
+}
+
+// Stage 2 of async owner-only cache writes: runs synchronously in the same turn
+// as the caller's currency/ownership check, re-verifies the staged temp file
+// and directory identity, and installs it via atomic renameSync.
+function commitStagedOwnerOnlyCacheFileSync(staged, filePath, cacheDir, mode = OWNER_ONLY_FILE_MODE) {
+  if (
+    !staged ||
+    !staged.tempPath ||
+    !staged.directoryIdentity ||
+    !staged.writtenIdentity ||
+    !isDirectCacheChild(cacheDir, filePath) ||
+    !isDirectCacheChild(cacheDir, staged.tempPath)
+  ) {
+    throw cacheSafetyError('cache-file', 'containment');
+  }
+  let fd = null;
+  let installedAtFinalPath = false;
+  try {
+    assertCacheDirectoryIdentity(staged.directoryIdentity, 'cache-file-directory');
+    getVerifiedCacheFileStatSync(filePath, cacheDir, 'cache-file');
+    fd = fs.openSync(staged.tempPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+    const preRenameStat = assertCacheFileDescriptorIdentity(fd, staged.tempPath, staged.directoryIdentity, 'cache-file');
+    if (
+      preRenameStat.dev !== staged.writtenIdentity.dev ||
+      preRenameStat.ino !== staged.writtenIdentity.ino ||
+      preRenameStat.size !== staged.expectedSize ||
+      (preRenameStat.mode & 0o777) !== mode
+    ) {
+      throw cacheSafetyError('cache-file', 'changed');
+    }
+    assertCacheDirectoryIdentity(staged.directoryIdentity, 'cache-file-directory');
+    if (process.platform === 'win32') {
+      fs.closeSync(fd);
+      fd = null;
+      fs.renameSync(staged.tempPath, filePath);
+      installedAtFinalPath = true;
+      staged.committed = true;
+      const finalStat = getVerifiedCacheFileStatSync(filePath, cacheDir, 'cache-file');
+      if (!finalStat || finalStat.size !== staged.expectedSize) {
+        throw cacheSafetyError('cache-file', 'changed');
+      }
+      return;
+    }
+    fs.renameSync(staged.tempPath, filePath);
+    installedAtFinalPath = true;
+    staged.committed = true;
+    const postRenameStat = assertCacheFileDescriptorIdentity(fd, filePath, staged.directoryIdentity, 'cache-file');
+    if (
+      postRenameStat.dev !== staged.writtenIdentity.dev ||
+      postRenameStat.ino !== staged.writtenIdentity.ino ||
+      postRenameStat.size !== staged.expectedSize ||
+      (postRenameStat.mode & 0o777) !== mode
+    ) {
+      throw cacheSafetyError('cache-file', 'changed');
+    }
+  } catch (error) {
+    cleanupOwnedCacheFilePathSync(installedAtFinalPath ? filePath : staged.tempPath, staged.writtenIdentity);
+    if (error && error.message && error.message.startsWith('Unsafe cache path:')) throw error;
+    throw cacheSafetyError('cache-file', 'write_failed');
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch (_) {}
+    }
+  }
+}
+
 function sanitizeFigmaAssetFormat(format) {
   if (typeof format !== 'string') return 'png';
   const trimmed = format.trim().toLowerCase();
@@ -16888,42 +17341,111 @@ async function downloadFigmaAssetResult(
     if (!isCurrent()) return { failure: 'failed' };
     const { projectDir, localPath } = cachedPath();
 
-    // PR #385 (P6): from here to the write is one synchronous turn, so the
-    // ownership checked is the ownership written over.  An existing file is
-    // kept when its bytes are equal (not merely its size).  Different
-    // non-empty bytes are replaced only when no current row of the project
-    // references this path; bytes a row references are never overwritten.
-    // An absent final path is written (a repair).
-    const existingStat = getVerifiedCacheFileStatSync(localPath, projectDir, 'figma-cache-file');
-    if (existingStat && existingStat.size > 0) {
-      let existingBytes = null;
-      try {
-        existingBytes = existingStat.size === buffer.length
-          ? readOwnerOnlyCacheFileSync(localPath, projectDir, 'figma-cache-file', FIGMA_ASSET_FILE_MODE)
-          : null;
-      } catch (_) {
-        existingBytes = null;
-      }
-      if (existingBytes && Buffer.isBuffer(existingBytes) && existingBytes.equals(buffer)) {
-        if (!isCurrent()) return { failure: 'failed' };
-        if (!hardenOwnerOnlyCacheFileSync(
-          localPath,
-          projectDir,
-          'figma-cache-file',
-          FIGMA_ASSET_FILE_MODE
-        )) {
-          throw cacheSafetyError('figma-cache-file', 'permissions');
+    // Fast async pre-check before staging a temp file: avoid writing a temp
+    // file when identical bytes are already cached or a different file is
+    // already referenced by the project.
+    let preCheckedMismatch = null;
+    const preExistingStat = getVerifiedCacheFileStatSync(localPath, projectDir, 'figma-cache-file');
+    if (preExistingStat && preExistingStat.size > 0) {
+      if (preExistingStat.size === buffer.length) {
+        let preRead = null;
+        try {
+          preRead = await readOwnerOnlyCacheFileAsync(localPath, projectDir, 'figma-cache-file', FIGMA_ASSET_FILE_MODE);
+        } catch (_) {
+          preRead = null;
         }
-        return { localPath };
+        if (!isCurrent()) return { failure: 'failed' };
+        if (preRead && Buffer.isBuffer(preRead.bytes) && preRead.bytes.equals(buffer)) {
+          const confirmedStat = getVerifiedCacheFileStatSync(localPath, projectDir, 'figma-cache-file');
+          if (
+            confirmedStat &&
+            confirmedStat.dev === preRead.stat.dev &&
+            confirmedStat.ino === preRead.stat.ino &&
+            confirmedStat.size === preRead.stat.size &&
+            confirmedStat.mtimeMs === preRead.stat.mtimeMs &&
+            confirmedStat.ctimeMs === preRead.stat.ctimeMs
+          ) {
+            if (!hardenOwnerOnlyCacheFileSync(
+              localPath,
+              projectDir,
+              'figma-cache-file',
+              FIGMA_ASSET_FILE_MODE
+            )) {
+              throw cacheSafetyError('figma-cache-file', 'permissions');
+            }
+            return { localPath };
+          }
+        } else if (preRead && preRead.stat) {
+          preCheckedMismatch = {
+            dev: preRead.stat.dev,
+            ino: preRead.stat.ino,
+            size: preRead.stat.size,
+            mtimeMs: preRead.stat.mtimeMs,
+            ctimeMs: preRead.stat.ctimeMs,
+          };
+          if (isFigmaCachePathReferenced(projectId, localPath)) return { failure: 'referenced' };
+        }
+      } else if (isFigmaCachePathReferenced(projectId, localPath)) {
+        return { failure: 'referenced' };
       }
-      if (isFigmaCachePathReferenced(projectId, localPath)) return { failure: 'referenced' };
     }
 
     if (!isCurrent()) return { failure: 'failed' };
-    // Always through a temporary file and a rename (PR-4): an interrupted
-    // write never leaves a partial file at the final path.
-    writeOwnerOnlyCacheFileSync(localPath, buffer, projectDir, FIGMA_ASSET_FILE_MODE, { replace: true });
-    return { localPath };
+    // Stage payload bytes to the private temp file asynchronously (off the
+    // main event loop), then run the final ownership check + atomic rename in
+    // one synchronous turn.
+    const staged = await stageOwnerOnlyCacheFileAsync(localPath, buffer, projectDir, FIGMA_ASSET_FILE_MODE);
+    try {
+      // PR #385 (P6): from here to the write is one synchronous turn, so the
+      // ownership checked is the ownership written over.  An existing file is
+      // kept when its bytes are equal (not merely its size).  Different
+      // non-empty bytes are replaced only when no current row of the project
+      // references this path; bytes a row references are never overwritten.
+      // An absent final path is written (a repair).
+      if (!isCurrent()) return { failure: 'failed' };
+      const existingStat = getVerifiedCacheFileStatSync(localPath, projectDir, 'figma-cache-file');
+      if (existingStat && existingStat.size > 0) {
+        const unchangedMismatch = !!(
+          preCheckedMismatch &&
+          existingStat.dev === preCheckedMismatch.dev &&
+          existingStat.ino === preCheckedMismatch.ino &&
+          existingStat.size === preCheckedMismatch.size &&
+          existingStat.mtimeMs === preCheckedMismatch.mtimeMs &&
+          existingStat.ctimeMs === preCheckedMismatch.ctimeMs
+        );
+        let existingBytes = null;
+        if (!unchangedMismatch && existingStat.size === buffer.length) {
+          try {
+            existingBytes = readOwnerOnlyCacheFileSync(localPath, projectDir, 'figma-cache-file', FIGMA_ASSET_FILE_MODE);
+          } catch (_) {
+            existingBytes = null;
+          }
+        }
+        if (existingBytes && Buffer.isBuffer(existingBytes) && existingBytes.equals(buffer)) {
+          if (!isCurrent()) return { failure: 'failed' };
+          if (!hardenOwnerOnlyCacheFileSync(
+            localPath,
+            projectDir,
+            'figma-cache-file',
+            FIGMA_ASSET_FILE_MODE
+          )) {
+            throw cacheSafetyError('figma-cache-file', 'permissions');
+          }
+          return { localPath };
+        }
+        if (isFigmaCachePathReferenced(projectId, localPath)) return { failure: 'referenced' };
+      }
+
+      if (!isCurrent()) return { failure: 'failed' };
+      // Always through a temporary file and a rename (PR-4): an interrupted
+      // write never leaves a partial file at the final path.
+      commitStagedOwnerOnlyCacheFileSync(staged, localPath, projectDir, FIGMA_ASSET_FILE_MODE);
+      return { localPath };
+    } finally {
+      if (staged && !staged.committed) {
+        cleanupOwnedCacheFilePathSync(staged.tempPath, staged.writtenIdentity);
+      }
+    }
   } catch (e) {
     // Fix round 1 (Neon B2): the batch budget stops a transfer by throwing
     // `aggregate-limit` BEFORE counting it, so the reason itself says the
@@ -23208,7 +23730,7 @@ function getExactAppFamilyMarker(value) { const normalized = normalizeLiveCaptur
 function getScopedCaptureSourceAppFamily(value) { const normalized = normalizeLiveCaptureReason(value, ''); if (!normalized) return null; if (CAPTURE_SOURCE_APP_FAMILY.has(normalized)) return CAPTURE_SOURCE_APP_FAMILY.get(normalized); if (normalized === 'illustrator' || normalized.startsWith('ai-') || normalized.includes('illustrator')) return 'illustrator'; if (normalized === 'photoshop' || normalized.startsWith('psd-') || normalized.startsWith('ps-') || normalized.includes('photoshop')) return 'photoshop'; if (normalized === 'indesign' || normalized.startsWith('indd-') || normalized.includes('indesign')) return 'indesign'; if (normalized === 'figma' || normalized.startsWith('fig-') || normalized.includes('figma')) return 'figma'; if (normalized.includes('powerpoint') || normalized.includes('keynote') || normalized.includes('presentation')) return 'presentation'; if (normalized === 'generic' || normalized.startsWith('lastused-') || normalized === 'manual-browse' || normalized === 'lsof') return 'generic'; return null; }
 function normalizeIllustratorDocumentName(value) { const safe = sanitizeLiveEvidenceText(value); return safe ? safe.toLowerCase() : null; } function getExplicitCaptureAppFamily(fileEntry, observation = {}) { const capture = fileEntry && fileEntry.captureEvidence, evidence = observation.liveEvidence || {}; for (const value of [observation.appFamily, evidence.appFamily, capture && capture.appFamily]) { const family = getExactAppFamilyMarker(value); if (family) return family; } return getScopedCaptureSourceAppFamily(fileEntry && fileEntry.source); }
 function getScopedFileAppFamily(project, fileEntry, observation = {}) { const explicit = getExplicitCaptureAppFamily(fileEntry, observation); if (explicit || !project || !fileEntry) return explicit; const key = getLiveEvidenceKeyHash(normalizeTrackedFilePath(fileEntry.path)), latest = key && project.liveEvidenceLedger?.candidates?.[key]?.latest; return getExplicitCaptureAppFamily(latest, latest || {}); } function isIllustratorSourceCandidate(file) { const family = getExplicitCaptureAppFamily(file); return family === 'illustrator' || ((!family || family === 'generic') && isExplicitUserCapturedFile(file) && ILLUSTRATOR_SOURCE_EXTENSIONS.has((file && (file.ext || path.extname(file.path || file.name || '')) || '').toLowerCase())); }
-function getIllustratorActivationScope(projectId, activationToken = null) { const scope = illustratorActivationScopes.get(projectId); return !scope || (activationToken !== null && scope.activationToken !== activationToken) ? null : scope; } function getFreshActiveWatchingProject(projectId, activationToken) { return isActiveWatchingProject(projectId, activationToken) ? getProjects().find(project => project && project.id === projectId) || null : null; }
+function getIllustratorActivationScope(projectId, activationToken = null) { const scope = illustratorActivationScopes.get(projectId); return !scope || (activationToken !== null && scope.activationToken !== activationToken) ? null : scope; } function getFreshActiveWatchingProject(projectId, activationToken) { return isActiveWatchingProject(projectId, activationToken) ? getProjectByIdFast(projectId) : null; }
 function isAcceptedIllustratorProjectFile(project, file) { const ext = (file?.ext || path.extname(file?.path || '') || '').toLowerCase(); const acceptedPendingIllustratorSource = file?.acceptedPending === true && file.projectRole !== 'asset' && ILLUSTRATOR_SOURCE_EXTENSIONS.has(ext) && (getAcceptedPendingAppFamily(file) === 'illustrator' || getScopedFileAppFamily(project, file) === 'illustrator') && isProjectAssetBaselineSource(file); return !!file && (isIllustratorSourceCandidate(file) || acceptedPendingIllustratorSource || isPersistedAcceptedWatcherSource(project, file)) && isTrustedSessionProjectFile(project, file); } function sameIllustratorActivationScope(a, b) { return a.status === b.status && (a.baselineFlag || null) === (b.baselineFlag || null) && ILLUSTRATOR_SCOPE_SET_KEYS.every(key => { const left = [...a[key]].sort(), right = [...b[key]].sort(); return left.length === right.length && left.every((value, index) => value === right[index]); }); } function reviseIllustratorActivationScope(projectId, scope, update) { if (!scope || illustratorActivationScopes.get(projectId) !== scope) return null; const next = { ...scope, ...Object.fromEntries(ILLUSTRATOR_SCOPE_SET_KEYS.map(key => [key, new Set(scope[key])])) }; update(next); if (illustratorActivationScopes.get(projectId) !== scope) return null; if (sameIllustratorActivationScope(scope, next)) return scope; next.revision = scope.revision + 1; illustratorActivationScopes.set(projectId, next); return next; }
 const ILLUSTRATOR_DIRECT_PATH_FALLBACK_FAILURES = new Set(['illustrator-placed-item-file-query-failed', 'illustrator-placed-item-file-of-query-failed']);
 const ILLUSTRATOR_DIRECT_PATH_FALLBACK_RECOVERY_STATUSES = new Set([
@@ -23300,7 +23822,7 @@ function updateIllustratorActivationScope(projectId, activationToken, queryResul
 function getIllustratorRelationshipSourcePath(fileEntry, observation = {}) { const evidence = observation.liveEvidence || {}; return normalizeTrackedFilePath(observation.relationshipSourcePath || evidence.relationshipSourcePath || evidence.sourceDocumentPath || fileEntry?.sourceDocumentPath); }
 // A snapshot passed as observation.projectFilePaths is checked against the project (same length, same file
 // objects, same raw paths) the first time a call needs a project file's path, and never for a file that needs none.
-function createIllustratorProjectFilePathSnapshot(projectFiles) { const files = Array.isArray(projectFiles) ? projectFiles : []; return { entries: files.map(file => ({ file, rawPath: file && file.path })), paths: files.map(file => normalizeTrackedFilePath(file && file.path)) }; }
+function createIllustratorProjectFilePathSnapshot(projectFiles, normalizePath = normalizeTrackedFilePath) { const files = Array.isArray(projectFiles) ? projectFiles : []; const resolve = typeof normalizePath === 'function' ? normalizePath : normalizeTrackedFilePath; return { entries: files.map(file => ({ file, rawPath: file && file.path })), paths: files.map(file => resolve(file && file.path)) }; }
 function isIllustratorScopedFileAllowed(project, fileEntry, observation = {}) { if (!project || !fileEntry) return true; if (isExplicitUserCapturedFile(fileEntry)) return true; const projectFiles = Array.isArray(project.files) ? project.files : []; const projectFilePathSnapshot = observation.projectFilePaths && !Array.isArray(observation.projectFilePaths) ? observation.projectFilePaths : null; let projectFilePaths; const validProjectFilePaths = () => projectFilePathSnapshot && Array.isArray(projectFilePathSnapshot.entries) && Array.isArray(projectFilePathSnapshot.paths) && projectFilePathSnapshot.entries.length === projectFiles.length && projectFilePathSnapshot.paths.length === projectFiles.length && projectFilePathSnapshot.entries.every((entry, index) => entry && entry.file === projectFiles[index] && entry.rawPath === (projectFiles[index] && projectFiles[index].path)) ? projectFilePathSnapshot.paths : null; const projectFilePathAt = index => { if (projectFilePaths === undefined) projectFilePaths = validProjectFilePaths(); return projectFilePaths ? projectFilePaths[index] : normalizeTrackedFilePath(projectFiles[index] && projectFiles[index].path); }; const hasPersistedBaselineSource = typeof fileEntry.assetBaselineSourcePath === 'string'; if (observation.explicitBaselineRelationship === true || hasPersistedBaselineSource) { const sourcePath = normalizeTrackedFilePath(fileEntry.assetBaselineSourcePath) || getIllustratorRelationshipSourcePath(fileEntry, observation); const acceptedSource = projectFiles.find((file, index) => projectFilePathAt(index) === sourcePath); return !!acceptedSource && isProjectAssetBaselineSource(acceptedSource); } if (getScopedFileAppFamily(project, fileEntry, observation) !== 'illustrator') return true; const normalizedPath = normalizeTrackedFilePath(fileEntry.path), scope = getIllustratorActivationScope(project.id);
   if (isExplicitUserCapturedFile(fileEntry) || isAcceptedPendingCapturedFile(project, fileEntry) || projectFiles.some((file, index) => projectFilePathAt(index) === normalizedPath && isAcceptedIllustratorProjectFile(project, file))) return true; if (!scope || !normalizedPath) return false; if (scope.allowedLinkedPaths.has(normalizedPath) || scope.admittedDocumentPaths.has(normalizedPath)) return true; if (scope.status !== 'ready' || scope.excludedLinkedPaths.has(normalizedPath) || scope.baselineDocumentPaths.has(normalizedPath)) return false; const sourcePath = getIllustratorRelationshipSourcePath(fileEntry, observation); return sourcePath ? scope.admittedDocumentPaths.has(sourcePath) : (!isWeakBroadObserverFile(fileEntry) && ILLUSTRATOR_SOURCE_EXTENSIONS.has(path.extname(fileEntry.path || '').toLowerCase())); }
 function getScopedRecordAppFamily(value) { const normalized = normalizeLiveCaptureReason(value, ''); if (!normalized) return null; if (CAPTURE_SOURCE_APP_FAMILY.has(normalized)) return CAPTURE_SOURCE_APP_FAMILY.get(normalized); if (normalized === 'illustrator' || normalized.startsWith('ai-') || normalized.includes('illustrator')) return 'illustrator'; if (normalized === 'photoshop' || normalized.startsWith('psd-') || normalized.startsWith('ps-') || normalized.includes('photoshop')) return 'photoshop'; if (normalized === 'indesign' || normalized.startsWith('indd-') || normalized.includes('indesign')) return 'indesign'; if (normalized === 'figma' || normalized.startsWith('fig-') || normalized.includes('figma')) return 'figma'; if (normalized.includes('powerpoint') || normalized.includes('keynote') || normalized.includes('presentation')) return 'presentation'; if (normalized === 'generic' || normalized.startsWith('lastused-') || normalized === 'manual-browse' || normalized === 'lsof') return 'generic'; return null; } function getScopedRecordFamilies(record) { const values = [record?.appFamily, record?.source, record?.explicitUserAuthority?.source, record?.captureEvidence?.appFamily, record?.captureEvidence?.source, record?.captureEvidence?.observerMethod, record?.latest?.appFamily, record?.latest?.source, record?.latest?.observerMethod, record?.observer?.appFamily, record?.observer?.method, record?.payload?.appFamily, record?.payload?.source, record?.payload?.authoritySource, record?.payload?.observer?.method]; return new Set(values.map(getScopedRecordAppFamily).filter(Boolean)); }
@@ -23413,7 +23935,7 @@ function keepEligibleOwnerSourceNames(record, allowed) {
 }
 // One project-file path snapshot per call: the scope check reuses it for every file instead of resolving every
 // project file again, and the loop reuses a project file's own entry. It is not kept after the call returns.
-function getIllustratorScopedProjectView(project) { if (!project) return project; const scope = getIllustratorActivationScope(project.id), hiddenPaths = new Set(scope ? [...scope.baselineDocumentPaths, ...scope.excludedLinkedPaths] : []), hiddenPendingPaths = new Set(), stalePendingFiles = new Set(), scopeAllowedPaths = new Set(); const failedReadingView = createFailedReadingView(project, scope); const projectFilePaths = createIllustratorProjectFilePathSnapshot(Array.isArray(project.files) ? [...project.files] : []), scopeObservation = { projectFilePaths }; let fileIndex = 0; for (const file of [...(project.files || []), ...(project.pendingFiles || [])]) { const known = projectFilePaths.entries[fileIndex], knownPath = projectFilePaths.paths[fileIndex++], filePath = known && known.file === file && known.rawPath === file?.path ? knownPath : normalizeTrackedFilePath(file?.path); if ((project.pendingFiles || []).includes(file) && !isCurrentWatchSessionPendingFile(project, file)) { hiddenPaths.add(filePath); hiddenPendingPaths.add(filePath); stalePendingFiles.add(file); } else if (!isIllustratorScopedFileAllowed(project, file, scopeObservation) && !isShownWhileReadingsFail(failedReadingView, scope, file)) hiddenPaths.add(filePath); else if (hiddenPaths.has(filePath) && !hiddenPendingPaths.has(filePath) && getScopedFileAppFamily(project, file) === 'illustrator') scopeAllowedPaths.add(filePath); } hiddenPaths.delete(null); if (!hiddenPaths.size) return project;
+function getIllustratorScopedProjectView(project, pathOfOverride = null) { if (!project) return project; const pathOf = typeof pathOfOverride === 'function' ? pathOfOverride : normalizeTrackedFilePath; const scope = getIllustratorActivationScope(project.id), hiddenPaths = new Set(scope ? [...scope.baselineDocumentPaths, ...scope.excludedLinkedPaths] : []), hiddenPendingPaths = new Set(), stalePendingFiles = new Set(), scopeAllowedPaths = new Set(); const failedReadingView = createFailedReadingView(project, scope); const projectFilePaths = createIllustratorProjectFilePathSnapshot(Array.isArray(project.files) ? [...project.files] : [], pathOf), scopeObservation = { projectFilePaths }; let fileIndex = 0; for (const file of [...(project.files || []), ...(project.pendingFiles || [])]) { const known = projectFilePaths.entries[fileIndex], knownPath = projectFilePaths.paths[fileIndex++], filePath = known && known.file === file && known.rawPath === file?.path ? knownPath : pathOf(file?.path); if ((project.pendingFiles || []).includes(file) && !isCurrentWatchSessionPendingFile(project, file)) { hiddenPaths.add(filePath); hiddenPendingPaths.add(filePath); stalePendingFiles.add(file); } else if (!isIllustratorScopedFileAllowed(project, file, scopeObservation) && !isShownWhileReadingsFail(failedReadingView, scope, file)) hiddenPaths.add(filePath); else if (hiddenPaths.has(filePath) && !hiddenPendingPaths.has(filePath) && getScopedFileAppFamily(project, file) === 'illustrator') scopeAllowedPaths.add(filePath); } hiddenPaths.delete(null); if (!hiddenPaths.size) return project;
   const nodePaths = new Map(), ledgerPaths = new Map(); for (const hiddenPath of hiddenPaths) { nodePaths.set(createNodeId(NODE_TYPES.FILE, { normalizedPath: hiddenPath }), hiddenPath); const ledgerId = getLiveEvidenceKeyHash(hiddenPath); if (ledgerId) ledgerPaths.set(ledgerId, hiddenPath); } for (const [id, node] of Object.entries(project.provenance?.nodes || {})) { const nodePath = normalizeTrackedFilePath(node?.path || node?.normalizedPath); if (hiddenPaths.has(nodePath)) { nodePaths.set(id, nodePath); if (typeof node?.id === 'string') nodePaths.set(node.id, nodePath); } }
   const hiddenEntries = new WeakMap(), records = [], infos = [], infoByObject = new WeakMap(), markHidden = (parent, key) => { if (!parent) return false; let keys = hiddenEntries.get(parent); if (!keys) hiddenEntries.set(parent, keys = new Set()); const fresh = !keys.has(key); keys.add(key); return fresh; }, isHidden = (parent, key) => !!hiddenEntries.get(parent)?.has(key); let collected = 0; const collect = (value, parent, key, ancestors) => { if (!Array.isArray(value) && !isRecord(value)) return; if (++collected > 50000 || ancestors.has(value)) { markHidden(parent, key); return; } if (isScopedRecord(value)) records.push({ item: value, parent, key }); ancestors.add(value); try { for (const [childKey, child] of Object.entries(value)) { if (path.isAbsolute(childKey) && hiddenPaths.has(normalizeTrackedFilePath(childKey))) markHidden(value, childKey); else collect(child, value, childKey, ancestors); } } catch (_) { markHidden(parent, key); } finally { ancestors.delete(value); } }; for (const [key, value] of Object.entries(project)) collect(value, project, key, new Set());
   for (const entry of records) { const families = getScopedRecordFamilies(entry.item); if ((project.files || []).includes(entry.item) || (project.pendingFiles || []).includes(entry.item)) { const family = getScopedFileAppFamily(project, entry.item); if (family) families.add(family); } const info = { families, primaryPath: scopedRecordPrimaryPath(entry.item, entry.key, nodePaths, ledgerPaths), authorized: false, entry }; infos.push(info); infoByObject.set(entry.item, info); } const allowedPaths = new Set(scopeAllowedPaths); for (const info of infos) if (!stalePendingFiles.has(info.entry.item) && hiddenPaths.has(info.primaryPath) && !info.families.has('illustrator') && (info.families.size || isExplicitUserCapturedFile(info.entry.item))) allowedPaths.add(info.primaryPath); for (const info of infos) info.authorized = !stalePendingFiles.has(info.entry.item) && allowedPaths.has(info.primaryPath) && ((scopeAllowedPaths.has(info.primaryPath) && info.families.size === 1 && info.families.has('illustrator')) || (!info.families.has('illustrator') && info.families.size > 0) || isExplicitUserCapturedFile(info.entry.item) || (info.entry.item.type === NODE_TYPES.FILE && info.families.size === 0)); const retainingOwnersFor = createRetainedSharedIllustratorOwnerLookup(project, scope, hiddenPaths); for (const info of infos) info.retainingOwners = retainingOwnersFor(info.entry.item).map(file => infoByObject.get(file)).filter(Boolean); const hasVisibleRetainingOwner = info => info.retainingOwners.some(owner => !isHidden(owner.entry.parent, owner.entry.key));
@@ -24210,8 +24732,7 @@ function createInDesignLiveEvidenceRecords(projectId, activeState, project = nul
 async function pollPsForProjectCore(projectId, activationToken = null, watcherGeneration = null) {
   if (psInProgress.has(projectId)) return;
 
-  const currentProjects = getProjects();
-  const project = currentProjects.find(p => p.id === projectId);
+  const project = getProjectByIdFast(projectId);
   if (!project) { clearIllustratorContinuationSnapshot(projectId, activationToken); return; }
   if (!isActiveWatchingProject(projectId, activationToken)) {
     clearIllustratorContinuationSnapshot(projectId, activationToken);
@@ -24632,10 +25153,10 @@ function stopPsPolling(projectId) {
 
 async function pollLastUsedForProjectCore(projectId, activationToken = null, watcherGeneration = null) {
   try {
-  const projects = getProjects();
-  const project = projects.find(p => p.id === projectId);
-  if (!project || !isActiveWatchingProject(projectId, activationToken)) return;
+  if (!isActiveWatchingProject(projectId, activationToken)) return;
   if (!designAppRunningCache.get(projectId)) return; // only run when a design app is open
+  const project = getProjectByIdFast(projectId);
+  if (!project) return;
 
   const homedir = os.homedir();
   const scanDirs = [
@@ -24646,8 +25167,10 @@ async function pollLastUsedForProjectCore(projectId, activationToken = null, wat
   // v2.4.8: never fall back to createdAt (days old) — if watchStartedAt missing, skip cycle
   const watchStart = project.watchStartedAt;
   if (!watchStart) return;
-  const existingPaths = getNormalizedPathSet(project.files);
-  const pendingPaths = getNormalizedPathSet(project.pendingFiles);
+  let existingPaths = null;
+  let pendingPaths = null;
+  let outputPaths = null;
+  const PRESENTATION_SOURCE_EXTS_LU = new Set(['.pptx', '.pptm', '.ppt', '.key', '.keynote']);
   const newFiles = [];
 
   // v2.4.2: Single mdfind query instead of per-file mdls spawning.
@@ -24683,9 +25206,13 @@ async function pollLastUsedForProjectCore(projectId, activationToken = null, wat
       if (!PRIMARY_DESIGN_EXTENSIONS.has(ext) && !LSOF_IMAGE_EXTENSIONS.has(ext)) continue;
       // v2.5.9: Presentation source files (.pptx, .key, etc.) are in PRIMARY_DESIGN_EXTENSIONS
       // but must still be excluded — their content is extracted via scan-on-save, not polling.
-      const PRESENTATION_SOURCE_EXTS_LU = new Set(['.pptx', '.pptm', '.ppt', '.key', '.keynote']);
       if (PRESENTATION_SOURCE_EXTS_LU.has(ext)) continue;
-      if (isAutoCaptureExcludedPath(fullPath)) continue;
+      if (outputPaths === null) outputPaths = getKnownPackageOutputPaths();
+      if (isAutoCaptureExcludedPath(fullPath, undefined, outputPaths)) continue;
+      if (existingPaths === null) {
+        existingPaths = getNormalizedPathSet(project.files);
+        pendingPaths = getNormalizedPathSet(project.pendingFiles);
+      }
       const normalizedFullPath = normalizeTrackedFilePath(fullPath);
       if (existingPaths.has(normalizedFullPath) || pendingPaths.has(normalizedFullPath)) continue;
       newFiles.push({ path: fullPath, name, ext, addedAt: Date.now(), source: 'lastused-poll' });
@@ -29958,12 +30485,10 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
     }
   }
 
-  // v1.3.27: Watch Figma's local file storage for .fig files.
-  const figmaDir = path.join(homedir, 'Library', 'Application Support', 'Figma');
-  if (fs.existsSync(figmaDir)) {
-    watchPaths.push(figmaDir);
-  }
-
+  // Note: ~/Library/Application Support/Figma is NOT watched by chokidar because
+  // it is Figma Desktop's live Chromium/Electron cache/IndexedDB/log directory;
+  // cloud Figma files sync via the Figma API and local .fig files are handled by
+  // lsof and pre-package scans.
   const watcher = chokidar.watch(watchPaths, {
     ignored: [
       /(^|[\/\\])\./,        // dotfiles
@@ -29987,7 +30512,6 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
 
   // FIX 1: chokidar add handler uses mutateProject
   watcher.on('add', async (filePath) => {
-    if (!watchEventCurrent(filePath)) return;
     const ext = path.extname(filePath).toLowerCase();
     const name = path.basename(filePath);
     if (name.startsWith('.') || name.startsWith('._') || name === 'Thumbs.db') return;
@@ -29999,7 +30523,9 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
     // Image/media/font/pdf files are NOT captured here — they produce false positives
     // because Finder and design app browsers briefly open images for thumbnails.
     // lsof polling is the reliable mechanism for capturing those files.
-    if (PRIMARY_DESIGN_EXTENSIONS.has(ext)) {
+    if (!PRIMARY_DESIGN_EXTENSIONS.has(ext)) return;
+    if (!watchEventCurrent(filePath)) return;
+    {
       await runBackgroundWatcherOperation(projectId, 'chokidar-add', async (watcherGeneration) => {
         const coordinatorCurrent = () => (
           getWatcherCoordinator(projectId).isCurrent(projectId, watcherGeneration)
@@ -30115,23 +30641,24 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
   // FIX 1: chokidar change handler uses mutateProject
   // v2.2.2: Also triggers scan-on-open when a design file is modified
   watcher.on('change', async (filePath, suppliedStats = null) => {
+    const ext = path.extname(filePath).toLowerCase();
+    const name = path.basename(filePath);
+    if (name.startsWith('.') || name === 'Thumbs.db') return;
+    if (name.startsWith('~$')) return;
+    // v2.2.6: Only re-scan PRIMARY design source files on change.
+    // Same rationale as the 'add' handler — image/media changes are noise here.
+    if (!PRIMARY_DESIGN_EXTENSIONS.has(ext)) return;
     if (!watchEventCurrent(filePath)) return;
     const operation = captureWatchingScanEvent(projectId, activationToken);
     const isCurrent = () => watchEventCurrent(filePath) && !!operation?.current();
     let childrenOwnOperation = false;
     try {
     if (!isCurrent()) return;
-    const ext = path.extname(filePath).toLowerCase();
-    const name = path.basename(filePath);
-    if (name.startsWith('.') || name === 'Thumbs.db') return;
-    if (name.startsWith('~$')) return;
 
     await new Promise(resolve => setTimeout(resolve, 500));
     if (!isCurrent()) return;
 
-    // v2.2.6: Only re-scan PRIMARY design source files on change.
-    // Same rationale as the 'add' handler — image/media changes are noise here.
-    if (PRIMARY_DESIGN_EXTENSIONS.has(ext)) {
+    {
       let currentProject = getFreshActiveWatchingProject(projectId, activationToken);
       if (currentProject?.workingSourceLocators) {
         await refreshWorkingSourceLocators(projectId, [filePath], isCurrent);
@@ -30176,7 +30703,7 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
 
       if (!isCurrent()) return;
       const children = [];
-      const updatedProject = getProjects().find(p => p.id === projectId);
+      const updatedProject = getProjectByIdFast(projectId);
       const sourceIsAccepted = isAcceptedProjectFilePath(updatedProject, filePath);
       if (!sourceIsAccepted || !isCurrent()) return;
       const scopedChild = captureProjectOperation(projectId);
@@ -30400,9 +30927,13 @@ function startInactivityChecker() {
 
 registerTrustedIpcHandler('projects:get-all', () => {
   const projects = getProjects();
+  const outputPaths = getKnownPackageOutputPaths(projects);
+  const resolvedPathsByProject = new Map();
   let changed = false;
   for (const project of projects) {
-    if (normalizeAutoCaptureProjectState(project)) changed = true;
+    const resolvedPaths = new Map();
+    if (normalizeAutoCaptureProjectState(project, null, outputPaths, resolvedPaths)) changed = true;
+    resolvedPathsByProject.set(project, resolvedPaths);
   }
   if (changed) {
     clearFileVisualProjectCache();
@@ -30410,7 +30941,18 @@ registerTrustedIpcHandler('projects:get-all', () => {
     if (typeof bumpAllFigmaContainerRevisions === 'function') bumpAllFigmaContainerRevisions();
     for (const project of projects) scheduleNeedsSaveNotificationSync(project.id);
   }
-  return projects.map(getIllustratorScopedProjectView);
+  return projects.map(project => {
+    const resolvedPaths = !changed ? resolvedPathsByProject.get(project) : null;
+    const pathOf = resolvedPaths
+      ? rawPath => {
+        if (typeof rawPath !== 'string') return normalizeTrackedFilePath(rawPath);
+        let resolved = resolvedPaths.get(rawPath);
+        if (resolved === undefined) { resolved = normalizeTrackedFilePath(rawPath); resolvedPaths.set(rawPath, resolved); }
+        return resolved;
+      }
+      : null;
+    return getIllustratorScopedProjectView(project, pathOf);
+  });
 });
 
 registerTrustedIpcHandler('projects:create', async (event, name, projectType = 'automatic', figmaScopeMode = FIGMA_SCOPE_CURRENT_PAGE, figmaUrl = null) => {
@@ -33144,25 +33686,40 @@ function serializePackageReviewIdentityStat(stat) {
   };
 }
 
-function getPackageReviewParentFingerprint(sourcePath) {
+function getPackageReviewParentFingerprint(sourcePath, parentCache = null, pathOf = null) {
   const parentPath = path.dirname(path.resolve(sourcePath));
-  const linkStat = fs.lstatSync(parentPath, { bigint: true });
-  const targetStat = fs.statSync(parentPath, { bigint: true });
-  if (!targetStat.isDirectory()) throw new Error('package_source_parent_unavailable');
-  return {
-    normalizedPath: parentPath.normalize('NFC').toLowerCase(),
-    realPath: normalizeTrackedFilePath(parentPath),
-    link: serializePackageReviewIdentityStat(linkStat),
-    target: serializePackageReviewIdentityStat(targetStat),
-  };
+  if (parentCache instanceof Map && parentCache.has(parentPath)) {
+    const cached = parentCache.get(parentPath);
+    if (!cached.ok) throw cached.error;
+    return cached.value;
+  }
+  try {
+    const linkStat = fs.lstatSync(parentPath, { bigint: true });
+    const targetStat = fs.statSync(parentPath, { bigint: true });
+    if (!targetStat.isDirectory()) throw new Error('package_source_parent_unavailable');
+    const resolvePath = typeof pathOf === 'function' ? pathOf : normalizeTrackedFilePath;
+    const value = {
+      normalizedPath: parentPath.normalize('NFC').toLowerCase(),
+      realPath: resolvePath(parentPath),
+      link: serializePackageReviewIdentityStat(linkStat),
+      target: serializePackageReviewIdentityStat(targetStat),
+    };
+    if (parentCache instanceof Map) parentCache.set(parentPath, { ok: true, value });
+    return value;
+  } catch (error) {
+    if (parentCache instanceof Map) parentCache.set(parentPath, { ok: false, error });
+    throw error;
+  }
 }
 
-function getPackageReviewSourceFingerprint(sourcePath) {
-  const normalizedPath = normalizeTrackedFilePath(sourcePath);
+function getPackageReviewSourceFingerprint(sourcePath, options = null) {
+  const pathOf = typeof options?.pathOf === 'function' ? options.pathOf : normalizeTrackedFilePath;
+  const parentCache = options?.parentCache instanceof Map ? options.parentCache : null;
+  const normalizedPath = pathOf(sourcePath);
   if (!normalizedPath) return { state: 'virtual' };
 
   try {
-    const parent = getPackageReviewParentFingerprint(sourcePath);
+    const parent = getPackageReviewParentFingerprint(sourcePath, parentCache, pathOf);
     const linkStat = fs.lstatSync(sourcePath, { bigint: true });
     if (linkStat.isSymbolicLink()) {
       return { state: 'symlink', normalizedPath, parent, link: serializePackageReviewStat(linkStat) };
@@ -34721,9 +35278,9 @@ function getReviewedPackageFolderName(project, packageSettings, now = new Date()
   );
 }
 
-function getPackageSelectionInputSignature(project, reviewedSemantics = false) {
+function getPackageSelectionInputSignature(project, reviewedSemantics = false, scopedProjectOverride = null) {
   if (!project) return null;
-  const scopedProject = getIllustratorScopedProjectView(project);
+  const scopedProject = scopedProjectOverride || getIllustratorScopedProjectView(project);
   if (!scopedProject) return null;
   const illustratorScope = getIllustratorActivationScope(project.id);
   const acceptedPendingNodeIds = (project.provenance?.observations || [])
