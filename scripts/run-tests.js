@@ -315,7 +315,7 @@ function parseArguments(argv, env) {
     && (/[*?]|\.[cm]?js$/.test(argument) || fs.existsSync(argument)));
   if (!namesTests) {
     const directory = path.join(root, 'tests');
-    for (const name of fs.readdirSync(directory).filter(file => file.endsWith('.test.js')).sort()) {
+    for (const name of fs.readdirSync(directory).filter(file => /\.test\.c?js$/.test(file)).sort()) {
       nodeArguments.push(path.relative(process.cwd(), path.join(directory, name)));
     }
   }

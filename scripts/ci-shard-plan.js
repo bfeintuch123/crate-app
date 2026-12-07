@@ -13,6 +13,7 @@ const DEFAULT_TIMINGS_PATH = path.resolve(__dirname, 'ci-test-timings.json');
 const DEFAULT_UNKNOWN_SECONDS = 15.0;
 const EFFECTIVE_CONCURRENCY = 2.6;
 const SHARD1_WALL_OVERHEAD_SECONDS = 15.0;
+const SHARD4_SWIFT_BUILD_OVERHEAD_SECONDS = 8.0;
 
 const CHROME_PINNED_FILES = new Set([
   'tests/asset-controls-real-browser.test.js',
@@ -21,9 +22,15 @@ const CHROME_PINNED_FILES = new Set([
   'tests/ui-stability-responsive-geometry.test.js',
 ]);
 
+// Swift native helper tests require native/bin/crate-helper built on shard 4.
+const SWIFT_PINNED_FILES = new Set([
+  'tests/phase3-native-swift-helper.test.js',
+  'tests/link-extraction-parity.test.js',
+]);
+
 // Timing-sensitive 10k-asset SFI suites (100ms per-chunk row-work gate) and
-// OS process-table memory-guard suites (50ms sampler timing) run solo before
-// concurrent tests on their assigned shard to avoid cross-process contention.
+// OS process-table memory-guard suites (50ms sampler timing) run solo on their
+// assigned shard to avoid cross-process contention.
 const SOLO_TIMING_FILES = [
   'tests/figma-staged-first-import-sqlite.test.js',
   'tests/figma-staged-first-import.test.js',
@@ -40,11 +47,11 @@ function sha256Lines(lines) {
 function enumerateTrackedTests(repoRoot = process.cwd()) {
   const testsDir = path.join(repoRoot, 'tests');
   const local = fs.readdirSync(testsDir)
-    .filter(name => !name.startsWith('.') && name.endsWith('.test.js'))
+    .filter(name => !name.startsWith('.') && /\.test\.c?js$/.test(name))
     .sort();
   if (!local.length) throw new Error('No test files found under tests/.');
   for (const name of local) {
-    if (!/^[A-Za-z0-9._-]+\.test\.js$/.test(name)) {
+    if (!/^[A-Za-z0-9._-]+\.test\.c?js$/.test(name)) {
       throw new Error(`Unsafe test filename: ${name}`);
     }
     const stat = fs.lstatSync(path.join(testsDir, name));
@@ -53,7 +60,7 @@ function enumerateTrackedTests(repoRoot = process.cwd()) {
     }
   }
   const files = local.map(name => `tests/${name}`);
-  const git = spawnSync('git', ['ls-files', '-z', '--', 'tests/*.test.js'], {
+  const git = spawnSync('git', ['ls-files', '-z', '--', 'tests/*.test.js', 'tests/*.test.cjs'], {
     cwd: repoRoot,
     encoding: 'utf8',
   });
@@ -63,10 +70,10 @@ function enumerateTrackedTests(repoRoot = process.cwd()) {
   const tracked = git.stdout
     .split('\0')
     .filter(Boolean)
-    .filter(name => /^tests\/[^/]+\.test\.js$/.test(name))
+    .filter(name => /^tests\/[^/]+\.test\.c?js$/.test(name))
     .sort();
   if (JSON.stringify(files) !== JSON.stringify(tracked)) {
-    throw new Error('Working tree tests/*.test.js differs from tracked git inventory.');
+    throw new Error('Working tree tests/*.test.{js,cjs} differs from tracked git inventory.');
   }
   return files;
 }
@@ -130,6 +137,20 @@ function buildShardPlan(files, totalShards, timings = {}, seed = 'default') {
     shards[0].estimatedCpuSeconds += dur;
     shards[0].estimatedWallSeconds += dur;
     assigned.add(file);
+  }
+
+  // 1b. Pin Swift native-helper tests to shard 4 (or shard 1 if totalShards < 4).
+  const swiftShardIdx = totalShards >= 4 ? 3 : 0;
+  const presentSwift = files.filter(f => SWIFT_PINNED_FILES.has(f) && !assigned.has(f)).sort();
+  if (presentSwift.length > 0) {
+    shards[swiftShardIdx].estimatedWallSeconds += SHARD4_SWIFT_BUILD_OVERHEAD_SECONDS;
+    for (const file of presentSwift) {
+      const dur = durationOf(file);
+      shards[swiftShardIdx].concurrentFiles.push(file);
+      shards[swiftShardIdx].estimatedCpuSeconds += dur;
+      shards[swiftShardIdx].estimatedWallSeconds += dur / EFFECTIVE_CONCURRENCY;
+      assigned.add(file);
+    }
   }
 
   // 2. Pin solo timing-gate suites to the least-loaded non-Chrome shard so
@@ -374,6 +395,7 @@ if (require.main === module) {
 module.exports = {
   CHROME_PINNED_FILES,
   SOLO_TIMING_FILES,
+  SWIFT_PINNED_FILES,
   buildShardPlan,
   enumerateTrackedTests,
   loadTimings,

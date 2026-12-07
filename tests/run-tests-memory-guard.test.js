@@ -1239,7 +1239,7 @@ test('sampler rows are read strictly', () => {
 });
 
 test('arguments go to node --test, with the serial whole suite as the default', () => {
-  const everyTestFile = fs.readdirSync(__dirname).filter(name => name.endsWith('.test.js')).sort()
+  const everyTestFile = fs.readdirSync(__dirname).filter(name => /\.test\.c?js$/.test(name)).sort()
     .map(name => path.relative(process.cwd(), path.join(__dirname, name)));
   assert.ok(everyTestFile.length > 90);
   const defaults = { process: DEFAULT_PROCESS_LIMIT_MB, total: DEFAULT_TOTAL_LIMIT_MB, deadlineSeconds: DEFAULT_DEADLINE_SECONDS };
