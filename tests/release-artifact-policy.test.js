@@ -4510,6 +4510,7 @@ test('CI source gate is least privilege, pinned, sharded with coverage proof, an
     '        with:',
     '          persist-credentials: true',
     '          fetch-depth: 0',
+    '          filter: blob:none',
     '          submodules: false',
     '',
   ].join('\n'));
@@ -4522,9 +4523,10 @@ test('CI source gate is least privilege, pinned, sharded with coverage proof, an
   assert.match(workflow, /actions\/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020/u);
   assert.match(workflow, /actions\/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9/u);
   assert.match(workflow, /actions\/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333/u);
+  assert.match(workflow, /actions\/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9/u);
   const actionReferences = [...workflow.matchAll(/^\s*uses:\s*[^\s@]+@([^\s#]+).*$/gmu)]
     .map(match => match[1]);
-  assert.equal(actionReferences.length, 6);
+  assert.equal(actionReferences.length, 8);
   assert.equal(actionReferences.every(reference => /^[a-f0-9]{40}$/u.test(reference)), true);
   assert.match(workflow, /runs-on: macos-15/u);
   assert.match(workflow, /node-version: 22\.23\.1/u);
@@ -4541,7 +4543,7 @@ test('CI source gate is least privilege, pinned, sharded with coverage proof, an
   const shardTimeoutMinutes = Number(/^    timeout-minutes: (\d+)$/mu.exec(shardJobBlock)[1]);
   const suiteDeadlines = [...shardJobBlock.matchAll(/--deadline-seconds=(\d+)/gu)].map(match => Number(match[1]));
   assert.equal(shardTimeoutMinutes, 15);
-  assert.deepEqual(suiteDeadlines, [420, 720]);
+  assert.deepEqual(suiteDeadlines, [720, 420]);
   assert.ok(shardTimeoutMinutes * 60 - Math.max(...suiteDeadlines) >= 120);
   assert.match(workflow, /NODE_OPTIONS: ''/u);
   assert.match(workflow, /NODE_PATH: ''/u);
@@ -4573,10 +4575,12 @@ test('CI source gate is least privilege, pinned, sharded with coverage proof, an
     'Reject repository package-manager configuration',
     'Prepare isolated npm configuration',
     'Set up Node.js',
+    'Restore integrity-verified npm tarball cache',
     'Install frozen dependencies',
     'Reject high-severity dependency findings',
     'Verify dependency lifecycle policy',
     'Check security verifier syntax',
+    'Restore SHA-256-verified Chrome archive cache',
     'Install authenticated fixed Chrome for Testing',
     'Authenticate installed release verifier toolchain',
     'Plan balanced test shard',
@@ -4656,7 +4660,7 @@ test('CI source gate is least privilege, pinned, sharded with coverage proof, an
   ].join('\n'));
   assert.deepEqual(
     runs.get('Install frozen dependencies'),
-    ['npm ci --ignore-scripts --registry=https://registry.npmjs.org/']
+    ['npm ci --ignore-scripts --prefer-offline --registry=https://registry.npmjs.org/']
   );
   assert.deepEqual(
     runs.get('Verify dependency lifecycle policy'),
@@ -4683,7 +4687,7 @@ test('CI source gate is least privilege, pinned, sharded with coverage proof, an
     'Reject high-severity dependency findings',
   ]) {
     const command = stepName === 'Install frozen dependencies'
-      ? 'npm ci --ignore-scripts --registry=https://registry.npmjs.org/'
+      ? 'npm ci --ignore-scripts --prefer-offline --registry=https://registry.npmjs.org/'
       : 'node scripts/verify-dependency-audit.js';
     assert.equal(workflowStepBlock(workflow, stepName), [
       `      - name: ${stepName}`,
@@ -4701,7 +4705,18 @@ test('CI source gate is least privilege, pinned, sharded with coverage proof, an
     '        with:',
     '          persist-credentials: true',
     '          fetch-depth: 0',
+    '          filter: blob:none',
     '          submodules: false',
+    '',
+  ].join('\n'));
+  assert.equal(workflowStepBlock(shardJobBlock, 'Restore integrity-verified npm tarball cache'), [
+    '      - name: Restore integrity-verified npm tarball cache',
+    '        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0',
+    '        with:',
+    '          path: ${{ runner.temp }}/crate-npm-cache',
+    "          key: crate-npm-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package-lock.json') }}",
+    '          restore-keys: |',
+    '            crate-npm-v1-${{ runner.os }}-${{ runner.arch }}-',
     '',
   ].join('\n'));
   assert.equal(workflowStepBlock(shardJobBlock, 'Check security verifier syntax'), [
@@ -4733,10 +4748,27 @@ test('CI source gate is least privilege, pinned, sharded with coverage proof, an
     '          node scripts/ci-syntax-check.js',
     '',
   ].join('\n'));
+  assert.equal(workflowStepBlock(shardJobBlock, 'Restore SHA-256-verified Chrome archive cache'), [
+    '      - name: Restore SHA-256-verified Chrome archive cache',
+    '        if: matrix.shard == 1',
+    '        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0',
+    '        with:',
+    '          path: ${{ runner.temp }}/crate-ci-chrome-archive',
+    "          key: crate-chrome-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci-chrome.js') }}",
+    '',
+  ].join('\n'));
   assert.equal(workflowStepBlock(shardJobBlock, 'Install authenticated fixed Chrome for Testing'), [
     '      - name: Install authenticated fixed Chrome for Testing',
     '        if: matrix.shard == 1',
-    '        run: node scripts/ci-chrome.js install "$RUNNER_TEMP/crate-ci-chrome"',
+    '        run: |',
+    '          cached_archive="$RUNNER_TEMP/crate-ci-chrome-archive/chrome-mac-arm64.zip"',
+    '          if [ -f "$cached_archive" ]; then',
+    '            node scripts/ci-chrome.js install "$RUNNER_TEMP/crate-ci-chrome" --archive "$cached_archive"',
+    '          else',
+    '            node scripts/ci-chrome.js install "$RUNNER_TEMP/crate-ci-chrome"',
+    '            mkdir -p "$RUNNER_TEMP/crate-ci-chrome-archive"',
+    '            cp "$RUNNER_TEMP/crate-ci-chrome/chrome-mac-arm64.zip" "$cached_archive"',
+    '          fi',
     '',
   ].join('\n'));
   assert.equal(workflowStepBlock(shardJobBlock, 'Authenticate installed release verifier toolchain'), [
@@ -4770,19 +4802,19 @@ test('CI source gate is least privilege, pinned, sharded with coverage proof, an
     '        run: |',
     '          set -euo pipefail',
     '          started_at=$(date +%s)',
-    '          solo_files=()',
-    '          while IFS= read -r line; do',
-    '            [[ -n "$line" ]] && solo_files+=("$line")',
-    '          done < "$RUNNER_TEMP/crate-shard-solo.txt"',
-    '          if [ "${#solo_files[@]}" -gt 0 ]; then',
-    '            node scripts/run-tests.js --deadline-seconds=420 --test-concurrency=1 "${solo_files[@]}"',
-    '          fi',
     '          files=()',
     '          while IFS= read -r line; do',
     '            [[ -n "$line" ]] && files+=("$line")',
     '          done < "$RUNNER_TEMP/crate-shard-files.txt"',
     '          if [ "${#files[@]}" -gt 0 ]; then',
     '            node scripts/run-tests.js --deadline-seconds=720 --test-concurrency=3 "${files[@]}"',
+    '          fi',
+    '          solo_files=()',
+    '          while IFS= read -r line; do',
+    '            [[ -n "$line" ]] && solo_files+=("$line")',
+    '          done < "$RUNNER_TEMP/crate-shard-solo.txt"',
+    '          if [ "${#solo_files[@]}" -gt 0 ]; then',
+    '            node scripts/run-tests.js --deadline-seconds=420 --test-concurrency=1 "${solo_files[@]}"',
     '          fi',
     '          elapsed=$(( $(date +%s) - started_at ))',
     '          node scripts/ci-shard-plan.js mark-executed \\',
@@ -4877,6 +4909,7 @@ test('CI source gate is least privilege, pinned, sharded with coverage proof, an
     [shardJobBlock, 'Reject repository package-manager configuration'],
     [shardJobBlock, 'Prepare isolated npm configuration'],
     [shardJobBlock, 'Set up Node.js'],
+    [shardJobBlock, 'Restore integrity-verified npm tarball cache'],
     [shardJobBlock, 'Install frozen dependencies'],
     [shardJobBlock, 'Reject high-severity dependency findings'],
     [shardJobBlock, 'Verify dependency lifecycle policy'],

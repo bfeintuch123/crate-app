@@ -24309,6 +24309,17 @@ for (const mode of ['clock', 'notified', 'generation', 'identity', 'valid']) {
       invalidateScanAccount(mode);
       const before = JSON.stringify(storeInstance.get('projects', [])); testRendererEvents.length = 0;
       fs.promises.stat = originalStat; gate.release(); await changing;
+      if (mode === 'valid') {
+        const baselineDeadline = Date.now() + 2000;
+        while (Date.now() < baselineDeadline) {
+          const state = metadataTestHooks.getBaselineState(project.id);
+          if ((!state || (state.inFlightBySource.size === 0 && state.activeScans.size === 0))
+            && testRendererEvents.filter(e => e.data?.projectId === project.id).length >= 5) {
+            break;
+          }
+          await new Promise(resolve => originalSetTimeout(resolve, 10));
+        }
+      }
       await new Promise(resolve => originalSetTimeout(resolve, 20));
       const saved = storeInstance.get('projects', []).find(p => p.id === project.id);
       const prior = JSON.parse(before).find(p => p.id === project.id);

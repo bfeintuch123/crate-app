@@ -2513,6 +2513,14 @@ function baselineCases() {
       assert.equal(restored.success, true);
       assert.equal(restored.selection.reason, null);
       assert.equal(restored.verificationStatus, 'scanned');
+      // Restore calls admitIllustratorSourcesForProject, which triggers a
+      // fire-and-forget pollPsForProjectCore; drain it before issuing the
+      // package-review token so it cannot stale verified.token mid-package.
+      const pollDrainDeadline = Date.now() + 2000;
+      while (metadataTestHooks.getIllustratorPollState(f.project.id).inProgress && Date.now() < pollDrainDeadline) {
+        await new Promise(resolve => originalSetTimeout(resolve, 10));
+      }
+      await metadataTestHooks.waitForWatcherIdle(f.project.id);
       const verified = await callIpcRaw('projects:prepare-package-review', f.project.id);
       assert.equal(verified.materializable, true);
       assert.equal(typeof verified.token, 'string');
