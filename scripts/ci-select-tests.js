@@ -107,7 +107,7 @@ function buildReverseDependencyGraph(repoRoot, trackedFiles) {
 
 function selectTests({ repoRoot = process.cwd(), changedFiles = [], trackedFiles = null }) {
   const allTracked = trackedFiles || listTrackedFiles(repoRoot);
-  const allTests = allTracked.filter(file => /^tests\/[^/]+\.test\.js$/.test(file)).sort();
+  const allTests = allTracked.filter(file => /^tests\/[^/]+\.test\.c?js$/.test(file)).sort();
   const normalized = [...new Set(changedFiles.filter(Boolean))].sort();
 
   if (normalized.length === 0) {

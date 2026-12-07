@@ -18,6 +18,14 @@ test('selectTests narrows PR feedback for isolated parser modules', () => {
   assert.equal(result.mode, 'selected');
   assert.equal(result.selectedFiles.includes('tests/figma-network-limits.test.js'), true);
   assert.ok(result.selectedFiles.length < result.totalFiles);
+
+  // Also includes .test.cjs suites added to CI inventory.
+  const cjsResult = selectTests({
+    repoRoot: REPO_ROOT,
+    changedFiles: ['tests/portable-pictures.test.cjs'],
+  });
+  assert.equal(cjsResult.mode, 'selected');
+  assert.equal(cjsResult.selectedFiles.includes('tests/portable-pictures.test.cjs'), true);
 });
 
 test('selectTests forces full suite on global triggers and unmapped code files', () => {
