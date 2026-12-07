@@ -10,7 +10,7 @@ const assert = require('./bounded-assert');
 const harnessPath = path.join(__dirname, 'provenance-dual-write.test.js');
 let harness = fs.readFileSync(harnessPath, 'utf8');
 function replaceOnce(before, after) { assert.equal(harness.split(before).length - 1, 1, 'harness drift: ' + before); harness = harness.replace(before, after); }
-replaceOnce("const test = require('node:test');", "const scopeTest = require('node:test'); const test = new Proxy(scopeTest, { apply() {} });");
+replaceOnce("const test = require('node:test');", "const scopeTest = require('./test-slice-helper').sliceTest(require('node:test'), 'illustrator-failed-reading-scope', 3); const test = new Proxy(scopeTest, { apply() {} });");
 // The saved-file link scan reads only paths under /Users or /Volumes.
 replaceOnce("fs.mkdtempSync(path.join(os.tmpdir(), 'crate-provenance-dual-write-home-'))", "fs.mkdtempSync(path.join(path.dirname(MAIN_UNDER_TEST_ROOT), 'failed-reading-home-'))");
 // Read-only views of main-process state, one poll outside the watcher coordinator, and a stop for

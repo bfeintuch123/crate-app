@@ -9,7 +9,11 @@
 // tests/figma-staged-first-import-sqlite.test.js (CRATE_SFI_BACKEND=sqlite).
 'use strict';
 
-const nodeTest = require('node:test');
+const rawNodeTest = require('node:test');
+const sfiSuiteName = process.env.CRATE_SFI_BACKEND === 'sqlite'
+  ? 'figma-staged-first-import-sqlite'
+  : 'figma-staged-first-import';
+const nodeTest = require('./test-slice-helper').sliceTest(rawNodeTest, sfiSuiteName, 4);
 // Correction 2: every test has a timeout, so a hang fails that test by name
 // instead of running on to the guard's deadline.  It is above every wait a
 // test makes (at most 60 s unless the caller passes its own bound); a test
@@ -521,9 +525,7 @@ function assertRowWork(t, lines, label) {
   return { stage, stageIndex, delta, release, discard };
 }
 
-test(`SP-01 (${BACKEND}) a 10k first import: every stage, delta, release and discard occurrence stays within 100 ms of row work`, SP_TIMEOUT, async (t) => {
-  const sp01StartedAt = Date.now();
-  // Success arm.
+test(`SP-01a (${BACKEND}) a 10k first import (success): every stage, delta and release occurrence stays within 100 ms of row work`, SP_TIMEOUT, async (t) => {
   const project = await h.createSfiProject('SP01 Success', 'FA');
   h.setToken('synthetic-token');
   h.setDownloadBytes(() => 'x');
@@ -552,10 +554,14 @@ test(`SP-01 (${BACKEND}) a 10k first import: every stage, delta, release and dis
   // Deterministic: the release normalizes no path (nothing moved).
   assert.equal(parsed.release[0].realpath, 0, 'no realpath call in the release turn');
   t.diagnostic(`SP-01 success ${BACKEND}: release fixed cost ${parsed.release[0].ms - parsed.release[0].rowsMs} ms (not gated)`);
+});
 
-  // Discard arm: the same size, stopped (paused) after staging.
+test(`SP-01b (${BACKEND}) a 10k first import (discard): every stage and discard occurrence stays within 100 ms of row work`, SP_TIMEOUT, async (t) => {
+  const sp01StartedAt = Date.now();
+  // Discard arm: the same size, stopped (paused) after staging, on a clean store.
   const second = await h.createSfiProject('SP01 Discard', 'FB');
   h.setToken('synthetic-token');
+  h.setDownloadBytes(() => 'x');
   h.setScanResult(h.sfiScanResult('FB', spAssets('FB', SP_ROWS)));
   const hold = (() => {
     let release;
@@ -573,9 +579,6 @@ test(`SP-01 (${BACKEND}) a 10k first import: every stage, delta, release and dis
   const discardBefore = h.sfi().counters();
   const { lines: discardLines } = await h.captureFirstImportLogs(async () => {
     const scan = h.callIpc('figma:scan-project', second.id);
-    // A 10k import with a 10k project already stored takes minutes on SQLite.
-    // The wait ends at once if the scan ends first, and otherwise is bounded
-    // by this test's own budget, so a hang fails here by name.
     const ended = scan.then(result => ({ ended: result }), error => ({ ended: String(error && error.message) }));
     const waitMs = Math.max(GATE_BACKSTOP_MS, SP_TIMEOUT.timeout - (Date.now() - sp01StartedAt) - SP01_TAIL_MS);
     let first;

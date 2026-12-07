@@ -14,7 +14,7 @@ function replaceExactlyOnce(before, after) {
   harness = harness.replace(before, after);
 }
 replaceExactlyOnce("const test = require('node:test');",
-  "const baselineTest = require('node:test'); const test = new Proxy(baselineTest, { apply() {} });");
+  "const baselineTest = require('./test-slice-helper').sliceTest(require('node:test'), 'olivia-baseline-discovery', 8); const test = new Proxy(baselineTest, { apply() {} });");
 // Source parser accepts /Users/ links. Keep all physical fixtures in a disposable
 // sibling of this checkout, never the user's actual HOME or private projects.
 replaceExactlyOnce("fs.mkdtempSync(path.join(os.tmpdir(), 'crate-provenance-dual-write-home-'))",

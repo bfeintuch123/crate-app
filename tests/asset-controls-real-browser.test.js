@@ -5,7 +5,7 @@
 // checks prove what the browser does with the buttons: Tab order, Enter/Space
 // activation, focus after a row leaves, disabled state while an action is in
 // flight, and the always-visible square controls at the desktop sizes.
-const test = require('node:test');
+const test = require('./test-slice-helper').sliceTest(require('node:test'), 'asset-controls-real-browser', 2);
 const assert = require('./bounded-assert');
 const path = require('node:path');
 const { findBrowser, launch, withBrowserPage } = require('./asset-controls-cdp-helper');

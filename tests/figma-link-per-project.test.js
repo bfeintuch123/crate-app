@@ -3,7 +3,7 @@
 // node-fetch / crypto so we can exercise the IPC handlers in isolation. The
 // real Figma URL/scope parsing helpers are reused.
 
-const test = require('node:test');
+const test = require('./test-slice-helper').sliceTest(require('node:test'), 'figma-link-per-project', 3);
 const assert = require('./bounded-assert');
 const Module = require('module');
 const crypto = require('crypto');
