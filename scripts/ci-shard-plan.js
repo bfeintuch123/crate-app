@@ -22,8 +22,8 @@ const CHROME_PINNED_FILES = new Set([
 ]);
 
 // Timing-sensitive 10k-asset SFI suites (100ms per-chunk row-work gate) and
-// OS process-table memory-guard suites (50ms sampler timing) run solo before
-// concurrent tests on their assigned shard to avoid cross-process contention.
+// OS process-table memory-guard suites (50ms sampler timing) run solo on their
+// assigned shard to avoid cross-process contention.
 const SOLO_TIMING_FILES = [
   'tests/figma-staged-first-import-sqlite.test.js',
   'tests/figma-staged-first-import.test.js',
@@ -40,11 +40,11 @@ function sha256Lines(lines) {
 function enumerateTrackedTests(repoRoot = process.cwd()) {
   const testsDir = path.join(repoRoot, 'tests');
   const local = fs.readdirSync(testsDir)
-    .filter(name => !name.startsWith('.') && name.endsWith('.test.js'))
+    .filter(name => !name.startsWith('.') && /\.test\.c?js$/.test(name))
     .sort();
   if (!local.length) throw new Error('No test files found under tests/.');
   for (const name of local) {
-    if (!/^[A-Za-z0-9._-]+\.test\.js$/.test(name)) {
+    if (!/^[A-Za-z0-9._-]+\.test\.c?js$/.test(name)) {
       throw new Error(`Unsafe test filename: ${name}`);
     }
     const stat = fs.lstatSync(path.join(testsDir, name));
@@ -53,7 +53,7 @@ function enumerateTrackedTests(repoRoot = process.cwd()) {
     }
   }
   const files = local.map(name => `tests/${name}`);
-  const git = spawnSync('git', ['ls-files', '-z', '--', 'tests/*.test.js'], {
+  const git = spawnSync('git', ['ls-files', '-z', '--', 'tests/*.test.js', 'tests/*.test.cjs'], {
     cwd: repoRoot,
     encoding: 'utf8',
   });
@@ -63,10 +63,10 @@ function enumerateTrackedTests(repoRoot = process.cwd()) {
   const tracked = git.stdout
     .split('\0')
     .filter(Boolean)
-    .filter(name => /^tests\/[^/]+\.test\.js$/.test(name))
+    .filter(name => /^tests\/[^/]+\.test\.c?js$/.test(name))
     .sort();
   if (JSON.stringify(files) !== JSON.stringify(tracked)) {
-    throw new Error('Working tree tests/*.test.js differs from tracked git inventory.');
+    throw new Error('Working tree tests/*.test.{js,cjs} differs from tracked git inventory.');
   }
   return files;
 }
