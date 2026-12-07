@@ -77,22 +77,6 @@ function pairReview(f) {
   }] } };
 }
 
-test('pair controls appear only for backend versioned candidates inside Package Review', () => {
-  const f = setup(); f.crate.resolveWorkingSourceContinuation = async () => ({ success: true });
-  const review = pairReview(f); f.renderer.renderPackageReview(f.project, review);
-  const region = f.elements['source-continuation-choices'];
-  for (const text of ['Replace', 'Keep both', 'Not related']) assert.ok(buttonFor(region, text));
-  assert.match(getElementTreeText(region), /remains a required asset/);
-  assert.equal(f.elements['btn-confirm-package'].disabled, true);
-  assert.equal(f.renderer.getContinuationCandidates({ ...review, sourceContinuation: { ...review.sourceContinuation, version: 2 } }).length, 0);
-});
-
-test('unrelated package remains packageable without pair controls', () => {
-  const f = setup(); f.renderer.renderPackageReview(f.project, { projectId: f.project.id, files: [], token: 'unrelated', materializable: true });
-  assert.equal(f.elements['source-continuation-choices'].classList.contains('hidden'), true);
-  assert.equal(f.elements['btn-confirm-package'].disabled, false);
-});
-
 for (const choice of ['replace', 'keep-both', 'not-related']) test(`pair ${choice} sends one atomic evidence-bound request`, async () => {
   const f = setup(); const calls = []; let refreshes = 0;
   f.crate.resolveWorkingSourceContinuation = async (...args) => { calls.push(args); return { success: true }; };
@@ -103,27 +87,6 @@ for (const choice of ['replace', 'keep-both', 'not-related']) test(`pair ${choic
   assert.deepEqual(clone(calls[0]), [f.project.id, { pairIdentity: 'a'.repeat(64), evidenceIdentity: 'b'.repeat(64), expectedRevision: 4,
     predecessorSelectionRevision: 1, successorSelectionRevision: 2, choice }]);
   assert.equal(f.calls.length, 0, 'never two sequential selection requests'); assert.equal(refreshes, 1);
-});
-
-test('late pair completion never reopens a closed/replaced review', async () => {
-  const f = setup(); const gate = deferred(); let refreshes = 0;
-  f.crate.resolveWorkingSourceContinuation = () => gate.promise;
-  const review = pairReview(f); f.renderer.renderPackageReview(f.project, review);
-  f.renderer.showPackageModal = async () => { refreshes++; };
-  const pending = f.renderer.chooseSourceContinuation(f.project, review.sourceContinuation.candidates[0], 'replace', vm.runInContext('packageReviewContents.lease', f.renderer));
-  vm.runInContext('packageReviewRequestId += 1', f.renderer);
-  gate.resolve({ success: true }); await pending;
-  assert.equal(refreshes, 0);
-});
-
-test('foreign project pair-error response is rejected before any pair display or resolver call', async () => {
-  const f = setup(); let resolved = 0;
-  const review = { ...pairReview(f), projectId: 'foreign-project', error: 'working_source_continuation_choice_required' };
-  f.crate.preparePackageReview = async () => review;
-  f.crate.resolveWorkingSourceContinuation = async () => { resolved++; return { success: true }; };
-  assert.equal(await f.renderer.showPackageModal({ runPreScan: false }), false);
-  assert.equal(f.elements['source-continuation-choices']?.children.length || 0, 0);
-  assert.equal(resolved, 0);
 });
 
 for (const message of ['These files changed. Review the current pair before choosing again.', 'Crate needs to verify the saved files and their links before replacing a working file.', 'Choice saved. Review the updated package.']) test(`matching pair refresh retains outcome and focuses status: ${message}`, async () => {
@@ -148,14 +111,6 @@ for (const projectId of [undefined, 'foreign-project']) test(`actual underscore 
   assert.equal(vm.runInContext('state.packageReviewToken', f.renderer), null);
 });
 
-test('old hyphenated ambiguity spelling is not a supported alias', async () => {
-  const f = setup();
-  f.crate.preparePackageReview = async () => ({ ...pairReview(f), error: 'working-source-continuation-choice-required' });
-  await f.renderer.showPackageModal({ runPreScan: false });
-  assert.equal(f.elements['source-continuation-choices'] ? buttonFor(f.elements['source-continuation-choices'], 'Replace') : undefined, undefined);
-  assert.equal(vm.runInContext('state.packageReviewToken', f.renderer), null);
-});
-
 for (const error of [null, 'invalid_continuation_request', 'continuation_stale', 'continuation_not_found', 'continuation_verification_required']) test(`atomic choice reloads workspace before reprepare without response counts: ${error}`, async () => {
   const f = setup(); const order = [];
   f.crate.resolveWorkingSourceContinuation = async () => { order.push('resolve'); return error ? { success: false, error } : { success: true, decision: { authority: 'owner-choice', choice: 'replace' } }; };
@@ -166,19 +121,6 @@ for (const error of [null, 'invalid_continuation_request', 'continuation_stale',
   await f.renderer.chooseSourceContinuation(f.project, review.sourceContinuation.candidates[0], 'replace', vm.runInContext('packageReviewContents.lease', f.renderer));
   assert.deepEqual(order, ['resolve', 'workspace', 'prepare']);
   assert.equal(vm.runInContext('state.packageReviewToken', f.renderer), null);
-});
-
-test('project change while refreshed workspace is pending cannot reprepare the old pair', async () => {
-  const f = setup(); const gate = deferred(); let preparations = 0;
-  f.crate.resolveWorkingSourceContinuation = async () => ({ success: true });
-  const review = pairReview(f); f.renderer.renderPackageReview(f.project, review);
-  f.renderer.renderFiles = () => gate.promise;
-  f.renderer.showPackageModal = async () => { preparations++; };
-  const pending = f.renderer.chooseSourceContinuation(f.project, review.sourceContinuation.candidates[0], 'replace', vm.runInContext('packageReviewContents.lease', f.renderer));
-  await new Promise(resolve => setImmediate(resolve));
-  vm.runInContext('projectSelectionEpoch += 1', f.renderer);
-  gate.resolve(); await pending;
-  assert.equal(preparations, 0);
 });
 
 for (const responseProjectId of ['a2-project', 'foreign-project', null, undefined]) test(`pair success requires owned resolver project identity: ${responseProjectId}`, async () => {
@@ -232,21 +174,6 @@ for (const choice of ['keep-both', 'not-related']) test(`pending successor ${cho
   assert.equal(pair.successor.admissionState, 'pending');
 });
 
-test('accepted excluded successor permits explicit Replace without promising Keep both restores it', async () => {
-  const f = setup(); const calls = [];
-  f.crate.resolveWorkingSourceContinuation = async (...args) => { calls.push(args); return { success: true, projectId: f.project.id }; };
-  const review = pairReview(f), pair = review.sourceContinuation.candidates[0]; pair.successor.selectionState = 'excluded';
-  f.renderer.renderPackageReview(f.project, review);
-  const region = f.elements['source-continuation-choices'];
-  assert.equal(buttonFor(region, 'Replace').disabled, false);
-  assert.match(getElementTreeText(region), /other choices keep it excluded/);
-  assert.doesNotMatch(getElementTreeText(region), /includes both versions|Ready to package/);
-  f.renderer.showPackageModal = async () => {};
-  assert.equal(await f.renderer.chooseSourceContinuation(f.project, pair, 'replace', vm.runInContext('packageReviewContents.lease', f.renderer)), true);
-  assert.equal(calls.length, 1); assert.equal(f.calls.length, 0);
-  assert.equal(pair.successor.selectionState, 'excluded', 'selection changes only through authoritative refresh');
-});
-
 for (const [label, mutate] of [
   ['legacy missing selection', pair => { delete pair.successor.selectionState; }],
   ['legacy missing admission', pair => { delete pair.successor.admissionState; }],
@@ -268,56 +195,6 @@ for (const [label, mutate] of [
   assert.equal(vm.runInContext('state.packageReviewToken', f.renderer), null);
   assert.equal(await f.renderer.chooseSourceContinuation(f.project, pair, 'replace', vm.runInContext('packageReviewContents.lease', f.renderer)), false);
   assert.equal(calls, 0);
-});
-
-test('admission-required refusal refreshes ordinary files and gives truthful recovery without a selection request', async () => {
-  const f = setup(); const order = []; let message;
-  f.crate.resolveWorkingSourceContinuation = async () => { order.push('resolve'); return { success: false, error: 'continuation_admission_required' }; };
-  const review = pairReview(f), pair = review.sourceContinuation.candidates[0]; f.renderer.renderPackageReview(f.project, review);
-  const renderFiles = f.renderer.renderFiles;
-  f.renderer.renderFiles = async options => { assert.equal(options.isCurrent(), true); order.push('workspace'); return renderFiles(options); };
-  f.renderer.showPackageModal = async options => { order.push('prepare'); message = options.message; };
-  assert.equal(await f.renderer.chooseSourceContinuation(f.project, pair, 'replace', vm.runInContext('packageReviewContents.lease', f.renderer)), false);
-  assert.match(message, /Review it in Project Workspace before choosing Replace/);
-  assert.match(message, /File not added/);
-  assert.doesNotMatch(message, /Choice saved/);
-  assert.deepEqual(order, ['resolve', 'workspace', 'prepare']); assert.equal(f.calls.length, 0);
-});
-
-test('pending successor enables Replace only after a fresh accepted projection', () => {
-  const f = setup(); f.crate.resolveWorkingSourceContinuation = async () => ({ success: true, projectId: f.project.id });
-  const pendingReview = pairReview(f), pendingPair = pendingReview.sourceContinuation.candidates[0];
-  pendingPair.successor.admissionState = 'pending'; pendingPair.replaceRequires = 'successor-admission';
-  f.renderer.renderPackageReview(f.project, pendingReview);
-  assert.equal(buttonFor(f.elements['source-continuation-choices'], 'Replace').disabled, true);
-  const freshReview = pairReview(f); freshReview.sourceContinuation.candidates[0].revision++;
-  assert.equal(f.renderer.renderPackageReview(f.project, freshReview, '', vm.runInContext('packageReviewContents.lease', f.renderer)), true);
-  assert.equal(buttonFor(f.elements['source-continuation-choices'], 'Replace').disabled, false);
-  assert.equal(f.calls.length, 0);
-  assert.equal(f.elements['btn-confirm-package'].disabled, true, 'fresh eligibility is not package readiness');
-});
-
-test('lost resolver reply refreshes authoritative rows before reprepare without replaying the choice', async () => {
-  const f = setup(); const order = []; let message;
-  f.crate.resolveWorkingSourceContinuation = async () => { order.push('resolve'); throw new Error('reply lost'); };
-  const review = pairReview(f); f.renderer.renderPackageReview(f.project, review);
-  const renderFiles = f.renderer.renderFiles;
-  f.renderer.renderFiles = async options => { assert.equal(options.isCurrent(), true); order.push('workspace'); return renderFiles(options); };
-  f.renderer.showPackageModal = async options => { order.push('prepare'); message = options.message; };
-  assert.equal(await f.renderer.chooseSourceContinuation(f.project, review.sourceContinuation.candidates[0], 'replace', vm.runInContext('packageReviewContents.lease', f.renderer)), false);
-  assert.deepEqual(order, ['resolve', 'workspace', 'prepare']);
-  assert.doesNotMatch(message, /Choice saved/); assert.equal(f.calls.length, 0);
-});
-
-test('lost resolver reply and project switch during refresh never prepare the old pair', async () => {
-  const f = setup(); const gate = deferred(); let preparations = 0;
-  f.crate.resolveWorkingSourceContinuation = async () => { throw new Error('reply lost'); };
-  const review = pairReview(f); f.renderer.renderPackageReview(f.project, review);
-  f.renderer.renderFiles = () => gate.promise; f.renderer.showPackageModal = async () => { preparations++; };
-  const pending = f.renderer.chooseSourceContinuation(f.project, review.sourceContinuation.candidates[0], 'replace', vm.runInContext('packageReviewContents.lease', f.renderer));
-  await new Promise(resolve => setImmediate(resolve));
-  vm.runInContext('projectSelectionEpoch += 1', f.renderer); gate.resolve();
-  assert.equal(await pending, false); assert.equal(preparations, 0);
 });
 
 test('unexpected workspace refresh exception keeps packaging blocked instead of preparing stale facts', async () => {

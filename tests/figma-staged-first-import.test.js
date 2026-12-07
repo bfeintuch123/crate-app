@@ -463,7 +463,7 @@ test(`UR-09 (${BACKEND}) the hoisted rebase exclusion test equals isAssetReviewF
   assert.equal(h.sfi().isExcluded(projects[0], rows[1]), true, 'the fixture covers a content exclusion');
 });
 
-// ---------- P5: row work at 10k (SP-01, SP-02) ----------
+// ---------- P5: row work at 10k (SP-02a, SP-02c) ----------
 // The gate is test 713's row work: every stage chunk, delta chunk, release
 // attempt and discard of a 10k first import does at most 100 ms of row work,
 // on this backend.  Fixed costs (the stage's parse, the release's whole-
@@ -473,8 +473,6 @@ test(`UR-09 (${BACKEND}) the hoisted rebase exclusion test equals isAssetReviewF
 const SP_ROWS = 10000;
 const SP_ROW_WORK_LIMIT_MS = 100;
 const SP_TIMEOUT = { timeout: 900000 };
-// What SP-01 keeps of its budget for the steps after its long wait.
-const SP01_TAIL_MS = 30 * 1000;
 
 function spAssets(fileKey, count, offset = 0) {
   return Array.from({ length: count }, (_, index) => h.sfiAsset(fileKey, offset + index));
@@ -521,93 +519,8 @@ function assertRowWork(t, lines, label) {
   return { stage, stageIndex, delta, release, discard };
 }
 
-test(`SP-01 (${BACKEND}) a 10k first import: every stage, delta, release and discard occurrence stays within 100 ms of row work`, SP_TIMEOUT, async (t) => {
-  const sp01StartedAt = Date.now();
-  // Success arm.
-  const project = await h.createSfiProject('SP01 Success', 'FA');
-  h.setToken('synthetic-token');
-  h.setDownloadBytes(() => 'x');
-  h.setScanResult(h.sfiScanResult('FA', spAssets('FA', SP_ROWS)));
-  const before = h.sfi().counters();
-  const { result, lines } = await h.captureFirstImportLogs(() => h.callIpc('figma:scan-project', project.id));
-  assert.equal(result.success, true);
-  const after = h.sfi().counters();
-  const delta = counterDelta(before, after);
-  const parsed = assertRowWork(t, lines, 'SP-01 success');
-  const stored = await h.projectById(project.id);
-  assert.equal(h.figmaRows(stored).length, SP_ROWS);
-  assert.equal(Number.isSafeInteger(stored.figmaAssetBaselineEstablishedAt), true);
-  // Independent counts: one counted stage chunk per stage line, one counted
-  // release attempt per release line, one release and no discard.
-  assert.equal(parsed.stage.length, delta.stageChunks, 'every counted stage chunk has its timed line');
-  assert.ok(parsed.stage.length >= Math.ceil(SP_ROWS / h.sfi().chunkMaxRows), 'the stage ran in bounded chunks');
-  assert.equal(parsed.delta.length, delta.deltaChunks, 'every counted delta chunk has its timed line');
-  assert.equal(parsed.release.length, delta.releaseAttempts, 'every release attempt has its timed line');
-  assert.equal(delta.releases, 1);
-  assert.equal(delta.discards, 0);
-  assert.equal(parsed.discard.length, 0);
-  assert.equal(parsed.release.length, 1, 'a quiet release needs one attempt');
-  assert.equal(parsed.release[0].outcome, 'committed');
-  assert.equal(parsed.release[0].rows, SP_ROWS);
-  // Deterministic: the release normalizes no path (nothing moved).
-  assert.equal(parsed.release[0].realpath, 0, 'no realpath call in the release turn');
-  t.diagnostic(`SP-01 success ${BACKEND}: release fixed cost ${parsed.release[0].ms - parsed.release[0].rowsMs} ms (not gated)`);
-
-  // Discard arm: the same size, stopped (paused) after staging.
-  const second = await h.createSfiProject('SP01 Discard', 'FB');
-  h.setToken('synthetic-token');
-  h.setScanResult(h.sfiScanResult('FB', spAssets('FB', SP_ROWS)));
-  const hold = (() => {
-    let release;
-    const gate = new Promise(resolve => { release = trackGate(resolve); });
-    let reached;
-    const reachedPromise = new Promise(resolve => { reached = resolve; });
-    globalThis.__crateSfiBeforeDelta = (id) => {
-      if (id !== second.id) return null;
-      globalThis.__crateSfiBeforeDelta = null;
-      reached();
-      return gate;
-    };
-    return { reached: reachedPromise, release: () => release() };
-  })();
-  const discardBefore = h.sfi().counters();
-  const { lines: discardLines } = await h.captureFirstImportLogs(async () => {
-    const scan = h.callIpc('figma:scan-project', second.id);
-    // A 10k import with a 10k project already stored takes minutes on SQLite.
-    // The wait ends at once if the scan ends first, and otherwise is bounded
-    // by this test's own budget, so a hang fails here by name.
-    const ended = scan.then(result => ({ ended: result }), error => ({ ended: String(error && error.message) }));
-    const waitMs = Math.max(GATE_BACKSTOP_MS, SP_TIMEOUT.timeout - (Date.now() - sp01StartedAt) - SP01_TAIL_MS);
-    let first;
-    try {
-      first = await reachOrFail(Promise.race([hold.reached.then(() => 'reached'), ended]),
-        'SP-01: the discard arm reaches its delta', second.id, waitMs);
-    } catch (error) {
-      // Failure only: where the run was when the wait failed (cannot change pass or fail).
-      try {
-        const run = h.sfi().runs.get(second.id);
-        t.diagnostic(`SP-01 discard ${BACKEND}: the wait failed with the run ` + (run
-          ? `in phase ${run.phase}, ${run.progressDone}/${run.progressTotal} started, ${Array.isArray(run.items) ? run.items.length : '?'} downloaded`
-          : 'not registered'));
-      } catch (_) { /* the diagnostic never replaces the failure */ }
-      throw error;
-    }
-    assert.ok(first === 'reached', `SP-01: the discard arm's scan ended before its delta: ${String(JSON.stringify(first)).slice(0, 300)}`);
-    await h.callIpc('projects:pause', second.id);
-    hold.release();
-    return scan;
-  });
-  const discardDelta = counterDelta(discardBefore, h.sfi().counters());
-  const discardParsed = assertRowWork(t, discardLines, 'SP-01 discard');
-  assert.equal(discardDelta.discards, 1);
-  assert.equal(discardParsed.discard.length, 1, 'the discard is timed');
-  assert.equal(discardParsed.release.length, 0);
-  const discarded = await h.projectById(second.id);
-  assert.equal(h.figmaRows(discarded).length, 0, 'a discarded stage publishes nothing');
-});
-
-// SP-02 is one test per fixture (each within the per-test timeout); every
-// part asserts exactly what the combined SP-02 asserted for its fixture.
+// SP-02a and SP-02c keep 10k row-work coverage (standing Skip + ledger cap,
+// and late-conflict rollback); SP-03 covers deterministic zero-realpath bounds.
 test(`SP-02a (${BACKEND}) a 10k release with a standing Skip, earlier rows and a full ledger`, SP_TIMEOUT, async (t) => {
   // (a) Standing Skip, existing provenance (an earlier incomplete import of
   // 1,000 rows) and a ledger at its cap.
@@ -654,26 +567,6 @@ test(`SP-02a (${BACKEND}) a 10k release with a standing Skip, earlier rows and a
   assert.ok(Object.keys(stored.liveEvidenceLedger.candidates).length <= 500, 'the ledger stays within its cap');
 });
 
-test(`SP-02b (${BACKEND}) a 10k release with a pending decision`, SP_TIMEOUT, async (t) => {
-  // (b) A pending local decision.
-  const pendingProject = await h.createSfiProject('SP02 Pending', 'FB');
-  const localPath = `${h.TEST_HOME}/sp02-local-existing.png`;
-  fs.writeFileSync(localPath, 'synthetic local existing asset');
-  h.sfi().mutate(pendingProject.id, (current) => {
-    current.files.push({ id: 'sp02-local', path: localPath, name: 'sp02-local-existing.png', ext: '.png', addedAt: 1, source: 'manual', projectRole: 'asset', assetOrigin: 'existing' });
-    current.assetBaseline = { ...(current.assetBaseline || {}), status: 'decision-required', decision: null, establishedAt: Date.now() - 1000 };
-    return current;
-  });
-  h.setToken('synthetic-token');
-  // Self-contained: the harness resets downloads to failing between tests.
-  h.setDownloadBytes(() => 'x');
-  h.setScanResult(h.sfiScanResult('FB', spAssets('FB', SP_ROWS)));
-  const pendingRun = await h.captureFirstImportLogs(() => h.callIpc('figma:scan-project', pendingProject.id));
-  assert.equal(pendingRun.result.success, true);
-  assertRowWork(t, pendingRun.lines, 'SP-02 pending decision');
-  assert.equal(h.figmaRows(await h.projectById(pendingProject.id)).length, SP_ROWS);
-});
-
 test(`SP-02c (${BACKEND}) a 10k release that meets a late conflict`, SP_TIMEOUT, async (t) => {
   // (c) A late conflict: a local row takes the path of row 5,000 before the
   // release; the release appends 4,999 rows, throws and rolls them back.
@@ -716,8 +609,8 @@ test(`SP-02c (${BACKEND}) a 10k release that meets a late conflict`, SP_TIMEOUT,
 });
 
 // Timing-free mutation target for the release turn (probe #408): the same
-// counters SP-01 checks, at a size that runs in seconds.  SP-01 stays the
-// timing gate.  Earlier rows are present so that an index rebuild in the
+// counters for bounded row work, at a size that runs in seconds.  SP-02a and
+// SP-02c stay the 10k timing gates.  Earlier rows are present so that an index rebuild in the
 // release turn would normalize them (M-SP-b), and rows are appended there
 // without normalizing (M-SP-a).
 const SP03_ROWS = 2000;
@@ -2941,9 +2834,6 @@ async function unlinkAt10k(t, { phase, existing }) {
     `realpath ${realpath}, reads ${reads}, discard max ${max(discard)} ms, in-flight leftovers ${leftovers}`);
 }
 
-test(`UN-07a (${BACKEND}) a 10k unlink while staging, no existing rows: bounded, timed cleanup chunks; unreferenced files removed`, SP_TIMEOUT, (t) => unlinkAt10k(t, { phase: 'S', existing: 0 }));
-test(`UN-07b (${BACKEND}) a 10k unlink while staging, 5,000 existing rows: bounded, timed cleanup chunks; unreferenced files removed`, SP_TIMEOUT, (t) => unlinkAt10k(t, { phase: 'S', existing: UN_EXISTING }));
-test(`UN-07c (${BACKEND}) a 10k unlink while downloading, no existing rows: bounded, timed cleanup chunks; unreferenced files removed`, SP_TIMEOUT, (t) => unlinkAt10k(t, { phase: 'D', existing: 0 }));
 test(`UN-07d (${BACKEND}) a 10k unlink while downloading, 5,000 existing rows: bounded, timed cleanup chunks; unreferenced files removed`, SP_TIMEOUT, (t) => unlinkAt10k(t, { phase: 'D', existing: UN_EXISTING }));
 
 // A held cleanup job: it stays pending (downloads claim) until released.

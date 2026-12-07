@@ -85,7 +85,6 @@ function schedulerCases() {
   // this reason pinned a background or connect-check tier 1 send that r2
   // removes; their replacement is the Invariant V coverage (T-BG, T-2S)
   // below.  Retiring them is listed for the reviewers in the r2 report.
-  const R2_RETIRED = (rule) => `#384 Route B r2 retires this case: ${rule}`;
 
   // A fake clock and timer queue.  `random` yields the given draws in turn.
   // #384 fix c3 (Neon/Fable): `identity` is opt-in (default none, the shared
@@ -747,22 +746,6 @@ function schedulerCases() {
       row = trackedRow(projectId);
       assert.equal(row.warning, 'Figma file updated. Use Scan Now in Settings to read it.');
       assert.equal(row.readDeferredReason, 'low-seat');
-    });
-  });
-
-  schedulerTest('Bryant: the first scan of a never-read file still runs with the plan unknown; a low seat\'s does not', { timeout: 30000, skip: R2_RETIRED('C1: a poll with trigger initial is background; a first read now comes from the first-import run, Scan Now, Package or the pass a save starts') }, async () => {
-    await withRealParserProject('PR-7 r2 initial', {}, async ({ projectId, activationToken, key, requests, api }) => {
-      await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'initial');
-      assert.equal(apiOnly(requests).includes(`/v1/files/${key}`), true, 'the first scan reads');
-      api.version = '8';
-      requests.length = 0;
-      await atLaterTime(10 * MINUTE, () => metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'initial'));
-      assert.equal(apiOnly(requests).includes(`/v1/files/${key}`), false, 'a later initial scan is background');
-    });
-    await withRealParserProject('PR-7 r2 initial low', {}, async ({ projectId, activationToken, key, requests }) => {
-      learnPolicy({ seat: 'low', seatFiles: [key] });
-      await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'initial');
-      assert.equal(apiOnly(requests).includes(`/v1/files/${key}`), false, 'PR-2: a low seat waits for Scan Now');
     });
   });
 
@@ -2346,43 +2329,6 @@ function schedulerCases() {
     return reserve;
   }
 
-  schedulerTest('Round 9 (Astra R9 control): overlapping checks for one key keep refused and open callers distinct', { timeout: 30000, skip: R2_RETIRED('C1 rule 5 / D-20: the connect check never falls back to depth=1, so open and refused callers no longer differ') }, async () => {
-    let release;
-    const blocked = new Promise(resolve => { release = resolve; });
-    let metaCalls = 0;
-    await withRealParserProject('Astra R9 shared key', {
-      async respond(endpoint, { key }) {
-        if (endpoint === `/v1/files/${key}/meta`) {
-          metaCalls++;
-          await blocked;
-          return apiResponse(404, {});
-        }
-        return null;
-      },
-    }, async ({ key, requests }) => {
-      learnPolicy({ seat: 'high', plans: { [key]: 'pro' } });
-      const check = refused => metadataTestHooks.preflightTrackedFigmaLocator({ key }, 'entire-file', { connectCheck: true, refused });
-      // Establish the order, then wait until both callers own a validation.
-      // This condition also becomes true when the two join a single validation.
-      const first = check(false);
-      let second;
-      try {
-        assert.ok(await waitFor(() => metaCalls === 1));
-        second = check(true);
-        assert.ok(await waitFor(() => metadataTestHooks.figmaLinkValidationRefsForTest() === 2));
-        release();
-        const [open, refused] = await Promise.all([first, second]);
-        assert.equal(open.success, true);
-        assert.equal(refused.error, 'figma_file_unavailable');
-        assert.equal(metaCalls, 2);
-        assert.deepEqual(tier1For(requests, key), [`/v1/files/${key}?depth=1`]);
-      } finally {
-        release();
-        await Promise.allSettled([first, second]);
-      }
-    });
-  });
-
   schedulerTest('Round 9 (Astra R9): a reconnect rechecks a newly learned wait before sending its depth fallback', { timeout: 30000 }, async () => {
     let armed = false;
     await withRealParserProject('Astra R9 wait before fallback', {
@@ -2422,27 +2368,6 @@ function schedulerCases() {
       requests.length = 0;
       await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'timer');
       assert.deepEqual(fileRequestsFor(requests, alternate), [], 'Retry-After also holds metadata for the waiting candidate');
-    });
-  });
-
-  schedulerTest('Round 9 (Astra R9 A2): first-scan consent cannot read a capped alternate candidate', { timeout: 30000, skip: R2_RETIRED('C1: a poll with trigger initial is background and reads no primary either') }, async () => {
-    const alternate = 'ASTRAR9CAPPED';
-    await withRealParserProject('Astra R9 alternate consent', {
-      respond(endpoint, { key }) {
-        if (endpoint === '/v1/me') return apiResponse(200, { id: astraUserId });
-        if (endpoint === `/v1/files/${key}`) return apiResponse(404, {});
-        return answerFor(alternate)(endpoint);
-      },
-    }, async ({ projectId, activationToken, key, requests }) => {
-      metadataTestHooks.adoptFigmaIdentity(metadataTestHooks.getFigmaQuotaKeyer().identity(astraUserId));
-      setLocatorR9(projectId, { key, candidateKeys: [key, alternate] });
-      learnPolicy({ plans: { [alternate]: 'starter' }, files: { [alternate]: 6 } });
-      assert.equal(metadataTestHooks.getFigmaTier1Mode(key), 'unknown');
-      assert.equal(metadataTestHooks.getFigmaTier1Mode(alternate), 'capped');
-      requests.length = 0;
-      await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'initial');
-      assert.ok(requests.includes(`/v1/files/${key}`), 'the primary actually attempted its eligible first read');
-      assert.deepEqual(fileRequestsFor(requests, alternate), [`/v1/files/${alternate}/meta`], 'the capped candidate only checks its version');
     });
   });
 
@@ -2655,43 +2580,6 @@ function schedulerCases() {
     });
   }
 
-  schedulerTest('Round 9 (Sol R9 control): a refused reconnect cannot join a depth-enabled validation', { timeout: 20000, skip: R2_RETIRED('C1 rule 5 / D-20: no connect check is depth-enabled any more') }, async () => {
-    let signalFirst;
-    let releaseFirst;
-    let metaCalls = 0;
-    const firstStarted = new Promise(resolve => { signalFirst = resolve; });
-    const firstResponse = new Promise(resolve => { releaseFirst = resolve; });
-    await withRealParserProject('Sol R9 reconnect validation isolation', {
-      async respond(endpoint, { key }) {
-        if (endpoint !== '/v1/files/' + key + '/meta') return null;
-        metaCalls += 1;
-        if (metaCalls === 1) {
-          signalFirst();
-          await firstResponse;
-        }
-        return apiResponse(404, {});
-      },
-    }, async ({ key, requests }) => {
-      learnPolicy({ seat: 'high', plans: { [key]: 'pro' } });
-      const preflight = metadataTestHooks.preflightTrackedFigmaLocator;
-      const allowed = preflight({ key }, 'entire-file', { connectCheck: true });
-      let refused;
-      try {
-        await firstStarted;
-        refused = preflight({ key }, 'entire-file', { connectCheck: true, refused: true });
-        const completedSeparately = await waitFor(() => metaCalls === 2, 2000);
-        assert.ok(completedSeparately, 'the refused check sent its own metadata request while the first was held');
-        assert.equal((await refused).error, 'figma_file_unavailable');
-        assert.deepEqual(tier1For(requests, key), []);
-      } finally {
-        releaseFirst();
-        await allowed;
-        if (refused) await refused;
-      }
-      assert.deepEqual(tier1For(requests, key), ['/v1/files/' + key + '?depth=1']);
-    });
-  });
-
   // The gate itself: the check and the take are one synchronous step, so two
   // sends decided back to back (before either awaits) cannot both pass the
   // check and then both take.
@@ -2728,84 +2616,6 @@ function schedulerCases() {
   // decides.  Exactly one depth=1 is sent, the other is refused before it is
   // sent (its own file's note), and the reserve is intact before and after
   // the winner's response (it is charged once).
-  schedulerTest('Round 9: two reconnect workers, one token above the reserve and the winning depth=1 held in flight send one depth=1', { timeout: 30000, skip: R2_RETIRED('C1 rule 5 / D-20: reconnect workers send no depth=1 (gate atomicity stays covered by the dispatch-gate case)') }, async () => {
-    const otherKey = 'R9ATOMICOTHER';
-    let metaCalls = 0;
-    const depthStarted = [];
-    let releaseMeta;
-    let releaseDepth;
-    const metaGate = new Promise(resolve => { releaseMeta = resolve; });
-    const depthGate = new Promise(resolve => { releaseDepth = resolve; });
-    await withRealParserProject('R9 atomic A', {
-      async respond(endpoint, { key }) {
-        if (endpoint === '/v1/me') return apiResponse(200, { id: astraUserId });
-        for (const candidate of [key, otherKey]) {
-          if (endpoint === `/v1/files/${candidate}/meta`) {
-            metaCalls += 1;
-            await metaGate;
-            return apiResponse(404, {});
-          }
-          if (endpoint === `/v1/files/${candidate}?depth=1`) {
-            depthStarted.push(candidate);
-            await depthGate;
-            return apiResponse(200, twoPageDocument());
-          }
-        }
-        return null;
-      },
-    }, async ({ projectId, key, requests, scheduler }) => {
-      await pauseWithLinksR8(projectId, [key], 'entire-file');
-      const second = await createEstablishedSyntheticFigmaScanProject('R9 atomic B', 'entire-file');
-      await pauseWithLinksR8(second.projectId, [otherKey], 'entire-file');
-      learnPolicy({ seat: 'high', plans: { [key]: 'pro', [otherKey]: 'pro' } });
-      const projectOf = { [key]: projectId, [otherKey]: second.projectId };
-      try {
-        await withFrozenClock(async () => {
-          const reserve = leaveOneAboveReserve(scheduler);
-          requests.length = 0;
-          const run = metadataTestHooks.startFigmaConnectPreflights();
-          assert.ok(await waitTurns(() => metaCalls === 2), 'both workers sent their version check');
-          releaseMeta();
-          // The winner's depth=1 is in flight and held; the other worker
-          // finishes without sending one (its file's note is its end state).
-          const loserOf = (winnerKey) => (winnerKey === key ? otherKey : key);
-          const loserDone = () => {
-            if (depthStarted.length !== 1) return false;
-            const loserKey = loserOf(depthStarted[0]);
-            const row = storedRowFor(projectOf[loserKey], loserKey);
-            return !!(row && row.versionCheckRefused === true);
-          };
-          assert.ok(await waitTurns(loserDone),
-            `one depth=1 in flight, the other worker done: ${JSON.stringify({ depthStarted, pending: run.pending })}`);
-          const winner = depthStarted[0];
-          const loser = loserOf(winner);
-          assert.equal(depthStarted.length, 1, 'still one depth=1 sent');
-          assert.equal(scheduler.available(1, 'pro'), reserve, 'the winner took the one token when it was sent; the reserve is intact');
-          const loserRow = storedRowFor(projectOf[loser], loser);
-          assert.equal(loserRow && loserRow.versionCheckRefused, true, 'the refused send is its own file\'s note');
-          assert.equal(loserRow.warning, REFUSED_VERSION_NOTE);
-          releaseDepth();
-          await run.settled;
-          assert.deepEqual({
-            meta: [key, otherKey].map(candidate => metaCountFor(requests, candidate)),
-            depth: apiOnly(requests).filter(endpoint => endpoint.endsWith('?depth=1')),
-          }, {
-            meta: [1, 1],
-            depth: [`/v1/files/${winner}?depth=1`],
-          });
-          assert.equal(scheduler.available(1, 'pro'), reserve, 'the winner\'s response is not charged again');
-          assert.notEqual(storedRowFor(projectOf[winner], winner) && storedRowFor(projectOf[winner], winner).versionCheckRefused, true,
-            'the winner\'s check passed');
-        });
-      } finally {
-        releaseMeta();
-        releaseDepth();
-        await callIpcRaw('figma:disconnect');
-        await callIpcRaw('projects:delete', second.projectId);
-      }
-    });
-  });
-
   // Plan item 2: the wait is read again right before EVERY send.  A 429 that
   // another operation learns while a timer runs stops the timer's next
   // /meta, a sibling's or an alternate candidate's.
@@ -2850,51 +2660,6 @@ function schedulerCases() {
   // a file reads without the reserve.  Start Watching again on a file this
   // project already read is background work: a changed open file waits for
   // the budget and leaves the reserve.  Scan Now still reads.
-  schedulerTest('Round 9 (Sol S9-3, edge case 1): Start Watching again on a read, changed open file waits at the reserve; the first scan and Scan Now do not', { timeout: 60000, skip: R2_RETIRED('C1 rule 2: Start Watching never reads a document, at any budget') }, async () => {
-    await withRealParserProject('R9 start watching again', {
-      respond(endpoint) {
-        if (endpoint === '/v1/me') return apiResponse(200, { id: astraUserId });
-        return null;
-      },
-    }, async ({ projectId, activationToken, key, requests, scheduler, api }) => {
-      metadataTestHooks.adoptFigmaIdentity(metadataTestHooks.getFigmaQuotaKeyer().identity(astraUserId));
-      learnPolicy({ seat: 'high', plans: { [key]: 'pro' } });
-      assert.equal(metadataTestHooks.getFigmaTier1Mode(key), 'open');
-      const reserve = FIGMA_RATE_LIMITS.backgroundReserve[1];
-      const onlyReserve = () => scheduler.charge(1, scheduler.available(1, 'pro') - reserve, 'pro');
-      // (1) The project's genuine first scan reads, even with only the reserve left.
-      await withFrozenClock(async () => {
-        onlyReserve();
-        requests.length = 0;
-        await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'initial');
-        assert.ok(tier1For(requests, key).includes(`/v1/files/${key}`), `the first scan reads: ${JSON.stringify(apiOnly(requests))}`);
-      });
-      assert.ok(await readSucceeded(projectId), 'the first scan completed');
-      // (2) Start Watching again with the budget there: the changed file is read.
-      api.version = '8';
-      await withFrozenClock(async () => {
-        scheduler.resetBudget();
-        requests.length = 0;
-        await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'initial');
-        assert.ok(tier1For(requests, key).includes(`/v1/files/${key}`), `control: a changed file is read: ${JSON.stringify(apiOnly(requests))}`);
-      }, 10 * MINUTE);
-      // (3) Start Watching again with only the reserve left: it waits.
-      api.version = '9';
-      await withFrozenClock(async () => {
-        onlyReserve();
-        requests.length = 0;
-        await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'initial');
-        assert.deepEqual(fileRequestsFor(requests, key), [`/v1/files/${key}/meta`], 'the version check only; the read waits');
-        assert.ok(scheduler.available(1, 'pro') >= reserve, 'the user reserve is intact');
-        assert.ok(scheduler.available(2, 'pro') >= FIGMA_RATE_LIMITS.backgroundReserve[2], 'and its tier 2 reserve');
-        // (4) Scan Now still reads at the reserve.
-        requests.length = 0;
-        await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
-        assert.ok(tier1For(requests, key).includes(`/v1/files/${key}`), 'Scan Now reads');
-      }, 20 * MINUTE);
-    });
-  });
-
   // Edge case 2 (approved): an open file whose link is deleted or no longer
   // shared is that file's own status; the project keeps polling and its
   // healthy sibling keeps its checks.  #384 Route B r2 (D-20): a background
@@ -3480,63 +3245,6 @@ function schedulerCases() {
     }
   }
 
-  schedulerTest('PR-7: a timer read waits for the shared budget, its reserve and user reads; Scan Now, a link change and the first scan never wait; Start Watching again does (round 9)', { timeout: 20000, skip: R2_RETIRED('C1 rule 2 / S-4: a timer never reads, so its read budget has nothing to gate') }, async () => {
-    const scheduler = metadataTestHooks.getFigmaRequestSchedulerForTest();
-    const realNow = Date.now;
-    try {
-      await withDecidingFigmaParser(async ({ decisions, setVersion }) => {
-        const synthetic = await createEstablishedSyntheticFigmaScanProject('PR-7 budget');
-        const { projectId, activationToken, fileKey } = synthetic;
-        // Timer reads happen only on an open file (a Dev/Full seat, Pro plan).
-        resetPolicyState(scheduler);
-        learnPolicy({ seat: 'high', plans: { [fileKey]: 'pro' } });
-        scheduler.charge(1, 50, 'pro');
-        await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'timer');
-        assert.equal(decisions.at(-1).reason, 'request-budget');
-        assert.equal(decisions.at(-1).scopeEntry.fileFetchStatus, 'not-attempted');
-        for (const trigger of ['initial', 'manual', 'link-change']) {
-          await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, trigger);
-          assert.equal(decisions.at(-1), null, `${trigger} reads`);
-        }
-        Date.now = () => realNow() + 10 * 60_000;
-        setVersion('2');
-        // Only the reserve left: a timer read waits (Fable R3: tier 2 too).
-        scheduler.resetBudget();
-        const reserve = metadataTestHooks.FIGMA_RATE_LIMITS.backgroundReserve;
-        scheduler.charge(2, getFigmaRatesPerMinute('high', 'pro')[2] - reserve[2], 'pro');
-        await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'timer');
-        const deferred = decisions.at(-1);
-        assert.equal(deferred.reason, 'request-budget');
-        assert.equal(deferred.scopeEntry.readDeferredReason, 'paced');
-        assert.match(deferred.scopeEntry.warning, /^Figma file changed\. Crate reads it again within \d+ min\.$/);
-        // A user read in flight: the timer read yields.
-        scheduler.resetBudget();
-        const end = metadataTestHooks.beginFigmaUserInitiatedRead();
-        await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'timer');
-        end();
-        assert.equal(decisions.at(-1).reason, 'request-budget');
-        // With budget back and no user read, the timer reads.
-        await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'timer');
-        assert.equal(decisions.at(-1), null);
-        // Round 9 (Sol S9-3, Bryant): only the project's genuine first scan
-        // (the 'initial' read above) never waits.  Start Watching again on a
-        // file this project already read is background work: a changed file
-        // waits for the budget and leaves the reserve.  Scan Now still reads.
-        Date.now = () => realNow() + 20 * 60_000;
-        setVersion('3');
-        scheduler.resetBudget();
-        scheduler.charge(1, 50, 'pro');
-        await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'initial');
-        assert.equal(decisions.at(-1) && decisions.at(-1).reason, 'request-budget', 'Start Watching again waits');
-        await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
-        assert.equal(decisions.at(-1), null, 'Scan Now reads');
-      });
-    } finally {
-      Date.now = realNow;
-      resetPolicyState(scheduler);
-    }
-  });
-
   schedulerTest('Round 4 item 5: a row keeps its own note and gains no estimate note', { timeout: 20000 }, async () => {
     await withDecidingFigmaParser(async ({ setReadWarning }) => {
       const { projectId, activationToken, fileKey } = await createEstablishedSyntheticFigmaScanProject('PR-7 r4 own note');
@@ -3606,36 +3314,6 @@ function schedulerCases() {
   // read, so no pacing wait reaches the scheduler.  The scheduler's
   // waitUntil plumbing stays covered by the factory case near the top of
   // this file ('M1: ... waitUntil'), and the idle back-off by Round 6 item 4.
-  schedulerTest('X10: the app passes a file\'s pacing wait to the scheduler, so the next poll comes when it ends (M1)', { timeout: 20000, skip: R2_RETIRED('C1 rule 3 / S-3: background timers defer to Scan Now and back off, never paced') }, async () => {
-    const scheduler = metadataTestHooks.getFigmaRequestSchedulerForTest();
-    await withDecidingFigmaParser(async ({ decisions, setVersion }) => {
-      const synthetic = await createSyntheticFigmaScanProject('PR-7 r2 wait wiring');
-      const { projectId, activationToken, fileKey } = synthetic;
-      resetPolicyState(scheduler);
-      learnPolicy({ seat: 'high', plans: { [fileKey]: 'pro' } });
-      try {
-        await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
-        setVersion('2');
-        await atLaterTime(30_000, async () => {
-          scheduler.register(projectId, activationToken);
-          scheduler.fire();
-          for (let attempt = 0; attempt < 200 && (scheduler.entry(projectId) || {}).running !== false; attempt++) {
-            await new Promise(resolve => setTimeout(resolve, 5));
-          }
-          for (let attempt = 0; attempt < 200 && scheduler.entry(projectId).running; attempt++) {
-            await new Promise(resolve => setTimeout(resolve, 5));
-          }
-          assert.equal(decisions.at(-1).reason, 'paced');
-          const due = scheduler.entry(projectId).nextDueAt - Date.now();
-          assert.ok(due > 0 && due <= 32_000, `due in ${due} ms, when the 60 s pace ends (not the ~60 s interval)`);
-        });
-      } finally {
-        scheduler.unregister(projectId);
-        resetPolicyState(scheduler);
-      }
-    });
-  });
-
   // ---------- Round 10: every automatic request, accounting and the dead-link warning ----------
   // Bryant (2026-12-03, Sentinel_edd23a52): all automatic Figma requests obey
   // the live wait at dispatch, including Current Page lookups, image fills,
@@ -3690,46 +3368,6 @@ function schedulerCases() {
     });
   }
 
-  schedulerTest('Round 10 (Astra R10): changed Current Page on Start Watching spends just one Tier 1 token', { timeout: 30000, skip: R2_RETIRED('C1 rule 2: Start Watching spends no tier 1 token') }, async () => {
-    // An export-only document: one page read and one Tier 1 render are
-    // possible.  The page id is explicit, so there is no locator ambiguity.
-    await withRealParserProject('Astra R10 page render reserve', {
-      respond(endpoint, { key, api }) {
-        if (endpoint === '/v1/me') return apiResponse(200, { id: astraUserId });
-        if (endpoint === '/v1/files/' + key + '?ids=1%3A1') {
-          const doc = twoPageDocument(api.version);
-          const node = doc.document.children[0].children[0];
-          delete node.fills;
-          node.exportSettings = [{ format: 'PNG' }];
-          doc.document.children.length = 1;
-          return apiResponse(200, doc);
-        }
-        if (endpoint.startsWith('/v1/images/' + key + '?')) {
-          return apiResponse(200, { images: { '2:1': 'https://cdn.figma.test/render.png' } });
-        }
-        return null;
-      },
-    }, async ({ projectId, activationToken, key, scheduler, requests, api }) => {
-      metadataTestHooks.adoptFigmaIdentity(metadataTestHooks.getFigmaQuotaKeyer().identity(astraUserId));
-      setLocatorR9(projectId, { key, requestedPageId: '1:1' }, 'current-page');
-      learnPolicy({ seat: 'high', plans: { [key]: 'pro' } });
-      const page = '/v1/files/' + key + '?ids=1%3A1';
-      const render = '/v1/images/' + key + '?';
-      await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
-      assert.ok(requests.includes(page) && requests.some(endpoint => endpoint.startsWith(render)), 'setup: both sends observed');
-      assert.ok(await readSucceeded(projectId), 'setup: earlier read complete');
-      api.version = '8';
-      await withFrozenClock(async () => {
-        const reserve = leaveOneAboveReserve(scheduler);
-        requests.length = 0;
-        await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'initial');
-        assert.ok(requests.includes(page), 'one token admits the page');
-        assert.deepEqual({ renders: requests.filter(endpoint => endpoint.startsWith(render)).length, balance: scheduler.available(1, 'pro') },
-          { renders: 0, balance: reserve }, 'second send waits and the reserve remains after settlement');
-      }, 10 * MINUTE);
-    });
-  });
-
   schedulerTest('Round 10 (Astra R10): diagnostic token check honors an identity-wide wait learned during metadata', { timeout: 30000 }, async () => {
     await withRealParserProject('Astra R10 diagnostic wait', {
       respond(endpoint, { key }) {
@@ -3768,24 +3406,6 @@ function schedulerCases() {
     });
   });
 
-  schedulerTest('Round 10 (Astra R10): open sibling keeps its depth check when metadata is unavailable', { timeout: 30000, skip: R2_RETIRED('C1 rule 4: with noMetaAt set a background pass sends nothing (the 2-minute depth=1 rule is removed)') }, async () => {
-    const capped = 'R10CAPPEDSIBLING';
-    await withRealParserProject('Astra R10 mixed timer', {}, async ({ projectId, activationToken, key, requests }) => {
-      const project = storeInstance.data.projects.find(item => item.id === projectId);
-      project.figmaTrackedFiles = [{ key }, { key: capped }];
-      project.figmaSession = null;
-      roundTripFakeStore();
-      learnPolicy({ seat: 'high', seatFiles: [key], plans: { [key]: 'pro', [capped]: 'starter' } });
-      metadataTestHooks.updateFigmaRequestState({ noMetaAt: Date.now() });
-      assert.equal(metadataTestHooks.getFigmaTier1Mode(key), 'open');
-      assert.equal(metadataTestHooks.getFigmaTier1Mode(capped), 'capped');
-      requests.length = 0;
-      await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'timer');
-      assert.deepEqual(fileRequestsFor(requests, capped), []);
-      assert.ok(requests.includes('/v1/files/' + key + '?depth=1'), 'eligible sibling checks its own version');
-    });
-  });
-
   // #384 fix c1 (MF-3 retired row 11, restored): the connect check sends
   // neither depth=1 nor ?ids= (C1 rule 5 / D-20), so this is a user link
   // save's check (connectCheck: false, Current Page with a node): a wait
@@ -3806,46 +3426,6 @@ function schedulerCases() {
       assert.deepEqual({ requests: fileRequestsFor(requests, key), error: result.error },
         { requests: ['/v1/files/' + key + '?depth=1'], error: 'figma_rate_limited' });
       assert.equal(requests.some(endpoint => endpoint.includes('ids=')), false, 'no streamed node lookup was sent');
-    });
-  });
-
-  schedulerTest('Round 10 (Astra R10): a later initial poll refunds the identity that reserved its tokens', { timeout: 30000, skip: R2_RETIRED('C1: a poll with trigger initial reads no document, so it reserves no tier 1 token to refund') }, async () => {
-    let arm = false;
-    let switched = false;
-    let second;
-    await withRealParserProject('Astra R10 refund identity', {
-      respond(endpoint, { key }) {
-        if (endpoint === '/v1/me') return apiResponse(200, { id: astraUserId });
-        if (arm && endpoint === '/v1/files/' + key + '/images') {
-          // Tier 1 for A already answered.  Only a Tier 2 response is pending.
-          metadataTestHooks.adoptFigmaIdentity(second);
-          switched = true;
-        }
-        return null;
-      },
-    }, async ({ projectId, activationToken, key, api, scheduler }) => {
-      const keyer = metadataTestHooks.getFigmaQuotaKeyer();
-      const first = keyer.identity(astraUserId);
-      second = keyer.identity('synthetic-r10-second');
-      metadataTestHooks.adoptFigmaIdentity(first);
-      learnPolicy({ seat: 'high', plans: { [key]: 'pro' } });
-      await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
-      assert.ok(await readSucceeded(projectId));
-      api.version = '8';
-      await withFrozenClock(async () => {
-        metadataTestHooks.adoptFigmaIdentity(second);
-        learnPolicy({ seat: 'high', plans: { [key]: 'pro' } });
-        scheduler.charge(1, scheduler.available(1, 'pro') - 3, 'pro');
-        metadataTestHooks.adoptFigmaIdentity(first);
-        const before = scheduler.available(1, 'pro');
-        arm = true;
-        await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'initial');
-        assert.ok(switched, 'setup: current identity changed after A received its document');
-        const secondAfter = scheduler.available(1, 'pro');
-        metadataTestHooks.adoptFigmaIdentity(first);
-        assert.deepEqual({ first: scheduler.available(1, 'pro'), second: secondAfter },
-          { first: before - 1, second: 3 }, 'only A paid for the document; B receives no Tier 1 credit');
-      }, 10 * MINUTE);
     });
   });
 
@@ -3908,27 +3488,6 @@ function schedulerCases() {
       });
     });
   }
-
-  schedulerTest('Round 10 (Sol R10): no read history does not give an unresolved unknown alternate its own first-scan consent', { timeout: 30000, skip: R2_RETIRED('C1: a poll with trigger initial is background and reads no primary either') }, async () => {
-    const alternate = 'SOLR10UNKNOWNALTERNATE';
-    await withRealParserProject('Sol R10 unknown alternate', {
-      respond(endpoint, { key }) {
-        if (endpoint === '/v1/me') return apiResponse(200, { id: astraUserId });
-        if (endpoint === `/v1/files/${key}` || endpoint === `/v1/files/${alternate}/meta`) {
-          return apiResponse(404, {});
-        }
-        return answerFor(alternate)(endpoint);
-      },
-    }, async ({ projectId, activationToken, key, requests }) => {
-      metadataTestHooks.adoptFigmaIdentity(metadataTestHooks.getFigmaQuotaKeyer().identity(astraUserId));
-      setLocatorR9(projectId, { key, candidateKeys: [key, alternate] });
-      assert.equal(metadataTestHooks.getFigmaTier1Mode(alternate), 'unknown');
-      requests.length = 0;
-      await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'initial');
-      assert.ok(requests.includes(`/v1/files/${key}`), 'the linked primary gets its first attempt');
-      assert.deepEqual(fileRequestsFor(requests, alternate), [`/v1/files/${alternate}/meta`]);
-    });
-  });
 
   schedulerTest('Round 10 (Sol R10): a timer hold still costs one at dispatch after the bucket has refilled', async () => {
     let releasePoll;
