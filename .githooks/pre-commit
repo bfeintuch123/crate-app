@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Local pre-commit gate (<1s): rejects whitespace errors and JS syntax errors on staged files.
+git diff --cached --check
+
+staged_js=()
+while IFS= read -r -d '' file; do
+  case "$file" in
+    *.js|*.cjs) staged_js+=("$file") ;;
+  esac
+done < <(git diff --cached --name-only --diff-filter=ACM -z)
+
+if [ "${#staged_js[@]}" -gt 0 ]; then
+  NODE_BIN="${CRATE_NODE_BIN:-$(command -v node || true)}"
+  if [ -z "$NODE_BIN" ] && [ -x "$HOME/Documents/Codex/toolchains/node-v22.23.1-darwin-arm64/bin/node" ]; then
+    NODE_BIN="$HOME/Documents/Codex/toolchains/node-v22.23.1-darwin-arm64/bin/node"
+  fi
+  if [ -z "$NODE_BIN" ]; then
+    echo "pre-commit: node executable not found (set CRATE_NODE_BIN or add node to PATH)." >&2
+    exit 1
+  fi
+  for file in "${staged_js[@]}"; do
+    "$NODE_BIN" --check "$file"
+  done
+fi
