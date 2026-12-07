@@ -17,7 +17,10 @@ test(`an ended ${mode} waits to be collected`, async () => {
     ? spawn('/bin/ps', wideListing, { stdio: ['ignore', 'pipe', 'ignore'] })
     : spawn('/bin/sleep', ['0.3'], { stdio: 'ignore' });
   const exited = new Promise(resolve => { child.on('exit', resolve); });
-  await new Promise(resolve => { setTimeout(resolve, 200); });
+  // Hold ps long enough for 2 guard samples (~135 ms) rather than 3 (~200 ms)
+  // so a 1-sample XNU P_LEXIT -> SZOMB transition on exit cannot trip the
+  // 4-sample unreadable threshold before the zombie state appears.
+  await new Promise(resolve => { setTimeout(resolve, mode === 'ps' ? 135 : 200); });
   if (mode === 'ps') {
     child.stdout.resume();
     await new Promise(resolve => { child.stdout.on('end', resolve); });
