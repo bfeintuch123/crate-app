@@ -680,8 +680,7 @@ function getAssetReviewVirtualRange(list, itemCount) {
   };
 }
 
-function renderVirtualAssetList(list, items, build) {
-  if (!list) return;
+function ensureVirtualAssetState(list, items, build) {
   let virtual = list.__assetReviewVirtualState;
   if (!virtual) {
     virtual = {
@@ -695,6 +694,12 @@ function renderVirtualAssetList(list, items, build) {
   }
   virtual.items = Array.isArray(items) ? items : [];
   virtual.build = build;
+  return virtual;
+}
+
+function renderVirtualAssetList(list, items, build) {
+  if (!list) return;
+  const virtual = ensureVirtualAssetState(list, items, build);
   list.style.position = 'relative';
   list.style.height = `${virtual.items.length * ASSET_REVIEW_ROW_HEIGHT}px`;
   const logicalHeight = `${virtual.items.length * ASSET_REVIEW_ROW_HEIGHT}px`;
@@ -3935,8 +3940,12 @@ function renderAssetPanelList(list, project, files, options = {}) {
     reconcileKeyedList(list, [], () => null);
   }
   list.__assetReviewAllItems = allFiles;
-  if (options.virtualized === true) renderVirtualAssetList(list, allFiles, buildRow);
-  else reconcileKeyedList(list, allFiles, buildRow);
+  if (options.virtualized === true) {
+    if (options.deferRender === true) ensureVirtualAssetState(list, allFiles, buildRow);
+    else renderVirtualAssetList(list, allFiles, buildRow);
+  } else {
+    reconcileKeyedList(list, allFiles, buildRow);
+  }
 }
 
 function createRecentAssetCard(project, file, { previewPriority = 0, loadVisual = true } = {}) {
@@ -3984,10 +3993,13 @@ function getAssetReviewParent(file, sources) {
   return matches.length === 1 ? matches[0] : null;
 }
 
-function renderAssetReviewHierarchy(filterItems) {
+function renderAssetReviewHierarchy(filterItems, matchesItem = null) {
   const logical = state.assetReviewLogicalItems;
   const project = state.projects.find(item => item.id === state.selectedProjectId);
   if (!logical || !project) return;
+  const itemMatches = typeof matchesItem === 'function'
+    ? matchesItem
+    : (file, category) => filterItems([file], category).length > 0;
   const sources = logical.working || [];
   const groups = new Map(sources.map(source => [source, []]));
   const standalone = { existing: [], added: [] };
@@ -4006,7 +4018,7 @@ function renderAssetReviewHierarchy(filterItems) {
       const row = Array.from(workingList?.children || []).find(node => node.dataset?.renderKey === getRendererItemKey(source));
       if (!row) continue;
       const entries = groups.get(source);
-      const visible = reviewing ? entries.filter(entry => filterItems([entry.file], entry.category).length) : entries;
+      const visible = reviewing ? entries.filter(entry => itemMatches(entry.file, entry.category)) : entries;
       let children = row.querySelector('.working-source-assets');
       if (entries.length && !children) {
         children = document.createElement('div');
@@ -4023,7 +4035,7 @@ function renderAssetReviewHierarchy(filterItems) {
         });
         children.classList.toggle('hidden', visible.length === 0);
       }
-      const show = !reviewing || filterItems([source], 'working').length > 0 || visible.length > 0;
+      const show = !reviewing || itemMatches(source, 'working') || visible.length > 0;
       row.classList.toggle('filtered-out', !show);
       if (reviewing && show) visibleSources++;
     }
@@ -4046,7 +4058,7 @@ function applyAssetReviewFilter() {
   const filter = state.assetReviewFilter || 'all';
   const query = String(state.assetReviewQuery || '').trim().toLowerCase();
   const logicalItems = state.assetReviewLogicalItems || {};
-  const filterItems = (items, category) => (Array.isArray(items) ? items : []).filter(file => {
+  const matchesAssetItem = (file, category) => {
     const excluded = category === 'missing' ? file.excluded === true : isWorkingSourcePresentation(file)
       ? file.sourceSelection === 'excluded'
       : !isPresentedAssetIncluded(file);
@@ -4054,7 +4066,13 @@ function applyAssetReviewFilter() {
       || (filter === 'excluded' && excluded)
       || (filter === category && !excluded);
     return matchesFilter && (!query || getAssetReviewSearchText(file).includes(query));
-  });
+  };
+  const filterItems = (items, category) => (Array.isArray(items) ? items : []).filter(file => matchesAssetItem(file, category));
+  // When a selected project exists, renderAssetReviewHierarchy owns the virtualized
+  // standalone #existing-assets-list and #added-assets-list updates right below.
+  const hierarchyOwnsStandaloneLists = Boolean(
+    state.assetReviewLogicalItems && state.projects.find(item => item.id === state.selectedProjectId)
+  );
   const listDefinitions = [
     { listId: 'working-assets-list', category: 'working', items: logicalItems.working },
     { listId: 'existing-assets-list', category: 'existing', items: logicalItems.existing },
@@ -4063,14 +4081,17 @@ function applyAssetReviewFilter() {
   for (const { listId, category, items } of listDefinitions) {
     const list = $(`#${listId}`);
     if (!list) continue;
+    const filtered = filterItems(items, category);
     if (list.__assetReviewVirtualState) {
-      setVirtualAssetItems(
-        list,
-        filterItems(items, category),
-        list.__assetReviewVirtualState.build,
-      );
+      if (!hierarchyOwnsStandaloneLists || (category !== 'existing' && category !== 'added')) {
+        setVirtualAssetItems(
+          list,
+          filtered,
+          list.__assetReviewVirtualState.build,
+        );
+      }
     } else {
-      const visibleKeys = new Set(filterItems(items, category).map(getRendererItemKey));
+      const visibleKeys = new Set(filtered.map(getRendererItemKey));
       for (const row of list.children || []) {
         if (category === 'working') {
           row.classList.toggle('filtered-out', !visibleKeys.has(row.dataset?.renderKey));
@@ -4086,14 +4107,14 @@ function applyAssetReviewFilter() {
     if (section && typeof section.classList?.toggle === 'function') {
       const isWorking = category === 'working';
       section.classList.toggle('filtered-out', isWorking
-        ? !['all', 'excluded'].includes(filter) || filterItems(items, category).length === 0
-        : filter === 'missing' || filter === 'existing' && category !== 'existing' || filter === 'added' && category !== 'added' || filter === 'excluded' && filterItems(items, category).length === 0);
+        ? !['all', 'excluded'].includes(filter) || filtered.length === 0
+        : filter === 'missing' || filter === 'existing' && category !== 'existing' || filter === 'added' && category !== 'added' || filter === 'excluded' && filtered.length === 0);
     }
   }
+  const filteredPending = filterItems(logicalItems.missing, 'missing');
   const pending = $('#pending-section');
   const pendingList = $('#pending-file-list');
   if (pending && pendingList) {
-    const filteredPending = filterItems(logicalItems.missing, 'missing');
     if (pendingList.__assetReviewVirtualState) {
       setVirtualAssetItems(pendingList, filteredPending, pendingList.__assetReviewVirtualState.build);
       pending.classList.toggle('filtered-out', !['all', 'missing'].includes(filter) || filteredPending.length === 0);
@@ -4117,14 +4138,14 @@ function applyAssetReviewFilter() {
   renderNeedsSaveAlert(workspaceCurrent ? (Array.isArray(logicalItems.missing) ? logicalItems.missing : []).filter(file => (
     file.excluded !== true && (!query || getAssetReviewSearchText(file).includes(query))
   )) : []);
-  const visibleHierarchyCount = renderAssetReviewHierarchy(filterItems);
+  const visibleHierarchyCount = renderAssetReviewHierarchy(filterItems, matchesAssetItem);
   const emptyAdded = (logicalItems.added || []).length === 0;
   const excludedCount = [...(logicalItems.working || []), ...(logicalItems.existing || []), ...(logicalItems.added || [])]
     .filter(file => isWorkingSourcePresentation(file) ? file.sourceSelection === 'excluded' : !isPresentedAssetIncluded(file)).length;
   if (visibleHierarchyCount === undefined) $('#added-assets-section')?.classList.toggle('hidden', emptyAdded);
   const emptyResult = $('#asset-review-empty');
   if (emptyResult) {
-    const noMatches = visibleHierarchyCount === 0 && filterItems(logicalItems.missing, 'missing').length === 0;
+    const noMatches = visibleHierarchyCount === 0 && filteredPending.length === 0;
     emptyResult.classList.toggle('hidden', !noMatches || (filter === 'all' && !query));
     emptyResult.textContent = query ? 'No files match your search.' : ({ added: 'No added assets.', existing: 'No existing assets.', excluded: 'No excluded files.', missing: 'No files need review.' })[filter] || '';
   }
@@ -4391,6 +4412,7 @@ function renderAssetWorkspace(project, options = {}, presentedFiles = null) {
   });
   renderAssetPanelList($('#existing-assets-list'), project, existingAssets, {
     virtualized: true,
+    deferRender: true,
     emptyMessage: 'No existing assets found.',
     previewPriority: state.assetReviewOpen ? 0 : 10,
     loadVisual: false,
@@ -4398,6 +4420,7 @@ function renderAssetWorkspace(project, options = {}, presentedFiles = null) {
   });
   renderAssetPanelList($('#added-assets-list'), project, addedAssets, {
     virtualized: true,
+    deferRender: true,
     emptyMessage: options.hasActiveCandidates
       ? 'No package-ready assets.'
       : 'No added assets.',
