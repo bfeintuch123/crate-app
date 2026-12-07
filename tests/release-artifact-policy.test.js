@@ -4584,6 +4584,7 @@ test('CI source gate is least privilege, pinned, sharded with coverage proof, an
   assert.deepEqual(gateStepNames, [
     'Require all source shards to pass',
     'Check out source for coverage proof',
+    'Scrub gate checkout credentials and map legacy gitlinks',
     'Download shard coverage manifests',
     'Prove all tracked tests ran across shards',
     'Record main branch shard timings',

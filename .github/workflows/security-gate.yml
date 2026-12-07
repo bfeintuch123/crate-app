@@ -188,10 +188,21 @@ jobs:
       - name: Check out source for coverage proof
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          persist-credentials: false
+          persist-credentials: true
           fetch-depth: 1
           filter: blob:none
           submodules: false
+
+      - name: Scrub gate checkout credentials and map legacy gitlinks
+        run: |
+          test ! -e .gitmodules && test ! -L .gitmodules
+          git config --file .gitmodules submodule.crate-web.path crate-web
+          git config --file .gitmodules submodule.crate-web.url ./crate-web
+          git config --file .gitmodules submodule.mission-control.path mission-control
+          git config --file .gitmodules submodule.mission-control.url ./mission-control
+          git config --local --get-regexp '^http\..*\.extraheader$' >/dev/null
+          git config --local --unset-all http.https://github.com/.extraheader
+          ! git config --local --name-only --get-regexp '^http\..*\.extraheader$' >/dev/null
 
       - name: Download shard coverage manifests
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
