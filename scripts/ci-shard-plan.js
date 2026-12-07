@@ -13,19 +13,12 @@ const DEFAULT_TIMINGS_PATH = path.resolve(__dirname, 'ci-test-timings.json');
 const DEFAULT_UNKNOWN_SECONDS = 15.0;
 const EFFECTIVE_CONCURRENCY = 2.6;
 const SHARD1_WALL_OVERHEAD_SECONDS = 15.0;
-const SHARD4_SWIFT_BUILD_OVERHEAD_SECONDS = 8.0;
 
 const CHROME_PINNED_FILES = new Set([
   'tests/asset-controls-real-browser.test.js',
   'tests/asset-controls-real-browser.part-2.test.js',
   'tests/nested-asset-geometry.test.js',
   'tests/ui-stability-responsive-geometry.test.js',
-]);
-
-// Swift native helper tests require native/bin/crate-helper built on shard 4.
-const SWIFT_PINNED_FILES = new Set([
-  'tests/phase3-native-swift-helper.test.js',
-  'tests/link-extraction-parity.test.js',
 ]);
 
 // Timing-sensitive 10k-asset SFI suites (100ms per-chunk row-work gate) and
@@ -137,20 +130,6 @@ function buildShardPlan(files, totalShards, timings = {}, seed = 'default') {
     shards[0].estimatedCpuSeconds += dur;
     shards[0].estimatedWallSeconds += dur;
     assigned.add(file);
-  }
-
-  // 1b. Pin Swift native-helper tests to shard 4 (or shard 1 if totalShards < 4).
-  const swiftShardIdx = totalShards >= 4 ? 3 : 0;
-  const presentSwift = files.filter(f => SWIFT_PINNED_FILES.has(f) && !assigned.has(f)).sort();
-  if (presentSwift.length > 0) {
-    shards[swiftShardIdx].estimatedWallSeconds += SHARD4_SWIFT_BUILD_OVERHEAD_SECONDS;
-    for (const file of presentSwift) {
-      const dur = durationOf(file);
-      shards[swiftShardIdx].concurrentFiles.push(file);
-      shards[swiftShardIdx].estimatedCpuSeconds += dur;
-      shards[swiftShardIdx].estimatedWallSeconds += dur / EFFECTIVE_CONCURRENCY;
-      assigned.add(file);
-    }
   }
 
   // 2. Pin solo timing-gate suites to the least-loaded non-Chrome shard so
@@ -395,7 +374,6 @@ if (require.main === module) {
 module.exports = {
   CHROME_PINNED_FILES,
   SOLO_TIMING_FILES,
-  SWIFT_PINNED_FILES,
   buildShardPlan,
   enumerateTrackedTests,
   loadTimings,

@@ -149,10 +149,6 @@ jobs:
           npm_config_cache: ${{ runner.temp }}/crate-npm-cache
         run: node scripts/run-tests.js --test-concurrency=1 tests/release-toolchain-integration.test.js
 
-      - name: Build Swift native helper for helper tests
-        if: matrix.shard == 4
-        run: bash scripts/build-native-helper.sh
-
       - name: Plan balanced test shard
         run: >-
           node scripts/ci-shard-plan.js plan

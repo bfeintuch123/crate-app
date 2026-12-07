@@ -4577,7 +4577,6 @@ test('CI source gate is least privilege, pinned, sharded with coverage proof, an
     'Restore SHA-256-verified Chrome archive cache',
     'Install authenticated fixed Chrome for Testing',
     'Authenticate installed release verifier toolchain',
-    'Build Swift native helper for helper tests',
     'Plan balanced test shard',
     'Run assigned source suite shard',
     'Verify fixed Chrome for Testing remained unchanged',
@@ -4710,10 +4709,6 @@ test('CI source gate is least privilege, pinned, sharded with coverage proof, an
   assert.match(
     workflowStepBlock(workflow, 'Authenticate installed release verifier toolchain'),
     /run: node scripts\/run-tests\.js --test-concurrency=1 tests\/release-toolchain-integration\.test\.js/u
-  );
-  assert.match(
-    workflowStepBlock(workflow, 'Build Swift native helper for helper tests'),
-    /if: matrix\.shard == 4\n        run: bash scripts\/build-native-helper\.sh/u
   );
   assert.match(
     workflowStepBlock(workflow, 'Verify fixed Chrome for Testing remained unchanged'),
