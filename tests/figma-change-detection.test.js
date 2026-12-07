@@ -120,7 +120,10 @@ test('an unchanged file answered by main is not read: only /meta is requested', 
   assert.deepEqual(result.candidateDiagnostics.readDecisionCounts, { unchanged: 1 });
 });
 
-test('a 403 or 404 on /meta falls back to depth=1 once and marks /meta unavailable', async () => {
+// Route B r2 (§4 rule 2, Neon 3; #384 fix c1 MF-3): both fall back to
+// depth=1 once, but only a 403 marks the token as lacking /meta; a 404 is
+// the file's, not the token's.
+test('a 403 or 404 on /meta falls back to depth=1 once; only the 403 marks /meta unavailable', async () => {
   for (const status of [403, 404]) {
     const { parser, requests } = loadParserWithFetch(endpoint => {
       if (endpoint === '/files/KEY1/meta') return jsonResponse({ err: 'no' }, status);
@@ -130,7 +133,7 @@ test('a 403 or 404 on /meta falls back to depth=1 once and marks /meta unavailab
     });
     const result = await quietly(() => parser.autoTrackScan({ fileKeys: ['KEY1'], scopeEntries: SCOPE }));
     assert.deepEqual(requests, ['/files/KEY1/meta', '/files/KEY1?depth=1', '/files/KEY1?ids=1%3A1']);
-    assert.equal(result.metaUnavailable, true);
+    assert.equal(result.metaUnavailable, status === 403, `${status}: metaUnavailable`);
     assert.deepEqual(result.scopeEntries[0].changeToken, { source: 'depth1', version: '9', touchedAt: '2026-12-01T09:00:00Z' });
   }
 });
@@ -203,6 +206,8 @@ function loadMainStateRules() {
       'clearFigmaAssetsCompleteForFileKeys', 'figmaScopeRank', 'normalizeFigmaFetchStatus',
       'normalizeFigmaFetchFailureReason', 'getFigmaTrackedFileScanStatus', 'figmaDeferredScopeEntry',
       'getFigmaFailureCategory', 'normalizeFigmaScanManifest',
+      // #384 fix c1 (R4): the status keeps a refused version check waiting.
+      'hasFigmaVersionRefusal',
     ].map(name => extractTopLevelFunction(source, name)),
     'globalThis.rules = { createFigmaReadDecider, recordFigmaScanStateAfterRead, clearFigmaAssetsCompleteForFileKeys, '
       + 'getFigmaScanStateStore, figmaChangeTokensMatch, getFigmaTrackedFileScanStatus, getFigmaScopeKey, getFigmaFailureCategory, '
@@ -379,6 +384,25 @@ test('a waiting row is never Ready', () => {
   assert.equal(getFigmaTrackedFileScanStatus({ ...base, fileFetchStatus: 'failed', readDeferredReason: 'paced' }), 'blocked');
 });
 
+// #384 fix c1 (R4, Bryant's shared default; mutant M-R4-a): a deferred file
+// with no completed read is "Not scanned" ('pending'), not "Changed"; a
+// refused version check keeps 'waiting' so it still shows "Version not
+// checked"; a file read before stays 'waiting'.
+test('a deferred file never read is pending; a refused version check and a file read before stay waiting', () => {
+  const { getFigmaTrackedFileScanStatus } = loadMainStateRules();
+  const base = { scopeMode: 'current-page', lockStatus: 'pending', assetFetchStatus: 'not-attempted' };
+  for (const readDeferredReason of ['low-seat', 'paced']) {
+    for (const fileFetchStatus of ['not-attempted', null, undefined]) {
+      assert.equal(getFigmaTrackedFileScanStatus({ ...base, fileFetchStatus, readDeferredReason }), 'pending',
+        `${readDeferredReason}, ${fileFetchStatus}: never read`);
+    }
+    assert.equal(getFigmaTrackedFileScanStatus({ ...base, fileFetchStatus: 'not-attempted', readDeferredReason, versionCheckRefused: true }), 'waiting',
+      `${readDeferredReason}: a refused version check`);
+    assert.equal(getFigmaTrackedFileScanStatus({ ...base, lockStatus: 'locked', fileFetchStatus: 'success', readDeferredReason }), 'waiting',
+      `${readDeferredReason}: read before`);
+  }
+});
+
 // ---------- SQLite table ----------
 
 test('CrateSqliteStore keeps figma_scan_state rows by project, file and scope, and purges them', t => {
@@ -417,7 +441,8 @@ test('a low seat never reads on a timer even before the first read (no stored ro
     assert.equal(decision.reason, 'low-seat', trigger);
     assert.equal(decision.scopeEntry.fileFetchStatus, 'not-attempted');
     assert.equal(decision.scopeEntry.readDeferredReason, 'low-seat');
-    assert.equal(rules.getFigmaTrackedFileScanStatus(decision.scopeEntry), 'waiting');
+    // #384 fix c1 (R4): never read, so "Not scanned", not "Changed".
+    assert.equal(rules.getFigmaTrackedFileScanStatus(decision.scopeEntry), 'pending');
   }
   assert.equal(rules.createFigmaReadDecider({ projectId: 'P9', scanTrackedFiles: TRACKED, trigger: 'manual', rateLimitType: 'low', now: T0 })
     .decide({ fileKey: 'KEY1', primaryKey: 'KEY1', changeToken: TOKEN }), null);

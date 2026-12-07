@@ -341,7 +341,8 @@ test('main-process integration points remain scoped to lag-only coordinator', ()
   assert.match(main, /const watcherDeferredOperations = new Map\(\)/);
   assert.match(main, /function deferWatcherOperation\(/);
   assert.match(main, /function scheduleDeferredWatcherOperation\(/);
-  assert.match(main, /pollFigmaForProjectCore\(projectId, true, activationToken, null\)/);
+  // #384 route B r2: the startup poll carries the intent's poll options.
+  assert.match(main, /pollFigmaForProjectCore\(projectId, true, activationToken, null, getFigmaIntentPollOptions\(intent\)\)/);
   assert.match(main, /pollPsForProjectCore\(projectId, activationToken, null\)/);
   assert.match(main, /const LSOF_POLL_MS = 3000;/);
   assert.match(main, /const LIVE_APP_REFRESH_INTERVAL_MS = 10000;/);
@@ -406,8 +407,31 @@ test('one-time and manual scans preserve execution while recurring scans use the
     main.indexOf('async function startFigmaPolling'),
     main.indexOf('function stopFigmaPolling')
   );
-  assert.match(figmaStart, /initialResult = await pollFigmaForProjectCore\(projectId, true, activationToken, null\)/);
-  assert.match(figmaStart, /setInterval\(\(\) => \{[\s\S]*?pollFigmaForProject\(projectId, false, activationToken\)/);
+  // Route B r2 (C5) and #384 fix c1 (MF-2, Fable M10): the initial pass
+  // carries the registered intent as a fifth argument, and only what the
+  // intent itself decides: its trigger ('initial' for a creation,
+  // 'link-change' for a link save), never 'manual' or any other option.
+  assert.match(figmaStart, /initialResult = await pollFigmaForProjectCore\(projectId, true, activationToken, null, getFigmaIntentPollOptions\(intent\)\)/);
+  {
+    const getFigmaIntentPollOptions = new Function(`${extractNamedFunction(main, 'getFigmaIntentPollOptions')}\nreturn getFigmaIntentPollOptions;`)();
+    assert.deepEqual(getFigmaIntentPollOptions(null), {});
+    assert.deepEqual(getFigmaIntentPollOptions(undefined), {});
+    const creation = { kind: 'creation' };
+    const linkSave = { kind: 'link-save' };
+    assert.deepEqual(getFigmaIntentPollOptions(creation), { intent: creation, trigger: 'initial' });
+    assert.deepEqual(getFigmaIntentPollOptions(linkSave), { intent: linkSave, trigger: 'link-change' });
+    assert.equal(getFigmaIntentPollOptions(creation).intent, creation, 'the intent itself, not a copy');
+    assert.deepEqual(Object.keys(getFigmaIntentPollOptions(linkSave)).sort(), ['intent', 'trigger']);
+  }
+  // PR-7: recurring polls come from the shared request scheduler, which
+  // runs the same recurring poll; no per-project interval remains.
+  assert.match(figmaStart, /figmaRequestScheduler\.register\(projectId, activationToken\)/);
+  assert.doesNotMatch(figmaStart, /setInterval\(/);
+  const scheduler = main.slice(
+    main.indexOf('const figmaRequestScheduler = createFigmaRequestScheduler('),
+    main.indexOf('async function startFigmaPolling')
+  );
+  assert.match(scheduler, /runPoll: async \(projectId, activationToken\) => \{[\s\S]*?await pollFigmaForProject\(projectId, false, activationToken\)/);
   // PR-3b-2: the recurring poll skips during a package scan, like lsof, and
   // reads outside the watcher slot.
   const recurringFigma = extractNamedFunction(main, 'pollFigmaForProject');

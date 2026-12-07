@@ -32,6 +32,9 @@ if (!BASE_REFERENCE) {
     '  markFigmaTestScanInFlight(projectId, active) { if (active) scanInFlight.add(projectId); else scanInFlight.delete(projectId); },\n' +
     '  readFigmaScanStateRow, getFigmaScopeKey, advanceFigmaConnectionGeneration,\n' +
     '  recordFigmaFirstImportIntent: (typeof recordFigmaFirstImportIntent === "function" ? recordFigmaFirstImportIntent : () => null),\n' +
+    // #384 fix c3: Start Watching as projects:create calls it, with the
+    // creation's intent handed to its poll (route B r2, C5 rule 2).
+    '  startWatching,\n' +
     '  captureProjectOperation,\n  runScanOnOpen');
 }
 const compiled = new Module(harnessPath, module);
@@ -66,7 +69,11 @@ function fasterLinkingCases() {
     // keeps the request until Start Watching (Bryant's approved trigger: a
     // link save, never a background resume).  Start Watching then runs that
     // import alongside the initial snapshot, which is what this suite checks.
-    if (!BASE_REFERENCE) metadataTestHooks.recordFigmaFirstImportIntent(created.id);
+    // #384 fix c3 (Neon/Fable, 547-554): under route B r2 an intent reaches
+    // the first poll only when it is handed to Start Watching, as
+    // projects:create hands its creation intent over (main.js
+    // projects:create, startWatching(id, { figmaIntent })).
+    const figmaIntent = BASE_REFERENCE ? null : metadataTestHooks.recordFigmaFirstImportIntent(created.id, 'creation');
 
     let releaseSnapshot = null;
     const snapshotGate = figmaFirst ? new Promise(resolve => { releaseSnapshot = resolve; }) : null;
@@ -122,7 +129,9 @@ function fasterLinkingCases() {
     };
     try {
       testRendererEvents.length = 0;
-      const starting = callIpcRaw('projects:start-watching', created.id);
+      const starting = BASE_REFERENCE
+        ? callIpcRaw('projects:start-watching', created.id)
+        : metadataTestHooks.startWatching(created.id, { figmaIntent });
       if (figmaFirst) {
         // The first Figma poll reads the file and downloads both assets while
         // the snapshot's lsof answer is held.
