@@ -3524,6 +3524,9 @@ test.afterEach(async () => {
     await callIpc('projects:delete-all');
     removeUnsafeTestCacheEntries();
     await waitForProjectCacheCleanup(projectIds);
+    for (const projectId of projectIds) {
+      fs.rmSync(path.join(TEST_TMPDIR, `crate-psd-extract-${projectId}`), { recursive: true, force: true });
+    }
   }
   if (storeInstance) storeInstance.set('settings.includeDiagnosticReport', false);
   if (storeInstance) storeInstance.set('settings.packageOutputLayoutMode', PACKAGE_OUTPUT_LAYOUT_MODES.FLAT);

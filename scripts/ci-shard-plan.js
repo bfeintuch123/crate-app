@@ -118,12 +118,13 @@ function buildShardPlan(files, totalShards, timings = {}, seed = 'default') {
 
   const assigned = new Set();
 
-  // 1. Pin browser-requiring tests to shard 1 so shards 2..N do not need Chrome.
+  // 1. Pin browser-requiring tests to shard 1 soloFiles so shards 2..N do not
+  // need Chrome and at most one headless Chromium runs at a time on 3-core M1.
   for (const file of files.filter(f => CHROME_PINNED_FILES.has(f)).sort()) {
     const dur = durationOf(file);
-    shards[0].concurrentFiles.push(file);
+    shards[0].soloFiles.push(file);
     shards[0].estimatedCpuSeconds += dur;
-    shards[0].estimatedWallSeconds += dur / EFFECTIVE_CONCURRENCY;
+    shards[0].estimatedWallSeconds += dur;
     assigned.add(file);
   }
 
