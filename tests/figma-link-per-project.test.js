@@ -9421,7 +9421,8 @@ test('Phase 2C: Package hydration reads the project store per batch, not per dow
     return FakeStore.prototype.get.call(this, key, fallback);
   };
   const urlOf = index => `https://cdn.figma.example/hydrate-${index}.png`;
-  const indexOf = name => { const match = /hydrate-(\d+)/.exec(name); return match ? Number(match[1]) : null; };
+  // URLs read hydrate-N; cache files take the row's stem (Brand_Cloud_Hydrate_N).
+  const indexOf = name => { const match = /hydrate[_-](\d+)/i.exec(name); return match ? Number(match[1]) : null; };
   const pngBytes = key => Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from(key)]);
   const fetchCounts = new Map();
   const unexpectedUrls = [];
