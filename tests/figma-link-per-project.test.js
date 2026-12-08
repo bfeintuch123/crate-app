@@ -8838,9 +8838,9 @@ test('Phase 2B cache reuse: row-less pre-2B legacy cache files (including mislab
 
     assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
     assert.deepEqual(fetchedUrls, [], 'row-less legacy cache files must be reused with zero CDN fetches');
-    assert.deepEqual(fs.readdirSync(cacheDir).sort(), cacheBefore, 'no duplicate cache files should be created');
 
     const fresh = await waitForProject(project.id, item => item.files.length === 2, 'Both row-less legacy cache files attached');
+    assert.deepEqual(fs.readdirSync(cacheDir).sort(), cacheBefore, 'no duplicate cache files should be created');
     const byId = new Map(fresh.files.map(file => [file.figmaAssetIdentity, file]));
     assert.equal(byId.get('img-rowless-hero').path, legacyHeroPath);
     assert.equal(byId.get('img-rowless-hero').name, 'Hero.jpg');

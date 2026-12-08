@@ -17446,7 +17446,7 @@ async function downloadFigmaAssetResult(
   operationGuard = null,
   identityKey = null,
   signal = null,
-  { reuseCached = false, isCurrent: isCurrentOverride = null } = {}
+  { reuseCached = false, existingCacheNames = null, isCurrent: isCurrentOverride = null } = {}
 ) {
   const isCurrent = typeof isCurrentOverride === 'function'
     ? isCurrentOverride
@@ -17473,8 +17473,7 @@ async function downloadFigmaAssetResult(
       return { projectDir, localPath: path.join(projectDir, `${safeName}.${targetExt}`) };
     };
 
-    if (reuseCached && fs.existsSync(figmaProjectCacheDirPath(projectId))) {
-      const projectDir = ensureFigmaProjectAssetsDir(projectId);
+    if (reuseCached) {
       const legacyName = String(fileName || 'figma-asset').replace(/[^a-zA-Z0-9_\-.]/g, '_');
       const reuseNames = legacyName.length <= 100 && legacyName !== safeName
         ? [safeName, legacyName]
@@ -17483,9 +17482,22 @@ async function downloadFigmaAssetResult(
       for (const candidate of SAFE_FIGMA_ASSET_FORMATS) {
         if (candidate !== fallbackExt) candidateExts.push(candidate);
       }
+      const cacheNamesCaseInsensitive = process.platform === 'darwin' || process.platform === 'win32';
+      const candidates = [];
       for (const reuseName of reuseNames) {
         for (const candidateExt of candidateExts) {
-          const candidatePath = path.join(projectDir, `${reuseName}.${candidateExt}`);
+          const candidateFileName = `${reuseName}.${candidateExt}`;
+          if (existingCacheNames instanceof Set) {
+            const lookupKey = cacheNamesCaseInsensitive ? candidateFileName.toLowerCase() : candidateFileName;
+            if (!existingCacheNames.has(lookupKey)) continue;
+          }
+          candidates.push({ candidateFileName, candidateExt });
+        }
+      }
+      if (candidates.length > 0 && fs.existsSync(figmaProjectCacheDirPath(projectId))) {
+        const projectDir = ensureFigmaProjectAssetsDir(projectId);
+        for (const { candidateFileName, candidateExt } of candidates) {
+          const candidatePath = path.join(projectDir, candidateFileName);
           const cachedStat = getVerifiedCacheFileStatSync(candidatePath, projectDir, 'figma-cache-file');
           if (cachedStat && cachedStat.size > 0) {
             if (!isCurrent()) return { failure: 'failed' };
@@ -18332,6 +18344,22 @@ async function downloadFigmaAssetsForIngest(
   const total = queue.length;
   // The caller's write (the job's head) and the first batch run in separate turns.
   if (total > 0) await new Promise(resolve => setImmediate(resolve));
+  let existingCacheNames = null;
+  if (total > 0 && isCurrent() && queue.some(item => typeof item.asset.imageRef === 'string' && item.asset.imageRef.trim() !== '')) {
+    const cacheNamesCaseInsensitive = process.platform === 'darwin' || process.platform === 'win32';
+    const initialCacheDir = figmaProjectCacheDirPath(projectId);
+    try {
+      if (fs.existsSync(initialCacheDir)) {
+        const verifiedDir = ensureFigmaProjectAssetsDir(projectId);
+        const entries = fs.readdirSync(verifiedDir);
+        existingCacheNames = new Set(cacheNamesCaseInsensitive ? entries.map(entry => entry.toLowerCase()) : entries);
+      } else {
+        existingCacheNames = new Set();
+      }
+    } catch (_) {
+      existingCacheNames = null;
+    }
+  }
   let done = 0;
   let index = 0;
   let carry = [];
@@ -18362,6 +18390,7 @@ async function downloadFigmaAssetsForIngest(
     // same for every read of its node).
     {
       reuseCached: typeof item.asset.imageRef === 'string' && item.asset.imageRef.trim() !== '',
+      existingCacheNames,
       isCurrent: typeof isItemStale === 'function'
         ? () => isCurrentForItem() && !isItemStale(item)
         : isCurrentForItem,
