@@ -1335,3 +1335,48 @@ test('current-page locked page with no exportable image refs reports zero image 
   assert.equal(result.scopeEntries[0].statusReason, 'figma-current-page-zero-image-refs');
   assert.match(result.scopeEntries[0].warning || '', /found no exportable image assets/i);
 });
+
+test('Phase 2B: extractAssetsFromFileKey preserves clean figmaLayerName alongside collision-safe name', async () => {
+  const { parser } = createRequestRecordingParser((endpoint) => {
+    if (endpoint.startsWith('/v1/files/FILE_CLEAN/images')) {
+      return figmaApiResponse(200, {
+        meta: {
+          images: {
+            'ref-1': 'https://cdn.figma.example/img-1',
+            'ref-2': 'https://cdn.figma.example/img-2',
+          },
+        },
+      });
+    }
+    if (endpoint.startsWith('/v1/files/FILE_CLEAN')) {
+      return figmaApiResponse(200, {
+        name: 'Brand Deck',
+        lastModified: '2026-12-08T00:00:00Z',
+        document: {
+          id: '0:0',
+          type: 'DOCUMENT',
+          children: [{
+            id: '1:1',
+            name: 'Page One',
+            type: 'CANVAS',
+            children: [
+              { id: '2:1', name: 'Hero', type: 'RECTANGLE', fills: [{ type: 'IMAGE', imageRef: 'ref-1' }] },
+              { id: '2:2', name: 'Hero', type: 'RECTANGLE', fills: [{ type: 'IMAGE', imageRef: 'ref-2' }] },
+            ],
+          }],
+        },
+      });
+    }
+    return figmaApiResponse(404, {});
+  });
+  const result = await parser.extractAssetsFromFileKey(
+    'FILE_CLEAN',
+    { fileKey: 'FILE_CLEAN', scopeMode: 'entire-file' },
+    null,
+    { token: 'synthetic-token' }
+  );
+  assert.equal(result.assets.length, 2);
+  assert.equal(result.assets[0].figmaLayerName, 'Hero');
+  assert.equal(result.assets[1].figmaLayerName, 'Hero');
+  assert.notEqual(result.assets[0].name, result.assets[1].name, 'internal collision-safe name remains distinct');
+});

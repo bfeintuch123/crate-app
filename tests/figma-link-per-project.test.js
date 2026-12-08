@@ -3947,7 +3947,7 @@ test('parser-shaped Figma assets retain fileKey for Current Page Only packaging'
     assert.deepEqual(result.errors, []);
 
     const packagedFolder = packageFolder(outputDir, 'Figma Parser FileKey Package');
-    assert.equal(fs.readFileSync(path.join(packagedFolder, 'PNG', 'Brand_Cloud_Parser_Key_Asset.png'), 'utf8'), 'parser file key asset');
+    assert.equal(fs.readFileSync(path.join(packagedFolder, 'PNG', 'Parser Key Asset.png'), 'utf8'), 'parser file key asset');
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
@@ -4397,7 +4397,7 @@ test('pre-package Figma download failure blocks output until a clean retry succe
     assert.equal(packaged.success, true);
     assert.equal(packaged.copiedCount, 1);
     assert.equal(
-      fs.readFileSync(path.join(packageFolder(outputDir, 'Figma Download Block'), 'PNG', 'Brand_Cloud_Oversized.png'), 'utf8'),
+      fs.readFileSync(path.join(packageFolder(outputDir, 'Figma Download Block'), 'PNG', 'Oversized.png'), 'utf8'),
       'recovered asset'
     );
 
@@ -4765,8 +4765,8 @@ test('Figma asset format extensions are allowlisted and stay inside the cache di
   assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
   const fresh = await waitForProject(project.id, item => item.files.length === 2, 'Both Figma assets should be cached');
   const projectDir = path.join(TEST_HOME, '.crate', 'figma-assets', project.id);
-  const safeFile = fresh.files.find(file => file.name === 'Brand_Cloud_Safe_Format.webp');
-  const unsafeFile = fresh.files.find(file => file.name === 'Brand_Cloud_Unsafe_Format.png');
+  const safeFile = fresh.files.find(file => file.name === 'Safe Format.webp');
+  const unsafeFile = fresh.files.find(file => file.name === 'Unsafe Format.png');
 
   assert.ok(safeFile, 'safe webp asset should keep its extension');
   assert.equal(safeFile.ext, '.webp');
@@ -6170,7 +6170,7 @@ test('a background read held by a package scan never overwrites the package scan
     const review = await callIpcRaw('projects:prepare-package-review', project.id);
     const names = (review.files || []).map(file => file.name);
     assert.equal(names.length, 1, JSON.stringify({ error: review.error || null, names }));
-    assert.match(names[0], /Page_B/);
+    assert.equal(names[0], 'Asset Page B.png');
   } finally {
     releaseA();
     releaseB();
@@ -8480,4 +8480,310 @@ test('PR 2A: figma:scan-project shares figmaManualScanInFlight with figma:scan-n
   assert.equal(followUp.success, true);
   assert.equal(followUp.inFlight, undefined);
   assert.equal(figmaScanInvocationCount, invocationsBefore + 2);
+});
+
+test('Phase 2B: clean Figma layer names and byte-sniffed real extensions (JPEG, PNG, WebP, SVG, GIF Content-Type fallback)', async () => {
+  const project = await createLinkedFigmaProject('Phase 2B Clean Names Formats');
+  const jpegBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01]);
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+  const webpBytes = Buffer.concat([Buffer.from('RIFF'), Buffer.from([0x24, 0, 0, 0]), Buffer.from('WEBP'), Buffer.from('VP8 ')]);
+  const svgBytes = Buffer.from('<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"></svg>', 'utf8');
+  const gifFallbackBytes = Buffer.from('opaque-gif-stream-placeholder', 'utf8');
+
+  const payloadByUrl = new Map([
+    ['https://cdn.figma.example/opaque-1', { bytes: jpegBytes, contentType: 'application/octet-stream' }],
+    ['https://cdn.figma.example/opaque-2', { bytes: pngBytes, contentType: 'application/octet-stream' }],
+    ['https://cdn.figma.example/opaque-3', { bytes: webpBytes, contentType: 'application/octet-stream' }],
+    ['https://cdn.figma.example/opaque-4', { bytes: svgBytes, contentType: 'text/plain' }],
+    ['https://cdn.figma.example/opaque-5', { bytes: gifFallbackBytes, contentType: 'image/gif; charset=binary' }],
+  ]);
+
+  const previousFetchHandler = fetchHandler;
+  fetchHandler = async (url) => {
+    const entry = payloadByUrl.get(String(url).split('?')[0]);
+    if (!entry) return { ok: false, status: 404, buffer: async () => Buffer.alloc(0), headers: { get: () => null } };
+    return {
+      ok: true,
+      status: 200,
+      buffer: async () => entry.bytes,
+      headers: { get: (name) => (String(name).toLowerCase() === 'content-type' ? entry.contentType : null) },
+    };
+  };
+  try {
+    nextFigmaScanResult = figmaScanResult([
+      {
+        url: 'https://cdn.figma.example/opaque-1',
+        nodeId: 'img-b2-1',
+        imageRef: 'img-b2-1',
+        name: 'abcdef0123456789__Hero Banner.png',
+        figmaLayerName: 'Hero Banner.png',
+        format: null,
+        figmaFileKey: 'FIG22',
+        figmaFileName: 'Brand Cloud',
+        figmaPageId: '1:1',
+        figmaPageName: 'Page One',
+      },
+      {
+        url: 'https://cdn.figma.example/opaque-2',
+        nodeId: 'img-b2-2',
+        imageRef: 'img-b2-2',
+        name: '0123456789abcdef__Icons / Logo:2x',
+        figmaLayerName: 'Icons / Logo:2x',
+        format: null,
+        figmaFileKey: 'FIG22',
+        figmaFileName: 'Brand Cloud',
+        figmaPageId: '1:1',
+        figmaPageName: 'Page One',
+      },
+      {
+        url: 'https://cdn.figma.example/opaque-3',
+        nodeId: 'img-b2-3',
+        imageRef: 'img-b2-3',
+        name: 'Card.v2',
+        figmaLayerName: 'Card.v2',
+        format: null,
+        figmaFileKey: 'FIG22',
+        figmaFileName: 'Brand Cloud',
+        figmaPageId: '1:1',
+        figmaPageName: 'Page One',
+      },
+      {
+        url: 'https://cdn.figma.example/opaque-4',
+        nodeId: 'img-b2-4',
+        imageRef: 'img-b2-4',
+        name: 'Vector Mark',
+        figmaLayerName: 'Vector Mark',
+        format: null,
+        figmaFileKey: 'FIG22',
+        figmaFileName: 'Brand Cloud',
+        figmaPageId: '1:1',
+        figmaPageName: 'Page One',
+      },
+      {
+        url: 'https://cdn.figma.example/opaque-5',
+        nodeId: 'img-b2-5',
+        imageRef: 'img-b2-5',
+        name: 'Spinner',
+        figmaLayerName: 'Spinner',
+        format: null,
+        figmaFileKey: 'FIG22',
+        figmaFileName: 'Brand Cloud',
+        figmaPageId: '1:1',
+        figmaPageName: 'Page One',
+      },
+    ], [LANE_SCOPE_ENTRY]);
+
+    assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+    const fresh = await waitForProject(project.id, item => item.files.length === 5, 'All 5 Phase 2B assets imported');
+    const byId = new Map(fresh.files.map(file => [file.figmaAssetIdentity, file]));
+    assert.equal(byId.get('img-b2-1').name, 'Hero Banner.jpg');
+    assert.equal(byId.get('img-b2-1').ext, '.jpg');
+    assert.equal(byId.get('img-b2-1').figmaLayerName, 'Hero Banner');
+    assert.equal(byId.get('img-b2-1').figmaDetectedFormat, 'jpg');
+
+    assert.equal(byId.get('img-b2-2').name, 'Icons Logo-2x.png');
+    assert.equal(byId.get('img-b2-2').ext, '.png');
+
+    assert.equal(byId.get('img-b2-3').name, 'Card.v2.webp');
+    assert.equal(byId.get('img-b2-3').ext, '.webp');
+
+    assert.equal(byId.get('img-b2-4').name, 'Vector Mark.svg');
+    assert.equal(byId.get('img-b2-4').ext, '.svg');
+
+    assert.equal(byId.get('img-b2-5').name, 'Spinner.gif');
+    assert.equal(byId.get('img-b2-5').ext, '.gif');
+  } finally {
+    fetchHandler = previousFetchHandler;
+  }
+});
+
+test('Phase 2B scenario: legacy cached JPEG and selection survive refresh; adding duplicate same-label images exports byte-based extensions without overwrites, needless fetches, or drift', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'crate-phase2b-scenario-'));
+  const previousFetchHandler = fetchHandler;
+  try {
+    const project = await createLinkedFigmaProject('Phase 2B Legacy JPEG Scenario');
+    const cacheDir = projectCacheDir('figma-assets', project.id);
+    fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+
+    const legacyJpegBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x11, 0x22]);
+    const secondJpegBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe1, 0x00, 0x10, 0x45, 0x78, 0x69, 0x66, 0x00, 0x00, 0x33, 0x44]);
+    const thirdPngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x55, 0x66]);
+
+    const legacyAsset = {
+      url: 'https://cdn.figma.example/hero-legacy',
+      nodeId: 'img-hero-legacy',
+      imageRef: 'img-hero-legacy',
+      name: '0123456789abcdef__Hero',
+      figmaLayerName: 'Hero',
+      format: null,
+      figmaFileKey: 'FIG22',
+      figmaFileName: 'Brand Cloud',
+      figmaPageId: '1:1',
+      figmaPageName: 'Page One',
+    };
+
+    // Establish a genuine initial baseline + Existing Assets decision, then rewrite
+    // the stored row and cache file to a pre-2B legacy cached JPEG mislabeled .png.
+    fetchHandler = async () => ({
+      ok: true,
+      status: 200,
+      buffer: async () => legacyJpegBytes,
+      headers: { get: () => null },
+    });
+    nextFigmaScanResult = figmaScanResult([legacyAsset], [LANE_SCOPE_ENTRY]);
+    assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+    assert.equal((await callIpc('projects:set-existing-assets-decision', project.id, 'include')).success, true);
+
+    const legacyPath = path.join(cacheDir, 'Brand_Cloud_0123456789abcdef__Hero.png');
+    fs.writeFileSync(legacyPath, legacyJpegBytes, { mode: 0o600 });
+    const allProjects = fakeStoreInstance.get('projects');
+    const targetProject = allProjects.find(item => item.id === project.id);
+    const initialCachePath = targetProject.files[0].path;
+    if (initialCachePath !== legacyPath && fs.existsSync(initialCachePath)) fs.unlinkSync(initialCachePath);
+    targetProject.files[0].path = legacyPath;
+    targetProject.files[0].name = 'Brand_Cloud_0123456789abcdef__Hero.png';
+    targetProject.files[0].ext = '.png';
+    delete targetProject.files[0].figmaLayerName;
+    delete targetProject.files[0].figmaDetectedFormat;
+    fakeStoreInstance.set('projects', allProjects);
+
+    // User excludes the legacy row before refreshing (via real user toggle entry point).
+    await callIpc('projects:remove-file', project.id, legacyPath);
+    let workspace = await callIpc('projects:get-asset-workspace', project.id);
+    assert.equal(workspace.files.find(file => file.name === 'Brand_Cloud_0123456789abcdef__Hero.png')?.excluded, true);
+
+    const fetchedUrls = [];
+    fetchHandler = async (url) => {
+      const bare = String(url).split('?')[0];
+      fetchedUrls.push(bare);
+      if (bare === 'https://cdn.figma.example/hero-second') {
+        return { ok: true, status: 200, buffer: async () => secondJpegBytes, headers: { get: () => null } };
+      }
+      if (bare === 'https://cdn.figma.example/hero-third') {
+        return { ok: true, status: 200, buffer: async () => thirdPngBytes, headers: { get: () => null } };
+      }
+      throw new Error(`Unexpected CDN fetch for ${bare}`);
+    };
+
+    // Refresh 1: only legacy JPEG exists -> zero CDN fetch, locally sniffed to Hero.jpg, Exclude preserved.
+    nextFigmaScanResult = figmaScanResult([legacyAsset], [LANE_SCOPE_ENTRY]);
+    assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+    assert.deepEqual(fetchedUrls, [], 'legacy cached JPEG must not be re-fetched');
+    let fresh = await projectById(project.id);
+    assert.equal(fresh.files.length, 1);
+    assert.equal(fresh.files[0].path, legacyPath, 'legacy cache file path stays valid on disk');
+    assert.equal(fresh.files[0].name, 'Hero.jpg');
+    assert.equal(fresh.files[0].ext, '.jpg');
+    assert.equal(fresh.files[0].figmaLayerName, 'Hero');
+    assert.equal(fresh.files[0].figmaDetectedFormat, 'jpg');
+    workspace = await callIpc('projects:get-asset-workspace', project.id);
+    assert.equal(workspace.files[0].name, 'Hero.jpg');
+    assert.equal(workspace.files[0].excluded, true, 'existing Exclude selection survives legacy upgrade and refresh');
+
+    // User toggles legacy Hero.jpg back to Included before adding duplicate-name assets.
+    await callIpc('projects:remove-file', project.id, legacyPath);
+    workspace = await callIpc('projects:get-asset-workspace', project.id);
+    assert.equal(workspace.files[0].excluded, false);
+
+    // Refresh 2: add a second same-label JPEG and a third same-label PNG.
+    const secondAsset = {
+      url: 'https://cdn.figma.example/hero-second',
+      nodeId: 'img-hero-second',
+      imageRef: 'img-hero-second',
+      name: 'Hero',
+      figmaLayerName: 'Hero',
+      format: null,
+      figmaFileKey: 'FIG22',
+      figmaFileName: 'Brand Cloud',
+      figmaPageId: '1:1',
+      figmaPageName: 'Page One',
+    };
+    const thirdAsset = {
+      url: 'https://cdn.figma.example/hero-third',
+      nodeId: 'img-hero-third',
+      imageRef: 'img-hero-third',
+      name: 'Hero',
+      figmaLayerName: 'Hero',
+      format: null,
+      figmaFileKey: 'FIG22',
+      figmaFileName: 'Brand Cloud',
+      figmaPageId: '1:1',
+      figmaPageName: 'Page One',
+    };
+    nextFigmaScanResult = figmaScanResult([legacyAsset, secondAsset, thirdAsset], [LANE_SCOPE_ENTRY]);
+    assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+    assert.deepEqual(
+      fetchedUrls.slice().sort(),
+      ['https://cdn.figma.example/hero-second', 'https://cdn.figma.example/hero-third'],
+      'only the two new images are fetched; legacy JPEG is reused without network'
+    );
+
+    fresh = await projectById(project.id);
+    assert.equal(fresh.files.length, 3);
+    assert.equal(new Set(fresh.files.map(file => file.path)).size, 3, 'all three cache paths are distinct');
+
+    // Review Assets keeps clean readable same-label names without list-level collision suffixing.
+    workspace = await callIpc('projects:get-asset-workspace', project.id);
+    assert.deepEqual(
+      workspace.files.map(file => file.name).sort(),
+      ['Hero.jpg', 'Hero.jpg', 'Hero.png']
+    );
+
+    // Refresh 3 (unchanged, while still watching): zero new fetches, zero name/path/selection drift.
+    const fetchesBeforeUnchanged = fetchedUrls.length;
+    const snapshotBefore = fresh.files.map(file => ({
+      path: file.path,
+      name: file.name,
+      ext: file.ext,
+      figmaLayerName: file.figmaLayerName,
+      figmaDetectedFormat: file.figmaDetectedFormat,
+    }));
+    nextFigmaScanResult = figmaScanResult([legacyAsset, secondAsset, thirdAsset], [LANE_SCOPE_ENTRY]);
+    assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+    assert.equal(fetchedUrls.length, fetchesBeforeUnchanged, 'unchanged refresh performs zero fetches');
+    const afterUnchanged = await projectById(project.id);
+    assert.deepEqual(
+      afterUnchanged.files.map(file => ({
+        path: file.path,
+        name: file.name,
+        ext: file.ext,
+        figmaLayerName: file.figmaLayerName,
+        figmaDetectedFormat: file.figmaDetectedFormat,
+      })),
+      snapshotBefore,
+      'unchanged refresh causes zero metadata or path drift'
+    );
+
+    // Package in by-extension-v1 layout -> real byte-based extensions, deterministic suffixing, zero overwrites.
+    const outByExt = path.join(tmpRoot, 'out-by-ext');
+    const pkgByExt = await callIpc('projects:package', project.id, outByExt);
+    assert.equal(pkgByExt.success, true, JSON.stringify(pkgByExt));
+    assert.equal(pkgByExt.copiedCount, 3);
+    const byExtFolder = packageFolder(outByExt, 'Phase 2B Legacy JPEG Scenario');
+    const jpgDirFiles = fs.readdirSync(path.join(byExtFolder, 'JPG')).sort();
+    const pngDirFiles = fs.readdirSync(path.join(byExtFolder, 'PNG')).sort();
+    assert.deepEqual(jpgDirFiles, ['Hero.jpg', 'Hero_1.jpg']);
+    assert.deepEqual(pngDirFiles, ['Hero.png']);
+    const packagedJpegBuffers = jpgDirFiles.map(name => fs.readFileSync(path.join(byExtFolder, 'JPG', name)));
+    assert.equal(packagedJpegBuffers.some(buf => buf.equals(legacyJpegBytes)), true, 'legacy JPEG bytes exported cleanly');
+    assert.equal(packagedJpegBuffers.some(buf => buf.equals(secondJpegBytes)), true, 'second JPEG bytes exported without overwrite');
+    assert.equal(fs.readFileSync(path.join(byExtFolder, 'PNG', 'Hero.png')).equals(thirdPngBytes), true, 'PNG bytes exported cleanly');
+
+    // Also verify flat layout exports clean byte-based extensions with deterministic collision suffix.
+    const prevLayout = ((await callIpc('settings:get')) || {}).packageOutputLayoutMode;
+    await callIpc('settings:update', 'packageOutputLayoutMode', 'flat');
+    try {
+      const outFlat = path.join(tmpRoot, 'out-flat');
+      const pkgFlat = await callIpc('projects:package', project.id, outFlat);
+      assert.equal(pkgFlat.success, true, JSON.stringify(pkgFlat));
+      assert.equal(pkgFlat.copiedCount, 3);
+      const flatFolder = packageFolder(outFlat, 'Phase 2B Legacy JPEG Scenario');
+      assert.deepEqual(fs.readdirSync(flatFolder).sort(), ['Hero.jpg', 'Hero.png', 'Hero_1.jpg']);
+    } finally {
+      await callIpc('settings:update', 'packageOutputLayoutMode', prevLayout || 'by-extension-v1');
+    }
+  } finally {
+    fetchHandler = previousFetchHandler;
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
 });
