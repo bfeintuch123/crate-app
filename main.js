@@ -15023,6 +15023,7 @@ const figmaPollers = new Map();    // projectId -> activation token (registered 
 const figmaPollerStarting = new Set(); // guard: projectIds with initial poll in progress
 const figmaInProgress = new Set(); // projectIds currently mid-poll
 const figmaManualScanInFlight = new Set(); // projectIds currently running a manual Scan Now
+const figmaManualScanTokens = new Map(); // projectId -> active manual-scan owner token
 const figmaScanTimestamps = new Map(); // projectId -> last scan timestamp (ms)
 const figmaRateLimitBackoffs = new Map(); // projectId -> retry-after timestamp (ms)
 const FIGMA_POLL_INTERVAL_MS = 60000; // 60 seconds
@@ -23221,6 +23222,7 @@ function stopFigmaPolling(projectId) {
   figmaPollerStarting.delete(projectId);
   figmaInProgress.delete(projectId);
   figmaManualScanInFlight.delete(projectId);
+  figmaManualScanTokens.delete(projectId);
   figmaScanTimestamps.delete(projectId);
   figmaRateLimitBackoffs.delete(projectId);
   clearFigmaScanProgress(projectId);
@@ -38370,6 +38372,7 @@ registerTrustedIpcHandler('projects:delete-all', () => {
   figmaPollerStarting.clear();
   figmaInProgress.clear();
   figmaManualScanInFlight.clear();
+  figmaManualScanTokens.clear();
   figmaPackageTransferBlocks.clear();
   figmaStillReadingProgress.clear();
   figmaRescanAfterLinkChange.clear();
@@ -38629,6 +38632,7 @@ registerTrustedIpcHandler('figma:disconnect', async () => {
   figmaPollerStarting.clear();
   figmaInProgress.clear();
   figmaManualScanInFlight.clear();
+  figmaManualScanTokens.clear();
   figmaScanTimestamps.clear();
   figmaRateLimitBackoffs.clear();
   retireAllFigmaLinkSaveIntents();
@@ -38645,6 +38649,27 @@ registerTrustedIpcHandler('figma:disconnect', async () => {
 
   return { success: deleted };
 });
+
+function acquireFigmaManualScanSlot(projectId) {
+  const token = Symbol('figma-manual-scan');
+  figmaManualScanTokens.set(projectId, token);
+  figmaManualScanInFlight.add(projectId);
+  sendToRenderer('figma:scan-started', {
+    projectId,
+    source: 'manual',
+    timestamp: Date.now()
+  });
+  return token;
+}
+
+function releaseFigmaManualScanSlot(projectId, manualScanToken, activationToken) {
+  if (!manualScanToken) return;
+  if (figmaManualScanTokens.get(projectId) === manualScanToken &&
+      watchingActivationTokens.get(projectId) === activationToken) {
+    figmaManualScanTokens.delete(projectId);
+    figmaManualScanInFlight.delete(projectId);
+  }
+}
 
 // Trigger a manual Figma scan for a specific project
 registerTrustedIpcHandler('figma:scan-project', async (event, projectId) => {
@@ -38664,21 +38689,36 @@ registerTrustedIpcHandler('figma:scan-project', async (event, projectId) => {
   if (activationToken === null || getActiveWatchingActivationToken(projectId) !== activationToken) {
     return { success: false, error: 'Project is not watching' };
   }
-  if (figmaManualScanInFlight.has(projectId)) {
+
+  // SFI (#385): while a project owes its first import or has a first-import run,
+  // startOrJoinFigmaFirstImport owns joining current runs (preserving truthful
+  // failure/outcome propagation) and discarding stale runs for fresh starts.
+  const importState = classifyFigmaImportState(getProjectByIdFast(projectId));
+  const isFirstImportScope = isFigmaFirstImportOwed(importState) || importState === 'importing';
+  const existingFirstImportRun = isFirstImportScope ? figmaFirstImportRuns.get(projectId) : null;
+  const existingRunIsStale = !!existingFirstImportRun && !isFigmaFirstImportRunCurrent(existingFirstImportRun);
+
+  if (!isFirstImportScope && figmaManualScanInFlight.has(projectId)) {
     return { success: true, inFlight: true, skipped: true };
   }
 
-  figmaManualScanInFlight.add(projectId);
-  sendToRenderer('figma:scan-started', {
-    projectId,
-    source: 'manual',
-    timestamp: Date.now()
-  });
+  let manualScanToken = null;
+  if (!figmaManualScanInFlight.has(projectId) || existingRunIsStale) {
+    manualScanToken = acquireFigmaManualScanSlot(projectId);
+  }
 
   try {
     // SFI (#385): a project that owes its first import imports it here.
-    const result = await runFigmaFirstImportForScan(projectId) ||
-      await pollFigmaForProjectCore(projectId, true, activationToken, null, { trigger: 'manual' });
+    let result = await runFigmaFirstImportForScan(projectId);
+    if (!result) {
+      if (!manualScanToken) {
+        if (figmaManualScanInFlight.has(projectId)) {
+          return { success: true, inFlight: true, skipped: true };
+        }
+        manualScanToken = acquireFigmaManualScanSlot(projectId);
+      }
+      result = await pollFigmaForProjectCore(projectId, true, activationToken, null, { trigger: 'manual' });
+    }
     if (result && result.notConnected === true) return { success: false, error: 'Figma not connected' };
     if (result && result.rateLimited === true) {
       return {
@@ -38693,9 +38733,7 @@ registerTrustedIpcHandler('figma:scan-project', async (event, projectId) => {
   } catch (e) {
     return { success: false, error: sanitizeFigmaRendererIssue(e) };
   } finally {
-    if (watchingActivationTokens.get(projectId) === activationToken) {
-      figmaManualScanInFlight.delete(projectId);
-    }
+    releaseFigmaManualScanSlot(projectId, manualScanToken, activationToken);
   }
 });
 
@@ -38733,34 +38771,31 @@ registerTrustedIpcHandler('figma:scan-now', async (event) => {
       project,
       activationToken: getActiveWatchingActivationToken(project.id),
     }))
-    .filter(({ project, activationToken }) => (
-      activationToken !== null && !figmaManualScanInFlight.has(project.id)
-    ));
+    .filter(({ project, activationToken }) => {
+      if (activationToken === null) return false;
+      if (!figmaManualScanInFlight.has(project.id)) return true;
+      const run = figmaFirstImportRuns.get(project.id);
+      return !!run && !isFigmaFirstImportRunCurrent(run);
+    });
   const skipped = projects.length - scannableProjects.length;
 
   if (scannableProjects.length === 0) {
     return { triggered: 0, skipped, totalAddedCount: 0, inFlight: true };
   }
 
-  scannableProjects.forEach(({ project }) => {
-    figmaManualScanInFlight.add(project.id);
-    sendToRenderer('figma:scan-started', {
-      projectId: project.id,
-      source: 'manual',
-      timestamp: Date.now()
-    });
-  });
+  const manualScanEntries = scannableProjects.map(entry => ({
+    ...entry,
+    manualScanToken: acquireFigmaManualScanSlot(entry.project.id),
+  }));
 
   const scanResults = await Promise.all(
-    scannableProjects.map(async ({ project, activationToken }) => {
+    manualScanEntries.map(async ({ project, activationToken, manualScanToken }) => {
       try {
         // SFI (#385): a project that owes its first import imports it here.
         return await runFigmaFirstImportForScan(project.id) ||
           await pollFigmaForProjectCore(project.id, false, activationToken, null, { trigger: 'manual' });
       } finally {
-        if (watchingActivationTokens.get(project.id) === activationToken) {
-          figmaManualScanInFlight.delete(project.id);
-        }
+        releaseFigmaManualScanSlot(project.id, manualScanToken, activationToken);
       }
     })
   );
