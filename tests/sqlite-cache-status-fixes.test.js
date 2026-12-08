@@ -364,7 +364,7 @@ test('Fallback paths keep invalidating before fn: whole-list store, and a two-ar
   assert.equal(store.getProjectById(PROJECT_ID).name, 'Listed');
 });
 
-test('The trusted-result mutateProject callers in main.js are exactly the 20 audited callers', () => {
+test('The trusted-result mutateProject callers in main.js are exactly the 21 audited callers', () => {
   // The SQLite path invalidates only when a trusted caller reports a change
   // that stores a different record. These are the callers that were audited
   // by hand for that contract; this test pins the list only, so a new caller
@@ -404,6 +404,10 @@ test('The trusted-result mutateProject callers in main.js are exactly the 20 aud
     'beginFigmaAssetBaselineScan',
     'completeFigmaAssetBaselineScan',
     'relabelFigmaAutoRows',
+    // Phase 2B: upgrades legacy figma-auto rows in place and updates clean layer
+    // names; reports changed only when a row's metadata actually changed
+    // (witnessed per store below).
+    'refreshExistingFigmaAssetMetadata',
     'insertDownloadedFigmaAssetChunk',
     'noteFigmaFirstImportDiscardReceipt',
     'completeFigmaFirstImportDecisionEffects',
@@ -464,6 +468,73 @@ test('#384 r2: clearFigmaVersionRefusalsAnswered keeps the trusted-result contra
 test('#384 r2: clearFigmaVersionRefusalsAnswered keeps the trusted-result contract on the whole-list store', () => {
   const store = createJsonStore([refusalProject()]);
   witnessVersionRefusalClear(store, () => store.data.projects[0]);
+});
+
+// Phase 2B: refreshExistingFigmaAssetMetadata keeps the trusted-result contract
+// on both stores. It reports changed only when a figma-auto row's metadata
+// actually changes, so a repeat no-op call stores nothing and, on the SQLite
+// store, leaves the file-visual epoch alone.
+const FIGMA_METADATA_REFRESH_SECTION = sliceMain(
+  'function refreshExistingFigmaAssetMetadata(',
+  '// The page a Current Page tracked file was last locked to'
+);
+const legacyFigmaMetadataProject = () => syntheticProject({
+  files: [{
+    path: '/Users/synthetic/figma-assets/Brand_Cloud_0123456789abcdef__Hero.png',
+    name: 'Brand_Cloud_0123456789abcdef__Hero.png',
+    ext: '.png',
+    addedAt: 1,
+    source: 'figma-auto',
+    figmaFileKey: 'FIG22',
+    figmaFileName: 'Brand Cloud',
+    figmaAssetIdentity: 'img-hero',
+    figmaAssetDedupKey: 'FIG22:img-hero',
+    assetOrigin: 'existing',
+    projectRole: 'asset',
+  }],
+});
+function witnessFigmaMetadataRefresh(store, readBack) {
+  const { ctx } = createHarness(store);
+  Object.assign(ctx, {
+    path,
+    SAFE_FIGMA_ASSET_FORMATS: new Set(['png', 'jpg', 'jpeg', 'webp', 'svg', 'gif']),
+    figmaProjectCacheDirPath: () => '/Users/synthetic/figma-assets',
+    getFigmaAssetDedupKey: file => file && file.figmaAssetDedupKey,
+    extractCleanFigmaLayerName: (file, fallback) => (file && file.figmaLayerName) || fallback || 'figma-asset',
+    buildCleanFigmaAssetDisplayName: (layer, ext) => `${layer}.${ext}`,
+    sanitizeFigmaAssetFormat: format => (String(format || '').replace(/^\./, '').toLowerCase() === 'jpeg' ? 'jpg' : (String(format || '').replace(/^\./, '').toLowerCase() || 'png')),
+    sniffLocalFigmaCacheFormatSync: () => 'jpg',
+  });
+  vm.runInContext(FIGMA_METADATA_REFRESH_SECTION, ctx);
+  const epoch = () => ctx.getFileVisualProjectCacheEpoch(PROJECT_ID);
+  const updates = [{ dedupKey: 'FIG22:img-hero', figmaLayerName: 'Hero', fallbackFormat: 'png' }];
+  const before = epoch();
+  assert.equal(ctx.refreshExistingFigmaAssetMetadata(PROJECT_ID, updates, () => false), false, 'stale caller: no write at all');
+  assert.equal(epoch(), before, 'stale caller leaves the epoch alone');
+  assert.equal(ctx.refreshExistingFigmaAssetMetadata(PROJECT_ID, updates), true, 'legacy upgrade reports changed');
+  const upgraded = readBack().files[0];
+  assert.equal(upgraded.name, 'Hero.jpg');
+  assert.equal(upgraded.ext, '.jpg');
+  assert.equal(upgraded.figmaLayerName, 'Hero');
+  assert.equal(upgraded.figmaDetectedFormat, 'jpg');
+  const afterChange = epoch();
+  assert.ok(afterChange > before, 'a real change invalidates');
+  const stored = JSON.stringify(readBack());
+  assert.equal(ctx.refreshExistingFigmaAssetMetadata(PROJECT_ID, updates), false, 'repeat no-op reports unchanged');
+  assert.equal(JSON.stringify(readBack()), stored, 'a repeat call stores nothing new');
+  return { epoch, afterChange };
+}
+
+test('Phase 2B: refreshExistingFigmaAssetMetadata keeps the trusted-result contract on the SQLite store', t => {
+  const store = openSqliteStore(t);
+  store.upsertProject(legacyFigmaMetadataProject());
+  const { epoch, afterChange } = witnessFigmaMetadataRefresh(store, () => store.getProjectById(PROJECT_ID));
+  assert.equal(epoch(), afterChange, 'SQLite: a repeat call leaves the epoch alone');
+});
+
+test('Phase 2B: refreshExistingFigmaAssetMetadata keeps the trusted-result contract on the whole-list store', () => {
+  const store = createJsonStore([legacyFigmaMetadataProject()]);
+  witnessFigmaMetadataRefresh(store, () => store.data.projects[0]);
 });
 
 // ---------------------------------------------------------------------------

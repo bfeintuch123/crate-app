@@ -247,8 +247,8 @@ function fasterLinkingCases() {
     }
   }
 
-  // Today's counts (snapshot first), recorded at base 11550bd.
-  const FIGMA_ROWS = ['Synthetic_Design_Asset_fast-a.png', 'Synthetic_Design_Asset_fast-b.png'];
+  // Clean Phase 2B Figma layer names (no <FigmaFileName>_ prefix).
+  const FIGMA_ROWS = ['Asset fast-a.png', 'Asset fast-b.png'];
   const EXPECTED = Object.freeze({
     newProject: {
       existing: FIGMA_ROWS,
