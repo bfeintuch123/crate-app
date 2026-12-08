@@ -501,3 +501,258 @@ test('Phase 2C: 500 deferred Figma rows compute visual revision, fingerprint, an
   assert.equal(lstatCalls, 0, '500 deferred Figma rows perform zero disk stat/lstat calls');
   assert.ok(elapsedMs < 250, `500 deferred rows exclusion/fingerprint pass stayed fast (${elapsedMs} ms)`);
 });
+
+test('Phase 2C Blocker 1: lsof second pass tolerates deferred Figma rows and preserves 2B project-root scoping', async () => {
+  const home = '/Users/tester';
+  const projectId = '00000000-0000-4000-8000-0000000000c1';
+  const cacheDir = `${home}/.crate/figma-assets/${projectId}`;
+  const allowedPsd = `${home}/Desktop/OpenDoc.psd`;
+  const outsidePsd = `${home}/OutsideRoot/StaleDoc.psd`;
+  const deferredRow = {
+    fileId: 'figma-asset:FIG1:img-1',
+    path: null,
+    name: 'Hero',
+    ext: '',
+    addedAt: 1,
+    source: 'figma-auto',
+    figmaFileKey: 'FIG1',
+    figmaBytesDeferred: true,
+    figmaAssetIdentity: 'img-1',
+    figmaAssetDedupKey: 'FIG1:img-1',
+    assetOrigin: 'existing',
+    projectRole: 'asset',
+  };
+  const project = {
+    id: projectId,
+    status: 'watching',
+    files: [deferredRow],
+    pendingFiles: [],
+  };
+  const stagedPaths = [];
+  const pollErrors = [];
+  const lsofLines = [
+    'p4242',
+    'f10',
+    'tREG',
+    `n${allowedPsd}`,
+    'f11',
+    'tREG',
+    `n${outsidePsd}`,
+  ].join('\n') + '\n';
+
+  const context = {
+    path,
+    os: { homedir: () => home },
+    console: {
+      log: () => {},
+      warn: () => {},
+      error: (...args) => pollErrors.push(args.join(' ')),
+    },
+    Set, Map, Array, String, Number, Date, Promise, Error, parseInt,
+    FIGMA_LOGICAL_FILE_ID_PREFIX: 'figma-asset:',
+    DESIGN_FILE_EXTENSIONS: new Set(['.psd', '.ai', '.indd', '.png', '.jpg']),
+    PRIMARY_DESIGN_EXTENSIONS: new Set(['.psd', '.ai', '.indd']),
+    SCAN_ON_OPEN_EXTENSIONS: new Set(['.psd', '.ai', '.indd']),
+    LSOF_IMAGE_EXTENSIONS: new Set(['.png', '.jpg']),
+    LSOF_SKIP_APPS: [],
+    LIVE_CAPTURE_STATES: { OBSERVED: 'observed', PENDING: 'pending' },
+    LIVE_CAPTURE_DECISIONS: { DIRECT_ADD: 'direct-add', PENDING_CANDIDATE: 'pending-candidate' },
+    lsofInProgress: new Set(),
+    designAppRunningCache: new Map(),
+    scannedDesignFiles: new Map(),
+    designFilePids: new Map(),
+    lastFileActivity: new Map(),
+    inactivityNotified: new Set(),
+    store: { hasWorkingSourceLocators: () => false },
+    figmaProjectCacheDirPath: id => `${home}/.crate/figma-assets/${id}`,
+    isActiveWatchingProject: () => true,
+    getWatcherCoordinator: () => ({ isCurrent: () => true }),
+    getFreshActiveWatchingProject: () => project,
+    getRunningDesignAppPids: cb => cb([4242], new Map([[4242, '/Applications/Adobe Photoshop.app/Contents/MacOS/Adobe Photoshop']])),
+    canUseNativeProcessWatcher: () => false,
+    exec: (_cmd, _opts, cb) => cb(null, lsofLines),
+    isAllowedLsofPathForApp: () => true,
+    isIllustratorScopedFileAllowed: () => true,
+    runScanOnOpen: async () => null,
+    refreshWorkingSourceLocators: async () => {},
+    createIllustratorProjectFilePathSnapshot: files => ({ paths: files.map(f => f.path).filter(Boolean) }),
+    getNormalizedPathSet: files => new Set((files || []).map(f => f.path).filter(Boolean)),
+    normalizeTrackedFilePath: p => (typeof p === 'string' ? p : ''),
+    getDesignAppProcessIdentity: () => ({ appFamily: 'photoshop' }),
+    buildAutoCaptureFileEntry: (filePath, source, extra) => ({ path: filePath, name: path.basename(filePath), source, ...extra }),
+    getKnownPackageOutputPaths: () => new Set(),
+    stageLiveObservedFile: (proj, entry) => {
+      stagedPaths.push(entry.path);
+      proj.files.push(entry);
+      return { changed: true, evidenceChanged: false, decision: 'direct-add' };
+    },
+    recordLsofAcceptedFileProvenance: () => {},
+    deduplicateFiles: files => files,
+    mutateProject: (_id, fn) => fn(project),
+    sendProjectFileStateToRenderer: () => {},
+    finishLsofPoll: (id, onComplete) => { context.lsofInProgress.delete(id); onComplete(); },
+  };
+  vm.createContext(context);
+  vm.runInContext([
+    extractTopLevelFunction('isLogicalFigmaAssetFile'),
+    extractTopLevelFunction('isDeferredFigmaAssetFile'),
+    extractTopLevelFunction('pollLsofForProjectCore'),
+  ].join('\n'), context);
+
+  await new Promise(resolve => context.pollLsofForProjectCore(projectId, 1, resolve, null));
+
+  assert.deepEqual(pollErrors, [], 'lsof second pass must not throw on deferred path:null Figma rows');
+  assert.deepEqual(stagedPaths, [allowedPsd], 'allowed workspace candidate stages while outside-root candidate respects 2B cache-dir anchor scoping');
+  assert.equal(cacheDir.startsWith(home + '/'), true);
+});
+
+test('Phase 2C Blocker 2: isObservedPrimarySourceFile returns false for deferred rows and selection keeps memoized dedup', async () => {
+  const deferredFiles = Array.from({ length: 20 }, (_, i) => ({
+    fileId: `figma-asset:FIG2:img-${i}`,
+    path: null,
+    name: `Hero ${i}`,
+    ext: '',
+    addedAt: 1,
+    source: 'figma-auto',
+    figmaFileKey: 'FIG2',
+    figmaBytesDeferred: true,
+    figmaAssetIdentity: `img-${i}`,
+    figmaAssetDedupKey: `FIG2:img-${i}`,
+    assetOrigin: 'existing',
+    projectRole: 'asset',
+  }));
+  const localFiles = Array.from({ length: 10 }, (_, i) => ({
+    path: `/fake/project/local-${i}.png`,
+    name: `local-${i}.png`,
+    ext: '.png',
+    addedAt: 1,
+    source: 'chokidar-add',
+    assetOrigin: 'added',
+    projectRole: 'asset',
+  }));
+  const project = {
+    id: 'p-select-deferred',
+    files: [...deferredFiles, ...localFiles],
+    excludedAssetKeys: [],
+    assetBaseline: { schemaVersion: 1, status: 'included', decision: 'include', establishedAt: 1 },
+  };
+  let observedChecks = 0;
+  const dedupCallArgLengths = [];
+  const context = {
+    path,
+    console: { log: () => {}, warn: () => {} },
+    Set, Map, Array, String, Promise, Error,
+    FIGMA_LOGICAL_FILE_ID_PREFIX: 'figma-asset:',
+    FIGMA_SCOPE_CURRENT_PAGE: 'current-page',
+    PRIMARY_DESIGN_EXTENSIONS: new Set(['.psd', '.ai', '.indd', '.key', '.pptx', '.sketch']),
+    getIllustratorScopedProjectView: p => p,
+    normalizeTrackedFilePath: p => (typeof p === 'string' && p ? p.toLowerCase() : ''),
+    getTrackedFileDedupKey: (f, pathOf) => (f?.fileId || (pathOf ? pathOf(f?.path) : f?.path) || ''),
+    deduplicateFiles: (files, keyFn) => {
+      dedupCallArgLengths.push(arguments.length);
+      return keyFn ? files : files;
+    },
+    createAssetReviewExclusionContext: () => ({}),
+    getWorkingSourceMembership: () => ({ facts: new Map() }),
+    isAssetReviewFileExcluded: () => false,
+    isBroadObserverOnlyAcceptedFile: () => false,
+    getProjectFigmaScopeMode: () => 'current-page',
+    shouldIncludeFigmaAssetForPackaging: () => true,
+    shouldKeepObservedSourceFileForPackaging: async () => {
+      observedChecks += 1;
+      throw new Error('deferred Figma row must never be awaited as an observed primary source');
+    },
+    hasWorkingSourceSelectionState: () => true,
+    deduplicatePackageSourceMastersForOutput: (_p, files) => files,
+  };
+  context.deduplicateFiles = function deduplicateFilesSpy(files, keyFn) {
+    dedupCallArgLengths.push(typeof keyFn === 'function' ? 2 : 1);
+    return files;
+  };
+  vm.createContext(context);
+  vm.runInContext([
+    extractTopLevelFunction('isLogicalFigmaAssetFile'),
+    extractTopLevelFunction('isDeferredFigmaAssetFile'),
+    extractTopLevelFunction('isObservedPrimarySourceFile'),
+    extractTopLevelFunction('selectProjectFilesForPackagingSnapshot'),
+  ].join('\n'), context);
+
+  assert.strictEqual(context.isObservedPrimarySourceFile(deferredFiles[0]), false);
+  const selected = await context.selectProjectFilesForPackagingSnapshot(project);
+  assert.equal(selected.length, 30);
+  assert.equal(observedChecks, 0, 'selection must not await observed-source checks for deferred Figma rows');
+  assert.deepEqual(dedupCallArgLengths, [2, 2], 'final deduplicateFiles must retain the per-call memoized key function');
+});
+
+test('Phase 2C Blocker 3: Package relay shares one bounded wait across first-import + hydration and returns immediately post-scan', async () => {
+  const projectId = 'p-relay-budget';
+  let firstImportFinishedResolve;
+  const firstImportRun = {
+    projectId,
+    progressDone: 0,
+    progressTotal: 5,
+    finished: { promise: new Promise(resolve => { firstImportFinishedResolve = resolve; }) },
+  };
+  let hydrationFinishedResolve;
+  let hydrationStarts = 0;
+  const hydrationRun = {
+    projectId,
+    progressDone: 0,
+    progressTotal: 51,
+    finished: { promise: new Promise(resolve => { hydrationFinishedResolve = resolve; }) },
+  };
+  const project = {
+    id: projectId,
+    assetBaseline: { schemaVersion: 1, status: 'included', decision: 'include', establishedAt: 1 },
+    files: [{ fileId: 'figma-asset:F:1', path: null, source: 'figma-auto', figmaBytesDeferred: true }],
+  };
+  const context = {
+    Date, Math, Number, Promise, setTimeout, clearTimeout,
+    FIGMA_PACKAGE_IMPORT_WAIT_SLICE_MS: 120,
+    FIGMA_FIRST_IMPORT_CLICK_STOPPED: Symbol('stopped'),
+    FIGMA_ASSETS_UNAVAILABLE_ERROR: 'figma_assets_unavailable',
+    figmaConnectionGeneration: 1,
+    figmaPackageTransferBlocks: new Map(),
+    getProjectByIdFast: () => project,
+    classifyFigmaImportState: () => 'not-imported',
+    getActiveWatchingActivationToken: () => 1,
+    captureProjectOperation: () => ({ current: () => true, close: () => {} }),
+    getFigmaScopeRevision: () => 1,
+    startOrJoinFigmaFirstImport: async () => ({ result: { outcome: 'started' }, run: firstImportRun }),
+    figmaFirstImportStatusResult: (run, outcome) => ({ outcome, phase: 'first-import', done: run.progressDone, total: run.progressTotal }),
+    figmaFirstImportPackageBlocked: () => ({ error: 'blocked' }),
+    isFigmaHydrationAssetSettledForPackage: () => true,
+    findIncludedFigmaRowsNeedingHydration: async () => project.files,
+    startOrJoinFigmaHydration: () => { hydrationStarts += 1; return hydrationRun; },
+    figmaHydrationStatusResult: (run, outcome) => ({ outcome, phase: 'hydrating', done: run.progressDone, total: run.progressTotal }),
+    figmaAssetsUnavailablePackageBlocked: () => ({ error: 'figma_assets_unavailable' }),
+  };
+  vm.createContext(context);
+  vm.runInContext([
+    extractTopLevelFunction('continuePackageThroughFigmaFirstImport'),
+    extractTopLevelFunction('continuePackageThroughFigmaHydration'),
+  ].join('\n'), context);
+
+  // Stacked case: first import finishes at 85 ms, hydration stays in flight —
+  // shared 120 ms deadline means combined wait stays bounded near 120 ms (never 240 ms).
+  const startedAt = Date.now();
+  const sharedDeadline = startedAt + 120;
+  setTimeout(() => firstImportFinishedResolve({ kind: 'released-complete' }), 85);
+  const firstResult = await context.continuePackageThroughFigmaFirstImport(projectId, { deadlineAt: sharedDeadline });
+  assert.equal(firstResult, null);
+  const preHydrationResult = await context.continuePackageThroughFigmaHydration(projectId, { deadlineAt: sharedDeadline });
+  const combinedMs = Date.now() - startedAt;
+  assert.equal(preHydrationResult?.figmaImport?.outcome, 'running');
+  assert.equal(preHydrationResult?.figmaImport?.phase, 'hydrating');
+  assert.ok(combinedMs < 200, `shared relay deadline must not stack two full slices (elapsed=${combinedMs} ms)`);
+
+  // Post-scan case: returnImmediately returns running promptly with zero extra wait slice.
+  const postStart = Date.now();
+  const postResult = await context.continuePackageThroughFigmaHydration(projectId, { returnImmediately: true });
+  const postMs = Date.now() - postStart;
+  assert.equal(postResult?.figmaImport?.outcome, 'running');
+  assert.equal(postResult?.figmaImport?.phase, 'hydrating');
+  assert.ok(postMs < 50, `post-scan returnImmediately must not wait a slice (elapsed=${postMs} ms)`);
+  assert.equal(hydrationStarts, 2);
+  hydrationFinishedResolve({ kind: 'hydrated' });
+});

@@ -9269,3 +9269,61 @@ test('Phase 2C: hydration runs outside scanInFlight and refuses prepare-package-
     fetchHandler = previousFetchHandler;
   }
 });
+
+test('Phase 2C Blocker 3: post-scan bulk hydration returns running promptly without waiting an extra 10 s slice and finishes on the next relay turn', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'crate-phase2c-post-scan-relay-'));
+  const previousFetchHandler = fetchHandler;
+  try {
+    const project = await createLinkedFigmaProject('Phase 2C Post-Scan Relay');
+    const readEntry = { ...LANE_SCOPE_ENTRY, readDecision: 'read' };
+    // Establish an included baseline with 1 initial asset hydrated cleanly.
+    setFigmaDownloadResponse('initial hydrated asset');
+    nextFigmaScanResult = figmaScanResult([laneAsset('seed')], [readEntry]);
+    assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+    assert.equal((await callIpc('projects:set-existing-assets-decision', project.id, 'include')).success, true);
+    assert.equal((await hydrateIncludedFigmaAssets(project.id)).error, undefined);
+
+    // Pre-package scan itself now discovers 51 new uncached assets (> 50 bulk threshold),
+    // which defer during the scan and kick off post-scan hydration.
+    const bulkAssets = Array.from({ length: 51 }, (_, index) => ({
+      url: `https://cdn.figma.example/post-scan-bulk-${index}`,
+      nodeId: `9:${index}`,
+      imageRef: `img-post-scan-bulk-${index}`,
+      name: `Bulk Post ${index}`,
+      figmaLayerName: `Bulk Post ${index}`,
+      format: null,
+      figmaFileKey: 'FIG22',
+      figmaFileName: 'Brand Cloud',
+      figmaPageId: '1:1',
+      figmaPageName: 'Page One',
+    }));
+    nextFigmaScanResult = figmaScanResult([laneAsset('seed'), ...bulkAssets], [readEntry]);
+
+    const gate = setGatedFigmaDownloadResponse('bulk post-scan bytes');
+    const startedAt = Date.now();
+    const firstPreScan = await callIpc('projects:pre-package-scan', project.id);
+    const elapsedMs = Date.now() - startedAt;
+
+    assert.equal(firstPreScan?.figmaImport?.outcome, 'running', 'post-scan hydration must return running immediately');
+    assert.equal(firstPreScan?.figmaImport?.phase, 'hydrating');
+    assert.ok(elapsedMs < 3000, `post-scan hydration must not stack a 10 s wait after the scan (elapsed=${elapsedMs} ms)`);
+
+    // While hydration is still gated, prepare-package-review fails closed.
+    await gate.started;
+    const whileRunning = await callIpcRaw('projects:prepare-package-review', project.id);
+    assert.equal(whileRunning.error, 'figma_still_reading');
+
+    // Release downloads and let the renderer relay loop rejoin via projects:pre-package-scan.
+    gate.release();
+    const finishedScan = await hydrateIncludedFigmaAssets(project.id);
+    assert.equal(finishedScan.error, undefined);
+
+    const outputDir = path.join(tmpRoot, 'out');
+    const packaged = await callIpc('projects:package', project.id, outputDir);
+    assert.equal(packaged.success, true);
+    assert.equal(packaged.copiedCount, 52);
+  } finally {
+    fetchHandler = previousFetchHandler;
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

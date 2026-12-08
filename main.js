@@ -11117,8 +11117,7 @@ function getFileCreatorApp(filePath) {
 }
 
 function isObservedPrimarySourceFile(file) {
-  if (!file || file.embedded) return false;
-  if (isDeferredFigmaAssetFile(file)) return { kind: 'fallback' };
+  if (!file || file.embedded || isDeferredFigmaAssetFile(file)) return false;
   const ext = (file.ext || path.extname(file.path || '')).toLowerCase();
   return file.source === 'lsof' && PRIMARY_DESIGN_EXTENSIONS.has(ext);
 }
@@ -16077,16 +16076,23 @@ function pollLsofForProjectCore(projectId, activationToken = null, onComplete = 
         // projectRoot = null when project has no files yet — scoping is skipped entirely.
         let projectRoot = null;
         if (anchorFiles.length > 0) {
-          const anchorDirs = anchorFiles.map(f => path.dirname(f.path).split('/'));
-          const firstParts = anchorDirs[0];
-          let commonDepth = firstParts.length;
-          for (let i = 1; i < anchorDirs.length; i++) {
-            const parts = anchorDirs[i];
-            let j = 0;
-            while (j < commonDepth && j < parts.length && parts[j] === firstParts[j]) j++;
-            commonDepth = j;
+          const anchorDirs = anchorFiles
+            .map(f => (typeof f?.path === 'string' && f.path)
+              ? path.dirname(f.path)
+              : (isDeferredFigmaAssetFile(f) ? figmaProjectCacheDirPath(projectId) : null))
+            .filter(Boolean)
+            .map(dir => dir.split('/'));
+          if (anchorDirs.length > 0) {
+            const firstParts = anchorDirs[0];
+            let commonDepth = firstParts.length;
+            for (let i = 1; i < anchorDirs.length; i++) {
+              const parts = anchorDirs[i];
+              let j = 0;
+              while (j < commonDepth && j < parts.length && parts[j] === firstParts[j]) j++;
+              commonDepth = j;
+            }
+            projectRoot = firstParts.slice(0, commonDepth).join('/') || '/';
           }
-          projectRoot = firstParts.slice(0, commonDepth).join('/') || '/';
         }
 
         let changed = false;
@@ -22194,7 +22200,7 @@ function figmaFirstImportPackageBlocked(projectId) {
 // Figma pass then reuses it after the version check, so the click reads the
 // document once).  Otherwise an inventory-free answer: still running, or the
 // existing failure result when the import could not finish.
-async function continuePackageThroughFigmaFirstImport(projectId) {
+async function continuePackageThroughFigmaFirstImport(projectId, { deadlineAt = null } = {}) {
   const project = getProjectByIdFast(projectId);
   if (!project) return null;
   const state = classifyFigmaImportState(project);
@@ -22240,10 +22246,13 @@ async function continuePackageThroughFigmaFirstImport(projectId) {
       }
     }
     if (!run) return figmaFirstImportPackageBlocked(projectId);
+    const waitMs = Number.isSafeInteger(deadlineAt)
+      ? Math.max(0, deadlineAt - Date.now())
+      : FIGMA_PACKAGE_IMPORT_WAIT_SLICE_MS;
     let timer = null;
     const outcome = await Promise.race([
       run.finished.promise,
-      new Promise(resolve => { timer = setTimeout(() => resolve(null), FIGMA_PACKAGE_IMPORT_WAIT_SLICE_MS); }),
+      new Promise(resolve => { timer = setTimeout(() => resolve(null), waitMs); }),
     ]);
     if (timer) clearTimeout(timer);
     if (!clickCurrent()) return FIGMA_FIRST_IMPORT_CLICK_STOPPED;
@@ -22802,7 +22811,7 @@ function startOrJoinFigmaHydration(projectId, rowsNeeded) {
   return run;
 }
 
-async function continuePackageThroughFigmaHydration(projectId) {
+async function continuePackageThroughFigmaHydration(projectId, { deadlineAt = null, returnImmediately = false } = {}) {
   const project = getProjectByIdFast(projectId);
   if (!project || !isFigmaHydrationAssetSettledForPackage(project)) return null;
   const rowsNeeded = await findIncludedFigmaRowsNeedingHydration(project);
@@ -22824,10 +22833,16 @@ async function continuePackageThroughFigmaHydration(projectId) {
     const run = startOrJoinFigmaHydration(projectId, rowsNeeded);
     if (!clickCurrent()) return FIGMA_FIRST_IMPORT_CLICK_STOPPED;
     if (!run) return figmaFirstImportPackageBlocked(projectId);
+    if (returnImmediately) {
+      return { figmaImport: figmaHydrationStatusResult(run, 'running') };
+    }
+    const waitMs = Number.isSafeInteger(deadlineAt)
+      ? Math.max(0, deadlineAt - Date.now())
+      : FIGMA_PACKAGE_IMPORT_WAIT_SLICE_MS;
     let timer = null;
     const outcome = await Promise.race([
       run.finished.promise,
-      new Promise(resolve => { timer = setTimeout(() => resolve(null), FIGMA_PACKAGE_IMPORT_WAIT_SLICE_MS); }),
+      new Promise(resolve => { timer = setTimeout(() => resolve(null), waitMs); }),
     ]);
     if (timer) clearTimeout(timer);
     if (!clickCurrent()) return FIGMA_FIRST_IMPORT_CLICK_STOPPED;
@@ -32907,14 +32922,15 @@ registerTrustedIpcHandler('projects:pre-package-scan', async (event, projectId) 
   // its Figma file starts that import (or joins the one running) and then
   // continues here as an ordinary package scan.  It never takes the scan
   // slot while it waits, so it cannot block itself.
-  const firstImport = await continuePackageThroughFigmaFirstImport(projectId);
+  const relayDeadlineAt = Date.now() + FIGMA_PACKAGE_IMPORT_WAIT_SLICE_MS;
+  const firstImport = await continuePackageThroughFigmaFirstImport(projectId, { deadlineAt: relayDeadlineAt });
   // A click stopped while it waited (pause, delete, another project, its
   // scope moved): no stale payload, as a stopped package scan returns.
   if (firstImport === FIGMA_FIRST_IMPORT_CLICK_STOPPED) return figmaFirstImportClickStoppedResult();
   if (firstImport) return firstImport;
   // Phase 2C: Package-only hydration for settled included deferred Figma rows,
-  // running outside scanInFlight behind the same 10 s typed progress relay.
-  const preHydration = await continuePackageThroughFigmaHydration(projectId);
+  // running outside scanInFlight behind the same bounded 10 s typed progress relay.
+  const preHydration = await continuePackageThroughFigmaHydration(projectId, { deadlineAt: relayDeadlineAt });
   if (preHydration === FIGMA_FIRST_IMPORT_CLICK_STOPPED) return figmaFirstImportClickStoppedResult();
   if (preHydration) return preHydration;
   if (scanInFlight.has(projectId)) {
@@ -34386,7 +34402,7 @@ end if`;
     scheduleDeletedProjectCacheCleanup(projectId);
   }
   if (needsPostScanFigmaHydration && preScanReturnResult) {
-    const postHydration = await continuePackageThroughFigmaHydration(projectId);
+    const postHydration = await continuePackageThroughFigmaHydration(projectId, { returnImmediately: true });
     if (postHydration === FIGMA_FIRST_IMPORT_CLICK_STOPPED) return figmaFirstImportClickStoppedResult();
     if (postHydration) return postHydration;
     const refreshedProject = getProjects().find(item => item.id === projectId);
