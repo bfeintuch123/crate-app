@@ -62,9 +62,10 @@ function load(state) {
   vm.runInContext([
     extractConstant('PROVENANCE_MANIFEST_FILENAME'),
     extractConstant('AUTO_CAPTURE_PACKAGE_OUTPUT_FOLDER_NAMES'),
+    extractConstant('FIGMA_LOGICAL_FILE_ID_PREFIX'),
     // PR-4's exact-prefix check marks the lists getKnownPackageOutputPaths makes.
     'const resolvedPackageOutputPathLists = new WeakSet();',
-    ...['getAutoCapturePathSegments', 'isLikelyDatedPackageFolderName', 'isPathInsideOrEqual', 'getKnownPackageOutputPaths',
+    ...['isLogicalFigmaAssetFile', 'isDeferredFigmaAssetFile', 'getAutoCapturePathSegments', 'isLikelyDatedPackageFolderName', 'isPathInsideOrEqual', 'getKnownPackageOutputPaths',
       'isAutoCaptureExcludedPath', 'pruneExcludedAutoCapturedFiles'].map(extractTopLevelFunction),
     BASE_PRUNE,
     'globalThis.api = { pruneExcludedAutoCapturedFiles, basePruneExcludedAutoCapturedFiles, isAutoCaptureExcludedPath };',

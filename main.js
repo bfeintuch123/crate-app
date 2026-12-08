@@ -10079,8 +10079,7 @@ function getBoundedRasterThumbnail(projectId, file, visualRevision, authGuard = 
         return cachedDataUrl;
       }
 
-      if (isDeferredFigmaAssetFile(file)) return { kind: 'fallback' };
-  const ext = (file.ext || path.extname(file.path || '')).toLowerCase();
+      const ext = (file.ext || path.extname(file.path || '')).toLowerCase();
       snapshot = await createPrivateFileVisualSnapshot(source, ext);
       if (!snapshot) return null;
       const thumbnail = await nativeImage.createThumbnailFromPath(snapshot.path, {
@@ -22278,30 +22277,22 @@ function isFigmaHydrationAssetSettledForPackage(project) {
   return true;
 }
 
+function hasPotentialIncludedDeferredFigmaRows(project) {
+  if (!project || !isFigmaHydrationAssetSettledForPackage(project)) return false;
+  const files = Array.isArray(project.files) ? project.files : [];
+  if (!files.some(isDeferredFigmaAssetFile)) return false;
+  const exclusionContext = createAssetReviewExclusionContext(project);
+  return files.some(file => (
+    isDeferredFigmaAssetFile(file) &&
+    shouldIncludeFigmaAssetForPackaging(file, project) &&
+    !isAssetReviewFileExcluded(project, file, exclusionContext)
+  ));
+}
+
 async function findIncludedFigmaRowsNeedingHydration(project) {
-  if (!project || !isFigmaHydrationAssetSettledForPackage(project)) return [];
+  if (!hasPotentialIncludedDeferredFigmaRows(project)) return [];
   const selected = await selectProjectFilesForPackagingSnapshot(project);
-  const projectDir = figmaProjectCacheDirPath(project.id);
-  const needed = [];
-  for (const file of selected) {
-    if (!file || file.source !== 'figma-auto') continue;
-    if (isDeferredFigmaAssetFile(file)) {
-      needed.push(file);
-      continue;
-    }
-    // Fail closed if a previously hydrated cache file vanished or became 0-byte on disk.
-    let validOnDisk = false;
-    try {
-      const stat = typeof file.path === 'string' && path.dirname(file.path) === projectDir
-        ? getVerifiedCacheFileStatSync(file.path, projectDir, 'figma-cache-file')
-        : null;
-      validOnDisk = !!(stat && stat.size > 0);
-    } catch (_) {
-      validOnDisk = false;
-    }
-    if (!validOnDisk) needed.push(file);
-  }
-  return needed;
+  return selected.filter(isDeferredFigmaAssetFile);
 }
 
 function buildFigmaHydrationAssetDescriptor(projectId, file) {
@@ -34349,12 +34340,7 @@ end if`;
   const proofHandoffToken = !figmaPackageError && operationCurrent()
     ? publishPendingPreScanProofHandoff(pendingPreScanHandoff)
     : null;
-  if (
-    !figmaPackageError &&
-    finalProject &&
-    isFigmaHydrationAssetSettledForPackage(finalProject) &&
-    (finalProject.files || []).some(isDeferredFigmaAssetFile)
-  ) {
+  if (!figmaPackageError && hasPotentialIncludedDeferredFigmaRows(finalProject)) {
     needsPostScanFigmaHydration = true;
   }
   preScanReturnResult = {

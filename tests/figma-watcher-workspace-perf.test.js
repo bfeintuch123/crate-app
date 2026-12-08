@@ -756,3 +756,107 @@ test('Phase 2C Blocker 3: Package relay shares one bounded wait across first-imp
   assert.equal(hydrationStarts, 2);
   hydrationFinishedResolve({ kind: 'hydrated' });
 });
+
+test('Phase 2C Round 2: hydration lookup short-circuits with zero selection/stat work for non-Figma, already-hydrated, excluded, and out-of-scope projects', async () => {
+  let selectionCalls = 0;
+  let statCalls = 0;
+  const makeDeferred = (id, pageId = '1:1') => ({
+    fileId: `figma-asset:FIG1:${id}`,
+    path: null,
+    name: `Hero ${id}`,
+    ext: '',
+    source: 'figma-auto',
+    figmaFileKey: 'FIG1',
+    figmaPageId: pageId,
+    figmaBytesDeferred: true,
+    figmaAssetIdentity: id,
+    figmaAssetDedupKey: `FIG1:${id}`,
+    assetOrigin: 'existing',
+    projectRole: 'asset',
+  });
+  const makeHydrated = (id, cachePath) => ({
+    path: cachePath,
+    name: `Cached ${id}.png`,
+    ext: '.png',
+    source: 'figma-auto',
+    figmaFileKey: 'FIG1',
+    figmaPageId: '1:1',
+    figmaAssetIdentity: id,
+    figmaAssetDedupKey: `FIG1:${id}`,
+    assetOrigin: 'existing',
+    projectRole: 'asset',
+  });
+  const context = {
+    Array, Set, Map, Promise, Error,
+    FIGMA_LOGICAL_FILE_ID_PREFIX: 'figma-asset:',
+    isFigmaHydrationAssetSettledForPackage: p => !!p && !['decision-required', 'awaiting-first-scan'].includes(p.assetBaseline?.status),
+    createAssetReviewExclusionContext: p => ({ excluded: new Set(p.excludedAssetKeys || []) }),
+    isAssetReviewFileExcluded: (_p, file, ctx) => ctx.excluded.has(file.fileId || file.path),
+    shouldIncludeFigmaAssetForPackaging: file => file.figmaPageId === '1:1',
+    selectProjectFilesForPackagingSnapshot: async p => {
+      selectionCalls += 1;
+      const excluded = new Set(p.excludedAssetKeys || []);
+      return (p.files || []).filter(f => !excluded.has(f.fileId || f.path) && (f.source !== 'figma-auto' || f.figmaPageId === '1:1'));
+    },
+    getVerifiedCacheFileStatSync: () => {
+      statCalls += 1;
+      throw new Error('hydration lookup must never stat cached files on disk');
+    },
+  };
+  vm.createContext(context);
+  vm.runInContext([
+    extractTopLevelFunction('isLogicalFigmaAssetFile'),
+    extractTopLevelFunction('isDeferredFigmaAssetFile'),
+    extractTopLevelFunction('hasPotentialIncludedDeferredFigmaRows'),
+    extractTopLevelFunction('findIncludedFigmaRowsNeedingHydration'),
+  ].join('\n'), context);
+
+  const settled = { schemaVersion: 1, status: 'included', decision: 'include', establishedAt: 1 };
+
+  // 1. Non-Figma project -> 0 selection calls, 0 stat calls.
+  const nonFigma = { id: 'p-local', assetBaseline: settled, files: [{ path: '/a/doc.psd', source: 'lsof' }], excludedAssetKeys: [] };
+  assert.deepEqual(await context.findIncludedFigmaRowsNeedingHydration(nonFigma), []);
+  assert.equal(selectionCalls, 0);
+
+  // 2. Already-hydrated Figma project (including a legacy row whose cache file is missing on disk) -> 0 selection calls, 0 stat calls.
+  const hydrated = {
+    id: 'p-hydrated',
+    assetBaseline: settled,
+    files: [makeHydrated('legacy-missing', '/nonexistent/.crate/figma-assets/p-hydrated/missing.png'), makeHydrated('warm-ok', '/tmp/ok.png')],
+    excludedAssetKeys: [],
+  };
+  assert.deepEqual(await context.findIncludedFigmaRowsNeedingHydration(hydrated), []);
+  assert.equal(selectionCalls, 0);
+  assert.equal(statCalls, 0);
+
+  // 3. Skip Existing project (500 excluded deferred rows) -> 0 selection calls, 0 stat calls.
+  const skippedRows = Array.from({ length: 500 }, (_, i) => makeDeferred(`skip-${i}`));
+  const skippedProject = {
+    id: 'p-skipped',
+    assetBaseline: { schemaVersion: 1, status: 'skipped', decision: 'skip', establishedAt: 1 },
+    files: skippedRows,
+    excludedAssetKeys: skippedRows.map(f => f.fileId),
+  };
+  assert.deepEqual(await context.findIncludedFigmaRowsNeedingHydration(skippedProject), []);
+  assert.equal(selectionCalls, 0);
+
+  // 4. Out-of-scope deferred rows -> 0 selection calls.
+  const outOfScope = { id: 'p-oos', assetBaseline: settled, files: [makeDeferred('page2', '2:2')], excludedAssetKeys: [] };
+  assert.deepEqual(await context.findIncludedFigmaRowsNeedingHydration(outOfScope), []);
+  assert.equal(selectionCalls, 0);
+
+  // 5. Mixed project with 1 included in-scope deferred row + 1 legacy hydrated row + 1 excluded deferred row:
+  // runs selection once, returns ONLY the included deferred row, and performs 0 disk stats.
+  const incDeferred = makeDeferred('inc-1', '1:1');
+  const excDeferred = makeDeferred('exc-1', '1:1');
+  const mixed = {
+    id: 'p-mixed',
+    assetBaseline: settled,
+    files: [incDeferred, excDeferred, makeHydrated('legacy-missing', '/nonexistent/missing.png')],
+    excludedAssetKeys: [excDeferred.fileId],
+  };
+  const needed = await context.findIncludedFigmaRowsNeedingHydration(mixed);
+  assert.equal(selectionCalls, 1);
+  assert.equal(statCalls, 0);
+  assert.deepEqual(needed.map(f => f.fileId), [incDeferred.fileId]);
+});
