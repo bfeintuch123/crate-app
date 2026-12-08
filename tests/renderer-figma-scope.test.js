@@ -10676,7 +10676,7 @@ test('EA-R3 an open prompt closes when main stops presenting it (unless a choice
   }
 });
 
-test('PR 2A: Changed / Not scanned / Version not checked badges are clickable buttons on watching projects in Workspace and Review Assets; Ready / Blocked / Scanning / paused stay spans', () => {
+test('PR 2A: only Changed and Not scanned badges are clickable buttons on watching projects in Workspace and Review Assets; Version not checked / Ready / Blocked / Scanning / paused stay spans', () => {
   const findAllButtons = (root, out = []) => {
     if (!root) return out;
     if (root.tagName === 'BUTTON') out.push(root);
@@ -10728,7 +10728,6 @@ test('PR 2A: Changed / Not scanned / Version not checked badges are clickable bu
     for (const [name, expectedLabel] of [
       ['Changed File', 'Changed'],
       ['Unscanned File', 'Not scanned'],
-      ['Unchecked File', 'Version not checked'],
     ]) {
       const row = rowByName(name);
       assert.ok(row, `${listId}: ${name} rendered`);
@@ -10743,10 +10742,11 @@ test('PR 2A: Changed / Not scanned / Version not checked badges are clickable bu
       // No second permanent button is added to the row.
       assert.equal(findAllButtons(row).length, 1, `${listId}: ${name} adds no extra permanent button`);
     }
-    for (const [name, expectedLabel] of [
-      ['Ready File', 'Ready'],
-      ['Blocked File', 'Blocked'],
-      ['Scanning File', 'Scanning'],
+    for (const [name, expectedLabel, expectedTitle] of [
+      ['Unchecked File', 'Version not checked', "Crate couldn't check this file's version. Use Scan Now in Settings to read it."],
+      ['Ready File', 'Ready', null],
+      ['Blocked File', 'Blocked', null],
+      ['Scanning File', 'Scanning', null],
     ]) {
       const row = rowByName(name);
       assert.ok(row, `${listId}: ${name} rendered`);
@@ -10754,6 +10754,7 @@ test('PR 2A: Changed / Not scanned / Version not checked badges are clickable bu
       assert.ok(badge, `${listId}: ${name} has badge`);
       assert.equal(badge.tagName, 'SPAN', `${listId}: ${name} stays a non-clickable span`);
       assert.equal(badge.textContent, expectedLabel);
+      if (expectedTitle) assert.equal(badge.title, expectedTitle);
       assert.equal(findAllButtons(row).length, 0, `${listId}: ${name} has no permanent scan button`);
     }
   }
@@ -10954,4 +10955,128 @@ test('PR 2A: rate-limited click shows inline Waiting for Figma state without mod
   listeners.scanComplete({ projectId: project.id, filesFound: 1, assetsFound: 0, addedCount: 0, timestamp: Date.now() });
   assert.equal(trigger.disabled, false);
   assert.equal(trigger.textContent, 'Changed');
+});
+
+test('PR 2A B1: Settings Scan Now clears Checking… on early stop without terminal event, and preserves concurrent badge-owned scans', async () => {
+  const collectByClass = (root, cls, out = []) => {
+    if (!root) return out;
+    if (String(root.className || '').split(/\s+/).includes(cls)) out.push(root);
+    for (const child of root.children || []) collectByClass(child, cls, out);
+    return out;
+  };
+  const { document, elements } = createInteractiveRendererDom();
+  const originalQueryAll = document.querySelectorAll.bind(document);
+  document.querySelectorAll = selector => {
+    if (selector === '.figma-scan-trigger') return collectByClass(document.body, 'figma-scan-trigger');
+    if (selector === '.figma-scan-progress') return collectByClass(document.body, 'figma-scan-progress');
+    return originalQueryAll(selector);
+  };
+
+  let scanNowDeferred = null;
+  let badgeDeferred = null;
+  const listeners = {};
+  const project = {
+    id: 'figma-2a-b1',
+    status: 'watching',
+    figmaScopeMode: 'entire-file',
+    figmaTrackedFiles: [{ key: 'K_B1' }],
+    files: [],
+    pendingFiles: [],
+    excludedAssetKeys: [],
+  };
+  const renderer = loadRendererHelpers(document, {
+    crate: {
+      figmaScanNow: async () => scanNowDeferred.promise,
+      scanFigmaProject: async () => badgeDeferred.promise,
+      onFigmaAuthError: fn => { listeners.authError = fn; },
+      onFigmaScanStarted: fn => { listeners.scanStarted = fn; },
+      onFigmaScanComplete: fn => { listeners.scanComplete = fn; },
+      onFigmaScanProgress: fn => { listeners.scanProgress = fn; },
+      onFigmaScanError: fn => { listeners.scanError = fn; },
+      onFilesUpdated: () => {},
+      onProjectUpdated: () => {},
+      onPendingFilesUpdated: () => {},
+      onPackageTrigger: () => {},
+    },
+  });
+  renderer.setupEventListeners();
+  renderer.setupMainProcessListeners();
+  vm.runInContext(`state.projects = [${JSON.stringify(project)}]; state.selectedProjectId = ${JSON.stringify(project.id)};`, renderer);
+  renderer.renderAssetWorkspace(project, {
+    trackedFigmaFiles: [
+      { displayName: 'Early Stop File', figmaSourceIdentity: 'id-b1', figmaScanStatus: 'pending' },
+    ],
+  }, []);
+
+  const workspaceTrigger = collectByClass(elements['project-file-list'], 'figma-scan-trigger')[0];
+  const reviewTrigger = collectByClass(elements['working-assets-list'], 'figma-scan-trigger')[0];
+  assert.equal(workspaceTrigger.textContent, 'Not scanned');
+  assert.equal(reviewTrigger.textContent, 'Not scanned');
+
+  // 1. Settings Scan Now emits scan-started, then exits early with { triggered: 1 } and NO scan-complete/scan-error.
+  scanNowDeferred = createDeferred();
+  elements['btn-figma-scan-now'].click();
+  listeners.scanStarted({ projectId: project.id, source: 'manual', timestamp: Date.now() });
+  assert.equal(workspaceTrigger.disabled, true);
+  assert.equal(reviewTrigger.disabled, true);
+  assert.equal(workspaceTrigger.textContent, 'Checking…');
+  assert.equal(reviewTrigger.textContent, 'Checking…');
+
+  scanNowDeferred.resolve({ triggered: 1, skipped: 0, totalAddedCount: 0 });
+  await scanNowDeferred.promise;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(workspaceTrigger.disabled, false, 'Workspace badge is not stuck on Checking…');
+  assert.equal(reviewTrigger.disabled, false, 'Review Assets badge is not stuck on Checking…');
+  assert.equal(workspaceTrigger.textContent, 'Not scanned');
+  assert.equal(reviewTrigger.textContent, 'Not scanned');
+  assert.equal(workspaceTrigger.getAttribute('aria-busy'), 'false');
+  assert.equal(reviewTrigger.getAttribute('aria-busy'), 'false');
+
+  // 2. Settings Scan Now + racing badge click that receives { inFlight: true, skipped: true } (keepInFlight),
+  //    then Settings Scan Now exits early with no terminal event -> badge still recovers cleanly.
+  scanNowDeferred = createDeferred();
+  badgeDeferred = createDeferred();
+  elements['btn-figma-scan-now'].click();
+  workspaceTrigger.click(); // raced before scan-started
+  badgeDeferred.resolve({ success: true, inFlight: true, skipped: true });
+  await badgeDeferred.promise;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(workspaceTrigger.disabled, true, 'badge stays busy while Settings Scan Now is still running');
+  assert.equal(workspaceTrigger.textContent, 'Checking…');
+
+  scanNowDeferred.resolve({ triggered: 1, skipped: 0, totalAddedCount: 0 });
+  await scanNowDeferred.promise;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(workspaceTrigger.disabled, false, 'Settings finally clears keepInFlight busy state');
+  assert.equal(workspaceTrigger.textContent, 'Not scanned');
+  assert.equal(reviewTrigger.textContent, 'Not scanned');
+
+  // 3. Badge scan owns the flight; clicking Settings Scan Now (both { triggered: 0, inFlight: true } and thrown error)
+  //    must NOT clear the badge-owned Checking… state before the badge scan settles.
+  badgeDeferred = createDeferred();
+  workspaceTrigger.click();
+  assert.equal(workspaceTrigger.disabled, true);
+  assert.equal(workspaceTrigger.textContent, 'Checking…');
+
+  scanNowDeferred = createDeferred();
+  elements['btn-figma-scan-now'].click();
+  scanNowDeferred.resolve({ triggered: 0, skipped: 1, inFlight: true, totalAddedCount: 0 });
+  await scanNowDeferred.promise;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(workspaceTrigger.disabled, true, 'Settings noop must not clear a badge-owned scan');
+  assert.equal(workspaceTrigger.textContent, 'Checking…');
+
+  scanNowDeferred = createDeferred();
+  elements['btn-figma-scan-now'].click();
+  scanNowDeferred.reject(new Error('ipc error'));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(workspaceTrigger.disabled, true, 'Settings failure must not clear a badge-owned scan');
+  assert.equal(workspaceTrigger.textContent, 'Checking…');
+
+  badgeDeferred.resolve({ success: true });
+  await badgeDeferred.promise;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(workspaceTrigger.disabled, false);
+  assert.equal(workspaceTrigger.textContent, 'Not scanned');
+  assert.equal(reviewTrigger.textContent, 'Not scanned');
 });

@@ -64,6 +64,7 @@ let state = {
 
 let rendererEventListenersBound = false;
 let mainProcessListenersBound = false;
+const figmaInlineScanOwners = new Set();
 let packageReviewOpener = null;
 let packageReviewConfirmationInFlight = false;
 let packageDestinationPicker = null;
@@ -247,7 +248,8 @@ function getFigmaSourceStatusBadge(file, project = null) {
 function isFigmaSourceBadgeActionable(file, project) {
   return !!file &&
     file.virtualFigmaSource === true &&
-    (file.figmaScanStatus === 'waiting' || file.figmaScanStatus === 'pending') &&
+    ((file.figmaScanStatus === 'waiting' && file.figmaScanNote !== 'version-not-checked') ||
+      file.figmaScanStatus === 'pending') &&
     !!project &&
     typeof project.id === 'string' &&
     project.id.length > 0 &&
@@ -3219,6 +3221,7 @@ async function triggerFigmaProjectScan(project) {
   if (typeof window === 'undefined' || typeof window.crate?.scanFigmaProject !== 'function') return null;
   if (isFigmaProjectScanInFlight(projectId)) return null;
 
+  figmaInlineScanOwners.add(projectId);
   setFigmaProjectScanInFlight(projectId, true);
   let keepInFlight = false;
   try {
@@ -3243,6 +3246,7 @@ async function triggerFigmaProjectScan(project) {
     showToast('Figma scan could not finish. Try again.');
     return null;
   } finally {
+    figmaInlineScanOwners.delete(projectId);
     if (!keepInFlight) setFigmaProjectScanInFlight(projectId, false);
   }
 }
@@ -7529,9 +7533,11 @@ function setupEventListeners() {
 
     setFigmaScanButtonLoading(true);
     updateFigmaScanStatus({ phase: 'started', timestamp: Date.now(), source: 'manual' });
+    let ownedScan = false;
 
     try {
       const result = await window.crate.figmaScanNow();
+      ownedScan = !!(result && result.triggered > 0);
       if (result.triggered === 0) {
         if (result.inFlight || result.skipped > 0) {
           updateFigmaScanStatus({
@@ -7546,11 +7552,17 @@ function setupEventListeners() {
         }
       }
     } catch (e) {
+      ownedScan = true;
       updateFigmaScanStatus({
         errors: ['Figma scan could not finish. Try again.'],
         timestamp: Date.now(),
       });
     } finally {
+      if (ownedScan) {
+        for (const projectId of Object.keys(state.figmaProjectScansInFlight || {})) {
+          if (!figmaInlineScanOwners.has(projectId)) setFigmaProjectScanInFlight(projectId, false);
+        }
+      }
       setFigmaScanButtonLoading(false);
       state.figmaScanStartedAt = null;
     }
