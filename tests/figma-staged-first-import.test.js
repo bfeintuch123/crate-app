@@ -377,6 +377,10 @@ test(`UR-06 (${BACKEND}) a local asset excluded while the run stages, with the b
   assert.equal(h.sfi().classify(project.id), 'not-imported');
 });
 
+function waitForInitialLiveAppRefresh(projectId) {
+  return h.waitFor(() => h.sfi().liveAppIdle(projectId), 'the initial live-app refresh settled', 5000);
+}
+
 test(`UR-07 (${BACKEND}) an unrelated exclusion change while the run stages: one rebase, then the same published result as a run with no change`, async () => {
   const assetsFor = key => [0, 1, 2].map(index => h.sfiAsset(key, index));
   const publish = async (name, change) => {
@@ -384,6 +388,7 @@ test(`UR-07 (${BACKEND}) an unrelated exclusion change while the run stages: one
     h.setToken('synthetic-token');
     h.setDownloadBytes(url => `ur07 bytes ${url.split('?')[0]}`);
     h.setScanResult(h.sfiScanResult('FA', assetsFor('FA')));
+    await waitForInitialLiveAppRefresh(project.id);
     const hold = holdBeforeDelta(project.id);
     const before = h.sfi().counters();
     const { lines } = await h.captureFirstImportLogs(async () => {
@@ -548,10 +553,10 @@ test(`SP-02a (${BACKEND}) a 10k release with a standing Skip, earlier rows and a
   const earlier = 1000;
   const skipProject = await h.createSfiProject('SP02 Skip', 'FA');
   h.setToken('synthetic-token');
-  h.setFetchHandler(async (rawUrl) => (String(rawUrl).includes(`FA-${earlier}.png`)
-    ? { ok: false, status: 500, json: async () => ({}) }
-    : { ok: true, status: 200, buffer: async () => Buffer.from('x'), json: async () => ({}) }));
-  h.setScanResult(h.sfiScanResult('FA', spAssets('FA', earlier + 1)));
+  const allAssets = Array.from({ length: SP_ROWS }, (_, index) => cachedSfiAsset('FA', index));
+  const firstAssets = allAssets.slice(0, earlier);
+  seedCachedSfiAssets(skipProject.id, firstAssets);
+  h.setScanResult(h.sfiScanResult('FA', firstAssets, { assetFetchStatus: 'failed', assetFetchFailureReason: 'incomplete' }));
   assert.equal((await h.callIpc('figma:scan-project', skipProject.id)).success, true);
   assert.equal(h.figmaRows(await h.projectById(skipProject.id)).length, earlier);
   h.sfi().mutate(skipProject.id, (current) => {
@@ -571,8 +576,12 @@ test(`SP-02a (${BACKEND}) a 10k release with a standing Skip, earlier rows and a
     }
     return current;
   });
+  // Mixed 10k release: half of the 9,000 new rows cached (path-backed) and
+  // half deferred (fileId-only), exercising both admission and Skip paths.
+  const cachedNewCount = Math.floor((SP_ROWS - earlier) / 2);
+  seedCachedSfiAssets(skipProject.id, allAssets.slice(earlier, earlier + cachedNewCount));
   h.setDownloadBytes(() => 'x');
-  h.setScanResult(h.sfiScanResult('FA', spAssets('FA', SP_ROWS)));
+  h.setScanResult(h.sfiScanResult('FA', allAssets));
   const skipRun = await h.captureFirstImportLogs(() => h.callIpc('figma:scan-project', skipProject.id));
   assert.equal(skipRun.result.success, true);
   const skipParsed = assertRowWork(t, skipRun.lines, 'SP-02 standing Skip');
@@ -593,9 +602,13 @@ test(`SP-02c (${BACKEND}) a 10k release that meets a late conflict`, SP_TIMEOUT,
   // release; the release appends 4,999 rows, throws and rolls them back.
   const conflictProject = await h.createSfiProject('SP02 Conflict', 'FC');
   h.setToken('synthetic-token');
+  // Seed all 10k cached assets so the path-bearing rollback exercises the full
+  // 10k disk-backed staging and rollback workload under Phase 2C deferral.
+  const conflictAssets = Array.from({ length: SP_ROWS }, (_, index) => cachedSfiAsset('FC', index));
+  seedCachedSfiAssets(conflictProject.id, conflictAssets);
   // Self-contained: the harness resets downloads to failing between tests.
   h.setDownloadBytes(() => 'x');
-  h.setScanResult(h.sfiScanResult('FC', spAssets('FC', SP_ROWS)));
+  h.setScanResult(h.sfiScanResult('FC', conflictAssets));
   let releaseGate;
   const gate = new Promise(resolve => { releaseGate = trackGate(resolve); });
   let heldRun = null;
@@ -616,6 +629,7 @@ test(`SP-02c (${BACKEND}) a 10k release that meets a late conflict`, SP_TIMEOUT,
     assert.equal(await Promise.race([reachedPromise.then(() => 'reached'), ended]), 'reached',
       'the late-conflict run reached its delta');
     const collidingPath = heldRun.stage.files[heldRun.baseFileCount + 4999].path;
+    assert.equal(typeof collidingPath === 'string' && collidingPath.length > 0, true, 'row 5,000 has a colliding cache path');
     h.sfi().mutate(conflictProject.id, (current) => {
       current.files.push({ id: 'sp02-conflict', path: collidingPath, name: 'local.png', ext: '.png', addedAt: Date.now(), source: 'manual' });
       return current;
@@ -636,7 +650,7 @@ test(`SP-02c (${BACKEND}) a 10k release that meets a late conflict`, SP_TIMEOUT,
 // without normalizing (M-SP-a).
 const SP03_ROWS = 2000;
 const SP03_BASE_ROWS = 2000;
-test(`SP-03 (${BACKEND}) the release turn's work is bounded by counters: no realpath call or index rebuild in it, and every chunk within its row cap`, async () => {
+test(`SP-03 (${BACKEND}) the release turn's work is bounded by counters: no realpath call or index rebuild in it, and every chunk within its row cap`, async (t) => {
   const project = await h.createSfiProject('SP03 Counters', 'FA');
   // Real files, so nothing prunes the earlier rows before the release.
   const localDir = require('path').join(h.TEST_HOME, `sp03-local-${project.id}`);
@@ -656,6 +670,9 @@ test(`SP-03 (${BACKEND}) the release turn's work is bounded by counters: no real
   h.setToken('synthetic-token');
   h.setDownloadBytes(() => 'x');
   h.setScanResult(h.sfiScanResult('FA', spAssets('FA', SP03_ROWS)));
+  // Wait for the initial 500 ms live-app refresh to finish writing breadcrumbs
+  // before tracking starts, so this test measures a genuinely quiet release.
+  await waitForInitialLiveAppRefresh(project.id);
   const before = h.sfi().counters();
   const { result, lines } = await h.captureFirstImportLogs(() => h.callIpc('figma:scan-project', project.id));
   assert.equal(result.success, true);
@@ -676,6 +693,7 @@ test(`SP-03 (${BACKEND}) the release turn's work is bounded by counters: no real
   assert.equal(deltaLines.length, delta.deltaChunks, 'every counted delta chunk has its line');
   assert.equal(release.length, delta.releaseAttempts, 'every release attempt has its line');
   assert.equal(delta.releases, 1);
+  t.diagnostic(`SP-03 ${BACKEND}: release ${release.map(entry => `${entry.rowsMs}/${entry.ms} ms (${entry.outcome})`).join(', ')}`);
   assert.equal(release.length, 1, 'a quiet release needs one attempt');
   assert.equal(release[0].outcome, 'committed');
   assert.equal(release[0].rows, SP03_ROWS);
@@ -2731,7 +2749,9 @@ async function unlinkAt10k(t, { phase, existing }) {
   const project = await h.createSfiProject(`UN07 ${phase} ${existing}`, 'FA');
   seedExistingRows(project.id, existing, label);
   h.setToken('synthetic-token');
-  h.setScanResult(h.sfiScanResult('FA', spAssets('FA', UN_ROWS)));
+  const assets = Array.from({ length: UN_ROWS }, (_, index) => cachedSfiAsset('FA', index));
+  seedCachedSfiAssets(project.id, assets);
+  h.setScanResult(h.sfiScanResult('FA', assets));
   let handed = null;
   let referenced = [];
   let checkedDiscardTurn = false;
@@ -2764,21 +2784,27 @@ async function unlinkAt10k(t, { phase, existing }) {
     } else {
       let calls = 0;
       let unlinking = null;
-      h.setFetchHandler(async (rawUrl) => {
+      globalThis.__crateSfiOnDownload = (id) => {
+        if (id !== project.id) return;
         calls += 1;
         if (calls === UN_ROWS / 2 && !unlinking) {
+          globalThis.__crateSfiOnDownload = null;
           unlinking = unlinkNow();
           hashes = referenced.map(sha256);
         }
-        return { ok: true, status: 200, buffer: async () => Buffer.from('x'), json: async () => ({}) };
-      });
-      await h.callIpc('figma:scan-project', project.id);
-      if (unlinking) await unlinking;
+      };
+      try {
+        await h.callIpc('figma:scan-project', project.id);
+        if (unlinking) await unlinking;
+      } finally {
+        globalThis.__crateSfiOnDownload = null;
+      }
     }
     await h.waitFor(() => !h.sfi().runs.has(project.id), 'the run ended', 60000);
     await waitForCleanup(project.id, 300000);
   });
   assert.ok(handed && handed.length > 0, `${label}: the discard handed downloaded files over`);
+  assert.ok(handed.length < UN_ROWS, `${label}: the unlink interrupted mid-phase (${handed.length} < ${UN_ROWS})`);
   assert.equal(checkedDiscardTurn, true, `${label}: no file was removed in the discard turn; a job was pending`);
   const delta = counterDelta(before, h.sfi().counters());
   const discard = h.parseFirstImportLines(lines, 'discard');
