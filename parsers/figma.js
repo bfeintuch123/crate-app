@@ -3212,10 +3212,14 @@ class FigmaParser extends BaseParser {
             if (match) inferredFormat = match[1];
           }
           resolvedImageRefs.push(imageRef);
+          const rawLayerName = typeof refNames[imageRef] === 'string' && refNames[imageRef].trim()
+            ? refNames[imageRef].trim()
+            : imageRef;
           assets.push({
             url,
             nodeId: imageRef,
-            name: this.buildFigmaAssetName(refNames[imageRef] || imageRef, `${fileKey}\0${imageRef}`),
+            name: this.buildFigmaAssetName(rawLayerName, `${fileKey}\0${imageRef}`),
+            figmaLayerName: rawLayerName,
             imageRef,
             figmaFileKey: fileKey,
             figmaAssetKey: imageRef,
@@ -3364,10 +3368,14 @@ class FigmaParser extends BaseParser {
             }
             if (url) {
               resolvedBatchNodeIds.add(nodeId);
+              const rawLayerName = typeof nodeNames[nodeId] === 'string' && nodeNames[nodeId].trim()
+                ? nodeNames[nodeId].trim()
+                : nodeId;
               assets.push({
                 url,
                 nodeId,
-                name: this.buildFigmaAssetName(nodeNames[nodeId] || nodeId, `${fileKey}\0${nodeId}`),
+                name: this.buildFigmaAssetName(rawLayerName, `${fileKey}\0${nodeId}`),
+                figmaLayerName: rawLayerName,
                 format: 'png',
                 fileKey,
                 figmaFileKey: fileKey,

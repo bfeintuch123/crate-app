@@ -17246,21 +17246,184 @@ function sanitizeFigmaAssetFormat(format) {
   if (!/^\.?[a-z0-9]+$/.test(trimmed)) return 'png';
 
   const extension = trimmed.replace(/^\./, '');
+  if (extension === 'jpeg') return 'jpg';
   return SAFE_FIGMA_ASSET_FORMATS.has(extension) ? extension : 'png';
+}
+
+const FIGMA_IMAGE_SNIFF_MAX_BYTES = 512;
+const FIGMA_CONTENT_TYPE_TO_FORMAT = Object.freeze({
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/jpg': 'jpg',
+  'image/gif': 'gif',
+  'image/webp': 'webp',
+  'image/svg+xml': 'svg',
+  'image/bmp': 'bmp',
+  'image/x-ms-bmp': 'bmp',
+  'image/tiff': 'tiff',
+  'image/avif': 'avif',
+  'image/heic': 'heic',
+  'image/heif': 'heic',
+  'application/pdf': 'pdf',
+});
+
+function detectFigmaImageFormatFromBuffer(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 2) return null;
+  if (
+    buffer.length >= 8 &&
+    buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47 &&
+    buffer[4] === 0x0d && buffer[5] === 0x0a && buffer[6] === 0x1a && buffer[7] === 0x0a
+  ) return 'png';
+  if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return 'jpg';
+  if (buffer.length >= 6) {
+    const header6 = buffer.subarray(0, 6).toString('ascii');
+    if (header6 === 'GIF87a' || header6 === 'GIF89a') return 'gif';
+  }
+  if (
+    buffer.length >= 12 &&
+    buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buffer.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) return 'webp';
+  if (buffer[0] === 0x42 && buffer[1] === 0x4d) return 'bmp';
+  if (
+    buffer.length >= 4 &&
+    ((buffer[0] === 0x49 && buffer[1] === 0x49 && buffer[2] === 0x2a && buffer[3] === 0x00) ||
+      (buffer[0] === 0x4d && buffer[1] === 0x4d && buffer[2] === 0x00 && buffer[3] === 0x2a))
+  ) return 'tiff';
+  if (buffer.length >= 5 && buffer.subarray(0, 5).toString('ascii') === '%PDF-') return 'pdf';
+  if (buffer.length >= 12 && buffer.subarray(4, 8).toString('ascii') === 'ftyp') {
+    const boxSize = Math.min(buffer.length, 64, Math.max(12, buffer.readUInt32BE(0) || 12));
+    const brands = [];
+    for (let offset = 8; offset + 4 <= boxSize; offset += 4) {
+      if (offset === 12) continue; // minor_version
+      brands.push(buffer.subarray(offset, offset + 4).toString('ascii').toLowerCase());
+    }
+    if (brands.some(brand => brand === 'avif' || brand === 'avis')) return 'avif';
+    if (brands.some(brand => ['heic', 'heix', 'hevc', 'hevx', 'mif1', 'msf1'].includes(brand))) return 'heic';
+  }
+  const headText = buffer
+    .subarray(0, Math.min(buffer.length, FIGMA_IMAGE_SNIFF_MAX_BYTES))
+    .toString('utf8')
+    .replace(/^\uFEFF/, '')
+    .trimStart();
+  if (/^(?:<\?xml[\s\S]*?\?>\s*)?(?:<!--[\s\S]*?-->\s*)*<svg[\s>]/i.test(headText)) return 'svg';
+  return null;
+}
+
+function detectFigmaImageFormatFromContentType(contentType) {
+  if (typeof contentType !== 'string' || !contentType.trim()) return null;
+  const mime = contentType.split(';')[0].trim().toLowerCase();
+  return Object.prototype.hasOwnProperty.call(FIGMA_CONTENT_TYPE_TO_FORMAT, mime)
+    ? FIGMA_CONTENT_TYPE_TO_FORMAT[mime]
+    : null;
+}
+
+function resolveFigmaAssetFormatFromBytes(buffer, contentType, fallbackFormat) {
+  const detected = detectFigmaImageFormatFromBuffer(buffer) ||
+    detectFigmaImageFormatFromContentType(contentType);
+  return sanitizeFigmaAssetFormat(detected || fallbackFormat);
+}
+
+function sniffLocalFigmaCacheFormatSync(filePath, projectDir) {
+  if (typeof filePath !== 'string' || !filePath || typeof projectDir !== 'string' || !projectDir) return null;
+  if (path.dirname(filePath) !== projectDir) return null;
+  let handle = null;
+  try {
+    handle = openVerifiedCacheFileSync(filePath, projectDir, 'figma-cache-file');
+    if (!handle || !handle.stat || !(handle.stat.size > 0)) return null;
+    const toRead = Math.min(handle.stat.size, FIGMA_IMAGE_SNIFF_MAX_BYTES);
+    const buf = Buffer.allocUnsafe(toRead);
+    const bytesRead = fs.readSync(handle.fd, buf, 0, toRead, 0);
+    if (bytesRead <= 0) return null;
+    return detectFigmaImageFormatFromBuffer(buf.subarray(0, bytesRead));
+  } catch (_) {
+    return null;
+  } finally {
+    if (handle && typeof handle.fd === 'number') {
+      try { fs.closeSync(handle.fd); } catch (_) {}
+    }
+  }
+}
+
+function stripTrailingSafeFigmaExt(name) {
+  if (typeof name !== 'string') return '';
+  const trimmed = name.trim();
+  const match = /^(.*)\.([a-z0-9]{2,5})$/i.exec(trimmed);
+  if (!match) return trimmed;
+  const stem = match[1].trim();
+  const ext = match[2].toLowerCase();
+  if (stem && SAFE_FIGMA_ASSET_FORMATS.has(ext)) return stem;
+  return trimmed;
+}
+
+function sanitizeFigmaDisplayLayerName(rawName, fallbackBase = 'figma-asset') {
+  const cleaned = String(rawName || '')
+    .replace(/\0/g, '')
+    .replace(/[/\\]+/g, ' ')
+    .replace(/[\x00-\x1f\x7f]+/g, '')
+    .replace(/[<>:"|?*]+/g, '-')
+    .replace(/\s+/g, ' ')
+    .replace(/^[.\s]+|[.\s]+$/g, '');
+  if (cleaned) return cleaned;
+  const fallback = String(fallbackBase || 'figma-asset')
+    .replace(/\0/g, '')
+    .replace(/[^a-zA-Z0-9_\-. ]/g, '_')
+    .replace(/\s+/g, ' ')
+    .replace(/^[.\s]+|[.\s]+$/g, '');
+  return fallback || 'figma-asset';
+}
+
+function stripLegacyFigmaNamePrefixes(rawName, figmaFileName) {
+  let value = String(rawName || '').trim();
+  if (!value) return '';
+  value = value.replace(/^[a-f0-9]{16}__/i, '');
+  if (typeof figmaFileName === 'string' && figmaFileName.trim()) {
+    const safePrefix = `${figmaFileName.trim().replace(/[^a-zA-Z0-9_\-.]/g, '_')}_`;
+    const rawPrefix = `${figmaFileName.trim()}_`;
+    if (value.startsWith(safePrefix) && value.length > safePrefix.length) {
+      value = value.slice(safePrefix.length);
+    } else if (value.startsWith(rawPrefix) && value.length > rawPrefix.length) {
+      value = value.slice(rawPrefix.length);
+    }
+  }
+  value = value.replace(/^[a-f0-9]{16}__/i, '');
+  return value.trim();
+}
+
+function extractCleanFigmaLayerName(assetOrRow, fallbackIdentity = null) {
+  if (assetOrRow && typeof assetOrRow.figmaLayerName === 'string' && assetOrRow.figmaLayerName.trim()) {
+    return sanitizeFigmaDisplayLayerName(
+      stripTrailingSafeFigmaExt(assetOrRow.figmaLayerName),
+      fallbackIdentity || 'figma-asset'
+    );
+  }
+  const rawCandidate = (assetOrRow && typeof assetOrRow.name === 'string' && assetOrRow.name.trim())
+    ? assetOrRow.name.trim()
+    : (assetOrRow && typeof assetOrRow.path === 'string' ? path.basename(assetOrRow.path) : '');
+  const stripped = stripLegacyFigmaNamePrefixes(rawCandidate, assetOrRow && assetOrRow.figmaFileName);
+  return sanitizeFigmaDisplayLayerName(
+    stripTrailingSafeFigmaExt(stripped),
+    fallbackIdentity || (assetOrRow && assetOrRow.figmaAssetIdentity) || 'figma-asset'
+  );
+}
+
+function buildCleanFigmaAssetDisplayName(layerName, format, fallbackBase = 'figma-asset') {
+  const ext = sanitizeFigmaAssetFormat(format);
+  const stem = stripTrailingSafeFigmaExt(sanitizeFigmaDisplayLayerName(layerName, fallbackBase));
+  return sanitizePackageFileName(`${stem || 'figma-asset'}.${ext}`, `figma-asset.${ext}`);
 }
 
 function createFigmaAssetCacheFileName(fileName, identityKey) {
   const safeName = String(fileName || 'figma-asset').replace(/[^a-zA-Z0-9_\-.]/g, '_');
-  if (safeName.length <= 100 || typeof identityKey !== 'string' || !identityKey.trim()) {
-    return safeName.substring(0, 100);
+  if (typeof identityKey === 'string' && identityKey.trim()) {
+    const identityDigest = crypto.createHash('sha256').update(identityKey.trim()).digest('hex').slice(0, 16);
+    if (safeName.startsWith(`${identityDigest}__`)) {
+      return safeName.substring(0, 100);
+    }
+    const displayBudget = Math.max(1, 100 - identityDigest.length - 2);
+    return `${identityDigest}__${safeName.substring(0, displayBudget)}`;
   }
-
-  // Keep the identity-bearing digest before any user-controlled Figma file
-  // name. Long display names must not truncate the only collision-resistant
-  // portion of the cache path.
-  const identityDigest = crypto.createHash('sha256').update(identityKey.trim()).digest('hex').slice(0, 16);
-  const displayBudget = Math.max(1, 100 - identityDigest.length - 2);
-  return `${identityDigest}__${safeName.substring(0, displayBudget)}`;
+  return safeName.substring(0, 100);
 }
 
 /**
@@ -17283,7 +17446,7 @@ async function downloadFigmaAssetResult(
   operationGuard = null,
   identityKey = null,
   signal = null,
-  { reuseCached = false, isCurrent: isCurrentOverride = null } = {}
+  { reuseCached = false, existingCacheNames = null, isCurrent: isCurrentOverride = null } = {}
 ) {
   const isCurrent = typeof isCurrentOverride === 'function'
     ? isCurrentOverride
@@ -17294,8 +17457,8 @@ async function downloadFigmaAssetResult(
     FIGMA_NETWORK_LIMITS.assetOperationTimeoutMs
   );
   try {
-    // v2.4.2: Use actual format from Figma API if available, fall back to png
-    const ext = sanitizeFigmaAssetFormat(format);
+    // v2.4.2 / Phase 2B: fall back to format from Figma API or png until real bytes are read
+    const fallbackExt = sanitizeFigmaAssetFormat(format);
     const safeName = createFigmaAssetCacheFileName(fileName, identityKey);
     // Correction 2: a stopped download makes no claim and touches nothing,
     // so its file stays cleanable.  Correction 1 (F3, option a): a current
@@ -17303,22 +17466,55 @@ async function downloadFigmaAssetResult(
     // so a pending unlink cleanup never removes this download's file.
     if (!isCurrent()) return { failure: 'failed' };
     if (typeof claimFigmaUnlinkCleanupPath === 'function') {
-      claimFigmaUnlinkCleanupPath(projectId, path.join(figmaProjectCacheDirPath(projectId), `${safeName}.${ext}`));
+      claimFigmaUnlinkCleanupPath(projectId, path.join(figmaProjectCacheDirPath(projectId), `${safeName}.${fallbackExt}`));
     }
-    const cachedPath = () => {
+    const cachedPathForExt = (targetExt) => {
       const projectDir = ensureFigmaProjectAssetsDir(projectId);
-      return { projectDir, localPath: path.join(projectDir, `${safeName}.${ext}`) };
+      return { projectDir, localPath: path.join(projectDir, `${safeName}.${targetExt}`) };
     };
 
-    if (reuseCached && fs.existsSync(figmaProjectCacheDirPath(projectId))) {
-      const { projectDir, localPath } = cachedPath();
-      const cachedStat = getVerifiedCacheFileStatSync(localPath, projectDir, 'figma-cache-file');
-      if (cachedStat && cachedStat.size > 0) {
-        if (!isCurrent()) return { failure: 'failed' };
-        if (!hardenOwnerOnlyCacheFileSync(localPath, projectDir, 'figma-cache-file', FIGMA_ASSET_FILE_MODE)) {
-          throw cacheSafetyError('figma-cache-file', 'permissions');
+    if (reuseCached) {
+      const legacyName = String(fileName || 'figma-asset').replace(/[^a-zA-Z0-9_\-.]/g, '_');
+      const reuseNames = legacyName.length <= 100 && legacyName !== safeName
+        ? [safeName, legacyName]
+        : [safeName];
+      const candidateExts = [fallbackExt];
+      for (const candidate of SAFE_FIGMA_ASSET_FORMATS) {
+        if (candidate !== fallbackExt) candidateExts.push(candidate);
+      }
+      const cacheNamesCaseInsensitive = process.platform === 'darwin' || process.platform === 'win32';
+      const candidates = [];
+      for (const reuseName of reuseNames) {
+        for (const candidateExt of candidateExts) {
+          const candidateFileName = `${reuseName}.${candidateExt}`;
+          if (existingCacheNames instanceof Set) {
+            const lookupKey = cacheNamesCaseInsensitive ? candidateFileName.toLowerCase() : candidateFileName;
+            if (!existingCacheNames.has(lookupKey)) continue;
+          }
+          candidates.push({ candidateFileName, candidateExt });
         }
-        return { localPath, reused: true };
+      }
+      if (candidates.length > 0 && fs.existsSync(figmaProjectCacheDirPath(projectId))) {
+        const projectDir = ensureFigmaProjectAssetsDir(projectId);
+        for (const { candidateFileName, candidateExt } of candidates) {
+          const candidatePath = path.join(projectDir, candidateFileName);
+          const cachedStat = getVerifiedCacheFileStatSync(candidatePath, projectDir, 'figma-cache-file');
+          if (cachedStat && cachedStat.size > 0) {
+            if (!isCurrent()) return { failure: 'failed' };
+            if (typeof claimFigmaUnlinkCleanupPath === 'function') {
+              claimFigmaUnlinkCleanupPath(projectId, candidatePath);
+            }
+            if (!hardenOwnerOnlyCacheFileSync(candidatePath, projectDir, 'figma-cache-file', FIGMA_ASSET_FILE_MODE)) {
+              throw cacheSafetyError('figma-cache-file', 'permissions');
+            }
+            const sniffedFormat = sniffLocalFigmaCacheFormatSync(candidatePath, projectDir);
+            return {
+              localPath: candidatePath,
+              reused: true,
+              detectedFormat: sanitizeFigmaAssetFormat(sniffedFormat || candidateExt),
+            };
+          }
+        }
       }
     }
 
@@ -17340,7 +17536,14 @@ async function downloadFigmaAssetResult(
 
     if (buffer.length === 0) return { failure: 'failed' };
     if (!isCurrent()) return { failure: 'failed' };
-    const { projectDir, localPath } = cachedPath();
+    const contentType = response && response.headers && typeof response.headers.get === 'function'
+      ? response.headers.get('content-type')
+      : null;
+    const detectedFormat = resolveFigmaAssetFormatFromBytes(buffer, contentType, fallbackExt);
+    const { projectDir, localPath } = cachedPathForExt(detectedFormat);
+    if (detectedFormat !== fallbackExt && typeof claimFigmaUnlinkCleanupPath === 'function') {
+      claimFigmaUnlinkCleanupPath(projectId, localPath);
+    }
 
     // Fast async pre-check before staging a temp file: avoid writing a temp
     // file when identical bytes are already cached or a different file is
@@ -17374,7 +17577,7 @@ async function downloadFigmaAssetResult(
             )) {
               throw cacheSafetyError('figma-cache-file', 'permissions');
             }
-            return { localPath };
+            return { localPath, detectedFormat };
           }
         } else if (preRead && preRead.stat) {
           preCheckedMismatch = {
@@ -17432,7 +17635,7 @@ async function downloadFigmaAssetResult(
           )) {
             throw cacheSafetyError('figma-cache-file', 'permissions');
           }
-          return { localPath };
+          return { localPath, detectedFormat };
         }
         if (isFigmaCachePathReferenced(projectId, localPath)) return { failure: 'referenced' };
       }
@@ -17441,7 +17644,7 @@ async function downloadFigmaAssetResult(
       // Always through a temporary file and a rename (PR-4): an interrupted
       // write never leaves a partial file at the final path.
       commitStagedOwnerOnlyCacheFileSync(staged, localPath, projectDir, FIGMA_ASSET_FILE_MODE);
-      return { localPath };
+      return { localPath, detectedFormat };
     } finally {
       if (staged && !staged.committed) {
         cleanupOwnedCacheFilePathSync(staged.tempPath, staged.writtenIdentity);
@@ -17787,6 +17990,22 @@ function getFigmaAssetLabels(assets, scopeMode) {
   return labels;
 }
 
+function getFigmaAssetMetadataUpdates(assets) {
+  if (!Array.isArray(assets)) return [];
+  const updates = [];
+  for (const asset of assets) {
+    if (!asset || typeof asset !== 'object') continue;
+    const { figmaAssetIdentity, figmaAssetDedupKey } = getFigmaScanAssetIdentity(asset);
+    if (!figmaAssetDedupKey) continue;
+    updates.push({
+      dedupKey: figmaAssetDedupKey,
+      figmaLayerName: extractCleanFigmaLayerName(asset, figmaAssetIdentity),
+      fallbackFormat: sanitizeFigmaAssetFormat(asset.format),
+    });
+  }
+  return updates;
+}
+
 // PR-4 fix round 1 (Neon M3): a URL refresh Figma answers 429 takes the
 // rate-limit path (the backoff, and its notice); 401 takes the auth path
 // (polling stops, the connection is marked, the renderer is told).  Any
@@ -17939,6 +18158,71 @@ function relabelFigmaAutoRows(projectId, labels, isCurrent = () => true) {
   return changed;
 }
 
+// Phase 2B: upgrade legacy figma-auto rows in place (clean layer name + locally
+// sniffed real extension, keeping file.path and existing Include/Exclude choices
+// untouched) and update clean display names when a Figma layer is renamed.
+// Performs zero disk reads once figmaDetectedFormat is already recorded.
+function refreshExistingFigmaAssetMetadata(projectId, metadataUpdates, isCurrent = () => true) {
+  if (!isCurrent()) return false;
+  const byKey = new Map((Array.isArray(metadataUpdates) ? metadataUpdates : []).map(item => [item.dedupKey, item]));
+  const projectDir = figmaProjectCacheDirPath(projectId);
+  const result = mutateProject(projectId, (project) => {
+    if (!isCurrent()) return null;
+    let changed = false;
+    for (const collection of [project.files, project.pendingFiles]) {
+      if (!Array.isArray(collection)) continue;
+      for (const file of collection) {
+        if (!file || file.source !== 'figma-auto') continue;
+        const dedupKey = getFigmaAssetDedupKey(file);
+        const update = dedupKey ? byKey.get(dedupKey) : null;
+        const hasKnownFormat = typeof file.figmaDetectedFormat === 'string' &&
+          SAFE_FIGMA_ASSET_FORMATS.has(file.figmaDetectedFormat);
+        // Fast path: already normalized and no incoming metadata for this row.
+        if (hasKnownFormat && !update) continue;
+
+        const targetLayerName = update && update.figmaLayerName
+          ? update.figmaLayerName
+          : extractCleanFigmaLayerName(file, file.figmaAssetIdentity);
+        if (
+          hasKnownFormat &&
+          file.figmaLayerName === targetLayerName &&
+          file.ext === `.${file.figmaDetectedFormat}` &&
+          file.name === buildCleanFigmaAssetDisplayName(targetLayerName, file.figmaDetectedFormat, file.figmaAssetIdentity || 'figma-asset')
+        ) {
+          continue;
+        }
+
+        let detectedFormat = hasKnownFormat ? sanitizeFigmaAssetFormat(file.figmaDetectedFormat) : null;
+        if (!detectedFormat) {
+          const sniffed = sniffLocalFigmaCacheFormatSync(file.path, projectDir);
+          const fallbackExt = (typeof file.ext === 'string' && file.ext.trim())
+            ? file.ext
+            : (update && update.fallbackFormat) || path.extname(file.path || file.name || '') || 'png';
+          detectedFormat = sanitizeFigmaAssetFormat(sniffed || fallbackExt);
+        }
+        const nextExt = `.${detectedFormat}`;
+        const nextName = buildCleanFigmaAssetDisplayName(targetLayerName, detectedFormat, file.figmaAssetIdentity || 'figma-asset');
+        if (
+          file.figmaLayerName !== targetLayerName ||
+          file.figmaDetectedFormat !== detectedFormat ||
+          file.ext !== nextExt ||
+          file.name !== nextName
+        ) {
+          file.figmaLayerName = targetLayerName;
+          file.figmaDetectedFormat = detectedFormat;
+          file.ext = nextExt;
+          file.name = nextName;
+          changed = true;
+        }
+      }
+    }
+    return { changed };
+  }, { persistIfChanged: true, trustResultChanged: true });
+  const changed = !!(result && result.changed);
+  if (changed) clearFileVisualProjectCache(projectId);
+  return changed;
+}
+
 // The page a Current Page tracked file was last locked to, from its stored
 // scan state (any version): the page a page-scoped read starts with.
 function withFigmaKnownPages(projectId, scanTrackedFiles) {
@@ -18060,6 +18344,22 @@ async function downloadFigmaAssetsForIngest(
   const total = queue.length;
   // The caller's write (the job's head) and the first batch run in separate turns.
   if (total > 0) await new Promise(resolve => setImmediate(resolve));
+  let existingCacheNames = null;
+  if (total > 0 && isCurrent() && queue.some(item => typeof item.asset.imageRef === 'string' && item.asset.imageRef.trim() !== '')) {
+    const cacheNamesCaseInsensitive = process.platform === 'darwin' || process.platform === 'win32';
+    const initialCacheDir = figmaProjectCacheDirPath(projectId);
+    try {
+      if (fs.existsSync(initialCacheDir)) {
+        const verifiedDir = ensureFigmaProjectAssetsDir(projectId);
+        const entries = fs.readdirSync(verifiedDir);
+        existingCacheNames = new Set(cacheNamesCaseInsensitive ? entries.map(entry => entry.toLowerCase()) : entries);
+      } else {
+        existingCacheNames = new Set();
+      }
+    } catch (_) {
+      existingCacheNames = null;
+    }
+  }
   let done = 0;
   let index = 0;
   let carry = [];
@@ -18090,6 +18390,7 @@ async function downloadFigmaAssetsForIngest(
     // same for every read of its node).
     {
       reuseCached: typeof item.asset.imageRef === 'string' && item.asset.imageRef.trim() !== '',
+      existingCacheNames,
       isCurrent: typeof isItemStale === 'function'
         ? () => isCurrentForItem() && !isItemStale(item)
         : isCurrentForItem,
@@ -18115,7 +18416,11 @@ async function downloadFigmaAssetsForIngest(
       if (result.localPath) {
         if (result.reused) counts.reused += 1;
         else counts.downloaded += 1;
-        ready.push({ ...item, localPath: result.localPath });
+        ready.push({
+          ...item,
+          localPath: result.localPath,
+          assetFormat: sanitizeFigmaAssetFormat(result.detectedFormat || item.assetFormat),
+        });
       } else if (result.failure === 'expired' && !item.refreshed) {
         expired.push(item);
       } else if (result.failure === 'budget' && !item.carried) {
@@ -18160,7 +18465,11 @@ async function downloadFigmaAssetsForIngest(
         const result = retried[position] || { failure: 'failed' };
         if (result.localPath) {
           counts.downloaded += 1;
-          ready.push({ ...item, localPath: result.localPath });
+          ready.push({
+            ...item,
+            localPath: result.localPath,
+            assetFormat: sanitizeFigmaAssetFormat(result.detectedFormat || item.assetFormat),
+          });
         } else {
           fail();
         }
@@ -18226,14 +18535,18 @@ function insertDownloadedFigmaAssetChunk(projectId, items, contextLabel = 'scan'
         complete = false;
         continue;
       }
+      const cleanLayerName = extractCleanFigmaLayerName(asset, figmaAssetIdentity);
+      const displayName = buildCleanFigmaAssetDisplayName(cleanLayerName, assetFormat, figmaAssetIdentity || 'figma-asset');
       const fileRecord = {
         path: localPath,
-        name: path.basename(localPath),
+        name: displayName,
         ext: `.${assetFormat}`,
         addedAt: Date.now(),
         source: 'figma-auto',
         figmaFileKey,
         figmaFileName: asset.figmaFileName,
+        figmaLayerName: cleanLayerName,
+        figmaDetectedFormat: assetFormat,
         figmaPageId: asset.figmaPageId || null,
         figmaPageName: asset.figmaPageName || null,
         figmaScopeMode: asset.figmaScopeMode || null,
@@ -19072,6 +19385,7 @@ async function readFigmaScanOutcome({
       // unfinished import even once the baseline exists (no extra read).
       hadUnfinishedFigmaImport: getFigmaUnfinishedImportFileKeys(latestProject).length > 0,
       assetLabels: isRateLimited ? [] : getFigmaAssetLabels(scanResult.assets, getProjectFigmaScopeMode(latestProject)),
+      assetMetadataUpdates: isRateLimited ? [] : getFigmaAssetMetadataUpdates(scanResult.assets),
       authFailed,
       scanStartedAt,
       teamIds,
@@ -19370,9 +19684,11 @@ function commitFigmaImportJob(projectId, outcome, isCurrent) {
   }
   const addedCount = outcome.addedCount || 0;
   // PR-3.11: rows already in the project that this scan found again move
-  // onto its page, in one write.
+  // onto its page, in one write.  Phase 2B: also normalize clean layer names
+  // and locally sniffed extensions on existing/legacy rows with zero network.
   const relabeled = relabelFigmaAutoRows(projectId, outcome.assetLabels, isCurrent);
-  if (relabeled || addedCount > 0) sendProjectFileStateToRenderer(projectId, outcome.activationToken);
+  const metadataUpdated = !isRateLimited && refreshExistingFigmaAssetMetadata(projectId, outcome.assetMetadataUpdates, isCurrent);
+  if (relabeled || metadataUpdated || addedCount > 0) sendProjectFileStateToRenderer(projectId, outcome.activationToken);
   if (addedCount > 0) console.log(`[crate][figma] Added ${addedCount} Figma assets to project ${projectId}`);
   if (outcome.scopeStateResult) {
     sendToRenderer('project:updated', { projectId });
@@ -20743,14 +21059,18 @@ function admitFigmaAssetChunkInto(run, items, start, { budgetMs = FIGMA_COMMIT_C
       consumed += 1;
       const { asset, figmaFileKey, figmaAssetIdentity, figmaAssetDedupKey, assetFormat, localPath } = item;
       const normalizedLocalPath = normalizeTrackedFilePath(localPath);
+      const cleanLayerName = extractCleanFigmaLayerName(asset, figmaAssetIdentity);
+      const displayName = buildCleanFigmaAssetDisplayName(cleanLayerName, assetFormat, figmaAssetIdentity || 'figma-asset');
       const fileRecord = {
         path: localPath,
-        name: path.basename(localPath),
+        name: displayName,
         ext: `.${assetFormat}`,
         addedAt: Date.now(),
         source: 'figma-auto',
         figmaFileKey,
         figmaFileName: asset.figmaFileName,
+        figmaLayerName: cleanLayerName,
+        figmaDetectedFormat: assetFormat,
         figmaPageId: asset.figmaPageId || null,
         figmaPageName: asset.figmaPageName || null,
         figmaScopeMode: asset.figmaScopeMode || null,
@@ -32981,6 +33301,11 @@ end if`;
             getFigmaAssetLabels(scopedAssets, getProjectFigmaScopeMode(latestProject)),
             () => operationCurrent() && isFigmaScopeCurrent()
           );
+          refreshExistingFigmaAssetMetadata(
+            projectId,
+            getFigmaAssetMetadataUpdates(scopedAssets),
+            () => operationCurrent() && isFigmaScopeCurrent()
+          );
           if (!isFigmaScopeCurrent()) {
             figmaPackageError = FIGMA_PACKAGE_TRANSFER_ERROR;
             figmaPackageTransferBlocks.set(projectId, figmaPackageError);
@@ -33001,14 +33326,21 @@ end if`;
               getFigmaCompletelyReadFileKeys(figmaScanResult.scopeEntries)
             );
           }
-        } else if (!isRateLimited && canEstablishFigmaBaseline) {
-          completeFigmaAssetBaselineScan(
+        } else if (!isRateLimited) {
+          refreshExistingFigmaAssetMetadata(
             projectId,
-            figmaBaselineScanStartedAt,
-            () => operationCurrent() && isFigmaScopeCurrent(),
-            baselineScan.pendingAt,
-            getFigmaCompletelyReadFileKeys(figmaScanResult.scopeEntries)
+            [],
+            () => operationCurrent() && isFigmaScopeCurrent()
           );
+          if (canEstablishFigmaBaseline) {
+            completeFigmaAssetBaselineScan(
+              projectId,
+              figmaBaselineScanStartedAt,
+              () => operationCurrent() && isFigmaScopeCurrent(),
+              baselineScan.pendingAt,
+              getFigmaCompletelyReadFileKeys(figmaScanResult.scopeEntries)
+            );
+          }
         }
         if (!operationCurrent()) return null;
         // Route B r2 (C6, P-1 to P-6): the read record of this ordinary
