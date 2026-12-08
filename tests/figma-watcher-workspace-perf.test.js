@@ -420,3 +420,84 @@ test('Fix 6: two-stage async Figma cache write installs 0o600 files atomically a
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Phase 2C: 500 deferred Figma rows compute visual revision, fingerprint, and exclusion with zero disk lstat calls', () => {
+  let lstatCalls = 0;
+  const wrappedFs = {
+    ...fs,
+    lstatSync() {
+      lstatCalls += 1;
+      throw new Error('deferred Figma row must not touch disk via lstatSync');
+    },
+    statSync() {
+      lstatCalls += 1;
+      throw new Error('deferred Figma row must not touch disk via statSync');
+    },
+  };
+  const files = [];
+  for (let i = 0; i < 500; i += 1) {
+    files.push({
+      fileId: `figma-asset:FIG500:img-${i}`,
+      path: null,
+      name: `Hero ${i}.v2`,
+      ext: '',
+      addedAt: 1,
+      source: 'figma-auto',
+      figmaFileKey: 'FIG500',
+      figmaLayerName: `Hero ${i}.v2`,
+      figmaBytesDeferred: true,
+      figmaAssetIdentity: `img-${i}`,
+      figmaAssetDedupKey: `FIG500:img-${i}`,
+      assetOrigin: 'existing',
+      projectRole: 'asset',
+    });
+  }
+  const project = {
+    id: 'p-deferred-500',
+    files,
+    excludedAssetKeys: files.slice(0, 250).map(file => file.fileId),
+    assetBaseline: { schemaVersion: 1, status: 'included', decision: 'include', establishedAt: 1 },
+  };
+  const context = {
+    fs: wrappedFs,
+    path,
+    crypto,
+    Set, Map, Array, String, JSON, Error,
+    FIGMA_LOGICAL_FILE_ID_PREFIX: 'figma-asset:',
+    EMBEDDED_MEDIA_EXTENSIONS: new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg']),
+    fileVisualIdentitySecret: crypto.randomBytes(32),
+    isScanOnSaveEmbeddedPsdFile: () => false,
+    inferProjectFileRole: file => file?.projectRole || 'asset',
+    getAssetReviewExclusionKey: file => (file?.fileId || file?.path || null),
+    isPackageContentFingerprint: () => false,
+    normalizeTrackedFilePath: p => (typeof p === 'string' && p ? p.toLowerCase() : ''),
+    getTrackedFileDedupKey: file => (file?.fileId || file?.path || ''),
+    getPackageReviewSourceFingerprint: () => null,
+    readStablePsdForPackageReview: () => ({ linkedFiles: [] }),
+    findEmbeddedPsdLinkedFileMatch: () => null,
+    getEmbeddedPsdResourceFingerprint: () => ({ contentFingerprint: null }),
+    assetContentFingerprintCache: new Map(),
+  };
+  vm.createContext(context);
+  vm.runInContext([
+    extractTopLevelFunction('isLogicalFigmaAssetFile'),
+    extractTopLevelFunction('isDeferredFigmaAssetFile'),
+    extractTopLevelFunction('getAssetReviewContentFingerprint'),
+    extractTopLevelFunction('createAssetReviewExclusionContext'),
+    extractTopLevelFunction('getIndividualAssetContentExclusions'),
+    extractTopLevelFunction('isAssetReviewFileExcluded'),
+  ].join('\n'), context);
+
+  const startedAt = Date.now();
+  const exclusionCtx = context.createAssetReviewExclusionContext(project);
+  let excludedCount = 0;
+  for (const file of files) {
+    assert.equal(context.isDeferredFigmaAssetFile(file), true);
+    assert.equal(context.getAssetReviewContentFingerprint(file), null);
+    if (context.isAssetReviewFileExcluded(project, file, exclusionCtx)) excludedCount += 1;
+  }
+  const elapsedMs = Date.now() - startedAt;
+  assert.equal(excludedCount, 250);
+  assert.equal(lstatCalls, 0, '500 deferred Figma rows perform zero disk stat/lstat calls');
+  assert.ok(elapsedMs < 250, `500 deferred rows exclusion/fingerprint pass stayed fast (${elapsedMs} ms)`);
+});

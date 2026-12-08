@@ -1596,8 +1596,14 @@ async function runFigmaFirstSnapshotBaselineRegression() {
   const assetA = makeSyntheticFigmaAsset(syntheticProject.fileKey, 'baseline-a');
   const assetB = makeSyntheticFigmaAsset(syntheticProject.fileKey, 'baseline-b-retry');
   const assetC = makeSyntheticFigmaAsset(syntheticProject.fileKey, 'later-c');
+  const firstIncompleteScan = makeSyntheticFigmaScan(syntheticProject.fileKey, [assetA]);
+  firstIncompleteScan.scopeEntries[0] = {
+    ...firstIncompleteScan.scopeEntries[0],
+    assetFetchStatus: 'failed',
+    assetFetchFailureReason: 'incomplete',
+  };
   const scans = [
-    makeSyntheticFigmaScan(syntheticProject.fileKey, [assetA, assetB]),
+    firstIncompleteScan,
     makeSyntheticFigmaScan(syntheticProject.fileKey, [assetA, assetB]),
     makeSyntheticFigmaScan(syntheticProject.fileKey, [assetA, assetB, assetC], 'entire-file'),
   ];
@@ -21305,6 +21311,9 @@ test('paused linked Figma project preserves pre-package locked-page asset ingest
   };
   const { FigmaParser } = require('../parsers/figma');
   class PausedPrePackageFigmaParser extends FigmaParser {
+    async getStoredToken() {
+      return 'synthetic-paused-token';
+    }
     async autoTrackScan() {
       return {
         files: [{ key: fileKey }],
@@ -21314,6 +21323,7 @@ test('paused linked Figma project preserves pre-package locked-page asset ingest
         scopeEntries: [{
           fileKey,
           primaryKey: fileKey,
+          scopeMode: 'current-page',
           fileFetchStatus: 'success',
           assetFetchStatus: 'success',
           lockStatus: 'locked',
@@ -21324,12 +21334,16 @@ test('paused linked Figma project preserves pre-package locked-page asset ingest
     }
   }
   setStub('./parsers/figma', () => ({ FigmaParser: PausedPrePackageFigmaParser }));
-  testFetchHandler = async () => ({
-    ok: true,
-    status: 200,
-    buffer: async () => Buffer.from('paused Figma asset bytes'),
-    json: async () => ({}),
-  });
+  let downloadCalls = 0;
+  testFetchHandler = async () => {
+    downloadCalls += 1;
+    return {
+      ok: true,
+      status: 200,
+      buffer: async () => Buffer.from('paused Figma asset bytes'),
+      json: async () => ({}),
+    };
+  };
 
   try {
     const scan = await callIpc('projects:pre-package-scan', project.id);
@@ -21338,7 +21352,15 @@ test('paused linked Figma project preserves pre-package locked-page asset ingest
     assert.equal(scan.files[0].source, 'figma-auto');
     assert.equal(scan.files[0].figmaFileKey, fileKey);
     assert.equal(scan.files[0].figmaPageId, '1:1');
-    assert.equal(fs.readFileSync(scan.files[0].path, 'utf8'), 'paused Figma asset bytes');
+    assert.equal(scan.files[0].figmaBytesDeferred, true, 'Phase 2C Default 2: paused pre-package initial inventory defers uncached bytes');
+    assert.equal(downloadCalls, 0, 'zero CDN fetches before Existing Assets decision');
+    assert.equal(stored.status, 'paused');
+    const ws = await callIpc('projects:get-asset-workspace', project.id);
+    assert.equal((await callIpc('projects:set-existing-assets-decision', project.id, 'include', ws.existingAssetsDecision.key)).success, true);
+    const hydrated = await callIpc('projects:pre-package-scan', project.id);
+    assert.equal(hydrated.files.length, 1);
+    assert.equal(downloadCalls, 1, 'Package hydrates included deferred row after Include');
+    assert.equal(fs.readFileSync(hydrated.files[0].path, 'utf8'), 'paused Figma asset bytes');
     assert.equal(stored.status, 'paused');
   } finally {
     STUBS.delete('./parsers/figma');

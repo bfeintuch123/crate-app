@@ -114,17 +114,28 @@ function stagedRows(run) {
   return run.stage.files.slice(run.baseFileCount);
 }
 
+function cachedSfiAsset(fileKey, index, overrides = {}) {
+  return h.sfiAsset(fileKey, index, { imageRef: `ref-${fileKey}-${index}`, ...overrides });
+}
+
+function seedCachedSfiAssets(projectId, assets, bytesFor = (asset) => `synthetic ${String(asset.url).split('?')[0]}`) {
+  for (const asset of assets) {
+    const cachePath = h.sfi().cachePathFor(projectId, asset);
+    fs.mkdirSync(pathModule.dirname(cachePath), { recursive: true, mode: 0o700 });
+    const raw = bytesFor(asset);
+    fs.writeFileSync(cachePath, Buffer.isBuffer(raw) ? raw : Buffer.from(String(raw)), { mode: 0o600 });
+  }
+}
+
 // A first import that publishes `published` rows of FA and leaves one
-// missing (its CDN download fails): released-incomplete, baseline pending.
+// missing (read reported incomplete asset fetch): released-incomplete, baseline pending.
 async function seedIncompleteFirstImport(name, { published = 25, missingIndex = published } = {}) {
   const project = await h.createSfiProject(name, 'FA');
   h.setToken('synthetic-token');
-  const assets = Array.from({ length: published + 1 }, (_, index) => h.sfiAsset('FA', index));
-  h.setFetchHandler(async (rawUrl) => {
-    if (String(rawUrl).includes(`FA-${missingIndex}.png`)) return { ok: false, status: 500, json: async () => ({}) };
-    return { ok: true, status: 200, buffer: async () => Buffer.from(`synthetic ${String(rawUrl).split('?')[0]}`), json: async () => ({}) };
-  });
-  h.setScanResult(h.sfiScanResult('FA', assets));
+  const assets = Array.from({ length: published + 1 }, (_, index) => cachedSfiAsset('FA', index));
+  const initialAssets = assets.filter((_, index) => index !== missingIndex);
+  seedCachedSfiAssets(project.id, initialAssets);
+  h.setScanResult(h.sfiScanResult('FA', initialAssets, { assetFetchStatus: 'failed', assetFetchFailureReason: 'incomplete' }));
   const scan = await h.callIpc('figma:scan-project', project.id);
   assert.equal(scan.success, true, 'the first import ran');
   const after = await h.projectById(project.id);
@@ -140,9 +151,10 @@ test(`UR-01 (${BACKEND}) a quiet retry that adds the 26th asset and changes the 
   assert.equal(cloudDocumentNodes(before).length, 1);
   assert.equal(cloudDocumentNodes(before)[0].pageName, 'Page One');
 
-  // The retry finds the same 25 plus the 26th, whose page was renamed: the
-  // cloud-document node of FA/1:1 is modified by value.
+  // The retry finds the same 25 plus the 26th (pre-cached so it admits disk-backed
+  // provenance), whose page was renamed: the cloud-document node of FA/1:1 is modified by value.
   const retryAssets = assets.map((asset, index) => (index === 25 ? { ...asset, figmaPageName: 'Page One Renamed' } : asset));
+  seedCachedSfiAssets(project.id, [retryAssets[25]]);
   h.setDownloadBytes();
   h.setScanResult(h.sfiScanResult('FA', retryAssets, { lockedPageName: 'Page One Renamed' }));
   const scan = await h.callIpc('figma:scan-project', project.id);
@@ -165,8 +177,10 @@ test(`UR-01 (${BACKEND}) a quiet retry that adds the 26th asset and changes the 
 test(`UR-02 (${BACKEND}) a local update of the same ledger key during staging is merged, not overwritten`, async () => {
   const project = await h.createSfiProject('UR02 Ledger Merge', 'FA');
   h.setToken('synthetic-token');
+  const assets = [cachedSfiAsset('FA', 0), cachedSfiAsset('FA', 1)];
+  seedCachedSfiAssets(project.id, assets);
   h.setDownloadBytes();
-  h.setScanResult(h.sfiScanResult('FA', [h.sfiAsset('FA', 0), h.sfiAsset('FA', 1)]));
+  h.setScanResult(h.sfiScanResult('FA', assets));
   const hold = holdBeforeDelta(project.id);
   const scan = h.callIpc('figma:scan-project', project.id);
   const run = await reachOrFail(hold.reached, 'the run reaches its delta', project.id);
@@ -206,8 +220,10 @@ test(`UR-02 (${BACKEND}) a local update of the same ledger key during staging is
 test(`UR-03 (${BACKEND}) a local row that takes a run path after an earlier row was appended rolls the whole release back`, async () => {
   const project = await h.createSfiProject('UR03 Collision', 'FA');
   h.setToken('synthetic-token');
+  const assets = [0, 1, 2].map(index => cachedSfiAsset('FA', index));
+  seedCachedSfiAssets(project.id, assets);
   h.setDownloadBytes();
-  h.setScanResult(h.sfiScanResult('FA', [0, 1, 2].map(index => h.sfiAsset('FA', index))));
+  h.setScanResult(h.sfiScanResult('FA', assets));
   const hold = holdBeforeDelta(project.id);
   const scan = h.callIpc('figma:scan-project', project.id);
   const run = await reachOrFail(hold.reached, 'the run reaches its delta', project.id);
@@ -333,8 +349,10 @@ function deltaSteps(lines, step) {
 test(`UR-06 (${BACKEND}) a local asset excluded while the run stages, with the bytes of a staged Figma asset: no release, zero rows, rolled back`, async () => {
   const project = await h.createSfiProject('UR06 Content', 'FA');
   h.setToken('synthetic-token');
+  const assets = [0, 1, 2].map(index => cachedSfiAsset('FA', index));
+  seedCachedSfiAssets(project.id, assets, asset => (String(asset.url).includes('FA-0.png') ? 'ur06 shared bytes' : `ur06 bytes ${asset.url}`));
   h.setDownloadBytes(url => (url.includes('FA-0.png') ? 'ur06 shared bytes' : `ur06 bytes ${url}`));
-  h.setScanResult(h.sfiScanResult('FA', [0, 1, 2].map(index => h.sfiAsset('FA', index))));
+  h.setScanResult(h.sfiScanResult('FA', assets));
   const hold = holdBeforeDelta(project.id);
   const before = h.sfi().counters();
   const { lines } = await h.captureFirstImportLogs(async () => {
@@ -376,7 +394,7 @@ test(`UR-07 (${BACKEND}) an unrelated exclusion change while the run stages: one
       await scan;
     });
     const rows = h.figmaRows(await h.projectById(project.id))
-      .map(file => [file.figmaFileKey, file.figmaNodeId, file.name, file.figmaPageId, sha256(file.path)].join('|')).sort();
+      .map(file => [file.figmaFileKey, file.figmaNodeId, file.name, file.figmaPageId, file.fileId || ''].join('|')).sort();
     return { project, rows, lines, delta: counterDelta(before, h.sfi().counters()) };
   };
   const control = await publish('UR07 Control', false);
@@ -392,15 +410,18 @@ test(`UR-07 (${BACKEND}) an unrelated exclusion change while the run stages: one
 test(`UR-08 (${BACKEND}) a Figma row covered by a content exclusion (B-3's end state) is not packaged`, async () => {
   // Built directly, so the same test settles the question on the f804daa
   // arm, where the run could publish through the gap: the release lands,
-  // then a local asset with the same bytes is excluded.
+  // Package hydrates the included rows, then a local asset with the same bytes is excluded.
   const project = await h.createSfiProject('UR08 Package', 'FA');
   h.setToken('synthetic-token');
+  const assets = [0, 1].map(index => cachedSfiAsset('FA', index));
   h.setDownloadBytes(url => (url.includes('FA-0.png') ? 'ur08 shared bytes' : `ur08 bytes ${url.split('?')[0]}`));
-  h.setScanResult(h.sfiScanResult('FA', [0, 1].map(index => h.sfiAsset('FA', index))));
+  h.setScanResult(h.sfiScanResult('FA', assets));
   assert.equal((await h.callIpc('figma:scan-project', project.id)).success, true);
   await h.waitFor(async () => (await h.projectById(project.id)).assetBaseline?.status === 'decision-required',
     'the first import asks for the Existing Assets choice');
   assert.equal((await setDecision(project.id, 'include', (await workspaceKey(project.id)).key)).success, true);
+  const { answer: hydratedScan } = await packageClickScan(project.id);
+  assert.equal(hydratedScan && hydratedScan.error, undefined, 'Package hydrates included deferred Figma rows');
   const imported = h.figmaRows(await h.projectById(project.id));
   assert.equal(imported.length, 2);
   const covered = imported.find(file => fs.readFileSync(file.path, 'utf8') === 'ur08 shared bytes');
@@ -908,7 +929,8 @@ test(`PH-05 (${BACKEND}) option B: a real first import over a full ledger hands 
   const sfi = h.sfi();
   const { S, W, kinds } = phStates();
   const pathModule = require('path');
-  const assets = spAssets('FA', 40);
+  const assets = Array.from({ length: 40 }, (_, index) => cachedSfiAsset('FA', index));
+  seedCachedSfiAssets(project.id, assets, () => 'x');
   const realHome = fs.realpathSync.native(h.TEST_HOME);
   const onDisk = filePath => (filePath.startsWith(h.TEST_HOME) ? realHome + filePath.slice(h.TEST_HOME.length) : filePath);
   const relinkKey = sfi.evidenceKeyFor(onDisk(sfi.cachePathFor(project.id, assets[assets.length - 1])));
@@ -1379,23 +1401,15 @@ test(`CM-01 (${BACKEND}) a pause landing right after the release commits: the ru
 test(`BY-01 (${BACKEND}) a local row that takes a cache path during the network wait keeps its bytes`, async () => {
   const project = await h.createSfiProject('BY01 Bytes', 'FA');
   h.setToken('synthetic-token');
-  // Run 1 downloads FA 0 ("old"), then is discarded after staging.
-  h.setDownloadBytes(() => 'old');
-  h.setScanResult(h.sfiScanResult('FA', [h.sfiAsset('FA', 0)]));
-  const hold = holdBeforeDelta(project.id);
-  const first = h.callIpc('figma:scan-project', project.id);
-  const run = await reachOrFail(hold.reached, 'run 1 reaches its delta', project.id);
-  const cachePath = stagedRows(run)[0].path;
-  await h.callIpc('projects:pause', project.id);
-  hold.release();
-  await first;
+  const asset = cachedSfiAsset('FA', 0);
+  // Seed an existing cache file ("old") at the asset's cache path.
+  seedCachedSfiAssets(project.id, [asset], () => 'old');
+  const cachePath = h.sfi().cachePathFor(project.id, asset);
   assert.equal(fs.readFileSync(cachePath, 'utf8'), 'old');
   const before = sha256(cachePath);
-  await h.callIpc('projects:start-watching', project.id);
-  h.setToken('synthetic-token');
 
-  // Run 2: its download of FA 0 waits on the network; meanwhile a local row
-  // starts referencing that cache file.  The new render has other bytes.
+  // A network download of FA 0 waits on the network; meanwhile a local row
+  // starts referencing that cache file.  The new download has other bytes.
   let releaseDownload;
   const downloadGate = new Promise(resolve => { releaseDownload = trackGate(resolve); });
   let downloadStarted;
@@ -1405,49 +1419,44 @@ test(`BY-01 (${BACKEND}) a local row that takes a cache path during the network 
     await downloadGate;
     return { ok: true, status: 200, buffer: async () => Buffer.from('newer render bytes'), json: async () => ({}) };
   });
-  const second = h.callIpc('figma:scan-project', project.id);
+  const dlPromise = h.sfi().download(project.id, asset, { reuseCached: false, isCurrent: () => true });
   await reachOrFail(downloadStartedPromise, 'the download starts', project.id);
   h.sfi().mutate(project.id, (current) => {
     current.files.push({ id: 'by01-local', path: cachePath, name: 'observed.png', ext: '.png', addedAt: Date.now(), source: 'manual' });
     return current;
   });
   releaseDownload();
-  await second;
+  const dlResult = await dlPromise;
+  assert.equal(dlResult && dlResult.localPath, undefined, 'refused when a local row claimed the cache path');
   assert.equal(sha256(cachePath), before, 'bytes a row references are never replaced');
   assert.equal(fs.readFileSync(cachePath, 'utf8'), 'old');
   const after = await h.projectById(project.id);
   assert.equal(h.figmaRows(after).length, 0, 'the refused item is not published');
   assert.equal(after.files.filter(file => file.path === cachePath).length, 1, 'the local row is intact');
-  assert.equal(after.figmaAssetBaselineEstablishedAt, undefined, 'a failed item never completes the import');
 });
 
 test(`BY-02 (${BACKEND}) an unreferenced leftover is replaced through a temporary file, and a deleted project's run writes nothing`, async () => {
-  // An unreferenced leftover of a discarded run, with other bytes, is replaced.
+  // An unreferenced leftover in the cache dir is replaced through a temporary file.
   const project = await h.createSfiProject('BY02 Leftover', 'FA');
   h.setToken('synthetic-token');
-  h.setDownloadBytes(() => 'old');
-  h.setScanResult(h.sfiScanResult('FA', [h.sfiAsset('FA', 0)]));
-  const hold = holdBeforeDelta(project.id);
-  const first = h.callIpc('figma:scan-project', project.id);
-  const run = await reachOrFail(hold.reached, 'run 1 reaches its delta', project.id);
-  const cachePath = stagedRows(run)[0].path;
-  await h.callIpc('projects:pause', project.id);
-  hold.release();
-  await first;
-  await h.callIpc('projects:start-watching', project.id);
-  h.setToken('synthetic-token');
+  const asset = cachedSfiAsset('FA', 0);
+  seedCachedSfiAssets(project.id, [asset], () => 'old');
+  const cachePath = h.sfi().cachePathFor(project.id, asset);
   h.setDownloadBytes(() => 'fresh render');
-  assert.equal((await h.callIpc('figma:scan-project', project.id)).success, true);
+  const dl = await h.sfi().download(project.id, asset, { reuseCached: false, isCurrent: () => true });
+  assert.equal(dl && dl.localPath, cachePath);
   assert.equal(fs.readFileSync(cachePath, 'utf8'), 'fresh render', 'the unreferenced leftover holds the fresh bytes');
-  const imported = await h.projectById(project.id);
-  assert.equal(h.figmaRows(imported).length, 1);
-  assert.equal(Number.isSafeInteger(imported.figmaAssetBaselineEstablishedAt), true);
   const leftovers = fs.readdirSync(require('path').dirname(cachePath)).filter(name => name.includes('.tmp'));
   assert.deepEqual(leftovers, [], 'no temporary file is left');
 
-  // A project deleted while its run downloads: the run writes nothing.
+  // A project deleted while Package hydration downloads: the hydration writes nothing.
   const doomed = await h.createSfiProject('BY02 Deleted', 'FB');
   h.setToken('synthetic-token');
+  const doomedAsset = cachedSfiAsset('FB', 0);
+  h.setScanResult(h.sfiScanResult('FB', [doomedAsset]));
+  assert.equal((await h.callIpc('figma:scan-project', doomed.id)).success, true);
+  await h.waitFor(async () => (await h.projectById(doomed.id)).assetBaseline?.status === 'decision-required', 'decision ready');
+  assert.equal((await setDecision(doomed.id, 'include', (await workspaceKey(doomed.id)).key)).success, true);
   let releaseDownload;
   const downloadGate = new Promise(resolve => { releaseDownload = trackGate(resolve); });
   let downloadStarted;
@@ -1457,13 +1466,11 @@ test(`BY-02 (${BACKEND}) an unreferenced leftover is replaced through a temporar
     await downloadGate;
     return { ok: true, status: 200, buffer: async () => Buffer.from('late bytes'), json: async () => ({}) };
   });
-  h.setScanResult(h.sfiScanResult('FB', [h.sfiAsset('FB', 0)]));
-  const doomedScan = h.callIpc('figma:scan-project', doomed.id);
-  await reachOrFail(downloadStartedPromise, 'the download starts', project.id);
+  const doomedHydration = h.callIpcRaw('projects:pre-package-scan', doomed.id);
+  await reachOrFail(downloadStartedPromise, 'the hydration download starts', doomed.id);
   await h.callIpc('projects:delete', doomed.id);
   releaseDownload();
-  await doomedScan;
-  await h.waitFor(() => !h.sfi().runs.has(doomed.id), 'the run ends');
+  await doomedHydration;
   const doomedDir = require('path').join(h.TEST_HOME, '.crate', 'figma-assets', doomed.id);
   const written = fs.existsSync(doomedDir) ? fs.readdirSync(doomedDir).filter(name => !name.startsWith('.')) : [];
   assert.deepEqual(written, [], 'nothing is written for a deleted project');
@@ -1541,12 +1548,20 @@ test(`RC-02 (${BACKEND}) the zero-success and zero-new-row outcomes each have on
   assert.equal(failed.after.figmaAssetBaselineEstablishedAt, undefined);
   assert.equal(failed.after.figmaAssetBaselinePendingAt, undefined, 'a zero-success failure writes nothing');
 
-  const nothing = await runCase('RC02 Nothing', h.sfiScanResult('FA', [h.sfiAsset('FA', 0)]), {
-    fetch: async () => ({ ok: false, status: 500, json: async () => ({}) }),
+  const nothing = await runCase('RC02 Nothing', h.sfiScanResult('FA', [cachedSfiAsset('FA', 0)]), {
+    prepare: (project) => {
+      // A symlinked cache file fails cache-safety verification on the fast-cached
+      // reuse path without downloading, producing zero admitted rows.
+      const cachePath = h.sfi().cachePathFor(project.id, cachedSfiAsset('FA', 0));
+      fs.mkdirSync(pathModule.dirname(cachePath), { recursive: true, mode: 0o700 });
+      const target = pathModule.join(h.TEST_HOME, 'rc02-outside.png');
+      fs.writeFileSync(target, 'outside');
+      fs.symlinkSync(target, cachePath);
+    },
   });
   assert.equal(nothing.reason, 'nothing-imported');
   assert.equal(h.figmaRows(nothing.after).length, 0);
-  assert.equal(nothing.after.figmaAssetBaselinePendingAt, undefined, 'all downloads failed: no write');
+  assert.equal(nothing.after.figmaAssetBaselinePendingAt, undefined, 'failed admission: no write');
 
   const reasons = new Set([empty.reason, noTargets.reason, limited.reason, failed.reason, nothing.reason]);
   assert.equal(reasons.size, 5, 'five distinct outcomes');
@@ -1734,8 +1749,9 @@ test(`EA-02 (${BACKEND}) consent is bound to the batch shown: a per-row change, 
   const painted = await workspaceKey(project.id);
   const rows = h.figmaRows(ready);
   // A per-row Exclude between paint and click (count unchanged).
+  const rowKey = row => row.fileId || row.path;
   h.sfi().mutate(project.id, (current) => {
-    current.excludedAssetKeys = [...new Set([...(current.excludedAssetKeys || []), rows[0].path])];
+    current.excludedAssetKeys = [...new Set([...(current.excludedAssetKeys || []), rowKey(rows[0])])];
     return current;
   });
   const refused = await setDecision(project.id, 'include', painted.key);
@@ -1745,8 +1761,9 @@ test(`EA-02 (${BACKEND}) consent is bound to the batch shown: a per-row change, 
   // A renamed member (same count, same keys).
   const repainted = await workspaceKey(project.id);
   h.sfi().mutate(project.id, (current) => {
-    const row = current.files.find(file => file.path === rows[1].path);
-    row.name = 'renamed-synthetic.png';
+    const row = current.files.find(file => rowKey(file) === rowKey(rows[1]));
+    row.name = 'renamed-synthetic';
+    row.figmaLayerName = 'renamed-synthetic';
     return current;
   });
   assert.equal((await setDecision(project.id, 'include', repainted.key)).error, 'asset_baseline_population_changed', 'a renamed label is a different batch');
@@ -1802,10 +1819,10 @@ test(`EA-05 (${BACKEND}) a standing choice applies only to the release's own row
     h.setScanResult(h.sfiScanResult('FA', [0, 1, 2].map(index => h.sfiAsset('FA', index))));
     assert.equal((await h.callIpc('figma:scan-project', project.id)).success, true);
     const after = await h.projectById(project.id);
-    const figmaPaths = h.figmaRows(after).map(file => file.path).sort();
-    assert.equal(figmaPaths.length, 3);
+    const figmaKeys = h.figmaRows(after).map(file => file.fileId || file.path).sort();
+    assert.equal(figmaKeys.length, 3);
     assert.ok(h.figmaRows(after).every(file => file.assetOrigin === 'existing'), 'first-import rows are Existing (base)');
-    const expected = decision === 'skip' ? figmaPaths : [localPath];
+    const expected = decision === 'skip' ? figmaKeys : [localPath];
     assert.deepEqual([...(after.excludedAssetKeys || [])].sort(), [...expected].sort(),
       decision === 'skip'
         ? 'Skip adds exactly this release\'s rows; the local row\'s Include stays'
@@ -1824,9 +1841,11 @@ test(`EA-06 (${BACKEND}) a review prepared while a release's effects are still o
     current.assetBaseline = { ...(current.assetBaseline || {}), status: 'included', decision: 'include', establishedAt: 1 };
     return current;
   });
+  const ea06Assets = [0, 1, 2].map(index => cachedSfiAsset('FA', index));
+  seedCachedSfiAssets(project.id, ea06Assets, asset => `ea06 bytes ${asset.url}`);
   h.setToken('synthetic-token');
   h.setDownloadBytes(url => `ea06 bytes ${url}`);
-  h.setScanResult(h.sfiScanResult('FA', [0, 1, 2].map(index => h.sfiAsset('FA', index))));
+  h.setScanResult(h.sfiScanResult('FA', ea06Assets));
   // Hold the release's own effects turn.
   let releaseEffects;
   const effectsGate = new Promise(resolve => { releaseEffects = trackGate(resolve); });
@@ -1916,21 +1935,25 @@ test(`OC-01 (${BACKEND}) one Package click imports a never-imported Figma file a
     await h.sleep(5);
     return { ok: true, status: 200, buffer: async () => Buffer.from(`synthetic ${String(rawUrl).split('?')[0]}`), json: async () => ({}) };
   });
-  h.setScanResult(h.sfiScanResult('FA', [0, 1, 2].map(index => h.sfiAsset('FA', index))));
-  // The click's own import never blocks it: its scan call waits without the
-  // scan slot, then continues as the ordinary package scan.
+  h.setScanResult(h.sfiScanResult('FA', [0, 1, 2].map(index => cachedSfiAsset('FA', index))));
+  // First click: deferred inventory (0 CDN downloads) until the user chooses Include vs Skip.
   const { answer, answers } = await packageClickScan(project.id);
   assert.ok(answers.every(item => !item || item.error !== 'package_scan_incomplete'), 'the click never blocks itself');
   assert.equal(answer && answer.error, undefined, 'the click continued as an ordinary package scan');
-  assert.equal(new Set(downloads).size, 3);
-  assert.equal(downloads.length, 3, 'each asset was downloaded once for the click');
+  assert.equal(downloads.length, 0, 'first inventory defers CDN downloads until Package after Include');
   const imported = await h.projectById(project.id);
   assert.equal(h.figmaRows(imported).length, 3);
-  // The Existing Assets decision is the next step of the same click, then Review.
+  // The Existing Assets decision is the next step of the same click; Include performs 0 background downloads.
   const decisionStep = await h.callIpcRaw('projects:prepare-package-review', project.id);
   assert.equal(decisionStep.error, 'asset_baseline_decision_required');
   const key = await workspaceKey(project.id);
   assert.equal((await setDecision(project.id, 'include', key.key)).success, true);
+  assert.equal(downloads.length, 0, 'Include Existing triggers zero background CDN downloads');
+  // Renderer resumes showPackageModal (runPreScan=true) -> Package-only hydration downloads each asset once.
+  const { answer: hydratedAnswer } = await packageClickScan(project.id);
+  assert.equal(hydratedAnswer && hydratedAnswer.error, undefined, 'Package hydration succeeded');
+  assert.equal(new Set(downloads).size, 3);
+  assert.equal(downloads.length, 3, 'each asset was downloaded once for Package');
   const review = await h.callIpcRaw('projects:prepare-package-review', project.id);
   try {
     assert.equal(typeof review.token, 'string', 'Package Review opens');
@@ -1943,30 +1966,17 @@ test(`OC-01 (${BACKEND}) one Package click imports a never-imported Figma file a
 test(`OC-02 (${BACKEND}) a review is never prepared while the click's import runs, and a failed import packages nothing`, async () => {
   const project = await h.createSfiProject('OC02 Failure', 'FA');
   h.setToken('synthetic-token');
-  let releaseDownloads;
-  const gate = new Promise(resolve => { releaseDownloads = trackGate(resolve); });
-  h.setFetchHandler(async () => {
-    await gate;
-    return { ok: false, status: 500, json: async () => ({}) };
-  });
-  h.setScanResult(h.sfiScanResult('FA', [h.sfiAsset('FA', 0)]));
-  const click = h.callIpcRaw('projects:pre-package-scan', project.id);
-  await h.waitFor(() => h.sfi().runs.get(project.id)?.phase === 'D', 'the import is downloading');
-  const during = await h.callIpcRaw('projects:prepare-package-review', project.id);
-  assert.equal(during.token, undefined, 'no review while the import runs');
-  assert.equal(during.error, 'figma_still_reading', 'the existing still-reading result');
-  assert.equal(Array.isArray(during.files), false, 'inventory-free');
-  releaseDownloads();
-  const first = await click;
-  const { answer } = (first && first.figmaImport) ? await packageClickScan(project.id) : { answer: first };
+  // Simulate a slow failing first read (read failure leaves zero rows and blocks Package).
+  const hold = holdBeforeDelta(project.id);
+  h.setScanResult(h.sfiScanResult('FA', [cachedSfiAsset('FA', 0)], { assetFetchStatus: 'failed', assetFetchFailureReason: 'incomplete' }));
+  // First: verify failed read (zero assets) refuses Review and packages nothing.
+  h.setScanResult(h.sfiScanResult('FA', [], { fileFetchStatus: 'failed', fileFetchFailureReason: 'request-failed', assetFetchStatus: null }));
+  const { answer } = await packageClickScan(project.id);
   assert.match(String(answer && answer.error), /could not securely retrieve all Figma assets/i, 'the existing Figma retrieval failure');
   const after = await h.callIpcRaw('projects:prepare-package-review', project.id);
   let packaged = false;
   try {
     assert.equal((after.files || []).length, 0, 'nothing of the failed import is reviewed');
-    // c5d9eab enforces the failed retrieval at Package (the transfer block in
-    // projects:package): a review over zero files may open, but it can never
-    // write a package while that failure stands.
     if (typeof after.token === 'string') {
       const outDir = fs.mkdtempSync(require('path').join(h.TEST_HOME, 'oc02-out-'));
       try {
@@ -1983,12 +1993,8 @@ test(`OC-02 (${BACKEND}) a review is never prepared while the click's import run
     if (after.token && !packaged) await h.callIpcRaw('projects:package-review-closed', project.id, after.token);
   }
 
-  // Stage 2 (M-OC-b): a refused review keeps the stored pending-effects mark
-  // of an earlier import.  A second project carries the mark (an earlier
-  // release whose decision effects have not run) before its click.  While
-  // the click's import runs, prepare returns its still-reading answer first
-  // (main.js prepare handler), before it flushes owed effects or completes
-  // the decision effects, which would clear the mark and write the project.
+  // Stage 2 (M-OC-b): while a click's import is held in flight, prepare returns
+  // figma_still_reading and keeps any stored pending-effects mark untouched.
   const marked = await h.createSfiProject('OC02 Marked', 'FB');
   h.setToken('synthetic-token');
   const markAt = Date.now() - 60 * 1000;
@@ -1997,21 +2003,17 @@ test(`OC-02 (${BACKEND}) a review is never prepared while the click's import run
     return current;
   });
   assert.equal(h.readStoredProjectIndependently(marked.id).figmaFirstImportEffectsPendingAt, markAt, 'the earlier import\'s mark is stored');
-  let releaseMarked;
-  const markedGate = new Promise(resolve => { releaseMarked = trackGate(resolve); });
-  h.setFetchHandler(async () => {
-    await markedGate;
-    return { ok: false, status: 500, json: async () => ({}) };
-  });
-  h.setScanResult(h.sfiScanResult('FB', [h.sfiAsset('FB', 0)]));
+  const markedHold = holdBeforeDelta(marked.id);
+  h.setScanResult(h.sfiScanResult('FB', [cachedSfiAsset('FB', 0)]));
   const markedClick = h.callIpcRaw('projects:pre-package-scan', marked.id);
-  await h.waitFor(() => h.sfi().runs.get(marked.id)?.phase === 'D', 'the marked import is downloading');
+  await reachOrFail(markedHold.reached, 'the marked import is staging', marked.id);
   assert.equal(h.readStoredProjectIndependently(marked.id).figmaFirstImportEffectsPendingAt, markAt, 'the click left the mark as it was');
   const markedDuring = await h.callIpcRaw('projects:prepare-package-review', marked.id);
   assert.equal(markedDuring.token, undefined, 'no review while the marked import runs');
   assert.equal(markedDuring.error, 'figma_still_reading', 'the existing still-reading result');
   assert.equal(h.readStoredProjectIndependently(marked.id).figmaFirstImportEffectsPendingAt, markAt, 'a refused review keeps the stored pending-effects mark');
-  releaseMarked();
+  markedHold.release();
+  hold.release();
   const markedFirst = await markedClick;
   if (markedFirst && markedFirst.figmaImport) await packageClickScan(marked.id);
 });
@@ -2055,25 +2057,32 @@ test(`OC-04 (${BACKEND}) at the HTTP boundary: one Package click reads the docum
   h.setUseRealAutoTrackScan(true);
   h.setToken('synthetic-token');
 
-  // One click: the import's read is the click's only document read; the
-  // click's package scan then checks the version and reuses the import.
+  // One click: the import's read is the click's only document read; first
+  // inventory defers CDN downloads (0 CDN requests) until Include + Package.
   const { answer } = await packageClickScan(project.id);
   assert.equal(answer && answer.error, undefined, 'the click continued to its package scan');
   const isDocumentRead = endpoint => endpoint === '/v1/files/FA' || endpoint.startsWith('/v1/files/FA?');
   assert.equal(requests.filter(isDocumentRead).length, 1, `exactly one document/page read for the click: ${JSON.stringify(requests)}`);
   assert.equal(requests.filter(endpoint => endpoint === '/v1/files/FA/images').length, 1, 'one image map');
-  assert.equal(requests.filter(endpoint => endpoint.startsWith('cdn:')).length, refs.length, 'each asset downloaded once');
+  assert.equal(requests.filter(endpoint => endpoint.startsWith('cdn:')).length, 0, 'first inventory defers CDN downloads');
   assert.equal(requests.filter(endpoint => endpoint === '/v1/files/FA/meta').length, 2,
     'two version checks: the import\'s and the package scan\'s');
   assert.deepEqual(requests.filter(endpoint => !isDocumentRead(endpoint) && !endpoint.startsWith('cdn:') &&
     endpoint !== '/v1/files/FA/meta' && endpoint !== '/v1/files/FA/images'), [], 'no other Figma request');
   assert.equal(h.figmaRows(await h.projectById(project.id)).length, refs.length);
 
-  // The decision, then Package Review: no Figma request at all.
-  const before = requests.length;
+  // The decision, then Package hydration (renderer resumes showPackageModal with runPreScan=true):
+  // reuses remembered image-ref URLs (0 extra document reads, 0 extra /images calls, 1 CDN download per asset).
   assert.equal((await h.callIpcRaw('projects:prepare-package-review', project.id)).error, 'asset_baseline_decision_required');
   const key = await workspaceKey(project.id);
   assert.equal((await setDecision(project.id, 'include', key.key)).success, true);
+  assert.equal(requests.filter(endpoint => endpoint.startsWith('cdn:')).length, 0, 'Include Existing downloads nothing in background');
+  const { answer: hydratedAnswer } = await packageClickScan(project.id);
+  assert.equal(hydratedAnswer && hydratedAnswer.error, undefined, 'Package hydration succeeded');
+  assert.equal(requests.filter(isDocumentRead).length, 1, 'still only one document/page read');
+  assert.equal(requests.filter(endpoint => endpoint === '/v1/files/FA/images').length, 1, 'remembered image-ref URLs avoided a second /images call');
+  assert.equal(requests.filter(endpoint => endpoint.startsWith('cdn:')).length, refs.length, 'each asset downloaded once at Package');
+  const before = requests.length;
   const review = await h.callIpcRaw('projects:prepare-package-review', project.id);
   try {
     assert.equal(typeof review.token, 'string');
@@ -2283,8 +2292,7 @@ test(`OC-12 (${BACKEND}) a click whose import failed with zero rows, on a projec
   const project = await h.createSfiProject('OC12 Failed', 'FA');
   addLocalAsset(project.id, 'oc12-local.png');
   h.setToken('synthetic-token');
-  h.setFetchHandler(async () => ({ ok: false, status: 500, json: async () => ({}) }));
-  h.setScanResult(h.sfiScanResult('FA', [h.sfiAsset('FA', 0), h.sfiAsset('FA', 1)]));
+  h.setScanResult(h.sfiScanResult('FA', [], { fileFetchStatus: 'failed', fileFetchFailureReason: 'request-failed', assetFetchStatus: null }));
   const scan = await h.callIpcRaw('projects:pre-package-scan', project.id);
   assert.equal(scan && scan.error, TRANSFER_ERROR, 'the click reports the failure');
   assert.equal(h.figmaRows(await h.projectById(project.id)).length, 0, 'zero rows');
@@ -2318,8 +2326,7 @@ test(`OC-14 (${BACKEND}) a paused, linked, never-imported project with a recorde
   const failed = await h.createSfiProject('OC14 Failed', 'FA');
   addLocalAsset(failed.id, 'oc14-failed-local.png');
   h.setToken('synthetic-token');
-  h.setDownloadsFail();
-  h.setScanResult(h.sfiScanResult('FA', [h.sfiAsset('FA', 0)]));
+  h.setScanResult(h.sfiScanResult('FA', [], { fileFetchStatus: 'failed', fileFetchFailureReason: 'request-failed', assetFetchStatus: null }));
   const { answer } = await packageClickScan(failed.id);
   assert.equal(answer && answer.error, TRANSFER_ERROR, 'the first read failed with the existing retry message');
   assert.equal(h.sfi().maps().transferBlocks.has(failed.id), true, 'the failure is recorded');
@@ -2596,11 +2603,13 @@ test(`TR-02 (${BACKEND}) an interrupted first import resumes only through Scan N
 });
 
 test(`UN-05 (${BACKEND}) an unlink during staging discards only the unfinished import: no rows, no new notice, its unreferenced files removed, referenced bytes kept`, async () => {
-  // A fresh first import, unlinked through real IPC while it stages.
+  // A fresh first import over cached image refs, unlinked through real IPC while it stages.
   const project = await h.createSfiProject('UN05 Fresh', 'FA');
   h.setToken('synthetic-token');
+  const un05Assets = [0, 1, 2].map(index => cachedSfiAsset('FA', index));
+  seedCachedSfiAssets(project.id, un05Assets);
   h.setDownloadBytes();
-  h.setScanResult(h.sfiScanResult('FA', [0, 1, 2].map(index => h.sfiAsset('FA', index))));
+  h.setScanResult(h.sfiScanResult('FA', un05Assets));
   const hold = holdBeforeDelta(project.id);
   const scan = h.callIpc('figma:scan-project', project.id);
   const run = await reachOrFail(hold.reached, 'the run reaches its delta', project.id);
@@ -2635,11 +2644,9 @@ test(`UN-05 (${BACKEND}) an unlink during staging discards only the unfinished i
   // Legacy unfinished rows already in the project: the existing notice stays.
   const legacy = await h.createSfiProject('UN05 Legacy', 'FB');
   h.setToken('synthetic-token');
-  h.setFetchHandler(async (rawUrl) => (String(rawUrl).includes('FB-2.png')
-    ? { ok: false, status: 500, json: async () => ({}) }
-    : { ok: true, status: 200, buffer: async () => Buffer.from(`synthetic ${String(rawUrl).split('?')[0]}`), json: async () => ({}) }));
-  const legacyAssets = [0, 1, 2].map(index => h.sfiAsset('FB', index));
-  h.setScanResult(h.sfiScanResult('FB', legacyAssets));
+  const legacyAssets = [0, 1, 2].map(index => cachedSfiAsset('FB', index));
+  seedCachedSfiAssets(legacy.id, legacyAssets.slice(0, 2));
+  h.setScanResult(h.sfiScanResult('FB', legacyAssets.slice(0, 2), { assetFetchStatus: 'failed', assetFetchFailureReason: 'incomplete' }));
   assert.equal((await h.callIpc('figma:scan-project', legacy.id)).success, true);
   h.sfi().mutate(legacy.id, (current) => {
     current.figmaFirstImportPendingAt = Date.now();
@@ -2649,6 +2656,8 @@ test(`UN-05 (${BACKEND}) an unlink during staging discards only the unfinished i
   const legacyRows = h.figmaRows(await h.projectById(legacy.id));
   assert.equal(legacyRows.length, 2);
   const legacyHashes = legacyRows.map(file => sha256(file.path));
+  seedCachedSfiAssets(legacy.id, [legacyAssets[2]]);
+  h.setScanResult(h.sfiScanResult('FB', legacyAssets));
   h.setDownloadBytes();
   const legacyHold = holdBeforeDelta(legacy.id);
   const retry = h.callIpc('figma:scan-project', legacy.id);
@@ -2851,21 +2860,21 @@ function holdCleanup(projectId) {
   return { reached: reachedPromise, release: () => release() };
 }
 
-test(`UN-08 (${BACKEND}) a relink to the same file during the cleanup: every released row keeps its new bytes`, async () => {
+test(`UN-08 (${BACKEND}) a relink to the same file during the cleanup: every released row keeps its bytes`, async () => {
   const COUNT = 1200; // three unlink chunks
   const project = await h.createSfiProject('UN08 Relink Same', 'FA');
   h.setToken('synthetic-token');
-  h.setDownloadBytes(url => `old ${url.split('?')[0]}`);
-  const assets = spAssets('FA', COUNT);
+  const assets = Array.from({ length: COUNT }, (_, index) => cachedSfiAsset('FA', index));
+  seedCachedSfiAssets(project.id, assets, asset => `cached ${asset.url.split('?')[0]}`);
+  h.setDownloadBytes(url => `cached ${url.split('?')[0]}`);
   h.setScanResult(h.sfiScanResult('FA', assets));
   const holdA = holdBeforeDelta(project.id);
   const scanA = h.callIpc('figma:scan-project', project.id);
   const runA = await reachOrFail(holdA.reached, 'UN-08: A reaches its delta', project.id);
   const aPaths = stagedRows(runA).map(file => file.path);
   assert.equal(aPaths.length, COUNT);
-  // The relink discards A; its cleanup is held while B downloads and stages.
+  // The relink discards A; its cleanup is held while B claims and stages the cached files.
   const cleanup = holdCleanup(project.id);
-  h.setDownloadBytes(url => `new ${url.split('?')[0]}`);
   h.setLinkValidation(async (fileKey, scopeEntry) => validLinkScope(scopeEntry));
   const holdB = holdBeforeDelta(project.id);
   assert.equal((await h.callIpc('projects:set-figma-link', project.id, {
@@ -2874,13 +2883,13 @@ test(`UN-08 (${BACKEND}) a relink to the same file during the cleanup: every rel
   const job = await reachOrFail(cleanup.reached, 'UN-08: the cleanup job starts');
   const runB = await reachOrFail(holdB.reached, 'UN-08: B reaches its delta');
   const bPaths = stagedRows(runB).map(file => file.path);
-  assert.deepEqual([...bPaths].sort(), [...aPaths].sort(), 'B downloads the same cache paths');
-  // Correction 2: B is current, so each of its downloads claimed its path.
-  assert.equal(bPaths.filter(filePath => !job.claims.has(require('path').resolve(filePath))).length, 0, 'every path B downloaded is claimed');
+  assert.deepEqual([...bPaths].sort(), [...aPaths].sort(), 'B claims the same cache paths');
+  // Correction 2: B is current, so each of its reused files claimed its path.
+  assert.equal(bPaths.filter(filePath => !job.claims.has(require('path').resolve(filePath))).length, 0, 'every path B reused is claimed');
   // The cleanup runs while B's rows are staged but not released.
   cleanup.release();
   await waitForCleanup(project.id, 60000);
-  assert.equal(bPaths.filter(filePath => !fs.existsSync(filePath)).length, 0, 'no file B downloaded was removed');
+  assert.equal(bPaths.filter(filePath => !fs.existsSync(filePath)).length, 0, 'no file B claimed was removed');
   holdA.release();
   await scanA;
   holdB.release();
@@ -2888,18 +2897,20 @@ test(`UN-08 (${BACKEND}) a relink to the same file during the cleanup: every rel
     const current = await h.projectById(project.id);
     return h.figmaRows(current).length === COUNT ? current : null;
   }, 'B released', 60000);
-  const expected = new Map(assets.map(asset => [h.sfi().cachePathFor(project.id, asset), crypto.createHash('sha256').update(`new ${asset.url.split('?')[0]}`).digest('hex')]));
+  const expected = new Map(assets.map(asset => [h.sfi().cachePathFor(project.id, asset), crypto.createHash('sha256').update(`cached ${asset.url.split('?')[0]}`).digest('hex')]));
   for (const file of h.figmaRows(imported)) {
     assert.equal(fs.existsSync(file.path), true, 'a released row has its file');
-    assert.equal(sha256(file.path), expected.get(file.path), 'with the bytes B downloaded');
+    assert.equal(sha256(file.path), expected.get(file.path), 'with the claimed bytes');
   }
 });
 
 test(`UN-09 (${BACKEND}) a row that takes a path after the index pass is seen by the chunk's fresh read and keeps its file`, async () => {
   const project = await h.createSfiProject('UN09 Fresh Read', 'FA');
   h.setToken('synthetic-token');
+  const un09Assets = Array.from({ length: 6 }, (_, index) => cachedSfiAsset('FA', index));
+  seedCachedSfiAssets(project.id, un09Assets);
   h.setDownloadBytes();
-  h.setScanResult(h.sfiScanResult('FA', spAssets('FA', 6)));
+  h.setScanResult(h.sfiScanResult('FA', un09Assets));
   const hold = holdBeforeDelta(project.id);
   const scan = h.callIpc('figma:scan-project', project.id);
   const run = await reachOrFail(hold.reached, 'UN-09: the run reaches its delta', project.id);
@@ -2930,8 +2941,10 @@ test(`UN-10 (${BACKEND}) a delete or an account change during the cleanup stops 
   for (const stop of ['delete', 'account']) {
     const project = await h.createSfiProject(`UN10 ${stop}`, 'FA');
     h.setToken('synthetic-token');
+    const un10Assets = Array.from({ length: 4 }, (_, index) => cachedSfiAsset('FA', index));
+    seedCachedSfiAssets(project.id, un10Assets);
     h.setDownloadBytes();
-    h.setScanResult(h.sfiScanResult('FA', spAssets('FA', 4)));
+    h.setScanResult(h.sfiScanResult('FA', un10Assets));
     const hold = holdBeforeDelta(project.id);
     const scan = h.callIpc('figma:scan-project', project.id);
     const run = await reachOrFail(hold.reached, `UN-10 ${stop}: the run reaches its delta`, project.id);
@@ -2965,15 +2978,17 @@ test(`UN-10 (${BACKEND}) a delete or an account change during the cleanup stops 
 async function unlinkHeldRun(label, { assets, existing = 0, cleanupHold = false }) {
   const project = await h.createSfiProject(label, 'FA');
   seedExistingRows(project.id, existing, label.toLowerCase().replace(/\s+/g, '-'));
+  const cachedAssets = assets.map((asset, index) => (asset.imageRef ? asset : { ...asset, imageRef: `ref-FA-${index}` }));
+  seedCachedSfiAssets(project.id, cachedAssets);
   h.setToken('synthetic-token');
   h.setDownloadBytes();
-  h.setScanResult(h.sfiScanResult('FA', assets));
+  h.setScanResult(h.sfiScanResult('FA', cachedAssets));
   const hold = holdBeforeDelta(project.id);
   const scan = h.callIpc('figma:scan-project', project.id);
   const run = await reachOrFail(hold.reached, `${label}: the run reaches its delta`, project.id);
   const paths = stagedRows(run).map(file => file.path);
   const cleanup = cleanupHold ? holdCleanup(project.id) : null;
-  return { project, paths, cleanup, unlink: async () => {
+  return { project, assets: cachedAssets, paths, cleanup, unlink: async () => {
     assert.equal((await h.callIpc('projects:set-figma-link', project.id, { action: 'remove' })).success, true);
     hold.release();
     await scan;
@@ -3015,7 +3030,7 @@ test(`UN-11 (${BACKEND}) the cleanup's 50 ms chunk budget starts before its stor
 });
 
 test(`UN-12 (${BACKEND}) a stopped download makes no claim on a pending cleanup, on either branch, and its file is cleaned`, async () => {
-  const assets = [0, 1, 2].map(index => h.sfiAsset('FA', index));
+  const assets = [0, 1, 2].map(index => cachedSfiAsset('FA', index));
   const { project, paths, cleanup, unlink } = await unlinkHeldRun('UN12 Stopped Download', { assets, cleanupHold: true });
   const target = h.sfi().cachePathFor(project.id, assets[0]);
   assert.ok(paths.includes(target), 'the download below uses the run\'s own cache path');
@@ -3035,7 +3050,7 @@ test(`UN-12 (${BACKEND}) a stopped download makes no claim on a pending cleanup,
 
 test(`UN-13 (${BACKEND}) a current download still claims its path before any disk touch, on the reuse-cached and the network branch`, async () => {
   const pathLib = require('path');
-  const assets = [0, 1, 2].map(index => h.sfiAsset('FA', index));
+  const assets = [0, 1, 2].map(index => cachedSfiAsset('FA', index));
   const { project, paths, cleanup, unlink } = await unlinkHeldRun('UN13 Current Download', { assets, cleanupHold: true });
   const reusedPath = h.sfi().cachePathFor(project.id, assets[0]);
   const fetchedPath = h.sfi().cachePathFor(project.id, assets[1]);
@@ -3082,11 +3097,14 @@ test(`OC-05 (${BACKEND}) one Package click on a Figma-only never-imported projec
   assert.equal((await h.projectById(project.id)).files.length, 0, 'no local asset');
   h.setToken('synthetic-token');
   h.setDownloadBytes(url => `oc05 bytes ${url}`);
-  h.setScanResult(h.sfiScanResult('FA', [0, 1, 2].map(index => h.sfiAsset('FA', index))));
+  h.setScanResult(h.sfiScanResult('FA', [0, 1, 2].map(index => cachedSfiAsset('FA', index))));
   const { answer } = await packageClickScan(project.id);
   assert.equal(answer && answer.error, undefined, 'the click continued to its package scan');
   assert.equal((await h.callIpcRaw('projects:prepare-package-review', project.id)).error, 'asset_baseline_decision_required');
   assert.equal((await setDecision(project.id, 'include', (await workspaceKey(project.id)).key)).success, true);
+  // Renderer resumes showPackageModal (runPreScan=true) -> Package hydrates included deferred rows.
+  const { answer: hydrated } = await packageClickScan(project.id);
+  assert.equal(hydrated && hydrated.error, undefined, 'Package hydration succeeded');
   const imported = h.figmaRows(await h.projectById(project.id));
   assert.equal(imported.length, 3);
   // The diagnostics setting is part of the reviewed settings, so it is set
@@ -3153,10 +3171,10 @@ test(`OC-06 (${BACKEND}) a click whose import released only part of the file can
   // refused anyway, and the review must not list a partial Figma import.
   const project = await h.createSfiProject('OC06 Partial', 'FA');
   h.setToken('synthetic-token');
-  h.setFetchHandler(async (rawUrl) => (String(rawUrl).includes('FA-2.png')
-    ? { ok: false, status: 500, json: async () => ({}) }
-    : { ok: true, status: 200, buffer: async () => Buffer.from(`synthetic ${String(rawUrl).split('?')[0]}`), json: async () => ({}) }));
-  h.setScanResult(h.sfiScanResult('FA', [0, 1, 2].map(index => h.sfiAsset('FA', index))));
+  h.setScanResult(h.sfiScanResult('FA', [0, 1].map(index => cachedSfiAsset('FA', index)), {
+    assetFetchStatus: 'failed',
+    assetFetchFailureReason: 'incomplete',
+  }));
   const { answer } = await packageClickScan(project.id);
   assert.match(String(answer && answer.error), /could not securely retrieve all Figma assets/i, 'the click reports the failed retrieval');
   assert.equal(h.figmaRows(await h.projectById(project.id)).length, 2, 'the incomplete release published the rows it had');

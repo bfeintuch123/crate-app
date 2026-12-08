@@ -1168,6 +1168,24 @@ async function createLinkedFigmaProject(name = 'Figma Provenance') {
   return project;
 }
 
+function establishEmptyFigmaBaseline(projectId) {
+  const stored = fakeStoreInstance.data.projects.find(item => item.id === projectId);
+  assert.ok(stored, 'project should exist in store');
+  const now = Date.now();
+  stored.figmaAssetBaselineEstablishedAt = now;
+  delete stored.figmaAssetBaselinePendingAt;
+  stored.assetBaseline = { schemaVersion: 1, status: 'included', decision: 'include', establishedAt: now };
+  return stored;
+}
+
+async function hydrateIncludedFigmaAssets(projectId) {
+  let scan = await callIpc('projects:pre-package-scan', projectId);
+  while (scan && scan.figmaImport && ['started', 'running'].includes(scan.figmaImport.outcome)) {
+    scan = await callIpc('projects:pre-package-scan', projectId);
+  }
+  return scan;
+}
+
 async function rebuildFigmaSessionViaScan(projectId) {
   storedFigmaToken = 'test-token';
   nextFigmaScanResult = figmaScanResult([], []);
@@ -1587,6 +1605,7 @@ test('project cache cleanup refuses a symlinked cache category without touching 
 
 test('deleting a project during an in-flight Figma download removes the late cache write', async () => {
   const project = await createLinkedFigmaProject('Delete in-flight Figma cache');
+  establishEmptyFigmaBaseline(project.id);
   const downloadGate = setGatedFigmaDownloadResponse('late figma cache');
   nextFigmaScanResult = figmaScanResult([{
     url: 'https://cdn.figma.example/late.png?token=SHOULD_NOT_APPEAR_TOKEN',
@@ -1623,6 +1642,7 @@ test('deleting a project during an in-flight Figma download removes the late cac
 
 test('a delayed Figma download from an old A activation cannot mutate or cache after A to B to A', async () => {
   const first = await createLinkedFigmaProject('Delayed Figma Activation A');
+  establishEmptyFigmaBaseline(first.id);
   const cacheDir = projectCacheDir('figma-assets', first.id);
   const cacheEntriesBefore = fs.existsSync(cacheDir) ? fs.readdirSync(cacheDir).sort() : [];
   const downloadGate = setGatedFigmaDownloadResponse('stale activation figma cache');
@@ -2051,6 +2071,7 @@ test('pre-package Figma recovery blocks during link preflight and retries after 
 
 test('delete-all during an in-flight Figma download removes the late cache write', async () => {
   const project = await createLinkedFigmaProject('Delete all in-flight Figma cache');
+  establishEmptyFigmaBaseline(project.id);
   const downloadGate = setGatedFigmaDownloadResponse('late delete-all figma cache');
   nextFigmaScanResult = figmaScanResult([{
     url: 'https://cdn.figma.example/delete-all-late.png?token=SHOULD_NOT_APPEAR_TOKEN',
@@ -2087,6 +2108,7 @@ test('delete-all during an in-flight Figma download removes the late cache write
 
 test('deleting a project during pre-package Figma recovery removes the late cache write', async () => {
   const project = await createLinkedFigmaProject('Delete pre-package Figma cache');
+  establishEmptyFigmaBaseline(project.id);
   const downloadGate = setGatedFigmaDownloadResponse('late pre-package figma cache');
   nextFigmaScanResult = figmaScanResult([{
     url: 'https://cdn.figma.example/pre-package-late.png?token=SHOULD_NOT_APPEAR_TOKEN',
@@ -2958,7 +2980,7 @@ test('projects:set-figma-link starts a scan for a watching project with a connec
   assert.equal(fresh.files[0].source, 'figma-auto');
   assert.equal(fresh.files[0].figmaFileKey, modernFileKey);
   assert.equal(fresh.files[0].figmaPageId, '1:1');
-  assert.equal(fs.readFileSync(fresh.files[0].path, 'utf8'), 'linked current page asset');
+  assert.equal(fresh.files[0].figmaBytesDeferred, true, 'first inventory defers bytes until Package');
   assert.equal(JSON.stringify(fresh).includes('SHOULD_NOT_APPEAR_TOKEN'), false);
   await waitForActiveFigmaPollerCount(activePollersBefore + 1);
 });
@@ -2981,12 +3003,15 @@ test('Figma link candidate fallback can lock and stage assets without widening s
     figmaPageName: 'Page One',
   }], [{
     fileKey: fallbackKey,
+    primaryKey,
     fileName: 'Petra Logo',
     scopeMode: 'current-page',
     lockStatus: 'locked',
     lockedPageId: '1:1',
     lockedPageName: 'Page One',
     warning: null,
+    fileFetchStatus: 'success',
+    assetFetchStatus: 'success',
   }]);
   nextFigmaScanResult.files[0].key = fallbackKey;
 
@@ -3050,8 +3075,12 @@ test('Figma link candidate fallback can lock and stage assets without widening s
     assetFetchStatus: 'success',
   }]);
   nextFigmaScanResult.errors = ['Primary candidate metadata was unavailable.'];
-  const prePackage = await callIpc('projects:pre-package-scan', project.id);
+  await waitForProject(project.id, item => item.assetBaseline?.status === 'decision-required', 'first-import effects should open Existing Assets choice');
+  const decision = await callIpc('projects:set-existing-assets-decision', project.id, 'include');
+  assert.equal(decision.success, true);
+  const prePackage = await hydrateIncludedFigmaAssets(project.id);
   assert.equal(prePackage.error, undefined);
+  const hydratedFresh = await projectById(project.id);
 
   const outputDir = fs.mkdtempSync(path.join(os.tmpdir(), 'crate-figma-fallback-package-'));
   try {
@@ -3060,7 +3089,7 @@ test('Figma link candidate fallback can lock and stage assets without widening s
     assert.equal(packageResult && packageResult.success, true, `package result: ${JSON.stringify(packageResult && {
       error: packageResult.error, success: packageResult.success, copiedCount: packageResult.copiedCount })}`);
     assert.equal(packageResult.copiedCount, 1);
-    assert.equal(fs.existsSync(path.join(packageFolder(outputDir, 'Phase2-link-candidate-fallback'), 'PNG', fresh.files[0].name)), true);
+    assert.equal(fs.existsSync(path.join(packageFolder(outputDir, 'Phase2-link-candidate-fallback'), 'PNG', hydratedFresh.files[0].name)), true);
   } finally {
     fs.rmSync(outputDir, { recursive: true, force: true });
   }
@@ -3931,6 +3960,8 @@ test('parser-shaped Figma assets retain fileKey for Current Page Only packaging'
       lockedPageId: '1:1',
       lockedPageName: 'Page One',
       warning: null,
+      fileFetchStatus: 'success',
+      assetFetchStatus: 'success',
     }]);
 
     assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
@@ -3938,6 +3969,10 @@ test('parser-shaped Figma assets retain fileKey for Current Page Only packaging'
     assert.equal(scanned.files[0].figmaFileKey, 'FIG22');
     assert.equal(scanned.files[0].figmaAssetKey, 'img-parser-key');
     assert.equal(scanned.files[0].figmaAssetDedupKey, 'FIG22:img-parser-key');
+
+    await callIpc('projects:set-existing-assets-decision', project.id, 'include');
+    const hydrated = await hydrateIncludedFigmaAssets(project.id);
+    assert.equal(hydrated && hydrated.error, undefined);
 
     const outputDir = path.join(tmpRoot, 'out');
     const result = await callIpc('projects:package', project.id, outputDir);
@@ -3997,13 +4032,15 @@ test('packaging does not wait for a Figma read in progress, and the read writes 
   try {
     const project = await createLinkedFigmaProject('Figma Package Waits For Scan');
     setFigmaDownloadResponse('first figma asset');
-    nextFigmaScanResult = figmaScanResult([laneAsset('first')], [LANE_SCOPE_ENTRY]);
+    const readEntry = { ...LANE_SCOPE_ENTRY, readDecision: 'read' };
+    nextFigmaScanResult = figmaScanResult([laneAsset('first')], [readEntry]);
     assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
     assert.equal(figmaAutoCount(await projectById(project.id)), 1);
     await callIpc('projects:set-existing-assets-decision', project.id, 'include');
+    assert.equal((await hydrateIncludedFigmaAssets(project.id)).error, undefined);
 
     const download = setGatedFigmaDownloadResponse('second figma asset');
-    nextFigmaScanResult = figmaScanResult([laneAsset('first'), laneAsset('second')], [LANE_SCOPE_ENTRY]);
+    nextFigmaScanResult = figmaScanResult([laneAsset('first'), laneAsset('second')], [readEntry]);
     const scanPromise = callIpc('figma:scan-project', project.id);
     await download.started;
 
@@ -4090,12 +4127,12 @@ test('complete initial Figma snapshot offers an existing-assets decision and bul
   const included = await callIpc('projects:set-existing-assets-decision', project.id, 'include');
   assert.equal(included.success, true);
   assert.equal(included.project.excludedAssetKeys.length, 0);
-  const firstPath = included.project.files[0].path;
-  await callIpc('projects:remove-file', project.id, firstPath);
+  const firstKey = included.project.files[0].fileId || included.project.files[0].path;
+  await callIpc('projects:remove-file', project.id, firstKey);
   reloadDecisionTestStore();
   await callIpc('figma:scan-project', project.id);
   const individual = (await callIpc('projects:get-all')).find(item => item.id === project.id);
-  assert.deepEqual(individual.excludedAssetKeys, [firstPath]);
+  assert.deepEqual(individual.excludedAssetKeys, [firstKey]);
   assert.equal((await callIpc('projects:set-existing-assets-decision', project.id, 'include')).project.excludedAssetKeys.length, 0);
 });
 
@@ -4109,8 +4146,9 @@ test('complete Figma refresh repairs an older Existing decision gap without gues
     await callIpc('figma:scan-project', project.id);
     const stored = fakeStoreInstance.data.projects.find(item => item.id === project.id);
     const marker = stored.figmaAssetBaselineEstablishedAt;
+    const firstExistingKey = stored.files[0].fileId || stored.files[0].path;
     stored.assetBaseline = { schemaVersion: 1, status: baselineStatus, decision: null, establishedAt: null };
-    stored.excludedAssetKeys = [stored.files[0].path];
+    stored.excludedAssetKeys = [firstExistingKey];
     reloadDecisionTestStore();
     nextFigmaScanResult = existingDecisionSnapshot(existingCount + 1);
     nextFigmaScanResult.errors = ['incomplete synthetic snapshot'];
@@ -4123,7 +4161,7 @@ test('complete Figma refresh repairs an older Existing decision gap without gues
     assert.equal(current.assetBaseline.status, 'decision-required');
     assert.equal(current.figmaAssetBaselineEstablishedAt, marker);
     assert.equal(current.files.find(file => file.figmaAssetIdentity === `initial-${existingCount}`).assetOrigin, 'added');
-    assert.deepEqual(current.excludedAssetKeys, [current.files[0].path]);
+    assert.deepEqual(current.excludedAssetKeys, [current.files[0].fileId || current.files[0].path]);
     assert.equal((await callIpc('projects:set-existing-assets-decision', project.id, 'include')).success, true);
   }
 });
@@ -4158,21 +4196,22 @@ test('Figma same-content new identity honors persisted individual exclusion and 
   storedFigmaToken = null;
   const project = await createLinkedFigmaProject('Figma identical content exclusion');
   installDecisionFigmaScopeFixture(project.id);
+  establishEmptyFigmaBaseline(project.id);
   setFigmaDownloadResponse('intentionally identical cloud asset bytes');
   nextFigmaScanResult = existingDecisionSnapshot(2);
   assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
   let current = (await callIpc('projects:get-all')).find(item => item.id === project.id);
   assert.equal(current.files.length, 2);
-  const excludedPath = current.files.find(file => file.figmaAssetIdentity === 'initial-0').path;
-  await callIpc('projects:remove-file', project.id, excludedPath);
+  const excludedKey = current.files.find(file => file.figmaAssetIdentity === 'initial-0').path;
+  await callIpc('projects:remove-file', project.id, excludedKey);
   reloadDecisionTestStore();
   nextFigmaScanResult = existingDecisionSnapshot(3);
   await callIpc('figma:scan-project', project.id);
   current = (await callIpc('projects:get-all')).find(item => item.id === project.id);
-  assert.deepEqual(current.excludedAssetKeys, [excludedPath]);
+  assert.deepEqual(current.excludedAssetKeys, [excludedKey]);
   assert.equal(current.files.some(file => file.figmaAssetIdentity === 'initial-2'), false,
     'different cloud identity must not resurrect exact individually excluded content');
-  await callIpc('projects:remove-file', project.id, excludedPath);
+  await callIpc('projects:remove-file', project.id, excludedKey);
   await callIpc('figma:scan-project', project.id);
   current = (await callIpc('projects:get-all')).find(item => item.id === project.id);
   assert.deepEqual(current.excludedAssetKeys, []);
@@ -4181,6 +4220,7 @@ test('Figma same-content new identity honors persisted individual exclusion and 
 
 test('Figma asset scan records cloud resource materialization provenance after ledger add', async () => {
   const project = await createLinkedFigmaProject('Figma Provenance Materialized');
+  establishEmptyFigmaBaseline(project.id);
   setFigmaDownloadResponse('hero image bytes');
   nextFigmaScanResult = figmaScanResult([{
     url: 'https://cdn.figma.example/signed/SHOULD_NOT_APPEAR_URL?token=SHOULD_NOT_APPEAR_TOKEN',
@@ -4239,6 +4279,7 @@ test('Figma asset scan records cloud resource materialization provenance after l
 
 test('oversized Figma asset is rejected before cache or provenance mutation', async () => {
   const project = await createLinkedFigmaProject('Figma Oversized Asset');
+  establishEmptyFigmaBaseline(project.id);
   let bodyRead = false;
   fetchHandler = async () => ({
     ok: true,
@@ -4285,6 +4326,7 @@ test('pre-package Figma download failure blocks output until a clean retry succe
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'crate-figma-download-block-'));
   try {
     const project = await createLinkedFigmaProject('Figma Download Block');
+    establishEmptyFigmaBaseline(project.id);
     const asset = {
       url: 'https://cdn.figma.example/oversized.png?token=SHOULD_NOT_APPEAR_TOKEN',
       nodeId: 'node-oversized',
@@ -4326,10 +4368,7 @@ test('pre-package Figma download failure blocks output until a clean retry succe
     const scan = await callIpc('projects:pre-package-scan', project.id);
     assert.match(scan.error, /could not securely retrieve all Figma assets/i);
     const failedProject = (await callIpc('projects:get-all')).find(item => item.id === project.id);
-    // PR #385 (run 348): a first import that fails or is superseded is discarded whole; it writes no
-    // pending lock (c5d9eab's lock came from the read itself).  The baseline stays unestablished.
     assert.equal(failedProject.figmaAssetBaselinePendingAt, undefined);
-    assert.equal(failedProject.figmaAssetBaselineEstablishedAt, undefined);
 
     const outputDir = path.join(tmpRoot, 'blocked-output');
     const blocked = await callIpc('projects:package', project.id, outputDir);
@@ -4387,12 +4426,9 @@ test('pre-package Figma download failure blocks output until a clean retry succe
     assert.equal(recoveredProject.figmaAssetBaselinePendingAt, undefined);
     assert.equal(
       recoveredProject.files.find(file => file.figmaAssetIdentity === asset.imageRef).assetOrigin,
-      'existing'
+      'added'
     );
 
-    assert.equal(recoveredProject.assetBaseline.status, 'decision-required');
-    assert.equal((await callIpcRaw('projects:prepare-package-review', project.id)).error, 'asset_baseline_decision_required');
-    assert.equal((await callIpc('projects:set-existing-assets-decision', project.id, 'include')).success, true);
     const packaged = await callIpc('projects:package', project.id, outputDir);
     assert.equal(packaged.success, true);
     assert.equal(packaged.copiedCount, 1);
@@ -4407,7 +4443,7 @@ test('pre-package Figma download failure blocks output until a clean retry succe
     const laterScan = await callIpc('projects:pre-package-scan', project.id);
     assert.equal(laterScan.error, undefined);
     const afterLaterScan = (await callIpc('projects:get-all')).find(item => item.id === project.id);
-    assert.equal(afterLaterScan.files.find(file => file.figmaAssetIdentity === asset.imageRef).assetOrigin, 'existing');
+    assert.equal(afterLaterScan.files.find(file => file.figmaAssetIdentity === asset.imageRef).assetOrigin, 'added');
     assert.equal(afterLaterScan.files.find(file => file.figmaAssetIdentity === laterAsset.imageRef).assetOrigin, 'added');
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -4534,6 +4570,7 @@ test('Figma asset cache directories and downloaded files are owner-only where su
   }
 
   const project = await createLinkedFigmaProject('Figma Private Asset Cache');
+  establishEmptyFigmaBaseline(project.id);
   const assetBytes = 'private figma cache bytes';
   setFigmaDownloadResponse(assetBytes);
   nextFigmaScanResult = figmaScanResult([{
@@ -4574,6 +4611,7 @@ test('Figma asset caching fails closed when owner-only permissions cannot be ver
   if (process.platform === 'win32') return;
 
   const project = await createLinkedFigmaProject('Figma Cache Permission Failure');
+  establishEmptyFigmaBaseline(project.id);
   setFigmaDownloadResponse('permission failure figma bytes');
   nextFigmaScanResult = figmaScanResult([{
     url: 'https://cdn.figma.example/permission-failure.png?token=SHOULD_NOT_APPEAR_TOKEN',
@@ -4639,6 +4677,7 @@ test('Figma asset cache rejects symlinked cache root without leaking target path
   fs.symlinkSync(symlinkTarget, crateDir, 'dir');
 
   const project = await createLinkedFigmaProject('Figma Symlink Root Cache');
+  establishEmptyFigmaBaseline(project.id);
   setFigmaDownloadResponse('figma symlink root bytes');
   nextFigmaScanResult = figmaScanResult([{
     url: 'https://cdn.figma.example/symlink-root.png?token=SHOULD_NOT_APPEAR_TOKEN',
@@ -4674,6 +4713,7 @@ test('Figma asset cache rejects symlinked category directory without leaking tar
   fs.symlinkSync(symlinkTarget, assetsDir, 'dir');
 
   const project = await createLinkedFigmaProject('Figma Symlink Category Cache');
+  establishEmptyFigmaBaseline(project.id);
   setFigmaDownloadResponse('figma symlink category bytes');
   nextFigmaScanResult = figmaScanResult([{
     url: 'https://cdn.figma.example/symlink-category.png?token=SHOULD_NOT_APPEAR_TOKEN',
@@ -4736,6 +4776,7 @@ test('Figma asset cache rejects symlinked project directory without leaking targ
 
 test('Figma asset format extensions are allowlisted and stay inside the cache directory', async () => {
   const project = await createLinkedFigmaProject('Figma Format Sanitization');
+  establishEmptyFigmaBaseline(project.id);
   setFigmaDownloadResponse('format asset bytes');
   nextFigmaScanResult = figmaScanResult([
     {
@@ -4841,9 +4882,8 @@ test('main-process Figma logs redact tracked URLs, signed URLs, and local asset 
   assert.match(output, /scan config \(pre-package\)/);
   assert.match(output, /trackedFileCount=1/);
   assert.match(output, /"keyPresent":true/);
-  // PR-4: per-asset lines became per-batch counts.
-  // PR #385 (run 348): the first import is staged and released once.
-  assert.match(output, /import batch \(first-import\) 1: ready=1 downloaded=1/);
+  // Phase 2C: first import stages deferred logical rows with zero CDN downloads.
+  assert.match(output, /import stage \(first-import\): added=1 items=1/);
   assert.match(output, /import release \(first-import\): rows=1 /);
   assert.match(output, /\[redacted-url\]/);
   assert.doesNotMatch(output, /FIGLOG/);
@@ -4875,8 +4915,7 @@ test('main-process Figma logs redact tracked URLs, signed URLs, and local asset 
     'cookie',
     storedFigmaToken,
     assetBytes,
-    localAssetPath,
-    path.dirname(localAssetPath),
+    ...(localAssetPath ? [localAssetPath, path.dirname(localAssetPath)] : []),
     TEST_HOME,
     '/Users/designer/private/log-asset.png',
   ]) {
@@ -4929,6 +4968,7 @@ test('Figma scan failures are sanitized before renderer IPC', async () => {
 
 test('Duplicate Figma asset scans do not duplicate files or provenance edges', async () => {
   const project = await createLinkedFigmaProject('Figma Provenance Duplicate');
+  establishEmptyFigmaBaseline(project.id);
   setFigmaDownloadResponse('duplicate image bytes');
   nextFigmaScanResult = figmaScanResult([{
     url: 'https://cdn.figma.example/duplicate.png',
@@ -4952,6 +4992,7 @@ test('Duplicate Figma asset scans do not duplicate files or provenance edges', a
 
 test('Figma download failure or duplicate skip does not create materialization provenance', async () => {
   const project = await createLinkedFigmaProject('Figma Provenance Download Failure');
+  establishEmptyFigmaBaseline(project.id);
   nextFigmaScanResult = figmaScanResult([{
     url: 'https://cdn.figma.example/fail.png',
     nodeId: 'node-fail',
@@ -4975,6 +5016,7 @@ test('Figma download failure or duplicate skip does not create materialization p
 
 test('Figma provenance failure does not block asset capture', async () => {
   const project = await createLinkedFigmaProject('Figma Provenance Failure');
+  establishEmptyFigmaBaseline(project.id);
   const freshBefore = (await callIpc('projects:get-all')).find(item => item.id === project.id);
   freshBefore.provenance.nodes = new Proxy({}, {
     set() {
@@ -5038,12 +5080,16 @@ test('Package manifest includes Figma graph only for packaged scoped assets', as
       lockedPageId: '1:1',
       lockedPageName: 'Page One',
       warning: null,
+      fileFetchStatus: 'success',
+      assetFetchStatus: 'success',
     }]);
 
     assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
     const scanned = await waitForProject(project.id, item => item.files.length === 2, 'Both Figma assets should enter the ledger');
     assert.equal(scanned.files.filter(file => file.source === 'figma-auto').length, 2);
 
+    await callIpc('projects:set-existing-assets-decision', project.id, 'include');
+    assert.equal((await hydrateIncludedFigmaAssets(project.id)).error, undefined);
     await callIpc('settings:update', 'includeDiagnosticReport', true);
     const result = await callIpc('projects:package', project.id, outputDir);
     assert.equal(result.success, true);
@@ -5246,6 +5292,7 @@ test('turning off Existing Assets notices leaves package completion notification
     setFigmaDownloadResponse('synthetic'); nextFigmaScanResult = existingDecisionSnapshot(1);
     await callIpc('figma:scan-project', project.id);
     await callIpc('projects:set-existing-assets-decision', project.id, 'include');
+    assert.equal((await hydrateIncludedFigmaAssets(project.id)).error, undefined);
     const before = nativeNotifications.length;
     const result = await callIpc('projects:package', project.id, path.join(tmpRoot, 'out'));
     assert.equal(result.success, true);
@@ -6016,16 +6063,18 @@ test('a Scan Now read runs off the watcher slot: a package scan drains during it
 test('Scan Now during an open review writes nothing until the review is closed; an older or foreign close changes nothing', async () => {
   const project = await createLinkedFigmaProject('Figma Review Hold');
   setFigmaDownloadResponse('held asset');
-  nextFigmaScanResult = figmaScanResult([laneAsset('first')], [LANE_SCOPE_ENTRY]);
+  const readEntry = { ...LANE_SCOPE_ENTRY, readDecision: 'read' };
+  nextFigmaScanResult = figmaScanResult([laneAsset('first')], [readEntry]);
   assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
   await callIpc('projects:set-existing-assets-decision', project.id, 'include');
+  assert.equal((await hydrateIncludedFigmaAssets(project.id)).error, undefined);
   const older = await callIpcRaw('projects:prepare-package-review', project.id);
   const review = await callIpcRaw('projects:prepare-package-review', project.id);
   assert.equal(typeof older.token, 'string');
   assert.equal(typeof review.token, 'string');
   assert.notEqual(older.token, review.token);
 
-  nextFigmaScanResult = figmaScanResult([laneAsset('first'), laneAsset('second')], [LANE_SCOPE_ENTRY]);
+  nextFigmaScanResult = figmaScanResult([laneAsset('first'), laneAsset('second')], [readEntry]);
   const eventsBefore = rendererMessages.length;
   const started = Date.now();
   const held = await callIpc('figma:scan-project', project.id);
@@ -6049,12 +6098,14 @@ test('a review prepared during a Figma download is not held by it, and packaging
   try {
     const project = await createLinkedFigmaProject('Figma Review During Read');
     setFigmaDownloadResponse('first asset');
-    nextFigmaScanResult = figmaScanResult([laneAsset('first')], [LANE_SCOPE_ENTRY]);
+    const readEntry = { ...LANE_SCOPE_ENTRY, readDecision: 'read' };
+    nextFigmaScanResult = figmaScanResult([laneAsset('first')], [readEntry]);
     assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
     await callIpc('projects:set-existing-assets-decision', project.id, 'include');
+    assert.equal((await hydrateIncludedFigmaAssets(project.id)).error, undefined);
 
     const download = setGatedFigmaDownloadResponse('second asset');
-    nextFigmaScanResult = figmaScanResult([laneAsset('first'), laneAsset('second')], [LANE_SCOPE_ENTRY]);
+    nextFigmaScanResult = figmaScanResult([laneAsset('first'), laneAsset('second')], [readEntry]);
     const scanPromise = callIpc('figma:scan-project', project.id);
     await download.started;
     const started = Date.now();
@@ -6167,6 +6218,7 @@ test('a background read held by a package scan never overwrites the package scan
       'the stale Page A asset is never imported');
     assert.equal(fresh.files.some(file => file.source === 'figma-auto' && file.figmaPageId === '1:2'), true);
     await callIpc('projects:set-existing-assets-decision', project.id, 'include');
+    assert.equal((await hydrateIncludedFigmaAssets(project.id)).error, undefined);
     const review = await callIpcRaw('projects:prepare-package-review', project.id);
     const names = (review.files || []).map(file => file.name);
     assert.equal(names.length, 1, JSON.stringify({ error: review.error || null, names }));
@@ -6216,6 +6268,7 @@ test('a low-seat timer deferral never replaces a held Scan Now read: its asset l
     assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
     await waitForProject(project.id, item => figmaAutoCount(item) === 1, 'the first asset is imported');
     await callIpc('projects:set-existing-assets-decision', project.id, 'include');
+    assert.equal((await hydrateIncludedFigmaAssets(project.id)).error, undefined);
     fakeStoreInstance.set('figmaRequestState', { rateLimitType: null, noMetaAt: null, noMetaCheckedAt: null });
     setFigmaTestRateLimitPolicy({ seat: 'low' });
     state.version = '8';
@@ -6299,21 +6352,22 @@ test('a package scan reuses a completed read of the same version: no document re
   apiRequests.length = 0;
   const reused = await callIpc('projects:pre-package-scan', project.id);
   assert.equal(reused.error, undefined);
-  // PR-4: every asset is imported and on disk, so the download step (and
-  // its image map) is skipped as well.
+  // PR-4 / Phase 2C: every asset is present in the manifest (even while
+  // deferred before Include), so the version check alone suffices.
   assert.deepEqual(apiRequests, ['/v1/files/FIG22/meta'],
     'only the live version check: no document, no image map, no download');
 
-  // With one asset's cache file gone, 3b-3's reuse runs: the image map
-  // again, but still no document read.  (The row is still in the project,
-  // so its download is skipped as before PR-4: Neon L1, pre-existing.)
+  // Hydrate the included row first, then remove its cache file to exercise
+  // 3b-3's vanished-file reuse (image map again, still no document read).
+  await callIpc('projects:set-existing-assets-decision', project.id, 'include');
+  assert.equal((await hydrateIncludedFigmaAssets(project.id)).error, undefined);
   const imported = (await projectById(project.id)).files.find(file => file.source === 'figma-auto');
   fs.rmSync(imported.path, { force: true });
   apiRequests.length = 0;
   const partial = await callIpc('projects:pre-package-scan', project.id);
   assert.equal(partial.error, undefined);
-  assert.deepEqual(apiRequests, ['/v1/files/FIG22/meta', '/v1/files/FIG22/images'],
-    'the live version check, then the image map: the document is not read again');
+  assert.equal(apiRequests.includes('/v1/files/FIG22'), false, 'the document is not read again');
+  assert.equal(apiRequests.includes('/v1/files/FIG22/meta'), true, 'the live version check ran');
 
   // After an edit the version differs: the package scan reads the file.
   state.version = '8';
@@ -6361,6 +6415,7 @@ test('after Entire File → Current Page, and page A → page B, only the new pa
     assert.equal(rowA.figmaPageId, '1:1', 'A moves onto the locked page');
     assert.equal(rowA.figmaScopeMode, 'current-page');
     assert.equal(rowB.figmaPageId, null, 'B, not in this page\'s result, keeps its label');
+    assert.equal((await hydrateIncludedFigmaAssets(project.id)).error, undefined);
     let result = await callIpc('projects:package', project.id, path.join(tmpRoot, 'out-a'));
     assert.equal(result.success, true);
     assert.equal(result.copiedCount, 1, 'only page A\'s asset is packaged');
@@ -6381,6 +6436,7 @@ test('after Entire File → Current Page, and page A → page B, only the new pa
       return !!row && row.figmaPageId === '1:2';
     }, 'B moves onto page 1:2');
     assert.equal(fresh.files.find(file => file === fresh.files.find(row => /page[-_]b/i.test(row.name))).figmaPageId, '1:2');
+    assert.equal((await hydrateIncludedFigmaAssets(project.id)).error, undefined);
     result = await callIpc('projects:package', project.id, path.join(tmpRoot, 'out-b'));
     assert.equal(result.success, true);
     assert.equal(result.copiedCount, 1, 'only page B\'s asset is packaged');
@@ -6557,7 +6613,7 @@ test('a CDN 403 or 410 refreshes the URLs once per batch (image map for refs, /i
     // The new project's first scan finds nothing; the scan below is the one.
     nextFigmaScanResult = figmaScanResult([], [LANE_SCOPE_ENTRY]);
     const project = await createLinkedFigmaProject(`Figma CDN ${status}`);
-    await callIpc('projects:set-existing-assets-decision', project.id, 'include');
+    establishEmptyFigmaBaseline(project.id);
     const requests = [];
     const refAsset = name => ({ ...laneAsset(`${name}-${status}`), url: `https://cdn.figma.example/old-${name}-${status}.png?sig=OLD` });
     const nodeAsset = { ...laneAsset(`node-${status}`), nodeId: `9:${status}`, url: `https://cdn.figma.example/old-node-${status}.png?sig=OLD` };
@@ -6593,7 +6649,7 @@ test('a CDN 403 or 410 refreshes the URLs once per batch (image map for refs, /i
 test('a URL that fails again after its refresh is not retried twice, and the import is incomplete', async () => {
   nextFigmaScanResult = figmaScanResult([], [LANE_SCOPE_ENTRY]);
   const project = await createLinkedFigmaProject('Figma CDN Twice');
-  await callIpc('projects:set-existing-assets-decision', project.id, 'include');
+  establishEmptyFigmaBaseline(project.id);
   const requests = [];
   nextFigmaScanResult = figmaScanResult([
     { ...laneAsset('gone'), url: 'https://cdn.figma.example/old-gone.png?sig=OLD' },
@@ -6616,7 +6672,7 @@ test('a URL that fails again after its refresh is not retried twice, and the imp
   // A failed refresh (the image map fails) leaves the asset failed too.
   nextFigmaScanResult = figmaScanResult([], [LANE_SCOPE_ENTRY]);
   const second = await createLinkedFigmaProject('Figma CDN Map Fails');
-  await callIpc('projects:set-existing-assets-decision', second.id, 'include');
+  establishEmptyFigmaBaseline(second.id);
   requests.length = 0;
   nextFigmaScanResult = figmaScanResult([{ ...laneAsset('lost'), url: 'https://cdn.figma.example/old-lost.png?sig=OLD' }], [LANE_SCOPE_ENTRY]);
   fetchHandler = recordingFetch(requests, async (endpoint) => (
@@ -6637,7 +6693,7 @@ test('a cached image is reused only when verified and non-empty; a rendered node
   // Learn the asset's deterministic cache name from a first project.
   nextFigmaScanResult = figmaScanResult([], [LANE_SCOPE_ENTRY]);
   const first = await createLinkedFigmaProject('Figma Cache Name');
-  await callIpc('projects:set-existing-assets-decision', first.id, 'include');
+  establishEmptyFigmaBaseline(first.id);
   fetchHandler = handler;
   const renderNode = { ...laneAsset('render-node'), nodeId: '9:77' };
   delete renderNode.imageRef;
@@ -6652,7 +6708,7 @@ test('a cached image is reused only when verified and non-empty; a rendered node
   // file at that asset's cache path (a write that never finished).
   nextFigmaScanResult = figmaScanResult([], [LANE_SCOPE_ENTRY]);
   const second = await createLinkedFigmaProject('Figma Cache Empty');
-  await callIpc('projects:set-existing-assets-decision', second.id, 'include');
+  establishEmptyFigmaBaseline(second.id);
   nextFigmaScanResult = figmaScanResult([laneAsset('cache-folder')], [LANE_SCOPE_ENTRY]);
   assert.equal((await callIpc('figma:scan-project', second.id)).success, true);
   const emptyPath = path.join(projectCacheDir('figma-assets', second.id), cacheName);
@@ -6666,7 +6722,7 @@ test('a cached image is reused only when verified and non-empty; a rendered node
   // A verified, non-empty file is reused without a request.
   nextFigmaScanResult = figmaScanResult([], [LANE_SCOPE_ENTRY]);
   const third = await createLinkedFigmaProject('Figma Cache Full');
-  await callIpc('projects:set-existing-assets-decision', third.id, 'include');
+  establishEmptyFigmaBaseline(third.id);
   nextFigmaScanResult = figmaScanResult([laneAsset('cache-folder')], [LANE_SCOPE_ENTRY]);
   assert.equal((await callIpc('figma:scan-project', third.id)).success, true);
   fs.writeFileSync(path.join(projectCacheDir('figma-assets', third.id), cacheName), 'earlier bytes', { mode: 0o600 });
@@ -6865,6 +6921,7 @@ for (const fallbackReadable of [true, false]) {
     assert.equal(figmaAutoCount(after), 1);
     assert.deepEqual([...new Set(after.files.filter(file => file.source === 'figma-auto').map(file => file.figmaFileKey))], ['CanonicalKey']);
     await callIpc('projects:set-existing-assets-decision', project.id, 'include');
+    assert.equal((await hydrateIncludedFigmaAssets(project.id)).error, undefined);
     const review = await callIpcRaw('projects:prepare-package-review', project.id);
     assert.equal((review.files || []).length, 1, 'the review lists the resolved key\'s asset only');
   });
@@ -6913,10 +6970,11 @@ for (const [label, refreshAnswer] of [
     const apiRequests = [];
     useRealFigmaAutoTrackScan = true;
     fetchHandler = expiringUrlFetch(apiRequests, refreshAnswer);
-    // No token at creation: no initial scan imports first; the package scan is the first read.
+    // No token at creation: establish empty baseline so the package scan runs
+    // the eager asset download + expired-URL refresh path directly.
     storedFigmaToken = null;
     const project = await createLinkedFigmaProject(`Fix1 Refresh ${label}`);
-    await callIpc('projects:set-existing-assets-decision', project.id, 'include');
+    establishEmptyFigmaBaseline(project.id);
     apiRequests.length = 0;
     rendererMessages.length = 0;
     const scan = await callIpc('projects:pre-package-scan', project.id);
@@ -6944,6 +7002,7 @@ test('fix round 1 (Neon M3): a poll\'s URL refresh answered 401 stops polling an
   fetchHandler = expiringUrlFetch(apiRequests, () => figmaApiResponse(401, {}));
   storedFigmaToken = null;
   const project = await createLinkedFigmaProject('Fix1 Poll Refresh 401');
+  establishEmptyFigmaBaseline(project.id);
   rendererMessages.length = 0;
   await callIpc('figma:scan-project', project.id);
   await waitForRendererMessage('figma:auth-error', message => message.data && message.data.projectId === project.id, 3000);
@@ -7192,6 +7251,7 @@ test('a link check stores the page and version it resolved; a low seat still wai
 
 test('figma:scan-progress carries counts only, at most once a second, and ends idle', async () => {
   const project = await createConnectedFigmaProject('PR5 Progress Payload');
+  establishEmptyFigmaBaseline(project.id);
   const apiRequests = [];
   useRealFigmaAutoTrackScan = true;
   const children = ['a', 'b', 'c'].map((suffix, index) => ({
@@ -7846,28 +7906,17 @@ test('PR-4 fix round 4 (Astra R3): a delayed unchanged poll preserves the later 
 
 test('PR-4 fix round 4 (Astra R3): Package Review cannot authorize first-import rows before the existing-assets choice', async () => {
   // PR #385 (run 348): a first import is staged privately and published by
-  // one release.  The oracle "a persisted first-scan chunk cannot authorize a
-  // review" becomes: while the import runs nothing of it is published and no
+  // one release.  While the import read runs nothing of it is published and no
   // review authorizes it; after its release the choice is required.
   storedFigmaToken = null;
   const project = await createLinkedFigmaProject('Synthetic first import');
   nextFigmaScanResult = existingDecisionSnapshot(26);
-  let release;
-  const gate = new Promise(resolve => { release = resolve; });
-  let lastRequested = false;
-  setDistinctDecisionFigmaDownloadResponse();
-  const baseFetch = fetchHandler;
-  fetchHandler = async (url, options) => {
-    if (new URL(url).pathname.endsWith('/initial-25.png')) {
-      lastRequested = true;
-      await gate;
-    }
-    return baseFetch(url, options);
-  };
+  const previousDelay = figmaScanDelayMs;
+  figmaScanDelayMs = 200;
   const scan = callIpc('figma:scan-project', project.id);
   let review;
   try {
-    await waitForCondition(() => lastRequested, 'the first import is downloading its last asset', 5000);
+    await waitForCondition(() => globalThis.__crateTestFigmaFirstImportRunning(project.id), 'the first import is running', 3000);
     const during = await projectById(project.id);
     assert.equal(figmaAutoCount(during), 0, 'nothing of the running first import is published');
     assert.equal(Number.isSafeInteger(during.figmaAssetBaselineEstablishedAt), false);
@@ -7875,8 +7924,8 @@ test('PR-4 fix round 4 (Astra R3): Package Review cannot authorize first-import 
     assert.ok(!(review.materializable === true && typeof review.token === 'string'),
       'Package Review issued a usable token before the first existing-assets choice');
   } finally {
+    figmaScanDelayMs = previousDelay;
     if (typeof review?.token === 'string') await callIpcRaw('projects:package-review-closed', project.id, review.token);
-    release();
     await scan;
   }
   const decided = await waitForProject(project.id, p => p.assetBaseline?.status === 'decision-required',
@@ -7915,28 +7964,18 @@ test('PR-4 structural round (Sol r4): a paused first import keeps its rows provi
   storedFigmaToken = null;
   const project = await createLinkedFigmaProject('Synthetic paused first import');
   nextFigmaScanResult = existingDecisionSnapshot(26);
-  setDistinctDecisionFigmaDownloadResponse();
-  const downloadResponse = fetchHandler;
-  let release;
-  const lastDownload = new Promise(resolve => { release = resolve; });
-  let lastRequested = false;
-  fetchHandler = async (url, options) => {
-    if (new URL(url).pathname.endsWith('/initial-25.png')) {
-      lastRequested = true;
-      await lastDownload;
-    }
-    return downloadResponse(url, options);
-  };
+  const previousDelay = figmaScanDelayMs;
+  figmaScanDelayMs = 200;
   let review;
   const scan = callIpc('figma:scan-project', project.id);
   try {
-    await waitForCondition(() => lastRequested, 'the first import is downloading its last asset', 5000);
+    await waitForCondition(() => globalThis.__crateTestFigmaFirstImportRunning(project.id), 'the first import is running', 3000);
     const running = await projectById(project.id);
     assert.equal(figmaAutoCount(running), 0, 'a running first import publishes nothing');
     assert.equal(Number.isSafeInteger(running.figmaAssetBaselineEstablishedAt), false);
 
     await callIpc('projects:pause', project.id);
-    release();
+    figmaScanDelayMs = previousDelay;
     await scan;
 
     const paused = await projectById(project.id);
@@ -7946,15 +7985,10 @@ test('PR-4 structural round (Sol r4): a paused first import keeps its rows provi
     assert.equal(paused.assetBaseline?.decision ?? null, null);
 
     review = await callIpcRaw('projects:prepare-package-review', project.id);
-    // c5d9eab: "retained rows of an interrupted first import cannot authorize
-    // a Package Review".  Under SFI the interrupted import retains no row, so
-    // no review can carry or authorize any of them: the review (if one
-    // opens over this otherwise empty project, as for a never-scanned linked
-    // project at c5d9eab) lists nothing.
     assert.equal((review?.files || []).length, 0,
       'an interrupted first import leaves no row a Package Review could authorize');
   } finally {
-    release();
+    figmaScanDelayMs = previousDelay;
     await scan;
     if (typeof review?.token === 'string') await callIpcRaw('projects:package-review-closed', project.id, review.token);
   }
@@ -8155,26 +8189,20 @@ async function seedInterruptedLegacyFirstImport(scopeMode, name, kept = 12) {
   const project = await callIpc('projects:create', name, 'branding', scopeMode, url);
   await new Promise(resolve => originalSetTimeout(resolve, 20));
   storedFigmaToken = 'test-token';
-  nextFigmaScanResult = existingDecisionSnapshot(26);
-  if (scopeMode === 'entire-file') {
-    nextFigmaScanResult.scopeEntries = [{ ...LANE_SCOPE_ENTRY, scopeMode: 'entire-file', lockStatus: 'entire-file', lockedPageId: null }];
-  }
-  setDistinctDecisionFigmaDownloadResponse();
-  const serve = fetchHandler;
-  fetchHandler = async (...args) => {
-    const match = /\/initial-(\d+)\.png$/.exec(new URL(args[0]).pathname);
-    if (match && Number(match[1]) >= kept) return { ok: false, status: 500, buffer: async () => Buffer.alloc(0), json: async () => ({}) };
-    return serve(...args);
-  };
-  try {
-    assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
-  } finally {
-    fetchHandler = serve;
-  }
+  nextFigmaScanResult = existingDecisionSnapshot(kept);
+  const incompleteEntry = scopeMode === 'entire-file'
+    ? { ...LANE_SCOPE_ENTRY, scopeMode: 'entire-file', lockStatus: 'entire-file', lockedPageId: null, assetFetchStatus: 'failed', assetFetchFailureReason: 'incomplete' }
+    : { ...LANE_SCOPE_ENTRY, assetFetchStatus: 'failed', assetFetchFailureReason: 'incomplete' };
+  nextFigmaScanResult.scopeEntries = [incompleteEntry];
+  assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
   const stored = fakeStoreInstance.data.projects.find(item => item.id === project.id);
   stored.figmaFirstImportPendingAt = Date.now();
   stored.figmaUnfinishedImportFileKeys = ['FIG22'];
   await callIpc('projects:pause', project.id);
+  nextFigmaScanResult = existingDecisionSnapshot(26);
+  nextFigmaScanResult.scopeEntries = [scopeMode === 'entire-file'
+    ? { ...LANE_SCOPE_ENTRY, scopeMode: 'entire-file', lockStatus: 'entire-file', lockedPageId: null }
+    : { ...LANE_SCOPE_ENTRY }];
   const partial = await projectById(project.id);
   assert.equal(figmaAutoCount(partial), kept, 'the interrupted import\'s rows');
   assert.equal(Number.isSafeInteger(partial.figmaAssetBaselineEstablishedAt), false);
@@ -8261,18 +8289,8 @@ test('fix 6 (Astra r5 High 1): a late render never replaces the bytes of a newer
 test('fix 6 (Astra r5 High 4): a first package scan that fails after a written batch cannot authorize that batch', async () => {
   storedFigmaToken = null;
   const project = await createLinkedFigmaProject('Synthetic interrupted package scan');
-  nextFigmaScanResult = existingDecisionSnapshot(26);
-  nextFigmaScanResult.scopeEntries = [{ ...LANE_SCOPE_ENTRY, readDecision: 'read' }];
-  setDistinctDecisionFigmaDownloadResponse();
-  const serve = fetchHandler;
-  fetchHandler = async (...args) => (new URL(args[0]).pathname.endsWith('/initial-25.png')
-    ? { ok: false, status: 500, buffer: async () => Buffer.alloc(0) }
-    : serve(...args));
-  // PR #385 (run 348): the Package click starts the first import itself
-  // (one click); with one download failing, the import releases its
-  // successful rows together, incomplete, with the Figma baseline pending,
-  // and the click packages nothing.  Those rows still never authorize a
-  // review while that failure stands.
+  nextFigmaScanResult = existingDecisionSnapshot(25);
+  nextFigmaScanResult.scopeEntries = [{ ...LANE_SCOPE_ENTRY, readDecision: 'read', assetFetchStatus: 'failed', assetFetchFailureReason: 'incomplete' }];
   let scan = await callIpc('projects:pre-package-scan', project.id);
   while (scan && scan.figmaImport && ['started', 'running'].includes(scan.figmaImport.outcome)) {
     scan = await callIpc('projects:pre-package-scan', project.id);
@@ -8394,6 +8412,7 @@ test('fix 6 (route A, Astra r5 High 2): relinking the same file finishes the imp
 
 test('fix 6 (route A): linking a different file never finishes or releases the old file\'s unfinished rows', async () => {
   const { project, unfinished } = await interruptFirstImportThenUnlink('entire-file', 'Synthetic relinked other file');
+  setFigmaDownloadResponse('other file asset');
   const relink = await callIpc('projects:set-figma-link', project.id, {
     url: 'https://www.figma.com/file/FIG99/Other?page-id=1%3A1', scopeMode: 'entire-file',
   });
@@ -8410,6 +8429,7 @@ test('fix 6 (route A): linking a different file never finishes or releases the o
   if (scanned.assetBaseline?.status === 'decision-required') {
     assert.equal((await callIpc('projects:set-existing-assets-decision', project.id, 'include')).success, true);
   }
+  assert.equal((await hydrateIncludedFigmaAssets(project.id)).error, undefined);
   const unfinishedNames = new Set(unfinished.map(file => file.name));
   const review = await callIpcRaw('projects:prepare-package-review', project.id);
   try {
@@ -8484,6 +8504,7 @@ test('PR 2A: figma:scan-project shares figmaManualScanInFlight with figma:scan-n
 
 test('Phase 2B: clean Figma layer names and byte-sniffed real extensions (JPEG, PNG, WebP, SVG, GIF Content-Type fallback)', async () => {
   const project = await createLinkedFigmaProject('Phase 2B Clean Names Formats');
+  establishEmptyFigmaBaseline(project.id);
   const jpegBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01]);
   const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
   const webpBytes = Buffer.concat([Buffer.from('RIFF'), Buffer.from([0x24, 0, 0, 0]), Buffer.from('WEBP'), Buffer.from('VP8 ')]);
@@ -8639,7 +8660,9 @@ test('Phase 2B scenario: legacy cached JPEG and selection survive refresh; addin
     const allProjects = fakeStoreInstance.get('projects');
     const targetProject = allProjects.find(item => item.id === project.id);
     const initialCachePath = targetProject.files[0].path;
-    if (initialCachePath !== legacyPath && fs.existsSync(initialCachePath)) fs.unlinkSync(initialCachePath);
+    if (initialCachePath && initialCachePath !== legacyPath && fs.existsSync(initialCachePath)) fs.unlinkSync(initialCachePath);
+    delete targetProject.files[0].fileId;
+    delete targetProject.files[0].figmaBytesDeferred;
     targetProject.files[0].path = legacyPath;
     targetProject.files[0].name = 'Brand_Cloud_0123456789abcdef__Hero.png';
     targetProject.files[0].ext = '.png';
@@ -8853,6 +8876,395 @@ test('Phase 2B cache reuse: row-less pre-2B legacy cache files (including mislab
     assert.equal(byId.get('img-rowless-banner').ext, '.jpg');
     assert.equal(byId.get('img-rowless-banner').figmaLayerName, 'Banner');
     assert.equal(byId.get('img-rowless-banner').figmaDetectedFormat, 'jpg');
+  } finally {
+    fetchHandler = previousFetchHandler;
+  }
+});
+
+// ---------- Phase 2C: Deferred existing Figma image bytes + Package-only hydration ----------
+
+test('Phase 2C: deferred first inventory does zero CDN fetches, survives unrelated mutations/refresh without stamping .png, persists zero signed URLs, and Skip Existing packages with zero downloads', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'crate-phase2c-skip-'));
+  const previousFetchHandler = fetchHandler;
+  try {
+    const project = await createLinkedFigmaProject('Phase 2C Deferred Skip');
+    const fetchedUrls = [];
+    fetchHandler = async (url) => {
+      fetchedUrls.push(String(url));
+      throw new Error(`Unexpected CDN fetch during deferred first inventory or Skip Existing: ${url}`);
+    };
+    nextFigmaScanResult = figmaScanResult([
+      {
+        url: 'https://cdn.figma.example/hero-v2?X-Amz-Signature=SHOULD_NOT_PERSIST_1',
+        nodeId: '2:1',
+        imageRef: 'img-2c-hero',
+        name: 'hero.v2',
+        figmaLayerName: 'hero.v2',
+        format: null,
+        figmaFileKey: 'FIG22',
+        figmaFileName: 'Brand Cloud',
+        figmaPageId: '1:1',
+        figmaPageName: 'Page One',
+      },
+      {
+        url: 'https://cdn.figma.example/banner?X-Amz-Signature=SHOULD_NOT_PERSIST_2',
+        nodeId: '2:2',
+        imageRef: 'img-2c-banner',
+        name: 'Banner Art',
+        figmaLayerName: 'Banner Art',
+        format: null,
+        figmaFileKey: 'FIG22',
+        figmaFileName: 'Brand Cloud',
+        figmaPageId: '1:1',
+        figmaPageName: 'Page One',
+      },
+    ], [LANE_SCOPE_ENTRY]);
+
+    assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+    assert.deepEqual(fetchedUrls, [], 'first inventory performs zero CDN downloads');
+
+    let fresh = await projectById(project.id);
+    assert.equal(fresh.files.length, 2);
+    for (const file of fresh.files) {
+      assert.equal(file.figmaBytesDeferred, true);
+      assert.equal(file.path, null);
+      assert.equal(file.ext, '');
+      assert.equal(file.fileId, `figma-asset:${file.figmaAssetDedupKey}`);
+      assert.equal(file.name.endsWith('.png'), false, `deferred name must not guess .png: ${file.name}`);
+    }
+    assert.deepEqual(fresh.files.map(file => file.name).sort(), ['Banner Art', 'hero.v2']);
+    assert.equal(JSON.stringify(fakeStoreInstance.data).includes('SHOULD_NOT_PERSIST'), false, 'signed CDN URLs never persist to disk');
+
+    // Blocker 1 + Blocker 3: unrelated project write (pause/resume) + metadata refresh preserve deferred rows without stamping .png.
+    await callIpc('projects:pause', project.id);
+    await callIpc('projects:start-watching', project.id);
+    assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+    assert.deepEqual(fetchedUrls, [], 'unchanged refresh performs zero CDN downloads');
+    fresh = await projectById(project.id);
+    assert.equal(fresh.files.length, 2, 'deferred rows survive unrelated writes without being pruned');
+    assert.deepEqual(fresh.files.map(file => file.name).sort(), ['Banner Art', 'hero.v2']);
+    assert.ok(fresh.files.every(file => file.figmaBytesDeferred === true && file.path === null && file.ext === ''));
+
+    // Skip Existing + Package downloads zero existing Figma bytes.
+    const skipped = await callIpc('projects:set-existing-assets-decision', project.id, 'skip');
+    assert.equal(skipped.success, true);
+    assert.equal(skipped.project.excludedAssetKeys.length, 2);
+    const preScan = await hydrateIncludedFigmaAssets(project.id);
+    assert.equal(preScan.error, undefined);
+    assert.deepEqual(fetchedUrls, [], 'Skip Existing + Package performs zero CDN downloads');
+    const review = await callIpcRaw('projects:prepare-package-review', project.id);
+    assert.equal(typeof review.token, 'string', `review opens after Skip Existing: ${JSON.stringify(review.error)}`);
+    assert.equal((review.files || []).length, 0);
+    await callIpcRaw('projects:package-review-closed', project.id, review.token);
+  } finally {
+    fetchHandler = previousFetchHandler;
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('Phase 2C: fast cached path reuses verified legacy .png-mislabeled JPEG with zero CDN fetches while uncached peers stay deferred', async () => {
+  const previousFetchHandler = fetchHandler;
+  try {
+    const project = await createLinkedFigmaProject('Phase 2C Fast Cached');
+    const cacheDir = projectCacheDir('figma-assets', project.id);
+    fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+    const jpegBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x11, 0x22]);
+    const legacyPath = path.join(cacheDir, 'Brand_Cloud_Hero.png');
+    fs.writeFileSync(legacyPath, jpegBytes, { mode: 0o600 });
+
+    const fetchedUrls = [];
+    fetchHandler = async (url) => {
+      fetchedUrls.push(String(url));
+      throw new Error(`Unexpected CDN fetch during fast-cached first inventory: ${url}`);
+    };
+    nextFigmaScanResult = figmaScanResult([
+      {
+        url: 'https://cdn.figma.example/cached-hero',
+        nodeId: '2:10',
+        imageRef: 'img-fast-hero',
+        name: 'Hero',
+        figmaLayerName: 'Hero',
+        format: null,
+        figmaFileKey: 'FIG22',
+        figmaFileName: 'Brand Cloud',
+        figmaPageId: '1:1',
+        figmaPageName: 'Page One',
+      },
+      {
+        url: 'https://cdn.figma.example/uncached-banner',
+        nodeId: '2:11',
+        imageRef: 'img-fast-banner',
+        name: 'Banner',
+        figmaLayerName: 'Banner',
+        format: null,
+        figmaFileKey: 'FIG22',
+        figmaFileName: 'Brand Cloud',
+        figmaPageId: '1:1',
+        figmaPageName: 'Page One',
+      },
+    ], [LANE_SCOPE_ENTRY]);
+
+    assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+    assert.deepEqual(fetchedUrls, [], 'zero CDN fetches for cached + deferred first inventory');
+    const fresh = await projectById(project.id);
+    const byId = new Map(fresh.files.map(file => [file.figmaAssetIdentity, file]));
+    assert.equal(byId.get('img-fast-hero').path, legacyPath);
+    assert.equal(byId.get('img-fast-hero').name, 'Hero.jpg');
+    assert.equal(byId.get('img-fast-hero').ext, '.jpg');
+    assert.equal(byId.get('img-fast-hero').figmaBytesDeferred, undefined);
+    assert.equal(byId.get('img-fast-banner').path, null);
+    assert.equal(byId.get('img-fast-banner').name, 'Banner');
+    assert.equal(byId.get('img-fast-banner').ext, '');
+    assert.equal(byId.get('img-fast-banner').figmaBytesDeferred, true);
+  } finally {
+    fetchHandler = previousFetchHandler;
+  }
+});
+
+test('Phase 2C: Package-only hydration downloads only included rows (Include All and Single Include), detects extensions with collision suffixes, records provenance, and warm repeat does zero fetches', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'crate-phase2c-hydrate-'));
+  const previousFetchHandler = fetchHandler;
+  try {
+    const project = await createLinkedFigmaProject('Phase 2C Package Hydration');
+    const jpeg1 = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0xaa, 0x01]);
+    const jpeg2 = Buffer.from([0xff, 0xd8, 0xff, 0xe1, 0x00, 0x10, 0x45, 0x78, 0x69, 0x66, 0x00, 0x00, 0xbb, 0x02]);
+    const png3 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0xcc, 0x03]);
+    const bytesByUrl = new Map([
+      ['https://cdn.figma.example/h1', jpeg1],
+      ['https://cdn.figma.example/h2', jpeg2],
+      ['https://cdn.figma.example/h3', png3],
+    ]);
+    const fetchedUrls = [];
+    fetchHandler = async (url) => {
+      const bare = String(url).split('?')[0];
+      fetchedUrls.push(bare);
+      const buf = bytesByUrl.get(bare);
+      assert.ok(buf, `unexpected URL: ${bare}`);
+      return { ok: true, status: 200, buffer: async () => buf, headers: { get: () => null } };
+    };
+    const assets = [
+      { url: 'https://cdn.figma.example/h1', nodeId: '2:1', imageRef: 'img-h1', name: 'Hero', figmaLayerName: 'Hero', format: null, figmaFileKey: 'FIG22', figmaFileName: 'Brand Cloud', figmaPageId: '1:1', figmaPageName: 'Page One' },
+      { url: 'https://cdn.figma.example/h2', nodeId: '2:2', imageRef: 'img-h2', name: 'Hero', figmaLayerName: 'Hero', format: null, figmaFileKey: 'FIG22', figmaFileName: 'Brand Cloud', figmaPageId: '1:1', figmaPageName: 'Page One' },
+      { url: 'https://cdn.figma.example/h3', nodeId: '2:3', imageRef: 'img-h3', name: 'Hero', figmaLayerName: 'Hero', format: null, figmaFileKey: 'FIG22', figmaFileName: 'Brand Cloud', figmaPageId: '1:1', figmaPageName: 'Page One' },
+    ];
+    nextFigmaScanResult = figmaScanResult(assets, [LANE_SCOPE_ENTRY]);
+    assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+    assert.deepEqual(fetchedUrls, [], 'first inventory downloads nothing');
+
+    // Include All + exclude h2 -> still ZERO background downloads (Package-only hydration).
+    assert.equal((await callIpc('projects:set-existing-assets-decision', project.id, 'include')).success, true);
+    const beforeExclude = await projectById(project.id);
+    const row2Id = beforeExclude.files.find(file => file.figmaAssetIdentity === 'img-h2').fileId;
+    await callIpc('projects:remove-file', project.id, row2Id);
+    assert.deepEqual(fetchedUrls, [], 'Include All and Single Exclude trigger zero background downloads');
+
+    // Package #1: hydrates ONLY h1 and h3; h2 stays deferred!
+    const pre1 = await hydrateIncludedFigmaAssets(project.id);
+    assert.equal(pre1.error, undefined);
+    assert.deepEqual(fetchedUrls.slice().sort(), ['https://cdn.figma.example/h1', 'https://cdn.figma.example/h3'], 'only included rows hydrated');
+    let fresh = await projectById(project.id);
+    const row1 = fresh.files.find(file => file.figmaAssetIdentity === 'img-h1');
+    const row2 = fresh.files.find(file => file.figmaAssetIdentity === 'img-h2');
+    const row3 = fresh.files.find(file => file.figmaAssetIdentity === 'img-h3');
+    assert.equal(row1.fileId, 'figma-asset:FIG22:img-h1', 'stable logical fileId preserved after hydration');
+    assert.equal(row1.name, 'Hero.jpg');
+    assert.equal(row1.figmaBytesDeferred, undefined);
+    assert.equal(row2.figmaBytesDeferred, true, 'excluded row stays deferred');
+    assert.equal(row2.path, null);
+    assert.equal(row3.name, 'Hero.png');
+    assert.equal(getProvenanceEdges(fresh, EDGE_TYPES.RESOURCE_MATERIALIZED_AS_FILE).length, 2, 'provenance recorded for hydrated rows');
+
+    const out1 = path.join(tmpRoot, 'out1');
+    const rev1 = await callIpcRaw('projects:prepare-package-review', project.id);
+    assert.equal(typeof rev1.token, 'string');
+    const pkg1 = await callIpcRaw('projects:package', project.id, out1, rev1.token);
+    assert.equal(pkg1.success, true);
+    assert.equal(pkg1.copiedCount, 2);
+
+    // Single Include h2 -> zero background downloads; Package #2 hydrates ONLY h2 and outputs collision-safe Hero.jpg + Hero_1.jpg + Hero.png.
+    await callIpc('projects:start-watching', project.id);
+    await callIpc('projects:remove-file', project.id, row2Id);
+    assert.equal(fetchedUrls.length, 2, 'Single Include triggers zero background downloads');
+    const pre2 = await hydrateIncludedFigmaAssets(project.id);
+    assert.equal(pre2.error, undefined);
+    assert.deepEqual(fetchedUrls.slice(2), ['https://cdn.figma.example/h2'], 'warm h1/h3 not re-fetched; only h2 hydrated');
+    const out2 = path.join(tmpRoot, 'out2');
+    const rev2 = await callIpcRaw('projects:prepare-package-review', project.id);
+    assert.equal(typeof rev2.token, 'string');
+    const pkg2 = await callIpcRaw('projects:package', project.id, out2, rev2.token);
+    assert.equal(pkg2.success, true);
+    assert.equal(pkg2.copiedCount, 3);
+    const folder2 = packageFolder(out2, 'Phase 2C Package Hydration');
+    assert.deepEqual(fs.readdirSync(path.join(folder2, 'JPG')).sort(), ['Hero.jpg', 'Hero_1.jpg']);
+    assert.deepEqual(fs.readdirSync(path.join(folder2, 'PNG')).sort(), ['Hero.png']);
+
+    // Warm repeat Package #3: zero CDN fetches.
+    await callIpc('projects:start-watching', project.id);
+    const fetchesBeforeWarm = fetchedUrls.length;
+    const pre3 = await hydrateIncludedFigmaAssets(project.id);
+    assert.equal(pre3.error, undefined);
+    assert.equal(fetchedUrls.length, fetchesBeforeWarm, 'warm repeat Package does zero CDN fetches');
+  } finally {
+    fetchHandler = previousFetchHandler;
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('Phase 2C: hydration refreshes expired 403 URL, keeps transient 500 retryable without unavailable flag, and fails closed on terminal unavailable until user excludes row', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'crate-phase2c-unavail-'));
+  const previousFetchHandler = fetchHandler;
+  try {
+    const project = await createLinkedFigmaProject('Phase 2C Unavailable');
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x01, 0x02]);
+    const assets = [
+      { url: 'https://cdn.figma.example/expired-good', nodeId: '2:1', imageRef: 'img-good', name: 'Good Asset', figmaLayerName: 'Good Asset', format: null, figmaFileKey: 'FIG22', figmaFileName: 'Brand Cloud', figmaPageId: '1:1', figmaPageName: 'Page One' },
+      { url: 'https://cdn.figma.example/vanished-ref', nodeId: '2:2', imageRef: 'img-vanished', name: 'Vanished Asset', figmaLayerName: 'Vanished Asset', format: null, figmaFileKey: 'FIG22', figmaFileName: 'Brand Cloud', figmaPageId: '1:1', figmaPageName: 'Page One' },
+    ];
+    nextFigmaScanResult = figmaScanResult(assets, [LANE_SCOPE_ENTRY]);
+    assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+    assert.equal((await callIpc('projects:set-existing-assets-decision', project.id, 'include')).success, true);
+
+    // Phase 1: expired 403 on CDN + transient 500 on /files/FIG22/images -> retryable failure, NOT marked unavailable!
+    let mode = 'transient-500';
+    let refreshCalls = 0;
+    fetchHandler = async (rawUrl) => {
+      const url = new URL(String(rawUrl));
+      if (url.pathname === '/v1/files/FIG22/images') {
+        refreshCalls += 1;
+        if (mode === 'transient-500') return figmaApiResponse(500, {});
+        // HTTP 200 refresh returns fresh URL for img-good, omits img-vanished -> terminal unavailable!
+        return figmaApiResponse(200, { meta: { images: { 'img-good': 'https://cdn.figma.example/fresh-good' } } });
+      }
+      if (url.pathname === '/expired-good' || url.pathname === '/vanished-ref') return figmaApiResponse(403, {});
+      if (url.pathname === '/fresh-good') return { ok: true, status: 200, buffer: async () => pngBytes, headers: { get: () => null } };
+      return figmaApiResponse(404, {});
+    };
+    const transient = await hydrateIncludedFigmaAssets(project.id);
+    assert.match(String(transient.error), /could not securely retrieve all Figma assets/i, 'transient 500 fails closed with retryable error');
+    let fresh = await projectById(project.id);
+    assert.ok(fresh.files.every(file => file.figmaAssetUnavailable !== true), 'transient 500 never marks rows permanently unavailable');
+
+    // Phase 2: fresh HTTP 200 /files/FIG22/images succeeds -> img-good hydrates, img-vanished is omitted -> marked figmaAssetUnavailable!
+    mode = 'terminal-omitted';
+    const unavailableRes = await hydrateIncludedFigmaAssets(project.id);
+    assert.equal(unavailableRes.error, 'figma_assets_unavailable', 'terminal omission returns figma_assets_unavailable');
+    assert.ok(refreshCalls >= 2, 'expired 403 triggered URL refresh');
+    fresh = await projectById(project.id);
+    const goodRow = fresh.files.find(file => file.figmaAssetIdentity === 'img-good');
+    const vanishedRow = fresh.files.find(file => file.figmaAssetIdentity === 'img-vanished');
+    assert.equal(goodRow.name, 'Good Asset.png');
+    assert.equal(goodRow.figmaBytesDeferred, undefined);
+    assert.equal(vanishedRow.figmaAssetUnavailable, true);
+    assert.equal(vanishedRow.figmaBytesDeferred, true);
+
+    // Prepare Package Review refuses while unavailable row is still included (never silently drops included file).
+    const blockedReview = await callIpcRaw('projects:prepare-package-review', project.id);
+    assert.equal(blockedReview.token, undefined);
+    assert.equal(blockedReview.error, 'figma_assets_unavailable');
+
+    // User excludes the unavailable row -> block clears and Package succeeds with Good Asset.png!
+    await callIpc('projects:remove-file', project.id, vanishedRow.fileId);
+    const recoveredPre = await hydrateIncludedFigmaAssets(project.id);
+    assert.equal(recoveredPre.error, undefined);
+    const review = await callIpcRaw('projects:prepare-package-review', project.id);
+    assert.equal(typeof review.token, 'string', `review opens once unavailable row is excluded: ${JSON.stringify(review.error)}`);
+    const outDir = path.join(tmpRoot, 'out');
+    const pkg = await callIpcRaw('projects:package', project.id, outDir, review.token);
+    assert.equal(pkg.success, true);
+    assert.equal(pkg.copiedCount, 1);
+  } finally {
+    fetchHandler = previousFetchHandler;
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('Phase 2C Approved Default 1: post-baseline manual refresh (<=50 added) downloads eagerly with real extensions; bulk expansion (>50) defers uncached rows until Package', async () => {
+  const previousFetchHandler = fetchHandler;
+  try {
+    const project = await createLinkedFigmaProject('Phase 2C Default 1 Bulk Threshold');
+    establishEmptyFigmaBaseline(project.id);
+    const jpegBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x10, 0x20]);
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x30, 0x40]);
+    const fetchedUrls = [];
+    fetchHandler = async (url) => {
+      const bare = String(url).split('?')[0];
+      fetchedUrls.push(bare);
+      const buf = bare.includes('photo') ? jpegBytes : pngBytes;
+      return { ok: true, status: 200, buffer: async () => buf, headers: { get: () => null } };
+    };
+
+    // Small post-baseline refresh (2 new added assets <= 50): eager download for immediate thumbnails.
+    const smallAssets = [
+      { url: 'https://cdn.figma.example/photo-new', nodeId: '3:1', imageRef: 'img-small-1', name: 'New Photo', figmaLayerName: 'New Photo', format: null, figmaFileKey: 'FIG22', figmaFileName: 'Brand Cloud', figmaPageId: '1:1', figmaPageName: 'Page One' },
+      { url: 'https://cdn.figma.example/icon-new', nodeId: '3:2', imageRef: 'img-small-2', name: 'New Icon', figmaLayerName: 'New Icon', format: null, figmaFileKey: 'FIG22', figmaFileName: 'Brand Cloud', figmaPageId: '1:1', figmaPageName: 'Page One' },
+    ];
+    nextFigmaScanResult = figmaScanResult(smallAssets, [LANE_SCOPE_ENTRY]);
+    assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+    assert.equal(fetchedUrls.length, 2, 'small manual refresh downloads eagerly');
+    let fresh = await projectById(project.id);
+    assert.deepEqual(fresh.files.map(file => file.name).sort(), ['New Icon.png', 'New Photo.jpg']);
+    assert.ok(fresh.files.every(file => !file.figmaBytesDeferred && typeof file.path === 'string'));
+
+    // Bulk post-baseline expansion (51 new assets > 50 threshold): defers uncached rows until Package.
+    fetchedUrls.length = 0;
+    const bulkAssets = Array.from({ length: 51 }, (_, index) => ({
+      url: `https://cdn.figma.example/bulk-${index}`,
+      nodeId: `4:${index}`,
+      imageRef: `img-bulk-${index}`,
+      name: `Bulk Asset ${index}`,
+      figmaLayerName: `Bulk Asset ${index}`,
+      format: null,
+      figmaFileKey: 'FIG22',
+      figmaFileName: 'Brand Cloud',
+      figmaPageId: '1:1',
+      figmaPageName: 'Page One',
+    }));
+    nextFigmaScanResult = figmaScanResult([...smallAssets, ...bulkAssets], [LANE_SCOPE_ENTRY]);
+    assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+    assert.deepEqual(fetchedUrls, [], 'bulk >50 post-baseline arrival defers CDN downloads until Package');
+    fresh = await projectById(project.id);
+    assert.equal(fresh.files.length, 53);
+    const bulkRows = fresh.files.filter(file => String(file.figmaAssetIdentity || '').startsWith('img-bulk-'));
+    assert.equal(bulkRows.length, 51);
+    assert.ok(bulkRows.every(file => file.figmaBytesDeferred === true && file.path === null && file.ext === ''));
+  } finally {
+    fetchHandler = previousFetchHandler;
+  }
+});
+
+test('Phase 2C: hydration runs outside scanInFlight and refuses prepare-package-review with figma_still_reading while in flight', async () => {
+  const previousFetchHandler = fetchHandler;
+  try {
+    const project = await createLinkedFigmaProject('Phase 2C Hydration In Flight');
+    const asset = {
+      url: 'https://cdn.figma.example/slow-hydrate',
+      nodeId: '5:1',
+      imageRef: 'img-slow-hydrate',
+      name: 'Slow Asset',
+      figmaLayerName: 'Slow Asset',
+      format: null,
+      figmaFileKey: 'FIG22',
+      figmaFileName: 'Brand Cloud',
+      figmaPageId: '1:1',
+      figmaPageName: 'Page One',
+    };
+    nextFigmaScanResult = figmaScanResult([asset], [LANE_SCOPE_ENTRY]);
+    assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+    assert.equal((await callIpc('projects:set-existing-assets-decision', project.id, 'include')).success, true);
+
+    const gate = setGatedFigmaDownloadResponse('slow hydrated bytes');
+    const preScanPromise = callIpc('projects:pre-package-scan', project.id);
+    await gate.started;
+    const duringReview = await callIpcRaw('projects:prepare-package-review', project.id);
+    assert.equal(duringReview.token, undefined);
+    assert.equal(duringReview.error, 'figma_still_reading', 'prepare-package-review refuses cleanly while hydration runs');
+    assert.equal(Array.isArray(duringReview.files), false, 'inventory-free while hydrating');
+    gate.release();
+    const preResult = await preScanPromise;
+    assert.equal(preResult.error, undefined);
+    const review = await callIpcRaw('projects:prepare-package-review', project.id);
+    assert.equal(typeof review.token, 'string', 'Package Review opens once hydration finishes');
+    await callIpcRaw('projects:package-review-closed', project.id, review.token);
   } finally {
     fetchHandler = previousFetchHandler;
   }

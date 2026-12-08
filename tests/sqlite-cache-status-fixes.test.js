@@ -364,7 +364,7 @@ test('Fallback paths keep invalidating before fn: whole-list store, and a two-ar
   assert.equal(store.getProjectById(PROJECT_ID).name, 'Listed');
 });
 
-test('The trusted-result mutateProject callers in main.js are exactly the 21 audited callers', () => {
+test('The trusted-result mutateProject callers in main.js are exactly the 22 audited callers', () => {
   // The SQLite path invalidates only when a trusted caller reports a change
   // that stores a different record. These are the callers that were audited
   // by hand for that contract; this test pins the list only, so a new caller
@@ -411,6 +411,9 @@ test('The trusted-result mutateProject callers in main.js are exactly the 21 aud
     'insertDownloadedFigmaAssetChunk',
     'noteFigmaFirstImportDiscardReceipt',
     'completeFigmaFirstImportDecisionEffects',
+    // Phase 2C: coalesced Package hydration commit; reports changed only when a
+    // deferred or unavailable figma-auto row actually changes (witnessed per store below).
+    'commitHydratedFigmaAssetChunk',
     'applyLiveAppEvidenceRefresh',
     'pollLastUsedForProjectCore',
     'runScanOnSavePresentation',
@@ -500,6 +503,8 @@ function witnessFigmaMetadataRefresh(store, readBack) {
     SAFE_FIGMA_ASSET_FORMATS: new Set(['png', 'jpg', 'jpeg', 'webp', 'svg', 'gif']),
     figmaProjectCacheDirPath: () => '/Users/synthetic/figma-assets',
     getFigmaAssetDedupKey: file => file && file.figmaAssetDedupKey,
+    isDeferredFigmaAssetFile: file => !!(file && file.source === 'figma-auto' && file.figmaBytesDeferred === true && !(typeof file.path === 'string' && file.path.trim())),
+    buildDeferredFigmaAssetDisplayName: (layer, fallback) => String(layer || fallback || 'figma-asset').trim(),
     extractCleanFigmaLayerName: (file, fallback) => (file && file.figmaLayerName) || fallback || 'figma-asset',
     buildCleanFigmaAssetDisplayName: (layer, ext) => `${layer}.${ext}`,
     sanitizeFigmaAssetFormat: format => (String(format || '').replace(/^\./, '').toLowerCase() === 'jpeg' ? 'jpg' : (String(format || '').replace(/^\./, '').toLowerCase() || 'png')),
@@ -535,6 +540,100 @@ test('Phase 2B: refreshExistingFigmaAssetMetadata keeps the trusted-result contr
 test('Phase 2B: refreshExistingFigmaAssetMetadata keeps the trusted-result contract on the whole-list store', () => {
   const store = createJsonStore([legacyFigmaMetadataProject()]);
   witnessFigmaMetadataRefresh(store, () => store.data.projects[0]);
+});
+
+// Phase 2C: commitHydratedFigmaAssetChunk keeps the trusted-result contract on
+// both stores. It reports changed only when a row's hydrated path/metadata or
+// unavailable state actually changes, leaving the SQLite epoch alone on no-ops.
+const FIGMA_HYDRATION_COMMIT_SECTION = sliceMain(
+  'function commitHydratedFigmaAssetChunk(',
+  'function cancelFigmaHydrationRun('
+);
+const deferredFigmaHydrationProject = () => syntheticProject({
+  files: [{
+    fileId: 'figma-asset:FIG22:img-hero',
+    path: null,
+    name: 'Hero',
+    ext: '',
+    addedAt: 1,
+    source: 'figma-auto',
+    figmaFileKey: 'FIG22',
+    figmaFileName: 'Brand Cloud',
+    figmaLayerName: 'Hero',
+    figmaDetectedFormat: null,
+    figmaBytesDeferred: true,
+    figmaAssetIdentity: 'img-hero',
+    figmaAssetDedupKey: 'FIG22:img-hero',
+    assetOrigin: 'existing',
+    projectRole: 'asset',
+  }],
+});
+function witnessFigmaHydrationCommit(store, readBack) {
+  const { ctx } = createHarness(store);
+  const provenanceCalls = [];
+  Object.assign(ctx, {
+    getFigmaAssetDedupKey: file => file && file.figmaAssetDedupKey,
+    extractCleanFigmaLayerName: (file, fallback) => (file && file.figmaLayerName) || fallback || 'figma-asset',
+    buildCleanFigmaAssetDisplayName: (layer, ext) => `${layer}.${ext}`,
+    sanitizeFigmaAssetFormat: format => (String(format || '').replace(/^\./, '').toLowerCase() === 'jpeg' ? 'jpg' : (String(format || '').replace(/^\./, '').toLowerCase() || 'png')),
+    recordFigmaAssetProvenance: (_proj, file, _asset, label) => { provenanceCalls.push({ path: file.path, label }); },
+  });
+  vm.runInContext(FIGMA_HYDRATION_COMMIT_SECTION, ctx);
+  const epoch = () => ctx.getFileVisualProjectCacheEpoch(PROJECT_ID);
+  const hydratedItem = {
+    figmaAssetDedupKey: 'FIG22:img-hero',
+    localPath: '/Users/synthetic/figma-assets/Hero.jpg',
+    assetFormat: 'jpg',
+    cleanLayerName: 'Hero',
+    asset: { figmaFileKey: 'FIG22', imageRef: 'img-hero' },
+  };
+  const before = epoch();
+  const staleRes = ctx.commitHydratedFigmaAssetChunk(PROJECT_ID, [hydratedItem], [], () => false);
+  assert.equal(staleRes.changed, false, 'stale caller: no write at all');
+  assert.equal(staleRes.hydratedCount, 0, 'stale caller: zero hydrated');
+  assert.equal(staleRes.unavailableCount, 0, 'stale caller: zero unavailable');
+  assert.equal(epoch(), before, 'stale caller leaves epoch alone');
+
+  const markUnavailable = ctx.commitHydratedFigmaAssetChunk(PROJECT_ID, [], ['FIG22:img-hero']);
+  assert.equal(markUnavailable.changed, true);
+  assert.equal(markUnavailable.unavailableCount, 1);
+  assert.equal(readBack().files[0].figmaAssetUnavailable, true);
+  const afterUnavailable = epoch();
+  assert.ok(afterUnavailable > before, 'marking unavailable invalidates');
+  const repeatUnavailable = ctx.commitHydratedFigmaAssetChunk(PROJECT_ID, [], ['FIG22:img-hero']);
+  assert.equal(repeatUnavailable.changed, false, 'repeat unavailable mark is a no-op');
+
+  const hydrated = ctx.commitHydratedFigmaAssetChunk(PROJECT_ID, [hydratedItem], []);
+  assert.equal(hydrated.changed, true);
+  assert.equal(hydrated.hydratedCount, 1);
+  const row = readBack().files[0];
+  assert.equal(row.fileId, 'figma-asset:FIG22:img-hero', 'logical fileId stays stable across hydration');
+  assert.equal(row.path, '/Users/synthetic/figma-assets/Hero.jpg');
+  assert.equal(row.name, 'Hero.jpg');
+  assert.equal(row.ext, '.jpg');
+  assert.equal(row.figmaBytesDeferred, undefined);
+  assert.equal(row.figmaAssetUnavailable, undefined);
+  assert.equal(provenanceCalls.length, 1);
+  assert.equal(provenanceCalls[0].label, 'package-hydration');
+  const afterHydrate = epoch();
+  assert.ok(afterHydrate > afterUnavailable, 'hydration invalidates');
+  const stored = JSON.stringify(readBack());
+  const repeatHydrate = ctx.commitHydratedFigmaAssetChunk(PROJECT_ID, [hydratedItem], []);
+  assert.equal(repeatHydrate.changed, false, 'repeat hydrate reports unchanged');
+  assert.equal(JSON.stringify(readBack()), stored, 'repeat hydrate stores nothing new');
+  return { epoch, afterHydrate };
+}
+
+test('Phase 2C: commitHydratedFigmaAssetChunk keeps the trusted-result contract on the SQLite store', t => {
+  const store = openSqliteStore(t);
+  store.upsertProject(deferredFigmaHydrationProject());
+  const { epoch, afterHydrate } = witnessFigmaHydrationCommit(store, () => store.getProjectById(PROJECT_ID));
+  assert.equal(epoch(), afterHydrate, 'SQLite: repeat hydrate leaves the epoch alone');
+});
+
+test('Phase 2C: commitHydratedFigmaAssetChunk keeps the trusted-result contract on the whole-list store', () => {
+  const store = createJsonStore([deferredFigmaHydrationProject()]);
+  witnessFigmaHydrationCommit(store, () => store.data.projects[0]);
 });
 
 // ---------------------------------------------------------------------------

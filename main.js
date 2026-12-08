@@ -3427,7 +3427,7 @@ function pruneExcludedAutoCapturedFiles(project, precomputedOutputPaths = null) 
   // changes the store, and the list lives only for this call.
   let outputPaths = precomputedOutputPaths;
   project.files = project.files.filter(file => {
-    if (!file || file.source === 'manual-browse' || file.source === 'manual') return true;
+    if (!file || file.source === 'manual-browse' || file.source === 'manual' || isDeferredFigmaAssetFile(file)) return true;
     if (outputPaths === null) outputPaths = getKnownPackageOutputPaths();
     return !isAutoCaptureExcludedPath(file.path, [], outputPaths);
   });
@@ -3572,6 +3572,8 @@ function advanceFigmaConnectionGeneration() {
   if (typeof figmaFirstImportRuns !== 'undefined') {
     for (const projectId of [...figmaFirstImportRuns.keys()]) discardFigmaFirstImportRun(projectId, 'not-current');
   }
+  if (typeof cancelAllFigmaHydrationRuns === 'function') cancelAllFigmaHydrationRuns('not-current');
+  if (typeof clearFigmaDeferredUrlCache === 'function') clearFigmaDeferredUrlCache(null);
   return figmaConnectionGeneration;
 }
 
@@ -6170,11 +6172,16 @@ function getWorkingSourceMembership(project, packageFiles = null, options = null
     canonicalSourceCounts.set(key, (canonicalSourceCounts.get(key) || 0) + 1);
   }
   // A logical embedded resource reads its parent's bytes; it is not that file.
-  const physicalFiles = files.filter(file => !isScanOnSaveEmbeddedPsdFile(file));
-  const byPath = new Map(physicalFiles.map(file => [pathOf(file.path), file]));
+  // A deferred Figma asset has no local cache path yet until Package hydration.
+  const physicalFiles = files.filter(file => !isScanOnSaveEmbeddedPsdFile(file) && !isDeferredFigmaAssetFile(file));
+  const byPath = new Map(physicalFiles.map(file => [pathOf(file.path), file]).filter(([normalized]) => !!normalized));
   const packageKeys = packageFiles && new Set(packageFiles.map(dedupKeyOf));
-  const packagePaths = packageFiles && new Set(packageFiles.filter(file => !isScanOnSaveEmbeddedPsdFile(file))
-    .map(file => pathOf(file.path)));
+  const packagePaths = packageFiles && new Set(
+    packageFiles
+      .filter(file => !isScanOnSaveEmbeddedPsdFile(file) && !isDeferredFigmaAssetFile(file))
+      .map(file => pathOf(file.path))
+      .filter(Boolean)
+  );
   const requiredByPath = new Map();
   const edges = new Map();
   function edge(sourcePath, resourcePath) {
@@ -9258,7 +9265,9 @@ function createProjectFileVisualRevisionFromStat(projectId, file, stat = null) {
   if (typeof projectId !== 'string' || !projectId || typeof authoritativeKey !== 'string' || !authoritativeKey) {
     return null;
   }
-  const ext = (file?.ext || path.extname(file?.path || file?.name || '') || '').toLowerCase();
+  const ext = isDeferredFigmaAssetFile(file)
+    ? ''
+    : (file?.ext || path.extname(file?.path || file?.name || '') || '').toLowerCase();
   const revisionParts = [
     projectId,
     authoritativeKey,
@@ -9266,6 +9275,7 @@ function createProjectFileVisualRevisionFromStat(projectId, file, stat = null) {
     String(file?.addedAt ?? ''),
     String(file?.assetOrigin ?? ''),
     String(file?.projectRole ?? ''),
+    isDeferredFigmaAssetFile(file) ? 'deferred' : 'hydrated',
   ];
   if (FILE_VISUAL_SAFE_RASTER_EXTENSIONS.has(ext)) {
     if (!stat || stat.isSymbolicLink() || !stat.isFile()) revisionParts.push('unavailable');
@@ -9283,6 +9293,7 @@ function createProjectFileVisualRevisionFromStat(projectId, file, stat = null) {
 }
 
 async function createProjectFileVisualRevision(projectId, file) {
+  if (isDeferredFigmaAssetFile(file)) return createProjectFileVisualRevisionFromStat(projectId, file);
   const ext = (file?.ext || path.extname(file?.path || file?.name || '') || '').toLowerCase();
   if (
     !FILE_VISUAL_SAFE_RASTER_EXTENSIONS.has(ext) ||
@@ -9301,7 +9312,10 @@ async function createRendererFilePresentation(project, file, membership = getWor
   const pathOf = typeof options?.pathOf === 'function' ? options.pathOf : normalizeTrackedFilePath;
   const exclusionContext = options?.exclusionContext || null;
   const figmaSourceIdentityCache = options?.figmaSourceIdentityCache instanceof Map ? options.figmaSourceIdentityCache : null;
-  const ext = (file?.ext || path.extname(file?.path || file?.name || '') || '').toLowerCase();
+  const isDeferredFigma = isDeferredFigmaAssetFile(file);
+  const ext = isDeferredFigma
+    ? ''
+    : (file?.ext || path.extname(file?.path || file?.name || '') || '').toLowerCase();
   const captureEvidence = file?.captureEvidence && typeof file.captureEvidence === 'object'
     ? file.captureEvidence
     : {};
@@ -9347,10 +9361,14 @@ async function createRendererFilePresentation(project, file, membership = getWor
   const requiredSources = !isEmbeddedPsd && normalizedFilePath
     ? membership.requiredByPath?.get(normalizedFilePath)?.sources
     : null;
-  const dedupKey = isEmbeddedPsd ? getTrackedFileDedupKey(file) : normalizedFilePath;
+  const dedupKey = (isEmbeddedPsd || isLogicalFigmaAssetFile(file))
+    ? getTrackedFileDedupKey(file, pathOf)
+    : normalizedFilePath;
   return {
     name: typeof file?.name === 'string' && file.name ? file.name : 'Untitled file',
     ext,
+    ...(isDeferredFigma ? { bytesDeferred: true } : {}),
+    ...(file?.figmaAssetUnavailable === true ? { figmaAssetUnavailable: true } : {}),
     embedded: file?.embedded === true,
     linked: DEPENDENCY_CAPTURE_SOURCES.has(getFileCaptureSource(file)),
     appFamily,
@@ -10061,7 +10079,8 @@ function getBoundedRasterThumbnail(projectId, file, visualRevision, authGuard = 
         return cachedDataUrl;
       }
 
-      const ext = (file.ext || path.extname(file.path || '')).toLowerCase();
+      if (isDeferredFigmaAssetFile(file)) return { kind: 'fallback' };
+  const ext = (file.ext || path.extname(file.path || '')).toLowerCase();
       snapshot = await createPrivateFileVisualSnapshot(source, ext);
       if (!snapshot) return null;
       const thumbnail = await nativeImage.createThumbnailFromPath(snapshot.path, {
@@ -10195,6 +10214,7 @@ async function getProjectOwnedFileVisual(projectId, visualIdentity, visualRevisi
   };
   const initialRequestError = getProjectOwnedFileVisualRequestError(request);
   if (initialRequestError) return initialRequestError;
+  if (isDeferredFigmaAssetFile(file)) return { kind: 'fallback' };
   const ext = (file.ext || path.extname(file.path || '')).toLowerCase();
   if (
     FILE_VISUAL_SAFE_RASTER_EXTENSIONS.has(ext) &&
@@ -10224,7 +10244,7 @@ function getExistingAssetReviewFiles(project) {
 
 const assetContentFingerprintCache = new Map();
 function getAssetReviewContentFingerprint(file) {
-  if (!file || inferProjectFileRole(file) !== 'asset') return null;
+  if (!file || inferProjectFileRole(file) !== 'asset' || isDeferredFigmaAssetFile(file)) return null;
   if (file.embedded) {
     try {
       const source = file.parentPsd || file.path;
@@ -10863,7 +10883,9 @@ function computeExistingAssetsPopulationKey(project, membershipOverride = null, 
     return [
       getAssetReviewExclusionKey(file) || '',
       excluded,
-      typeof file.name === 'string' ? file.name : null,
+      isLogicalFigmaAssetFile(file)
+        ? (typeof file.figmaLayerName === 'string' && file.figmaLayerName ? file.figmaLayerName : (typeof file.name === 'string' ? file.name : null))
+        : (typeof file.name === 'string' ? file.name : null),
       typeof file.figmaPageId === 'string' ? file.figmaPageId : null,
       typeof file.figmaScopeMode === 'string' ? file.figmaScopeMode : null,
     ];
@@ -11096,6 +11118,7 @@ function getFileCreatorApp(filePath) {
 
 function isObservedPrimarySourceFile(file) {
   if (!file || file.embedded) return false;
+  if (isDeferredFigmaAssetFile(file)) return { kind: 'fallback' };
   const ext = (file.ext || path.extname(file.path || '')).toLowerCase();
   return file.source === 'lsof' && PRIMARY_DESIGN_EXTENSIONS.has(ext);
 }
@@ -13661,6 +13684,8 @@ function advanceFigmaScopeRevision(projectId) {
   // A link or scope change stops every read of the old link or scope.
   closeFigmaReadOwners(projectId);
   clearFigmaWrittenReadSequences(projectId);
+  if (typeof cancelFigmaHydrationRun === 'function') cancelFigmaHydrationRun(projectId, 'not-current');
+  if (typeof clearFigmaDeferredUrlCache === 'function') clearFigmaDeferredUrlCache(projectId);
   // Correction 1 (F2): and the first import of the old link or scope, now.
   if (typeof discardFigmaFirstImportRun === 'function') discardFigmaFirstImportRun(projectId, 'not-current');
   return revision;
@@ -14985,6 +15010,9 @@ function getEmbeddedPsdDedupKey(file) {
 function getTrackedFileDedupKey(file, normalizePath) {
   if (file && file.embedded && file.source === 'scan-on-save-embedded') {
     return getEmbeddedPsdDedupKey(file);
+  }
+  if (isLogicalFigmaAssetFile(file)) {
+    return file.fileId;
   }
   return (typeof normalizePath === 'function' ? normalizePath : normalizeTrackedFilePath)(file.path);
 }
@@ -17407,6 +17435,68 @@ function extractCleanFigmaLayerName(assetOrRow, fallbackIdentity = null) {
   );
 }
 
+const FIGMA_LOGICAL_FILE_ID_PREFIX = 'figma-asset:';
+const FIGMA_BULK_DEFER_THRESHOLD = 50;
+const FIGMA_ASSETS_UNAVAILABLE_ERROR = 'figma_assets_unavailable';
+const figmaDeferredUrlCache = new Map(); // projectId -> Map(dedupKey -> { url, fetchedAt }), image-refs only, never persisted
+
+function createLogicalFigmaFileId(figmaAssetDedupKey) {
+  if (typeof figmaAssetDedupKey !== 'string' || !figmaAssetDedupKey.trim()) return null;
+  return `${FIGMA_LOGICAL_FILE_ID_PREFIX}${figmaAssetDedupKey.trim()}`;
+}
+
+function isLogicalFigmaAssetFile(file) {
+  return !!(
+    file &&
+    typeof file === 'object' &&
+    file.source === 'figma-auto' &&
+    typeof file.fileId === 'string' &&
+    file.fileId.startsWith(FIGMA_LOGICAL_FILE_ID_PREFIX)
+  );
+}
+
+function isDeferredFigmaAssetFile(file) {
+  return !!(
+    file &&
+    typeof file === 'object' &&
+    file.source === 'figma-auto' &&
+    file.figmaBytesDeferred === true &&
+    !(typeof file.path === 'string' && file.path.trim())
+  );
+}
+
+function buildDeferredFigmaAssetDisplayName(layerName, fallbackBase = 'figma-asset') {
+  const stem = stripTrailingSafeFigmaExt(sanitizeFigmaDisplayLayerName(layerName, fallbackBase));
+  return stem || 'figma-asset';
+}
+
+function rememberFigmaDeferredImageUrl(projectId, asset, figmaAssetDedupKey) {
+  if (!projectId || !figmaAssetDedupKey || !asset) return;
+  // Hazard 11: content-addressed image refs only; render-fallback nodes are never cached.
+  if (typeof asset.imageRef !== 'string' || !asset.imageRef.trim()) return;
+  if (typeof asset.url !== 'string' || !asset.url.trim()) return;
+  let byKey = figmaDeferredUrlCache.get(projectId);
+  if (!byKey) {
+    byKey = new Map();
+    figmaDeferredUrlCache.set(projectId, byKey);
+  }
+  byKey.set(figmaAssetDedupKey, { url: asset.url, fetchedAt: Date.now() });
+}
+
+function getRememberedFigmaDeferredImageUrl(projectId, figmaAssetDedupKey) {
+  const byKey = figmaDeferredUrlCache.get(projectId);
+  const entry = byKey ? byKey.get(figmaAssetDedupKey) : null;
+  return entry && typeof entry.url === 'string' && entry.url ? entry.url : null;
+}
+
+function clearFigmaDeferredUrlCache(projectId = null) {
+  if (typeof projectId === 'string' && projectId) {
+    figmaDeferredUrlCache.delete(projectId);
+    return;
+  }
+  figmaDeferredUrlCache.clear();
+}
+
 function buildCleanFigmaAssetDisplayName(layerName, format, fallbackBase = 'figma-asset') {
   const ext = sanitizeFigmaAssetFormat(format);
   const stem = stripTrailingSafeFigmaExt(sanitizeFigmaDisplayLayerName(layerName, fallbackBase));
@@ -17446,7 +17536,7 @@ async function downloadFigmaAssetResult(
   operationGuard = null,
   identityKey = null,
   signal = null,
-  { reuseCached = false, existingCacheNames = null, isCurrent: isCurrentOverride = null } = {}
+  { reuseCached = false, existingCacheNames = null, cacheOnly = false, isCurrent: isCurrentOverride = null } = {}
 ) {
   const isCurrent = typeof isCurrentOverride === 'function'
     ? isCurrentOverride
@@ -17518,6 +17608,7 @@ async function downloadFigmaAssetResult(
       }
     }
 
+    if (cacheOnly) return { deferred: true };
     // No request once the import was stopped.
     if (!isCurrent()) return { failure: 'failed' };
     const { response, buffer } = await fetchBufferWithLimits({
@@ -18096,7 +18187,11 @@ function getCompleteFigmaImportDecision(projectId, { primaryKey, scopeKey, fileK
       nodeId: id,
     });
     const file = figmaAssetDedupKey ? rowsByKey.get(figmaAssetDedupKey) : null;
-    if (!file || typeof file.path !== 'string' || path.dirname(file.path) !== projectDir) return null;
+    if (!file) return null;
+    // Phase 2C (Hazard 8): deferred rows satisfy the stored manifest presence check;
+    // byte verification runs during Package hydration for included rows only.
+    if (isDeferredFigmaAssetFile(file)) continue;
+    if (typeof file.path !== 'string' || path.dirname(file.path) !== projectDir) return null;
     try {
       const stat = getVerifiedCacheFileStatSync(file.path, projectDir, 'figma-cache-file');
       if (!stat || !(stat.size > 0)) return null;
@@ -18175,6 +18270,29 @@ function refreshExistingFigmaAssetMetadata(projectId, metadataUpdates, isCurrent
         if (!file || file.source !== 'figma-auto') continue;
         const dedupKey = getFigmaAssetDedupKey(file);
         const update = dedupKey ? byKey.get(dedupKey) : null;
+        // Phase 2C (Blocker 3): deferred rows keep no guessed extension and zero disk sniffs.
+        if (isDeferredFigmaAssetFile(file)) {
+          const targetLayerName = update && update.figmaLayerName
+            ? update.figmaLayerName
+            : extractCleanFigmaLayerName(file, file.figmaAssetIdentity);
+          const nextName = buildDeferredFigmaAssetDisplayName(targetLayerName, file.figmaAssetIdentity || 'figma-asset');
+          const clearUnavailable = !!(update && file.figmaAssetUnavailable === true);
+          if (
+            file.figmaLayerName !== targetLayerName ||
+            file.name !== nextName ||
+            file.ext !== '' ||
+            file.figmaDetectedFormat !== null ||
+            clearUnavailable
+          ) {
+            file.figmaLayerName = targetLayerName;
+            file.name = nextName;
+            file.ext = '';
+            file.figmaDetectedFormat = null;
+            if (clearUnavailable) delete file.figmaAssetUnavailable;
+            changed = true;
+          }
+          continue;
+        }
         const hasKnownFormat = typeof file.figmaDetectedFormat === 'string' &&
           SAFE_FIGMA_ASSET_FORMATS.has(file.figmaDetectedFormat);
         // Fast path: already normalized and no incoming metadata for this row.
@@ -18236,7 +18354,7 @@ function withFigmaKnownPages(projectId, scanTrackedFiles) {
 
 function createFigmaIngestContext(project) {
   return {
-    existingPaths: new Set((project.files || []).map(f => normalizeTrackedFilePath(f.path))),
+    existingPaths: new Set((project.files || []).map(f => normalizeTrackedFilePath(f.path)).filter(Boolean)),
     existingFigmaAssetKeys: new Set((project.files || []).map(getFigmaAssetDedupKey).filter(Boolean)),
   };
 }
@@ -18298,7 +18416,7 @@ async function downloadFigmaAssetsForIngest(
   contextLabel = 'scan',
   activationToken = null,
   operationGuard = null,
-  { signal = null, onBatch = null, refreshUrls = null, onProgress = null, isItemStale = null } = {}
+  { signal = null, onBatch = null, refreshUrls = null, onProgress = null, isItemStale = null, deferUncached = false, deferThreshold = null } = {}
 ) {
   // Checked once per batch (it reads the projects); each download checks the
   // cheap part (the watch session and the abort) instead.
@@ -18306,7 +18424,7 @@ async function downloadFigmaAssetsForIngest(
     (!operationGuard || operationGuard()) && !(signal && signal.aborted);
   const isCurrentForItem = () => (activationToken === null || watchingActivationTokens.get(projectId) === activationToken) &&
     !(signal && signal.aborted);
-  const counts = { downloaded: 0, reused: 0, failed: 0, refreshed: 0, carried: 0 };
+  const counts = { downloaded: 0, reused: 0, deferred: 0, failed: 0, refreshed: 0, carried: 0 };
   let complete = true;
   const fail = () => {
     complete = false;
@@ -18326,6 +18444,9 @@ async function downloadFigmaAssetsForIngest(
       counts.failed += 1;
       continue;
     }
+    if (typeof rememberFigmaDeferredImageUrl === 'function') {
+      rememberFigmaDeferredImageUrl(projectId, asset, figmaAssetDedupKey);
+    }
     // Already in the project, or earlier in this import.
     if (context.existingFigmaAssetKeys.has(figmaAssetDedupKey)) continue;
     context.existingFigmaAssetKeys.add(figmaAssetDedupKey);
@@ -18342,6 +18463,8 @@ async function downloadFigmaAssetsForIngest(
   }
 
   const total = queue.length;
+  const shouldDeferUncached = deferUncached === true ||
+    (Number.isSafeInteger(deferThreshold) && deferThreshold >= 0 && total > deferThreshold);
   // The caller's write (the job's head) and the first batch run in separate turns.
   if (total > 0) await new Promise(resolve => setImmediate(resolve));
   let existingCacheNames = null;
@@ -18396,6 +18519,74 @@ async function downloadFigmaAssetsForIngest(
         : isCurrentForItem,
     }
   );
+
+  if (shouldDeferUncached && total > 0) {
+    while (index < queue.length) {
+      if (!isCurrent()) return { complete: false, aborted: true, counts };
+      batchNumber += 1;
+      const batch = [];
+      while (batch.length < FIGMA_IMPORT_BATCH_SIZE && index < queue.length) batch.push(queue[index++]);
+      const ready = [];
+      for (const item of batch) {
+        if (!isCurrent()) return { complete: false, aborted: true, counts };
+        if (typeof isItemStale === 'function' && isItemStale(item)) continue;
+        reportStart(item);
+        const hasImageRef = typeof item.asset.imageRef === 'string' && item.asset.imageRef.trim() !== '';
+        // Fast cached path: reuse verified on-disk image-ref cache bytes locally
+        // with zero CDN calls (never reuse render-fallback nodes).
+        if (hasImageRef && (!(existingCacheNames instanceof Set) || existingCacheNames.size > 0)) {
+          const cached = await downloadFigmaAssetResult(
+            item.asset.url,
+            item.fileName,
+            projectId,
+            item.assetFormat,
+            null,
+            activationToken,
+            operationGuard,
+            item.figmaAssetDedupKey,
+            signal,
+            {
+              reuseCached: true,
+              existingCacheNames,
+              cacheOnly: true,
+              isCurrent: typeof isItemStale === 'function'
+                ? () => isCurrentForItem() && !isItemStale(item)
+                : isCurrentForItem,
+            }
+          );
+          if (!isCurrent()) return { complete: false, aborted: true, counts };
+          if (cached && cached.localPath) {
+            counts.reused += 1;
+            ready.push({
+              ...item,
+              localPath: cached.localPath,
+              assetFormat: sanitizeFigmaAssetFormat(cached.detectedFormat || item.assetFormat),
+              deferred: false,
+            });
+            continue;
+          }
+          if (cached && cached.failure) {
+            fail();
+            continue;
+          }
+        }
+        counts.deferred += 1;
+        ready.push({
+          ...item,
+          localPath: null,
+          deferred: true,
+        });
+      }
+      done += ready.length;
+      if (ready.length > 0 && typeof onBatch === 'function') {
+        const keepGoing = await onBatch(ready);
+        if (keepGoing === false) return { complete: false, aborted: true, counts };
+      }
+      notifyFigmaImportProgress(projectId, done, total);
+      if (index < queue.length) await new Promise(resolve => setImmediate(resolve));
+    }
+    return { complete, aborted: false, counts };
+  }
 
   while (index < queue.length || carry.length > 0) {
     if (!isCurrent()) return { complete: false, aborted: true, counts };
@@ -18515,7 +18706,7 @@ function insertDownloadedFigmaAssetChunk(projectId, items, contextLabel = 'scan'
   }
   withRealpathTurnMemo(() => mutateProject(projectId, (proj) => {
     if (!isCurrent()) return null;
-    const projectPaths = new Set((proj.files || []).map(f => normalizeTrackedFilePath(f.path)));
+    const projectPaths = new Set((proj.files || []).map(f => normalizeTrackedFilePath(f.path)).filter(Boolean));
     const projectFigmaKeys = new Set((proj.files || []).map(getFigmaAssetDedupKey).filter(Boolean));
     const stageIndex = createLiveObservedFileStageIndex(proj);
     stageIndex.batchDirectAdds = true;
@@ -18528,14 +18719,50 @@ function insertDownloadedFigmaAssetChunk(projectId, items, contextLabel = 'scan'
       if (consumed > 0 && Date.now() - rowsStartedAt >= budgetMs) break;
       consumed += 1;
       const { asset, figmaFileKey, figmaAssetIdentity, figmaAssetDedupKey, assetFormat, localPath } = item;
-      const normalizedLocalPath = normalizeTrackedFilePath(localPath);
       if (projectFigmaKeys.has(figmaAssetDedupKey)) continue;
+      const cleanLayerName = extractCleanFigmaLayerName(asset, figmaAssetIdentity);
+      if (item.deferred === true) {
+        const fileRecord = {
+          fileId: createLogicalFigmaFileId(figmaAssetDedupKey),
+          path: null,
+          name: buildDeferredFigmaAssetDisplayName(cleanLayerName, figmaAssetIdentity || 'figma-asset'),
+          ext: '',
+          addedAt: Date.now(),
+          source: 'figma-auto',
+          figmaFileKey,
+          figmaFileName: asset.figmaFileName,
+          figmaLayerName: cleanLayerName,
+          figmaDetectedFormat: null,
+          figmaBytesDeferred: true,
+          figmaImageRef: typeof asset.imageRef === 'string' && asset.imageRef.trim() ? asset.imageRef.trim() : null,
+          figmaNodeId: typeof asset.nodeId === 'string' && asset.nodeId.trim() ? asset.nodeId.trim() : null,
+          figmaCacheStem: item.fileName || `${asset.figmaFileName}_${asset.name}`,
+          figmaFallbackFormat: sanitizeFigmaAssetFormat(asset.format),
+          figmaPageId: asset.figmaPageId || null,
+          figmaPageName: asset.figmaPageName || null,
+          figmaScopeMode: asset.figmaScopeMode || null,
+          figmaAssetIdentity,
+          figmaAssetKey: figmaAssetIdentity,
+          figmaAssetDedupKey,
+          assetOrigin: baselineEstablished ? 'added' : 'existing',
+        };
+        if (!Array.isArray(proj.files)) proj.files = [];
+        proj.files.push(fileRecord);
+        if (fileRecord.assetOrigin === 'existing' && proj.assetBaseline?.decision === 'skip') {
+          const key = getAssetReviewExclusionKey(fileRecord);
+          if (key) newExclusions.push(key);
+        }
+        projectFigmaKeys.add(figmaAssetDedupKey);
+        addedCount += 1;
+        changed = true;
+        continue;
+      }
+      const normalizedLocalPath = normalizeTrackedFilePath(localPath);
       if (projectPaths.has(normalizedLocalPath)) {
         // The path belongs to a row with another identity.
         complete = false;
         continue;
       }
-      const cleanLayerName = extractCleanFigmaLayerName(asset, figmaAssetIdentity);
       const displayName = buildCleanFigmaAssetDisplayName(cleanLayerName, assetFormat, figmaAssetIdentity || 'figma-asset');
       const fileRecord = {
         path: localPath,
@@ -18634,6 +18861,8 @@ async function ingestFigmaAssetsIntoProject(
   const downloaded = await downloadFigmaAssetsForIngest(projectId, context, assets, contextLabel, activationToken, operationGuard, {
     signal,
     refreshUrls,
+    deferUncached: !hasEstablishedFigmaAssetBaseline(project),
+    deferThreshold: FIGMA_BULK_DEFER_THRESHOLD,
     onBatch: async (items) => {
       let remaining = items;
       while (remaining.length > 0) {
@@ -18886,6 +19115,8 @@ async function pollFigmaForProjectCoreInner(projectId, isInitialScan, activation
             isJobCurrent,
             {
               signal: readOwner.signal,
+              deferUncached: !hasEstablishedFigmaAssetBaseline(project),
+              deferThreshold: FIGMA_BULK_DEFER_THRESHOLD,
               onProgress: (current, total) => reportScanProgress({ phase: 'importing', current, total }),
               // Follow-up round (Astra r5 High 1): by the job's own read number.
               isItemStale: item => noteFigmaImportStaleFileKeys(projectId, job).has(item.figmaFileKey),
@@ -20346,6 +20577,11 @@ async function runFigmaFirstImportPhases(run) {
     const { figmaAssetDedupKey } = getFigmaScanAssetIdentity(asset);
     if (!figmaAssetDedupKey || !ingestContext.existingFigmaAssetKeys.has(figmaAssetDedupKey)) continue;
     const row = rowsByFigmaKey.get(figmaAssetDedupKey);
+    if (row && isDeferredFigmaAssetFile(row)) {
+      rememberFigmaDeferredImageUrl(projectId, asset, figmaAssetDedupKey);
+      run.presentKeys.add(figmaAssetDedupKey);
+      continue;
+    }
     let verified = false;
     try {
       const stat = row && typeof row.path === 'string' && path.dirname(row.path) === cacheDir
@@ -20369,6 +20605,7 @@ async function runFigmaFirstImportPhases(run) {
       () => isFigmaFirstImportRunCurrent(run),
       {
         signal: run.readOwner.signal,
+        deferUncached: true,
         onProgress: (current, total) => reportScanProgress({ phase: 'importing', current, total }),
         refreshUrls: assets => run.parser.refreshFigmaAssetUrls(assets, run.token, { signal: run.readOwner.signal })
           .then(urls => figmaRefreshedUrlsByDedupKey(assets, urls))
@@ -21058,8 +21295,47 @@ function admitFigmaAssetChunkInto(run, items, start, { budgetMs = FIGMA_COMMIT_C
       const item = items[start + consumed];
       consumed += 1;
       const { asset, figmaFileKey, figmaAssetIdentity, figmaAssetDedupKey, assetFormat, localPath } = item;
-      const normalizedLocalPath = normalizeTrackedFilePath(localPath);
       const cleanLayerName = extractCleanFigmaLayerName(asset, figmaAssetIdentity);
+      if (item.deferred === true) {
+        // Phase 2C (Blocker 2): append deferred rows directly to the private SFI stage
+        // without generic watcher admission or ledger entries.
+        const fileRecord = {
+          fileId: createLogicalFigmaFileId(figmaAssetDedupKey),
+          path: null,
+          name: buildDeferredFigmaAssetDisplayName(cleanLayerName, figmaAssetIdentity || 'figma-asset'),
+          ext: '',
+          addedAt: Date.now(),
+          source: 'figma-auto',
+          figmaFileKey,
+          figmaFileName: asset.figmaFileName,
+          figmaLayerName: cleanLayerName,
+          figmaDetectedFormat: null,
+          figmaBytesDeferred: true,
+          figmaImageRef: typeof asset.imageRef === 'string' && asset.imageRef.trim() ? asset.imageRef.trim() : null,
+          figmaNodeId: typeof asset.nodeId === 'string' && asset.nodeId.trim() ? asset.nodeId.trim() : null,
+          figmaCacheStem: item.fileName || `${asset.figmaFileName}_${asset.name}`,
+          figmaFallbackFormat: sanitizeFigmaAssetFormat(asset.format),
+          figmaPageId: asset.figmaPageId || null,
+          figmaPageName: asset.figmaPageName || null,
+          figmaScopeMode: asset.figmaScopeMode || null,
+          figmaAssetIdentity,
+          figmaAssetKey: figmaAssetIdentity,
+          figmaAssetDedupKey,
+          assetOrigin: 'existing',
+        };
+        const stageKey = getTrackedFileDedupKey(fileRecord);
+        if (run.presentKeys.has(figmaAssetDedupKey) || index.pendingKeys.has(stageKey) || index.acceptedKeys.has(stageKey)) {
+          run.failed += 1;
+          continue;
+        }
+        stage.files.push(fileRecord);
+        index.acceptedKeys.add(stageKey);
+        item.normalizedLocalPath = null;
+        item.stageKey = stageKey;
+        added += 1;
+        continue;
+      }
+      const normalizedLocalPath = normalizeTrackedFilePath(localPath);
       const displayName = buildCleanFigmaAssetDisplayName(cleanLayerName, assetFormat, figmaAssetIdentity || 'figma-asset');
       const fileRecord = {
         path: localPath,
@@ -21206,20 +21482,28 @@ async function prepareFigmaFirstImportDelta(run) {
   if (verified === 'stopped') return 'allow-list';
   if (verified !== true) return 'not-current';
   const itemsByPath = new Map();
+  const itemsByFigmaKey = new Map();
   for (const item of run.items) {
     if (item && typeof item.localPath === 'string') itemsByPath.set(item.localPath, item);
+    if (item && typeof item.figmaAssetDedupKey === 'string' && item.figmaAssetDedupKey) {
+      itemsByFigmaKey.set(item.figmaAssetDedupKey, item);
+    }
   }
   const appended = stage.files.slice(baseCount);
   const rowsOk = await forEachFigmaReleaseChunk(run, 'rows', appended.length, (i) => {
     const record = appended[i];
-    const item = itemsByPath.get(record.path);
-    const normalizedPath = item && item.normalizedLocalPath ? item.normalizedLocalPath : normalizeTrackedFilePath(record.path);
-    const stageKey = item && item.stageKey ? item.stageKey : getTrackedFileDedupKey(record);
     const figmaKey = getFigmaAssetDedupKey(record);
+    const item = (figmaKey && itemsByFigmaKey.get(figmaKey)) || (typeof record.path === 'string' ? itemsByPath.get(record.path) : null);
+    const normalizedPath = isDeferredFigmaAssetFile(record)
+      ? ''
+      : (item && item.normalizedLocalPath ? item.normalizedLocalPath : normalizeTrackedFilePath(record.path));
+    const stageKey = item && item.stageKey ? item.stageKey : getTrackedFileDedupKey(record);
     prepared.rows.push({ record, normalizedPath, stageKey, figmaKey });
-    prepared.rowPaths.add(normalizedPath);
-    const evidenceKey = getLiveEvidenceKeyHash(normalizedPath);
-    if (evidenceKey) prepared.protectedKeys.add(evidenceKey);
+    if (normalizedPath) {
+      prepared.rowPaths.add(normalizedPath);
+      const evidenceKey = getLiveEvidenceKeyHash(normalizedPath);
+      if (evidenceKey) prepared.protectedKeys.add(evidenceKey);
+    }
     if (record.assetOrigin === 'existing') {
       const exclusionKey = getAssetReviewExclusionKey(record);
       if (exclusionKey) prepared.skipKeys.push(exclusionKey);
@@ -21234,10 +21518,11 @@ async function prepareFigmaFirstImportDelta(run) {
     const file = base.files[i];
     if (!file || file.source !== 'figma-auto') return true;
     if (file.assetOrigin === 'existing') prepared.hasExistingFigmaRows = true;
-    const label = labels.size > 0 ? labels.get(getFigmaAssetDedupKey(file)) : null;
+    const figmaKey = getFigmaAssetDedupKey(file);
+    const label = labels.size > 0 ? labels.get(figmaKey) : null;
     if (label && (file.figmaPageId !== label.figmaPageId || (file.figmaPageName || null) !== label.figmaPageName ||
         file.figmaScopeMode !== label.figmaScopeMode)) {
-      prepared.relabelTargets.push({ index: i, path: file.path, label });
+      prepared.relabelTargets.push({ index: i, path: file.path, figmaKey, label });
     }
     return true;
   });
@@ -21304,6 +21589,7 @@ async function rebaseFigmaFirstImportDelta(run) {
     // Package output folders changed: every run row is checked again.
     const outputPaths = JSON.parse(outputPolicySignature);
     const ok = await forEachFigmaReleaseChunk(run, 'rebase-output-policy', prepared.rows.length, (i) => (
+      isDeferredFigmaAssetFile(prepared.rows[i].record) ||
       !isAutoCaptureExcludedPath(prepared.rows[i].record.path, [], outputPaths)
     ));
     if (ok === 'stopped') return 'output-policy';
@@ -21323,14 +21609,20 @@ async function rebaseFigmaFirstImportDelta(run) {
     if (ok === 'stopped') return 'conflict';
     if (ok !== true) return 'not-current';
   }
+  const rowRebaseKey = (row) => {
+    if (!row || typeof row !== 'object') return null;
+    if (isLogicalFigmaAssetFile(row)) return `id:${row.fileId}`;
+    return typeof row.path === 'string' && row.path ? `path:${row.path}` : null;
+  };
   for (const container of ['files', 'pendingFiles']) {
     if (!moved.includes(container)) continue;
     const baseRows = Array.isArray(run.base[container]) ? run.base[container] : [];
     const currentRows = Array.isArray(current[container]) ? current[container] : [];
-    const baseByPath = new Map();
+    const baseByKey = new Map();
     const builtBase = await forEachFigmaReleaseChunk(run, `rebase-${container}-base`, baseRows.length, (i) => {
       const row = baseRows[i];
-      if (row && typeof row.path === 'string') baseByPath.set(row.path, stableFigmaJson(row));
+      const key = rowRebaseKey(row);
+      if (key) baseByKey.set(key, stableFigmaJson(row));
       return true;
     });
     if (builtBase !== true) return 'not-current';
@@ -21338,34 +21630,49 @@ async function rebaseFigmaFirstImportDelta(run) {
     // Only rows that were added or changed since the base are normalized.
     const diffed = await forEachFigmaReleaseChunk(run, `rebase-${container}`, currentRows.length, (i) => {
       const row = currentRows[i];
-      if (!row || typeof row.path !== 'string') return true;
-      seen.add(row.path);
-      if (baseByPath.get(row.path) === stableFigmaJson(row)) return true;
-      const normalizedPath = normalizeTrackedFilePath(row.path);
+      const key = rowRebaseKey(row);
+      if (!key) return true;
+      seen.add(key);
+      if (baseByKey.get(key) === stableFigmaJson(row)) return true;
+      const normalizedPath = typeof row.path === 'string' && row.path ? normalizeTrackedFilePath(row.path) : '';
       if (normalizedPath) prepared.conflictPaths.add(normalizedPath);
       const stageKey = getTrackedFileDedupKey(row);
       if (stageKey) prepared.conflictStageKeys.add(stageKey);
       const figmaKey = getFigmaAssetDedupKey(row);
       if (figmaKey) prepared.conflictFigmaKeys.add(figmaKey);
-      const evidenceKey = getLiveEvidenceKeyHash(normalizedPath);
-      if (evidenceKey) prepared.protectedKeys.add(evidenceKey);
+      if (normalizedPath) {
+        const evidenceKey = getLiveEvidenceKeyHash(normalizedPath);
+        if (evidenceKey) prepared.protectedKeys.add(evidenceKey);
+      }
       return true;
     });
     if (diffed !== true) return 'not-current';
     // A removed row that this run counted as already present cannot certify
     // the import complete any more.
     for (const row of baseRows) {
-      if (!row || typeof row.path !== 'string' || seen.has(row.path)) continue;
+      const key = rowRebaseKey(row);
+      if (!key || seen.has(key)) continue;
       const figmaKey = getFigmaAssetDedupKey(row);
       if (figmaKey && run.presentKeys.has(figmaKey)) prepared.presentInvalid = true;
     }
     if (container === 'files') {
-      // Relabel targets move with the rows: find them again by path.
-      const positions = new Map();
-      currentRows.forEach((row, i) => { if (row && typeof row.path === 'string' && !positions.has(row.path)) positions.set(row.path, i); });
+      // Relabel targets move with the rows: find them again by Figma key or path.
+      const positionsByFigmaKey = new Map();
+      const positionsByPath = new Map();
+      currentRows.forEach((row, i) => {
+        if (!row) return;
+        const figmaKey = getFigmaAssetDedupKey(row);
+        if (figmaKey && !positionsByFigmaKey.has(figmaKey)) positionsByFigmaKey.set(figmaKey, i);
+        if (typeof row.path === 'string' && row.path && !positionsByPath.has(row.path)) positionsByPath.set(row.path, i);
+      });
       prepared.relabelTargets = prepared.relabelTargets
-        .filter(target => positions.has(target.path))
-        .map(target => ({ ...target, index: positions.get(target.path) }));
+        .map(target => {
+          const idx = (target.figmaKey && positionsByFigmaKey.has(target.figmaKey))
+            ? positionsByFigmaKey.get(target.figmaKey)
+            : (typeof target.path === 'string' && positionsByPath.has(target.path) ? positionsByPath.get(target.path) : -1);
+          return idx >= 0 ? { ...target, index: idx } : null;
+        })
+        .filter(Boolean);
     }
     run.base[container] = currentRows;
   }
@@ -21555,7 +21862,11 @@ function releaseFigmaFirstImport(run) {
       applyFigmaScopeEntriesToSessionInPlace(proj, run.scopeEntries || []);
       for (const target of prepared.relabelTargets) {
         const file = proj.files[target.index];
-        if (!file || file.path !== target.path) continue;
+        const matchesTarget = file && (
+          (target.figmaKey && getFigmaAssetDedupKey(file) === target.figmaKey) ||
+          (typeof target.path === 'string' && file.path === target.path)
+        );
+        if (!matchesTarget) continue;
         file.figmaPageId = target.label.figmaPageId;
         file.figmaPageName = target.label.figmaPageName;
         file.figmaScopeMode = target.label.figmaScopeMode;
@@ -21631,10 +21942,15 @@ function isFigmaFirstImportReleaseCommitted(run) {
   if (run.prepared.rows.length === 0) {
     return project.figmaFirstImportEffectsPendingAt === run.scanStartedAt;
   }
-  const first = run.prepared.rows[0].record.path;
-  const last = run.prepared.rows[run.prepared.rows.length - 1].record.path;
+  const firstRecord = run.prepared.rows[0].record;
+  const lastRecord = run.prepared.rows[run.prepared.rows.length - 1].record;
   const files = project.files || [];
-  return files.some(file => file && file.path === first) && files.some(file => file && file.path === last);
+  const matchesCommittedRow = (target) => (file) => {
+    if (!file) return false;
+    if (isLogicalFigmaAssetFile(target)) return file.fileId === target.fileId;
+    return typeof target.path === 'string' && file.path === target.path;
+  };
+  return files.some(matchesCommittedRow(firstRecord)) && files.some(matchesCommittedRow(lastRecord));
 }
 
 // The Figma baseline of a complete first import, on the release's object.
@@ -21941,6 +22257,592 @@ async function continuePackageThroughFigmaFirstImport(projectId) {
   }
 }
 
+// ---------- Phase 2C: Package-only hydration for deferred Figma assets ----------
+// Single-flight per-project hydration owned by Package, running outside
+// scanInFlight behind the same 10 s typed progress relay used by first import.
+const figmaHydrationRuns = new Map(); // projectId -> run (in memory only)
+
+function isFigmaHydrationAssetSettledForPackage(project) {
+  if (!project || typeof project !== 'object') return false;
+  const status = project.assetBaseline && project.assetBaseline.status;
+  if (status === 'decision-required' || status === 'awaiting-first-scan') return false;
+  return true;
+}
+
+async function findIncludedFigmaRowsNeedingHydration(project) {
+  if (!project || !isFigmaHydrationAssetSettledForPackage(project)) return [];
+  const selected = await selectProjectFilesForPackagingSnapshot(project);
+  const projectDir = figmaProjectCacheDirPath(project.id);
+  const needed = [];
+  for (const file of selected) {
+    if (!file || file.source !== 'figma-auto') continue;
+    if (isDeferredFigmaAssetFile(file)) {
+      needed.push(file);
+      continue;
+    }
+    // Fail closed if a previously hydrated cache file vanished or became 0-byte on disk.
+    let validOnDisk = false;
+    try {
+      const stat = typeof file.path === 'string' && path.dirname(file.path) === projectDir
+        ? getVerifiedCacheFileStatSync(file.path, projectDir, 'figma-cache-file')
+        : null;
+      validOnDisk = !!(stat && stat.size > 0);
+    } catch (_) {
+      validOnDisk = false;
+    }
+    if (!validOnDisk) needed.push(file);
+  }
+  return needed;
+}
+
+function buildFigmaHydrationAssetDescriptor(projectId, file) {
+  const figmaFileKey = typeof file.figmaFileKey === 'string' && file.figmaFileKey.trim()
+    ? file.figmaFileKey.trim()
+    : null;
+  const figmaAssetIdentity = typeof file.figmaAssetIdentity === 'string' && file.figmaAssetIdentity.trim()
+    ? file.figmaAssetIdentity.trim()
+    : (typeof file.figmaAssetKey === 'string' && file.figmaAssetKey.trim() ? file.figmaAssetKey.trim() : null);
+  const figmaAssetDedupKey = getFigmaAssetDedupKey(file);
+  if (!figmaFileKey || !figmaAssetIdentity || !figmaAssetDedupKey) return null;
+  const imageRef = typeof file.figmaImageRef === 'string' && file.figmaImageRef.trim()
+    ? file.figmaImageRef.trim()
+    : null;
+  const nodeId = typeof file.figmaNodeId === 'string' && file.figmaNodeId.trim()
+    ? file.figmaNodeId.trim()
+    : (!imageRef ? figmaAssetIdentity : null);
+  const cacheStem = typeof file.figmaCacheStem === 'string' && file.figmaCacheStem.trim()
+    ? file.figmaCacheStem.trim()
+    : (typeof file.path === 'string' && file.path
+      ? path.basename(file.path, path.extname(file.path))
+      : `${file.figmaFileName || 'Figma'}_${figmaAssetIdentity}`);
+  const cleanLayerName = extractCleanFigmaLayerName(file, figmaAssetIdentity);
+  const rememberedUrl = imageRef ? getRememberedFigmaDeferredImageUrl(projectId, figmaAssetDedupKey) : null;
+  return {
+    figmaFileKey,
+    figmaAssetIdentity,
+    figmaAssetDedupKey,
+    imageRef,
+    nodeId,
+    fileName: cacheStem,
+    assetFormat: sanitizeFigmaAssetFormat(file.figmaFallbackFormat || file.figmaDetectedFormat || file.ext || 'png'),
+    cleanLayerName,
+    asset: {
+      url: rememberedUrl || '',
+      imageRef: imageRef || undefined,
+      nodeId: nodeId || figmaAssetIdentity,
+      name: cleanLayerName,
+      figmaLayerName: cleanLayerName,
+      format: sanitizeFigmaAssetFormat(file.figmaFallbackFormat || file.figmaDetectedFormat || file.ext || 'png'),
+      figmaFileKey,
+      figmaFileName: file.figmaFileName || null,
+      figmaPageId: file.figmaPageId || null,
+      figmaPageName: file.figmaPageName || null,
+      figmaScopeMode: file.figmaScopeMode || null,
+      figmaAssetKey: figmaAssetIdentity,
+    },
+    carried: false,
+    refreshed: false,
+  };
+}
+
+// Phase 2C: coalesced store write for hydrated deferred rows and terminal
+// unavailable flags. Strictly obeys the #385 trusted-result contract: reports
+// changed only when a row's stored fields actually change.
+function commitHydratedFigmaAssetChunk(projectId, hydratedItems, unavailableKeys = [], isCurrent = () => true) {
+  if (!isCurrent()) return { changed: false, hydratedCount: 0, unavailableCount: 0 };
+  const byKey = new Map();
+  for (const item of Array.isArray(hydratedItems) ? hydratedItems : []) {
+    if (item && item.figmaAssetDedupKey && typeof item.localPath === 'string' && item.localPath) {
+      byKey.set(item.figmaAssetDedupKey, item);
+    }
+  }
+  const unavailableSet = new Set(Array.isArray(unavailableKeys) ? unavailableKeys.filter(Boolean) : []);
+  if (byKey.size === 0 && unavailableSet.size === 0) {
+    return { changed: false, hydratedCount: 0, unavailableCount: 0 };
+  }
+  let hydratedCount = 0;
+  let unavailableCount = 0;
+  const result = mutateProject(projectId, (proj) => {
+    if (!isCurrent()) return null;
+    let changed = false;
+    for (const file of proj.files || []) {
+      if (!file || file.source !== 'figma-auto') continue;
+      const dedupKey = getFigmaAssetDedupKey(file);
+      if (!dedupKey) continue;
+      const hydrated = byKey.get(dedupKey);
+      if (hydrated) {
+        const detectedFormat = sanitizeFigmaAssetFormat(hydrated.assetFormat);
+        const cleanLayerName = typeof file.figmaLayerName === 'string' && file.figmaLayerName.trim()
+          ? file.figmaLayerName.trim()
+          : (hydrated.cleanLayerName || extractCleanFigmaLayerName(file, file.figmaAssetIdentity));
+        const nextExt = `.${detectedFormat}`;
+        const nextName = buildCleanFigmaAssetDisplayName(cleanLayerName, detectedFormat, file.figmaAssetIdentity || 'figma-asset');
+        const wasDeferred = file.figmaBytesDeferred === true;
+        const wasUnavailable = file.figmaAssetUnavailable === true;
+        if (
+          file.path !== hydrated.localPath ||
+          wasDeferred ||
+          wasUnavailable ||
+          file.figmaDetectedFormat !== detectedFormat ||
+          file.ext !== nextExt ||
+          file.name !== nextName ||
+          file.figmaLayerName !== cleanLayerName
+        ) {
+          file.path = hydrated.localPath;
+          delete file.figmaBytesDeferred;
+          if (wasUnavailable) delete file.figmaAssetUnavailable;
+          file.figmaDetectedFormat = detectedFormat;
+          file.figmaLayerName = cleanLayerName;
+          file.ext = nextExt;
+          file.name = nextName;
+          recordFigmaAssetProvenance(proj, file, hydrated.asset || {}, 'package-hydration');
+          hydratedCount += 1;
+          changed = true;
+        }
+        continue;
+      }
+      if (unavailableSet.has(dedupKey)) {
+        if (file.figmaAssetUnavailable !== true) {
+          file.figmaAssetUnavailable = true;
+          unavailableCount += 1;
+          changed = true;
+        }
+      }
+    }
+    return { changed };
+  }, { persistIfChanged: true, trustResultChanged: true });
+  const changed = !!(result && result.changed);
+  if (changed) clearFileVisualProjectCache(projectId);
+  return { changed, hydratedCount, unavailableCount };
+}
+
+function cancelFigmaHydrationRun(projectId, reason = 'not-current') {
+  const run = figmaHydrationRuns.get(projectId);
+  if (!run || run.ended) return false;
+  run.cancelledReason = reason;
+  if (run.readOwner) closeFigmaReadOwner(run.readOwner);
+  if (figmaHydrationRuns.get(projectId) === run) figmaHydrationRuns.delete(projectId);
+  run.ended = true;
+  if (run.operation) {
+    try { run.operation.close(); } catch (_) {}
+    run.operation = null;
+  }
+  run.finished.resolve({ kind: 'cancelled', reason });
+  return true;
+}
+
+function cancelAllFigmaHydrationRuns(reason = 'not-current') {
+  for (const projectId of [...figmaHydrationRuns.keys()]) cancelFigmaHydrationRun(projectId, reason);
+}
+
+function figmaHydrationStatusResult(run, outcome = 'running') {
+  return {
+    outcome,
+    phase: 'hydrating',
+    done: run ? run.progressDone : 0,
+    total: run ? run.progressTotal : 0,
+  };
+}
+
+function figmaAssetsUnavailablePackageBlocked(projectId, unavailableAssets = []) {
+  figmaPackageTransferBlocks.set(projectId, FIGMA_ASSETS_UNAVAILABLE_ERROR);
+  const project = getProjectByIdFast(projectId);
+  const view = project ? getIllustratorScopedProjectView(project) : null;
+  return {
+    files: view ? view.files : [],
+    newCount: 0,
+    error: FIGMA_ASSETS_UNAVAILABLE_ERROR,
+    unavailableAssets,
+  };
+}
+
+function startOrJoinFigmaHydration(projectId, rowsNeeded) {
+  const existing = figmaHydrationRuns.get(projectId);
+  if (existing && !existing.ended && existing.isCurrent()) {
+    return existing;
+  }
+  if (existing) cancelFigmaHydrationRun(projectId, 'superseded');
+
+  const operation = captureProjectOperation(projectId);
+  if (!operation) return null;
+  const scopeRevision = getFigmaScopeRevision(projectId);
+  const connectionGeneration = figmaConnectionGeneration;
+  const readOwner = openFigmaReadOwner(projectId, 'pre-package');
+  let resolveFinished;
+  const finished = { promise: null, resolve: null };
+  finished.promise = new Promise(resolve => { resolveFinished = resolve; });
+  finished.resolve = (value) => {
+    if (finished.settled) return;
+    finished.settled = true;
+    resolveFinished(value);
+  };
+
+  const run = {
+    projectId,
+    operation,
+    activationToken: operation.activationToken,
+    scopeRevision,
+    connectionGeneration,
+    readOwner,
+    ended: false,
+    cancelledReason: null,
+    progressDone: 0,
+    progressTotal: rowsNeeded.length,
+    finished,
+    isCurrent() {
+      return !this.ended &&
+        figmaHydrationRuns.get(projectId) === this &&
+        this.operation && this.operation.current() &&
+        getFigmaScopeRevision(projectId) === scopeRevision &&
+        figmaConnectionGeneration === connectionGeneration &&
+        !this.readOwner.closed &&
+        !(this.readOwner.signal && this.readOwner.signal.aborted);
+    },
+  };
+  figmaHydrationRuns.set(projectId, run);
+
+  (async () => {
+    let outcome = { kind: 'failed', reason: 'unknown' };
+    try {
+      const descriptors = [];
+      let transientFailure = false;
+      const unavailableMap = new Map(); // dedupKey -> displayName
+      for (const row of rowsNeeded) {
+        const desc = buildFigmaHydrationAssetDescriptor(projectId, row);
+        if (!desc) {
+          transientFailure = true;
+          continue;
+        }
+        descriptors.push(desc);
+      }
+      run.progressTotal = descriptors.length;
+      const pendingCommit = [];
+      let lastWriteAt = Date.now();
+      let lastWriteMs = 0;
+      const flushCommits = async (force = false) => {
+        if (!run.isCurrent()) return false;
+        const writeIntervalMs = Math.max(FIGMA_IMPORT_WRITE_INTERVAL_MS, FIGMA_IMPORT_WRITE_DUTY_FACTOR * lastWriteMs);
+        if (!force && pendingCommit.length < FIGMA_IMPORT_WRITE_ROWS && Date.now() - lastWriteAt < writeIntervalMs) {
+          return true;
+        }
+        while (pendingCommit.length > 0 && run.isCurrent()) {
+          const startedAt = Date.now();
+          const slice = pendingCommit.splice(0, FIGMA_IMPORT_WRITE_ROWS);
+          commitHydratedFigmaAssetChunk(projectId, slice, [], () => run.isCurrent());
+          lastWriteMs = Date.now() - startedAt;
+          lastWriteAt = Date.now();
+          if (pendingCommit.length > 0) await new Promise(resolve => setImmediate(resolve));
+        }
+        return run.isCurrent();
+      };
+
+      // Step 1: Pre-index project cache directory once for fast local cache reuse (image refs only).
+      let existingCacheNames = null;
+      if (descriptors.some(item => !!item.imageRef)) {
+        const cacheNamesCaseInsensitive = process.platform === 'darwin' || process.platform === 'win32';
+        const initialCacheDir = figmaProjectCacheDirPath(projectId);
+        try {
+          if (fs.existsSync(initialCacheDir)) {
+            const verifiedDir = ensureFigmaProjectAssetsDir(projectId);
+            const entries = fs.readdirSync(verifiedDir);
+            existingCacheNames = new Set(cacheNamesCaseInsensitive ? entries.map(entry => entry.toLowerCase()) : entries);
+          } else {
+            existingCacheNames = new Set();
+          }
+        } catch (_) {
+          existingCacheNames = null;
+        }
+      }
+
+      const uncached = [];
+      for (const item of descriptors) {
+        if (!run.isCurrent()) { outcome = { kind: 'cancelled', reason: 'not-current' }; return; }
+        if (item.imageRef && (!(existingCacheNames instanceof Set) || existingCacheNames.size > 0)) {
+          const reused = await downloadFigmaAssetResult(
+            item.asset.url || 'https://figma-cache-only.invalid/',
+            item.fileName,
+            projectId,
+            item.assetFormat,
+            null,
+            run.activationToken,
+            () => run.isCurrent(),
+            item.figmaAssetDedupKey,
+            run.readOwner.signal,
+            { reuseCached: true, existingCacheNames, cacheOnly: true, isCurrent: () => run.isCurrent() }
+          );
+          if (!run.isCurrent()) { outcome = { kind: 'cancelled', reason: 'not-current' }; return; }
+          if (reused && reused.localPath) {
+            pendingCommit.push({
+              ...item,
+              localPath: reused.localPath,
+              assetFormat: sanitizeFigmaAssetFormat(reused.detectedFormat || item.assetFormat),
+            });
+            run.progressDone += 1;
+            continue;
+          }
+          if (reused && reused.failure) {
+            transientFailure = true;
+            continue;
+          }
+        }
+        uncached.push(item);
+      }
+      if (pendingCommit.length > 0) {
+        emitFigmaScanProgress(projectId, { phase: 'importing', current: run.progressDone, total: run.progressTotal });
+        await flushCommits(false);
+      }
+
+      if (uncached.length > 0 && run.isCurrent()) {
+        const { FigmaParser } = require('./parsers/figma');
+        const parser = new FigmaParser();
+        const token = await parser.getStoredToken();
+        if (!run.isCurrent()) { outcome = { kind: 'cancelled', reason: 'not-current' }; return; }
+        if (!token) {
+          transientFailure = true;
+        } else {
+          const refreshBatchUrls = async (itemsToRefresh) => {
+            const failedRefFiles = new Set();
+            const failedNodeKeys = new Set();
+            try {
+              const raw = await parser.refreshFigmaAssetUrls(
+                itemsToRefresh.map(item => item.asset),
+                token,
+                {
+                  signal: run.readOwner.signal,
+                  onError: (info) => {
+                    if (!info || !info.fileKey) return;
+                    if (info.kind === 'refs') failedRefFiles.add(info.fileKey);
+                    else if (info.kind === 'nodes') {
+                      for (const id of Array.isArray(info.ids) ? info.ids : []) {
+                        failedNodeKeys.add(`${info.fileKey}:${id}`);
+                      }
+                    }
+                  },
+                }
+              );
+              return {
+                ok: true,
+                urls: figmaRefreshedUrlsByDedupKey(itemsToRefresh.map(item => item.asset), raw),
+                failedRefFiles,
+                failedNodeKeys,
+              };
+            } catch (error) {
+              if (run.isCurrent()) {
+                noteFigmaRefreshRejection(projectId, error, { activationToken: run.activationToken, packageScan: true });
+              }
+              return { ok: false, error, failedRefFiles, failedNodeKeys };
+            }
+          };
+          const wasItemRefreshFailed = (refreshed, item) => {
+            if (!refreshed || !refreshed.ok) return true;
+            if (item.imageRef) return refreshed.failedRefFiles.has(item.figmaFileKey);
+            return refreshed.failedNodeKeys.has(`${item.figmaFileKey}:${item.nodeId}`);
+          };
+
+          // Prefetch fresh URLs once for any uncached item lacking a remembered imageRef URL (or any render node).
+          const missingUrlItems = uncached.filter(item => !item.imageRef || !item.asset.url);
+          const readyToDownload = uncached.filter(item => item.imageRef && !!item.asset.url);
+          if (missingUrlItems.length > 0) {
+            const refreshed = await refreshBatchUrls(missingUrlItems);
+            if (!run.isCurrent()) { outcome = { kind: 'cancelled', reason: 'not-current' }; return; }
+            if (!refreshed.ok) {
+              transientFailure = true;
+            } else {
+              for (const item of missingUrlItems) {
+                const url = refreshed.urls instanceof Map ? refreshed.urls.get(item.figmaAssetDedupKey) : null;
+                if (typeof url === 'string' && url) {
+                  item.asset = { ...item.asset, url };
+                  item.refreshed = true;
+                  rememberFigmaDeferredImageUrl(projectId, item.asset, item.figmaAssetDedupKey);
+                  readyToDownload.push(item);
+                } else if (wasItemRefreshFailed(refreshed, item)) {
+                  transientFailure = true;
+                } else {
+                  // Fresh API call succeeded (HTTP 200) and Figma omitted this ref/node: terminal unavailable.
+                  unavailableMap.set(item.figmaAssetDedupKey, item.cleanLayerName || item.figmaAssetIdentity);
+                }
+              }
+            }
+          }
+
+          let queueIdx = 0;
+          let carry = [];
+          while ((queueIdx < readyToDownload.length || carry.length > 0) && run.isCurrent()) {
+            const batch = carry;
+            carry = [];
+            while (batch.length < FIGMA_IMPORT_BATCH_SIZE && queueIdx < readyToDownload.length) {
+              batch.push(readyToDownload[queueIdx++]);
+            }
+            const budget = createByteBudget(
+              FIGMA_NETWORK_LIMITS.assetOperationBytes,
+              FIGMA_NETWORK_LIMITS.assetOperationTimeoutMs
+            );
+            const downloadOne = (item, b) => downloadFigmaAssetResult(
+              item.asset.url,
+              item.fileName,
+              projectId,
+              item.assetFormat,
+              b,
+              run.activationToken,
+              () => run.isCurrent(),
+              item.figmaAssetDedupKey,
+              run.readOwner.signal,
+              { reuseCached: !!item.imageRef, existingCacheNames, isCurrent: () => run.isCurrent() }
+            );
+            const results = await runFigmaDownloadsConcurrently(batch, item => downloadOne(item, budget));
+            if (!run.isCurrent()) { outcome = { kind: 'cancelled', reason: 'not-current' }; return; }
+            const expired = [];
+            batch.forEach((item, pos) => {
+              const res = results[pos] || { failure: 'failed' };
+              if (res.localPath) {
+                pendingCommit.push({
+                  ...item,
+                  localPath: res.localPath,
+                  assetFormat: sanitizeFigmaAssetFormat(res.detectedFormat || item.assetFormat),
+                });
+                run.progressDone += 1;
+              } else if ((res.failure === 'expired' || res.status === 404) && !item.refreshed) {
+                expired.push(item);
+              } else if ((res.status === 404 || res.status === 410) && item.refreshed) {
+                unavailableMap.set(item.figmaAssetDedupKey, item.cleanLayerName || item.figmaAssetIdentity);
+              } else if (res.failure === 'budget' && !item.carried) {
+                item.carried = true;
+                carry.push(item);
+              } else {
+                transientFailure = true;
+              }
+            });
+
+            if (expired.length > 0 && run.isCurrent()) {
+              const refreshed = await refreshBatchUrls(expired);
+              if (!run.isCurrent()) { outcome = { kind: 'cancelled', reason: 'not-current' }; return; }
+              if (!refreshed.ok) {
+                transientFailure = true;
+              } else {
+                const retry = [];
+                for (const item of expired) {
+                  const url = refreshed.urls instanceof Map ? refreshed.urls.get(item.figmaAssetDedupKey) : null;
+                  if (typeof url === 'string' && url) {
+                    item.refreshed = true;
+                    item.asset = { ...item.asset, url };
+                    rememberFigmaDeferredImageUrl(projectId, item.asset, item.figmaAssetDedupKey);
+                    retry.push(item);
+                  } else if (wasItemRefreshFailed(refreshed, item)) {
+                    transientFailure = true;
+                  } else {
+                    unavailableMap.set(item.figmaAssetDedupKey, item.cleanLayerName || item.figmaAssetIdentity);
+                  }
+                }
+                if (retry.length > 0) {
+                  const retryBudget = createByteBudget(
+                    FIGMA_NETWORK_LIMITS.assetOperationBytes,
+                    FIGMA_NETWORK_LIMITS.assetOperationTimeoutMs
+                  );
+                  const retried = await runFigmaDownloadsConcurrently(retry, item => downloadOne(item, retryBudget));
+                  if (!run.isCurrent()) { outcome = { kind: 'cancelled', reason: 'not-current' }; return; }
+                  retry.forEach((item, pos) => {
+                    const res = retried[pos] || { failure: 'failed' };
+                    if (res.localPath) {
+                      pendingCommit.push({
+                        ...item,
+                        localPath: res.localPath,
+                        assetFormat: sanitizeFigmaAssetFormat(res.detectedFormat || item.assetFormat),
+                      });
+                      run.progressDone += 1;
+                    } else if (res.status === 404 || res.status === 410) {
+                      unavailableMap.set(item.figmaAssetDedupKey, item.cleanLayerName || item.figmaAssetIdentity);
+                    } else {
+                      transientFailure = true;
+                    }
+                  });
+                }
+              }
+            }
+
+            emitFigmaScanProgress(projectId, { phase: 'importing', current: run.progressDone, total: run.progressTotal });
+            if (!(await flushCommits(false))) {
+              outcome = { kind: 'cancelled', reason: 'not-current' };
+              return;
+            }
+          }
+        }
+      }
+
+      if (!run.isCurrent()) { outcome = { kind: 'cancelled', reason: 'not-current' }; return; }
+      await flushCommits(true);
+      if (unavailableMap.size > 0 && run.isCurrent()) {
+        commitHydratedFigmaAssetChunk(projectId, [], [...unavailableMap.keys()], () => run.isCurrent());
+        sendToRenderer('project:updated', { projectId });
+      }
+      if (unavailableMap.size > 0 && !transientFailure) {
+        outcome = { kind: 'unavailable', unavailableAssets: [...unavailableMap.values()] };
+      } else if (transientFailure || unavailableMap.size > 0) {
+        outcome = { kind: 'failed', reason: 'transfer-failed', unavailableAssets: [...unavailableMap.values()] };
+      } else {
+        figmaPackageTransferBlocks.delete(projectId);
+        outcome = { kind: 'hydrated', hydratedCount: run.progressDone };
+      }
+    } catch (_) {
+      outcome = { kind: 'failed', reason: 'unexpected' };
+    } finally {
+      if (run.readOwner) closeFigmaReadOwner(run.readOwner);
+      if (figmaHydrationRuns.get(projectId) === run) figmaHydrationRuns.delete(projectId);
+      run.ended = true;
+      if (run.operation) {
+        try { run.operation.close(); } catch (_) {}
+        run.operation = null;
+      }
+      if (figmaScanProgressState.has(projectId)) {
+        emitFigmaScanProgress(projectId, { phase: 'idle' });
+      }
+      run.finished.resolve(outcome);
+    }
+  })();
+
+  return run;
+}
+
+async function continuePackageThroughFigmaHydration(projectId) {
+  const project = getProjectByIdFast(projectId);
+  if (!project || !isFigmaHydrationAssetSettledForPackage(project)) return null;
+  const rowsNeeded = await findIncludedFigmaRowsNeedingHydration(project);
+  if (rowsNeeded.length === 0) {
+    if (figmaPackageTransferBlocks.get(projectId) === FIGMA_ASSETS_UNAVAILABLE_ERROR) {
+      figmaPackageTransferBlocks.delete(projectId);
+    }
+    return null;
+  }
+
+  const operation = captureProjectOperation(projectId);
+  if (!operation) return null;
+  const clickScopeRevision = getFigmaScopeRevision(projectId);
+  const clickConnectionGeneration = figmaConnectionGeneration;
+  const clickCurrent = () => operation.current() &&
+    getFigmaScopeRevision(projectId) === clickScopeRevision &&
+    figmaConnectionGeneration === clickConnectionGeneration;
+  try {
+    const run = startOrJoinFigmaHydration(projectId, rowsNeeded);
+    if (!clickCurrent()) return FIGMA_FIRST_IMPORT_CLICK_STOPPED;
+    if (!run) return figmaFirstImportPackageBlocked(projectId);
+    let timer = null;
+    const outcome = await Promise.race([
+      run.finished.promise,
+      new Promise(resolve => { timer = setTimeout(() => resolve(null), FIGMA_PACKAGE_IMPORT_WAIT_SLICE_MS); }),
+    ]);
+    if (timer) clearTimeout(timer);
+    if (!clickCurrent()) return FIGMA_FIRST_IMPORT_CLICK_STOPPED;
+    if (!outcome) return { figmaImport: figmaHydrationStatusResult(run, 'running') };
+    if (outcome.kind === 'hydrated') return null;
+    if (outcome.kind === 'cancelled') return FIGMA_FIRST_IMPORT_CLICK_STOPPED;
+    if (outcome.kind === 'unavailable') {
+      return figmaAssetsUnavailablePackageBlocked(projectId, outcome.unavailableAssets || []);
+    }
+    return figmaFirstImportPackageBlocked(projectId);
+  } finally {
+    operation.close();
+  }
+}
+
 // --- Link-save intents (a committed link save asks for the import) ---
 function recordFigmaFirstImportIntent(projectId, kind = 'link-save') {
   const intent = {
@@ -22011,6 +22913,8 @@ function discardFigmaFirstImportRun(projectId, reason = 'not-current') {
 // release's owed effects never run for a project that no longer exists.
 function dropFigmaFirstImportProjectState(projectId) {
   discardFigmaFirstImportRun(projectId, 'not-current');
+  cancelFigmaHydrationRun(projectId, 'not-current');
+  clearFigmaDeferredUrlCache(projectId);
   figmaFirstImportIntents.delete(projectId);
   const pendingRun = figmaFirstImportPendingEffectRuns.get(projectId);
   if (pendingRun && pendingRun.pendingEffects) pendingRun.pendingEffects.applied = true;
@@ -22025,6 +22929,8 @@ function dropFigmaFirstImportProjectState(projectId) {
 // intent is forgotten.
 function discardAllFigmaFirstImportRuns(reason = 'account') {
   for (const projectId of [...figmaFirstImportRuns.keys()]) discardFigmaFirstImportRun(projectId, reason);
+  cancelAllFigmaHydrationRuns(reason);
+  clearFigmaDeferredUrlCache(null);
   figmaFirstImportIntents.clear();
   cancelFigmaUnlinkCleanupJob(null);
 }
@@ -31529,7 +32435,11 @@ registerTrustedIpcHandler('projects:get-file-visual', async (event, projectId, v
 });
 
 registerTrustedIpcHandler('projects:set-existing-assets-decision', (event, projectId, decision, populationKey) => {
-  return setProjectExistingAssetsDecision(projectId, decision, populationKey, { requireKey: true });
+  const result = setProjectExistingAssetsDecision(projectId, decision, populationKey, { requireKey: true });
+  if (result && result.success && figmaPackageTransferBlocks.get(projectId) === FIGMA_ASSETS_UNAVAILABLE_ERROR) {
+    figmaPackageTransferBlocks.delete(projectId);
+  }
+  return result;
 });
 
 registerTrustedIpcHandler('projects:set-working-source-selection', async (event, projectId, visualIdentity, request) => {
@@ -31608,6 +32518,9 @@ registerTrustedIpcHandler('projects:remove-file', async (event, projectId, fileI
         }
         project.excludedAssetKeys = [...priorExclusions];
         changed = true;
+        if (figmaPackageTransferBlocks.get(projectId) === FIGMA_ASSETS_UNAVAILABLE_ERROR) {
+          figmaPackageTransferBlocks.delete(projectId);
+        }
       }
       return project.files;
     }
@@ -31999,6 +32912,11 @@ registerTrustedIpcHandler('projects:pre-package-scan', async (event, projectId) 
   // scope moved): no stale payload, as a stopped package scan returns.
   if (firstImport === FIGMA_FIRST_IMPORT_CLICK_STOPPED) return figmaFirstImportClickStoppedResult();
   if (firstImport) return firstImport;
+  // Phase 2C: Package-only hydration for settled included deferred Figma rows,
+  // running outside scanInFlight behind the same 10 s typed progress relay.
+  const preHydration = await continuePackageThroughFigmaHydration(projectId);
+  if (preHydration === FIGMA_FIRST_IMPORT_CLICK_STOPPED) return figmaFirstImportClickStoppedResult();
+  if (preHydration) return preHydration;
   if (scanInFlight.has(projectId)) {
     return createPackageReviewErrorResult(projectId, 'package_scan_incomplete', {
       failurePhase: 'pre-package-scan-in-flight',
@@ -32098,6 +33016,8 @@ registerTrustedIpcHandler('projects:pre-package-scan', async (event, projectId) 
   const pendingPreScanHandoff = beginPendingPreScanProofHandoff(projectId, preScanAuthorization);
   packageScanDiagnosticState.delete(projectId);
   const previousFigmaPackageBlock = figmaPackageTransferBlocks.get(projectId);
+  let preScanReturnResult = null;
+  let needsPostScanFigmaHydration = false;
   try {
   const watcherDrainStartedAt = Date.now();
   const watcherDrained = await pauseWatcherCoordinatorForPackage(projectId);
@@ -33413,7 +34333,15 @@ end if`;
   const proofHandoffToken = !figmaPackageError && operationCurrent()
     ? publishPendingPreScanProofHandoff(pendingPreScanHandoff)
     : null;
-  return {
+  if (
+    !figmaPackageError &&
+    finalProject &&
+    isFigmaHydrationAssetSettledForPackage(finalProject) &&
+    (finalProject.files || []).some(isDeferredFigmaAssetFile)
+  ) {
+    needsPostScanFigmaHydration = true;
+  }
+  preScanReturnResult = {
     files: getIllustratorScopedProjectView(finalProject).files,
     newCount,
     ...(proofHandoffToken ? { proofHandoffToken } : {}),
@@ -33457,6 +34385,16 @@ end if`;
     }
     scheduleDeletedProjectCacheCleanup(projectId);
   }
+  if (needsPostScanFigmaHydration && preScanReturnResult) {
+    const postHydration = await continuePackageThroughFigmaHydration(projectId);
+    if (postHydration === FIGMA_FIRST_IMPORT_CLICK_STOPPED) return figmaFirstImportClickStoppedResult();
+    if (postHydration) return postHydration;
+    const refreshedProject = getProjects().find(item => item.id === projectId);
+    if (refreshedProject) {
+      preScanReturnResult.files = getIllustratorScopedProjectView(refreshedProject).files;
+    }
+  }
+  return preScanReturnResult;
 });
 
 // --- Embedded media extraction for zip-based design files ---
@@ -35807,6 +36745,13 @@ async function buildCanonicalPackageReviewManifest(projectId, {
     if (!currentProject) return { error: 'not_found' };
     if (inputSignature !== getPackageSelectionInputSignature(currentProject)) continue;
     if (packageSettingsKey !== JSON.stringify(getRelevantPackageReviewSettings())) continue;
+    // Phase 2C: fail closed if any included Figma row is unavailable or still deferred.
+    if (files.some(file => file && file.source === 'figma-auto' && file.figmaAssetUnavailable === true)) {
+      return { error: FIGMA_ASSETS_UNAVAILABLE_ERROR };
+    }
+    if (files.some(isDeferredFigmaAssetFile)) {
+      return { error: figmaPackageTransferBlocks.get(projectId) || FIGMA_PACKAGE_TRANSFER_ERROR };
+    }
 
     const workingFileChoices = getWorkingFileChoicePresentation(currentProject);
     if (getWorkingFileChoiceObligations(currentProject).blocked) {
@@ -36239,6 +37184,11 @@ registerTrustedIpcHandler('projects:prepare-package-review', async (event, proje
   if (figmaImportRun) {
     if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(projectId, preScanProofToken);
     return figmaStillReadingResult(getFigmaFirstImportReadBytes(figmaImportRun));
+  }
+  const figmaHydrationRun = figmaHydrationRuns.get(projectId);
+  if (figmaHydrationRun) {
+    if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(projectId, preScanProofToken);
+    return figmaStillReadingResult(0);
   }
   // A release whose after-commit effects have not run yet (the next turn, or
   // a process that stopped in between): they run now, so the Existing Assets
@@ -38082,6 +39032,10 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
   }
   // Correction 1 (F5): the explicit package guard, the same predicate as
   // prepare and issuance (an older valid token cannot package past it).
+  if (figmaHydrationRuns.has(id)) {
+    if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(id, preScanProofToken);
+    return figmaStillReadingResult(0);
+  }
   const figmaFirstImportRefusal = getFigmaFirstImportReviewRefusal(getProjectByIdFast(id));
   if (figmaFirstImportRefusal) {
     if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(id, preScanProofToken);
@@ -38264,7 +39218,9 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
         }
 
         if (plannedOutput.materialization !== 'source-copy') throw new PackageReviewChangedError();
-        if (!file.path) throw new PackageReviewChangedError();
+        if (!file.path || isDeferredFigmaAssetFile(file) || file.figmaAssetUnavailable === true) {
+          throw new PackageReviewChangedError();
+        }
         const finalPath = packageWrites.prepare(plannedOutput.relativePath);
         if (plannedOutput.portableReferences) {
           const source = await withStableReviewedPackageSource(reviewedPackageSources.get(plannedOutput.entryIndex),

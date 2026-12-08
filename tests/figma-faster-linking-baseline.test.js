@@ -133,11 +133,12 @@ function fasterLinkingCases() {
         ? callIpcRaw('projects:start-watching', created.id)
         : metadataTestHooks.startWatching(created.id, { figmaIntent });
       if (figmaFirst) {
-        // The first Figma poll reads the file and downloads both assets while
-        // the snapshot's lsof answer is held.
-        await waitForCondition(() => (firstScan === 'ok' ? assetDownloads === 2 : scans === 1),
-          'the first Figma poll should read (and download) while the snapshot waits', 5000);
+        // Phase 2C: the first Figma poll reads the file and stages deferred rows
+        // (zero CDN downloads) while the snapshot's lsof answer is held.
+        await waitForCondition(() => scans === 1,
+          'the first Figma poll should read while the snapshot waits', 5000);
         await new Promise(resolve => originalSetTimeout(resolve, 100));
+        assert.equal(assetDownloads, 0, 'Phase 2C: first Figma inventory defers CDN downloads until Package');
         const current = storeInstance.data.projects.find(item => item.id === created.id);
         assert.equal(lsofCalls, 1, 'the snapshot must still be waiting on lsof');
         // Its import is a Figma commit, which goes through the watcher slot
@@ -247,8 +248,8 @@ function fasterLinkingCases() {
     }
   }
 
-  // Clean Phase 2B Figma layer names (no <FigmaFileName>_ prefix).
-  const FIGMA_ROWS = ['Asset fast-a.png', 'Asset fast-b.png'];
+  // Clean Phase 2C deferred Figma layer names (extension-less until Package hydration).
+  const FIGMA_ROWS = ['Asset fast-a', 'Asset fast-b'];
   const EXPECTED = Object.freeze({
     newProject: {
       existing: FIGMA_ROWS,
