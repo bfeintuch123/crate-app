@@ -707,7 +707,7 @@ test('Phase 2C Blocker 3: Package relay shares one bounded wait across first-imp
     files: [{ fileId: 'figma-asset:F:1', path: null, source: 'figma-auto', figmaBytesDeferred: true }],
   };
   const context = {
-    Date, Math, Number, Promise, setTimeout, clearTimeout,
+    Array, Date, Math, Number, Promise, setTimeout, clearTimeout,
     FIGMA_PACKAGE_IMPORT_WAIT_SLICE_MS: 120,
     FIGMA_FIRST_IMPORT_CLICK_STOPPED: Symbol('stopped'),
     FIGMA_ASSETS_UNAVAILABLE_ERROR: 'figma_assets_unavailable',
@@ -729,6 +729,7 @@ test('Phase 2C Blocker 3: Package relay shares one bounded wait across first-imp
   };
   vm.createContext(context);
   vm.runInContext([
+    extractTopLevelFunction('isDeferredFigmaAssetFile'),
     extractTopLevelFunction('continuePackageThroughFigmaFirstImport'),
     extractTopLevelFunction('continuePackageThroughFigmaHydration'),
   ].join('\n'), context);
