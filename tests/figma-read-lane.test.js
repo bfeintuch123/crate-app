@@ -167,6 +167,7 @@ function loadLane({ now = () => Date.now() } = {}) {
     runAfterFigmaInitialSnapshot: (projectId, activationToken, work) => { work(); return 'ran'; },
     resolveFigmaBaselinePendingAt: () => 1,
     relabelFigmaAutoRows: () => false,
+    refreshExistingFigmaAssetMetadata: () => false,
     sendProjectFileStateToRenderer: projectId => calls.push(['event', 'file-state', projectId]),
     getProjects: () => [],
     sanitizeFigmaRendererIssues: issues => issues || [],
@@ -1281,7 +1282,9 @@ test('downloads run at most four at a time; batches go to the internal hook, and
 function loadDownloader(world) {
   const context = {
     console: { log: line => world.logs.push(line), warn() {}, error() {} },
-    Set, Map, Array, Math, Promise, Error, Number, String, setImmediate,
+    Set, Map, Array, Math, Promise, Error, Number, String, setImmediate, process,
+    fs: { existsSync: () => false },
+    figmaProjectCacheDirPath: () => '/cache/P1',
     watchingActivationTokens: new Map([['P1', 'act-1']]),
     isBoundWatchingActivationCurrent: () => world.current !== false,
     sanitizeFigmaAssetFormat: format => format || 'png',
@@ -1424,6 +1427,8 @@ test('a write chunk takes rows only for its row budget, counted from its first r
     hasEstablishedFigmaAssetBaseline: () => true,
     stageLiveObservedFile: (proj, record) => { spin(world.spinPerRow); proj.files.push(record); return { changed: true, decision: 'direct-add', file: record }; },
     getAssetReviewExclusionKey: () => null,
+    extractCleanFigmaLayerName: (asset, fallback) => (asset && asset.figmaLayerName) || fallback || 'figma-asset',
+    buildCleanFigmaAssetDisplayName: (layer, ext) => `${layer}.${ext || 'png'}`,
     recordFigmaAssetProvenance: () => {},
     deduplicateFiles: files => files,
     clearFileVisualProjectCache: () => {},
@@ -1464,10 +1469,13 @@ test('fix round 1 (Neon B2): an asset the REAL batch byte budget stops is carrie
       const logs = [];
       const context = {
         console: { log: line => logs.push(line), warn() {}, error() {} },
-        Set, Map, Array, Math, Promise, Error, Number, String, Buffer, setImmediate, path, fs,
+        Set, Map, Array, Math, Promise, Error, Number, String, Buffer, setImmediate, process, path, fs,
         watchingActivationTokens: new Map([['P1', 'act-1']]),
         isBoundWatchingActivationCurrent: () => true,
         sanitizeFigmaAssetFormat: format => format || 'png',
+        SAFE_FIGMA_ASSET_FORMATS: new Set(['png']),
+        resolveFigmaAssetFormatFromBytes: (buffer, contentType, fallback) => fallback || 'png',
+        sniffLocalFigmaCacheFormatSync: () => null,
         // The real network limits, with a 1,000-byte batch budget.
         FIGMA_NETWORK_LIMITS: { ...network.FIGMA_NETWORK_LIMITS, assetOperationBytes: 1000 },
         createByteBudget: network.createByteBudget,
@@ -1735,6 +1743,8 @@ test('structural round: a poll chunk sets the record in the write that adds its 
     hasEstablishedFigmaAssetBaseline: () => state.established,
     stageLiveObservedFile: (proj, record) => { proj.files.push(record); return { changed: true, decision: 'direct-add', file: record }; },
     getAssetReviewExclusionKey: () => null,
+    extractCleanFigmaLayerName: (asset, fallback) => (asset && asset.figmaLayerName) || fallback || 'figma-asset',
+    buildCleanFigmaAssetDisplayName: (layer, ext) => `${layer}.${ext || 'png'}`,
     recordFigmaAssetProvenance: () => {},
     deduplicateFiles: files => files,
     clearFileVisualProjectCache: () => {},
