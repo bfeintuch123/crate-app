@@ -22273,14 +22273,30 @@ const figmaHydrationRuns = new Map(); // projectId -> run (in memory only)
 function isFigmaHydrationAssetSettledForPackage(project) {
   if (!project || typeof project !== 'object') return false;
   const status = project.assetBaseline && project.assetBaseline.status;
-  if (status === 'decision-required' || status === 'awaiting-first-scan') return false;
+  if (status === 'decision-required' || status === 'invalid') return false;
+  if (status === 'awaiting-first-scan') {
+    // Allow Package hydration only when excluding the last local working source
+    // left zero included local baseline sources so remaining assets are already
+    // eligible under existing packaging policy (mirroring establishProjectAssetBaseline).
+    return (
+      typeof hasWorkingSourceSelectionState === 'function' &&
+      typeof isProjectAssetBaselineSource === 'function' &&
+      typeof getProjectAssetBaselineSourcePaths === 'function' &&
+      typeof projectHasUnresolvedLocalAssetBaseline === 'function' &&
+      hasWorkingSourceSelectionState(project) &&
+      (project.files || []).some(isProjectAssetBaselineSource) &&
+      getProjectAssetBaselineSourcePaths(project).length === 0 &&
+      !projectHasUnresolvedLocalAssetBaseline(project)
+    );
+  }
   return true;
 }
 
 function hasPotentialIncludedDeferredFigmaRows(project) {
-  if (!project || !isFigmaHydrationAssetSettledForPackage(project)) return false;
+  if (!project || typeof project !== 'object') return false;
   const files = Array.isArray(project.files) ? project.files : [];
   if (!files.some(isDeferredFigmaAssetFile)) return false;
+  if (!isFigmaHydrationAssetSettledForPackage(project)) return false;
   const exclusionContext = createAssetReviewExclusionContext(project);
   return files.some(file => (
     isDeferredFigmaAssetFile(file) &&
@@ -22804,7 +22820,12 @@ function startOrJoinFigmaHydration(projectId, rowsNeeded) {
 
 async function continuePackageThroughFigmaHydration(projectId, { deadlineAt = null, returnImmediately = false } = {}) {
   const project = getProjectByIdFast(projectId);
-  if (!project || !isFigmaHydrationAssetSettledForPackage(project)) return null;
+  if (!project) return null;
+  const hasDeferred = Array.isArray(project.files) && project.files.some(isDeferredFigmaAssetFile);
+  if (!hasDeferred && figmaPackageTransferBlocks.get(projectId) !== FIGMA_ASSETS_UNAVAILABLE_ERROR) {
+    return null;
+  }
+  if (!isFigmaHydrationAssetSettledForPackage(project)) return null;
   const rowsNeeded = await findIncludedFigmaRowsNeedingHydration(project);
   if (rowsNeeded.length === 0) {
     if (figmaPackageTransferBlocks.get(projectId) === FIGMA_ASSETS_UNAVAILABLE_ERROR) {

@@ -5532,17 +5532,59 @@ function baselineCases() {
           f.current().figmaScopeMode = 'current-page'; f.current().figmaSession = null;
           roundTripFakeStore(); metadataTestHooks.clearAssetBaselineScans();
           const asset = makeSyntheticFigmaAsset(fileKey, 'morning-complete');
-          await withSyntheticFigmaScans([makeSyntheticFigmaScan(fileKey, [asset])],
-            async () => syntheticFigmaAssetResponse(true), async () => {
+          const excludedAsset = makeSyntheticFigmaAsset(fileKey, 'morning-complete-excluded');
+          const pollFetches = [];
+          await withSyntheticFigmaScans([makeSyntheticFigmaScan(fileKey, [asset, excludedAsset])],
+            async rawUrl => { pollFetches.push(String(rawUrl)); return syntheticFigmaAssetResponse(true); }, async () => {
               await metadataTestHooks.runFigmaPoll(f.project.id, metadataTestHooks.getActiveWatchingActivationToken(f.project.id));
             });
+          assert.deepEqual(pollFetches, [], 'initial Figma poll defers existing bytes with zero downloads');
           assert.ok(Number.isSafeInteger(f.current().figmaAssetBaselineEstablishedAt), 'complete cloud snapshot should retain its own receipt');
+          const excludedRow = f.current().files.find(x => x.figmaAssetIdentity === excludedAsset.imageRef);
+          assert.ok(excludedRow && excludedRow.fileId, 'excluded Figma asset has logical fileId');
+          await callIpcRaw('projects:remove-file', f.project.id, excludedRow.fileId);
         }
         assert.equal(f.current().assetBaseline.status, 'awaiting-first-scan', 'no excluded local root can establish the local baseline');
         assert.equal(f.current().assetBaseline.establishedAt, null);
+        if (route === 'figma-complete') {
+          const unhydratedReview = await callIpcRaw('projects:prepare-package-review', f.project.id);
+          assert.equal(unhydratedReview.token, undefined, 'direct prepare-package-review fails closed while included Figma row is still deferred');
+          assert.match(String(unhydratedReview.error || ''), /could not securely retrieve all Figma assets/i);
+          const fileKey = 'morning-complete-file';
+          const asset = makeSyntheticFigmaAsset(fileKey, 'morning-complete');
+          const excludedAsset = makeSyntheticFigmaAsset(fileKey, 'morning-complete-excluded');
+          const hydrationFetches = [];
+          await withSyntheticFigmaScans([makeSyntheticFigmaScan(fileKey, [asset, excludedAsset])],
+            async rawUrl => { hydrationFetches.push(String(rawUrl)); return syntheticFigmaAssetResponse(true); }, async () => {
+              let preScan = await callIpcRaw('projects:pre-package-scan', f.project.id);
+              while (preScan && preScan.figmaImport && ['started', 'running'].includes(preScan.figmaImport.outcome)) {
+                preScan = await callIpcRaw('projects:pre-package-scan', f.project.id);
+              }
+              assert.equal(preScan && preScan.error, undefined, JSON.stringify(preScan && preScan.error));
+            });
+          assert.deepEqual(hydrationFetches, [asset.url], 'normal Package flow hydrates only the included deferred Figma asset, never the excluded one');
+          assert.equal(f.current().assetBaseline.status, 'awaiting-first-scan', 'hydration preserves awaiting-first-scan while last local root stays excluded');
+          assert.equal(f.current().assetBaseline.establishedAt, null);
+          const includedRow = f.current().files.find(x => x.figmaAssetIdentity === asset.imageRef);
+          const excludedRow = f.current().files.find(x => x.figmaAssetIdentity === excludedAsset.imageRef);
+          assert.equal(includedRow.figmaBytesDeferred, undefined, 'included Figma asset is hydrated');
+          assert.equal(typeof includedRow.path === 'string' && fs.existsSync(includedRow.path), true, 'hydrated Figma asset exists on disk');
+          assert.equal(excludedRow.figmaBytesDeferred, true, 'excluded Figma asset remains deferred');
+          assert.equal(excludedRow.path, null, 'excluded Figma asset has no downloaded disk path');
+        }
         const assetOnly = await callIpcRaw('projects:prepare-package-review', f.project.id);
         assert.equal(assetOnly.materializable, true, 'remaining assets keep the existing packaging policy');
         assert.equal(assetOnly.semanticCounts.selectedWorkingSources, 0);
+        if (route === 'figma-complete') {
+          const includedRow = f.current().files.find(x => x.figmaAssetIdentity === 'synthetic-image-morning-complete');
+          const excludedRow = f.current().files.find(x => x.figmaAssetIdentity === 'synthetic-image-morning-complete-excluded');
+          const includedVisualId = metadataTestHooks.createProjectFileVisualIdentity(f.project.id, includedRow);
+          const excludedVisualId = metadataTestHooks.createProjectFileVisualIdentity(f.project.id, excludedRow);
+          assert.equal(assetOnly.files.some(row => row.visualIdentity === includedVisualId && row.name === includedRow.name), true,
+            'hydrated Figma asset is included in Package review');
+          assert.equal(assetOnly.files.some(row => row.visualIdentity === excludedVisualId), false,
+            'excluded Figma asset stays out of Package review');
+        }
         fs.writeFileSync(f.filePath, '%PDF-1.7\n%%EOF\n');
         const currentRoot = f.current().files.find(x => x.path === f.filePath);
         const restored = await callIpcRaw('projects:set-working-source-selection', f.project.id,
@@ -5553,6 +5595,45 @@ function baselineCases() {
       } finally { clearTrackedTimers(); }
     });
   }
+
+  baselineTest('Phase 2C: normal Package flow does not hydrate deferred Figma assets while an included local root still awaits first scan or Existing Assets choice is unresolved', async () => {
+    const f = await correctionProject('.ai', '%PDF-1.7\nmissing EOF');
+    try {
+      f.current().assetBaseline = { schemaVersion: 1, status: 'awaiting-first-scan', decision: null, establishedAt: null };
+      const fileKey = 'awaiting-included-root-file';
+      f.current().figmaTrackedFiles = [{ key: fileKey, requestedPageId: '1:1', requestedNodeId: null }];
+      f.current().figmaScopeMode = 'current-page'; f.current().figmaSession = null;
+      roundTripFakeStore(); metadataTestHooks.clearAssetBaselineScans();
+      const asset = makeSyntheticFigmaAsset(fileKey, 'awaiting-included-root');
+      const fetches = [];
+      await withSyntheticFigmaScans([makeSyntheticFigmaScan(fileKey, [asset]), makeSyntheticFigmaScan(fileKey, [asset])],
+        async rawUrl => { fetches.push(String(rawUrl)); return syntheticFigmaAssetResponse(true); }, async () => {
+          await metadataTestHooks.runFigmaPoll(f.project.id, metadataTestHooks.getActiveWatchingActivationToken(f.project.id));
+          assert.equal(f.current().assetBaseline.status, 'awaiting-first-scan');
+          await callIpcRaw('projects:pre-package-scan', f.project.id);
+        });
+      assert.deepEqual(fetches, [], 'unexcluded awaiting-first-scan local root must block hydration downloads');
+      const awaitingRow = f.current().files.find(x => x.figmaAssetIdentity === asset.imageRef);
+      assert.equal(awaitingRow.figmaBytesDeferred, true);
+      assert.equal(awaitingRow.path, null);
+      const blockedAwaiting = await callIpcRaw('projects:prepare-package-review', f.project.id);
+      assert.equal(blockedAwaiting.error, 'asset_baseline_scan_incomplete');
+
+      // Once baseline moves to decision-required, Package must still refuse hydration until Include/Skip is chosen.
+      f.current().assetBaseline = { schemaVersion: 1, status: 'decision-required', decision: null, establishedAt: Date.now() };
+      roundTripFakeStore();
+      await withSyntheticFigmaScans([makeSyntheticFigmaScan(fileKey, [asset])],
+        async rawUrl => { fetches.push(String(rawUrl)); return syntheticFigmaAssetResponse(true); }, async () => {
+          await callIpcRaw('projects:pre-package-scan', f.project.id);
+        });
+      assert.deepEqual(fetches, [], 'unresolved Existing Assets decision must block hydration downloads');
+      const decisionRow = f.current().files.find(x => x.figmaAssetIdentity === asset.imageRef);
+      assert.equal(decisionRow.figmaBytesDeferred, true);
+      assert.equal(decisionRow.path, null);
+      const blockedDecision = await callIpcRaw('projects:prepare-package-review', f.project.id);
+      assert.equal(blockedDecision.error, 'asset_baseline_decision_required');
+    } finally { clearTrackedTimers(); }
+  });
 
   for (const mode of ['missing', 'audio', 'zero']) {
     baselineTest(`Morning bounded correction: ordinary pre-engagement PSD ${mode} receipt needs declaration proof`, async () => {

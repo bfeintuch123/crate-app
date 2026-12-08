@@ -812,10 +812,15 @@ test('Phase 2C Round 2: hydration lookup short-circuits with zero selection/stat
   ].join('\n'), context);
 
   const settled = { schemaVersion: 1, status: 'included', decision: 'include', establishedAt: 1 };
+  const lookupHydrationRows = async (project) => {
+    const result = await context.findIncludedFigmaRowsNeedingHydration(project);
+    assert.equal(Array.isArray(result), true, 'hydration lookup must return an array');
+    return Array.from(result);
+  };
 
   // 1. Non-Figma project -> 0 selection calls, 0 stat calls.
   const nonFigma = { id: 'p-local', assetBaseline: settled, files: [{ path: '/a/doc.psd', source: 'lsof' }], excludedAssetKeys: [] };
-  assert.deepEqual(await context.findIncludedFigmaRowsNeedingHydration(nonFigma), []);
+  assert.deepEqual(await lookupHydrationRows(nonFigma), []);
   assert.equal(selectionCalls, 0);
 
   // 2. Already-hydrated Figma project (including a legacy row whose cache file is missing on disk) -> 0 selection calls, 0 stat calls.
@@ -825,7 +830,7 @@ test('Phase 2C Round 2: hydration lookup short-circuits with zero selection/stat
     files: [makeHydrated('legacy-missing', '/nonexistent/.crate/figma-assets/p-hydrated/missing.png'), makeHydrated('warm-ok', '/tmp/ok.png')],
     excludedAssetKeys: [],
   };
-  assert.deepEqual(await context.findIncludedFigmaRowsNeedingHydration(hydrated), []);
+  assert.deepEqual(await lookupHydrationRows(hydrated), []);
   assert.equal(selectionCalls, 0);
   assert.equal(statCalls, 0);
 
@@ -837,12 +842,12 @@ test('Phase 2C Round 2: hydration lookup short-circuits with zero selection/stat
     files: skippedRows,
     excludedAssetKeys: skippedRows.map(f => f.fileId),
   };
-  assert.deepEqual(await context.findIncludedFigmaRowsNeedingHydration(skippedProject), []);
+  assert.deepEqual(await lookupHydrationRows(skippedProject), []);
   assert.equal(selectionCalls, 0);
 
   // 4. Out-of-scope deferred rows -> 0 selection calls.
   const outOfScope = { id: 'p-oos', assetBaseline: settled, files: [makeDeferred('page2', '2:2')], excludedAssetKeys: [] };
-  assert.deepEqual(await context.findIncludedFigmaRowsNeedingHydration(outOfScope), []);
+  assert.deepEqual(await lookupHydrationRows(outOfScope), []);
   assert.equal(selectionCalls, 0);
 
   // 5. Mixed project with 1 included in-scope deferred row + 1 legacy hydrated row + 1 excluded deferred row:
@@ -855,7 +860,7 @@ test('Phase 2C Round 2: hydration lookup short-circuits with zero selection/stat
     files: [incDeferred, excDeferred, makeHydrated('legacy-missing', '/nonexistent/missing.png')],
     excludedAssetKeys: [excDeferred.fileId],
   };
-  const needed = await context.findIncludedFigmaRowsNeedingHydration(mixed);
+  const needed = await lookupHydrationRows(mixed);
   assert.equal(selectionCalls, 1);
   assert.equal(statCalls, 0);
   assert.deepEqual(needed.map(f => f.fileId), [incDeferred.fileId]);
