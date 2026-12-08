@@ -591,6 +591,7 @@ Module.prototype._compile = function compileWithSfiAccessors(content, filename) 
       // currency check (a straggler of a stopped run, or a current one).
       ' download: (projectId, asset, options) => downloadFigmaAssetResult(asset.url, asset.figmaFileName + "_" + asset.name, projectId,' +
       ' sanitizeFigmaAssetFormat(asset.format), null, null, null, getFigmaScanAssetIdentity(asset).figmaAssetDedupKey, null, options || {}),' +
+      ' liveAppIdle: (id) => !psPollerStarting.has(id) && !psInProgress.has(id),' +
       ' };\n';
     content += '\n;globalThis.__crateTestMutateProject = (id, fn) => mutateProject(id, fn);\n';
     content += '\n;if (typeof prepareFigmaFirstImportDelta === "function") { const original = prepareFigmaFirstImportDelta; prepareFigmaFirstImportDelta = async function (run) {' +
@@ -644,6 +645,9 @@ Module.prototype._compile = function compileWithSfiAccessors(content, filename) 
       ' const hook = globalThis.__crateSfiDuringIssue; const id = args[0] && args[0].id;' +
       ' if (hook && id && currentPackageReviewTokenByProject.has(id)) { globalThis.__crateSfiDuringIssue = null; await hook(id); }' +
       ' return original.apply(this, args); }; }\n';
+    content += '\n;if (typeof downloadFigmaAssetResult === "function") { const original = downloadFigmaAssetResult; downloadFigmaAssetResult = async function (url, fileName, projectId, ...rest) {' +
+      ' const hook = globalThis.__crateSfiOnDownload; if (hook) hook(projectId, url, fileName);' +
+      ' return original.call(this, url, fileName, projectId, ...rest); }; }\n';
   }
   return mainCompile.call(this, content, filename);
 };
@@ -785,6 +789,7 @@ async function resetSfiState() {
   globalThis.__crateSfiCleanupRead = null;
   globalThis.__crateSfiBypassClick = null;
   globalThis.__crateSfiBeforeIssue = null;
+  globalThis.__crateSfiOnDownload = null;
   fetchHandler = noBytesSet;
   await callIpc('projects:delete-all');
   await waitFor(() => globalThis.__crateSfiTest.runs.size === 0, 'no first-import run is left', 5000);

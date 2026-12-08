@@ -3483,7 +3483,7 @@ class FigmaParser extends BaseParser {
    * { [fileKey]: { refs: { ref: url }, nodes: { id: url } } }; a request that
    * fails leaves its assets out.  URLs stay in memory.
    */
-  async refreshFigmaAssetUrls(assets, token, { signal = null } = {}) {
+  async refreshFigmaAssetUrls(assets, token, { signal = null, onError = null } = {}) {
     const byFile = new Map();
     for (const asset of Array.isArray(assets) ? assets : []) {
       if (!asset) continue;
@@ -3509,15 +3509,22 @@ class FigmaParser extends BaseParser {
           // PR-4 fix round 1 (Neon M3): a 429 or a rejected token is the
           // caller's to handle (rate-limit or auth path), never swallowed.
           if (isFigmaRefreshRejection(error)) throw error;
+          if (typeof onError === 'function') onError({ fileKey, kind: 'refs', error });
         }
       }
-      for (const batch of this._chunkArray([...wanted.nodes], 500)) {
+      const nodeBatches = this._chunkArray([...wanted.nodes], 500);
+      for (let batchIndex = 0; batchIndex < nodeBatches.length; batchIndex++) {
+        const batch = nodeBatches[batchIndex];
         try {
           const data = await this._fetchAPI(`/images/${fileKey}?ids=${batch.join(',')}&format=png&scale=2`, token, budget, requestOptions);
           const images = (data && data.images) || {};
           for (const id of batch) if (typeof images[id] === 'string' && images[id]) fresh.nodes[id] = images[id];
         } catch (error) {
           if (isFigmaRefreshRejection(error)) throw error;
+          if (typeof onError === 'function') {
+            const ids = getFigmaDispatchDenial(error) ? batch : nodeBatches.slice(batchIndex).flat();
+            onError({ fileKey, kind: 'nodes', ids, error });
+          }
           // Route B r2 (C4, D-4): a batch a live wait kept from being sent
           // leaves its assets out; each later batch is asked for again.
           if (getFigmaDispatchDenial(error)) continue;

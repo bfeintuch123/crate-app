@@ -462,3 +462,29 @@ test('autoTrackScan redacts aggregated parser extraction errors and warnings', a
   assert.match(returnedText, /Extraction warning/);
   assert.match(returnedText, /Scope warning/);
 });
+
+test('Phase 2C: deferred Figma URL cache is in-memory only for image refs, rejects render nodes, and clears cleanly', () => {
+  const vm = require('vm');
+  const mainSource = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+  const start = mainSource.indexOf('const figmaDeferredUrlCache = new Map();');
+  const end = mainSource.indexOf('function buildCleanFigmaAssetDisplayName(', start);
+  assert.ok(start !== -1 && end > start, 'locate Phase 2C deferred URL cache helpers in main.js');
+  const ctx = { Map, Date, String, FIGMA_LOGICAL_FILE_ID_PREFIX: 'figma-asset:' };
+  vm.createContext(ctx);
+  vm.runInContext(mainSource.slice(start, end), ctx);
+
+  const signedImageUrl = 'https://figma-alpha-api.s3.us-west-2.amazonaws.com/images/hero?X-Amz-Signature=SHOULD_NOT_PERSIST';
+  const signedRenderUrl = 'https://figma-alpha-api.s3.us-west-2.amazonaws.com/renders/node?X-Amz-Signature=RENDER_SHOULD_NOT_CACHE';
+  ctx.rememberFigmaDeferredImageUrl('p1', { imageRef: 'img-1', url: signedImageUrl }, 'FIG1:img-1');
+  ctx.rememberFigmaDeferredImageUrl('p1', { nodeId: '10:20', url: signedRenderUrl }, 'FIG1:10:20');
+
+  assert.equal(ctx.getRememberedFigmaDeferredImageUrl('p1', 'FIG1:img-1'), signedImageUrl);
+  assert.equal(ctx.getRememberedFigmaDeferredImageUrl('p1', 'FIG1:10:20'), null, 'render-fallback nodes are never cached');
+
+  ctx.clearFigmaDeferredUrlCache('p1');
+  assert.equal(ctx.getRememberedFigmaDeferredImageUrl('p1', 'FIG1:img-1'), null, 'project clear drops remembered URLs');
+
+  ctx.rememberFigmaDeferredImageUrl('p2', { imageRef: 'img-2', url: signedImageUrl }, 'FIG2:img-2');
+  ctx.clearFigmaDeferredUrlCache();
+  assert.equal(ctx.getRememberedFigmaDeferredImageUrl('p2', 'FIG2:img-2'), null, 'global clear drops all remembered URLs');
+});

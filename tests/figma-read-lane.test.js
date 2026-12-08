@@ -1151,7 +1151,7 @@ function loadCompleteImportDecision() {
       return entry === undefined ? null : { size: entry };
     },
   };
-  const names = ['getCompleteFigmaImportDecision', 'figmaProjectCacheDirPath', 'getFigmaScanAssetIdentity', 'getFigmaAssetDedupKey',
+  const names = ['getCompleteFigmaImportDecision', 'isDeferredFigmaAssetFile', 'figmaProjectCacheDirPath', 'getFigmaScanAssetIdentity', 'getFigmaAssetDedupKey',
     'figmaStoredScopeEntryFromRow', 'figmaChangeTokensMatch', 'normalizeFigmaChangeTokenForState'];
   vm.createContext(context);
   vm.runInContext(`${names.map(extractTopLevelFunction).join('\n')}\nglobalThis.decide = getCompleteFigmaImportDecision;`, context);

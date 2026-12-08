@@ -61,6 +61,10 @@ function fixture({ figmaScopeMode = 'entire-file' } = {}) {
     getIllustratorScopedProjectView: project => project,
     deduplicateFiles: files => [...new Map(files.map(file => [file.path.toLowerCase(), file])).values()],
     isScanOnSaveEmbeddedPsdFile: file => !!(file?.embedded && file.source === 'scan-on-save-embedded'),
+    isLogicalFigmaAssetFile: file => !!(file && file.source === 'figma-auto' && typeof file.fileId === 'string' && file.fileId.startsWith('figma-asset:')),
+    isDeferredFigmaAssetFile: file => !!(file && file.source === 'figma-auto' && file.figmaBytesDeferred === true && !(typeof file.path === 'string' && file.path.trim())),
+    figmaPackageTransferBlocks: new Map(),
+    FIGMA_ASSETS_UNAVAILABLE_ERROR: 'figma_assets_unavailable',
     isAssetReviewFileExcluded: (project, file) => (project.excludedAssetKeys || []).includes(file.path),
     sanitizeRendererSourceName: name => String(name).replace(/[\r\n]/g, '').slice(0, 256),
     getPackageSelectionInputSignature: project => crypto.createHash('sha256').update(JSON.stringify(project)).digest('hex'),
@@ -160,7 +164,7 @@ function fixture({ figmaScopeMode = 'entire-file' } = {}) {
     between('async function selectProjectFilesForPackaging(', 'function isDesignAppFile(') , context);
   // The production asset Include/Exclude toggle body of projects:remove-file,
   // run against the in-memory project (the IPC wrapper is not loaded).
-  vm.runInContext('function toggleAssetForTest(project, removedFile) { let changed = false;\n' +
+  vm.runInContext('function toggleAssetForTest(project, removedFile) { const projectId = project?.id; let changed = false;\n' +
     between("    if (removedFile && inferProjectFileRole(removedFile) === 'asset') {",
       '    project.files = project.files.filter(file => (\n      !matchesProjectFileIdentity') + '  return changed; }', context);
   api = vm.runInContext('({getWorkingSourceSelection, getWorkingSourceVerification, getWorkingSourceMembership, setWorkingSourceSelection, resolveWorkingFileChoice, getAssetBaselineSourceRecoveryRouteKey, selectProjectFilesForPackaging, beginWorkingSourceScan, collectWorkingSourceScanEvidence, publishWorkingSourceScan, failWorkingSourceScan, workingSourceScanLeases, workingSourceScanOperations, getWorkingSourceDiskIdentity, recordWorkingSourceContinuationCandidate, resolveWorkingSourceContinuation, getWorkingSourceContinuationPresentation, observeIllustratorWorkingSourceContinuation, refreshWorkingSourceLocators, retireInterruptedWorkingSourceScan: typeof retireInterruptedWorkingSourceScan === "function" ? retireInterruptedWorkingSourceScan : null, refreshWorkingSourceVerification, getWorkingFileVerificationReason, isUnretainedExcludedScanSource: typeof isUnretainedExcludedScanSource === "function" ? isUnretainedExcludedScanSource : null, isExclusionRuleActive: typeof isExclusionRuleActive === "function" ? isExclusionRuleActive : null})', context);

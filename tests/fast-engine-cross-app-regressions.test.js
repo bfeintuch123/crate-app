@@ -755,6 +755,8 @@ test('main.js behavioral project write: mutateProject through the per-project SQ
     sliceMain('function deduplicateFiles(', 'const LIVE_CAPTURE_DECISIONS'),
     sliceMain('function getTrackedFileKeySet(', '// Request-local indexes'),
     sliceMain('function normalizeAutoCaptureProjectState(', 'function buildAutoCaptureFileEntry('),
+    sliceMain('const FIGMA_LOGICAL_FILE_ID_PREFIX =', 'const FIGMA_BULK_DEFER_THRESHOLD ='),
+    sliceMain('function isLogicalFigmaAssetFile(', 'function isDeferredFigmaAssetFile('),
     sliceMain('function getEmbeddedPsdDedupKey(', '// --- lsof Polling'),
     sliceMain('function mutateProject(', '// FIX 2 (C2): Track in-flight pre-package scans'),
   ].join('\n'), ctx);
@@ -870,6 +872,8 @@ function createProjectWriteHarness(t) {
     sliceMain('function normalizeAutoCaptureProjectState(', 'function buildAutoCaptureFileEntry('),
     sliceMain('const EXCLUDED_PENDING_RECORD_VERSION = 1;', 'function createExcludedPendingRecord('),
     sliceMain('function pruneShadowedExcludedPendingRecords(', '// The Excluded tab shows valid'),
+    sliceMain('const FIGMA_LOGICAL_FILE_ID_PREFIX =', 'const FIGMA_BULK_DEFER_THRESHOLD ='),
+    sliceMain('function isLogicalFigmaAssetFile(', 'function isDeferredFigmaAssetFile('),
     sliceMain('function getEmbeddedPsdDedupKey(', '// --- lsof Polling'),
     sliceMain('function mutateProject(', '// FIX 2 (C2): Track in-flight pre-package scans'),
   ].join('\n'), ctx);

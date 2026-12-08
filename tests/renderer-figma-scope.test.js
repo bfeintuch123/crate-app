@@ -11080,3 +11080,93 @@ test('PR 2A B1: Settings Scan Now clears Checking… on early stop without termi
   assert.equal(workspaceTrigger.textContent, 'Not scanned');
   assert.equal(reviewTrigger.textContent, 'Not scanned');
 });
+
+test('Phase 2C: deferred Figma rows render generic icon with zero getFileVisual IPC, hide guessed extensions, and surface unavailable badges and recovery copy', () => {
+  const { document } = createInteractiveRendererDom();
+  let visualIpcCalls = 0;
+  const renderer = loadRendererHelpers(document, {
+    crate: {
+      getFileVisual: async () => {
+        visualIpcCalls += 1;
+        return { kind: 'thumbnail', dataUrl: 'data:image/png;base64,AAAA' };
+      },
+    },
+  });
+  const project = {
+    id: 'p-phase2c-ui',
+    name: 'Phase 2C UI',
+    status: 'watching',
+    figmaScopeMode: 'current-page',
+    figmaTrackedFiles: [{ key: 'FIG2C', name: 'Brand Deck' }],
+    assetBaseline: { status: 'included', decision: 'include', establishedAt: 1 },
+    excludedAssetKeys: [],
+  };
+  const deferredRow = {
+    fileId: 'figma-asset:FIG2C:img-hero-v2',
+    path: null,
+    name: 'hero.v2',
+    ext: '',
+    source: 'figma-auto',
+    assetOrigin: 'existing',
+    bytesDeferred: true,
+    visualIdentity: 'vis-hero-v2',
+    visualRevision: 'rev-hero-v2',
+    excluded: false,
+  };
+  const unavailableRow = {
+    ...deferredRow,
+    fileId: 'figma-asset:FIG2C:img-missing',
+    name: 'Missing Hero',
+    visualIdentity: 'vis-missing',
+    figmaAssetUnavailable: true,
+  };
+  const hydratedRow = {
+    ...deferredRow,
+    path: '/Users/synthetic/figma-assets/Hero.jpg',
+    name: 'Hero.jpg',
+    ext: '.jpg',
+    bytesDeferred: false,
+  };
+
+  assert.equal(renderer.getFileExtension(deferredRow), '', 'deferred dotted layer name never leaks a fake extension');
+  assert.equal(renderer.getFileExtension(hydratedRow), '.jpg', 'hydrated row reports its real detected extension');
+
+  const keyDeferred = renderer.getRendererItemSignature(deferredRow);
+  const keyUnavailable = renderer.getRendererItemSignature({ ...deferredRow, figmaAssetUnavailable: true });
+  const keyHydrated = renderer.getRendererItemSignature(hydratedRow);
+  assert.notEqual(keyDeferred, keyUnavailable, 'virtual row render key invalidates on figmaAssetUnavailable change');
+  assert.notEqual(keyDeferred, keyHydrated, 'virtual row render key invalidates on bytesDeferred change');
+
+  const visual = renderer.createFileVisual(deferredRow, 'existing', project);
+  assert.ok(visual, 'deferred row still gets a generic visual container');
+  assert.equal(visualIpcCalls, 0, 'deferred row never calls getFileVisual IPC');
+
+  const collectBadges = (root) => {
+    const out = [];
+    const walk = (node) => {
+      if (!node) return;
+      if (String(node.className || '').split(/\s+/).includes('file-status-badge')) out.push(node.textContent);
+      for (const child of node.children || []) walk(child);
+    };
+    walk(root);
+    return out;
+  };
+  const rowUnavailable = renderer.createAssetFileRow(project, unavailableRow);
+  const badgesUnavailable = collectBadges(rowUnavailable);
+  assert.ok(badgesUnavailable.includes('Unavailable'), `unavailable badge shown for included unavailable row: ${JSON.stringify(badgesUnavailable)}`);
+
+  const rowExcludedUnavailable = renderer.createAssetFileRow(
+    { ...project, excludedAssetKeys: [unavailableRow.fileId] },
+    { ...unavailableRow, excluded: true, included: false },
+    { excluded: true }
+  );
+  const badgesExcluded = collectBadges(rowExcludedUnavailable);
+  assert.equal(badgesExcluded.includes('Unavailable'), false, 'excluded unavailable row omits the Unavailable badge');
+  assert.equal(visualIpcCalls, 0, 'rendering deferred and unavailable rows triggers zero getFileVisual IPC calls');
+
+  const unavailableMsg = renderer.getPackageReviewRecoveryMessage('figma_assets_unavailable');
+  assert.match(unavailableMsg, /no longer available in Figma/i);
+  assert.match(unavailableMsg, /Exclude them/i);
+  const hydrationMsg = renderer.getPackageReviewRecoveryMessage('figma_assets_need_hydration');
+  assert.match(hydrationMsg, /finish downloading/i);
+});

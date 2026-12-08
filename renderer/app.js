@@ -402,7 +402,7 @@ function logRendererError(scope, error) {
 }
 
 function getFileExtension(file) {
-  if (!file) return '';
+  if (!file || file.bytesDeferred === true) return '';
 
   const ext = typeof file.ext === 'string' ? file.ext.trim().toLowerCase() : '';
   if (ext) return ext.startsWith('.') ? ext : `.${ext}`;
@@ -589,6 +589,8 @@ function getRendererItemSignature(item) {
   return JSON.stringify({
     name: item.name || '',
     ext: item.ext || '',
+    bytesDeferred: item.bytesDeferred === true,
+    figmaAssetUnavailable: item.figmaAssetUnavailable === true,
     appFamily: item.appFamily || '',
     sourceName: sanitizeRendererSourceName(item.sourceName) || '',
     assetOrigin: item.assetOrigin || '',
@@ -3182,7 +3184,7 @@ function createFileVisual(projectId, file, { priority = 0, loadVisual = true } =
   badge.textContent = getFileVisualFallbackLabel(file);
   container.appendChild(badge);
 
-  if (!loadVisual || !projectId || !identity || !revision) return container;
+  if (!loadVisual || !projectId || !identity || !revision || file?.bytesDeferred === true) return container;
   requestFileVisual(projectId, identity, revision, priority).then(result => applyResolvedFileVisual(container, result));
   return container;
 }
@@ -3928,7 +3930,10 @@ function createAssetFileRow(
   row.appendChild(copy);
 
   let hasStatusBadge = false;
-  if (file && file.embedded) {
+  if (file && file.figmaAssetUnavailable === true && !excluded) {
+    appendFileStatusBadge(row, 'Unavailable', 'recovery', 'No longer available in Figma — Exclude this asset to package');
+    hasStatusBadge = true;
+  } else if (file && file.embedded) {
     appendFileStatusBadge(row, 'EMB', 'embedded', 'Embedded - extracted at package time');
     hasStatusBadge = true;
   } else if (file && file.linked === true) {
@@ -6767,6 +6772,12 @@ function getPackageReviewRecoveryMessage(error, diagnostics = null, project = nu
   else if (error === 'package_scan_incomplete') message = PACKAGE_SCAN_INCOMPLETE_MESSAGE;
   else if (error === 'asset_baseline_scan_incomplete') {
     message = 'File verification incomplete. Open Review to resolve Needs Save or Needs attention.';
+  }
+  else if (error === 'figma_assets_unavailable') {
+    message = 'Some included Figma assets are no longer available in Figma. Exclude them in Review Assets or refresh Figma before packaging.';
+  }
+  else if (error === 'figma_assets_need_hydration') {
+    message = 'Included Figma assets still need to finish downloading before packaging. Click Package again to continue.';
   }
   else if (error === FIGMA_PACKAGE_TRANSFER_ERROR_MESSAGE) message = getFigmaPackageRecoveryMessage(project);
   const diagnosticSummary = formatPackageReviewDiagnosticSummary(error, diagnostics);
