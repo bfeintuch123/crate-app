@@ -10675,3 +10675,283 @@ test('EA-R3 an open prompt closes when main stops presenting it (unless a choice
     assert.equal(vm.runInContext('existingAssetsDecisionPaintedKey', f.renderer), null);
   }
 });
+
+test('PR 2A: Changed / Not scanned / Version not checked badges are clickable buttons on watching projects in Workspace and Review Assets; Ready / Blocked / Scanning / paused stay spans', () => {
+  const findAllButtons = (root, out = []) => {
+    if (!root) return out;
+    if (root.tagName === 'BUTTON') out.push(root);
+    for (const child of root.children || []) findAllButtons(child, out);
+    return out;
+  };
+  const findStatusBadge = node => {
+    if (!node) return null;
+    if (String(node.className || '').includes('file-status-badge')) return node;
+    for (const child of node.children || []) {
+      const found = findStatusBadge(child);
+      if (found) return found;
+    }
+    return null;
+  };
+  const renderWithStatus = (projectStatus) => {
+    const { document, elements } = createInteractiveRendererDom();
+    const project = {
+      id: `figma-2a-render-${projectStatus}`,
+      status: projectStatus,
+      figmaScopeMode: 'entire-file',
+      figmaTrackedFiles: [
+        { key: 'K1' }, { key: 'K2' }, { key: 'K3' }, { key: 'K4' }, { key: 'K5' }, { key: 'K6' },
+      ],
+      files: [],
+      pendingFiles: [],
+      excludedAssetKeys: [],
+    };
+    const renderer = loadRendererHelpers(document, {
+      crate: { scanFigmaProject: async () => ({ success: true }) },
+    });
+    renderer.renderAssetWorkspace(project, {
+      trackedFigmaFiles: [
+        { displayName: 'Changed File', figmaSourceIdentity: 'id-1', figmaScanStatus: 'waiting' },
+        { displayName: 'Unscanned File', figmaSourceIdentity: 'id-2', figmaScanStatus: 'pending' },
+        { displayName: 'Unchecked File', figmaSourceIdentity: 'id-3', figmaScanStatus: 'waiting', figmaScanNote: 'version-not-checked' },
+        { displayName: 'Ready File', figmaSourceIdentity: 'id-4', figmaScanStatus: 'ready' },
+        { displayName: 'Blocked File', figmaSourceIdentity: 'id-5', figmaScanStatus: 'blocked' },
+        { displayName: 'Scanning File', figmaSourceIdentity: 'id-6', figmaScanStatus: 'scanning' },
+      ],
+    }, []);
+    return elements;
+  };
+
+  const watchingElements = renderWithStatus('watching');
+  for (const listId of ['project-file-list', 'working-assets-list']) {
+    const rows = [...watchingElements[listId].children];
+    const rowByName = name => rows.find(item => getElementTreeText(item).includes(name));
+    for (const [name, expectedLabel] of [
+      ['Changed File', 'Changed'],
+      ['Unscanned File', 'Not scanned'],
+      ['Unchecked File', 'Version not checked'],
+    ]) {
+      const row = rowByName(name);
+      assert.ok(row, `${listId}: ${name} rendered`);
+      const badge = findStatusBadge(row);
+      assert.ok(badge, `${listId}: ${name} has badge`);
+      assert.equal(badge.tagName, 'BUTTON', `${listId}: ${name} badge is clickable button`);
+      assert.equal(badge.type, 'button');
+      assert.equal(badge.textContent, expectedLabel);
+      assert.equal(String(badge.className).includes('figma-scan-trigger'), true);
+      assert.equal(badge.getAttribute('data-project-id'), 'figma-2a-render-watching');
+      assert.equal(badge.getAttribute('aria-label'), `${expectedLabel} — check ${name} now`);
+      // No second permanent button is added to the row.
+      assert.equal(findAllButtons(row).length, 1, `${listId}: ${name} adds no extra permanent button`);
+    }
+    for (const [name, expectedLabel] of [
+      ['Ready File', 'Ready'],
+      ['Blocked File', 'Blocked'],
+      ['Scanning File', 'Scanning'],
+    ]) {
+      const row = rowByName(name);
+      assert.ok(row, `${listId}: ${name} rendered`);
+      const badge = findStatusBadge(row);
+      assert.ok(badge, `${listId}: ${name} has badge`);
+      assert.equal(badge.tagName, 'SPAN', `${listId}: ${name} stays a non-clickable span`);
+      assert.equal(badge.textContent, expectedLabel);
+      assert.equal(findAllButtons(row).length, 0, `${listId}: ${name} has no permanent scan button`);
+    }
+  }
+
+  const pausedElements = renderWithStatus('paused');
+  for (const listId of ['project-file-list', 'working-assets-list']) {
+    const rows = [...pausedElements[listId].children];
+    for (const name of ['Changed File', 'Unscanned File', 'Unchecked File']) {
+      const row = rows.find(item => getElementTreeText(item).includes(name));
+      assert.ok(row, `${listId}: paused ${name} rendered`);
+      const badge = findStatusBadge(row);
+      assert.equal(badge.tagName, 'SPAN', `${listId}: paused ${name} stays a non-clickable span`);
+    }
+  }
+});
+
+test('PR 2A: clicking Changed or Not scanned invokes scanFigmaProject with inline Checking…, duplicate-click guard across Workspace and Review Assets, no modal, and restores cleanly', async () => {
+  const collectByClass = (root, cls, out = []) => {
+    if (!root) return out;
+    if (String(root.className || '').split(/\s+/).includes(cls)) out.push(root);
+    for (const child of root.children || []) collectByClass(child, cls, out);
+    return out;
+  };
+  const { document, elements } = createInteractiveRendererDom();
+  const originalQueryAll = document.querySelectorAll.bind(document);
+  document.querySelectorAll = selector => {
+    if (selector === '.figma-scan-trigger') return collectByClass(document.body, 'figma-scan-trigger');
+    if (selector === '.figma-scan-progress') return collectByClass(document.body, 'figma-scan-progress');
+    return originalQueryAll(selector);
+  };
+
+  const scanCalls = [];
+  let pendingScan = createDeferred();
+  const project = {
+    id: 'figma-2a-click',
+    status: 'watching',
+    figmaScopeMode: 'entire-file',
+    figmaTrackedFiles: [{ key: 'K_CLICK' }],
+    files: [],
+    pendingFiles: [],
+    excludedAssetKeys: [],
+  };
+  const renderer = loadRendererHelpers(document, {
+    crate: {
+      scanFigmaProject: async (projectId) => {
+        scanCalls.push(projectId);
+        return pendingScan.promise;
+      },
+    },
+  });
+  vm.runInContext(`state.projects = [${JSON.stringify(project)}]; state.selectedProjectId = ${JSON.stringify(project.id)};`, renderer);
+  renderer.renderAssetWorkspace(project, {
+    trackedFigmaFiles: [
+      { displayName: 'Brand System', figmaSourceIdentity: 'id-click', figmaScanStatus: 'waiting' },
+    ],
+  }, []);
+
+  const workspaceTrigger = collectByClass(elements['project-file-list'], 'figma-scan-trigger')[0];
+  const reviewTrigger = collectByClass(elements['working-assets-list'], 'figma-scan-trigger')[0];
+  assert.ok(workspaceTrigger && reviewTrigger, 'both Workspace and Review Assets render clickable triggers');
+  assert.equal(workspaceTrigger.textContent, 'Changed');
+  assert.equal(reviewTrigger.textContent, 'Changed');
+
+  // Click from Project Workspace
+  workspaceTrigger.click();
+  assert.deepEqual(scanCalls, ['figma-2a-click']);
+  assert.equal(workspaceTrigger.disabled, true);
+  assert.equal(reviewTrigger.disabled, true);
+  assert.equal(workspaceTrigger.textContent, 'Checking…');
+  assert.equal(reviewTrigger.textContent, 'Checking…');
+  assert.equal(workspaceTrigger.getAttribute('aria-busy'), 'true');
+  assert.equal(reviewTrigger.getAttribute('aria-busy'), 'true');
+  assert.equal(vm.runInContext('activeModalLease', renderer), null, 'clicking never opens a modal');
+
+  // Duplicate clicks on Workspace AND Review Assets while in flight are ignored
+  workspaceTrigger.click();
+  reviewTrigger.click();
+  assert.deepEqual(scanCalls, ['figma-2a-click'], 'duplicate-click guard blocks extra calls across both lists');
+
+  // A mid-scan re-render preserves the Checking… disabled state
+  renderer.renderAssetWorkspace(project, {
+    trackedFigmaFiles: [
+      { displayName: 'Brand System', figmaSourceIdentity: 'id-click', figmaScanStatus: 'pending' },
+    ],
+  }, []);
+  const rebuiltReviewTrigger = collectByClass(elements['working-assets-list'], 'figma-scan-trigger')[0];
+  assert.equal(rebuiltReviewTrigger.textContent, 'Checking…');
+  assert.equal(rebuiltReviewTrigger.disabled, true);
+
+  // Resolve first scan -> buttons restore to idle label ("Not scanned" after re-render)
+  pendingScan.resolve({ success: true });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  const restoredWorkspaceTrigger = collectByClass(elements['project-file-list'], 'figma-scan-trigger')[0];
+  const restoredReviewTrigger = collectByClass(elements['working-assets-list'], 'figma-scan-trigger')[0];
+  assert.equal(restoredWorkspaceTrigger.disabled, false);
+  assert.equal(restoredReviewTrigger.disabled, false);
+  assert.equal(restoredWorkspaceTrigger.textContent, 'Not scanned');
+  assert.equal(restoredReviewTrigger.textContent, 'Not scanned');
+  assert.equal(restoredReviewTrigger.getAttribute('aria-busy'), 'false');
+
+  // Now click from Review Assets on the Not scanned badge
+  pendingScan = createDeferred();
+  restoredReviewTrigger.click();
+  assert.deepEqual(scanCalls, ['figma-2a-click', 'figma-2a-click']);
+  assert.equal(restoredWorkspaceTrigger.textContent, 'Checking…');
+  assert.equal(restoredReviewTrigger.textContent, 'Checking…');
+  pendingScan.resolve({ success: true });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(restoredReviewTrigger.disabled, false);
+  assert.equal(restoredReviewTrigger.textContent, 'Not scanned');
+});
+
+test('PR 2A: rate-limited click shows inline Waiting for Figma state without modal; non-rate-limit error shows toast; Settings scan-started shares in-flight guard', async () => {
+  const collectByClass = (root, cls, out = []) => {
+    if (!root) return out;
+    if (String(root.className || '').split(/\s+/).includes(cls)) out.push(root);
+    for (const child of root.children || []) collectByClass(child, cls, out);
+    return out;
+  };
+  const { document, elements } = createInteractiveRendererDom();
+  const originalQueryAll = document.querySelectorAll.bind(document);
+  document.querySelectorAll = selector => {
+    if (selector === '.figma-scan-trigger') return collectByClass(document.body, 'figma-scan-trigger');
+    if (selector === '.figma-scan-progress') return collectByClass(document.body, 'figma-scan-progress');
+    return originalQueryAll(selector);
+  };
+
+  let nextResult = { success: true };
+  const scanCalls = [];
+  const listeners = {};
+  const project = {
+    id: 'figma-2a-wait',
+    status: 'watching',
+    figmaScopeMode: 'entire-file',
+    figmaTrackedFiles: [{ key: 'K_WAIT' }],
+    files: [],
+    pendingFiles: [],
+    excludedAssetKeys: [],
+  };
+  const renderer = loadRendererHelpers(document, {
+    crate: {
+      scanFigmaProject: async (projectId) => {
+        scanCalls.push(projectId);
+        return nextResult;
+      },
+      onFigmaAuthError: fn => { listeners.authError = fn; },
+      onFigmaScanStarted: fn => { listeners.scanStarted = fn; },
+      onFigmaScanComplete: fn => { listeners.scanComplete = fn; },
+      onFigmaScanProgress: fn => { listeners.scanProgress = fn; },
+      onFigmaScanError: fn => { listeners.scanError = fn; },
+      onFilesUpdated: () => {},
+      onProjectUpdated: () => {},
+      onPendingFilesUpdated: () => {},
+      onPackageTrigger: () => {},
+    },
+  });
+  renderer.setupMainProcessListeners();
+  vm.runInContext(`state.projects = [${JSON.stringify(project)}]; state.selectedProjectId = ${JSON.stringify(project.id)};`, renderer);
+  renderer.renderAssetWorkspace(project, {
+    trackedFigmaFiles: [
+      { displayName: 'Waiting File', figmaSourceIdentity: 'id-wait', figmaScanStatus: 'waiting' },
+    ],
+  }, []);
+
+  const trigger = collectByClass(elements['project-file-list'], 'figma-scan-trigger')[0];
+  const progressLines = collectByClass(document.body, 'figma-scan-progress');
+  assert.equal(progressLines.length, 2, 'both Workspace and Review Assets have a progress line');
+
+  // 1. Rate-limited response sets inline wait state with no modal
+  const retryAt = Date.now() + 90_000;
+  nextResult = { success: false, rateLimited: true, retryAt, error: 'Figma rate limit reached.' };
+  trigger.click();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  const expectedWait = `Waiting for Figma until ${new Date(retryAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`;
+  assert.equal(progressLines[0].textContent, expectedWait);
+  assert.equal(progressLines[1].textContent, expectedWait);
+  assert.equal(trigger.disabled, false);
+  assert.equal(trigger.textContent, 'Changed');
+  assert.equal(vm.runInContext('activeModalLease', renderer), null);
+
+  // 2. Non-rate-limited error shows non-blocking toast, no modal, restores badge
+  assert.equal(elements['toast-message']?.textContent || '', '', 'rate-limited wait does not pop a toast');
+  nextResult = { success: false, error: 'Figma not connected' };
+  trigger.click();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(elements['toast-message'].textContent, 'Figma not connected');
+  assert.equal(trigger.disabled, false);
+  assert.equal(trigger.textContent, 'Changed');
+  assert.equal(vm.runInContext('activeModalLease', renderer), null);
+
+  // 3. Settings Scan Now emitting figma:scan-started disables badge and blocks clicks until complete
+  const callsBefore = scanCalls.length;
+  listeners.scanStarted({ projectId: project.id, source: 'manual', timestamp: Date.now() });
+  assert.equal(trigger.disabled, true);
+  assert.equal(trigger.textContent, 'Checking…');
+  trigger.click();
+  assert.equal(scanCalls.length, callsBefore, 'Settings scan-started guards inline badge clicks');
+  listeners.scanComplete({ projectId: project.id, filesFound: 1, assetsFound: 0, addedCount: 0, timestamp: Date.now() });
+  assert.equal(trigger.disabled, false);
+  assert.equal(trigger.textContent, 'Changed');
+});

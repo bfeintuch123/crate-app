@@ -38661,9 +38661,19 @@ registerTrustedIpcHandler('figma:scan-project', async (event, projectId) => {
   if (!project) {
     return { success: false, error: 'Project not found' };
   }
-  if (activationToken === null) {
+  if (activationToken === null || getActiveWatchingActivationToken(projectId) !== activationToken) {
     return { success: false, error: 'Project is not watching' };
   }
+  if (figmaManualScanInFlight.has(projectId)) {
+    return { success: true, inFlight: true, skipped: true };
+  }
+
+  figmaManualScanInFlight.add(projectId);
+  sendToRenderer('figma:scan-started', {
+    projectId,
+    source: 'manual',
+    timestamp: Date.now()
+  });
 
   try {
     // SFI (#385): a project that owes its first import imports it here.
@@ -38679,9 +38689,13 @@ registerTrustedIpcHandler('figma:scan-project', async (event, projectId) => {
         ...(result.retryAfterMs ? { retryAfterMs: result.retryAfterMs } : {})
       };
     }
-    return { success: true };
+    return { success: true, ...(result && result.skipped === true ? { skipped: true } : {}) };
   } catch (e) {
     return { success: false, error: sanitizeFigmaRendererIssue(e) };
+  } finally {
+    if (watchingActivationTokens.get(projectId) === activationToken) {
+      figmaManualScanInFlight.delete(projectId);
+    }
   }
 });
 

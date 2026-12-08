@@ -45,6 +45,8 @@ let state = {
   figmaScanStartedAt: null,
   // projectId -> latest figma:scan-progress payload (counts and times only).
   figmaScanProgress: {},
+  // projectId -> true while an inline or Settings manual scan is running.
+  figmaProjectScansInFlight: {},
   lastFigmaWarning: null,
   editFigmaProjectId: null,
   assetWorkspace: null,
@@ -241,6 +243,17 @@ function getFigmaSourceStatusBadge(file, project = null) {
     return { ...FIGMA_SCAN_STATUS_BADGES.pending, title: FIGMA_NOT_SCANNED_PAUSED_TITLE };
   }
   return FIGMA_SCAN_STATUS_BADGES[file.figmaScanStatus];
+}
+function isFigmaSourceBadgeActionable(file, project) {
+  return !!file &&
+    file.virtualFigmaSource === true &&
+    (file.figmaScanStatus === 'waiting' || file.figmaScanStatus === 'pending') &&
+    !!project &&
+    typeof project.id === 'string' &&
+    project.id.length > 0 &&
+    project.status === 'watching' &&
+    typeof window !== 'undefined' &&
+    typeof window.crate?.scanFigmaProject === 'function';
 }
 function isFigmaVersionNotCheckedNote(warning) {
   const text = typeof warning === 'string' ? warning.trim() : '';
@@ -612,6 +625,9 @@ function getRendererItemSignature(item) {
     // the row.
     figmaProjectNotWatching: item.virtualFigmaSource === true
       ? isFigmaProjectNotWatching(state.projects.find(project => project.id === state.selectedProjectId))
+      : null,
+    figmaScanActionable: item.virtualFigmaSource === true
+      ? isFigmaSourceBadgeActionable(item, state.projects.find(project => project.id === state.selectedProjectId))
       : null,
   });
 }
@@ -3177,6 +3193,60 @@ function appendFileStatusBadge(row, label, className, title) {
   row.appendChild(badge);
 }
 
+function appendFigmaSourceStatusTrigger(row, project, file, badge) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  const busy = isFigmaProjectScanInFlight(project.id);
+  button.className = `file-status-badge ${badge.className} figma-scan-trigger${busy ? ' is-checking' : ''}`;
+  button.setAttribute('data-project-id', project.id);
+  button.setAttribute('data-idle-label', badge.label);
+  button.textContent = busy ? 'Checking…' : badge.label;
+  button.disabled = busy;
+  button.setAttribute('aria-busy', busy ? 'true' : 'false');
+  if (badge.title) button.title = badge.title;
+  const fileName = file && file.name ? file.name : 'Figma file';
+  button.setAttribute('aria-label', `${badge.label} — check ${fileName} now`);
+  button.addEventListener('click', (event) => {
+    if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
+    triggerFigmaProjectScan(project);
+  });
+  row.appendChild(button);
+}
+
+async function triggerFigmaProjectScan(project) {
+  const projectId = project && typeof project.id === 'string' ? project.id : '';
+  if (!projectId || project.status !== 'watching') return null;
+  if (typeof window === 'undefined' || typeof window.crate?.scanFigmaProject !== 'function') return null;
+  if (isFigmaProjectScanInFlight(projectId)) return null;
+
+  setFigmaProjectScanInFlight(projectId, true);
+  let keepInFlight = false;
+  try {
+    const result = await window.crate.scanFigmaProject(projectId);
+    if (result && result.inFlight === true && result.skipped === true) {
+      keepInFlight = state.figmaScanInFlight === true;
+      return result;
+    }
+    if (result && result.rateLimited === true) {
+      applyFigmaScanProgress({
+        projectId,
+        phase: 'waiting',
+        retryAt: Number.isSafeInteger(result.retryAt) ? result.retryAt : null,
+      });
+      return result;
+    }
+    if (result && result.success === false) {
+      showToast(result.error || 'Figma scan could not finish. Try again.');
+    }
+    return result;
+  } catch (_) {
+    showToast('Figma scan could not finish. Try again.');
+    return null;
+  } finally {
+    if (!keepInFlight) setFigmaProjectScanInFlight(projectId, false);
+  }
+}
+
 // One square control for every asset [+] and [x]: a 28px native button around
 // a 22px visible box. Always visible, no hover text; the aria-label names it.
 function createRowIconButton(kind, label, className = '') {
@@ -3869,7 +3939,11 @@ function createAssetFileRow(
   } else if (protectedSource && file.virtualFigmaSource === true && FIGMA_SCAN_STATUS_BADGES[file.figmaScanStatus]) {
     // A Figma source is "Ready" only when the last scan read it completely.
     const badge = getFigmaSourceStatusBadge(file, project);
-    appendFileStatusBadge(row, badge.label, badge.className, badge.title);
+    if (isFigmaSourceBadgeActionable(file, project)) {
+      appendFigmaSourceStatusTrigger(row, project, file, badge);
+    } else {
+      appendFileStatusBadge(row, badge.label, badge.className, badge.title);
+    }
   } else if (protectedSource) {
     appendFileStatusBadge(row, file.selectionUnavailable ? 'Unavailable' : 'Ready', 'protected', file.selectionUnavailable ? 'Refresh the project to check this working file’s selection.' : 'Working files are always included');
   } else if (file.includedAsDependency) {
@@ -4860,6 +4934,7 @@ function acceptAccountSnapshot(snapshot) {
     accountWorkspaceEpoch++;
     // No Figma progress line outlives the account it belonged to.
     for (const projectId of Object.keys(state.figmaScanProgress)) clearFigmaScanProgressRow(projectId);
+    for (const projectId of Object.keys(state.figmaProjectScansInFlight || {})) setFigmaProjectScanInFlight(projectId, false);
     projectCreationFollowUpRead?.detach();
     detachProjectCreationRecoveryRead();
   }
@@ -7850,12 +7925,16 @@ function setupMainProcessListeners() {
 
   // Figma auth error notification
   window.crate.onFigmaAuthError((data) => {
-    if (data && typeof data.projectId === 'string') clearFigmaScanProgressRow(data.projectId);
+    if (data && typeof data.projectId === 'string') {
+      clearFigmaScanProgressRow(data.projectId);
+      setFigmaProjectScanInFlight(data.projectId, false);
+    }
     showToast(data.error || 'Figma token expired — reconnect in Settings');
     renderFigmaSettings();
   });
 
   window.crate.onFigmaScanStarted((data) => {
+    if (data && typeof data.projectId === 'string') setFigmaProjectScanInFlight(data.projectId, true);
     // Manual scans announce immediately; the matching bridge event should not
     // cause a second polite announcement for the same start.
     if (state.figmaScanInFlight && state.figmaScanStartedAt) return;
@@ -7867,7 +7946,10 @@ function setupMainProcessListeners() {
     state.figmaScanStartedAt = null;
     // The scan is over: its reading or import line goes at once, without
     // waiting for the throttled "idle" (a wait for Figma stays).
-    if (data && typeof data.projectId === 'string') clearFigmaScanProgressRow(data.projectId, { keepWaiting: true });
+    if (data && typeof data.projectId === 'string') {
+      clearFigmaScanProgressRow(data.projectId, { keepWaiting: true });
+      setFigmaProjectScanInFlight(data.projectId, false);
+    }
     const displayWarning = getFigmaWarningDisplayText(data.warning, data.retryAt);
     if (displayWarning) {
       state.lastFigmaWarning = displayWarning;
@@ -7892,7 +7974,10 @@ function setupMainProcessListeners() {
   // Figma scan error notification
   window.crate.onFigmaScanError((data) => {
     state.figmaScanStartedAt = null;
-    if (data && typeof data.projectId === 'string') clearFigmaScanProgressRow(data.projectId, { keepWaiting: true });
+    if (data && typeof data.projectId === 'string') {
+      clearFigmaScanProgressRow(data.projectId, { keepWaiting: true });
+      setFigmaProjectScanInFlight(data.projectId, false);
+    }
     updateFigmaScanStatus({
       errors: [data.error || 'Unknown error'],
       timestamp: Date.now(),
@@ -7932,6 +8017,37 @@ function updateFigmaScanProgressRows(projectId) {
     if (line && typeof line.getAttribute === 'function' && line.getAttribute('data-project-id') === projectId) {
       line.textContent = text;
     }
+  }
+}
+
+function isFigmaProjectScanInFlight(projectId) {
+  return !!(projectId && state.figmaProjectScansInFlight && state.figmaProjectScansInFlight[projectId] === true);
+}
+
+function setFigmaProjectScanInFlight(projectId, inFlight) {
+  if (!projectId || typeof projectId !== 'string') return;
+  if (!state.figmaProjectScansInFlight) state.figmaProjectScansInFlight = {};
+  if (inFlight) {
+    state.figmaProjectScansInFlight[projectId] = true;
+  } else {
+    delete state.figmaProjectScansInFlight[projectId];
+  }
+  syncFigmaScanTriggerButtons(projectId);
+}
+
+function syncFigmaScanTriggerButtons(projectId) {
+  if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return;
+  const busy = isFigmaProjectScanInFlight(projectId);
+  for (const button of document.querySelectorAll('.figma-scan-trigger')) {
+    if (!button || typeof button.getAttribute !== 'function') continue;
+    if (button.getAttribute('data-project-id') !== projectId) continue;
+    const idleLabel = button.getAttribute('data-idle-label') || button.textContent || 'Changed';
+    button.disabled = busy;
+    button.setAttribute('aria-busy', busy ? 'true' : 'false');
+    if (button.classList && typeof button.classList.toggle === 'function') {
+      button.classList.toggle('is-checking', busy);
+    }
+    button.textContent = busy ? 'Checking…' : idleLabel;
   }
 }
 
