@@ -17292,7 +17292,7 @@ function detectFigmaImageFormatFromBuffer(buffer) {
   ) return 'tiff';
   if (buffer.length >= 5 && buffer.subarray(0, 5).toString('ascii') === '%PDF-') return 'pdf';
   if (buffer.length >= 12 && buffer.subarray(4, 8).toString('ascii') === 'ftyp') {
-    const boxSize = Math.min(buffer.length, Math.max(12, buffer.readUInt32BE(0) || 12));
+    const boxSize = Math.min(buffer.length, 64, Math.max(12, buffer.readUInt32BE(0) || 12));
     const brands = [];
     for (let offset = 8; offset + 4 <= boxSize; offset += 4) {
       if (offset === 12) continue; // minor_version
@@ -17327,21 +17327,20 @@ function resolveFigmaAssetFormatFromBytes(buffer, contentType, fallbackFormat) {
 function sniffLocalFigmaCacheFormatSync(filePath, projectDir) {
   if (typeof filePath !== 'string' || !filePath || typeof projectDir !== 'string' || !projectDir) return null;
   if (path.dirname(filePath) !== projectDir) return null;
-  let fd = null;
+  let handle = null;
   try {
-    const stat = getVerifiedCacheFileStatSync(filePath, projectDir, 'figma-cache-file');
-    if (!stat || !(stat.size > 0)) return null;
-    const toRead = Math.min(stat.size, FIGMA_IMAGE_SNIFF_MAX_BYTES);
+    handle = openVerifiedCacheFileSync(filePath, projectDir, 'figma-cache-file');
+    if (!handle || !handle.stat || !(handle.stat.size > 0)) return null;
+    const toRead = Math.min(handle.stat.size, FIGMA_IMAGE_SNIFF_MAX_BYTES);
     const buf = Buffer.allocUnsafe(toRead);
-    fd = fs.openSync(filePath, 'r');
-    const bytesRead = fs.readSync(fd, buf, 0, toRead, 0);
+    const bytesRead = fs.readSync(handle.fd, buf, 0, toRead, 0);
     if (bytesRead <= 0) return null;
     return detectFigmaImageFormatFromBuffer(buf.subarray(0, bytesRead));
   } catch (_) {
     return null;
   } finally {
-    if (fd !== null) {
-      try { fs.closeSync(fd); } catch (_) {}
+    if (handle && typeof handle.fd === 'number') {
+      try { fs.closeSync(handle.fd); } catch (_) {}
     }
   }
 }
@@ -17476,27 +17475,33 @@ async function downloadFigmaAssetResult(
 
     if (reuseCached && fs.existsSync(figmaProjectCacheDirPath(projectId))) {
       const projectDir = ensureFigmaProjectAssetsDir(projectId);
+      const legacyName = String(fileName || 'figma-asset').replace(/[^a-zA-Z0-9_\-.]/g, '_');
+      const reuseNames = legacyName.length <= 100 && legacyName !== safeName
+        ? [safeName, legacyName]
+        : [safeName];
       const candidateExts = [fallbackExt];
       for (const candidate of SAFE_FIGMA_ASSET_FORMATS) {
-        if (candidate !== fallbackExt && candidate !== 'jpeg') candidateExts.push(candidate);
+        if (candidate !== fallbackExt) candidateExts.push(candidate);
       }
-      for (const candidateExt of candidateExts) {
-        const candidatePath = path.join(projectDir, `${safeName}.${candidateExt}`);
-        const cachedStat = getVerifiedCacheFileStatSync(candidatePath, projectDir, 'figma-cache-file');
-        if (cachedStat && cachedStat.size > 0) {
-          if (!isCurrent()) return { failure: 'failed' };
-          if (typeof claimFigmaUnlinkCleanupPath === 'function') {
-            claimFigmaUnlinkCleanupPath(projectId, candidatePath);
+      for (const reuseName of reuseNames) {
+        for (const candidateExt of candidateExts) {
+          const candidatePath = path.join(projectDir, `${reuseName}.${candidateExt}`);
+          const cachedStat = getVerifiedCacheFileStatSync(candidatePath, projectDir, 'figma-cache-file');
+          if (cachedStat && cachedStat.size > 0) {
+            if (!isCurrent()) return { failure: 'failed' };
+            if (typeof claimFigmaUnlinkCleanupPath === 'function') {
+              claimFigmaUnlinkCleanupPath(projectId, candidatePath);
+            }
+            if (!hardenOwnerOnlyCacheFileSync(candidatePath, projectDir, 'figma-cache-file', FIGMA_ASSET_FILE_MODE)) {
+              throw cacheSafetyError('figma-cache-file', 'permissions');
+            }
+            const sniffedFormat = sniffLocalFigmaCacheFormatSync(candidatePath, projectDir);
+            return {
+              localPath: candidatePath,
+              reused: true,
+              detectedFormat: sanitizeFigmaAssetFormat(sniffedFormat || candidateExt),
+            };
           }
-          if (!hardenOwnerOnlyCacheFileSync(candidatePath, projectDir, 'figma-cache-file', FIGMA_ASSET_FILE_MODE)) {
-            throw cacheSafetyError('figma-cache-file', 'permissions');
-          }
-          const sniffedFormat = sniffLocalFigmaCacheFormatSync(candidatePath, projectDir);
-          return {
-            localPath: candidatePath,
-            reused: true,
-            detectedFormat: sanitizeFigmaAssetFormat(sniffedFormat || candidateExt),
-          };
         }
       }
     }

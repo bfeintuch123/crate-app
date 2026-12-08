@@ -1665,7 +1665,7 @@ test('a delayed Figma download from an old A activation cannot mutate or cache a
   assert.equal(secondFresh.files.some(file => file.source === 'figma-auto'), false);
   assert.equal(
     getProvenanceNodes(firstFresh, NODE_TYPES.FILE)
-      .some(node => node.name === 'Brand_Cloud_Stale_Activation_Asset.png'),
+      .some(node => node.name === 'Stale Activation Asset.png'),
     false
   );
   assert.deepEqual(
@@ -8785,5 +8785,75 @@ test('Phase 2B scenario: legacy cached JPEG and selection survive refresh; addin
   } finally {
     fetchHandler = previousFetchHandler;
     fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('Phase 2B cache reuse: row-less pre-2B legacy cache files (including mislabeled .png JPEG and .jpeg) are reused without CDN fetch or duplicate files', async () => {
+  const previousFetchHandler = fetchHandler;
+  try {
+    const project = await createLinkedFigmaProject('Phase 2B Rowless Legacy Cache Reuse');
+    const cacheDir = projectCacheDir('figma-assets', project.id);
+    fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+
+    const heroJpegBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0xaa, 0xbb]);
+    const bannerJpegBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe1, 0x00, 0x10, 0x45, 0x78, 0x69, 0x66, 0x00, 0x00, 0xcc, 0xdd]);
+    const legacyHeroPath = path.join(cacheDir, 'Brand_Cloud_0123456789abcdef__Hero.png');
+    const legacyBannerPath = path.join(cacheDir, 'Brand_Cloud_fedcba9876543210__Banner.jpeg');
+    fs.writeFileSync(legacyHeroPath, heroJpegBytes, { mode: 0o600 });
+    fs.writeFileSync(legacyBannerPath, bannerJpegBytes, { mode: 0o600 });
+
+    const cacheBefore = fs.readdirSync(cacheDir).sort();
+    const fetchedUrls = [];
+    fetchHandler = async (url) => {
+      fetchedUrls.push(String(url));
+      throw new Error(`Expected zero CDN fetches when reusing legacy cache, got ${url}`);
+    };
+
+    nextFigmaScanResult = figmaScanResult([
+      {
+        url: 'https://cdn.figma.example/rowless-hero',
+        nodeId: 'img-rowless-hero',
+        imageRef: 'img-rowless-hero',
+        name: '0123456789abcdef__Hero',
+        figmaLayerName: 'Hero',
+        format: null,
+        figmaFileKey: 'FIG22',
+        figmaFileName: 'Brand Cloud',
+        figmaPageId: '1:1',
+        figmaPageName: 'Page One',
+      },
+      {
+        url: 'https://cdn.figma.example/rowless-banner',
+        nodeId: 'img-rowless-banner',
+        imageRef: 'img-rowless-banner',
+        name: 'fedcba9876543210__Banner',
+        figmaLayerName: 'Banner',
+        format: 'jpeg',
+        figmaFileKey: 'FIG22',
+        figmaFileName: 'Brand Cloud',
+        figmaPageId: '1:1',
+        figmaPageName: 'Page One',
+      },
+    ], [LANE_SCOPE_ENTRY]);
+
+    assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+    assert.deepEqual(fetchedUrls, [], 'row-less legacy cache files must be reused with zero CDN fetches');
+    assert.deepEqual(fs.readdirSync(cacheDir).sort(), cacheBefore, 'no duplicate cache files should be created');
+
+    const fresh = await waitForProject(project.id, item => item.files.length === 2, 'Both row-less legacy cache files attached');
+    const byId = new Map(fresh.files.map(file => [file.figmaAssetIdentity, file]));
+    assert.equal(byId.get('img-rowless-hero').path, legacyHeroPath);
+    assert.equal(byId.get('img-rowless-hero').name, 'Hero.jpg');
+    assert.equal(byId.get('img-rowless-hero').ext, '.jpg');
+    assert.equal(byId.get('img-rowless-hero').figmaLayerName, 'Hero');
+    assert.equal(byId.get('img-rowless-hero').figmaDetectedFormat, 'jpg');
+
+    assert.equal(byId.get('img-rowless-banner').path, legacyBannerPath);
+    assert.equal(byId.get('img-rowless-banner').name, 'Banner.jpg');
+    assert.equal(byId.get('img-rowless-banner').ext, '.jpg');
+    assert.equal(byId.get('img-rowless-banner').figmaLayerName, 'Banner');
+    assert.equal(byId.get('img-rowless-banner').figmaDetectedFormat, 'jpg');
+  } finally {
+    fetchHandler = previousFetchHandler;
   }
 });
