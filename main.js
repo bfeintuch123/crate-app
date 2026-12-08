@@ -18533,7 +18533,7 @@ async function downloadFigmaAssetsForIngest(
       while (batch.length < FIGMA_IMPORT_BATCH_SIZE && index < queue.length) batch.push(queue[index++]);
       const ready = [];
       for (const item of batch) {
-        if (!isCurrent()) return { complete: false, aborted: true, counts };
+        if (!isCurrentForItem()) return { complete: false, aborted: true, counts };
         if (typeof isItemStale === 'function' && isItemStale(item)) continue;
         reportStart(item);
         const hasImageRef = typeof item.asset.imageRef === 'string' && item.asset.imageRef.trim() !== '';
@@ -18559,7 +18559,7 @@ async function downloadFigmaAssetsForIngest(
                 : isCurrentForItem,
             }
           );
-          if (!isCurrent()) return { complete: false, aborted: true, counts };
+          if (!isCurrentForItem()) return { complete: false, aborted: true, counts };
           if (cached && cached.localPath) {
             counts.reused += 1;
             ready.push({
@@ -18582,6 +18582,9 @@ async function downloadFigmaAssetsForIngest(
           deferred: true,
         });
       }
+      // Each row checked only the cheap part; the full check once per batch,
+      // after its awaits, as the download loop below does.
+      if (!isCurrent()) return { complete: false, aborted: true, counts };
       done += ready.length;
       if (ready.length > 0 && typeof onBatch === 'function') {
         const keepGoing = await onBatch(ready);
@@ -22447,6 +22450,16 @@ function cancelFigmaHydrationRun(projectId, reason = 'not-current') {
   return true;
 }
 
+// A run bound to a Watch activation ends with it (pause and every stop that
+// ends the activation): its downloads stop now, not at their next check. A
+// run started while the project was not watching is bound to no activation
+// and is left to its own checks.
+function cancelWatchingBoundFigmaHydrationRun(projectId, reason = 'not-current') {
+  const run = figmaHydrationRuns.get(projectId);
+  if (!run || run.ended || run.activationToken === null || run.activationToken === undefined) return false;
+  return cancelFigmaHydrationRun(projectId, reason);
+}
+
 function cancelAllFigmaHydrationRuns(reason = 'not-current') {
   for (const projectId of [...figmaHydrationRuns.keys()]) cancelFigmaHydrationRun(projectId, reason);
 }
@@ -22472,6 +22485,17 @@ function figmaAssetsUnavailablePackageBlocked(projectId, unavailableAssets = [])
   };
 }
 
+// A Package poll that finds this project's hydration still running and
+// current joins it without selecting the whole project again: the run was
+// started from that selection, and an included deferred row is still waiting.
+// Otherwise the poll selects as before (and startOrJoinFigmaHydration decides).
+function getRejoinableFigmaHydrationRun(projectId, project) {
+  const run = figmaHydrationRuns.get(projectId);
+  if (!run || run.ended || !run.isCurrent()) return null;
+  if (!hasPotentialIncludedDeferredFigmaRows(project)) return null;
+  return run;
+}
+
 function startOrJoinFigmaHydration(projectId, rowsNeeded) {
   const existing = figmaHydrationRuns.get(projectId);
   if (existing && !existing.ended && existing.isCurrent()) {
@@ -22483,6 +22507,8 @@ function startOrJoinFigmaHydration(projectId, rowsNeeded) {
   if (!operation) return null;
   const scopeRevision = getFigmaScopeRevision(projectId);
   const connectionGeneration = figmaConnectionGeneration;
+  const assertAccountCurrent = captureAccountAuthorization();
+  const activationGeneration = watchingActivationSequence;
   const readOwner = openFigmaReadOwner(projectId, 'pre-package');
   let resolveFinished;
   const finished = { promise: null, resolve: null };
@@ -22513,6 +22539,22 @@ function startOrJoinFigmaHydration(projectId, rowsNeeded) {
         figmaConnectionGeneration === connectionGeneration &&
         !this.readOwner.closed &&
         !(this.readOwner.signal && this.readOwner.signal.aborted);
+    },
+    // Each download checks this instead of isCurrent(), which reads and
+    // normalizes the whole store (operation.current()), as the import's
+    // downloads do (downloadFigmaAssetsForIngest). isCurrent() still runs once
+    // per batch and before every write, so a row is never written for a run
+    // this would wrongly keep. Pause, delete, scope, connection and account
+    // changes cancel the run or change what this compares; any other status
+    // change is seen by the next full check.
+    isCurrentForItem() {
+      if (this.ended || figmaHydrationRuns.get(projectId) !== this || !this.operation) return false;
+      if (this.readOwner.closed || (this.readOwner.signal && this.readOwner.signal.aborted)) return false;
+      if (getFigmaScopeRevision(projectId) !== scopeRevision || figmaConnectionGeneration !== connectionGeneration) return false;
+      try { assertAccountCurrent(); } catch (_) { return false; }
+      if (watchingActivationSequence !== activationGeneration) return false;
+      if (this.activationToken !== null && watchingActivationTokens.get(projectId) !== this.activationToken) return false;
+      return true;
     },
   };
   figmaHydrationRuns.set(projectId, run);
@@ -22571,8 +22613,12 @@ function startOrJoinFigmaHydration(projectId, rowsNeeded) {
       }
 
       const uncached = [];
-      for (const item of descriptors) {
-        if (!run.isCurrent()) { outcome = { kind: 'cancelled', reason: 'not-current' }; return; }
+      const isItemCurrent = () => run.isCurrentForItem();
+      for (let position = 0; position < descriptors.length; position += 1) {
+        const item = descriptors[position];
+        // The full check once per batch of rows, the cheap one per row.
+        const current = position % FIGMA_IMPORT_BATCH_SIZE === 0 ? run.isCurrent() : run.isCurrentForItem();
+        if (!current) { outcome = { kind: 'cancelled', reason: 'not-current' }; return; }
         if (item.imageRef && (!(existingCacheNames instanceof Set) || existingCacheNames.size > 0)) {
           const reused = await downloadFigmaAssetResult(
             item.asset.url || 'https://figma-cache-only.invalid/',
@@ -22581,12 +22627,12 @@ function startOrJoinFigmaHydration(projectId, rowsNeeded) {
             item.assetFormat,
             null,
             run.activationToken,
-            () => run.isCurrent(),
+            isItemCurrent,
             item.figmaAssetDedupKey,
             run.readOwner.signal,
-            { reuseCached: true, existingCacheNames, cacheOnly: true, isCurrent: () => run.isCurrent() }
+            { reuseCached: true, existingCacheNames, cacheOnly: true, isCurrent: isItemCurrent }
           );
-          if (!run.isCurrent()) { outcome = { kind: 'cancelled', reason: 'not-current' }; return; }
+          if (!run.isCurrentForItem()) { outcome = { kind: 'cancelled', reason: 'not-current' }; return; }
           if (reused && reused.localPath) {
             pendingCommit.push({
               ...item,
@@ -22700,10 +22746,10 @@ function startOrJoinFigmaHydration(projectId, rowsNeeded) {
               item.assetFormat,
               b,
               run.activationToken,
-              () => run.isCurrent(),
+              isItemCurrent,
               item.figmaAssetDedupKey,
               run.readOwner.signal,
-              { reuseCached: !!item.imageRef, existingCacheNames, isCurrent: () => run.isCurrent() }
+              { reuseCached: !!item.imageRef, existingCacheNames, isCurrent: isItemCurrent }
             );
             const results = await runFigmaDownloadsConcurrently(batch, item => downloadOne(item, budget));
             if (!run.isCurrent()) { outcome = { kind: 'cancelled', reason: 'not-current' }; return; }
@@ -22826,8 +22872,11 @@ async function continuePackageThroughFigmaHydration(projectId, { deadlineAt = nu
     return null;
   }
   if (!isFigmaHydrationAssetSettledForPackage(project)) return null;
-  const rowsNeeded = await findIncludedFigmaRowsNeedingHydration(project);
-  if (rowsNeeded.length === 0) {
+  const rejoinRun = typeof getRejoinableFigmaHydrationRun === 'function'
+    ? getRejoinableFigmaHydrationRun(projectId, project)
+    : null;
+  const rowsNeeded = rejoinRun ? null : await findIncludedFigmaRowsNeedingHydration(project);
+  if (!rejoinRun && rowsNeeded.length === 0) {
     if (figmaPackageTransferBlocks.get(projectId) === FIGMA_ASSETS_UNAVAILABLE_ERROR) {
       figmaPackageTransferBlocks.delete(projectId);
     }
@@ -22842,7 +22891,7 @@ async function continuePackageThroughFigmaHydration(projectId, { deadlineAt = nu
     getFigmaScopeRevision(projectId) === clickScopeRevision &&
     figmaConnectionGeneration === clickConnectionGeneration;
   try {
-    const run = startOrJoinFigmaHydration(projectId, rowsNeeded);
+    const run = rejoinRun || startOrJoinFigmaHydration(projectId, rowsNeeded);
     if (!clickCurrent()) return FIGMA_FIRST_IMPORT_CLICK_STOPPED;
     if (!run) return figmaFirstImportPackageBlocked(projectId);
     if (returnImmediately) {
@@ -32011,6 +32060,10 @@ function stopWatching(projectId, { invalidateActivation = true } = {}) {
     dropFigmaInitialSnapshotGate(projectId);
     // Correction 1 (F2): the project's first import ends with its activation.
     discardFigmaFirstImportRun(projectId, 'not-current');
+    // So does a Package hydration bound to that activation.
+    if (typeof cancelWatchingBoundFigmaHydrationRun === 'function') {
+      cancelWatchingBoundFigmaHydrationRun(projectId, 'not-current');
+    }
     // Route B r2 (C5 rule 7, D-21): pause and every stop that ends the
     // activation retire the link-save intent; nothing reads it later.
     figmaFirstImportIntents.delete(projectId);
