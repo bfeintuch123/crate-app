@@ -8429,3 +8429,55 @@ test('fix 6 (Astra r5 High 2 probe): an unlinked Entire File project cannot revi
     assert.deepEqual((await projectById(id)).figmaTrackedFiles, []);
   }, 'unlinking must not authorize the unfinished Figma files');
 });
+
+test('PR 2A: figma:scan-project shares figmaManualScanInFlight with figma:scan-now and emits figma:scan-started', async () => {
+  const project = await createLinkedFigmaProject('PR 2A Manual Scan Guard');
+  nextFigmaScanResult = figmaScanResult([], [{
+    ...LANE_SCOPE_ENTRY,
+    fileKey: 'FIG22',
+    primaryKey: 'FIG22',
+    scopeMode: 'current-page',
+    lockStatus: 'locked',
+    lockedPageId: '1:1',
+    lockedPageName: 'Page One',
+  }]);
+  const initial = await callIpc('figma:scan-project', project.id);
+  assert.equal(initial.success, true);
+
+  const startedBefore = rendererMessages.filter(
+    message => message.channel === 'figma:scan-started' && message.data?.projectId === project.id
+  ).length;
+  const invocationsBefore = figmaScanInvocationCount;
+  figmaScanDelayMs = 80;
+  try {
+    const firstScan = callIpc('figma:scan-project', project.id);
+    await waitForCondition(
+      () => figmaScanInvocationCount > invocationsBefore,
+      'first figma:scan-project should start scanning'
+    );
+
+    const duplicateProjectScan = await callIpc('figma:scan-project', project.id);
+    assert.deepEqual(duplicateProjectScan, { success: true, inFlight: true, skipped: true });
+
+    const overlappingScanNow = await callIpc('figma:scan-now');
+    assert.equal(overlappingScanNow.triggered, 0);
+    assert.equal(overlappingScanNow.inFlight, true);
+    assert.equal(figmaScanInvocationCount, invocationsBefore + 1, 'duplicate triggers must not launch a second scan');
+
+    const startedDuring = rendererMessages.filter(
+      message => message.channel === 'figma:scan-started' && message.data?.projectId === project.id
+    ).length;
+    assert.equal(startedDuring, startedBefore + 1, 'figma:scan-started emitted once for the active scan');
+
+    const firstResult = await firstScan;
+    assert.equal(firstResult.success, true);
+  } finally {
+    figmaScanDelayMs = 0;
+  }
+
+  // Once settled, figmaManualScanInFlight is released and a new manual scan runs normally.
+  const followUp = await callIpc('figma:scan-project', project.id);
+  assert.equal(followUp.success, true);
+  assert.equal(followUp.inFlight, undefined);
+  assert.equal(figmaScanInvocationCount, invocationsBefore + 2);
+});
