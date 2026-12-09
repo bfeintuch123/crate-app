@@ -9402,3 +9402,131 @@ test('Phase 2C Blocker 3: post-scan bulk hydration returns running promptly with
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+// Phase 2C follow-up to #450: each download of a Package hydration checks the
+// run without reading the whole project store (the full check, which reads it,
+// runs once per batch and before every write), and a pause ends a hydration
+// bound to its Watch activation at once, aborting the download in flight.
+// This suite's store keeps every project in one list, so each full check is one
+// read of 'projects'; the reads are counted while the resumed hydration runs.
+test('Phase 2C: Package hydration reads the project store per batch, not per download, and a pause aborts its in-flight download at once', async () => {
+  const COUNT = 400;
+  const HOLD_AT = 30;
+  const previousFetchHandler = fetchHandler;
+  const previousHistory = recordFakeStoreHistory;
+  recordFakeStoreHistory = false;
+  let projectReads = 0;
+  const countingGet = function countingGet(key, fallback) {
+    if (key === 'projects') projectReads += 1;
+    return FakeStore.prototype.get.call(this, key, fallback);
+  };
+  const urlOf = index => `https://cdn.figma.example/hydrate-${index}.png`;
+  // URLs read hydrate-N; cache files take the row's stem (Brand_Cloud_Hydrate_N).
+  const indexOf = name => { const match = /hydrate[_-](\d+)/i.exec(name); return match ? Number(match[1]) : null; };
+  const pngBytes = key => Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from(key)]);
+  const fetchCounts = new Map();
+  const unexpectedUrls = [];
+  let fetches = 0;
+  let firstFetchReads = null;
+  let lastFetchReads = null;
+  let held = null;
+  let resolveHeldReached = null;
+  const heldReached = new Promise(resolve => { resolveHeldReached = resolve; });
+  let firstPackage = null;
+  try {
+    const project = await createLinkedFigmaProject('Phase 2C Hydration Reads');
+    fetchHandler = async (rawUrl, init) => {
+      const key = String(rawUrl).split('?')[0];
+      if (indexOf(key) === null) unexpectedUrls.push(key);
+      fetchCounts.set(key, (fetchCounts.get(key) || 0) + 1);
+      fetches += 1;
+      if (firstFetchReads === null) firstFetchReads = projectReads;
+      lastFetchReads = projectReads;
+      if (fetches === HOLD_AT && !held) {
+        // Held until its signal aborts (or the test ends).
+        await new Promise((resolve, reject) => {
+          const signal = init && init.signal;
+          held = { signal, release: resolve };
+          if (signal) {
+            signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true });
+          }
+          resolveHeldReached();
+        });
+      }
+      await new Promise(resolve => originalSetTimeout(resolve, 0));
+      return { ok: true, status: 200, buffer: async () => pngBytes(key), headers: { get: () => null } };
+    };
+    nextFigmaScanResult = figmaScanResult(Array.from({ length: COUNT }, (_, index) => ({
+      url: `${urlOf(index)}?token=SHOULD_NOT_APPEAR_TOKEN`,
+      nodeId: `hydrate-ref-${index}`,
+      imageRef: `hydrate-ref-${index}`,
+      name: `Hydrate ${index}`,
+      format: 'png',
+      figmaFileKey: 'FIG22',
+      figmaFileName: 'Brand Cloud',
+      figmaPageId: '1:1',
+      figmaPageName: 'Page One',
+    })), [LANE_SCOPE_ENTRY]);
+    assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+    assert.equal(fetches, 0, 'the first inventory defers every asset');
+    assert.equal((await callIpc('projects:set-existing-assets-decision', project.id, 'include')).success, true);
+    const beforePackage = await projectById(project.id);
+    assert.equal(beforePackage.files.filter(file => file.source === 'figma-auto' && file.figmaBytesDeferred === true).length, COUNT);
+    assert.equal(beforePackage.status, 'watching', 'the hydration below is bound to this Watch activation');
+
+    // Package, then Pause while one download is in flight.
+    firstPackage = callIpc('projects:pre-package-scan', project.id);
+    await heldReached;
+    assert.ok(held.signal, 'the hydration download carries an abort signal');
+    assert.equal(held.signal.aborted, false);
+    await callIpc('projects:pause', project.id);
+    assert.equal(held.signal.aborted, true, 'pausing aborts the in-flight hydration download at once');
+    const fetchesAfterPause = fetches;
+    await firstPackage;
+    firstPackage = null;
+    await new Promise(resolve => originalSetTimeout(resolve, 50));
+    assert.equal(fetches, fetchesAfterPause, 'no download starts after the pause');
+    const cacheDir = projectCacheDir('figma-assets', project.id);
+    const storedAtPause = new Set(
+      (fs.existsSync(cacheDir) ? fs.readdirSync(cacheDir) : []).map(indexOf).filter(index => index !== null)
+    );
+    assert.ok(storedAtPause.size > 0 && storedAtPause.size < COUNT, `part of the bytes landed before the pause (${storedAtPause.size})`);
+
+    // Watch again and Package: the rest hydrate, counting whole-store reads.
+    await callIpc('projects:start-watching', project.id);
+    const fetchesBeforeResume = fetches;
+    firstFetchReads = null;
+    lastFetchReads = null;
+    fakeStoreInstance.get = countingGet;
+    const readsAtResume = projectReads;
+    const resumed = await hydrateIncludedFigmaAssets(project.id);
+    delete fakeStoreInstance.get;
+    assert.equal(resumed && resumed.error, undefined, `resumed hydration succeeded: ${JSON.stringify(resumed && resumed.error)}`);
+    const resumedFetches = fetches - fetchesBeforeResume;
+    assert.ok(resumedFetches > 0 && firstFetchReads !== null && lastFetchReads !== null, 'the resumed Package downloaded the rest');
+    const readsWhileDownloading = lastFetchReads - firstFetchReads;
+    const readsUntilLastDownload = lastFetchReads - readsAtResume;
+    assert.ok(readsWhileDownloading * 2 < resumedFetches,
+      `${readsWhileDownloading} whole-store reads while ${resumedFetches} assets downloaded (the full check runs per batch, not per download)`);
+    assert.ok(readsUntilLastDownload < resumedFetches,
+      `${readsUntilLastDownload} whole-store reads from Package to the last download for ${resumedFetches} downloads (the cached-row pass checks per batch too)`);
+
+    assert.deepEqual(unexpectedUrls, [], 'only asset bytes were requested');
+    const finalRows = (await projectById(project.id)).files.filter(file => file.source === 'figma-auto');
+    assert.equal(finalRows.length, COUNT, 'every Figma row remains');
+    assert.equal(finalRows.filter(file => file.figmaBytesDeferred === true || !file.path).length, 0, 'every row is hydrated with a disk path');
+    assert.equal(finalRows.filter(file => file.ext !== '.png').length, 0, 'every row keeps its detected format');
+    // Zero re-downloads: nothing stored before the pause is fetched again; the
+    // only repeats are downloads in flight at the pause (at most one per lane).
+    assert.equal(fetchCounts.size, COUNT, 'every asset was requested');
+    const refetched = [...fetchCounts.entries()].filter(([, count]) => count > 1).map(([url]) => indexOf(url));
+    assert.equal(refetched.filter(index => storedAtPause.has(index)).length, 0, 'no stored asset is fetched again');
+    assert.ok(refetched.length >= 1 && refetched.length <= 4, `${refetched.length} in-flight downloads were repeated`);
+  } finally {
+    if (held && typeof held.release === 'function') held.release();
+    if (firstPackage) await firstPackage.catch(() => {});
+    if (fakeStoreInstance && Object.prototype.hasOwnProperty.call(fakeStoreInstance, 'get')) delete fakeStoreInstance.get;
+    fetchHandler = previousFetchHandler;
+    recordFakeStoreHistory = previousHistory;
+  }
+});
