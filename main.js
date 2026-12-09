@@ -9,6 +9,7 @@ const {
   Notification,
   utilityProcess,
   Menu,
+  powerMonitor,
 } = require('electron');
 const { AccountSession } = require('./account-session');
 const { AccountCredentialStore } = require('./account-credential-store');
@@ -24075,6 +24076,8 @@ function createFigmaRequestScheduler({
   getRetryAt = () => 0,
   getVersionCost = () => ({ tier: 3, count: 1, plan: null }),
   isUserReadPending = () => false,
+  // Called when a poll this scheduler started ends (the check log).
+  onCheckFinished = () => {},
 } = {}) {
   const entries = new Map();
   const buckets = new Map();
@@ -24243,9 +24246,15 @@ function createFigmaRequestScheduler({
     if (entries.get(projectId) !== entry) return;
     entry.running = false;
     refund(entry);
-    entry.intervalMs = isFigmaPollResultActive(result)
+    // A check brought forward by a focus keeps the base interval once
+    // whatever it found, so a Figma save that lands a little after the
+    // focus is seen by one normal tick before the usual backoff.
+    entry.intervalMs = isFigmaPollResultActive(result) || entry.holdBaseOnce
       ? FIGMA_SCHEDULER_BASE_INTERVAL_MS
       : Math.min(FIGMA_SCHEDULER_MAX_INTERVAL_MS, entry.intervalMs * 2);
+    entry.holdBaseOnce = false;
+    const trigger = entry.trigger;
+    entry.trigger = 'timer';
     const at = now();
     let nextDueAt = at + figmaSchedulerJitter(entry.intervalMs, random);
     // A file waiting on pacing or the budget is looked at again when its
@@ -24255,6 +24264,11 @@ function createFigmaRequestScheduler({
     const retryAt = result && Number.isSafeInteger(result.retryAt) ? result.retryAt : 0;
     if (retryAt > nextDueAt) nextDueAt = retryAt + figmaSchedulerJitter(1000, random);
     entry.nextDueAt = nextDueAt;
+    try {
+      onCheckFinished({ projectId, trigger, startedAt: entry.lastStartedAt, finishedAt: at, result, intervalMs: entry.intervalMs });
+    } catch (_) {
+      // The log never changes scheduling.
+    }
     arm();
   };
 
@@ -24310,6 +24324,7 @@ function createFigmaRequestScheduler({
         return;
       }
       entry.running = true;
+      entry.lastStartedAt = at;
       let result = null;
       Promise.resolve()
         .then(() => runPoll(projectId, entry.activationToken))
@@ -24322,15 +24337,58 @@ function createFigmaRequestScheduler({
   return {
     register(projectId, activationToken) {
       if (stopped) return false;
+      const at = now();
       entries.set(projectId, {
         activationToken,
         intervalMs: FIGMA_SCHEDULER_BASE_INTERVAL_MS,
-        nextDueAt: now() + figmaSchedulerJitter(FIGMA_SCHEDULER_BASE_INTERVAL_MS, random),
+        nextDueAt: at + figmaSchedulerJitter(FIGMA_SCHEDULER_BASE_INTERVAL_MS, random),
         running: false,
         reserved: [],
+        // A project registers right after its first poll: that counts as
+        // its last check for the focus spacing floor.
+        lastStartedAt: at,
+        trigger: 'timer',
+        holdBaseOnce: false,
       });
       arm();
       return true;
+    },
+    // A Crate window focus: when the project's last check started at least
+    // `minSpacingMs` ago (stale), its next version check is due now; a
+    // newer check, a running one or a sooner tick leaves it alone.  The
+    // check runs through fire() like any tick (user reads first, a server
+    // cooldown, the request budget and its reserve), so nothing here sends
+    // anything.  Only this project's backoff goes back to the base interval.
+    bringForward(projectId, { minSpacingMs = FIGMA_SCHEDULER_BASE_INTERVAL_MS, trigger = 'focus' } = {}) {
+      const entry = entries.get(projectId);
+      if (stopped || !entry) return 'not-registered';
+      if (entry.running) return 'running';
+      const at = now();
+      const spacing = Number.isSafeInteger(minSpacingMs) && minSpacingMs > 0 ? minSpacingMs : FIGMA_SCHEDULER_BASE_INTERVAL_MS;
+      if (Number.isSafeInteger(entry.lastStartedAt) && at - entry.lastStartedAt < spacing) return 'recent';
+      if (entry.nextDueAt <= at) return 'already-due';
+      entry.nextDueAt = at;
+      entry.intervalMs = FIGMA_SCHEDULER_BASE_INTERVAL_MS;
+      entry.holdBaseOnce = true;
+      entry.trigger = trigger;
+      arm();
+      return 'scheduled';
+    },
+    // The Mac woke: timers may have slept with it.  A check already overdue
+    // is due again after `settleMs` (the network may still be coming back),
+    // through fire() as usual; a check not yet due is left alone.
+    resume({ settleMs = 0 } = {}) {
+      if (stopped) return 0;
+      const at = now();
+      let rearmed = 0;
+      for (const entry of entries.values()) {
+        if (entry.running || entry.nextDueAt > at) continue;
+        entry.nextDueAt = at + Math.max(0, settleMs) + figmaSchedulerJitter(1000, random);
+        entry.trigger = 'resume';
+        rearmed += 1;
+      }
+      arm();
+      return rearmed;
     },
     unregister(projectId) {
       const entry = entries.get(projectId);
@@ -24434,7 +24492,115 @@ const figmaRequestScheduler = createFigmaRequestScheduler({
   },
   getVersionCost: getFigmaPollVersionCost,
   isUserReadPending: () => figmaUserInitiatedReads > 0,
+  onCheckFinished: (check) => recordFigmaBackgroundCheck(check),
 });
+
+// ---------- Background version check on focus and wake ----------
+// A Crate window focus brings the sole watching project's next version
+// check forward (a metadata-only tick, as the timer's), when that check is
+// stale and could show something new.  It never reads a file or its images.
+const FIGMA_FOCUS_CHECK_MIN_SPACING_MS = 30_000;
+const FIGMA_RESUME_CHECK_SETTLE_MS = 5_000;
+
+// A small in-memory log of background checks and focus requests: times,
+// a trigger, an outcome and a fixed reason code.  No link, key, token,
+// file or project name.
+const FIGMA_BACKGROUND_CHECK_LOG_LIMIT = 50;
+const figmaBackgroundCheckLog = [];
+const FIGMA_CHECK_LOG_TRIGGERS = new Set(['timer', 'focus', 'resume']);
+function figmaCheckLogCode(value) {
+  return typeof value === 'string' && /^[a-z0-9-]{1,48}$/.test(value) ? value : null;
+}
+function pushFigmaBackgroundCheckLog(record) {
+  figmaBackgroundCheckLog.push(Object.freeze(record));
+  if (figmaBackgroundCheckLog.length > FIGMA_BACKGROUND_CHECK_LOG_LIMIT) figmaBackgroundCheckLog.shift();
+}
+function recordFigmaBackgroundCheck({ trigger, startedAt, finishedAt, result, intervalMs } = {}) {
+  let outcome = 'idle';
+  if (!result || typeof result !== 'object') outcome = 'none';
+  else if (result.rateLimited === true || Number.isSafeInteger(result.retryAt)) outcome = 'rate-limited';
+  else if (result.error) outcome = 'error';
+  else if (result.skipped === true) outcome = 'skipped';
+  else if (isFigmaPollResultActive(result)) outcome = 'activity';
+  pushFigmaBackgroundCheckLog({
+    kind: 'check',
+    trigger: FIGMA_CHECK_LOG_TRIGGERS.has(trigger) ? trigger : 'timer',
+    at: Number.isSafeInteger(finishedAt) ? finishedAt : Date.now(),
+    durationMs: Number.isSafeInteger(startedAt) && Number.isSafeInteger(finishedAt) ? Math.max(0, finishedAt - startedAt) : null,
+    outcome,
+    reason: result && typeof result === 'object' ? figmaCheckLogCode(result.reason) : null,
+    nextIntervalMs: Number.isSafeInteger(intervalMs) ? intervalMs : null,
+  });
+}
+function recordFigmaCheckRequest(trigger, outcome) {
+  pushFigmaBackgroundCheckLog({ kind: 'request', trigger, at: Date.now(), outcome: figmaCheckLogCode(outcome) });
+  return outcome;
+}
+
+// Whether a version check could show something new: at least one tracked
+// file has a completed read (Ready or Incomplete).  A file already Changed,
+// never read, blocked or scanning is not checked early.
+function figmaProjectHasCheckableRead(project) {
+  const sessionFiles = Array.isArray(project?.figmaSession?.trackedFiles) ? project.figmaSession.trackedFiles : [];
+  return normalizeTrackedFigmaFiles(project?.figmaTrackedFiles || []).some(trackedFile => {
+    let sessionEntry = null;
+    try {
+      sessionEntry = sessionFiles.find(entry => entry && figmaLocatorMatches(trackedFile, entry)) || null;
+    } catch (_) {
+      sessionEntry = null;
+    }
+    const status = sessionEntry ? getFigmaTrackedFileScanStatus(sessionEntry, false) : null;
+    return status === 'ready' || status === 'incomplete';
+  });
+}
+
+function getFigmaFocusCheckBlocker(project) {
+  const projectId = project && project.id;
+  if (!projectId || project.status !== 'watching' || !projectHasFigmaTrackedFiles(project)) return 'not-watching';
+  const entry = figmaRequestScheduler.entry(projectId);
+  if (!entry || entry.activationToken !== getActiveWatchingActivationToken(projectId) ||
+      figmaPollerStarting.has(projectId)) return 'not-polling';
+  if (figmaInProgress.has(projectId) || figmaManualScanInFlight.has(projectId)) return 'in-progress';
+  if (figmaUserInitiatedReads > 0 || getFigmaConnectPreflightsPending() > 0) return 'user-read';
+  const coordinator = watcherCoordinators.get(projectId);
+  const snapshot = coordinator ? coordinator.snapshot(projectId) : null;
+  if (snapshot && (snapshot.cancelled || snapshot.packageScanActive)) return 'package-active';
+  if (getFigmaRateLimitRetryAt(projectId, project) > Date.now()) return 'cooldown';
+  if (getFigmaRequestState().noMetaAt !== null) return 'no-version-check';
+  if (!figmaProjectHasCheckableRead(project)) return 'nothing-to-check';
+  return null;
+}
+
+function requestFigmaFocusCheck() {
+  try {
+    const watching = getProjects().filter(project => project && project.status === 'watching');
+    const project = watching.length === 1 ? watching[0] : null;
+    const projectId = project ? project.id : null;
+    if (!projectId || getActiveWatchingActivationToken(projectId) === null) {
+      return recordFigmaCheckRequest('focus', 'no-watching-project');
+    }
+    const blocker = getFigmaFocusCheckBlocker(project);
+    if (blocker) return recordFigmaCheckRequest('focus', blocker);
+    return recordFigmaCheckRequest('focus', figmaRequestScheduler.bringForward(projectId, {
+      minSpacingMs: FIGMA_FOCUS_CHECK_MIN_SPACING_MS,
+      trigger: 'focus',
+    }));
+  } catch (error) {
+    console.warn('[crate][figma] focus check skipped:', sanitizeFigmaRendererIssue(error));
+    return 'failed';
+  }
+}
+
+function rearmFigmaChecksAfterResume() {
+  try {
+    const rearmed = figmaRequestScheduler.resume({ settleMs: FIGMA_RESUME_CHECK_SETTLE_MS });
+    recordFigmaCheckRequest('resume', rearmed > 0 ? 'rearmed' : 'none-overdue');
+    return rearmed;
+  } catch (error) {
+    console.warn('[crate][figma] resume re-arm skipped:', sanitizeFigmaRendererIssue(error));
+    return 0;
+  }
+}
 
 try {
   const { FigmaParser } = require('./parsers/figma');
@@ -30832,6 +30998,8 @@ function createMainWindow() {
     });
     nextWindow.on('focus', () => {
       markFirstOccurrenceStartupPhase('main-window-focus-event');
+      // Bring the watching project's stale Figma version check forward.
+      requestFigmaFocusCheck();
     });
   }
 
@@ -40268,6 +40436,14 @@ app.whenReady().then(async () => {
     Menu.setApplicationMenu(Menu.buildFromTemplate(buildStandardApplicationMenuTemplate()));
   } catch (e) {
     console.error('[app-menu] failed to install application menu:', redactFigmaLogText(e && e.message));
+  }
+
+  // A Mac wake: Figma checks that came due while it slept are re-armed
+  // through the shared scheduler; checks not yet due keep their time.
+  try {
+    if (powerMonitor && typeof powerMonitor.on === 'function') powerMonitor.on('resume', rearmFigmaChecksAfterResume);
+  } catch (e) {
+    console.warn('[crate][figma] resume listener unavailable:', redactFigmaLogText(e && e.message));
   }
 
   try {

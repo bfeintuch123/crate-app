@@ -69,6 +69,9 @@ replaceExactlyOnce('  captureProjectOperation,\n  runScanOnOpen',
   // #384 fix c3 (Neon/Fable T-LS): a Figma read in progress for a project,
   // set directly (the flag a running poll holds, main.js figmaInProgress).
   '  setFigmaInProgressForTest(projectId, active) { if (active) figmaInProgress.add(projectId); else figmaInProgress.delete(projectId); },\n' +
+  // Focus and wake: the focus request, the wake re-arm and the check log.
+  '  requestFigmaFocusCheck, rearmFigmaChecksAfterResume, FIGMA_FOCUS_CHECK_MIN_SPACING_MS,\n' +
+  '  figmaBackgroundCheckLogForTest() { return figmaBackgroundCheckLog.map(record => ({ ...record })); },\n' +
   '  captureProjectOperation,\n  runScanOnOpen');
 const compiled = new Module(harnessPath, module);
 compiled.filename = harnessPath;
@@ -200,6 +203,128 @@ function schedulerCases() {
     const due = h.scheduler.entry('p1').nextDueAt - h.now;
     assert.ok(due >= 20_000 && due <= 21_100, `next look in ${due} ms, at the end of the 20 s wait`);
     assert.equal(h.scheduler.entry('p1').intervalMs, 60_000, 'a waiting file is not idle');
+  });
+
+  // ---------- Focus and wake (Neon, background-first) ----------
+  // A Crate window focus brings a stale check forward through the same
+  // fire() path; a Mac wake re-arms only checks that are already overdue.
+
+  schedulerTest('Focus: a stale check runs once now, a quick refocus adds none, then one base tick before the usual backoff', async () => {
+    const h = createHarness();
+    h.scheduler.register('p1', 1);
+    // A project registers right after its first poll: a focus soon after
+    // is not stale.
+    await h.advance(10_000);
+    assert.equal(h.scheduler.bringForward('p1', { minSpacingMs: 30_000 }), 'recent');
+    // Idle until the interval is 300 s.
+    for (let round = 0; round < 3; round++) await h.advance(h.scheduler.entry('p1').nextDueAt - h.now);
+    assert.equal(h.polls.length, 3);
+    assert.equal(h.scheduler.entry('p1').intervalMs, 300_000);
+    await h.advance(40_000);
+    assert.equal(h.scheduler.bringForward('p1', { minSpacingMs: 30_000 }), 'scheduled');
+    assert.equal(h.scheduler.entry('p1').nextDueAt, h.now, 'due now');
+    assert.equal(h.scheduler.entry('p1').intervalMs, 60_000, 'this project\'s backoff is back at the base');
+    await h.advance(1);
+    assert.equal(h.polls.length, 4, 'one check');
+    // Quick refocus: nothing more.
+    for (let index = 0; index < 5; index++) {
+      assert.equal(h.scheduler.bringForward('p1', { minSpacingMs: 30_000 }), 'recent');
+      await h.advance(1_000);
+    }
+    assert.equal(h.polls.length, 4, 'no duplicate on a quick refocus');
+    // The focus check was idle: the next tick comes at the base interval
+    // once, then the usual backoff.
+    const due = h.scheduler.entry('p1').nextDueAt - h.polls[3].at;
+    assert.ok(due >= 54_000 && due <= 66_000, `next tick in ${due} ms`);
+    assert.equal(h.scheduler.entry('p1').intervalMs, 60_000);
+    await h.advance(h.scheduler.entry('p1').nextDueAt - h.now);
+    assert.equal(h.polls.length, 5);
+    assert.equal(h.scheduler.entry('p1').intervalMs, 120_000, 'the usual backoff resumes');
+  });
+
+  schedulerTest('Focus: a running check, a sooner tick or an unknown project is left alone', async () => {
+    const held = [];
+    const h = createHarness({ poll: () => new Promise(resolve => held.push(resolve)) });
+    assert.equal(h.scheduler.bringForward('nope', { minSpacingMs: 30_000 }), 'not-registered');
+    h.scheduler.register('p1', 1);
+    await h.advance(h.scheduler.entry('p1').nextDueAt - h.now);
+    assert.equal(h.polls.length, 1);
+    assert.equal(h.scheduler.bringForward('p1', { minSpacingMs: 30_000 }), 'running', 'single flight');
+    held.shift()({ addedCount: 1 });
+    await h.settle();
+    // An active result is due at the base interval; 40 s later a focus is
+    // stale and brings it forward; with the tick already due it is not.
+    await h.advance(40_000);
+    assert.equal(h.scheduler.bringForward('p1', { minSpacingMs: 30_000 }), 'scheduled');
+    assert.equal(h.scheduler.bringForward('p1', { minSpacingMs: 30_000 }), 'already-due');
+    await h.advance(1);
+    assert.equal(h.polls.length, 2, 'still one check for two focus requests');
+  });
+
+  schedulerTest('Focus: a brought-forward check still yields to a user read, a server cooldown and the request budget', async () => {
+    // A user read (Scan Now, Connect, Package) goes first.
+    let userRead = true;
+    const user = createHarness({ userReadPending: () => userRead });
+    user.scheduler.register('p1', 1);
+    await user.advance(40_000);
+    assert.equal(user.scheduler.bringForward('p1', { minSpacingMs: 30_000 }), 'scheduled');
+    await user.advance(1);
+    assert.equal(user.polls.length, 0, 'no check while a user read is pending');
+    userRead = false;
+    await user.advance(3_000);
+    assert.equal(user.polls.length, 1, 'it runs once the user read is done');
+    // A 429 cooldown holds.
+    let cooldownUntil = 0;
+    const cool = createHarness({ retryAt: () => cooldownUntil });
+    cool.scheduler.register('p1', 1);
+    await cool.advance(40_000);
+    cooldownUntil = cool.now + 120_000;
+    assert.equal(cool.scheduler.bringForward('p1', { minSpacingMs: 30_000 }), 'scheduled');
+    await cool.advance(1);
+    assert.equal(cool.polls.length, 0, 'no check during the cooldown');
+    assert.ok(cool.scheduler.entry('p1').nextDueAt >= cooldownUntil, 'due after the cooldown');
+    // The request budget and its reserve hold: no token, no check.
+    const budget = createHarness({ seat: 'low' });
+    budget.scheduler.register('p1', 1);
+    await budget.advance(40_000);
+    budget.scheduler.charge(3, budget.scheduler.capacity(3) + 5);
+    assert.equal(budget.scheduler.bringForward('p1', { minSpacingMs: 30_000 }), 'scheduled');
+    await budget.advance(1);
+    assert.equal(budget.polls.length, 0, 'no token: the check waits for the refill');
+    assert.ok(budget.scheduler.entry('p1').nextDueAt > budget.now, 'due when the bucket refills');
+    assert.deepEqual(budget.scheduler.entry('p1').reserved, []);
+  });
+
+  schedulerTest('Wake: only checks already overdue are re-armed, after the settle time; others keep their time', async () => {
+    let clock = 1_000_000;
+    const polls = [];
+    const finished = [];
+    const scheduler = createFigmaRequestScheduler({
+      now: () => clock,
+      setTimer: () => 1,
+      clearTimer: () => {},
+      random: () => 0.5,
+      runPoll: async (projectId) => { polls.push(projectId); return { addedCount: 0 }; },
+      onCheckFinished: (check) => finished.push(check),
+    });
+    const start = clock;
+    scheduler.register('p1', 1); // due at start + 60 s
+    clock = start + 50_000;
+    scheduler.register('p2', 2); // due at start + 110 s
+    // The Mac slept: the clock moved, no timer fired.
+    clock = start + 80_000;
+    const p2Due = scheduler.entry('p2').nextDueAt;
+    assert.equal(scheduler.resume({ settleMs: 5_000 }), 1, 'one overdue check');
+    assert.equal(scheduler.entry('p1').nextDueAt, clock + 5_000 + 1_000, 'p1: after the settle time (jitter at the middle draw)');
+    assert.equal(scheduler.entry('p2').nextDueAt, p2Due, 'p2 is not yet due and keeps its time');
+    assert.deepEqual(polls, [], 'nothing is sent at once');
+    clock = scheduler.entry('p1').nextDueAt;
+    scheduler.fire();
+    for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(polls, ['p1'], 'through the normal fire path');
+    assert.equal(finished.length, 1);
+    assert.equal(finished[0].trigger, 'resume');
+    assert.equal(scheduler.resume({ settleMs: 5_000 }), 0, 'nothing overdue: nothing re-armed');
   });
 
   schedulerTest('PR-7: buckets hold across 7 projects when they want more reads than the seat and plan allow', async () => {
@@ -695,6 +820,61 @@ function schedulerCases() {
       assert.equal(policy.record.monthly.files[fileHash(key)], 1, 'one tier 1 request this month, for this file');
       assert.deepEqual(metadataTestHooks.getFigmaPollVersionCost(projectId),
         { costs: [{ tier: 3, count: 1 }, { tier: 2, count: 1 }], plan: null }, 'version cost (Fable R7)');
+    });
+  });
+
+  schedulerTest('Focus (wiring): one metadata-only check when stale, none on refocus, none when Changed, paused, in a cooldown or behind a user read', { timeout: 30000 }, async () => {
+    await withRealParserProject('Focus check wiring', {}, async ({ projectId, activationToken, key, requests, scheduler, api }) => {
+      await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
+      assert.ok(tier1For(requests, key).length >= 1, 'setup: Scan Now read the file');
+      if (!scheduler.has(projectId)) scheduler.register(projectId, activationToken);
+      try {
+        const focus = () => metadataTestHooks.requestFigmaFocusCheck();
+        assert.equal(focus(), 'recent', 'a focus right after a check does nothing');
+        // A user read and a server cooldown come first.
+        const endUserRead = metadataTestHooks.beginFigmaUserInitiatedRead();
+        assert.equal(await atLaterTime(10 * MINUTE, focus), 'user-read');
+        endUserRead();
+        api.version = String(Number(api.version) + 1);
+        requests.length = 0;
+        await atLaterTime(10 * MINUTE, async () => {
+          assert.equal(focus(), 'scheduled');
+          assert.equal(focus(), 'already-due', 'a quick refocus adds nothing');
+          assert.equal(await waitFor(() => metadataTestHooks.figmaBackgroundCheckLogForTest()
+            .some(record => record.kind === 'check' && record.trigger === 'focus')), true, 'the focus check ran');
+          assert.notEqual(focus(), 'scheduled', 'no duplicate after it ran');
+        });
+        assertInvariantV(requests, [key], 'focus check');
+        assert.deepEqual(apiOnly(requests), [r2Meta(key)], 'exactly one /meta: no tier 1, no images');
+        assert.equal(trackedRow(projectId).readDeferredReason, 'low-seat', 'the change is noted (Changed), not read');
+        // Already Changed: nothing to check early.
+        requests.length = 0;
+        assert.equal(await atLaterTime(30 * MINUTE, focus), 'nothing-to-check');
+        assert.deepEqual(apiOnly(requests), []);
+        // The log holds times, triggers and codes only.
+        const log = metadataTestHooks.figmaBackgroundCheckLogForTest();
+        assert.ok(log.length > 0 && log.length <= 50);
+        const text = JSON.stringify(log);
+        for (const secret of [key, projectId, 'synthetic', 'figma.com', 'http', 'token']) {
+          assert.equal(text.includes(secret), false, `the log holds no ${secret}`);
+        }
+        // A cooldown and a paused project block a stale focus too.
+        metadataTestHooks.setFigmaRateLimitBackoff(projectId, 60_000);
+        assert.equal(focus(), 'cooldown');
+        metadataTestHooks.simulateFigmaRestartForTest();
+        const project = storeInstance.data.projects.find(item => item.id === projectId);
+        project.status = 'paused';
+        roundTripFakeStore();
+        try {
+          assert.notEqual(await atLaterTime(40 * MINUTE, focus), 'scheduled', 'a paused project is not checked');
+        } finally {
+          storeInstance.data.projects.find(item => item.id === projectId).status = 'watching';
+          roundTripFakeStore();
+        }
+        assert.deepEqual(apiOnly(requests), [], 'nothing was sent for the blocked focus requests');
+      } finally {
+        scheduler.unregister(projectId);
+      }
     });
   });
 

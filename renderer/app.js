@@ -97,6 +97,7 @@ let tabNavigationEpoch = 0;
 let projectRefreshInFlight = null;
 let projectRefreshGeneration = 0;
 let pendingProjectRefreshIds = new Set();
+let projectRefreshFollowUp = null;
 const rendererActionsInFlight = new Set();
 // A1 selection contract: frozen 444e v1. Intent is not package readiness.
 const workingSourceActions = new Map();
@@ -245,6 +246,15 @@ function getFigmaSourceStatusBadge(file, project = null) {
   }
   return FIGMA_SCAN_STATUS_BADGES[file.figmaScanStatus];
 }
+// A clickable "Changed" or "Not scanned" badge reads the file itself, so its
+// tooltip names that label rather than Scan Now in Settings.
+const FIGMA_CHANGED_ACTIONABLE_TITLE = 'This Figma file changed. Click Changed to read it.';
+const FIGMA_NOT_SCANNED_ACTIONABLE_TITLE = 'Crate has no verified scan of this Figma file. Click Not scanned to read it.';
+function getFigmaActionableBadgeTitle(file, badge) {
+  if (file && file.figmaScanStatus === 'waiting') return FIGMA_CHANGED_ACTIONABLE_TITLE;
+  if (file && file.figmaScanStatus === 'pending') return FIGMA_NOT_SCANNED_ACTIONABLE_TITLE;
+  return badge && badge.title ? badge.title : '';
+}
 function isFigmaSourceBadgeActionable(file, project) {
   return !!file &&
     file.virtualFigmaSource === true &&
@@ -280,10 +290,31 @@ const FIGMA_RETRY_LEGACY_SENTENCE = 'Crate will try again on the next scan.';
 const FIGMA_RETRY_WATCHING_SENTENCE = 'Use Scan Now in Settings to try again.';
 const FIGMA_RETRY_PAUSED_SENTENCE = 'To try again, package the project, or click Start Watching and use Scan Now in Settings.';
 const FIGMA_RETRY_CARD_LINE = 'If it keeps failing, check the Figma link.';
+// The stored note of a file Crate saw change and did not read.  Where that
+// file's "Changed" label is in view and can be clicked (a watching project's
+// Current Project card, the file shown as Changed), the note names the label
+// instead of Scan Now in Settings; the stored text is not changed.
+const FIGMA_UPDATED_NOTE_PREFIX = 'Figma file updated. Use Scan Now in Settings to read it';
+const FIGMA_UPDATED_ACTIONABLE_PREFIX = 'Figma file updated. Click Changed to read it';
+function isFigmaUpdatedNoteOnActionableChanged(message, project) {
+  if (!message.startsWith(FIGMA_UPDATED_NOTE_PREFIX)) return false;
+  if (!project || typeof project.id !== 'string' || !project.id || project.status !== 'watching') return false;
+  if (typeof window === 'undefined' || typeof window.crate?.scanFigmaProject !== 'function') return false;
+  const rows = Array.isArray(project.figmaSession?.trackedFiles) ? project.figmaSession.trackedFiles : [];
+  // As main's "Changed" (waiting) status: a deferred read of a file read
+  // before, with no failed read, lost connection or rate limit.
+  return rows.some(row => !!row && typeof row.warning === 'string' && row.warning.trim() === message &&
+    (row.readDeferredReason === 'low-seat' || row.readDeferredReason === 'paced') &&
+    row.fileFetchStatus === 'success' &&
+    row.failureCategory !== 'connection' && row.failureCategory !== 'rate-limited');
+}
 // A project's stored Figma note as it is shown for that project.
-function getFigmaProjectWarningText(warning, project = null) {
+function getFigmaProjectWarningText(warning, project = null, { changedLabelInView = false } = {}) {
   const message = typeof warning === 'string' ? warning.trim() : '';
   if (!message) return '';
+  if (changedLabelInView && isFigmaUpdatedNoteOnActionableChanged(message, project)) {
+    return `${FIGMA_UPDATED_ACTIONABLE_PREFIX}${message.slice(FIGMA_UPDATED_NOTE_PREFIX.length)}`;
+  }
   const paused = isFigmaProjectNotWatching(project);
   if (isFigmaVersionNotCheckedNote(message)) {
     return paused ? FIGMA_VERSION_CHECK_REFUSED_PAUSED_NOTE : FIGMA_VERSION_CHECK_REFUSED_NOTE;
@@ -1876,7 +1907,8 @@ function getFigmaFailureTitle(category) {
 
 function renderFigmaWarningCard(container, warning, retryAt = null, failureCategory = null, project = null) {
   if (!container) return;
-  const message = getFigmaProjectWarningText(warning, project);
+  // The card sits on the Current Project view, beside the file's label.
+  const message = getFigmaProjectWarningText(warning, project, { changedLabelInView: true });
   container.innerHTML = '';
   container.className = 'figma-warning-card hidden';
 
@@ -3207,7 +3239,8 @@ function appendFigmaSourceStatusTrigger(row, project, file, badge) {
   button.textContent = busy ? 'Checking…' : badge.label;
   button.disabled = busy;
   button.setAttribute('aria-busy', busy ? 'true' : 'false');
-  if (badge.title) button.title = badge.title;
+  const actionTitle = getFigmaActionableBadgeTitle(file, badge);
+  if (actionTitle) button.title = actionTitle;
   const fileName = file && file.name ? file.name : 'Figma file';
   button.setAttribute('aria-label', `${badge.label} — check ${fileName} now`);
   button.addEventListener('click', (event) => {
@@ -7782,7 +7815,20 @@ function applyProjectRefresh(projects, refreshGeneration, projectIds, projectLis
 function refreshProjectState(projectId) {
   if (projectRefreshInFlight) {
     if (projectId) projectRefreshInFlight.projectIds.add(projectId);
-    return projectRefreshInFlight;
+    // An update delivered in the same turn as the read started was sent
+    // before that read was asked for, so the read includes it.
+    if (projectRefreshInFlight.sameTurn) return projectRefreshInFlight;
+    // A later update may postdate the read in flight: one more read follows
+    // it, and every caller that joins meanwhile gets that read's result, so
+    // a newer state (a Figma "Changed") is never left behind.
+    if (projectId) pendingProjectRefreshIds.add(projectId);
+    if (!projectRefreshFollowUp) {
+      projectRefreshFollowUp = projectRefreshInFlight.then(() => {
+        projectRefreshFollowUp = null;
+        return refreshProjectState();
+      });
+    }
+    return projectRefreshFollowUp;
   }
 
   const refreshGeneration = ++projectRefreshGeneration;
@@ -7801,9 +7847,11 @@ function refreshProjectState(projectId) {
     .catch(error => logRendererError('project state refresh failed', error))
     .finally(() => {
       projectRefreshInFlight = null;
-      if (pendingProjectRefreshIds.size > 0) refreshProjectState();
     });
   projectRefreshInFlight.projectIds = projectIds;
+  const inFlight = projectRefreshInFlight;
+  inFlight.sameTurn = true;
+  Promise.resolve().then(() => { inFlight.sameTurn = false; });
   return projectRefreshInFlight;
 }
 
