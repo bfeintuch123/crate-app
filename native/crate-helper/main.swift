@@ -3,9 +3,43 @@ import Foundation
 
 // Persistent NDJSON-over-stdio native macOS helper for Crate.
 // Zero third-party dependencies — built solely on Apple system frameworks.
+//
+// Concurrency model:
+//   - The main thread only reads stdin and routes requests.
+//   - Light read-only ops run on a bounded concurrent queue (at most
+//     `maxConcurrentReadOnlyOps` in flight) so a slow parse or a large open-file
+//     inventory never delays a process check.
+//   - Heavy parse ops (whole-document PSD / PDF / AI reads) run one at a time on
+//     a serial queue, preserving the helper's previous peak memory.
+//   - Mutating ops (clone_verified_file) and shutdown wait for every in-flight
+//     op to finish first.
+//   - Every response line is written under one lock, so concurrent responses
+//     never interleave on stdout.
+//   - On stdin EOF the helper drains in-flight work and exits 0, so the parent
+//     never leaves a helper process behind.
 
 @main
 struct CrateHelperMain {
+    static let maxConcurrentReadOnlyOps = 4
+    static let readOnlySlots = DispatchSemaphore(value: maxConcurrentReadOnlyOps)
+    static let inFlight = DispatchGroup()
+    static let readOnlyQueue = DispatchQueue(label: "crate-helper.read-only", attributes: .concurrent)
+    static let heavyParseQueue = DispatchQueue(label: "crate-helper.heavy-parse")
+    static let stdoutLock = NSLock()
+
+    static let concurrentReadOnlyOps: Set<String> = [
+        "ping",
+        "running_apps",
+        "open_files",
+        "read_last_used_xattr",
+        "md_item_attrs",
+        "sha256_file",
+    ]
+    static let heavyParseOps: Set<String> = [
+        "parse_psd",
+        "parse_pdf_ai",
+    ]
+
     static func main() {
         // Ensure unbuffered line-by-line JSON responses on stdout.
         setvbuf(stdout, nil, _IOLBF, 0)
@@ -20,13 +54,42 @@ struct CrateHelperMain {
             }
             let reqId: Any = req["id"] ?? NSNull()
             if op == "shutdown" {
+                inFlight.wait()
                 writeResponse(["id": reqId, "ok": true])
                 exit(0)
             }
 
+            if concurrentReadOnlyOps.contains(op) {
+                readOnlySlots.wait()
+                inFlight.enter()
+                readOnlyQueue.async {
+                    let response = CrateHelperMain.dispatch(op: op, req: req, reqId: reqId)
+                    CrateHelperMain.writeResponse(response)
+                    CrateHelperMain.readOnlySlots.signal()
+                    CrateHelperMain.inFlight.leave()
+                }
+                continue
+            }
+
+            if heavyParseOps.contains(op) {
+                inFlight.enter()
+                heavyParseQueue.async {
+                    let response = CrateHelperMain.dispatch(op: op, req: req, reqId: reqId)
+                    CrateHelperMain.writeResponse(response)
+                    CrateHelperMain.inFlight.leave()
+                }
+                continue
+            }
+
+            // Mutating or unknown ops run alone, after every in-flight op.
+            inFlight.wait()
             let response = dispatch(op: op, req: req, reqId: reqId)
             writeResponse(response)
         }
+
+        // stdin EOF: the parent closed the pipe. Drain, then exit cleanly.
+        inFlight.wait()
+        exit(0)
     }
 
     static func parsePositiveInt64(_ raw: Any) -> Int64? {
@@ -144,13 +207,34 @@ struct CrateHelperMain {
             let rawPids = (req["pids"] as? [NSNumber]) ?? []
             let pids = rawPids.map { Int32($0.int32Value) }.filter { $0 > 0 }
             let extensions = Set(((req["extensions"] as? [String]) ?? []).map { $0.lowercased() })
-            let openResult = WatchOps.openFiles(pids: pids, extensions: extensions)
+            let allowedPrefixes = ((req["allowedPrefixes"] as? [String]) ?? []).filter { $0.hasPrefix("/") }
+            let excludedSubstrings = ((req["excludedSubstrings"] as? [String]) ?? []).filter { !$0.isEmpty }
+            let openResult = WatchOps.openFiles(
+                pids: pids,
+                extensions: extensions,
+                allowedPrefixes: allowedPrefixes,
+                excludedSubstrings: excludedSubstrings
+            )
             return ["id": reqId, "ok": true, "result": openResult]
 
         case "read_last_used_xattr":
             let paths = (req["paths"] as? [String]) ?? []
             let xattrResult = WatchOps.readLastUsedXattrs(paths: paths)
             return ["id": reqId, "ok": true, "result": xattrResult]
+
+        case "md_item_attrs":
+            guard let paths = req["paths"] as? [String],
+                  let attributes = req["attributes"] as? [String] else {
+                return ["id": reqId, "ok": false, "error": "invalid_md_item_request"]
+            }
+            do {
+                let mdResult = try WatchOps.mdItemAttributes(paths: paths, attributes: attributes)
+                return ["id": reqId, "ok": true, "result": mdResult]
+            } catch let err as HelperError {
+                return ["id": reqId, "ok": false, "error": err.code]
+            } catch {
+                return ["id": reqId, "ok": false, "error": "md_item_attrs_failed"]
+            }
 
         default:
             return ["id": reqId, "ok": false, "error": "unknown_op"]
@@ -160,13 +244,19 @@ struct CrateHelperMain {
     static func writeResponse(_ obj: [String: Any]) {
         guard let data = try? JSONSerialization.data(withJSONObject: obj),
               var str = String(data: data, encoding: .utf8) else {
-            fputs("{\"id\":null,\"ok\":false,\"error\":\"encode_failed\"}\n", stdout)
-            fflush(stdout)
+            writeLine("{\"id\":null,\"ok\":false,\"error\":\"encode_failed\"}\n")
             return
         }
         str.append("\n")
-        fputs(str, stdout)
+        writeLine(str)
+    }
+
+    // One lock for every response line: concurrent workers never interleave bytes.
+    static func writeLine(_ line: String) {
+        stdoutLock.lock()
+        fputs(line, stdout)
         fflush(stdout)
+        stdoutLock.unlock()
     }
 }
 

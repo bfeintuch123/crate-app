@@ -12,6 +12,31 @@ const DEV_BINARY_PATH = path.resolve(__dirname, '..', 'native', 'bin', 'crate-he
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 const MAX_STDOUT_LINE_BYTES = 64 * 1024 * 1024;
 const MAX_STDOUT_LINE_CHARS = MAX_STDOUT_LINE_BYTES;
+// SIGTERM first so the helper can drain; SIGKILL only if it is still alive.
+const TERMINATE_GRACE_MS = 500;
+// isAvailable() runs before every watcher tick; one lstat per window is enough.
+const AVAILABILITY_CACHE_MS = 2000;
+// Crash-loop backoff: this many unexpected exits inside the window pauses the
+// helper (callers use their shell fallbacks) for an exponentially growing time.
+const CRASH_LOOP_EXIT_LIMIT = 3;
+const CRASH_LOOP_WINDOW_MS = 30_000;
+const CRASH_LOOP_BASE_BACKOFF_MS = 1000;
+const CRASH_LOOP_MAX_BACKOFF_MS = 60_000;
+
+// Sends SIGTERM, then SIGKILL after the grace period if the child has neither
+// exited nor been reaped. The escalation timer never keeps Node alive.
+function terminateChild(child, graceMs = TERMINATE_GRACE_MS) {
+  if (!child) return;
+  const alive = () => child.exitCode === null && child.signalCode === null;
+  if (!alive()) return;
+  try { child.kill('SIGTERM'); } catch (_) {}
+  const timer = setTimeout(() => {
+    if (!alive()) return;
+    try { child.kill('SIGKILL'); } catch (_) {}
+  }, graceMs);
+  if (typeof timer.unref === 'function') timer.unref();
+  if (typeof child.once === 'function') child.once('exit', () => clearTimeout(timer));
+}
 
 function isExecutableRegularFile(candidatePath) {
   if (typeof candidatePath !== 'string' || !path.isAbsolute(candidatePath)) return false;
@@ -65,6 +90,41 @@ class NativeHelperClient {
     this.maxStdoutLineChars = this.maxStdoutLineBytes;
     this.session = null;
     this.nextId = 1;
+    this.availabilityCache = null;
+    this.unexpectedExitTimes = [];
+    this.backoffUntil = 0;
+    this.backoffLevel = 0;
+  }
+
+  // Cached executable check: re-stat at most once per AVAILABILITY_CACHE_MS for
+  // the same path. The platform and CRATE_DISABLE_NATIVE_HELPER checks are never
+  // cached, so tests and users can switch the helper off at any time.
+  _isBinaryExecutable(binaryPath) {
+    const now = Date.now();
+    const cached = this.availabilityCache;
+    if (cached && cached.binaryPath === binaryPath && now - cached.checkedAt < AVAILABILITY_CACHE_MS) {
+      return cached.available;
+    }
+    const available = isExecutableRegularFile(binaryPath);
+    this.availabilityCache = { binaryPath, available, checkedAt: now };
+    return available;
+  }
+
+  isInCrashBackoff(now = Date.now()) {
+    return this.backoffUntil > now;
+  }
+
+  _recordUnexpectedExit(now = Date.now()) {
+    this.unexpectedExitTimes = this.unexpectedExitTimes.filter(at => now - at < CRASH_LOOP_WINDOW_MS);
+    this.unexpectedExitTimes.push(now);
+    if (this.unexpectedExitTimes.length < CRASH_LOOP_EXIT_LIMIT) return;
+    const backoffMs = Math.min(
+      CRASH_LOOP_MAX_BACKOFF_MS,
+      CRASH_LOOP_BASE_BACKOFF_MS * (2 ** Math.min(this.backoffLevel, 16))
+    );
+    this.backoffLevel += 1;
+    this.backoffUntil = now + backoffMs;
+    this.unexpectedExitTimes = [];
   }
 
   get child() {
@@ -74,10 +134,11 @@ class NativeHelperClient {
   isAvailable() {
     if (process.platform !== 'darwin') return false;
     if (process.env.CRATE_DISABLE_NATIVE_HELPER === '1') return false;
+    if (this.isInCrashBackoff()) return false;
     if (!this.explicitBinaryPath) {
       this.binaryPath = resolveNativeHelperBinaryPath(null);
     }
-    return isExecutableRegularFile(this.binaryPath);
+    return this._isBinaryExecutable(this.binaryPath);
   }
 
   _ensureSession() {
@@ -108,6 +169,7 @@ class NativeHelperClient {
       pending: new Map(),
       disposing: false,
       terminated: false,
+      crashCounted: false,
     };
 
     const maxLineBytes = this.maxStdoutLineBytes;
@@ -122,7 +184,7 @@ class NativeHelperClient {
           session.chunks = [];
           session.bufferBytes = 0;
           session.disposing = true;
-          try { child.kill(); } catch (_) {}
+          terminateChild(child);
           onTerminate('native_helper_response_too_large');
           return;
         }
@@ -144,7 +206,7 @@ class NativeHelperClient {
           session.chunks = [];
           session.bufferBytes = 0;
           session.disposing = true;
-          try { child.kill(); } catch (_) {}
+          terminateChild(child);
           onTerminate('native_helper_response_too_large');
           return;
         }
@@ -166,9 +228,17 @@ class NativeHelperClient {
       }
     };
     session.onTerminate = onTerminate;
+    // A helper that dies or fails to start while nobody asked it to stop counts
+    // once toward the crash-loop backoff. Timeouts, oversized responses and
+    // shutdown set `disposing` before killing it, so they never count.
+    const noteUnexpectedEnd = () => {
+      if (session.disposing || session.crashCounted) return;
+      session.crashCounted = true;
+      this._recordUnexpectedExit();
+    };
     child.stdin.on('error', () => onTerminate('native_helper_stdin_error'));
-    child.once('error', () => onTerminate('native_helper_error'));
-    child.once('exit', () => onTerminate('native_helper_exited'));
+    child.once('error', () => { noteUnexpectedEnd(); onTerminate('native_helper_error'); });
+    child.once('exit', () => { noteUnexpectedEnd(); onTerminate('native_helper_exited'); });
 
     this.session = session;
     return session;
@@ -220,7 +290,7 @@ class NativeHelperClient {
         session.disposing = true;
         if (this.session === session) this.session = null;
         this._syncRef(session);
-        try { child.kill(); } catch (_) {}
+        terminateChild(child);
         reject(new Error('native_helper_timeout'));
       }, timeoutMs);
       if (typeof timer.unref === 'function') timer.unref();
@@ -277,12 +347,22 @@ class NativeHelperClient {
     return this.call('running_apps', { keywords, caseSensitive: Boolean(caseSensitive) }, timeoutMs);
   }
 
-  openFiles(pids = [], extensions = [], timeoutMs = 5000) {
-    return this.call('open_files', { pids, extensions }, timeoutMs);
+  // `allowedPrefixes` and `excludedSubstrings` are optional Swift-side filters.
+  // Only pass a non-empty `allowedPrefixes` when the caller has no consumer that
+  // needs paths outside those prefixes (see main.js pollLsofForProjectCore).
+  openFiles(pids = [], extensions = [], timeoutMs = 5000, { allowedPrefixes = [], excludedSubstrings = [] } = {}) {
+    const payload = { pids, extensions };
+    if (Array.isArray(allowedPrefixes) && allowedPrefixes.length > 0) payload.allowedPrefixes = allowedPrefixes;
+    if (Array.isArray(excludedSubstrings) && excludedSubstrings.length > 0) payload.excludedSubstrings = excludedSubstrings;
+    return this.call('open_files', payload, timeoutMs);
   }
 
   readLastUsedXattrs(paths = [], timeoutMs = 2000) {
     return this.call('read_last_used_xattr', { paths }, timeoutMs);
+  }
+
+  mdItemAttrs(paths = [], attributes = [], timeoutMs = 2000) {
+    return this.call('md_item_attrs', { paths, attributes }, timeoutMs);
   }
 
   async shutdown() {
@@ -301,7 +381,7 @@ class NativeHelperClient {
       };
       child.once('exit', finish);
       const timer = setTimeout(() => {
-        try { child.kill(); } catch (_) {}
+        terminateChild(child);
         finish();
       }, 250);
       if (typeof timer.unref === 'function') timer.unref();
@@ -309,7 +389,7 @@ class NativeHelperClient {
         child.stdin.write(`${JSON.stringify({ id: this.nextId++, op: 'shutdown' })}\n`);
         child.stdin.end();
       } catch (_) {
-        try { child.kill(); } catch (_) {}
+        terminateChild(child);
         finish();
       }
     });
@@ -321,6 +401,8 @@ const watcherClient = new NativeHelperClient();
 const packageClient = new NativeHelperClient();
 
 module.exports = {
+  AVAILABILITY_CACHE_MS,
+  CRASH_LOOP_EXIT_LIMIT,
   DEFAULT_BINARY_PATH,
   DEV_BINARY_PATH,
   MAX_STDOUT_LINE_BYTES,
@@ -330,5 +412,7 @@ module.exports = {
   nativeHelper: defaultClient,
   packageNativeHelper: packageClient,
   resolveNativeHelperBinaryPath,
+  TERMINATE_GRACE_MS,
+  terminateChild,
   watcherNativeHelper: watcherClient,
 };
