@@ -4800,6 +4800,52 @@ const r2CardText = (renderer, document, warning, category, project) => {
   return getElementTreeText(container);
 };
 
+test('Focus fix: the stored "Figma file updated" note names the clickable Changed label on a watching project\'s card only', () => {
+  const stored = 'Figma file updated. Use Scan Now in Settings to read it.';
+  const storedCapped = "Figma file updated. Use Scan Now in Settings to read it; this file's Figma plan allows only a few full reads a month.";
+  const project = ({ status = 'watching', warning = stored, row = {} } = {}) => ({
+    id: 'focus-fix-note',
+    status,
+    figmaSession: { warnings: [warning], trackedFiles: [{
+      failureCategory: 'figma-changed', readDeferredReason: 'low-seat', fileFetchStatus: 'success', warning, ...row,
+    }] },
+  });
+  const document = createDocumentStub();
+  const clickable = loadRendererHelpers(document, { crate: { scanFigmaProject: async () => ({ success: true }) } });
+  const card = (renderer, item) => r2CardText(renderer, document, getFigmaWarningFor(item), 'figma-changed', item);
+  const getFigmaWarningFor = item => item.figmaSession.warnings[0];
+
+  // A watching project whose file shows a clickable "Changed": the card's
+  // note points to that label; the stored text is unchanged.
+  const watching = project();
+  const shown = card(clickable, watching);
+  assert.equal(shown.includes('Figma file updated. Click Changed to read it.'), true, shown);
+  assert.equal(shown.includes(stored), false);
+  assert.equal(watching.figmaSession.trackedFiles[0].warning, stored, 'the stored note is not rewritten');
+  // The plan or seat ending is kept.
+  const capped = card(clickable, project({ warning: storedCapped }));
+  assert.equal(capped.includes("Figma file updated. Click Changed to read it; this file's Figma plan allows only a few full reads a month."), true, capped);
+
+  // Not appropriate: the note keeps its stored text.
+  const unchanged = [
+    ['paused', clickable, project({ status: 'paused' })],
+    ['no inline scan', loadRendererHelpers(document, { crate: {} }), project()],
+    ['a failed read (Blocked)', clickable, project({ row: { fileFetchStatus: 'failed' } })],
+    ['never read (Not scanned)', clickable, project({ row: { fileFetchStatus: 'not-attempted' } })],
+    ['rate limited (Blocked)', clickable, project({ row: { failureCategory: 'rate-limited' } })],
+    ['not deferred', clickable, project({ row: { readDeferredReason: null } })],
+  ];
+  for (const [label, renderer, item] of unchanged) {
+    const text = card(renderer, item);
+    assert.equal(text.includes('Click Changed'), false, `${label}: ${text}`);
+  }
+  // Package Review has no Changed label: its line keeps the stored text.
+  assert.equal(
+    clickable.getPackageReviewFigmaWarningLine(watching),
+    'Figma file updated. Use Scan Now in Settings to read it. Use Scan Now in Settings to read the latest version now.'
+  );
+});
+
 test('#384 r2 copy A and F2: Figma badge tooltips on a watching and a paused project', () => {
   const renderer = loadRendererHelpers();
   const badge = (file, status) => {
@@ -7312,6 +7358,52 @@ test('renderer coalesces a synchronous file-event burst into one visible refresh
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(projectReads, 1);
   assert.equal(elements['project-rows'].children.length, 1);
+});
+
+test('Focus fix: a project update during a project read gets one follow-up read, so a newer Changed is not stranded', async () => {
+  const { document } = createInteractiveRendererDom();
+  const handlers = {};
+  const reads = [];
+  const project = { id: 'overlap-project', name: 'Overlap', status: 'watching', files: [] };
+  const noOp = () => {};
+  const renderer = loadRendererHelpers(document, { crate: {
+    getProjects: () => {
+      const read = createDeferred();
+      reads.push(read);
+      return read.promise;
+    },
+    onFilesUpdated: handler => { handlers.files = handler; },
+    onProjectUpdated: handler => { handlers.project = handler; },
+    onPendingFilesUpdated: handler => { handlers.pending = handler; },
+    onPackageTrigger: noOp,
+    onFigmaAuthError: noOp,
+    onFigmaScanStarted: noOp,
+    onFigmaScanComplete: noOp,
+    onFigmaScanError: noOp,
+  } });
+  vm.runInContext('state.projects = [];', renderer);
+  renderer.setupMainProcessListeners();
+
+  // A file event starts a read; an update delivered in that same turn was
+  // sent before the read and joins it.  Main then commits a Figma change and
+  // says so in a later turn, while that read is still in flight.
+  handlers.files({ projectId: project.id });
+  handlers.pending({ projectId: project.id });
+  assert.equal(reads.length, 1);
+  await new Promise(resolve => setImmediate(resolve));
+  const joined = renderer.refreshProjectState(project.id);
+  assert.equal(renderer.refreshProjectState(project.id), joined, 'callers meanwhile share the one follow-up');
+  handlers.project({ projectId: project.id });
+  assert.equal(reads.length, 1, 'no second read while the first is in flight');
+
+  reads[0].resolve([{ ...project, figmaMarker: 'before-change' }]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(reads.length, 2, 'one follow-up read after the older one');
+  reads[1].resolve([{ ...project, figmaMarker: 'changed' }]);
+  assert.equal(await joined, true, 'the joined caller gets the follow-up read');
+  assert.equal(vm.runInContext('state.projects[0].figmaMarker', renderer), 'changed');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(reads.length, 2, 'and nothing more');
 });
 
 test('renderer reconciles unchanged asset rows and restores Review Assets view state', async () => {
@@ -10725,15 +10817,17 @@ test('PR 2A: only Changed and Not scanned badges are clickable buttons on watchi
   for (const listId of ['project-file-list', 'working-assets-list']) {
     const rows = [...watchingElements[listId].children];
     const rowByName = name => rows.find(item => getElementTreeText(item).includes(name));
-    for (const [name, expectedLabel] of [
-      ['Changed File', 'Changed'],
-      ['Unscanned File', 'Not scanned'],
+    for (const [name, expectedLabel, expectedTitle] of [
+      ['Changed File', 'Changed', 'This Figma file changed. Click Changed to read it.'],
+      ['Unscanned File', 'Not scanned', 'Crate has no verified scan of this Figma file. Click Not scanned to read it.'],
     ]) {
       const row = rowByName(name);
       assert.ok(row, `${listId}: ${name} rendered`);
       const badge = findStatusBadge(row);
       assert.ok(badge, `${listId}: ${name} has badge`);
       assert.equal(badge.tagName, 'BUTTON', `${listId}: ${name} badge is clickable button`);
+      // Focus fix: the help names the label it is on, not Settings.
+      assert.equal(badge.title, expectedTitle, `${listId}: ${name} tooltip points to the label`);
       assert.equal(badge.type, 'button');
       assert.equal(badge.textContent, expectedLabel);
       assert.equal(String(badge.className).includes('figma-scan-trigger'), true);
