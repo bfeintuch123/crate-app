@@ -837,7 +837,12 @@ function schedulerCases() {
         endUserRead();
         api.version = String(Number(api.version) + 1);
         requests.length = 0;
-        await atLaterTime(10 * MINUTE, async () => {
+        // Stale but not yet naturally due: past the spacing floor, midway
+        // before the entry's own next check (a later time finds it due).
+        const { lastStartedAt, nextDueAt } = scheduler.entry(projectId) || {};
+        const staleAt = lastStartedAt + metadataTestHooks.FIGMA_FOCUS_CHECK_MIN_SPACING_MS;
+        assert.ok(staleAt < nextDueAt, `setup: a stale, not yet due window exists (${staleAt} < ${nextDueAt})`);
+        await atLaterTime(Math.round((staleAt + nextDueAt) / 2) - Date.now(), async () => {
           assert.equal(focus(), 'scheduled');
           assert.equal(focus(), 'already-due', 'a quick refocus adds nothing');
           assert.equal(await waitFor(() => metadataTestHooks.figmaBackgroundCheckLogForTest()
