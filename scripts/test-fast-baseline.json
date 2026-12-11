@@ -1,0 +1,161 @@
+{
+  "notOnLinux": {
+    "tests/cross-app-live-pipeline.test.js": "15 of 17 tests fail on Linux; the file uses /usr/bin/zip and /usr/bin/unzip, which the Linux host does not have installed.",
+    "tests/cross-app-quick-fixtures.test.cjs": "10 of 16 tests fail on Linux; the fixtures are built with /usr/bin/zip, which the Linux host does not have installed.",
+    "tests/illustrator-failed-reading-scope.test.js": "40 of 47 tests fail on Linux: the saved-file link scan reads only paths under /Users or /Volumes.",
+    "tests/link-extraction-parity.test.js": "7 of 11 tests fail on Linux; the file uses /usr/bin/zip, which the Linux host does not have installed, and /Users paths.",
+    "tests/linked-path-scan-routes.test.js": "Every test needs a real home directory under /Users: the linked-path scan reads only /Users and /Volumes paths.",
+    "tests/nested-asset-geometry.test.js": "All 32 tests skip themselves here: they drive a real Chrome or Chromium, and the Linux host has none installed, so the file runs no test.",
+    "tests/olivia-baseline-discovery.part-2.test.js": "About half of the tests fail on Linux; the suite uses /usr/bin/zip and /usr/bin/unzip, which the Linux host does not have installed, and /Users paths.",
+    "tests/olivia-baseline-discovery.part-3.test.js": "About half of the tests fail on Linux; the suite uses /usr/bin/zip and /usr/bin/unzip, which the Linux host does not have installed, and /Users paths.",
+    "tests/olivia-baseline-discovery.part-4.test.js": "About half of the tests fail on Linux; the suite uses /usr/bin/zip and /usr/bin/unzip, which the Linux host does not have installed, and /Users paths.",
+    "tests/olivia-baseline-discovery.part-5.test.js": "About half of the tests fail on Linux; the suite uses /usr/bin/zip and /usr/bin/unzip, which the Linux host does not have installed, and /Users paths.",
+    "tests/olivia-baseline-discovery.part-6.test.js": "About half of the tests fail on Linux; the suite uses /usr/bin/zip and /usr/bin/unzip, which the Linux host does not have installed, and /Users paths.",
+    "tests/olivia-baseline-discovery.test.js": "About half of the tests fail on Linux; the suite uses /usr/bin/zip and /usr/bin/unzip, which the Linux host does not have installed, and /Users paths.",
+    "tests/portable-package-regressions.test.js": "7 of 12 tests fail on Linux; the file uses /usr/bin/zip and /usr/bin/unzip, which the Linux host does not have installed.",
+    "tests/portable-picture-ipc.test.js": "Every test fails on Linux; the file uses /usr/bin/zip and /usr/bin/unzip, which the Linux host does not have installed.",
+    "tests/portable-pictures.test.cjs": "Every test builds its fixture with /usr/bin/zip, which the Linux host does not have installed.",
+    "tests/quick-package-fonts.test.js": "7 of 11 tests build their fixture with /usr/bin/zip, which the Linux host does not have installed.",
+    "tests/quick-package-portable.test.js": "Every test builds its fixture with /usr/bin/zip, which the Linux host does not have installed.",
+    "tests/release-toolchain-integration.test.js": "Its one test runs only where CRATE_VERIFY_LIVE_TOOLCHAIN=1, which the hosted macOS workflow sets for its fresh install; here it skips itself, so the file runs no test.",
+    "tests/run-tests-memory-guard.part-2.test.js": "Tests the macOS memory guard itself (scripts/run-tests.js and its libproc sampler), which refuses to run off macOS.",
+    "tests/run-tests-memory-guard.part-3.test.js": "Tests the macOS memory guard itself (scripts/run-tests.js and its libproc sampler), which refuses to run off macOS.",
+    "tests/run-tests-memory-guard.part-4.test.js": "Tests the macOS memory guard itself (scripts/run-tests.js and its libproc sampler), which refuses to run off macOS.",
+    "tests/run-tests-memory-guard.test.js": "Tests the macOS memory guard itself (scripts/run-tests.js and its libproc sampler), which refuses to run off macOS.",
+    "tests/working-source-scope-retirement.test.js": "Every test needs /Users paths: the linked-asset matcher recognizes only /Users and /Volumes paths."
+  },
+  "notOnLinuxTests": {
+    "tests/add-files-psd-worker.integration.test.js": {
+      "Add Files worker: objects named with a font extension and an iota form keep font names; ordinary names are unchanged": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI."
+    },
+    "tests/app-content-policy.test.js": {
+      "existing afterPack hook invokes packaged-content verification": "Needs /usr/bin/plutil, a macOS tool.",
+      "afterPack hardens the final app transport policy before signing": "Needs /usr/bin/plutil, a macOS tool."
+    },
+    "tests/bounded-assert.test.js": {
+      "a failed identity check between synthetic DOM nodes fails at once instead of exhausting memory": "Starts the macOS memory guard, which refuses to run off macOS."
+    },
+    "tests/cross-app-quick-regressions.test.cjs": {
+      "IDML XML entities decode before file URI resolution": "Builds its fixture with /usr/bin/zip, which the Linux host does not have installed.",
+      ".pptx archive entries with same basename but different bytes remain distinct": "Builds its fixture with /usr/bin/zip, which the Linux host does not have installed.",
+      ".key archive entries with same basename but different bytes remain distinct": "Builds its fixture with /usr/bin/zip, which the Linux host does not have installed."
+    },
+    "tests/fast-engine-cross-app-regressions.test.js": {
+      "Keynote (.key) & PPTX: reject duplicate identical-raw-name ZIP entries during inspection and extraction (A-B1)": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI."
+    },
+    "tests/figma-request-scheduler.test.js": {
+      "#384 fix c1 MF-4 (M-LOC-a): during a real Figma wait, one project at a time, changed PSD and Illustrator files reach an established linked project through the Existing Assets decision as they reach a no-link control; a never-imported project records them and holds the decision; nothing is sent to Figma": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI."
+    },
+    "tests/font-handoff-ipc.test.js": {
+      "installed unknown-licence font: not packaged until its own confirmation, then copied byte-identical into Fonts": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "each weight needs its own confirmation; confirming one face never approves another": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "Adobe Fonts, macOS, app-store and restricted fonts cannot be included by any request": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "loose registry matches never resolve; duplicates ask for a choice": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "a variable font is added once as a whole file; synthesized instance names are covered, not confirmed": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "an expired sign-in during installed-font lookup leaves the project unchanged": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "a PowerPoint deck that links a font file explains why Package Review cannot package it": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "an expired sign-in during the installed-font listing returns nothing": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "round 5: a disagreeing secondary licence record (Fable P5) asks for the confirmation, through Add font files and installed fonts": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "round 8: catalogued bytes are excluded in Adobe Fonts, auto-included when installed, and a changed copy needs consent": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "integration: every name derived for a font-named Photoshop object is still a font name, and none is packaged ungated": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "integration: a font refilled after a lost cache file is never packaged ungated (G3 long invisible run inside the extension)": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "F4 (probe J): picking an installed font after its file was excluded includes it again": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "F1: with the installed-font list full, picking an excluded installed font is refused and changes nothing": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "N5: Include All Existing keeps the font-row Exclude of a font a working file keeps Included as required": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI."
+    },
+    "tests/ooxml-links.test.js": {
+      "compressed native external link is discovered and rewritten portably without source mutation": "Builds its fixture with /usr/bin/zip, which the Linux host does not have installed.",
+      "missing planned dependency refuses rewrite": "Builds its fixture with /usr/bin/zip, which the Linux host does not have installed.",
+      "duplicate targets retained as distinct relationships but map to one packaged source": "Builds its fixture with /usr/bin/zip, which the Linux host does not have installed."
+    },
+    "tests/phase4-delta-ipc-and-modularization.test.js": {
+      "NativeHelperClient per-child lifecycle: retired timed-out helper exit cannot reject replacement helper requests (A-P2-2)": "Needs the native helper, which is built for macOS only.",
+      "NativeHelperClient stdin error handling: dying child produces clean rejection, never uncaught EPIPE (Fable B4)": "Needs the native helper, which is built for macOS only."
+    },
+    "tests/pre-package-photoshop-ownership-and-fresh-apps.test.js": {
+      "pre-package per-file InDesign double-check guards crate-indd-query.applescript when running and skips when stopped": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI."
+    },
+    "tests/provenance-dual-write.part-2.test.js": {
+      "Quick Package consumes package quota only after successful packaging": "Builds its fixture with /usr/bin/zip, which the Linux host does not have installed.",
+      "concurrent first source scans settle as one existing-assets cohort regardless of completion order": "Unexplained on Linux: timed out on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "Illustrator baseline validation and extraction use one immutable source snapshot": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "legacy .ppt watcher uses byte-regex linked discovery without ZIP extraction": "Its fixture requires a source folder under /Users."
+    },
+    "tests/provenance-dual-write.part-3.test.js": {
+      "concurrent Quick Package requests share one main-process package lock": "Builds its fixture with /usr/bin/zip, which the Linux host does not have installed.",
+      "an explicitly added PDF establishes a dependable baseline without changing general PDF roles": "Unexplained on Linux: timed out on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "a source accepted during an active first scan joins the required baseline cohort": "Unexplained on Linux: timed out on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "explicitly re-adding a discovered source promotes it to Added and scans its dependencies": "Unexplained on Linux: timed out on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "explicit and accepted-pending sources settle their baselines while another project is Watching": "Unexplained on Linux: timed out on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI."
+    },
+    "tests/provenance-dual-write.part-4.test.js": {
+      "normal and Quick Package share the same main-process package lock": "Builds its fixture with /usr/bin/zip, which the Linux host does not have installed.",
+      "duplicate first scans of one source remain dependable when a later duplicate fails": "Unexplained on Linux: timed out on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "CI27 dormant scan still loses publication authority after engage-with-superseded-scan": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "InDesign first scan attributes links only from the selected source document": "Unexplained on Linux: timed out on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI."
+    },
+    "tests/provenance-dual-write.part-5.test.js": {
+      "successful packaging increments the active month after reset rollover": "Builds its fixture with /usr/bin/zip, which the Linux host does not have installed.",
+      "first dependable source scan requires an existing-assets decision and binds package review to it": "Unexplained on Linux: timed out on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "stable Illustrator Add Files completes with one parser read and separate digest rechecks": "Unexplained on Linux: timed out on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "scan-on-open provenance failure does not block accepted ledger insertion": "Its fixture requires a source folder under /Users.",
+      "Opus correction: real main mixed asset projection drives nested renderer categories and standalone counts": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI."
+    },
+    "tests/provenance-dual-write.part-6.test.js": {
+      "Added While Working exclusions stay reviewable and restore through the same control or Explicit Add Files": "Unexplained on Linux: timed out on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "first-scan boundary keeps dependencies existing while concurrent unrelated activity is added": "Unexplained on Linux: timed out on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "accept pending source triggers persisted scan-on-open linked asset discovery": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI."
+    },
+    "tests/provenance-dual-write.test.js": {
+      "final staged tree rejects file replacement without deleting the unknown object": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "Package Review waits for the first dependable scan before requiring the existing-assets decision": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "first scan reclassifies an already accepted dependency into the Existing cohort": "Unexplained on Linux: timed out on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "accepting a pending PDF establishes its baseline and blocks review for its existing dependency": "Unexplained on Linux: timed out on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "scan-on-open linked accepted insertion records one deduped candidate session observation": "Its fixture requires a source folder under /Users.",
+      "PSD parser provenance failure does not block scan-on-save capture": "Its fixture requires a source folder under /Users."
+    },
+    "tests/release-artifact-policy.test.js": {
+      "installed dependency bytes are authenticated against the lockfile tarball": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "signed-app verification isolates a private snapshot and rejects source or snapshot drift": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "artifact collector exercises macOS metadata, signatures, fuses, and source binding": "The signed-app verifier only runs on macOS."
+    },
+    "tests/working-file-choice-ipc.part-2.test.js": {
+      "InDesign Retry verifies app-absent saved bytes and preserves choices/shared assets": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "Include All Existing for an exclusion follows a proven rename of the excluded working file": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI."
+    },
+    "tests/working-file-choice-ipc.part-3.test.js": {
+      "current shared attribution follows real scans and selected roots, retaining disk originals": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "Replace refuses dirty successor arriving during actual required-predecessor rescan, then clean recovery commits atomically": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "dirty rename return recovers after trusted clean without resurrecting history: keep-both": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI."
+    },
+    "tests/working-file-choice-ipc.test.js": {
+      "InDesign Retry verifies closed saved bytes and preserves choices/shared assets": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "InDesign Retry refuses missing-link with a sanitized reason": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "retained Remove production UI routes failed source through Exclude and Restore": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "dirty rename return recovers after trusted clean without resurrecting history: replace": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI."
+    },
+    "tests/working-source-continuation-ipc.test.js": {
+      "v19 PSD replacement A required by B retains canonical stale obligations after Exclude/reload": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "v19 PSD missing A required by B retains canonical stale obligations after Exclude/reload": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "v19 PSD replacement A required by C retains canonical stale obligations after Exclude/reload": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "v19 PSD missing A required by C retains canonical stale obligations after Exclude/reload": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "v14 production recovery replacement A required by B still blocks dependency closure after Exclude": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "v14 production recovery missing A required by B still blocks dependency closure after Exclude": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "v14 production recovery replacement A required by C still blocks dependency closure after Exclude": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "v14 production recovery missing A required by C still blocks dependency closure after Exclude": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "v13 successor replacement recovery preserves independent Replace and C-required A dependency closure": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "v13 recovery projection for replacement A preserves C-required dependency verification": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "v13 recovery projection for missing A preserves C-required dependency verification": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "multi-source real selectors retain A and its transitive assets when independent C requires A": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "multi-source real selectors new B dependency requires a saved-byte change and ordinary verification": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "real IPC Replace verifies successor before selection and retains a genuine predecessor dependency": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "S1 explicit recovery cannot discard a missing predecessor required by its successor": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI."
+    },
+    "tests/working-source-recovery-ipc.test.js": {
+      "round2 opaque non-InDesign selection preserves evidence required=true": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "round2 null non-InDesign selection preserves evidence required=true": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "round2 false non-InDesign selection preserves evidence required=true": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
+      "round2 revision non-InDesign selection preserves evidence required=true": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI."
+    }
+  }
+}
