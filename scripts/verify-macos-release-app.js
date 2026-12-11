@@ -211,6 +211,8 @@ const NATIVE_HELPER_SWIFTC_ARGS = Object.freeze([
   'Foundation',
   '-framework',
   'CryptoKit',
+  '-framework',
+  'CoreServices',
 ]);
 const NATIVE_HELPER_IDENTIFIER = 'crate-helper';
 

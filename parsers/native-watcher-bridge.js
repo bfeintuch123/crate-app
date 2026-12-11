@@ -9,6 +9,10 @@
  *   - Native `getxattr(2)` batch last-used timestamp adapter
  *   - Native `NSWorkspace` running design-app PID adapter
  *   - Native `libproc` open-files -> `lsof -F ptn` adapter (preserving exact scan-on-close semantics)
+ *   - Partial open-files adapter: healthy PIDs are used directly, only unreadable
+ *     PIDs are re-read with lsof, and exited PIDs are reported as gone
+ *   - Shared 500 ms process snapshot so several checks in one tick cost one call
+ *   - Native Spotlight attribute (`MDItemCopyAttribute`) adapter replacing `mdls`
  *   - Native descriptor-bound, ancestry-verified APFS `fclonefileat` adapter
  */
 
@@ -29,15 +33,26 @@ try {
   packageNativeHelper = null;
 }
 
-function canUseNativeProcessWatcher(execFn, execFileFn) {
-  const client = watcherNativeHelper || nativeHelper;
-  if (!client || !client.isAvailable()) return false;
+const PROCESS_SNAPSHOT_TTL_MS = 500;
+const processSnapshotCache = new WeakMap(); // client -> { at, promise }
+
+// True only when every child_process function main.js holds is the real Node
+// builtin. Test suites stub child_process with mock doubles that match exact
+// legacy command strings, so native ops and hardened fallbacks stay off there.
+function usesBuiltinChildProcess(execFn, execFileFn, execFileSyncFn) {
   try {
     const builtinCp = require('node:child_process');
-    return execFn === builtinCp.exec && execFileFn === builtinCp.execFile;
+    if (execFn !== builtinCp.exec || execFileFn !== builtinCp.execFile) return false;
+    return execFileSyncFn === undefined || execFileSyncFn === builtinCp.execFileSync;
   } catch (_) {
     return false;
   }
+}
+
+function canUseNativeProcessWatcher(execFn, execFileFn, execFileSyncFn) {
+  const client = watcherNativeHelper || nativeHelper;
+  if (!client || !client.isAvailable()) return false;
+  return usesBuiltinChildProcess(execFn, execFileFn, execFileSyncFn);
 }
 
 function canUseNativePackageClone() {
@@ -68,24 +83,96 @@ async function readNativeLastUsedXattrs(filePaths, timeoutMs, { client: explicit
   return values;
 }
 
+/**
+ * One libproc process inventory shared by every check made within
+ * PROCESS_SNAPSHOT_TTL_MS (per helper client). Resolves to a frozen array of
+ * `{ pid, command }`, where `command` is the executable path. A failed read is
+ * never cached, so the next caller retries (and main.js falls back to /bin/ps).
+ */
+function getNativeProcessSnapshot(timeoutMs = 3000, { client: explicitClient = null, now = Date.now } = {}) {
+  const client = explicitClient || watcherNativeHelper || nativeHelper;
+  if (!client) return Promise.resolve(null);
+  const startedAt = now();
+  const cached = processSnapshotCache.get(client);
+  if (cached && startedAt - cached.at >= 0 && startedAt - cached.at < PROCESS_SNAPSHOT_TTL_MS) {
+    return cached.promise;
+  }
+  const promise = Promise.resolve()
+    .then(() => client.runningApps([], timeoutMs, { caseSensitive: true }))
+    .then(result => {
+      if (!result || !Array.isArray(result.apps)) {
+        throw new Error('incomplete native runningApps result');
+      }
+      const apps = [];
+      for (const appInfo of result.apps) {
+        if (!appInfo || !Number.isInteger(appInfo.pid) || appInfo.pid <= 0) continue;
+        const command = typeof appInfo.command === 'string' && appInfo.command
+          ? appInfo.command
+          : (typeof appInfo.name === 'string' ? appInfo.name : '');
+        if (!command) continue;
+        apps.push(Object.freeze({ pid: appInfo.pid, command }));
+      }
+      return Object.freeze(apps);
+    });
+  processSnapshotCache.set(client, { at: startedAt, promise });
+  promise.catch(() => {
+    const current = processSnapshotCache.get(client);
+    if (current && current.promise === promise) processSnapshotCache.delete(client);
+  });
+  return promise;
+}
+
+function clearNativeProcessSnapshot({ client: explicitClient = null } = {}) {
+  const client = explicitClient || watcherNativeHelper || nativeHelper;
+  if (client) processSnapshotCache.delete(client);
+}
+
 async function getNativeRunningDesignApps(keywords, timeoutMs = 3000, { client: explicitClient = null } = {}) {
   const client = explicitClient || watcherNativeHelper || nativeHelper;
   if (!client) return null;
-  const result = await client.runningApps(keywords, timeoutMs, { caseSensitive: true });
-  if (!result || !Array.isArray(result.apps)) {
-    throw new Error('incomplete native runningApps result');
-  }
+  const apps = await getNativeProcessSnapshot(timeoutMs, { client });
+  if (!Array.isArray(apps)) throw new Error('incomplete native runningApps result');
   const pids = [];
   const pidToCmd = new Map();
   const filterKeywords = Array.isArray(keywords) ? keywords.filter(k => typeof k === 'string' && k.length > 0) : [];
-  for (const appInfo of result.apps) {
-    if (!Number.isInteger(appInfo.pid) || appInfo.pid <= 0) continue;
-    const cmd = appInfo.command || appInfo.name || '';
+  for (const appInfo of apps) {
+    const cmd = appInfo.command;
+    // Case-sensitive, exactly like `ps ... | grep` callers that match on the full path.
     if (filterKeywords.length > 0 && !filterKeywords.some(kw => cmd.includes(kw))) continue;
     pids.push(appInfo.pid);
     pidToCmd.set(appInfo.pid, cmd);
   }
   return { pids, pidToCmd };
+}
+
+// Native replacement for `mdls -name <attr> -raw <path>`. Resolves to a Map of
+// path -> { [attribute]: number | string | null }. A path Spotlight could not
+// open maps to all-null values, exactly like mdls "(null)" / failure. Throws on
+// a malformed response so callers fall back to /usr/bin/mdls.
+async function readNativeMdItemAttrs(filePaths, attributes, timeoutMs = 2000, { client: explicitClient = null } = {}) {
+  const client = explicitClient || watcherNativeHelper || nativeHelper;
+  if (!client || typeof client.mdItemAttrs !== 'function') return null;
+  const response = await client.mdItemAttrs(filePaths, attributes, timeoutMs);
+  const items = response && response.items;
+  if (!items || typeof items !== 'object' || Array.isArray(items)) {
+    throw new Error('incomplete native md item result');
+  }
+  const values = new Map();
+  for (const filePath of filePaths) {
+    if (!Object.prototype.hasOwnProperty.call(items, filePath)) {
+      throw new Error('incomplete native md item result');
+    }
+    const raw = items[filePath];
+    const entry = {};
+    for (const attribute of attributes) {
+      const value = raw && typeof raw === 'object' ? raw[attribute] : null;
+      entry[attribute] = (typeof value === 'number' && Number.isFinite(value)) || typeof value === 'string'
+        ? value
+        : null;
+    }
+    values.set(filePath, entry);
+  }
+  return values;
 }
 
 /**
@@ -116,6 +203,71 @@ function formatNativeOpenFilesAsLsofF(validPids, files) {
     }
   }
   return lines.join('\n');
+}
+
+/**
+ * Partial-failure-aware open-file read for the live lsof poll.
+ *
+ * Returns null when the native answer cannot be trusted at all (the caller then
+ * runs lsof for every PID). Otherwise returns:
+ *   - lsofText:   `lsof -F ptn` text for the PIDs whose inventory is complete
+ *   - healthyPids: those PIDs
+ *   - gonePids:   PIDs that exited (ESRCH) — their files really are closed
+ *   - retryPids:  PIDs whose inventory is unknown (eperm / vm_limit / any
+ *                 unclassified failure). The caller re-reads only these with
+ *                 lsof and must never treat their files as closed if that also
+ *                 fails (no false scan-on-close).
+ */
+async function pollNativeOpenFilesPartial(validPids, timeoutMs = 12000, {
+  client: explicitClient = null,
+  extensions = [],
+  allowedPrefixes = [],
+  excludedSubstrings = [],
+} = {}) {
+  const client = explicitClient || watcherNativeHelper || nativeHelper;
+  if (!client || !Array.isArray(validPids) || validPids.length === 0) return null;
+  const response = await client.openFiles(validPids, extensions, timeoutMs, { allowedPrefixes, excludedSubstrings });
+  if (!response || !Array.isArray(response.files)) return null;
+  const failedList = Array.isArray(response.failedPids) ? response.failedPids : [];
+  if (!failedList.every(pid => Number.isInteger(pid) && validPids.includes(pid))) return null;
+  const failed = new Set(failedList);
+  // `complete` must agree with `failedPids`; anything else is not trustworthy.
+  if ((response.complete === true) !== (failed.size === 0)) return null;
+  const pidErrors = response.pidErrors && typeof response.pidErrors === 'object' && !Array.isArray(response.pidErrors)
+    ? response.pidErrors
+    : {};
+  const healthyPids = [];
+  const gonePids = [];
+  const retryPids = [];
+  for (const pid of validPids) {
+    if (!failed.has(pid)) {
+      healthyPids.push(pid);
+    } else if (pidErrors[String(pid)] === 'esrch') {
+      gonePids.push(pid);
+    } else {
+      retryPids.push(pid);
+    }
+  }
+  const healthy = new Set(healthyPids);
+  const files = response.files.filter(entry => entry && healthy.has(entry.pid));
+  return {
+    lsofText: healthyPids.length > 0 ? formatNativeOpenFilesAsLsofF(healthyPids, files) : '',
+    healthyPids,
+    gonePids,
+    retryPids,
+  };
+}
+
+// PIDs that have a `p<pid>` header in `lsof -F` output (i.e. lsof could read them).
+function getLsofReportedPids(lsofText) {
+  const pids = new Set();
+  if (typeof lsofText !== 'string' || !lsofText) return pids;
+  for (const line of lsofText.split('\n')) {
+    if (line.length < 2 || line[0] !== 'p') continue;
+    const pid = Number(line.slice(1));
+    if (Number.isInteger(pid) && pid > 0) pids.add(pid);
+  }
+  return pids;
 }
 
 async function pollNativeOpenFilesAsLsofF(validPids, timeoutMs = 12000, { client: explicitClient = null } = {}) {
@@ -204,12 +356,19 @@ function shutdownNativeHelper() {
 }
 
 module.exports = {
+  PROCESS_SNAPSHOT_TTL_MS,
   canUseNativePackageClone,
   canUseNativeProcessWatcher,
+  clearNativeProcessSnapshot,
   formatNativeOpenFilesAsLsofF,
+  getLsofReportedPids,
+  getNativeProcessSnapshot,
   getNativeRunningDesignApps,
   pollNativeOpenFilesAsLsofF,
+  pollNativeOpenFilesPartial,
   readNativeLastUsedXattrs,
+  readNativeMdItemAttrs,
   shutdownNativeHelper,
   tryNativeVerifiedClone,
+  usesBuiltinChildProcess,
 };

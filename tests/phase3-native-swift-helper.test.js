@@ -1,6 +1,8 @@
 'use strict';
 
 const assert = require('./bounded-assert');
+// Must run before parsers/native-helper loads: provides the Swift helper binary on macOS CI.
+require('./native-helper-test-binary').ensureNativeHelperTestBinary();
 const { execFileSync, spawn } = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
