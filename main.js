@@ -33581,6 +33581,7 @@ registerTrustedIpcHandler('projects:pre-package-scan', async (event, projectId) 
   ], homedir);
   const watchStart = project.watchStartedAt || project.createdAt;
   const preScanExistingKeys = getTrackedFileKeySet(project.files);
+  const preScanPendingKeys = getTrackedFileKeySet(project.pendingFiles);
   const existingPaths = getNormalizedPathSet(project.files);
   const pendingPaths = getNormalizedPathSet(project.pendingFiles);
   const scanMetrics = {
@@ -33911,7 +33912,28 @@ registerTrustedIpcHandler('projects:pre-package-scan', async (event, projectId) 
       const scopeResult = updateIllustratorActivationScope(projectId, illustratorActivationToken, illustratorQuery, false); if (!scopeResult || !operation.adoptScope(scopeResult.scope) || !operationCurrent()) return;
       if (scopeResult && scopeResult.ready) {
         const records = createIllustratorLiveEvidenceRecords(projectId, illustratorQuery.activeState, scopeResult.project, { skipped: {} }), refreshed = await applyLiveAppEvidenceRefresh(projectId, records, illustratorActivationToken, operation); newCount += refreshed.stagedCount || 0;
-        project = getFreshActiveWatchingProject(projectId, illustratorActivationToken) || project;
+        const freshProject = getFreshActiveWatchingProject(projectId, illustratorActivationToken);
+        if (freshProject) {
+          // #456: the fresh read lacks the rows discovery staged on the local snapshot and has not
+          // saved yet. Carry them over so the final merge still persists them. A row the refresh
+          // has already stored for the same file stays as stored and is counted once.
+          const freshRows = new Set([...(freshProject.files || []), ...(freshProject.pendingFiles || [])]);
+          const freshKeys = new Set([...getTrackedFileKeySet(freshProject.files), ...getTrackedFileKeySet(freshProject.pendingFiles)]);
+          const freshPaths = new Set([...getNormalizedPathSet(freshProject.files), ...getNormalizedPathSet(freshProject.pendingFiles)]);
+          for (const [list, startKeys] of [['files', preScanExistingKeys], ['pendingFiles', preScanPendingKeys]]) {
+            for (const file of project[list] || []) {
+              const key = getTrackedFileDedupKey(file), normalizedPath = normalizeTrackedFilePath(file.path);
+              // The same row object is already on the fresh read (a store that hands out live objects).
+              if (!key || startKeys.has(key) || freshRows.has(file)) continue;
+              if (freshKeys.has(key) || freshPaths.has(normalizedPath)) { newCount--; continue; }
+              if (!Array.isArray(freshProject[list])) freshProject[list] = [];
+              freshProject[list].push(file);
+              freshKeys.add(key);
+              freshPaths.add(normalizedPath);
+            }
+          }
+          project = freshProject;
+        }
         for (const file of project.files || []) existingPaths.add(normalizeTrackedFilePath(file.path));
         for (const file of project.pendingFiles || []) pendingPaths.add(normalizeTrackedFilePath(file.path));
       }
