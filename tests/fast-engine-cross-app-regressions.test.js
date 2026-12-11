@@ -2,6 +2,8 @@
 
 const test = require('node:test');
 const assert = require('./bounded-assert');
+// Must run before parsers/native-helper loads: provides the Swift helper binary on macOS CI.
+require('./native-helper-test-binary').ensureNativeHelperTestBinary();
 const { fork } = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');

@@ -16,6 +16,7 @@ mkdir -p "$OUT_DIR"
   -lz \
   -framework Foundation \
   -framework CryptoKit \
+  -framework CoreServices \
   "$SRC_DIR/main.swift" \
   "$SRC_DIR/PsdParser.swift" \
   "$SRC_DIR/PdfAiParser.swift" \
