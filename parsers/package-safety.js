@@ -475,6 +475,121 @@ function writeFileIntoPackageExact(destFolder, rawName, data, options = {}) {
   return finalPath;
 }
 
+const PACKAGE_WRITER_MAX_COLLISION_REFRESHES = 4;
+
+/**
+ * Per-package-folder writer for many files. Produces the same names as
+ * resolveUniquePackagePath / copyFileIntoPackage / writeFileIntoPackage, but
+ * validates the package root once and reads each destination directory once,
+ * keeping one name allocator per directory instead of re-listing the directory
+ * for every file (O(N) instead of O(N^2) directory reads).
+ *
+ * Every allocation still re-checks that the destination directory is not a
+ * symlink and that its real path stays inside the real package root, and
+ * refuses a final path that already exists. Writes use O_CREAT | O_EXCL |
+ * O_NOFOLLOW; copies use COPYFILE_EXCL. If another writer creates the
+ * allocated name first, the directory is re-listed and allocation retried.
+ */
+function createPackageDirectoryWriter(destFolder) {
+  const root = ensureSafePackageDirectory(destFolder);
+  const realRoot = realpathSync(root);
+  const directories = new Map(); // resolved destDir -> { allocateName }
+
+  const getDirectoryState = (destDir, refresh) => {
+    let state = directories.get(destDir);
+    if (!state) {
+      ensureSafeDestinationDirectory(root, realRoot, destDir);
+    }
+    if (!state || refresh) {
+      // Names this writer already handed out stay reserved across a refresh.
+      const allocated = state ? state.allocated : [];
+      state = {
+        allocated,
+        allocateName: createPackageNameAllocator([...fs.readdirSync(destDir), ...allocated]),
+      };
+      directories.set(destDir, state);
+    }
+    return state;
+  };
+
+  const assertDirectoryStillSafe = destDir => {
+    const stat = fs.lstatSync(destDir);
+    if (stat.isSymbolicLink()) throw new Error('Package destination directory is a symlink');
+    if (!stat.isDirectory()) throw new Error('Package destination parent is not a directory');
+  };
+
+  const resolveRelative = (rawName, options) => {
+    const fallbackName = options.fallbackName || 'file';
+    const relativeName = options.preserveRelativePath
+      ? sanitizePackageRelativePath(rawName, fallbackName)
+      : sanitizePackageFileName(rawName, fallbackName);
+    const candidate = path.resolve(root, relativeName);
+    if (!isPathInsideDirectory(root, candidate)) {
+      throw new Error('Package destination escapes package folder');
+    }
+    return { relativeName, destDir: path.dirname(candidate) };
+  };
+
+  const allocate = (rawName, options, refresh) => {
+    const { relativeName, destDir } = resolveRelative(rawName, options);
+    const state = getDirectoryState(destDir, refresh);
+    assertDirectoryStillSafe(destDir);
+    const allocatedName = state.allocateName(path.basename(relativeName));
+    state.allocated.push(allocatedName);
+    const finalPath = path.join(destDir, allocatedName);
+    if (!isPathInsideDirectory(root, finalPath)) {
+      throw new Error('Package destination escapes package folder');
+    }
+    assertFinalDestinationInsideRoot(realRoot, destDir, finalPath);
+    return finalPath;
+  };
+
+  const withFreshName = (rawName, options, create) => {
+    for (let attempt = 0; attempt <= PACKAGE_WRITER_MAX_COLLISION_REFRESHES; attempt++) {
+      const finalPath = allocate(rawName, options, attempt > 0);
+      if (lstatIfExists(finalPath)) continue;
+      if (!create) return finalPath;
+      try {
+        create(finalPath);
+        return finalPath;
+      } catch (error) {
+        if (error && error.code === 'EEXIST') continue;
+        throw error;
+      }
+    }
+    throw new Error('Package destination already exists');
+  };
+
+  return {
+    root,
+    resolveUniquePath(rawName, options = {}) {
+      return withFreshName(rawName, options, null);
+    },
+    writeFile(rawName, data, options = {}) {
+      const noFollow = Number.isInteger(fs.constants.O_NOFOLLOW) ? fs.constants.O_NOFOLLOW : 0;
+      return withFreshName(rawName, options, finalPath => {
+        const fd = fs.openSync(
+          finalPath,
+          fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | noFollow,
+          0o666
+        );
+        try {
+          fs.writeFileSync(fd, data);
+        } finally {
+          fs.closeSync(fd);
+        }
+      });
+    },
+    copyFile(sourcePath, rawName, options = {}) {
+      assertSafeCopySource(sourcePath);
+      const copyFlags = fs.constants.COPYFILE_EXCL | (fs.constants.COPYFILE_FICLONE || 0);
+      return withFreshName(rawName, options, finalPath => {
+        fs.copyFileSync(sourcePath, finalPath, copyFlags);
+      });
+    },
+  };
+}
+
 function removeCreatedPackageFiles(destFolder, filePaths) {
   const root = path.resolve(destFolder);
   const rootStat = lstatIfExists(root);
@@ -520,6 +635,7 @@ module.exports = {
   resolveExactPackagePath,
   assertSafeCopySource,
   copyFileIntoPackage,
+  createPackageDirectoryWriter,
   removeCreatedPackageFiles,
   writeFileIntoPackage,
   writeFileIntoPackageExact,
