@@ -10428,6 +10428,9 @@ async function getStablePackageReviewSourceContentFingerprintAsync(sourcePath, e
       size += bytesRead;
     }
     const afterStat = await handle.stat({ bigint: true });
+    // Sign-out, account switch, delete-all or cancellation may have happened
+    // during the awaited reads: never hand back a result from a stale operation.
+    if (!isCurrent()) return null;
     if (!packageReviewFingerprintsMatch(expectedFingerprint.source, serializePackageReviewStat(afterStat))) return null;
     if (!packageReviewFingerprintsMatch(expectedFingerprint, getPackageReviewSourceFingerprint(sourcePath))) return null;
     return { value: `${size}:${hash.digest('hex')}`, stat: beforeStat };
@@ -10461,6 +10464,9 @@ async function primeAssetReviewContentFingerprints(filePaths, isCurrent = () => 
         continue;
       }
       const hashed = await getStablePackageReviewSourceContentFingerprintAsync(filePath, fingerprint, MAX_PARSE_FILE_SIZE, isCurrent);
+      // Re-check after the await, immediately before either cache is written,
+      // so a cleared or switched account never gets this path and hash back.
+      if (!isCurrent()) return primed;
       if (!hashed) continue;
       rememberAssetContentFingerprint(key, hashed.value);
       if (typeof store?.setContentFingerprintCache === 'function') {

@@ -518,13 +518,33 @@ test('main.js: owner notes over one row index make the same noteDependencyOwner 
   }
 });
 
-function createFingerprintHarness(store) {
-  const counters = { openSync: 0, promisesOpen: 0 };
+// hooks.beforeRead(readIndex) runs inside each awaited handle.read of the
+// async warming read, and hooks.beforeClose inside its awaited handle.close,
+// so a test can change state while file I/O is in flight.
+function createFingerprintHarness(store, hooks = {}) {
+  const counters = { openSync: 0, promisesOpen: 0, reads: 0 };
+  const openHandle = async (...args) => {
+    counters.promisesOpen += 1;
+    const handle = await fs.promises.open(...args);
+    if (typeof hooks.beforeRead === 'function') {
+      const read = handle.read.bind(handle);
+      handle.read = async (...readArgs) => {
+        const result = await read(...readArgs);
+        await hooks.beforeRead(counters.reads++);
+        return result;
+      };
+    }
+    if (typeof hooks.beforeClose === 'function') {
+      const close = handle.close.bind(handle);
+      handle.close = async () => { await close(); await hooks.beforeClose(); };
+    }
+    return handle;
+  };
   const countingFs = {
     ...fs,
     constants: fs.constants,
     openSync: (...args) => { counters.openSync += 1; return fs.openSync(...args); },
-    promises: { ...fs.promises, open: (...args) => { counters.promisesOpen += 1; return fs.promises.open(...args); } },
+    promises: { ...fs.promises, open: openHandle },
   };
   const context = {
     fs: countingFs, path, crypto, Buffer, BigInt, JSON, Map, Number, Error,
@@ -547,7 +567,8 @@ function createFingerprintHarness(store) {
     extractTopLevel('packageReviewFingerprintsMatch'),
     extractTopLevel('getStablePackageReviewSourceContentFingerprint'),
     sliceMain('const assetContentFingerprintCache = new Map();', 'function createAssetReviewExclusionContext('),
-    'globalThis.api = { getAssetReviewContentFingerprint, primeAssetReviewContentFingerprints, assetContentFingerprintCache };',
+    'globalThis.api = { getAssetReviewContentFingerprint, primeAssetReviewContentFingerprints, assetContentFingerprintCache,',
+    '  getStablePackageReviewSourceContentFingerprintAsync, getPackageReviewSourceFingerprint };',
   ].join('\n'), context);
   return { api: context.api, counters };
 }
@@ -624,7 +645,7 @@ test('Add Files: warmed content fingerprints equal the synchronous result, skip 
   }
 });
 
-test('Add Files: warming stops when the operation is no longer current and never stores a result from changed bytes', async t => {
+test('Add Files: warming an operation that is already stale opens, caches and stores nothing', async t => {
   const store = openStore(t);
   const dir = makeDir(t, 'crate-pr1a-fp-cancel-');
   const files = ['a.png', 'b.png'].map(name => path.join(dir, name));
@@ -633,7 +654,54 @@ test('Add Files: warming stops when the operation is no longer current and never
   assert.deepEqual([...await harness.api.primeAssetReviewContentFingerprints(files, () => false)], []);
   assert.equal(harness.counters.promisesOpen, 0);
   assert.equal(harness.api.assetContentFingerprintCache.size, 0);
+  assert.equal(statCacheRowCount(store, 'content-fingerprint'), 0);
   for (const file of files) assert.equal(store.getContentFingerprintCache({ cacheKey: file.toLowerCase(), filePath: file, schemaVersion: 1 }), null);
+});
+
+test('Add Files: sign-out, delete-all or cancellation during an in-flight warming read never writes the path or hash back', async t => {
+  const dir = makeDir(t, 'crate-pr1a-fp-midflight-');
+  const files = ['a.png', 'b.png'].map(name => path.join(dir, name));
+  for (const file of files) fs.writeFileSync(file, `bytes ${file}`);
+  // read 0: while the data chunk is read; read 1: while the end-of-file read is
+  // in flight; close: after the read returned its hash, before the warming
+  // writes either cache.
+  for (const staleAt of ['read 0', 'read 1', 'close']) {
+    const store = openStore(t);
+    let current = true;
+    let harness = null;
+    const goStale = () => {
+      // The operation goes stale and the account's caches are cleared
+      // (sign-out / projects:delete-all) while this I/O is awaited.
+      current = false;
+      store.clearStatCache();
+      harness.api.assetContentFingerprintCache.clear();
+    };
+    harness = createFingerprintHarness(store, {
+      beforeRead(readIndex) { if (staleAt === `read ${readIndex}`) goStale(); },
+      beforeClose() { if (staleAt === 'close' && current) goStale(); },
+    });
+    const primed = [...await harness.api.primeAssetReviewContentFingerprints(files, () => current)];
+    const label = `stale during ${staleAt}`;
+    assert.deepEqual(primed, [], `${label}: nothing reported warmed`);
+    assert.equal(harness.counters.promisesOpen, 1, `${label}: the next file is never opened`);
+    assert.equal(harness.api.assetContentFingerprintCache.size, 0, `${label}: no in-memory entry written back`);
+    assert.equal(statCacheRowCount(store, 'content-fingerprint'), 0, `${label}: no SQLite row written back`);
+    for (const file of files) {
+      assert.equal(store.getContentFingerprintCache({ cacheKey: file.toLowerCase(), filePath: file, schemaVersion: 1 }), null, label);
+    }
+  }
+
+  // The read itself returns no result once its operation went stale mid-read.
+  for (const staleAtRead of [0, 1]) {
+    let current = true;
+    const harness = createFingerprintHarness(openStore(t), { beforeRead(readIndex) { if (readIndex === staleAtRead) current = false; } });
+    const fingerprint = harness.api.getPackageReviewSourceFingerprint(files[0]);
+    assert.equal(await harness.api.getStablePackageReviewSourceContentFingerprintAsync(files[0], fingerprint, 1024 * 1024, () => current), null,
+      `read returns nothing when stale during read ${staleAtRead}`);
+  }
+  const fresh = createFingerprintHarness(openStore(t));
+  const freshResult = await fresh.api.getStablePackageReviewSourceContentFingerprintAsync(files[0], fresh.api.getPackageReviewSourceFingerprint(files[0]), 1024 * 1024, () => true);
+  assert.equal(freshResult.value, contentFingerprintOf(`bytes ${files[0]}`), 'a current read still returns its hash');
 });
 
 test('Add Files: a persisted fingerprint is used only when its live stat equals the fingerprint the write will recompute', async t => {
