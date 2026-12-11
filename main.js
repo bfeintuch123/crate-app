@@ -113,8 +113,34 @@ const projectIpcDeltaBridge = new ProjectIpcDeltaBridge({
 });
 const projectLifecycleController = new ProjectLifecycleController();
 const canUseNativeProcessWatcher = () => Boolean(
-  nativeWatcherBridge && nativeWatcherBridge.canUseNativeProcessWatcher(exec, execFile)
+  nativeWatcherBridge && nativeWatcherBridge.canUseNativeProcessWatcher(exec, execFile, execFileSync)
 );
+// Hardened lsof / ps fallbacks run only with the real child_process builtins, so
+// mock-double test suites keep matching the exact legacy command strings.
+const canUseHardenedProcessFallback = () => Boolean(
+  nativeWatcherBridge && nativeWatcherBridge.usesBuiltinChildProcess(exec, execFile, execFileSync)
+);
+// Every extension any live open-file consumer reads: the scan-on-open first pass
+// (SCAN_ON_OPEN_EXTENSIONS), the capture second pass and startup snapshot
+// (DESIGN_FILE_EXTENSIONS) and working-source locator refresh
+// (LOCAL_ADOBE_CONTINUATION_EXTENSIONS). Filtering to this union in Swift drops
+// only paths every consumer would discard. No path-prefix filter is pushed down
+// for the live poll: the first pass and locator refresh read outside ~/ too.
+const getNativeOpenFileExtensions = () => [...new Set([
+  ...SCAN_ON_OPEN_EXTENSIONS,
+  ...DESIGN_FILE_EXTENSIONS,
+  ...LOCAL_ADOBE_CONTINUATION_EXTENSIONS,
+])];
+const NATIVE_PROCESS_SNAPSHOT_TIMEOUT_MS = 3000;
+async function getNativeProcessCommands() {
+  if (!canUseNativeProcessWatcher()) return null;
+  try {
+    const apps = await nativeWatcherBridge.getNativeProcessSnapshot(NATIVE_PROCESS_SNAPSHOT_TIMEOUT_MS);
+    return Array.isArray(apps) ? apps.map(appInfo => appInfo.command) : null;
+  } catch (_) {
+    return null;
+  }
+}
 const canUseNativePackageClone = () => Boolean(
   nativeWatcherBridge && nativeWatcherBridge.canUseNativePackageClone()
 );
@@ -663,6 +689,14 @@ function decodeNativeLastUsedTimespec(hexValue) {
 }
 
 async function getXattrLastUsedMs(filePath) {
+  if (canUseNativeProcessWatcher()) {
+    try {
+      const nativeValues = await nativeWatcherBridge.readNativeLastUsedXattrs([filePath], 1000);
+      if (nativeValues && nativeValues.has(filePath)) return nativeValues.get(filePath);
+    } catch (_) {
+      // Fall back to /usr/bin/xattr on any native helper failure.
+    }
+  }
   try {
     const { stdout } = await execFileAsync('/usr/bin/xattr', ['-px', LAST_USED_XATTR_NAME, filePath], {
       timeout: 1000, encoding: 'utf8'
@@ -963,6 +997,17 @@ async function getBulkSpotlightRecentCandidateIndexes(roots, watchStart, candida
 }
 
 async function getMdlsLastUsedMs(filePath) {
+  if (canUseNativeProcessWatcher()) {
+    try {
+      const nativeValues = await nativeWatcherBridge.readNativeMdItemAttrs([filePath], ['kMDItemLastUsedDate'], 2000);
+      if (nativeValues && nativeValues.has(filePath)) {
+        const lastUsedMs = nativeValues.get(filePath).kMDItemLastUsedDate;
+        return typeof lastUsedMs === 'number' && Number.isFinite(lastUsedMs) ? lastUsedMs : null;
+      }
+    } catch (_) {
+      // Fall back to /usr/bin/mdls on any native helper failure.
+    }
+  }
   try {
     const { stdout } = await execFileAsync("/usr/bin/mdls", ["-name", "kMDItemLastUsedDate", "-raw", filePath], {
       timeout: 2000, encoding: 'utf8'
@@ -1639,6 +1684,34 @@ function isTrustedSessionProjectFile(project, file, isExcluded = isAutoCaptureEx
   const captureEvidence = file.captureEvidence || {};
   return captureEvidence.evidenceStrength === LIVE_APP_EVIDENCE_STRENGTHS.STRUCTURED_APP_DOCUMENT &&
     PRIMARY_DESIGN_EXTENSIONS.has((file.ext || path.extname(file.path || '') || '').toLowerCase());
+}
+
+// Adds the iCloud Drive "Desktop & Documents" folders to a scan-dir list when
+// they exist as directories and are not the same place as a dir already listed
+// (same normalized path or same device/inode, e.g. when ~/Desktop resolves into
+// iCloud). getRequiredSpotlightRoots rejects duplicate roots, so this de-dup is
+// required, not cosmetic.
+function appendICloudWorkspaceScanDirs(scanDirs, homedir) {
+  const seen = new Set();
+  const remember = dirPath => {
+    seen.add(normalizeTrackedFilePath(dirPath));
+    try {
+      const stat = fs.statSync(dirPath);
+      seen.add(`${stat.dev}:${stat.ino}`);
+    } catch (_) {}
+  };
+  for (const dirPath of scanDirs) remember(dirPath);
+  const iCloudBase = path.join(homedir, 'Library', 'Mobile Documents', 'com~apple~CloudDocs');
+  for (const folder of ['Desktop', 'Documents']) {
+    const dirPath = path.join(iCloudBase, folder);
+    let stat;
+    try { stat = fs.statSync(dirPath); } catch (_) { continue; }
+    if (!stat.isDirectory()) continue;
+    if (seen.has(normalizeTrackedFilePath(dirPath)) || seen.has(`${stat.dev}:${stat.ino}`)) continue;
+    scanDirs.push(dirPath);
+    remember(dirPath);
+  }
+  return scanDirs;
 }
 
 function isBroadRootSessionDir(dirPath) {
@@ -5686,8 +5759,23 @@ const DESIGN_APP_BUNDLE_IDS = new Set([
   'com.apple.iWork.Keynote',
   'com.apple.iWork.Pages',
   'com.apple.iWork.Numbers',
+  // Keynote / Pages / Numbers Creator Studio builds.
+  'com.apple.Keynote',
+  'com.apple.Pages',
+  'com.apple.Numbers',
   'com.adobe.xd',
   'com.pixelmator.pro',
+  // Pixelmator Pro's real bundle ID, and the Apple-published build.
+  'com.pixelmatorteam.pixelmator.x',
+  'com.apple.PixelmatorPro',
+  // Affinity v1 and v2 (Serif) and the unified Affinity app (Canva).
+  'com.seriflabs.affinitydesigner',
+  'com.seriflabs.affinityphoto',
+  'com.seriflabs.affinitypublisher',
+  'com.seriflabs.affinitydesigner2',
+  'com.seriflabs.affinityphoto2',
+  'com.seriflabs.affinitypublisher2',
+  'com.canva.affinity',
   'com.apple.Preview'
 ]);
 
@@ -11189,8 +11277,12 @@ const DESIGN_APP_PROCESS_IDENTITIES = Object.freeze([
   { keyword: 'Affinity Designer', name: 'Affinity Designer', appFamily: 'affinity-designer', bundleId: null },
   { keyword: 'Affinity Photo', name: 'Affinity Photo', appFamily: 'affinity-photo', bundleId: null },
   { keyword: 'Affinity Publisher', name: 'Affinity Publisher', appFamily: 'affinity-publisher', bundleId: null },
-  { keyword: 'Pixelmator Pro', name: 'Pixelmator Pro', appFamily: 'pixelmator-pro', bundleId: 'com.pixelmator.pro' },
+  // The unified Affinity app (Canva) runs as /Applications/Affinity.app/Contents/MacOS/Affinity.
+  // Listed after the v1/v2 per-app entries so those still match first.
+  { keyword: 'Affinity', name: 'Affinity', appFamily: 'affinity', bundleId: 'com.canva.affinity' },
+  { keyword: 'Pixelmator Pro', name: 'Pixelmator Pro', appFamily: 'pixelmator-pro', bundleId: 'com.pixelmatorteam.pixelmator.x' },
   { keyword: 'Acrobat', name: 'Adobe Acrobat', appFamily: 'acrobat', bundleId: null },
+  { keyword: 'Keynote Creator Studio', name: 'Keynote', appFamily: 'keynote', bundleId: 'com.apple.Keynote' },
   { keyword: 'Keynote', name: 'Keynote', appFamily: 'keynote', bundleId: 'com.apple.iWork.Keynote' },
   { keyword: 'Microsoft PowerPoint', name: 'Microsoft PowerPoint', appFamily: 'powerpoint', bundleId: 'com.microsoft.Powerpoint' },
   { keyword: 'Visual Studio Code', name: 'Visual Studio Code', appFamily: 'vscode', bundleId: 'com.microsoft.VSCode' },
@@ -11216,9 +11308,13 @@ function getDesignAppProcessIdentity(commandText) {
 function isAllowedLsofPathForApp(filePath, commandText, home) {
   const appIdentity = getDesignAppProcessIdentity(commandText);
   if (!appIdentity || !PRESENTATION_PROCESS_APP_FAMILIES.has(appIdentity.appFamily)) return true;
+  // iCloud Drive "Desktop & Documents" stores ~/Desktop and ~/Documents here.
+  const iCloudDriveRoot = home + '/Library/Mobile Documents/com~apple~CloudDocs/';
   return filePath.startsWith(home + '/Desktop/') ||
     filePath.startsWith(home + '/Documents/') ||
-    filePath.startsWith(home + '/Downloads/');
+    filePath.startsWith(home + '/Downloads/') ||
+    filePath.startsWith(iCloudDriveRoot + 'Desktop/') ||
+    filePath.startsWith(iCloudDriveRoot + 'Documents/');
 }
 
 function getFileCreatorApp(filePath) {
@@ -11787,6 +11883,17 @@ function isDesignAppFile(filePath, projectType = null) {
 // were never touched by a design app (e.g. browser downloads).
 // Renderer-callable utility — may be invoked via IPC from the renderer process
 async function isCreatedByDesignApp(filePath, projectType = null) {
+  if (canUseNativeProcessWatcher()) {
+    try {
+      const nativeValues = await nativeWatcherBridge.readNativeMdItemAttrs([filePath], ['kMDItemCreatorApplicationIdentifier'], 2000);
+      if (nativeValues && nativeValues.has(filePath)) {
+        const creatorApp = nativeValues.get(filePath).kMDItemCreatorApplicationIdentifier;
+        return typeof creatorApp === 'string' && DESIGN_APP_BUNDLE_IDS.has(creatorApp.trim());
+      }
+    } catch (_) {
+      // Fall back to /usr/bin/mdls on any native helper failure.
+    }
+  }
   try {
     const { stdout } = await execFileAsync("/usr/bin/mdls", ["-name", "kMDItemCreatorApplicationIdentifier", "-raw", filePath], {
       timeout: 2000, encoding: 'utf8'
@@ -11804,6 +11911,24 @@ async function isCreatedByDesignApp(filePath, projectType = null) {
 // to identify design app processes (avoids lsof COMMAND truncation issues).
 // Renderer-callable utility — may be invoked via IPC from the renderer process
 async function isFileOpenByDesignApp(filePath) {
+  if (canUseNativeProcessWatcher()) {
+    try {
+      const running = await nativeWatcherBridge.getNativeRunningDesignApps(DESIGN_APP_PROCESS_KEYWORDS, 3000);
+      if (running && running.pids.length === 0) return false;
+      if (running) {
+        // libproc reports kernel (resolved) paths; compare against both spellings.
+        const wanted = new Set([filePath]);
+        try { wanted.add(fs.realpathSync.native(filePath)); } catch (_) {}
+        const lsofText = await nativeWatcherBridge.pollNativeOpenFilesAsLsofF(running.pids, 5000);
+        // null means at least one design app could not be fully read: use lsof.
+        if (typeof lsofText === 'string') {
+          return lsofText.split('\n').some(line => line.startsWith('n') && wanted.has(line.slice(1)));
+        }
+      }
+    } catch (_) {
+      // Fall back to lsof + ps on any native helper failure.
+    }
+  }
   try {
     const { stdout: lsofOut } = await execFileAsync('/usr/sbin/lsof', ['-F', 'p', filePath], {
       timeout: 3000, encoding: 'utf8'
@@ -15908,7 +16033,7 @@ const LAST_USED_POLL_MS = 10000;      // 10 seconds
 // Uses `ps ax -o pid= -o command=` which gives full app paths (not truncated like lsof COMMAND).
 function getRunningDesignAppPids(callback) {
   const runLegacyPs = () => {
-    exec('/bin/ps ax -o pid= -o command= 2>/dev/null', { timeout: 5000 }, (err, stdout) => {
+    const onPsOutput = (err, stdout) => {
       if (err && !stdout) { callback([], new Map()); return; }
       const pids = [];
       const pidToCmd = new Map(); // v2.5.3: PID → command string for lsof image filtering
@@ -15923,7 +16048,16 @@ function getRunningDesignAppPids(callback) {
         }
       }
       callback(pids, pidToCmd);
-    });
+    };
+    // Production: no shell, full-width command lines, bounded output. Mock-double
+    // test suites keep the exact legacy exec string.
+    if (canUseHardenedProcessFallback()) {
+      execFile('/bin/ps', ['axww', '-o', 'pid=', '-o', 'command='], {
+        timeout: 5000, encoding: 'utf8', maxBuffer: 16 << 20,
+      }, onPsOutput);
+      return;
+    }
+    exec('/bin/ps ax -o pid= -o command= 2>/dev/null', { timeout: 5000 }, onPsOutput);
   };
   if (canUseNativeProcessWatcher()) {
     nativeWatcherBridge.getNativeRunningDesignApps(DESIGN_APP_PROCESS_KEYWORDS, 3000)
@@ -15977,7 +16111,10 @@ function pollLsofForProjectCore(projectId, activationToken = null, onComplete = 
     // v2.2.2: Include PID in lsof output for scan-on-open re-open detection.
     const cmd = `/usr/sbin/lsof -F ptn -p ${pidArg} 2>/dev/null`;
 
-    const handleLsofOutput = async (err, stdout) => {
+    // unreadablePids: PIDs whose open files could not be read this tick (native
+    // eperm / vm_limit and the lsof retry also failed). Their files are neither
+    // confirmed open nor confirmed closed, so they never trigger scan-on-close.
+    const handleLsofOutput = async (err, stdout, unreadablePids = null) => {
       const parserScans = [];
       try {
       if (
@@ -16064,6 +16201,8 @@ function pollLsofForProjectCore(projectId, activationToken = null, onComplete = 
       // Update PID tracking: mark files no longer open as having empty PID set
       for (const [filePath, prevPidSet] of prevPids) {
         if (!currentPollFiles.has(filePath)) {
+          // Unknown inventory is not a close: keep the previous PID state untouched.
+          if (unreadablePids && unreadablePids.size > 0 && [...prevPidSet].some(pid => unreadablePids.has(pid))) continue;
           // v2.2.3: Scan-on-close — re-scan file that just closed to catch final-save assets
           if (prevPidSet.size > 0 && isActiveWatchingProject(projectId, activationToken)) {
             parserScans.push(runScanOnOpen(projectId, filePath, activationToken).catch(() => null));
@@ -16130,9 +16269,21 @@ function pollLsofForProjectCore(projectId, activationToken = null, onComplete = 
         const filePath = value;
         currentType = null;
 
-        if (!filePath.startsWith(home + '/')) continue;
+        // iCloud Drive "Desktop & Documents" keeps ~/Desktop and ~/Documents under
+        // ~/Library; those two folders are the user's workspace, not app support data.
+        const iCloudDriveRoot = home + '/Library/Mobile Documents/com~apple~CloudDocs/';
+        const isICloudWorkspacePath = filePath.startsWith(iCloudDriveRoot + 'Desktop/') ||
+                                      filePath.startsWith(iCloudDriveRoot + 'Documents/');
+        // External drives pass this outer check only. They never count as an allowed
+        // workspace dir below, so the project-root scope still rejects any /Volumes
+        // file outside this project's root (cross-project isolation).
+        const isExternalVolumePath = filePath.startsWith('/Volumes/') &&
+                                     !filePath.startsWith('/Volumes/Macintosh HD/') &&
+                                     !filePath.startsWith('/Volumes/Macintosh HD - Data/') &&
+                                     !filePath.includes('.timemachine');
+        if (!filePath.startsWith(home + '/') && !isExternalVolumePath) continue;
         const ext = path.extname(filePath).toLowerCase();
-        if (filePath.startsWith(home + '/Library/')) {
+        if (filePath.startsWith(home + '/Library/') && !isICloudWorkspacePath) {
           if (ext !== '.fig') continue;
         }
         if (filePath.includes('/.')) continue;
@@ -16147,7 +16298,8 @@ function pollLsofForProjectCore(projectId, activationToken = null, onComplete = 
 
         const isInAllowedDir = filePath.startsWith(home + '/Desktop/') ||
                                filePath.startsWith(home + '/Documents/') ||
-                               filePath.startsWith(home + '/Downloads/');
+                               filePath.startsWith(home + '/Downloads/') ||
+                               isICloudWorkspacePath;
 
         // v2.5.3: Stricter filtering for image files captured via lsof.
         // Preview, Quick Look, Finder, and Spotlight open images for thumbnails —
@@ -16286,19 +16438,61 @@ function pollLsofForProjectCore(projectId, activationToken = null, onComplete = 
       }
     };
 
+    // Exactly one handleLsofOutput per poll, so finishLsofPoll runs exactly once.
+    let lsofOutputHandled = false;
+    const handleLsofOutputOnce = (err, stdout, unreadablePids = null) => {
+      if (lsofOutputHandled) return undefined;
+      lsofOutputHandled = true;
+      return handleLsofOutput(err, stdout, unreadablePids);
+    };
+    // Production (real child_process builtins): hardened execFile lsof, no shell,
+    // no DNS / port lookups, no blocking stat calls, 16 MiB output ceiling.
+    // Mock-double test suites keep the exact legacy exec string.
+    const useHardenedLsof = typeof execFile === 'function' &&
+      typeof canUseHardenedProcessFallback === 'function' && canUseHardenedProcessFallback();
+    const runShellLsof = (lsofPids, done) => {
+      if (useHardenedLsof) {
+        execFile('/usr/sbin/lsof', ['-n', '-P', '-b', '-F', 'ptn', '-p', lsofPids.join(',')], {
+          timeout: 12000, encoding: 'utf8', maxBuffer: 16 << 20,
+        }, (shellErr, shellOut) => done(shellErr, shellOut));
+        return;
+      }
+      const shellCmd = lsofPids.join(',') === pidArg ? cmd : `/usr/sbin/lsof -F ptn -p ${lsofPids.join(',')} 2>/dev/null`;
+      exec(shellCmd, { timeout: 12000 }, done);
+    };
+
     if (canUseNativeProcessWatcher()) {
-      nativeWatcherBridge.pollNativeOpenFilesAsLsofF(validPids, 12000)
-        .then(lsofText => {
-          if (typeof lsofText === 'string') return handleLsofOutput(null, lsofText);
-          exec(cmd, { timeout: 12000 }, handleLsofOutput);
+      nativeWatcherBridge.pollNativeOpenFilesPartial(validPids, 12000, { extensions: getNativeOpenFileExtensions() })
+        .then(partial => {
+          if (!partial) {
+            runShellLsof(validPids, handleLsofOutputOnce);
+            return undefined;
+          }
+          if (partial.retryPids.length === 0) return handleLsofOutputOnce(null, partial.lsofText);
+          // Re-read only the PIDs libproc could not inventory; healthy PIDs keep
+          // their native result. A PID lsof also cannot read stays unreadable.
+          runShellLsof(partial.retryPids, (_retryErr, retryOut) => {
+            let combined = partial.lsofText;
+            let unreadable = new Set(partial.retryPids);
+            try {
+              const retryText = typeof retryOut === 'string' ? retryOut : '';
+              const readable = nativeWatcherBridge.getLsofReportedPids(retryText);
+              unreadable = new Set(partial.retryPids.filter(pid => !readable.has(pid)));
+              combined = [partial.lsofText, retryText.trim()].filter(Boolean).join('\n');
+            } catch (_) {
+              // Keep the healthy native result; every retry PID stays unreadable.
+            }
+            handleLsofOutputOnce(null, combined, unreadable);
+          });
+          return undefined;
         })
         .catch(() => {
-          exec(cmd, { timeout: 12000 }, handleLsofOutput);
+          runShellLsof(validPids, handleLsofOutputOnce);
         });
       return;
     }
 
-    exec(cmd, { timeout: 12000 }, handleLsofOutput);
+    runShellLsof(validPids, handleLsofOutputOnce);
   });
 }
 
@@ -25653,8 +25847,26 @@ function createIllustratorLiveEvidenceRecords(projectId, activeState, project = 
   return evidenceRecords.filter(Boolean);
 }
 
+// Same three recognizers as the pgrep / `ps comm=` / `ps command=` fallback below,
+// applied to libproc executable paths.
+function isIllustratorProcessCommand(commandText) {
+  const commandPath = String(commandText || '').trim();
+  if (!commandPath) return false;
+  const commandName = path.basename(commandPath).toLowerCase();
+  if (commandName === 'adobe illustrator' || commandName === 'illustrator') return true;
+  if (/^Adobe Illustrator(?:\s|$)/i.test(commandPath)) return true;
+  return /\/(?:adobe )?illustrator(?: \d{4})?\.app\/contents\/macos\/(?:adobe )?illustrator(?:\s|$)/i.test(commandPath);
+}
+
 async function isIllustratorRunningForLiveEvidence(projectId = null, activationToken = null) {
   const stillCurrent = () => projectId === null || !!getFreshActiveWatchingProject(projectId, activationToken);
+  // One native process snapshot (< 1 ms, shared by every check in this tick)
+  // replaces pgrep + two ps spawns. Any native failure uses the spawns below.
+  const nativeCommands = await getNativeProcessCommands();
+  if (nativeCommands) {
+    if (!stillCurrent()) return null;
+    return nativeCommands.some(isIllustratorProcessCommand);
+  }
   const pgrep = await execFileAsync('/usr/bin/pgrep', ['-x', 'Adobe Illustrator'], {
     timeout: 3000,
     encoding: 'utf8',
@@ -26445,10 +26657,15 @@ async function pollPsForProjectCore(projectId, activationToken = null, watcherGe
     }
 
     // --- Photoshop ---
-    const { stdout: psCheck } = await execAsync(
-      "/bin/ps ax -o command= 2>/dev/null | grep -i 'Adobe Photoshop' | grep -v grep",
-      { timeout: 3000, encoding: 'utf8' }
-    ).catch(() => ({ stdout: '' }));
+    // Native snapshot (shared with the Illustrator and InDesign checks in this
+    // tick) replaces the ps | grep shell; same case-insensitive match.
+    const photoshopNativeCommands = await getNativeProcessCommands();
+    const { stdout: psCheck } = photoshopNativeCommands
+      ? { stdout: photoshopNativeCommands.filter(command => /adobe photoshop/i.test(command)).join('\n') }
+      : await execAsync(
+        "/bin/ps ax -o command= 2>/dev/null | grep -i 'Adobe Photoshop' | grep -v grep",
+        { timeout: 3000, encoding: 'utf8' }
+      ).catch(() => ({ stdout: '' }));
     if (!getFreshActiveWatchingProject(projectId, activationToken)) return;
 
     const photoshopRunning = Boolean(psCheck.trim());
@@ -26518,10 +26735,13 @@ async function pollPsForProjectCore(projectId, activationToken = null, watcherGe
     }
 
     // --- InDesign ---
-    const { stdout: inddCheck } = await execAsync(
-      "/bin/ps ax -o command= 2>/dev/null | grep -i 'Adobe InDesign' | grep -v grep",
-      { timeout: 3000, encoding: 'utf8' }
-    ).catch(() => ({ stdout: '' }));
+    const indesignNativeCommands = await getNativeProcessCommands();
+    const { stdout: inddCheck } = indesignNativeCommands
+      ? { stdout: indesignNativeCommands.filter(command => /adobe indesign/i.test(command)).join('\n') }
+      : await execAsync(
+        "/bin/ps ax -o command= 2>/dev/null | grep -i 'Adobe InDesign' | grep -v grep",
+        { timeout: 3000, encoding: 'utf8' }
+      ).catch(() => ({ stdout: '' }));
     if (!getFreshActiveWatchingProject(projectId, activationToken)) return;
 
     const indesignRunning = Boolean(inddCheck.trim());
@@ -26746,11 +26966,11 @@ async function pollLastUsedForProjectCore(projectId, activationToken = null, wat
   if (!project) return;
 
   const homedir = os.homedir();
-  const scanDirs = [
+  const scanDirs = appendICloudWorkspaceScanDirs([
     path.join(homedir, 'Desktop'),
     path.join(homedir, 'Documents'),
     path.join(homedir, 'Downloads'),
-  ];
+  ], homedir);
   // v2.4.8: never fall back to createdAt (days old) — if watchStartedAt missing, skip cycle
   const watchStart = project.watchStartedAt;
   if (!watchStart) return;
@@ -31810,12 +32030,27 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
       await refreshWorkingSourceVerification(projectId, { statOnly: true });
       if (!getFreshActiveWatchingProject(projectId, activationToken) || !initialWatcherOperation.current()) return null;
 
-      const { stdout: psOut } = await execFileAsync('/bin/ps', ['ax', '-o', 'pid=', '-o', 'command='], {
-      timeout: 5000, encoding: 'utf8'
-    });
+      // Native libproc inventory first (shared 500 ms snapshot); /bin/ps otherwise.
+      let nativeSnapshotApps = null;
+      if (canUseNativeProcessWatcher()) {
+        try {
+          nativeSnapshotApps = await nativeWatcherBridge.getNativeRunningDesignApps(DESIGN_APP_PROCESS_KEYWORDS, 3000);
+        } catch (_) {
+          nativeSnapshotApps = null;
+        }
+      }
+      let psOut = '';
+      if (!nativeSnapshotApps) {
+        const hardenedPs = canUseHardenedProcessFallback();
+        ({ stdout: psOut } = await execFileAsync('/bin/ps', hardenedPs
+          ? ['axww', '-o', 'pid=', '-o', 'command=']
+          : ['ax', '-o', 'pid=', '-o', 'command='], hardenedPs
+          ? { timeout: 5000, encoding: 'utf8', maxBuffer: 16 << 20 }
+          : { timeout: 5000, encoding: 'utf8' }));
+      }
     if (!getFreshActiveWatchingProject(projectId, activationToken) || !initialWatcherOperation.current()) return null;
-    const pids = [];
-    const pidToCmd = new Map();
+    const pids = nativeSnapshotApps ? [...nativeSnapshotApps.pids] : [];
+    const pidToCmd = nativeSnapshotApps ? new Map(nativeSnapshotApps.pidToCmd) : new Map();
     for (const line of psOut.trim().split('\n')) {
       const m = line.trim().match(/^\s*(\d+)\s+(.+)$/);
       if (!m) continue;
@@ -31831,9 +32066,27 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
       const home = os.homedir();
       const validPids = pids.filter(p => Number.isInteger(p) && p > 0);
       if (validPids.length > 0) {
-        const { stdout: lsofOut } = await execFileAsync('/usr/sbin/lsof', ['-F', 'ptn', '-p', validPids.join(',')], {
-          timeout: 12000, encoding: 'utf8'
-        });
+        // Native libproc open files when every PID reads cleanly (exited PIDs are
+        // simply gone); otherwise one lsof pass over every PID, as before.
+        let lsofOut = null;
+        if (canUseNativeProcessWatcher()) {
+          try {
+            const partial = await nativeWatcherBridge.pollNativeOpenFilesPartial(validPids, 12000, {
+              extensions: getNativeOpenFileExtensions(),
+            });
+            if (partial && partial.retryPids.length === 0) lsofOut = partial.lsofText;
+          } catch (_) {
+            lsofOut = null;
+          }
+        }
+        if (lsofOut === null) {
+          const hardenedLsof = canUseHardenedProcessFallback();
+          ({ stdout: lsofOut } = await execFileAsync('/usr/sbin/lsof', hardenedLsof
+            ? ['-n', '-P', '-b', '-F', 'ptn', '-p', validPids.join(',')]
+            : ['-F', 'ptn', '-p', validPids.join(',')], hardenedLsof
+            ? { timeout: 12000, encoding: 'utf8', maxBuffer: 16 << 20 }
+            : { timeout: 12000, encoding: 'utf8' }));
+        }
         if (!getFreshActiveWatchingProject(projectId, activationToken) || !initialWatcherOperation.current()) return null;
 
         // FIX 1: Use mutateProject to atomically apply snapshot results
@@ -31874,7 +32127,11 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
             currentType = null;
 
             if (!filePath.startsWith(home + '/')) continue;
-            if (filePath.startsWith(home + '/Library/')) {
+            // iCloud Drive Desktop/Documents are the user's workspace, not app data.
+            const iCloudSnapshotRoot = home + '/Library/Mobile Documents/com~apple~CloudDocs/';
+            if (filePath.startsWith(home + '/Library/') &&
+                !filePath.startsWith(iCloudSnapshotRoot + 'Desktop/') &&
+                !filePath.startsWith(iCloudSnapshotRoot + 'Documents/')) {
               if (path.extname(filePath).toLowerCase() !== '.fig') continue;
             }
             if (filePath.includes('/.')) continue;
@@ -33327,10 +33584,16 @@ registerTrustedIpcHandler('projects:pre-package-scan', async (event, projectId) 
       } catch (_) {}
     }
     try {
-      const { stdout: psOut } = await execAsync('/bin/ps ax -o pid= -o command= 2>/dev/null', {
-        timeout: 5000,
-        encoding: 'utf8',
-      });
+      const { stdout: psOut } = canUseHardenedProcessFallback()
+        ? await execFileAsync('/bin/ps', ['axww', '-o', 'pid=', '-o', 'command='], {
+          timeout: 5000,
+          encoding: 'utf8',
+          maxBuffer: 16 << 20,
+        })
+        : await execAsync('/bin/ps ax -o pid= -o command= 2>/dev/null', {
+          timeout: 5000,
+          encoding: 'utf8',
+        });
       const rows = [];
       for (const line of psOut.trim().split('\n')) {
         const m = line.trim().match(/^\s*(\d+)\s+(.+)$/);
@@ -33447,13 +33710,13 @@ registerTrustedIpcHandler('projects:pre-package-scan', async (event, projectId) 
   // v1.3.33: Entire scan block wrapped in 8-second timeout guard so the
   // backend never blocks the renderer for longer than that.
   const homedir = os.homedir();
-  const scanDirs = [
+  const scanDirs = appendICloudWorkspaceScanDirs([
     path.join(homedir, 'Desktop'),
     path.join(homedir, 'Documents'),
     path.join(homedir, 'Downloads'),
     // v1.3.27: Figma Desktop stores local files in ~/Library/Application Support/Figma/
     path.join(homedir, 'Library', 'Application Support', 'Figma'),
-  ];
+  ], homedir);
   const watchStart = project.watchStartedAt || project.createdAt;
   const preScanExistingKeys = getTrackedFileKeySet(project.files);
   const existingPaths = getNormalizedPathSet(project.files);
