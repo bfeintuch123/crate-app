@@ -6072,6 +6072,24 @@ function noteDependencyOwnerOnRows(rows, assetPath, ownerPath) {
   for (const row of rows || []) if (normalizeTrackedFilePath(row?.path) === key) changed = noteDependencyOwner(row, ownerPath) || changed;
   return changed;
 }
+// noteDependencyOwnerOnRows for many [assetPath, ownerPath] notes over one set
+// of rows: each row path is normalized once instead of once per note. Notes
+// apply in order and each note's rows in row order, the same sequence of
+// noteDependencyOwner calls as one noteDependencyOwnerOnRows call per note
+// (which never changes a row's path).
+function noteDependencyOwnersOnRows(rows, notes) {
+  const rowsByKey = new Map();
+  for (const row of rows || []) {
+    const rowKey = normalizeTrackedFilePath(row?.path);
+    const matches = rowsByKey.get(rowKey);
+    if (matches) matches.push(row); else rowsByKey.set(rowKey, [row]);
+  }
+  let changed = false;
+  for (const [assetPath, ownerPath] of notes || []) {
+    for (const row of rowsByKey.get(normalizeTrackedFilePath(assetPath)) || []) changed = noteDependencyOwner(row, ownerPath) || changed;
+  }
+  return changed;
+}
 // Guard for scans run on a working file's behalf (G1/G3/G4). Nothing is read or
 // admitted on behalf of an excluded document or of a row withheld with one. The
 // Photoshop parse passes `excludedAssetDocuments: false`: it keeps reading an
@@ -10271,6 +10289,105 @@ function getAssetReviewContentFingerprint(file) {
     assetContentFingerprintCache.set(key, value);
     return value;
   } catch (_) { return null; }
+}
+
+// Add Files computes each selected media asset's content fingerprint inside its
+// synchronous project write (getAssetReviewContentFingerprint), which used to
+// read and hash every selected file on the main thread there. This warms the
+// same in-memory entry first, off the main thread: from the persisted
+// 'content-fingerprint' cache when the file's live stat still equals the
+// stored one in all five identity fields, otherwise by an async read that is
+// held to the same stability checks as the synchronous read. The synchronous
+// function is unchanged: it recomputes the live fingerprint and uses a warmed
+// entry only under that exact fingerprint, so a file that changed after
+// warming is read again there, as before. Warming never decides membership.
+const ASSET_REVIEW_CONTENT_FINGERPRINT_SCHEMA = 1;
+const ASSET_REVIEW_CONTENT_FINGERPRINT_PRIME_LIMIT = 256;
+
+function rememberAssetContentFingerprint(key, value) {
+  if (assetContentFingerprintCache.has(key)) return;
+  if (assetContentFingerprintCache.size >= 256) assetContentFingerprintCache.delete(assetContentFingerprintCache.keys().next().value);
+  assetContentFingerprintCache.set(key, value);
+}
+
+function isPersistedAssetContentFingerprintCurrent(value, source, liveStat) {
+  if (!isPackageContentFingerprint(value) || !source || !liveStat) return false;
+  const live = serializePackageReviewStat(liveStat);
+  return ['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs'].every(field => live[field] === source[field]) &&
+    value.startsWith(`${source.size}:`);
+}
+
+async function getStablePackageReviewSourceContentFingerprintAsync(sourcePath, expectedFingerprint, maxBytes, isCurrent) {
+  if (!packageReviewFingerprintsMatch(expectedFingerprint, getPackageReviewSourceFingerprint(sourcePath))) return null;
+  const noFollow = Number.isInteger(fs.constants.O_NOFOLLOW) ? fs.constants.O_NOFOLLOW : 0;
+  let handle = null;
+  try {
+    handle = await fs.promises.open(sourcePath, fs.constants.O_RDONLY | noFollow);
+    const beforeStat = await handle.stat({ bigint: true });
+    if (!beforeStat.isFile() ||
+        !packageReviewFingerprintsMatch(expectedFingerprint.source, serializePackageReviewStat(beforeStat)) ||
+        beforeStat.size > BigInt(maxBytes)) return null;
+    const hash = crypto.createHash('sha256');
+    const buffer = Buffer.allocUnsafe(1024 * 1024);
+    let size = 0;
+    for (let chunk = 0; ; chunk += 1) {
+      // A full lease check per chunk would reread the project store per MiB.
+      if (chunk % 32 === 0 && !isCurrent()) return null;
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
+      if (bytesRead === 0) break;
+      if (size + bytesRead > maxBytes) return null;
+      hash.update(buffer.subarray(0, bytesRead));
+      size += bytesRead;
+    }
+    const afterStat = await handle.stat({ bigint: true });
+    if (!packageReviewFingerprintsMatch(expectedFingerprint.source, serializePackageReviewStat(afterStat))) return null;
+    if (!packageReviewFingerprintsMatch(expectedFingerprint, getPackageReviewSourceFingerprint(sourcePath))) return null;
+    return { value: `${size}:${hash.digest('hex')}`, stat: beforeStat };
+  } catch (_) {
+    return null;
+  } finally {
+    if (handle) { try { await handle.close(); } catch (_) {} }
+  }
+}
+
+async function primeAssetReviewContentFingerprints(filePaths, isCurrent = () => true) {
+  const primed = [];
+  for (const filePath of (Array.isArray(filePaths) ? filePaths : []).slice(0, ASSET_REVIEW_CONTENT_FINGERPRINT_PRIME_LIMIT)) {
+    if (!isCurrent()) return primed;
+    if (typeof filePath !== 'string' || !path.isAbsolute(filePath)) continue;
+    const ext = path.extname(filePath).toLowerCase();
+    if (!EMBEDDED_MEDIA_EXTENSIONS.has(ext)) continue;
+    const candidate = { path: filePath, name: path.basename(filePath), ext, source: 'manual-browse' };
+    if (inferProjectFileRole(candidate) !== 'asset' || isDeferredFigmaAssetFile(candidate)) continue;
+    try {
+      const fingerprint = getPackageReviewSourceFingerprint(filePath);
+      if (fingerprint.state !== 'present' || BigInt(fingerprint.source.size) > BigInt(MAX_PARSE_FILE_SIZE)) continue;
+      const key = JSON.stringify(fingerprint);
+      if (assetContentFingerprintCache.has(key)) { primed.push('memory'); continue; }
+      const persisted = typeof store?.getContentFingerprintCache === 'function'
+        ? store.getContentFingerprintCache({ cacheKey: fingerprint.normalizedPath, filePath, schemaVersion: ASSET_REVIEW_CONTENT_FINGERPRINT_SCHEMA })
+        : null;
+      if (persisted && isPersistedAssetContentFingerprintCurrent(persisted.payload, fingerprint.source, persisted.stat)) {
+        rememberAssetContentFingerprint(key, persisted.payload);
+        primed.push('persisted');
+        continue;
+      }
+      const hashed = await getStablePackageReviewSourceContentFingerprintAsync(filePath, fingerprint, MAX_PARSE_FILE_SIZE, isCurrent);
+      if (!hashed) continue;
+      rememberAssetContentFingerprint(key, hashed.value);
+      if (typeof store?.setContentFingerprintCache === 'function') {
+        store.setContentFingerprintCache({
+          cacheKey: fingerprint.normalizedPath,
+          filePath,
+          schemaVersion: ASSET_REVIEW_CONTENT_FINGERPRINT_SCHEMA,
+          stat: hashed.stat,
+          payload: hashed.value,
+        });
+      }
+      primed.push('hashed');
+    } catch (_) {}
+  }
+  return primed;
 }
 function createAssetReviewExclusionContext(project) {
   return {
@@ -32988,6 +33105,10 @@ registerTrustedIpcHandler('projects:add-files', async (event, projectId, request
         .filter(([normalizedPath, filePath]) => normalizedPath && typeof filePath === 'string' && filePath)
     ).values()];
     const newSourcePaths = [];
+    // Hash selected media off the main thread before the synchronous write
+    // below. A selection with no media file keeps its previous timing exactly.
+    const primeCandidates = filePaths.filter(filePath => EMBEDDED_MEDIA_EXTENSIONS.has(path.extname(filePath).toLowerCase()));
+    if (primeCandidates.length > 0) await primeAssetReviewContentFingerprints(primeCandidates, () => operation.current());
     const result = mutateProject(projectId, (project) => {
       if (!operation.current()) return null;
       const acceptedByKey = new Map();
@@ -32996,6 +33117,11 @@ registerTrustedIpcHandler('projects:add-files', async (event, projectId, request
         const key = getTrackedFileDedupKey(file);
         if (key && !acceptedByKey.has(key)) acceptedByKey.set(key, file);
       }
+      // First pending row per key, so each selected file finds its pending row
+      // and decides whether to filter the pending list without rescanning it.
+      // A key leaves this index when its rows are filtered out, exactly as a
+      // rescan of the filtered list would no longer find them.
+      let pendingByKey = null;
       for (const filePath of filePaths) {
         const fileEntry = {
           path: filePath,
@@ -33010,14 +33136,26 @@ registerTrustedIpcHandler('projects:add-files', async (event, projectId, request
         const includedFingerprint = getAssetReviewContentFingerprint(authorizedFile);
         if (includedFingerprint) authorizedFile.individualContentInclude = includedFingerprint;
         delete authorizedFile.individualContentExclusion;
-        const pendingFile = (project.pendingFiles || []).find(file => getTrackedFileDedupKey(file) === key);
+        if (!pendingByKey) {
+          pendingByKey = new Map();
+          for (const file of project.pendingFiles || []) {
+            const pendingKey = getTrackedFileDedupKey(file);
+            if (!pendingByKey.has(pendingKey)) pendingByKey.set(pendingKey, file);
+          }
+        }
+        const pendingFile = pendingByKey.get(key);
         if (!existingFile) {
           noteWorkingFileChoiceAdmission(project, authorizedFile, 'manual-browse');
           project.files.push(authorizedFile);
           acceptedByKey.set(key, authorizedFile);
           if (isProjectAssetBaselineSource(authorizedFile)) newSourcePaths.push(filePath);
         }
-        project.pendingFiles = (project.pendingFiles || []).filter(file => getTrackedFileDedupKey(file) !== key);
+        if (pendingByKey.has(key)) {
+          project.pendingFiles = (project.pendingFiles || []).filter(file => getTrackedFileDedupKey(file) !== key);
+          pendingByKey.delete(key);
+        } else if (!project.pendingFiles) {
+          project.pendingFiles = [];
+        }
         for (const exclusionKey of [
           getAssetReviewExclusionKey(existingFile),
           getAssetReviewExclusionKey(pendingFile),
@@ -33712,7 +33850,7 @@ registerTrustedIpcHandler('projects:pre-package-scan', async (event, projectId) 
     const skipPsd = scanSkipper(project, { photoshopParse: true });
     for (const psdFile of psdFiles) {
       if (skipPsd(psdFile)) continue;
-      const freshForProof = getProjects().find(p => p.id === projectId);
+      const freshForProof = getProjectByIdFast(projectId);
       const proofTarget = !!freshForProof && isEligibleLegacyIncludedPsdProofTarget(freshForProof, psdFile);
       const priorProof = proofTarget ? getPsdExternalLinkProof(freshForProof, psdFile) : null;
       const priorProofAttempt = priorProof && !priorProof.invalid && !priorProof.revisionMismatch ? priorProof.attempt : null;
@@ -33827,7 +33965,7 @@ registerTrustedIpcHandler('projects:pre-package-scan', async (event, projectId) 
               });
             }
           } else if (routeKey && isPackageReviewAuthorizationCurrent(preScanAuthorization)) {
-            const latestProj = getProjects().find(p => p.id === projectId);
+            const latestProj = getProjectByIdFast(projectId);
             const latestRow = latestProj?.files?.find(item => !isScanOnSaveEmbeddedPsdFile(item) &&
               normalizeTrackedFilePath(item.path) === normalizeTrackedFilePath(psdFile.path));
             const latestProof = latestProj && latestRow ? getPsdExternalLinkProof(latestProj, latestRow) : null;
@@ -34155,7 +34293,7 @@ end if`;
       for (const outputs of ordinaryPsdOutputBatches) {
         retainReferencedPsdOutputs(outputs, proj);
       }
-      for (const [assetPath, ownerPath] of ownerNotes) noteDependencyOwnerOnRows([...proj.files, ...(proj.pendingFiles || [])], assetPath, ownerPath);
+      noteDependencyOwnersOnRows([...proj.files, ...(proj.pendingFiles || [])], ownerNotes);
       return { files: proj.files };
     }, { packageStageContext: true });
     if (!operationCurrent()) return null;
@@ -34169,7 +34307,7 @@ end if`;
     const noted = mutateProject(projectId, proj => {
       if (!operationCurrent()) return null;
       let changed = false;
-      for (const [assetPath, ownerPath] of ownerNotes) changed = noteDependencyOwnerOnRows([...proj.files, ...(proj.pendingFiles || [])], assetPath, ownerPath) || changed;
+      changed = noteDependencyOwnersOnRows([...proj.files, ...(proj.pendingFiles || [])], ownerNotes) || changed;
       return { changed };
     }, { persistIfChanged: true, trustResultChanged: true });
     if (noted?.changed) clearFileVisualProjectCache(projectId);
