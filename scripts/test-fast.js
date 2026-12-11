@@ -9,7 +9,7 @@
 //   node scripts/test-fast.js --setup                        install the locked dependencies first
 //
 // It is advisory. A green run here does not replace the hosted macOS run, which
-// stays the required gate: some files and some single tests only pass on macOS
+// stays the required gate: some files and some single tests do not pass on Linux
 // (scripts/test-fast-baseline.json lists them, each with its reason, and they
 // are left out here), and the macOS guard in scripts/run-tests.js is untouched.
 //
@@ -21,7 +21,12 @@
 // test processes, so they hold while a test is stuck in a synchronous loop.
 // When the limits cannot be set up, nothing runs                     exit 125
 // One file that runs past --file-timeout-seconds is stopped and named; the
-// other files carry on. Processes a test leaves behind end with the scope.
+// other files carry on. Processes a test leaves behind are stopped with the
+// scope, and the lane does not return until the kernel shows the scope empty;
+// when that cannot be confirmed                                      exit 125
+// A file in which no test ran (all skipped, or none matched) is not a pass: it
+// is reported as EMPTY and the run fails, as it does when the baseline leaves
+// out every file that was selected.
 //
 // Isolation. Tests get a fresh, empty HOME and TMPDIR, removed afterwards, and
 // only a short list of environment variables (PATH, locale, CRATE_*), so the
@@ -51,6 +56,7 @@ const { spawn, spawnSync } = require('node:child_process');
 
 const REPO_ROOT = path.resolve(__dirname, '..');
 const BASELINE_PATH = path.join(__dirname, 'test-fast-baseline.json');
+const BASELINE_NAME = 'scripts/test-fast-baseline.json';
 const INSTALL_ARGS = ['ci', '--ignore-scripts', '--prefer-offline', '--registry=https://registry.npmjs.org/', '--no-audit', '--no-fund'];
 
 const EXIT_FAILED = 1;
@@ -280,6 +286,18 @@ function readCounts(log) {
   return counts;
 }
 
+// A file's totals. When no test in a file runs (every one is left out, or the
+// file defines none), node --test reports the file itself as one passing test,
+// named by its path as given. That is not a test that ran, so it is not counted.
+function testCounts(log, file) {
+  const counts = readCounts(log);
+  if (counts.tests === 1 && counts.pass === 1 && log.split('\n').some(line => line.startsWith(`✔ ${file} (`))) {
+    counts.tests = 0;
+    counts.pass = 0;
+  }
+  return counts;
+}
+
 // What to show for a failed file: the reporter's own list of failing tests
 // when it got that far, and the end of the log when it did not.
 function failureExcerpt(log, maxLines = 60) {
@@ -309,7 +327,9 @@ function compareBaseline(baseline, results) {
   const differences = [];
   for (const result of results) {
     const { file } = result;
-    if (result.status === 'timeout' || result.status === 'error' || (result.status === 'fail' && !result.failed.length)) {
+    if (result.status === 'empty') {
+      if (!baseline.notOnLinux.has(file)) differences.push(`${file}: ran no tests, so its tests cannot be compared`);
+    } else if (result.status === 'timeout' || result.status === 'error' || (result.status === 'fail' && !result.failed.length)) {
       if (!baseline.notOnLinux.has(file)) differences.push(`${file}: did not finish (${result.status}), so its tests cannot be compared`);
     } else if (baseline.notOnLinux.has(file)) {
       if (result.status === 'pass') differences.push(`${file}: listed in notOnLinux, but every test passed; remove the entry`);
@@ -345,11 +365,14 @@ function runFile({ file, repoRoot, env, nodeOptions, logPath, timeoutSeconds }) 
       clearTimeout(timer);
       fs.closeSync(log);
       const text = fs.readFileSync(logPath, 'utf8');
-      const status = error ? 'error' : timedOut ? 'timeout' : code === 0 ? 'pass' : 'fail';
+      const counts = testCounts(text, file);
+      // A clean exit in which no test ran is not a pass.
+      const ran = counts.pass + counts.fail + counts.cancelled;
+      const status = error ? 'error' : timedOut ? 'timeout' : code !== 0 ? 'fail' : ran ? 'pass' : 'empty';
       resolve({
         file, status, seconds: (Date.now() - started) / 1000, exitCode: code, signal: signal || null,
-        counts: readCounts(text), failed: failingTests(text), logPath,
-        excerpt: status === 'pass' ? [] : error ? [error.message] : failureExcerpt(text),
+        counts, failed: failingTests(text), logPath,
+        excerpt: status === 'pass' || status === 'empty' ? [] : error ? [error.message] : failureExcerpt(text),
       });
     };
     child.on('error', error => finish(null, null, error));
@@ -373,17 +396,29 @@ function peakMemoryMb() {
   }
 }
 
-const label = { pass: 'ok     ', fail: 'FAIL   ', timeout: 'TIMEOUT', error: 'ERROR  ' };
+const label = { pass: 'ok     ', fail: 'FAIL   ', timeout: 'TIMEOUT', error: 'ERROR  ', empty: 'EMPTY  ' };
 
+// One line for a file. `leftOut` is how many of its tests the baseline left out.
 function describeResult(result, fileTimeoutSeconds) {
-  const { counts, seconds, status, file } = result;
+  const { counts, seconds, status, file, leftOut = 0 } = result;
   let detail;
   if (status === 'timeout') detail = `stopped after ${fileTimeoutSeconds}s (--file-timeout-seconds)`;
   else if (status === 'error') detail = 'could not be started';
   else if (status === 'fail' && !counts.tests) detail = `ended with ${result.signal || `exit ${result.exitCode}`} before reporting`;
   else if (status === 'fail') detail = `${counts.fail + counts.cancelled} of ${counts.tests} failed`;
+  else if (status === 'empty') detail = `no test ran${counts.tests ? `: all ${counts.tests} were skipped` : ''}`;
   else detail = `${counts.tests} tests${counts.skipped ? `, ${counts.skipped} skipped` : ''}`;
+  if (leftOut) detail += `, ${leftOut} left out by the baseline`;
   return `${label[status]} ${file}  ${detail}  ${seconds.toFixed(1)}s`;
+}
+
+// What the baseline left out of a run, by name.
+function leftOutLines(plan) {
+  const lines = plan.notOnLinux.map(file => `${file} (whole file)`);
+  for (const [file, names] of Object.entries(plan.skipTests)) {
+    for (const name of names) lines.push(`${file}: ${JSON.stringify(name)}`);
+  }
+  return lines;
 }
 
 // Runs inside the scope: the files, a few at a time, each in its own process.
@@ -407,6 +442,7 @@ async function runInner(planPath, { out = process.stdout } = {}) {
         nodeOptions: [...plan.nodeOptions, ...(plan.skipTests[file] || []).map(skipPattern)],
         logPath: path.join(logs, `${file.replace(/[\\/]/g, '__')}.log`), timeoutSeconds: plan.fileTimeoutSeconds,
       });
+      result.leftOut = (plan.skipTests[file] || []).length;
       results.push(result);
       say(describeResult(result, plan.fileTimeoutSeconds));
     }
@@ -420,6 +456,7 @@ async function runInner(planPath, { out = process.stdout } = {}) {
     say('-- failures --');
     for (const result of failed) {
       say(result.file);
+      if (result.status === 'empty') say('  no test ran, so this file is not a pass');
       for (const line of result.excerpt) say(`  ${line}`);
       say(`  full log: ${result.logPath}`);
     }
@@ -434,6 +471,7 @@ async function runInner(planPath, { out = process.stdout } = {}) {
       passed: results.length - failed.length,
       failed: failed.filter(result => result.status === 'fail' || result.status === 'error').length,
       timedOut: failed.filter(result => result.status === 'timeout').length,
+      empty: failed.filter(result => result.status === 'empty').length,
     },
     tests: { passed: total('pass'), failed: total('fail') + total('cancelled'), skipped: total('skipped') + total('todo') },
     wallSeconds: Number(((Date.now() - started) / 1000).toFixed(1)),
@@ -456,21 +494,60 @@ function unitState(unit) {
   return state;
 }
 
-// Stops whatever is still in the scope and reports what it was.
-function endScope(unit, state) {
-  let left = [];
-  if (state.ActiveState === 'active' && state.ControlGroup) {
+const CLEANUP_WAIT_MS = 10000;
+
+function sleepMs(milliseconds) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, milliseconds);
+}
+
+// The process ids in the run's scope: [] when the kernel shows its cgroup
+// empty or gone, or systemd reports the scope ended; null when neither can say.
+function scopeProcesses(unit, { show = unitState, read = fs.readFileSync } = {}) {
+  const state = show(unit);
+  if (state.ControlGroup) {
     try {
-      left = fs.readFileSync(path.join('/sys/fs/cgroup', state.ControlGroup, 'cgroup.procs'), 'utf8').split('\n').filter(Boolean)
-        .map(pid => {
-          try { return `${pid} ${fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' ').trim().slice(0, 120)}`; } catch { return pid; }
-        });
-    } catch { /* the scope ended meanwhile */ }
-    spawnSync('systemctl', ['--user', 'kill', '--signal=SIGKILL', unit]);
-    spawnSync('systemctl', ['--user', 'stop', unit]);
+      return read(path.join('/sys/fs/cgroup', state.ControlGroup, 'cgroup.procs'), 'utf8').split('\n').filter(Boolean);
+    } catch (error) {
+      return error.code === 'ENOENT' ? [] : null;
+    }
   }
-  spawnSync('systemctl', ['--user', 'reset-failed', unit]);
-  return left;
+  return state.ActiveState === 'inactive' || state.ActiveState === 'failed' ? [] : null;
+}
+
+function describeProcess(pid) {
+  try {
+    return `${pid} ${fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' ').trim().slice(0, 120)}`;
+  } catch {
+    return String(pid);
+  }
+}
+
+// Stops whatever is still in the run's scope, then waits until it is seen
+// empty. What systemctl answers is not trusted; the scope is looked at again.
+//   left       what was there to stop, described
+//   remaining  [] once the scope is confirmed empty; otherwise what was still
+//              there when the wait ran out (null: it could not be read)
+function endScope(unit, { processes = scopeProcesses, run = spawnSync, pause = sleepMs, waitMs = CLEANUP_WAIT_MS } = {}) {
+  let remaining = processes(unit);
+  const left = (remaining || []).map(describeProcess);
+  if (!remaining || remaining.length) {
+    run('systemctl', ['--user', 'kill', '--signal=SIGKILL', unit]);
+    run('systemctl', ['--user', 'stop', unit]);
+    for (let waited = 0; ; waited += 100) {
+      remaining = processes(unit);
+      if ((remaining && !remaining.length) || waited >= waitMs) break;
+      pause(100);
+    }
+  }
+  run('systemctl', ['--user', 'reset-failed', unit]);
+  return { left, remaining };
+}
+
+// Why the cleanup counts as not confirmed, or null when it is.
+function cleanupProblem(unit, remaining) {
+  if (remaining && !remaining.length) return null;
+  const seen = remaining ? `still running: ${remaining.map(describeProcess).join('; ')}` : 'its state cannot be read';
+  return `could not confirm that everything the run started has ended (${unit}: ${seen}). Check: systemctl --user status ${unit}`;
 }
 
 async function main(argv = process.argv.slice(2), { env = process.env, repoRoot = REPO_ROOT } = {}) {
@@ -544,8 +621,14 @@ async function main(argv = process.argv.slice(2), { env = process.env, repoRoot 
   for (const file of named) say(`note: ${file} is not expected to pass on Linux (${baseline.notOnLinux.get(file)}); a failure here may not be yours.`);
   const skippedTests = Object.values(plan.skipTests).reduce((sum, names) => sum + names.length, 0);
   if (!plan.run.length) {
-    say(`nothing to run here${plan.notOnLinux.length ? `; the baseline leaves out the ${plan.notOnLinux.length} selected file(s)` : ''}.`);
-    return 0;
+    if (!plan.notOnLinux.length) {
+      say('no test file is selected, so nothing ran.');
+      return 0;
+    }
+    // Tests were selected and none of them ran: that is not a pass.
+    say(`nothing ran: the baseline leaves out every selected file (reasons in ${BASELINE_NAME}):`);
+    for (const line of leftOutLines(plan)) say(`  ${line}`);
+    return EXIT_FAILED;
   }
 
   const stamp = `${process.pid}-${Date.now().toString(36)}`;
@@ -568,8 +651,13 @@ async function main(argv = process.argv.slice(2), { env = process.env, repoRoot 
     '--', process.execPath, __filename, '--inner', planPath,
   ], { stdio: 'inherit' });
   const stopOnSignal = signal => {
-    spawnSync('systemctl', ['--user', 'kill', '--signal=SIGKILL', unit]);
-    spawnSync('systemctl', ['--user', 'reset-failed', unit]);
+    // The child first, so that it cannot go on to start a scope after the look below.
+    child.kill('SIGKILL');
+    const problem = cleanupProblem(unit, endScope(unit).remaining);
+    if (problem) {
+      say(`STOPPED on ${signal}, but ${problem}`);
+      process.exit(EXIT_GUARD_FAILURE);
+    }
     fs.rmSync(work, { recursive: true, force: true });
     process.exit(128 + os.constants.signals[signal]);
   };
@@ -584,8 +672,15 @@ async function main(argv = process.argv.slice(2), { env = process.env, repoRoot 
     return EXIT_GUARD_FAILURE;
   }
 
+  // The result is read first: clearing the scope afterwards forgets it.
   const state = unitState(unit);
-  const left = endScope(unit, state);
+  const { left, remaining } = endScope(unit);
+  const cleanup = cleanupProblem(unit, remaining);
+  if (cleanup) {
+    // Whatever the tests reported, the run is not over, so it is not a result.
+    say(`STOPPED: ${cleanup}. Logs: ${path.join(work, 'logs')}`);
+    return EXIT_GUARD_FAILURE;
+  }
   fs.rmSync(path.join(work, 'sandbox'), { recursive: true, force: true });
   const wall = ((Date.now() - started) / 1000).toFixed(1);
   if (state.Result === 'oom-kill') {
@@ -608,11 +703,12 @@ async function main(argv = process.argv.slice(2), { env = process.env, repoRoot 
   const out = line => process.stdout.write(`${line}\n`);
   out('');
   out('-- summary --');
-  out(`files: ${summary.files.passed} passed, ${summary.files.failed} failed, ${summary.files.timedOut} timed out`);
+  out(`files: ${summary.files.passed} passed, ${summary.files.failed} failed, ${summary.files.timedOut} timed out${summary.files.empty ? `, ${summary.files.empty} ran no tests` : ''}`);
   out(`tests: ${summary.tests.passed} passed, ${summary.tests.failed} failed, ${summary.tests.skipped} skipped`);
   out(`time: ${summary.wallSeconds}s${summary.peakMemoryMb === null ? '' : `; peak memory ${summary.peakMemoryMb} MB of ${options.memoryLimitMb} MB`}`);
   if (plan.notOnLinux.length || skippedTests) {
-    out(`not run here: ${plan.notOnLinux.length} file(s) and ${skippedTests} single test(s) that do not pass on Linux (reasons in scripts/test-fast-baseline.json)`);
+    out(`not run here: ${plan.notOnLinux.length} file(s) and ${skippedTests} single test(s) the baseline leaves out (reasons in ${BASELINE_NAME}):`);
+    for (const line of leftOutLines(plan)) out(`  ${line}`);
   }
   if (left.length) {
     out(`stopped ${left.length} process(es) the tests left running:`);
@@ -637,7 +733,7 @@ async function main(argv = process.argv.slice(2), { env = process.env, repoRoot 
     if (!differences.length) fs.rmSync(work, { recursive: true, force: true });
     return differences.length ? EXIT_FAILED : 0;
   }
-  if (!summary.files.failed && !summary.files.timedOut && !options.keepLogs) fs.rmSync(work, { recursive: true, force: true });
+  if (!summary.files.failed && !summary.files.timedOut && !summary.files.empty && !options.keepLogs) fs.rmSync(work, { recursive: true, force: true });
   return exit.code === 0 ? 0 : EXIT_FAILED;
 }
 
@@ -660,9 +756,13 @@ module.exports = {
   changedFiles,
   checkDependencies,
   checkPlatform,
+  cleanupProblem,
   compareBaseline,
+  describeResult,
+  endScope,
   failureExcerpt,
   failingTests,
+  leftOutLines,
   listTestFiles,
   loadBaseline,
   main,
@@ -670,6 +770,8 @@ module.exports = {
   planRun,
   readCounts,
   runInner,
+  scopeProcesses,
   skipPattern,
+  testCounts,
   testEnvironment,
 };

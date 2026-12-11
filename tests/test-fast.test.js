@@ -7,7 +7,7 @@ const assert = require('./bounded-assert');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { spawnSync } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const fast = require('../scripts/test-fast');
 
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -215,6 +215,14 @@ test('a file\'s totals and its failing tests are read from the reporter\'s outpu
   ].join('\n');
   assert.deepEqual(fast.readCounts(log), { tests: 5, pass: 2, fail: 1, cancelled: 1, skipped: 1, todo: 0 });
   assert.deepEqual(fast.readCounts('node: bad option'), { tests: 0, pass: 0, fail: 0, cancelled: 0, skipped: 0, todo: 0 });
+
+  // A file in which no test ran is reported by node as one passing test named
+  // after the file; that is not a test, and a real test of that count still is.
+  const totals = ['ℹ tests 1', 'ℹ suites 0', 'ℹ pass 1', 'ℹ fail 0', 'ℹ cancelled 0', 'ℹ skipped 0', 'ℹ todo 0'].join('\n');
+  const nothing = { tests: 0, pass: 0, fail: 0, cancelled: 0, skipped: 0, todo: 0 };
+  assert.deepEqual(fast.testCounts(`✔ tests/x.test.js (118.4ms)\n${totals}\n`, 'tests/x.test.js'), nothing);
+  assert.deepEqual(fast.testCounts(`✔ adds (1.6ms)\n${totals}\n`, 'tests/x.test.js'), { ...nothing, tests: 1, pass: 1 });
+  assert.deepEqual(fast.testCounts(`✔ tests/x.test.js (118.4ms)\n${totals}\n`, 'tests/y.test.js'), { ...nothing, tests: 1, pass: 1 });
   assert.deepEqual(fast.failureExcerpt(log), ['test at tests/x.test.js:9:1', '✖ second (3.4ms)', '  AssertionError [ERR_ASSERTION]: 1 !== 2']);
 
   // No list of failing tests (the process died): the end of the log, bounded.
@@ -270,6 +278,82 @@ test('the baseline check reports what no longer fails, what fails unlisted, and 
   ]);
   assert.deepEqual(fast.compareBaseline(baseline, [result('tests/b.test.js', 'pass')]),
     ['tests/b.test.js: "signs" is listed but did not fail (it passes now, or was renamed or removed)']);
+  // A file that ran no test still does not pass here; one with listed tests cannot be compared.
+  assert.deepEqual(fast.compareBaseline(baseline, [result('tests/mac.test.js', 'empty'), result('tests/b.test.js', 'empty')]),
+    ['tests/b.test.js: ran no tests, so its tests cannot be compared']);
+});
+
+test('a file in which no test ran is reported as EMPTY, and what the baseline left out is named', () => {
+  const result = (status, counts, more = {}) => ({
+    file: 'tests/a.test.js', status, seconds: 1.23, exitCode: 0, signal: null,
+    counts: { tests: 0, pass: 0, fail: 0, cancelled: 0, skipped: 0, todo: 0, ...counts }, ...more,
+  });
+  assert.equal(fast.describeResult(result('pass', { tests: 5, pass: 4, skipped: 1 }), 300), 'ok      tests/a.test.js  5 tests, 1 skipped  1.2s');
+  assert.equal(fast.describeResult(result('pass', { tests: 3, pass: 3 }, { leftOut: 2 }), 300),
+    'ok      tests/a.test.js  3 tests, 2 left out by the baseline  1.2s');
+  assert.equal(fast.describeResult(result('empty', { tests: 4, skipped: 4 }), 300), 'EMPTY   tests/a.test.js  no test ran: all 4 were skipped  1.2s');
+  assert.equal(fast.describeResult(result('empty', {}, { leftOut: 1 }), 300), 'EMPTY   tests/a.test.js  no test ran, 1 left out by the baseline  1.2s');
+
+  assert.deepEqual(fast.leftOutLines({
+    run: ['tests/a.test.js'], notOnLinux: ['tests/mac.test.js'],
+    skipTests: { 'tests/a.test.js': ['reads the plist', 'a "quoted" name\nover two lines'] },
+  }), [
+    'tests/mac.test.js (whole file)',
+    'tests/a.test.js: "reads the plist"',
+    'tests/a.test.js: "a \\"quoted\\" name\\nover two lines"',
+  ]);
+  assert.deepEqual(fast.leftOutLines({ run: ['tests/a.test.js'], notOnLinux: [], skipTests: {} }), []);
+});
+
+test('the scope counts as ended only when it is seen empty; anything else is a cleanup that was not confirmed', () => {
+  const unit = 'crate-test-fast-1-x.scope';
+  const read = text => () => text;
+  const failing = code => () => { throw Object.assign(new Error(code), { code }); };
+  const active = { ActiveState: 'active', ControlGroup: '/user.slice/x.scope' };
+  assert.deepEqual(fast.scopeProcesses(unit, { show: () => active, read: read('41\n42\n') }), ['41', '42']);
+  assert.deepEqual(fast.scopeProcesses(unit, { show: () => active, read: read('') }), []);
+  assert.deepEqual(fast.scopeProcesses(unit, { show: () => active, read: failing('ENOENT') }), []);
+  assert.equal(fast.scopeProcesses(unit, { show: () => active, read: failing('EACCES') }), null);
+  assert.deepEqual(fast.scopeProcesses(unit, { show: () => ({ ActiveState: 'failed', ControlGroup: '' }) }), []);
+  assert.deepEqual(fast.scopeProcesses(unit, { show: () => ({ ActiveState: 'inactive' }) }), []);
+  // A scope that is still stopping, or a systemd that does not answer, is not "ended".
+  assert.equal(fast.scopeProcesses(unit, { show: () => ({ ActiveState: 'deactivating', ControlGroup: '' }) }), null);
+  assert.equal(fast.scopeProcesses(unit, { show: () => ({}) }), null);
+
+  const scope = answers => {
+    const commands = [];
+    let pauses = 0;
+    const result = fast.endScope(unit, {
+      processes: () => (answers.length > 1 ? answers.shift() : answers[0]),
+      run: (command, args) => { commands.push(args.filter(argument => argument !== '--user' && argument !== unit).join(' ')); },
+      pause: () => { pauses += 1; }, waitMs: 500,
+    });
+    return { ...result, commands, pauses };
+  };
+
+  // Already empty: nothing to stop.
+  const clean = scope([[]]);
+  assert.deepEqual([clean.left, clean.remaining, clean.commands], [[], [], ['reset-failed']]);
+  assert.equal(fast.cleanupProblem(unit, clean.remaining), null);
+
+  // Something was left: it is stopped, and the scope is looked at again until it is empty.
+  const stopped = scope([['999999991'], ['999999991'], []]);
+  assert.deepEqual(stopped.left, ['999999991']);
+  assert.deepEqual(stopped.remaining, []);
+  assert.deepEqual(stopped.commands, ['kill --signal=SIGKILL', 'stop', 'reset-failed']);
+  assert.equal(stopped.pauses, 1);
+
+  // It never empties: the wait is bounded and the answer is "not confirmed".
+  const stuck = scope([['999999991']]);
+  assert.deepEqual(stuck.remaining, ['999999991']);
+  assert.equal(stuck.pauses, 5);
+  assert.match(fast.cleanupProblem(unit, stuck.remaining), /could not confirm .*crate-test-fast-1-x\.scope: still running: 999999991/);
+
+  // It cannot be read at all: stopping is still attempted, and it is not confirmed.
+  const unreadable = scope([null]);
+  assert.deepEqual([unreadable.left, unreadable.remaining], [[], null]);
+  assert.deepEqual(unreadable.commands, ['kill --signal=SIGKILL', 'stop', 'reset-failed']);
+  assert.match(fast.cleanupProblem(unit, unreadable.remaining), /could not confirm .*its state cannot be read/);
 });
 
 test('with nothing to run, the lane says so and exits 2 on every platform', () => {
@@ -307,6 +391,20 @@ function lane(t, sources, argv = [], env = {}) {
 // A test body that starts a long-lived process of its own and records its pid.
 const STARTS_A_PROCESS = "const child = require('node:child_process').spawn('sleep', ['300'], { detached: true, stdio: 'ignore' }); child.unref(); require('node:fs').writeFileSync(process.env.CRATE_TEST_FAST_PID_FILE, String(child.pid));";
 
+// The same, for a process that ignores SIGTERM: only SIGKILL ends it.
+const STARTS_A_STUBBORN_PROCESS = "const child = require('node:child_process').spawn(process.execPath, ['-e', 'process.on(\"SIGTERM\", () => {}); setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' }); child.unref(); require('node:fs').writeFileSync(process.env.CRATE_TEST_FAST_PID_FILE, String(child.pid));";
+
+// Whether a process is running right now. One that has been killed and only
+// waits to be reaped is not.
+function running(pid) {
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3) !== 'Z';
+  } catch {
+    return false;
+  }
+}
+
 // Whether a process has ended, allowing a moment for it to be reaped.
 function ended(pid) {
   for (let attempt = 0; attempt < 60; attempt += 1) {
@@ -342,17 +440,85 @@ test('a run that passes the memory limit is stopped by the kernel: exit 137', { 
   assert.match(run.stderr, /STOPPED: the run passed the 200 MB memory limit/);
 });
 
-test('a run that passes the deadline is stopped, with what it started: exit 124', { skip: CANNOT_RUN }, t => {
+test('a run that passes the deadline is stopped, and what it started has ended before the lane returns: exit 124', { skip: CANNOT_RUN }, t => {
   const pidFile = path.join(scratch(t), 'pid');
   const run = lane(t, {
-    'endless.test.js': `test('never ends', async () => { ${STARTS_A_PROCESS} await new Promise(resolve => setTimeout(resolve, 300000)); });`,
+    'endless.test.js': `test('never ends', async () => { ${STARTS_A_STUBBORN_PROCESS} await new Promise(resolve => setTimeout(resolve, 300000)); });`,
   }, ['--deadline-seconds=3', '--file-timeout-seconds=200'], { CRATE_TEST_FAST_PID_FILE: pidFile });
+  // Read at once: the lane may not return while the process it could only
+  // stop with SIGKILL is still running.
+  const pid = Number(fs.readFileSync(pidFile, 'utf8'));
+  const stillRunning = running(pid);
   assert.equal(run.status, fast.EXIT_DEADLINE, run.text);
   assert.match(run.stderr, /STOPPED: the run passed the 3s deadline/);
   assert.ok(run.seconds < 40, `took ${run.seconds}s`);
-  const pid = Number(fs.readFileSync(pidFile, 'utf8'));
   assert.ok(pid > 1, 'the test started its process');
-  assert.ok(ended(pid), 'the process the test started is still running');
+  assert.equal(stillRunning, false, 'the process the test started was still running when the lane returned');
+});
+
+test('a lane that is told to stop ends what the tests started before it exits', { skip: CANNOT_RUN }, async t => {
+  const directory = scratch(t);
+  const pidFile = path.join(directory, 'pid');
+  const file = path.join(directory, 'endless.test.js');
+  fs.writeFileSync(file, `'use strict';\nconst test = require('node:test');\ntest('never ends', async () => { ${STARTS_A_STUBBORN_PROCESS} await new Promise(resolve => setTimeout(resolve, 300000)); });\n`);
+  const child = spawn(process.execPath, [SCRIPT, '--file-timeout-seconds=200', file], {
+    cwd: REPO_ROOT, stdio: 'ignore', env: { ...process.env, CRATE_TEST_FAST_PID_FILE: pidFile, TMPDIR: directory },
+  });
+  const closed = new Promise(resolve => child.on('close', (code, signal) => resolve({ code, signal })));
+  t.after(() => child.kill('SIGKILL'));
+  for (let attempt = 0; attempt < 400 && !fs.existsSync(pidFile); attempt += 1) await new Promise(resolve => setTimeout(resolve, 50));
+  assert.ok(fs.existsSync(pidFile), 'the test never started its process');
+  await new Promise(resolve => setTimeout(resolve, 300));
+  const pid = Number(fs.readFileSync(pidFile, 'utf8'));
+  assert.equal(running(pid), true);
+
+  child.kill('SIGTERM');
+  const exit = await closed;
+  const stillRunning = running(pid);
+  assert.deepEqual(exit, { code: 128 + os.constants.signals.SIGTERM, signal: null });
+  assert.equal(stillRunning, false, 'the process the test started was still running when the lane exited');
+});
+
+test('when the cleanup cannot be confirmed the lane says so and exits 125, whatever the tests reported', { skip: CANNOT_RUN }, t => {
+  // A systemctl that answers nothing: the lane can neither see the scope nor stop it.
+  const directory = scratch(t);
+  fs.writeFileSync(path.join(directory, 'systemctl'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  const run = lane(t, { 'good.test.js': "test('adds', () => assert.equal(1 + 1, 2));" }, [],
+    { PATH: `${directory}${path.delimiter}${process.env.PATH}`, TMPDIR: directory });
+  assert.equal(run.status, fast.EXIT_GUARD_FAILURE, run.text);
+  assert.match(run.stdout, /^ok {6}.*good\.test\.js/m);
+  assert.match(run.stderr, /STOPPED: could not confirm that everything the run started has ended \(crate-test-fast-[^ ]+\.scope: its state cannot be read\)/);
+  assert.equal(/-- summary --/.test(run.stdout), false, 'a run whose cleanup is not confirmed has no summary');
+});
+
+test('a file in which no test ran fails the run: every test skipped, or none matching', { skip: CANNOT_RUN }, t => {
+  const skipped = lane(t, { 'skips.test.js': "test('later', { skip: 'not on this host' }, () => {});" });
+  assert.equal(skipped.status, fast.EXIT_FAILED, skipped.text);
+  assert.match(skipped.stdout, /^EMPTY {3}.*skips\.test\.js {2}no test ran: all 1 were skipped/m);
+  assert.match(skipped.stdout, /files: 0 passed, 0 failed, 0 timed out, 1 ran no tests/);
+
+  const unmatched = lane(t, {
+    'good.test.js': "test('adds', () => assert.equal(1 + 1, 2));",
+    'other.test.js': "test('subtracts', () => assert.equal(3 - 1, 2));",
+  }, ['--test-name-pattern=^adds$']);
+  assert.equal(unmatched.status, fast.EXIT_FAILED, unmatched.text);
+  assert.match(unmatched.stdout, /^ok {6}.*good\.test\.js {2}1 tests/m);
+  assert.match(unmatched.stdout, /^EMPTY {3}.*other\.test\.js {2}no test ran/m);
+  assert.match(unmatched.stdout, /files: 1 passed, 0 failed, 0 timed out, 1 ran no tests/);
+  assert.match(unmatched.stdout, /tests: 1 passed, 0 failed, 0 skipped/);
+});
+
+test('when the baseline leaves out every selected file, the lane names them and does not pass', { skip: CANNOT_RUN }, t => {
+  const repo = scratch(t);
+  const [listed] = [...fast.loadBaseline().notOnLinux.keys()];
+  fs.mkdirSync(path.join(repo, 'tests'));
+  fs.writeFileSync(path.join(repo, listed), '');
+  fs.writeFileSync(path.join(repo, 'package-lock.json'), JSON.stringify({ packages: {} }));
+  const call = `require(${JSON.stringify(SCRIPT)}).main(['--all'], { repoRoot: ${JSON.stringify(repo)} }).then(code => process.exit(code));`;
+  const run = spawnSync(process.execPath, ['-e', call], { encoding: 'utf8' });
+  assert.equal(run.status, fast.EXIT_FAILED, run.stderr);
+  assert.match(run.stderr, /nothing ran: the baseline leaves out every selected file/);
+  assert.ok(run.stderr.includes(`  ${listed} (whole file)\n`), run.stderr);
 });
 
 test('one file that hangs is stopped and named, and the other files still report', { skip: CANNOT_RUN }, t => {
@@ -418,6 +584,7 @@ test('a single test the plan leaves out does not run, and the rest of its file d
   const { results } = JSON.parse(fs.readFileSync(path.join(directory, 'result.json'), 'utf8'));
   assert.equal(results[0].counts.pass, 1);
   assert.equal(results[0].counts.tests, 1);
+  assert.equal(results[0].leftOut, 1);
 });
 
 test('--json records each file, the totals and what was not run', { skip: CANNOT_RUN }, t => {
@@ -430,7 +597,7 @@ test('--json records each file, the totals and what was not run', { skip: CANNOT
   assert.equal(parsed.results.length, 1);
   assert.equal(parsed.results[0].status, 'pass');
   assert.deepEqual(parsed.results[0].counts, { tests: 2, pass: 1, fail: 0, cancelled: 0, skipped: 1, todo: 0 });
-  assert.deepEqual(parsed.summary.files, { run: 1, passed: 1, failed: 0, timedOut: 0 });
+  assert.deepEqual(parsed.summary.files, { run: 1, passed: 1, failed: 0, timedOut: 0, empty: 0 });
   assert.deepEqual(parsed.summary.tests, { passed: 1, failed: 0, skipped: 1 });
   assert.deepEqual(parsed.notRun, { files: [], tests: {} });
   assert.deepEqual(parsed.limits, { memoryLimitMb: fast.DEFAULTS.memoryLimitMb, deadlineSeconds: fast.DEFAULTS.deadlineSeconds });
