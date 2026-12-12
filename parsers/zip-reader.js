@@ -38,6 +38,15 @@ const ZIP64_EXTRA_FIELD_ID = 0x0001;
 const UNICODE_PATH_EXTRA_FIELD_ID = 0x7075;
 const DEFAULT_MAX_CENTRAL_DIR_BYTES = 32 * 1024 * 1024;
 const DEFAULT_STREAM_CHUNK_BYTES = 256 * 1024;
+// Largest buffered entry when the caller gives no maxOutputBytes.
+const DEFAULT_MAX_ENTRY_OUTPUT_BYTES = 512 * 1024 * 1024;
+const SILENT_DESTROY_POLL_MS = 50;
+// Below this size a thread-pool round trip costs more than inflating in place.
+const INLINE_INFLATE_BYTES = 16 * 1024;
+// Strict validation reads neighbouring local headers together, a few groups at
+// a time.
+const LOCAL_HEADER_GROUP_BYTES = 256 * 1024;
+const LOCAL_HEADER_GROUP_CONCURRENCY = 4;
 const O_NOFOLLOW = Number.isInteger(fs.constants.O_NOFOLLOW) ? fs.constants.O_NOFOLLOW : 0;
 const DEFAULT_ADMISSION_MESSAGE = 'This archive is too large or complex for Crate to inspect safely.';
 
@@ -116,6 +125,19 @@ async function readExactAsync(fileHandle, position, length) {
     offset += bytesRead;
   }
   return buffer;
+}
+
+// The FileHandle calls this reader makes, served from bytes already in memory.
+function createBufferHandle(source) {
+  return {
+    async stat() {
+      return { size: source.length, isFile: () => true };
+    },
+    async read(target, offset, length, position) {
+      return { bytesRead: source.copy(target, offset, position, position + length) };
+    },
+    async close() {},
+  };
 }
 
 function readSafeUint64LE(buffer, offset) {
@@ -517,6 +539,23 @@ function assertCompressedWithinCeiling(entry, entryMaxBytes, entryMessage) {
   }
 }
 
+// Limits for a buffered read. Without a caller limit the entry may still not
+// exceed the default, and may not inflate past the size it declares.
+function resolveEntryOutputLimits(entry, requestedMaxBytes) {
+  if (Number.isSafeInteger(requestedMaxBytes)) {
+    return { maxBytes: requestedMaxBytes, maxOutputLength: requestedMaxBytes, declaredSizeBound: false };
+  }
+  return {
+    maxBytes: DEFAULT_MAX_ENTRY_OUTPUT_BYTES,
+    maxOutputLength: Math.max(1, Math.min(entry.size, DEFAULT_MAX_ENTRY_OUTPUT_BYTES)),
+    declaredSizeBound: true,
+  };
+}
+
+function outputTooLargeError(limits, entryMessage) {
+  return limits.declaredSizeBound ? new Error('zip_corrupt_entry') : admissionError(entryMessage);
+}
+
 function assertInflatedEntry(output, entry, entryMaxBytes, entryMessage) {
   if (Number.isSafeInteger(entryMaxBytes) && output.length > entryMaxBytes) {
     throw admissionError(entryMessage);
@@ -615,7 +654,8 @@ function openZipArchive(filePath, options = {}) {
         if (!entry) {
           throw Object.assign(new Error('zip_entry_not_found'), { code: 'CRATE_ZIP_ENTRY_NOT_FOUND' });
         }
-        const entryMaxBytes = readOptions.maxOutputBytes;
+        const limits = resolveEntryOutputLimits(entry, readOptions.maxOutputBytes);
+        const entryMaxBytes = limits.maxBytes;
         const entryMessage = readOptions.message || message;
         assertEntryReadable(entry, fileSize, entryMaxBytes, entryMessage);
         const localHeader = readExactSync(fd, entry.localHeaderOffset, LOCAL_HEADER_BYTES);
@@ -628,13 +668,10 @@ function openZipArchive(filePath, options = {}) {
           output = compressed;
         } else {
           try {
-            output = zlib.inflateRawSync(
-              compressed,
-              Number.isSafeInteger(entryMaxBytes) ? { maxOutputLength: entryMaxBytes } : undefined
-            );
+            output = zlib.inflateRawSync(compressed, { maxOutputLength: limits.maxOutputLength });
           } catch (error) {
             if (error && error.code === 'ERR_BUFFER_TOO_LARGE') {
-              throw admissionError(entryMessage);
+              throw outputTooLargeError(limits, entryMessage);
             }
             throw error;
           }
@@ -680,22 +717,60 @@ function strictNameCollisionKey(name) {
   return name.normalize('NFC').toUpperCase().toLowerCase().normalize('NFC');
 }
 
-async function validateStrictArchive(fileHandle, parsed, fileSize, cdOffset) {
+function validateStrictNames(parsed) {
   const seen = new Set();
   for (const entry of parsed.entries) {
     const violation = getStrictEntryNameViolation(entry);
     if (violation) throw new ZipStrictValidationError(violation);
-    const key = strictNameCollisionKey(entry.path);
+    // "a/" and "a" are the same filesystem name.
+    const key = strictNameCollisionKey(entry.path.replace(/\/$/, ''));
     if (seen.has(key)) throw new ZipStrictValidationError('zip_strict_duplicate_name');
     seen.add(key);
   }
+}
 
-  const ranges = [];
-  for (const entry of parsed.entries) {
-    if (entry.localHeaderOffset + LOCAL_HEADER_BYTES > cdOffset) {
+// A local size of 0xFFFFFFFF defers to the local ZIP64 block. Returns the
+// values the local header really states, or null when the block is missing.
+async function readLocalSizes(fileHandle, extraOffset, extraLength, compressedSize, uncompressedSize) {
+  const needCompressed = compressedSize === 0xffffffff;
+  const needUncompressed = uncompressedSize === 0xffffffff;
+  if (!needCompressed && !needUncompressed) return { compressedSize, uncompressedSize };
+  const zip64 = parseZip64ExtraField(
+    await readExactAsync(fileHandle, extraOffset, extraLength), needUncompressed, needCompressed, false
+  );
+  return zip64 && { compressedSize, uncompressedSize, ...zip64 };
+}
+
+// Groups entries whose local headers (with names, never past the archive body)
+// fit in one bounded read, in file order.
+function groupLocalHeaders(entries, cdOffset) {
+  const groups = [];
+  let group = null;
+  for (const entry of [...entries].sort((a, b) => a.localHeaderOffset - b.localHeaderOffset)) {
+    const start = entry.localHeaderOffset;
+    if (start + LOCAL_HEADER_BYTES > cdOffset) {
       throw new ZipStrictValidationError('zip_strict_local_header_out_of_range');
     }
-    const localHeader = await readExactAsync(fileHandle, entry.localHeaderOffset, LOCAL_HEADER_BYTES);
+    const end = Math.min(start + LOCAL_HEADER_BYTES + entry.nameBytes.length, cdOffset);
+    if (!group || end - group.start > LOCAL_HEADER_GROUP_BYTES) {
+      group = { start, end, entries: [] };
+      groups.push(group);
+    }
+    group.end = Math.max(group.end, end);
+    group.entries.push(entry);
+  }
+  return groups;
+}
+
+// Local File Headers must match the Central Directory, and entries must lie
+// inside the archive body without overlapping. `assertActive` may throw to stop
+// the validation; no further read starts after that.
+async function validateStrictLayout(fileHandle, parsed, fileSize, cdOffset, assertActive) {
+  const ranges = [];
+  let descriptorMismatch = false;
+  const validateEntry = async (entry, group, headerBytes) => {
+    const headerStart = entry.localHeaderOffset - group.start;
+    const localHeader = headerBytes.subarray(headerStart, headerStart + LOCAL_HEADER_BYTES + entry.nameBytes.length);
     if (localHeader.readUInt32LE(0) !== LOCAL_HEADER_SIGNATURE) {
       throw new ZipStrictValidationError('zip_strict_local_header_signature');
     }
@@ -706,33 +781,66 @@ async function validateStrictArchive(fileHandle, parsed, fileSize, cdOffset) {
     const localUncompressed = localHeader.readUInt32LE(22);
     const localNameLength = localHeader.readUInt16LE(26);
     const localExtraLength = localHeader.readUInt16LE(28);
-    if (localMethod !== entry.method || (localFlags & 1) !== (entry.flags & 1)) {
+    // Bit 0 (encrypted) and bit 3 (data descriptor) decide how the entry is read.
+    if (localMethod !== entry.method || (localFlags & 0x0009) !== (entry.flags & 0x0009)) {
       throw new ZipStrictValidationError('zip_strict_local_header_mismatch');
     }
     if (localNameLength !== entry.nameBytes.length) {
       throw new ZipStrictValidationError('zip_strict_local_name_mismatch');
     }
-    const localName = await readExactAsync(fileHandle, entry.localHeaderOffset + LOCAL_HEADER_BYTES, localNameLength);
-    if (!localName.equals(entry.nameBytes)) {
+    const extraOffset = entry.localHeaderOffset + LOCAL_HEADER_BYTES + localNameLength;
+    const dataOffset = extraOffset + localExtraLength;
+    if (dataOffset > cdOffset) {
+      throw new ZipStrictValidationError('zip_strict_local_header_out_of_range');
+    }
+    if (!localHeader.subarray(LOCAL_HEADER_BYTES).equals(entry.nameBytes)) {
       throw new ZipStrictValidationError('zip_strict_local_name_mismatch');
     }
-    if ((localFlags & 0x0008) === 0) {
-      if (localCrc !== entry.crc32) throw new ZipStrictValidationError('zip_strict_local_header_mismatch');
-      if (localCompressed !== 0xffffffff && localCompressed !== entry.compressedSize) {
-        throw new ZipStrictValidationError('zip_strict_local_header_mismatch');
-      }
-      if (localUncompressed !== 0xffffffff && localUncompressed !== entry.size) {
-        throw new ZipStrictValidationError('zip_strict_local_header_mismatch');
-      }
+    const localSizes = await readLocalSizes(
+      fileHandle, extraOffset, localExtraLength, localCompressed, localUncompressed
+    );
+    if (!localSizes) throw new ZipStrictValidationError('zip_strict_local_header_mismatch');
+    const localValuesMatch = [
+      [localCrc, entry.crc32],
+      [localSizes.compressedSize, entry.compressedSize],
+      [localSizes.uncompressedSize, entry.size],
+    ].every(([local, central]) => local === central || ((localFlags & 0x0008) !== 0 && local === 0));
+    if (!localValuesMatch) {
+      if ((localFlags & 0x0008) === 0) throw new ZipStrictValidationError('zip_strict_local_header_mismatch');
+      // With a data descriptor these fields are zero or real. Any other value
+      // is reported after the overlap check, which names the worse problem.
+      descriptorMismatch = true;
     }
-    const dataOffset = entry.localHeaderOffset + LOCAL_HEADER_BYTES + localNameLength + localExtraLength;
     const dataEnd = dataOffset + entry.compressedSize;
     if (!Number.isSafeInteger(dataEnd) || dataEnd > cdOffset || dataEnd > fileSize) {
       throw new ZipStrictValidationError('zip_strict_entry_out_of_range');
     }
     entry.dataOffset = dataOffset;
     ranges.push({ start: entry.localHeaderOffset, end: dataEnd });
-  }
+  };
+
+  const groups = groupLocalHeaders(parsed.entries, cdOffset);
+  const failures = [];
+  let next = 0;
+  const validateGroups = async () => {
+    while (failures.length === 0 && next < groups.length) {
+      const index = next++;
+      const group = groups[index];
+      try {
+        assertActive();
+        const headerBytes = await readExactAsync(fileHandle, group.start, group.end - group.start);
+        for (const entry of group.entries) {
+          assertActive();
+          await validateEntry(entry, group, headerBytes);
+        }
+      } catch (error) {
+        failures.push({ index, error });
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: LOCAL_HEADER_GROUP_CONCURRENCY }, validateGroups));
+  // Report the first failure in file order, whichever read finished first.
+  if (failures.length > 0) throw failures.sort((a, b) => a.index - b.index)[0].error;
 
   ranges.sort((a, b) => a.start - b.start || a.end - b.end);
   for (let i = 1; i < ranges.length; i += 1) {
@@ -740,6 +848,7 @@ async function validateStrictArchive(fileHandle, parsed, fileSize, cdOffset) {
       throw new ZipStrictValidationError('zip_strict_overlapping_entries');
     }
   }
+  if (descriptorMismatch) throw new ZipStrictValidationError('zip_strict_local_header_mismatch');
 }
 
 // Backpressure wakeup for the inflater only: its caller re-checks `destroyed`.
@@ -767,13 +876,15 @@ function writerClosedError() {
 // or a close / destroy / end before the entry finishes, becomes `failure` and
 // rejects the write in progress. Returns null for other kinds of writer.
 function trackWritable(writer) {
-  if (
-    !writer
-    || typeof writer !== 'object'
-    || !['write', 'on', 'once', 'off'].every(name => typeof writer[name] === 'function')
-  ) {
-    return null;
-  }
+  if (!writer || typeof writer !== 'object') return null;
+  // Older and non-Node emitters may offer only removeListener.
+  const removeName = ['off', 'removeListener'].find(name => typeof writer[name] === 'function');
+  if (!removeName || typeof writer.write !== 'function' || typeof writer.on !== 'function') return null;
+  // The same function is passed to on() and to the remover: emitters outside
+  // Node need not recognise the original of a once() listener.
+  const remove = (name, listener) => {
+    try { writer[removeName](name, listener); } catch (_) {}
+  };
   // Node Writables report each write's outcome through its callback.
   const reportsWrites = typeof writer.writableLength === 'number';
   let failure = null;
@@ -788,8 +899,9 @@ function trackWritable(writer) {
     fail(error);
   };
   const onClose = () => fail(null);
+  const isGone = () => Boolean(writer.errored || writer.destroyed || writer.writableEnded);
   const assertOpen = () => {
-    if (!failure && (writer.errored || writer.destroyed || writer.writableEnded)) fail(null);
+    if (!failure && isGone()) fail(null);
     if (failure) throw failure;
   };
   writer.on('error', onError);
@@ -801,9 +913,15 @@ function trackWritable(writer) {
     },
     async write(chunk) {
       assertOpen();
+      let silentDestroyTimer = null;
       try {
         await new Promise(resolve => {
           wake = resolve;
+          // With emitClose: false a destroy emits nothing, and the write in
+          // flight may never call back.
+          silentDestroyTimer = setInterval(() => {
+            if (isGone()) fail(null);
+          }, SILENT_DESTROY_POLL_MS);
           try {
             if (reportsWrites) {
               // Wait for completion even when write() returns true: a write
@@ -816,26 +934,37 @@ function trackWritable(writer) {
             }
             const result = writer.write(chunk);
             if (result && typeof result.then === 'function') result.then(resolve, fail);
-            else if (result === false) writer.once('drain', resolve);
+            else if (result === false) writer.on('drain', resolve);
             else resolve();
           } catch (error) {
             fail(error);
           }
         });
       } finally {
-        if (!reportsWrites) writer.off('drain', wake);
+        clearInterval(silentDestroyTimer);
+        if (!reportsWrites) remove('drain', wake);
         wake = null;
       }
       assertOpen();
     },
     dispose() {
-      writer.off('error', onError);
-      writer.off('close', onClose);
-      // A failed Writable emits 'error' after it sets `errored` and `closed`
-      // and after it calls back the write. Our rejection already reports that
-      // error, so it must not also surface as an uncaught exception once our
-      // listener is gone.
-      if (writer.errored && !errorEmitted) writer.once('error', () => {});
+      remove('error', onError);
+      remove('close', onClose);
+      // Our rejection already reports a writer's failure, so an 'error' event
+      // that follows it must not surface as an uncaught exception.
+      const errorPending = reportsWrites
+        ? Boolean(writer.errored) && !writer._writableState?.errorEmitted
+        : failure !== null;
+      if (errorEmitted || !errorPending) return;
+      const release = () => {
+        remove('error', release);
+        remove('close', release);
+      };
+      writer.on('error', release);
+      writer.on('close', release);
+      // A Writable still being destroyed emits 'error' when that finishes. In
+      // every other case the event is already queued, or never comes.
+      if (!reportsWrites || writer.closed) setImmediate(release);
     },
   };
 }
@@ -868,6 +997,12 @@ async function deliverChunk(writer, trackedWriter, chunk) {
  *   case-insensitive duplicates, Local File Headers that match the Central
  *   Directory, and non-overlapping entry data inside the archive body. A
  *   violation throws ZipStrictValidationError (code CRATE_ZIP_STRICT_VALIDATION).
+ * - strictLayout (default false): only the Local File Header and overlap checks
+ *   of strictOpc, for containers whose legacy entry names are not OPC names.
+ * - sourceBuffer: read these already loaded bytes instead of opening filePath.
+ *   The handle's sourceIdentity is then null.
+ * - assertActive: called between the steps of opening and strict validation. It
+ *   may throw (a deadline, a cancellation) to stop the open with that error.
  */
 async function openZipArchiveAsync(filePath, options = {}) {
   const {
@@ -878,13 +1013,18 @@ async function openZipArchiveAsync(filePath, options = {}) {
     message = DEFAULT_ADMISSION_MESSAGE,
     unicodePathExtra = true,
     strictOpc = false,
+    strictLayout = false,
+    sourceBuffer = null,
+    assertActive = () => {},
   } = options;
 
   let fileHandle = null;
   let keepOpen = false;
   try {
     try {
-      fileHandle = await fs.promises.open(filePath, fs.constants.O_RDONLY | O_NOFOLLOW);
+      fileHandle = Buffer.isBuffer(sourceBuffer)
+        ? createBufferHandle(sourceBuffer)
+        : await fs.promises.open(filePath, fs.constants.O_RDONLY | O_NOFOLLOW);
     } catch (error) {
       if (error && error.code === 'ELOOP') throw admissionError(message);
       throw error;
@@ -906,12 +1046,15 @@ async function openZipArchiveAsync(filePath, options = {}) {
       unicodePathExtra: unicodePathExtra !== false,
     });
     if (!parsed) return null;
-    if (strictOpc === true) {
-      await validateStrictArchive(fileHandle, parsed, fileSize, directory.cdOffset);
+    assertActive();
+    if (strictOpc === true) validateStrictNames(parsed);
+    if (strictOpc === true || strictLayout === true) {
+      await validateStrictLayout(fileHandle, parsed, fileSize, directory.cdOffset, assertActive);
     }
+    assertActive();
 
     let closed = false;
-    const sourceIdentity = {
+    const sourceIdentity = Buffer.isBuffer(sourceBuffer) ? null : {
       dev: stats.dev,
       ino: stats.ino,
       size: stats.size,
@@ -940,7 +1083,8 @@ async function openZipArchiveAsync(filePath, options = {}) {
       async readEntryAsync(entryOrPath, readOptions = {}) {
         if (closed) throw new Error('zip_archive_closed');
         const entry = resolveEntry(entryOrPath);
-        const entryMaxBytes = readOptions.maxOutputBytes;
+        const limits = resolveEntryOutputLimits(entry, readOptions.maxOutputBytes);
+        const entryMaxBytes = limits.maxBytes;
         const entryMessage = readOptions.message || message;
         const dataOffset = await prepareEntryRead(entry, entryMaxBytes, entryMessage);
         const compressed = await readExactAsync(fileHandle, dataOffset, entry.compressedSize);
@@ -949,13 +1093,13 @@ async function openZipArchiveAsync(filePath, options = {}) {
           output = compressed;
         } else {
           try {
-            output = await inflateRawAsync(
-              compressed,
-              Number.isSafeInteger(entryMaxBytes) ? { maxOutputLength: entryMaxBytes } : undefined
-            );
+            const inflateOptions = { maxOutputLength: limits.maxOutputLength };
+            output = entry.size <= INLINE_INFLATE_BYTES && compressed.length <= INLINE_INFLATE_BYTES
+              ? zlib.inflateRawSync(compressed, inflateOptions)
+              : await inflateRawAsync(compressed, inflateOptions);
           } catch (error) {
             if (error && (error.code === 'ERR_BUFFER_TOO_LARGE' || error.code === 'ERR_OUT_OF_RANGE')) {
-              throw admissionError(entryMessage);
+              throw outputTooLargeError(limits, entryMessage);
             }
             throw error;
           }
