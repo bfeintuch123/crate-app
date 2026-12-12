@@ -76,19 +76,57 @@ test('bare scan-parse and its versions share eviction and clearing, without matc
 });
 
 const normalizeSource = section('function normalizeTrackedFilePath(', 'function getFigmaAssetDedupKey(');
-test('tracked keys compose Unicode and strip only the complete Data prefix, including missing paths', () => {
+test('tracked keys keep legacy spelling while Pass 1 matches Unicode and Data aliases in memory', () => {
   const context = { path, fs: { realpathSync: { native: file => {
     if (file === '/alias') return '/System/Volumes/Data/Users/Cafe\u0301/Photo.PNG';
     throw new Error('missing');
   } } } };
   vm.runInNewContext(normalizeSource, context);
   const key = context.normalizeTrackedFilePath;
-  const expected = '/users/café/photo.png';
-  assert.equal(key('/alias'), expected);
-  assert.equal(key('/Users/Café/Photo.png'), expected);
-  assert.equal(key('/System/Volumes/Data/Users/Cafe\u0301/Photo.png/'), expected);
+  const legacy = '/system/volumes/data/users/cafe\u0301/photo.png';
+  assert.equal(key('/alias'), legacy);
+  assert.equal(key('/Users/Café/Photo.png'), '/users/café/photo.png');
+  assert.equal(key('/System/Volumes/Data/Users/Cafe\u0301/Photo.png/'), legacy);
   assert.equal(key('/System/Volumes/Database/X'), '/system/volumes/database/x');
   assert.equal(key('/Other/System/Volumes/Data/X'), '/other/system/volumes/data/x');
+
+  vm.runInNewContext(section('function deduplicateFiles(', 'const LIVE_CAPTURE_DECISIONS'), context);
+  const paths = [
+    '/Users/Cafe\u0301/Photo.png', '/Users/Café/Photo.png', '/alias',
+    '/System/Volumes/Data/Users/Other.ai', '/Users/Other.ai',
+    '/System/Volumes/Data', '', '/System/Volumes/Database/X', '/Other/System/Volumes/Data/X', '/X',
+  ];
+  const rows = paths.map(path => Object.freeze({ path }));
+  const kept = context.deduplicateFiles(rows, file => key(file.path));
+  assert.deepEqual([...kept], [rows[0], rows[3], ...rows.slice(5)]);
+  assert.equal(kept[0], rows[0]);
+  assert.equal(kept[1], rows[3]);
+});
+
+test('a stored NFD Data-volume working file keeps its pre-upgrade exclusion and verification receipt', t => {
+  const { store } = fixture(t);
+  const file = { path: '/System/Volumes/Data/Users/Cafe\u0301/Design.ai', projectRole: 'source' };
+  // Build the persisted route independently of the current normalization and lookup functions.
+  const oldKey = crypto.createHash('sha256')
+    .update('asset-baseline-source-route\0legacy\0/system/volumes/data/users/cafe\u0301/design.ai').digest('hex');
+  const selection = { state: 'excluded', reason: 'user-excluded', revision: 3 };
+  const receipt = {
+    status: 'scanned', attempt: 'legacy-scan', selectionRevision: 3, sourceFingerprint: 'a'.repeat(64),
+    sourceIdentity: { dev: 1, ino: 2, size: 3, mtimeMs: 4, ctimeMs: 5 }, requiredReferences: [], unresolved: [],
+  };
+  store.upsertProject({
+    id: 'legacy', files: [file], workingSourceSelections: { [oldKey]: selection },
+    workingSourceVerification: { [oldKey]: receipt },
+  });
+  const project = store.getProjectById('legacy');
+  const source = project.files[0];
+  const context = { path, crypto, fs: { realpathSync: { native: p => p } }, isLogicalFigmaAssetFile: () => false };
+  vm.runInNewContext(normalizeSource + section('function getTrackedFileDedupKey(', '// --- lsof Polling') +
+    section('function getAssetBaselineSourceRecoveryRouteKey(', 'function isWorkingSourceFile(') +
+    section('function isStructurallyValidWorkingSourceRecord(', 'function hasWorkingSourceRecoveryHold('), context);
+  assert.equal(context.getAssetBaselineSourceRecoveryRouteKey(project, source), oldKey);
+  assert.deepEqual({ ...context.getWorkingSourceSelection(project, source) }, selection);
+  assert.deepEqual(context.getWorkingSourceVerification(project, source), receipt);
 });
 
 test('embedded media compare stable bytes on collision and retain unreadable or racing rows', t => {
@@ -140,7 +178,7 @@ test('CryptoKit returns exact live identity and SHA-256 across a 4 MiB boundary'
   await assert.rejects(client.sha256File(alias), error => error.code === 'source_symlink');
 });
 
-test('a native digest is bound to the live descriptor and path, including nanoseconds', async t => {
+function nativeDigestFixture(t) {
   const { root } = fixture(t);
   const file = path.join(root, 'digest.ai');
   const bytes = Buffer.from('synthetic');
@@ -150,23 +188,78 @@ test('a native digest is bound to the live descriptor and path, including nanose
     sha256: crypto.createHash('sha256').update(bytes).digest('hex'), size: bytes.length,
     dev: String(stat.dev), ino: String(stat.ino), mtimeNs: String(stat.mtimeNs), ctimeNs: String(stat.ctimeNs),
   };
-  let result = valid;
-  const helper = { sha256File: async () => result };
-  const context = { fs, Buffer, crypto, MAX_PARSE_FILE_SIZE: 1024, availableScanDigestHelper: () => helper };
-  vm.runInNewContext(section('function getAddFilesSourceIdentity(', '// A slot includes retiring IO.') +
+  const helper = { sha256File: async () => valid };
+  const io = { opens: 0, reads: 0 };
+  const promises = { ...fs.promises, async open(...args) {
+    const handle = await fs.promises.open(...args);
+    io.opens++;
+    return {
+      stat: options => handle.stat(options), close: () => handle.close(),
+      read(...params) { io.reads++; return handle.read(...params); },
+    };
+  } };
+  const context = { fs: { ...fs, promises }, Buffer, crypto, MAX_PARSE_FILE_SIZE: 1024, availableScanDigestHelper: () => helper };
+  vm.runInNewContext(section('const ADD_FILES_SCAN_TIMEOUT_MS =', 'const ADD_FILES_OPERATION_ID_PATTERN') +
+    section('function getAddFilesSourceIdentity(', '// A slot includes retiring IO.') +
     section('async function getAddFilesCurrentSourceDigest(', '\n/**'), context);
-  const digest = () => context.getAddFilesCurrentSourceDigest(file);
+  const digest = lease => context.getAddFilesCurrentSourceDigest(file, lease);
+  return { file, bytes, stat, valid, helper, io, digest };
+}
+
+test('a native digest is bound to the live descriptor and path, including nanoseconds', async t => {
+  const { file, bytes, stat, valid, helper, io, digest } = nativeDigestFixture(t);
   assert.equal(await digest(), valid.sha256);
   for (const key of ['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs', 'sha256']) {
-    result = { ...valid, [key]: key === 'sha256' ? 'malformed' : key === 'size' ? bytes.length + 1 : String(stat[key] + 1n) };
+    const result = { ...valid, [key]: key === 'sha256' ? 'malformed' : key === 'size' ? bytes.length + 1 : String(stat[key] + 1n) };
+    helper.sha256File = async () => result;
     await assert.rejects(digest(), /asset_baseline_source_changed/, key);
   }
+  helper.sha256File = async () => undefined;
+  await assert.rejects(digest(), /asset_baseline_source_changed/);
   helper.sha256File = async () => {
     fs.writeFileSync(file + '.new', bytes);
     fs.renameSync(file + '.new', file);
     return valid;
   };
   await assert.rejects(digest(), /asset_baseline_source_changed/);
+  assert.equal(io.reads, 0);
+});
+
+test('native transport failures use the scan budget and stream from the already-open descriptor', async t => {
+  const { file, valid, helper, io, digest } = nativeDigestFixture(t);
+  for (const reason of ['native_helper_exited', 'native_helper_timeout', 'native_helper_unavailable',
+    'native_helper_error', 'native_helper_stdin_error', 'native_helper_response_too_large']) {
+    const lease = reason === 'native_helper_timeout' ? { timeoutMs: 1200, current: () => true } : undefined;
+    const calls = [];
+    helper.sha256File = (filePath, timeoutMs) => {
+      calls.push([filePath, timeoutMs]);
+      if (reason === 'native_helper_unavailable') throw new Error(reason);
+      return Promise.reject(new Error(reason));
+    };
+    const { opens, reads } = io;
+    assert.equal(await digest(lease), valid.sha256, reason);
+    assert.deepEqual(calls, [[file, lease?.timeoutMs ?? 30_000]], reason);
+    assert.equal(io.opens, opens + 1, reason);
+    assert.ok(io.reads > reads, reason);
+  }
+});
+
+test('native file errors and cancelled scans never fall back to streaming', async t => {
+  const { helper, io, digest } = nativeDigestFixture(t);
+  for (const code of ['source_changed', 'source_symlink', 'source_not_file', 'source_open_failed',
+    'source_stat_failed', 'sha256_read_failed']) {
+    const error = Object.assign(new Error(code), { code });
+    helper.sha256File = async () => { throw error; };
+    if (code === 'source_changed' || code === 'source_symlink') {
+      await assert.rejects(digest(), /asset_baseline_source_changed/);
+    } else {
+      await assert.rejects(digest(), err => err === error);
+    }
+  }
+  let current = true;
+  helper.sha256File = async () => { current = false; throw new Error('native_helper_timeout'); };
+  await assert.rejects(digest({ current: () => current }), /add_files_parser_cancelled/);
+  assert.equal(io.reads, 0);
 });
 
 test('non-worker PSD extraction parses the preflight bytes again and propagates a second-parse failure', async t => {

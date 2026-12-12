@@ -1076,8 +1076,6 @@ function normalizeTrackedFilePath(filePath) {
   } catch (e) {
     normalized = resolvedPath.toLowerCase();
   }
-  // Compare canonical spellings only. Keep the original path for disk I/O.
-  normalized = normalized.normalize('NFC').replace(/^\/system\/volumes\/data(?=\/|$)/, '');
   if (memo) memo.set(filePath, normalized);
   return normalized;
 }
@@ -1236,7 +1234,11 @@ function deduplicateFiles(files, dedupKeyOf = getTrackedFileDedupKey) {
   // Pass 1: normalized path dedup (catches case/trailing-slash/relative variants)
   const seenPaths = new Set();
   const pathDeduped = files.filter(f => {
-    const norm = dedupKeyOf(f);
+    // Compare aliases only here. Persisted keys and the surviving row keep their original spelling.
+    const key = dedupKeyOf(f);
+    const norm = typeof key === 'string' && key.startsWith('/')
+      ? key.normalize('NFC').replace(/^\/system\/volumes\/data(?=\/)/, '')
+      : key;
     if (seenPaths.has(norm)) return false;
     seenPaths.add(norm);
     return true;
@@ -28211,24 +28213,34 @@ async function getAddFilesCurrentSourceDigest(filePath, scanLease, expectedIdent
       // and the current path at nanosecond precision. Never retry a mismatch.
       const before = await handle.stat({ bigint: true });
       check();
+      const timeoutMs = Number.isFinite(scanLease?.timeoutMs)
+        ? Math.min(scanLease.timeoutMs, ADD_FILES_SCAN_TIMEOUT_MS) : ADD_FILES_SCAN_TIMEOUT_MS;
       let result;
-      try { result = await helper.sha256File(filePath); }
+      let transportFailed = false;
+      try { result = await helper.sha256File(filePath, timeoutMs); }
       catch (error) {
         check();
         if (error?.code === 'source_changed' || error?.code === 'source_symlink') changed();
-        throw error;
+        // Only transport failures are message-only. Coded helper responses are authoritative.
+        if (error?.code !== undefined || ![
+          'native_helper_unavailable', 'native_helper_exited', 'native_helper_error',
+          'native_helper_stdin_error', 'native_helper_timeout', 'native_helper_response_too_large',
+        ].includes(error?.message)) throw error;
+        transportFailed = true;
       }
       check();
       const after = await handle.stat({ bigint: true });
       check();
       const live = await fs.promises.lstat(filePath, { bigint: true });
       check();
-      if (typeof result?.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(result.sha256) ||
-          !live.isFile() || result.size !== identity.size ||
-          !['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs'].every(key =>
-            before[key] === after[key] && before[key] === live[key] &&
-            (key === 'size' ? Number(before[key]) : String(before[key])) === result[key])) changed();
-      return result.sha256;
+      const fields = ['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs'];
+      if (!live.isFile() || !fields.every(key => before[key] === after[key] && before[key] === live[key])) changed();
+      if (!transportFailed) {
+        if (typeof result?.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(result.sha256) ||
+            result.size !== identity.size || !fields.every(key =>
+              (key === 'size' ? Number(before[key]) : String(before[key])) === result[key])) changed();
+        return result.sha256;
+      }
     }
     const hash = crypto.createHash('sha256');
     const buffer = Buffer.allocUnsafe(Math.max(1, Math.min(identity.size, 1024 * 1024)));
