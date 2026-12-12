@@ -13774,7 +13774,7 @@ test('stable Illustrator Add Files completes with one parser read and separate d
     assert.equal(parserReadCount, 1);
     // Saved-byte receipt capture and strict publication fences now accompany
     // the original parser/baseline checks; the parser still reads exactly once.
-    assert.equal(digestReadCount, 9);
+    assert.equal(digestReadCount, 3);
     assert.equal(fresh.files.some(file => file.path === linkedPath), true);
     assert.equal(fresh.files.find(file => file.path === linkedPath).assetOrigin, 'existing');
   } finally {
