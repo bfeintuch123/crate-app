@@ -16,6 +16,27 @@ const OWNER_ONLY_FILE_MODE = 0o600;
 const DEFAULT_MAX_STAT_CACHE_ENTRIES = 2000;
 const SQLITE_FILENAME = 'crate-state.sqlite';
 
+// Each stat-cache family keeps its own entry cap and is evicted on its own, so
+// filling one family (raster thumbnails) never evicts another (scan parses,
+// font inspections, content fingerprints). Versioned scan-parse namespaces
+// ('scan-parse:v<N>') share one family, so rows left by an older schema are the
+// first evicted. A namespace outside this table is its own family, capped at
+// the store's maxStatCacheEntries.
+const STAT_CACHE_NAMESPACE_LIMITS = Object.freeze({
+  'raster-thumbnail': 2000,
+  'font-inspect': 4000,
+  'scan-parse': 4000,
+  'content-fingerprint': 4000,
+});
+const SCAN_PARSE_NAMESPACE_PREFIX = 'scan-parse:';
+const CONTENT_FINGERPRINT_NAMESPACE = 'content-fingerprint';
+// A hit refreshes its LRU time only when the stored time is older than this,
+// so repeated hits do not each write.
+const STAT_CACHE_TOUCH_INTERVAL_MS = 60_000;
+// A family is counted (and trimmed) once per this many writes to it.
+const STAT_CACHE_EVICTION_INTERVAL = 64;
+const STAT_CACHE_EVICTION_SLACK = 32;
+
 function hardenSqliteFile(filePath, expectedDirRealPath) {
   if (process.platform === 'win32') return true;
   let fd = null;
@@ -82,6 +103,44 @@ function normalizeStatTuple(stat) {
   return { dev, ino, size: sizeNum, mtimeNs, ctimeNs };
 }
 
+// The strict identity for scan-parse and content-fingerprint entries: all five
+// OS identity fields must be present at full precision. There is no
+// millisecond fallback, so a stat without nanosecond times is refused, never
+// matched loosely.
+function statIdentityPart(value) {
+  if (typeof value === 'bigint') return value >= 0n ? value.toString() : null;
+  if (typeof value === 'number') return Number.isSafeInteger(value) && value >= 0 ? String(value) : null;
+  if (typeof value === 'string') return /^\d+$/.test(value) ? value.replace(/^0+(?=\d)/, '') : null;
+  return null;
+}
+
+function normalizeStrictStatTuple(stat) {
+  if (!stat || typeof stat !== 'object') return null;
+  const dev = statIdentityPart(stat.dev);
+  const ino = statIdentityPart(stat.ino);
+  const sizeText = statIdentityPart(stat.size);
+  const mtimeNs = statIdentityPart(stat.mtimeNs);
+  const ctimeNs = statIdentityPart(stat.ctimeNs);
+  if (dev === null || ino === null || sizeText === null || mtimeNs === null || ctimeNs === null) return null;
+  const size = Number(sizeText);
+  if (!Number.isSafeInteger(size)) return null;
+  return { dev, ino, size, mtimeNs, ctimeNs };
+}
+
+function strictStatTuplesEqual(left, right) {
+  return Boolean(left && right &&
+    left.dev === right.dev && left.ino === right.ino && left.size === right.size &&
+    left.mtimeNs === right.mtimeNs && left.ctimeNs === right.ctimeNs);
+}
+
+function isSchemaVersion(value) {
+  return Number.isSafeInteger(value) && value > 0;
+}
+
+function statCacheFamilyOf(namespace) {
+  return namespace.startsWith(SCAN_PARSE_NAMESPACE_PREFIX) ? 'scan-parse' : namespace;
+}
+
 function isPlainObject(value) {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
 }
@@ -129,11 +188,18 @@ class CrateSqliteStore {
     fileName = SQLITE_FILENAME,
     defaults = {},
     maxStatCacheEntries = DEFAULT_MAX_STAT_CACHE_ENTRIES,
+    statCacheNamespaceLimits = null,
   }) {
     this.userDataRealPath = userDataRealPath;
     this.path = preflightSqlitePaths(userDataRealPath, fileName);
     this.defaults = structuredClone(defaults || {});
     this.maxStatCacheEntries = Math.max(64, Number(maxStatCacheEntries) || DEFAULT_MAX_STAT_CACHE_ENTRIES);
+    this.statCacheNamespaceLimits = { ...STAT_CACHE_NAMESPACE_LIMITS };
+    if (isPlainObject(statCacheNamespaceLimits)) {
+      for (const [family, limit] of Object.entries(statCacheNamespaceLimits)) {
+        if (Number.isSafeInteger(limit) && limit > 0) this.statCacheNamespaceLimits[family] = Math.max(64, limit);
+      }
+    }
     this.closed = false;
     this.inTransaction = false;
 
@@ -168,6 +234,7 @@ class CrateSqliteStore {
         PRIMARY KEY (namespace, cache_key)
       );
       CREATE INDEX IF NOT EXISTS idx_file_stat_cache_accessed ON file_stat_cache(accessed_at);
+      CREATE INDEX IF NOT EXISTS idx_file_stat_cache_namespace_accessed ON file_stat_cache(namespace, accessed_at);
       CREATE TABLE IF NOT EXISTS figma_scan_state (
         project_id TEXT NOT NULL,
         primary_key TEXT NOT NULL,
@@ -202,7 +269,7 @@ class CrateSqliteStore {
       ),
       deleteKv: this.db.prepare('DELETE FROM kv WHERE key = ?'),
       selectStatCache: this.db.prepare(
-        'SELECT dev, ino, size, mtime_ns, ctime_ns, payload_json FROM file_stat_cache WHERE namespace = ? AND cache_key = ?'
+        'SELECT dev, ino, size, mtime_ns, ctime_ns, payload_json, accessed_at FROM file_stat_cache WHERE namespace = ? AND cache_key = ?'
       ),
       touchStatCache: this.db.prepare(
         'UPDATE file_stat_cache SET accessed_at = ? WHERE namespace = ? AND cache_key = ?'
@@ -215,9 +282,18 @@ class CrateSqliteStore {
         + 'mtime_ns = excluded.mtime_ns, ctime_ns = excluded.ctime_ns, '
         + 'payload_json = excluded.payload_json, accessed_at = excluded.accessed_at'
       ),
-      countStatCache: this.db.prepare('SELECT COUNT(*) AS count FROM file_stat_cache'),
-      evictOldestStatCache: this.db.prepare(
-        'DELETE FROM file_stat_cache WHERE rowid IN (SELECT rowid FROM file_stat_cache ORDER BY accessed_at ASC LIMIT ?)'
+      countStatCacheNamespace: this.db.prepare('SELECT COUNT(*) AS count FROM file_stat_cache WHERE namespace = ?'),
+      evictOldestStatCacheNamespace: this.db.prepare(
+        'DELETE FROM file_stat_cache WHERE rowid IN (SELECT rowid FROM file_stat_cache WHERE namespace = ? '
+        + 'ORDER BY accessed_at ASC LIMIT ?)'
+      ),
+      // Half-open range over one namespace family (e.g. every 'scan-parse:' version).
+      countStatCacheRange: this.db.prepare(
+        'SELECT COUNT(*) AS count FROM file_stat_cache WHERE namespace >= ? AND namespace < ?'
+      ),
+      evictOldestStatCacheRange: this.db.prepare(
+        'DELETE FROM file_stat_cache WHERE rowid IN (SELECT rowid FROM file_stat_cache WHERE namespace >= ? AND namespace < ? '
+        + 'ORDER BY accessed_at ASC LIMIT ?)'
       ),
       clearStatCacheNamespace: this.db.prepare('DELETE FROM file_stat_cache WHERE namespace = ?'),
       clearAllStatCache: this.db.prepare('DELETE FROM file_stat_cache'),
@@ -261,6 +337,7 @@ class CrateSqliteStore {
     this.projectOrder = [];
     this.kvCache = new Map();
     this.statCacheWrites = 0;
+    this.statCacheWritesByFamily = new Map();
 
     this._hydrateMemoryCache();
     this._ensureDefaults();
@@ -659,6 +736,59 @@ class CrateSqliteStore {
     if (this.closed) return null;
     const tuple = normalizeStatTuple(stat);
     if (!tuple || typeof namespace !== 'string' || typeof cacheKey !== 'string') return null;
+    return this._readStatCacheRow(namespace, cacheKey, tuple);
+  }
+
+  setStatCache(namespace, cacheKey, stat, payload) {
+    if (this.closed) return false;
+    const tuple = normalizeStatTuple(stat);
+    if (!tuple || typeof namespace !== 'string' || typeof cacheKey !== 'string') return false;
+    try {
+      this._writeStatCacheRow(namespace, cacheKey, tuple, JSON.stringify(payload), Date.now());
+      this._noteStatCacheWrites(statCacheFamilyOf(namespace), 1);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  // Writes many stat-cache entries in one transaction: one commit instead of
+  // one per entry. Each entry is { namespace, cacheKey, stat, payload }; an
+  // entry the single-entry setStatCache would refuse is skipped. Returns the
+  // number of entries written (0 when the transaction fails and rolls back).
+  setStatCacheBatch(entries) {
+    if (this.closed || !Array.isArray(entries) || entries.length === 0) return 0;
+    const rows = [];
+    for (const entry of entries) {
+      if (!entry || typeof entry.namespace !== 'string' || typeof entry.cacheKey !== 'string') continue;
+      const tuple = normalizeStatTuple(entry.stat);
+      if (!tuple) continue;
+      let json;
+      try { json = JSON.stringify(entry.payload); } catch (_) { continue; }
+      if (typeof json !== 'string') continue;
+      rows.push({ namespace: entry.namespace, cacheKey: entry.cacheKey, tuple, json });
+    }
+    if (rows.length === 0) return 0;
+    const writesByFamily = new Map();
+    try {
+      const now = Date.now();
+      this.transaction(() => {
+        for (const row of rows) {
+          this._writeStatCacheRow(row.namespace, row.cacheKey, row.tuple, row.json, now);
+          const family = statCacheFamilyOf(row.namespace);
+          writesByFamily.set(family, (writesByFamily.get(family) || 0) + 1);
+        }
+      });
+    } catch (_) {
+      return 0;
+    }
+    for (const [family, count] of writesByFamily) {
+      try { this._noteStatCacheWrites(family, count); } catch (_) {}
+    }
+    return rows.length;
+  }
+
+  _readStatCacheRow(namespace, cacheKey, tuple) {
     try {
       const row = this.stmts.selectStatCache.get(namespace, cacheKey);
       if (!row) return null;
@@ -671,42 +801,135 @@ class CrateSqliteStore {
       ) {
         return null;
       }
-      return JSON.parse(row.payload_json);
+      const payload = JSON.parse(row.payload_json);
+      // Lazy LRU: refresh the access time only when it is stale enough to
+      // matter for eviction, so a burst of hits does not write per hit.
+      const now = Date.now();
+      if (!(Number(row.accessed_at) >= now - STAT_CACHE_TOUCH_INTERVAL_MS)) {
+        try { this.stmts.touchStatCache.run(now, namespace, cacheKey); } catch (_) {}
+      }
+      return payload;
     } catch (_) {
       return null;
     }
   }
 
-  setStatCache(namespace, cacheKey, stat, payload) {
-    if (this.closed) return false;
-    const tuple = normalizeStatTuple(stat);
-    if (!tuple || typeof namespace !== 'string' || typeof cacheKey !== 'string') return false;
+  _writeStatCacheRow(namespace, cacheKey, tuple, json, now) {
+    this.stmts.upsertStatCache.run(
+      namespace,
+      cacheKey,
+      tuple.dev,
+      tuple.ino,
+      tuple.size,
+      tuple.mtimeNs,
+      tuple.ctimeNs,
+      json,
+      now
+    );
+  }
+
+  _statCacheLimitFor(family) {
+    const limit = this.statCacheNamespaceLimits[family];
+    return Number.isSafeInteger(limit) && limit > 0 ? limit : this.maxStatCacheEntries;
+  }
+
+  // Counts writes per family and trims that family (and only that family)
+  // back under its cap once per STAT_CACHE_EVICTION_INTERVAL writes.
+  _noteStatCacheWrites(family, count) {
+    this.statCacheWrites += count;
+    const before = this.statCacheWritesByFamily.get(family) || 0;
+    const after = before + count;
+    this.statCacheWritesByFamily.set(family, after);
+    if (Math.floor(after / STAT_CACHE_EVICTION_INTERVAL) === Math.floor(before / STAT_CACHE_EVICTION_INTERVAL)) return;
+    this._enforceStatCacheLimit(family);
+  }
+
+  _enforceStatCacheLimit(family) {
+    const limit = this._statCacheLimitFor(family);
+    const ranged = family === 'scan-parse';
+    // ';' sorts immediately after ':', so this range is exactly 'scan-parse:*'.
+    const row = ranged
+      ? this.stmts.countStatCacheRange.get(SCAN_PARSE_NAMESPACE_PREFIX, 'scan-parse;')
+      : this.stmts.countStatCacheNamespace.get(family);
+    const excess = (row ? Number(row.count) : 0) - limit;
+    if (excess <= 0) return 0;
+    const evict = excess + STAT_CACHE_EVICTION_SLACK;
+    if (ranged) this.stmts.evictOldestStatCacheRange.run(SCAN_PARSE_NAMESPACE_PREFIX, 'scan-parse;', evict);
+    else this.stmts.evictOldestStatCacheNamespace.run(family, evict);
+    return evict;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Strict, live-verified file caches: 'scan-parse:v<N>' and 'content-fingerprint'.
+  //
+  // These never trust a caller's stat. Every lookup takes its own live stat of
+  // the file (fstat of an open descriptor when one is given, else stat of the
+  // path, both at nanosecond precision) and returns a payload only when the
+  // stored dev, ino, size, mtimeNs and ctimeNs all equal that live stat and
+  // the stored schema version equals the requested one. Any edit, save or
+  // atomic replacement changes at least one of those fields, so it is a miss
+  // and the caller scans afresh. A write stores the stat the caller captured
+  // before reading the bytes, and is refused when the file's live stat no
+  // longer equals it (the file changed while it was being read).
+  // ---------------------------------------------------------------------------
+
+  _liveFileStat({ fd = null, filePath = null } = {}) {
     try {
-      const json = JSON.stringify(payload);
-      const now = Date.now();
-      this.stmts.upsertStatCache.run(
-        namespace,
-        cacheKey,
-        tuple.dev,
-        tuple.ino,
-        tuple.size,
-        tuple.mtimeNs,
-        tuple.ctimeNs,
-        json,
-        now
-      );
-      this.statCacheWrites += 1;
-      if (this.statCacheWrites % 64 === 0) {
-        const row = this.stmts.countStatCache.get();
-        const excess = (row ? Number(row.count) : 0) - this.maxStatCacheEntries;
-        if (excess > 0) {
-          this.stmts.evictOldestStatCache.run(excess + 32);
-        }
-      }
+      const stat = Number.isInteger(fd) && fd >= 0
+        ? fs.fstatSync(fd, { bigint: true })
+        : (typeof filePath === 'string' && path.isAbsolute(filePath) ? fs.statSync(filePath, { bigint: true }) : null);
+      return stat && stat.isFile() ? stat : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  _getVerifiedFileCache(namespace, { cacheKey, schemaVersion, fd, filePath } = {}) {
+    if (this.closed || typeof cacheKey !== 'string' || !path.isAbsolute(cacheKey) || !isSchemaVersion(schemaVersion)) return null;
+    const stat = this._liveFileStat({ fd, filePath: filePath === undefined ? cacheKey : filePath });
+    const tuple = normalizeStrictStatTuple(stat);
+    if (!tuple) return null;
+    const envelope = this._readStatCacheRow(namespace, cacheKey, tuple);
+    if (!isPlainObject(envelope) || envelope.schemaVersion !== schemaVersion || !Object.hasOwn(envelope, 'payload')) return null;
+    return { payload: envelope.payload, stat };
+  }
+
+  _setVerifiedFileCache(namespace, { cacheKey, schemaVersion, fd, filePath, stat, payload } = {}) {
+    if (this.closed || typeof cacheKey !== 'string' || !path.isAbsolute(cacheKey) || !isSchemaVersion(schemaVersion)) return false;
+    const expected = normalizeStrictStatTuple(stat);
+    if (!expected) return false;
+    const live = normalizeStrictStatTuple(this._liveFileStat({ fd, filePath: filePath === undefined ? cacheKey : filePath }));
+    if (!strictStatTuplesEqual(expected, live)) return false;
+    try {
+      const json = JSON.stringify({ schemaVersion, payload });
+      if (typeof json !== 'string') return false;
+      this._writeStatCacheRow(namespace, cacheKey, expected, json, Date.now());
+      this._noteStatCacheWrites(statCacheFamilyOf(namespace), 1);
       return true;
     } catch (_) {
       return false;
     }
+  }
+
+  // cacheKey: the file's canonical absolute path. filePath (defaults to
+  // cacheKey) or fd: what to stat live. Returns { payload, stat } or null.
+  getScanParseCache(options = {}) {
+    if (!isSchemaVersion(options.schemaVersion)) return null;
+    return this._getVerifiedFileCache(`${SCAN_PARSE_NAMESPACE_PREFIX}v${options.schemaVersion}`, options);
+  }
+
+  // stat: the bigint stat captured before the bytes were read.
+  setScanParseCache(options = {}) {
+    if (!isSchemaVersion(options.schemaVersion)) return false;
+    return this._setVerifiedFileCache(`${SCAN_PARSE_NAMESPACE_PREFIX}v${options.schemaVersion}`, options);
+  }
+
+  getContentFingerprintCache(options = {}) {
+    return this._getVerifiedFileCache(CONTENT_FINGERPRINT_NAMESPACE, options);
+  }
+
+  setContentFingerprintCache(options = {}) {
+    return this._setVerifiedFileCache(CONTENT_FINGERPRINT_NAMESPACE, options);
   }
 
   // Figma scan state: one row per (project, tracked file, scope).  The row is
@@ -780,6 +1003,10 @@ class CrateSqliteStore {
 module.exports = {
   CrateSqliteStore,
   SQLITE_FILENAME,
+  STAT_CACHE_NAMESPACE_LIMITS,
+  CONTENT_FINGERPRINT_NAMESPACE,
+  SCAN_PARSE_NAMESPACE_PREFIX,
   normalizeStatTuple,
+  normalizeStrictStatTuple,
   preflightSqlitePaths,
 };
