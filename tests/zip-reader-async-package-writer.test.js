@@ -6,6 +6,7 @@
 
 const assert = require('./bounded-assert');
 const crypto = require('node:crypto');
+const EventEmitter = require('node:events');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -229,6 +230,208 @@ test('streamEntryToHashAndWriter computes CRC-32 and SHA-256 in one pass and str
 
   const hashOnly = await archive.streamEntryToHashAndWriter('pages/page.json');
   assert.equal(hashOnly.contentFingerprint, `${text.length}:${sha256(text)}`);
+});
+
+// A failing writer must settle the call. Racing a timer turns a hang into an
+// ordinary failure that names itself.
+async function settlesWithin(promise, label, ms = 5000) {
+  let timer = null;
+  const hang = new Promise((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(`hung: ${label}`)), ms);
+  });
+  try {
+    return await Promise.race([promise, hang]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function openWriterFixture(t) {
+  const dir = tempDir(t, 'crate-pr4a-sink-');
+  const big = pseudoRandomBytes(200000, 21);
+  const small = Buffer.from('small entry below highWaterMark');
+  const archive = await openZipArchiveAsync(writeZip(dir, 'sink.sketch', [
+    { name: 'big-stored', data: big, method: 0 },
+    { name: 'big-deflated', data: big, method: 8 },
+    { name: 'small-stored', data: small, method: 0 },
+    { name: 'small-deflated', data: small, method: 8 },
+  ]));
+  t.after(() => archive.close());
+  return { dir, archive, big, small };
+}
+
+function writerListenerCounts(writer) {
+  return ['error', 'close', 'drain'].map(name => writer.listenerCount(name));
+}
+
+function recordWriteResults(writer) {
+  const returned = [];
+  const originalWrite = writer.write;
+  writer.write = function recordedWrite(...args) {
+    const result = originalWrite.apply(this, args);
+    returned.push(result);
+    return result;
+  };
+  return returned;
+}
+
+// None of the writers below has an 'error' listener of its own, so an error
+// that escaped the call would also fail the test as an uncaught exception.
+for (const method of ['stored', 'deflated']) {
+  test(`streamEntryToHashAndWriter rejects when a backpressured single-chunk Writable errors (${method})`, async t => {
+    const { archive, big } = await openWriterFixture(t);
+    const failure = Object.assign(new Error('synthetic ENOSPC'), { code: 'ENOSPC' });
+    let writes = 0;
+    const writer = new Writable({
+      highWaterMark: 1024,
+      write(_chunk, _encoding, callback) { writes += 1; setImmediate(callback, failure); },
+    });
+    await assert.rejects(
+      settlesWithin(archive.streamEntryToHashAndWriter(`big-${method}`, { writer, chunkBytes: big.length * 2 }), 'single chunk'),
+      error => error === failure
+    );
+    assert.equal(writes, 1);
+  });
+
+  test(`streamEntryToHashAndWriter rejects promptly when a multi-chunk Writable fails mid-stream (${method})`, async t => {
+    const { archive, big } = await openWriterFixture(t);
+    const failure = Object.assign(new Error('synthetic EIO'), { code: 'EIO' });
+    for (const autoDestroy of [true, false]) {
+      let writes = 0;
+      const writer = new Writable({
+        highWaterMark: 1024,
+        autoDestroy,
+        write(_chunk, _encoding, callback) { writes += 1; setImmediate(callback, writes === 2 ? failure : null); },
+      });
+      await assert.rejects(
+        settlesWithin(archive.streamEntryToHashAndWriter(`big-${method}`, { writer, chunkBytes: 4096 }), `error, autoDestroy ${autoDestroy}`),
+        error => error === failure
+      );
+      assert.equal(writes, 2, 'nothing is written after the failure');
+    }
+
+    // Destroyed from outside while a write is in flight that never completes.
+    const destroyed = new Writable({
+      highWaterMark: 1024,
+      write() { setImmediate(() => destroyed.destroy(failure)); },
+    });
+    await assert.rejects(
+      settlesWithin(archive.streamEntryToHashAndWriter(`big-${method}`, { writer: destroyed, chunkBytes: 4096 }), 'destroy(error)'),
+      error => error === failure
+    );
+
+    // The archive stays usable after every failed writer.
+    assert.equal((await archive.streamEntryToHashAndWriter(`big-${method}`)).sha256, sha256(big));
+  });
+
+  test(`streamEntryToHashAndWriter rejects when a Writable closes before the entry finishes (${method})`, async t => {
+    const { archive } = await openWriterFixture(t);
+    const isClosed = error => Boolean(error) && error.code === 'CRATE_ZIP_WRITER_CLOSED';
+    const stream = (writer, label, entry = `big-${method}`) => settlesWithin(
+      archive.streamEntryToHashAndWriter(entry, { writer, chunkBytes: 4096 }), label
+    );
+    const never = () => { throw new Error('unexpected write'); };
+
+    const destroyedBefore = new Writable({ write: never });
+    destroyedBefore.destroy();
+    await assert.rejects(stream(destroyedBefore, 'destroyed before'), isClosed);
+
+    const failure = new Error('failed earlier');
+    const erroredBefore = new Writable({ write: never });
+    erroredBefore.destroy(failure);
+    await assert.rejects(stream(erroredBefore, 'errored before'), error => error === failure);
+
+    const endedBefore = new Writable({ write: never });
+    endedBefore.end();
+    await assert.rejects(stream(endedBefore, 'ended before'), isClosed);
+
+    const destroyedMid = new Writable({
+      highWaterMark: 1024,
+      write() { setImmediate(() => destroyedMid.destroy()); },
+    });
+    await assert.rejects(stream(destroyedMid, 'destroyed mid-stream'), isClosed);
+
+    // Below highWaterMark: write() returns true, then the sink goes away.
+    const destroyedSmall = new Writable({ write() { setImmediate(() => destroyedSmall.destroy()); } });
+    await assert.rejects(stream(destroyedSmall, 'destroyed on a small entry', `small-${method}`), isClosed);
+  });
+
+  test(`streamEntryToHashAndWriter rejects when a small entry's write fails after write() returned true (${method})`, async t => {
+    const { dir, archive } = await openWriterFixture(t);
+    const failure = Object.assign(new Error('synthetic late EIO'), { code: 'EIO' });
+    const writer = new Writable({ write(_chunk, _encoding, callback) { setTimeout(callback, 10, failure); } });
+    const returned = recordWriteResults(writer);
+    await assert.rejects(
+      settlesWithin(archive.streamEntryToHashAndWriter(`small-${method}`, { writer }), 'small entry'),
+      error => error === failure
+    );
+    assert.deepEqual(returned, [true], 'the write was accepted without backpressure');
+
+    // A real file stream whose descriptor cannot be written.
+    const readOnlyPath = path.join(dir, 'read-only.bin');
+    fs.writeFileSync(readOnlyPath, '');
+    const fileWriter = fs.createWriteStream(null, { fd: fs.openSync(readOnlyPath, 'r') });
+    await assert.rejects(
+      settlesWithin(archive.streamEntryToHashAndWriter(`small-${method}`, { writer: fileWriter }), 'file stream'),
+      error => Boolean(error) && error.code === 'EBADF'
+    );
+  });
+
+  test(`streamEntryToHashAndWriter delivers every byte to a healthy backpressured Writable (${method})`, async t => {
+    const { archive, big, small } = await openWriterFixture(t);
+    const received = [];
+    const writer = new Writable({
+      highWaterMark: 1024,
+      write(chunk, _encoding, callback) { received.push(Buffer.from(chunk)); setImmediate(callback); },
+    });
+    const returned = recordWriteResults(writer);
+    const before = writerListenerCounts(writer);
+    const first = await settlesWithin(archive.streamEntryToHashAndWriter(`big-${method}`, { writer, chunkBytes: 4096 }), 'healthy');
+    assert.equal(first.contentFingerprint, `${big.length}:${sha256(big)}`);
+    assert.equal(Buffer.compare(Buffer.concat(received), big), 0, 'every byte reached the sink before the call resolved');
+    assert.ok(returned.length > 1 && returned.includes(false), 'the writer was backpressured across several chunks');
+    assert.deepEqual(writerListenerCounts(writer), before, 'no listener is left behind');
+
+    // The caller still owns the writer: it is open and takes another entry.
+    assert.equal(writer.writableEnded, false);
+    const second = await settlesWithin(archive.streamEntryToHashAndWriter(`small-${method}`, { writer }), 'second entry');
+    assert.equal(second.sha256, sha256(small));
+    assert.equal(Buffer.compare(Buffer.concat(received), Buffer.concat([big, small])), 0);
+  });
+}
+
+test('streamEntryToHashAndWriter keeps callback, plain-object and custom emitter writers working', async t => {
+  const { archive, big } = await openWriterFixture(t);
+  const failure = new Error('synthetic writer refusal');
+  const collect = async makeWriter => {
+    const received = [];
+    const result = await settlesWithin(
+      archive.streamEntryToHashAndWriter('big-deflated', { writer: makeWriter(received), chunkBytes: 4096 }), 'custom writer'
+    );
+    assert.equal(result.sha256, sha256(big));
+    assert.equal(Buffer.compare(Buffer.concat(received), big), 0);
+  };
+  await collect(received => async chunk => { received.push(Buffer.from(chunk)); });
+  await collect(received => ({ write(chunk) { received.push(Buffer.from(chunk)); } }));
+  await collect(received => Object.assign(new EventEmitter(), {
+    write(chunk) {
+      received.push(Buffer.from(chunk));
+      setImmediate(() => this.emit('drain'));
+      return false;
+    },
+  }));
+
+  const failing = [
+    async () => { throw failure; },
+    { write: async () => { throw failure; } },
+    Object.assign(new EventEmitter(), { write() { setImmediate(() => this.emit('error', failure)); return false; } }),
+  ];
+  for (const writer of failing) {
+    await assert.rejects(
+      settlesWithin(archive.streamEntryToHashAndWriter('big-deflated', { writer, chunkBytes: 4096 }), 'failing custom writer'),
+      error => error === failure
+    );
+  }
 });
 
 test('streamed and buffered async reads fail closed on corrupt, truncated, oversized and unsupported entries', async t => {

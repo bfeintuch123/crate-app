@@ -742,8 +742,11 @@ async function validateStrictArchive(fileHandle, parsed, fileSize, cdOffset) {
   }
 }
 
-function waitForDrainOrClose(stream) {
-  return new Promise(resolve => {
+// Backpressure wakeup for the inflater only: its caller re-checks `destroyed`.
+// Writers are tracked by trackWritable, which rejects instead of waking.
+async function waitForDrainOrClose(stream) {
+  if (stream.destroyed || stream.closed || stream.errored) return;
+  await new Promise(resolve => {
     const done = () => {
       stream.off('drain', done);
       stream.off('close', done);
@@ -756,14 +759,99 @@ function waitForDrainOrClose(stream) {
   });
 }
 
-async function deliverChunk(writer, chunk) {
+function writerClosedError() {
+  return Object.assign(new Error('zip_stream_writer_closed'), { code: 'CRATE_ZIP_WRITER_CLOSED' });
+}
+
+// Watches an event-emitting writer for the whole of one entry. Any 'error',
+// or a close / destroy / end before the entry finishes, becomes `failure` and
+// rejects the write in progress. Returns null for other kinds of writer.
+function trackWritable(writer) {
+  if (
+    !writer
+    || typeof writer !== 'object'
+    || !['write', 'on', 'once', 'off'].every(name => typeof writer[name] === 'function')
+  ) {
+    return null;
+  }
+  // Node Writables report each write's outcome through its callback.
+  const reportsWrites = typeof writer.writableLength === 'number';
+  let failure = null;
+  let errorEmitted = false;
+  let wake = null;
+  const fail = error => {
+    if (!failure) failure = writer.errored || error || writerClosedError();
+    if (wake) wake();
+  };
+  const onError = error => {
+    errorEmitted = true;
+    fail(error);
+  };
+  const onClose = () => fail(null);
+  const assertOpen = () => {
+    if (!failure && (writer.errored || writer.destroyed || writer.writableEnded)) fail(null);
+    if (failure) throw failure;
+  };
+  writer.on('error', onError);
+  writer.on('close', onClose);
+  return {
+    assertOpen,
+    isFailure(error) {
+      return failure !== null && error === failure;
+    },
+    async write(chunk) {
+      assertOpen();
+      try {
+        await new Promise(resolve => {
+          wake = resolve;
+          try {
+            if (reportsWrites) {
+              // Wait for completion even when write() returns true: a write
+              // below highWaterMark can still fail later.
+              writer.write(chunk, error => {
+                if (error) fail(error.code === 'ERR_STREAM_DESTROYED' ? null : error);
+                resolve();
+              });
+              return;
+            }
+            const result = writer.write(chunk);
+            if (result && typeof result.then === 'function') result.then(resolve, fail);
+            else if (result === false) writer.once('drain', resolve);
+            else resolve();
+          } catch (error) {
+            fail(error);
+          }
+        });
+      } finally {
+        if (!reportsWrites) writer.off('drain', wake);
+        wake = null;
+      }
+      assertOpen();
+    },
+    dispose() {
+      writer.off('error', onError);
+      writer.off('close', onClose);
+      // A failed Writable emits 'error' after it sets `errored` and `closed`
+      // and after it calls back the write. Our rejection already reports that
+      // error, so it must not also surface as an uncaught exception once our
+      // listener is gone.
+      if (writer.errored && !errorEmitted) writer.once('error', () => {});
+    },
+  };
+}
+
+async function deliverChunk(writer, trackedWriter, chunk) {
   if (!writer) return;
   if (typeof writer === 'function') {
     await writer(chunk);
     return;
   }
+  if (trackedWriter) {
+    await trackedWriter.write(chunk);
+    return;
+  }
   if (typeof writer.write === 'function') {
-    if (!writer.write(chunk)) await waitForDrainOrClose(writer);
+    await writer.write(chunk);
     return;
   }
   throw new TypeError('zip_stream_writer_invalid');
@@ -881,6 +969,10 @@ async function openZipArchiveAsync(filePath, options = {}) {
        * returning void/Promise, or a Writable). The entry's CRC-32 and size are
        * checked only at the end: when this rejects, callers must discard
        * whatever the writer received.
+       *
+       * A Writable is not ended here. Resolving means it accepted every write
+       * without error; if it errors, or closes, is destroyed or is ended
+       * early, this rejects. It must be uncorked and able to make progress.
        */
       async streamEntryToHashAndWriter(entryOrPath, streamOptions = {}) {
         if (closed) throw new Error('zip_archive_closed');
@@ -891,82 +983,90 @@ async function openZipArchiveAsync(filePath, options = {}) {
           ? streamOptions.chunkBytes
           : DEFAULT_STREAM_CHUNK_BYTES;
         const writer = streamOptions.writer || null;
-        const dataOffset = await prepareEntryRead(entry, entryMaxBytes, entryMessage);
+        const trackedWriter = trackWritable(writer);
+        try {
+          if (trackedWriter) trackedWriter.assertOpen();
+          const dataOffset = await prepareEntryRead(entry, entryMaxBytes, entryMessage);
 
-        const hash = crypto.createHash('sha256');
-        let crc = 0;
-        let size = 0;
-        const accept = async chunk => {
-          size += chunk.length;
-          if (Number.isSafeInteger(entryMaxBytes) && size > entryMaxBytes) {
-            throw admissionError(entryMessage);
-          }
-          if (size > entry.size) throw new Error('zip_corrupt_entry');
-          crc = updateCrc32(crc, chunk);
-          hash.update(chunk);
-          await deliverChunk(writer, chunk);
-        };
-
-        const readCompressedChunk = async offset => {
-          if (closed) throw new Error('zip_archive_closed');
-          const length = Math.min(chunkBytes, entry.compressedSize - offset);
-          return readExactAsync(fileHandle, dataOffset + offset, length);
-        };
-
-        if (entry.method === 0) {
-          for (let offset = 0; offset < entry.compressedSize;) {
-            const chunk = await readCompressedChunk(offset);
-            offset += chunk.length;
-            await accept(chunk);
-          }
-        } else {
-          const inflater = zlib.createInflateRaw({ chunkSize: Math.min(chunkBytes, 1024 * 1024) });
-          let feedError = null;
-          const feed = (async () => {
-            try {
-              for (let offset = 0; offset < entry.compressedSize;) {
-                if (inflater.destroyed) return;
-                const chunk = await readCompressedChunk(offset);
-                offset += chunk.length;
-                if (inflater.destroyed) return;
-                if (!inflater.write(chunk)) await waitForDrainOrClose(inflater);
-              }
-              if (!inflater.destroyed) inflater.end();
-            } catch (error) {
-              feedError = error;
-              inflater.destroy(error);
+          const hash = crypto.createHash('sha256');
+          let crc = 0;
+          let size = 0;
+          const accept = async chunk => {
+            size += chunk.length;
+            if (Number.isSafeInteger(entryMaxBytes) && size > entryMaxBytes) {
+              throw admissionError(entryMessage);
             }
-          })();
-          try {
-            for await (const chunk of inflater) {
+            if (size > entry.size) throw new Error('zip_corrupt_entry');
+            crc = updateCrc32(crc, chunk);
+            hash.update(chunk);
+            await deliverChunk(writer, trackedWriter, chunk);
+          };
+
+          const readCompressedChunk = async offset => {
+            if (closed) throw new Error('zip_archive_closed');
+            const length = Math.min(chunkBytes, entry.compressedSize - offset);
+            return readExactAsync(fileHandle, dataOffset + offset, length);
+          };
+
+          if (entry.method === 0) {
+            for (let offset = 0; offset < entry.compressedSize;) {
+              const chunk = await readCompressedChunk(offset);
+              offset += chunk.length;
               await accept(chunk);
             }
-          } catch (error) {
-            inflater.destroy();
+          } else {
+            const inflater = zlib.createInflateRaw({ chunkSize: Math.min(chunkBytes, 1024 * 1024) });
+            let feedError = null;
+            const feed = (async () => {
+              try {
+                for (let offset = 0; offset < entry.compressedSize;) {
+                  if (inflater.destroyed) return;
+                  const chunk = await readCompressedChunk(offset);
+                  offset += chunk.length;
+                  if (inflater.destroyed) return;
+                  if (!inflater.write(chunk)) await waitForDrainOrClose(inflater);
+                }
+                if (!inflater.destroyed) inflater.end();
+              } catch (error) {
+                feedError = error;
+                inflater.destroy(error);
+              }
+            })();
+            try {
+              for await (const chunk of inflater) {
+                await accept(chunk);
+              }
+            } catch (error) {
+              inflater.destroy();
+              await feed;
+              if (trackedWriter && trackedWriter.isFailure(error)) throw error;
+              if (feedError) throw feedError;
+              if (isParserAdmissionError(error)) throw error;
+              if (error && error.message === 'zip_corrupt_entry') throw error;
+              if (error && error.message === 'zip_archive_closed') throw error;
+              if (error && typeof error.code === 'string' && error.code.startsWith('Z_')) {
+                throw new Error('zip_corrupt_entry');
+              }
+              throw error;
+            }
             await feed;
             if (feedError) throw feedError;
-            if (isParserAdmissionError(error)) throw error;
-            if (error && error.message === 'zip_corrupt_entry') throw error;
-            if (error && error.message === 'zip_archive_closed') throw error;
-            if (error && typeof error.code === 'string' && error.code.startsWith('Z_')) {
-              throw new Error('zip_corrupt_entry');
-            }
-            throw error;
           }
-          await feed;
-          if (feedError) throw feedError;
-        }
 
-        if (size !== entry.size || crc !== entry.crc32) {
-          throw new Error('zip_corrupt_entry');
+          if (size !== entry.size || crc !== entry.crc32) {
+            throw new Error('zip_corrupt_entry');
+          }
+          if (trackedWriter) trackedWriter.assertOpen();
+          const sha256 = hash.digest('hex');
+          return {
+            size,
+            crc32: crc,
+            sha256,
+            contentFingerprint: `${size}:${sha256}`,
+          };
+        } finally {
+          if (trackedWriter) trackedWriter.dispose();
         }
-        const sha256 = hash.digest('hex');
-        return {
-          size,
-          crc32: crc,
-          sha256,
-          contentFingerprint: `${size}:${sha256}`,
-        };
       },
       async close() {
         if (closed) return;
