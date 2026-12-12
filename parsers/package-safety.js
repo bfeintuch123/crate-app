@@ -2,6 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 
 const MAX_PACKAGE_NAME_LENGTH = 180;
 const MAX_PACKAGE_COMPONENT_BYTES = 255;
@@ -765,15 +766,22 @@ function openVerifiedBundleFile(identity, entry) {
   }
 }
 
-function copyVerifiedBundleFile(identity, entry, outputFd, buffer) {
+// Reads a captured file once through `buffer`, writing each chunk to `outputFd`
+// unless that is null. Returns the SHA-256 of the bytes read.
+function digestVerifiedBundleFile(identity, entry, buffer, outputFd = null) {
+  const digest = crypto.createHash('sha256');
   const inputFd = openVerifiedBundleFile(identity, entry);
   try {
     for (let position = 0; position < entry.size;) {
       const read = fs.readSync(inputFd, buffer, 0, Math.min(buffer.length, entry.size - position), position);
       if (read === 0) throw new Error('Directory bundle changed while it was copied');
-      for (let written = 0; written < read;) written += fs.writeSync(outputFd, buffer, written, read - written);
+      digest.update(buffer.subarray(0, read));
+      for (let written = 0; outputFd !== null && written < read;) {
+        written += fs.writeSync(outputFd, buffer, written, read - written);
+      }
       position += read;
     }
+    return digest.digest('hex');
   } finally {
     fs.closeSync(inputFd);
   }
@@ -801,17 +809,25 @@ function removeCreatedBundleEntries(created) {
 
 // The finished copy must hold exactly what was created, one for one. Entries are
 // matched by inode and names compared in NFC, because HFS+ lists names in NFD.
-function assertCopiedBundleMatches(copied, created) {
+// File contents are then read back and compared with the bytes that were copied.
+function assertCopiedBundleMatches(copied, created, buffer) {
+  const digests = new Map(); // copied file entry -> expected SHA-256
   const expected = new Map(created.map(record => [`${record.dev}:${record.ino}`, record]));
   const matches = copied.entries.length === created.length && copied.entries.every(entry => {
     const key = `${entry.dev}:${entry.ino}`;
     const record = expected.get(key);
     expected.delete(key);
+    if (record && !record.directory) digests.set(entry, record.sha256);
     return record && entry.relPath.normalize('NFC') === record.relPath.normalize('NFC') &&
       entry.kind === (record.directory ? 'directory' : 'file') && (record.directory ||
         (entry.size === record.size && entry.mtimeNs === record.mtimeNs && entry.ctimeNs === record.ctimeNs));
   });
   if (!matches) throw new Error('Package copy changed before it was finished');
+  for (const [entry, sha256] of digests) {
+    if (digestVerifiedBundleFile(copied, entry, buffer) !== sha256) {
+      throw new Error('Package copy does not match the source bundle');
+    }
+  }
 }
 
 function isInsideRealDirectory(realRoot, targetPath) {
@@ -871,7 +887,7 @@ function copyDirectoryBundleIntoPackage(sourcePath, destFolder, rawName, options
         const { dev, ino } = fs.fstatSync(outputFd, { bigint: true });
         const record = { path: outputPath, directory: false, dev, ino, relPath: entry.relPath, size: entry.size };
         created.push(record);
-        copyVerifiedBundleFile(identity, entry, outputFd, buffer);
+        record.sha256 = digestVerifiedBundleFile(identity, entry, buffer, outputFd);
         // Some filesystems assign the final inode number on the first write.
         const finished = fs.fstatSync(outputFd, { bigint: true });
         Object.assign(record, {
@@ -884,7 +900,7 @@ function copyDirectoryBundleIntoPackage(sourcePath, destFolder, rawName, options
     if (!isSameDirectoryBundleIdentity(identity, captureDirectoryBundleIdentity(sourcePath, limits))) {
       throw new Error('Directory bundle changed while it was copied');
     }
-    assertCopiedBundleMatches(captureDirectoryBundleIdentity(finalPath, limits), created);
+    assertCopiedBundleMatches(captureDirectoryBundleIdentity(finalPath, limits), created, buffer);
     return { finalPath, identity };
   } catch (error) {
     removeCreatedBundleEntries(created);

@@ -394,3 +394,41 @@ test('a copy that changes before it is finished fails, and only its own files ar
   fs.writeFileSync(path.join(source, 'Data/W\u00fcrfel.png'), 'x');
   assert.equal(tree(safety.copyDirectoryBundleIntoPackage(source, directory, 'Copy.key').finalPath).length, sourceTree.length + 1);
 });
+
+test('a finished copy is accepted only if its bytes match the source', t => {
+  const directory = tempDir(t);
+  const source = makeBundle(directory);
+  // Larger than the copy buffer, so content is checked across chunks.
+  fs.writeFileSync(path.join(source, 'Data/movie.mov'), Buffer.alloc(2.5 * 1024 * 1024, 5));
+  const readSync = fs.readSync;
+  const writeSync = fs.writeSync;
+  let largestRead = 0;
+  fs.readSync = (fd, buffer, offset, length, position) => {
+    largestRead = Math.max(largestRead, length);
+    return readSync(fd, buffer, offset, length, position);
+  };
+  try {
+    const { finalPath } = safety.copyDirectoryBundleIntoPackage(source, path.join(directory, 'same'), 'Deck.key');
+    assert.equal(largestRead, 1024 * 1024);
+    assert.ok(fs.readFileSync(path.join(finalPath, 'Data/movie.mov')).equals(fs.readFileSync(path.join(source, 'Data/movie.mov'))));
+
+    // One stored byte differs. Size and times are recorded afterwards, so only the content shows it.
+    for (const chunkSize of [3000, 512 * 1024]) {
+      const out = path.join(directory, `different-${chunkSize}`);
+      let altered = 0;
+      fs.writeSync = (fd, buffer, offset, length) => {
+        if (length !== chunkSize || altered) return writeSync(fd, buffer, offset, length);
+        altered += 1;
+        const stored = Buffer.from(buffer.subarray(offset, offset + length));
+        stored[length - 1] ^= 1;
+        return writeSync(fd, stored, 0, length);
+      };
+      assert.throws(() => safety.copyDirectoryBundleIntoPackage(source, out, 'Deck.key'), /does not match the source bundle/);
+      assert.equal(altered, 1);
+      assert.deepEqual(tree(out), []);
+    }
+  } finally {
+    fs.readSync = readSync;
+    fs.writeSync = writeSync;
+  }
+});
