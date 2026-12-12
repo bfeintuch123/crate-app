@@ -28167,11 +28167,11 @@ async function assertDependableAssetBaselineSource(filePath, options = {}) {
 
   if (ext === '.psd') {
     const buffer = await fs.promises.readFile(filePath);
-    const psd = readPsd(buffer, { skipLayerImageData: true, skipCompositeImageData: true, totalMemoryLimit: -Infinity });
+    readPsd(buffer, { skipLayerImageData: true, skipCompositeImageData: true, totalMemoryLimit: -Infinity });
     if (!isAddFilesSourceIdentityCurrent(await fs.promises.stat(filePath), getAddFilesSourceIdentity(stat))) {
       throw new Error('asset_baseline_source_changed');
     }
-    return { kind: 'psd-buffer-result', psd, byteLength: buffer.length, sourceIdentity: getAddFilesSourceIdentity(stat),
+    return { kind: 'psd-buffer-result', buffer, sourceIdentity: getAddFilesSourceIdentity(stat),
       sourceDigest: crypto.createHash('sha256').update(buffer).digest('hex') };
   } else if (STRICT_ZIP_ASSET_BASELINE_EXTENSIONS.has(ext)) {
     await execFileAsync('/usr/bin/unzip', ['-tqq', filePath], {
@@ -28458,17 +28458,15 @@ async function extractPsdAssets(psdFilePath, projectId, isCurrent = () => true, 
         if (options.strict === true) throw new Error('asset_baseline_source_changed');
         return [];
       }
-    } else if (options.validatedPsdSnapshot) {
-      const parsed = options.validatedPsdSnapshot;
-      if (!isAddFilesSourceIdentityCurrent(stat, parsed.sourceIdentity)) throw new Error('asset_baseline_source_changed');
-      psd = parsed.psd;
-      sourceDigest = parsed.sourceDigest;
-      options.onParsedPsd?.({ psd, sourceDigest, byteLength: parsed.byteLength });
     } else if (options.addFilesAttempt) {
       workerResult = await runAddFilesPsdWorker(psdFilePath, options.addFilesAttempt, options.psdTransaction);
       if (!isCurrent()) return [];
     } else {
-      const buf = options.sourceBuffer || await fs.promises.readFile(psdFilePath);
+      // Non-worker extraction must still fail if parsing fails after preflight.
+      // Reuse only the validated bytes and their digest.
+      const snapshot = options.validatedPsdSnapshot;
+      if (snapshot && !isAddFilesSourceIdentityCurrent(stat, snapshot.sourceIdentity)) throw new Error('asset_baseline_source_changed');
+      const buf = snapshot ? snapshot.buffer : options.sourceBuffer || await fs.promises.readFile(psdFilePath);
       if (!isCurrent()) return [];
       try {
         psd = readPsd(buf, { skipLayerImageData: true, skipCompositeImageData: true, totalMemoryLimit: -Infinity });
@@ -28476,7 +28474,7 @@ async function extractPsdAssets(psdFilePath, projectId, isCurrent = () => true, 
         options.onPsdParseError?.(parseError);
         throw parseError;
       }
-      sourceDigest = crypto.createHash('sha256').update(buf).digest('hex');
+      sourceDigest = snapshot ? snapshot.sourceDigest : crypto.createHash('sha256').update(buf).digest('hex');
       options.onParsedPsd?.({ psd, sourceDigest, byteLength: buf.length });
     }
     const discoveredPaths = [];

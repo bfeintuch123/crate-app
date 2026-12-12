@@ -345,7 +345,10 @@ function copyPsdMetadata(value, budget = { units: 0 }, depth = 0) {
   return result;
 }
 
-async function sendPsdRecords(parsed, send) {
+async function sendPsdRecords(parsed, send, options = {}) {
+  // Quick Package consumes individual records in-process. Only the worker
+  // transport has a receiver that can unpack a batch.
+  const batchRecords = options && options.batchRecords === true;
   const { psd, sourceIdentity, sourceDigest } = parsed;
   await send({ type: 'begin', protocolVersion: PSD_RECORD_PROTOCOL_VERSION, sourceIdentity, sourceDigest });
   let entryCount = 0;
@@ -378,6 +381,7 @@ async function sendPsdRecords(parsed, send) {
     frameBytes = 4;
   }
   async function record(kind, text, data, index) {
+    if (!batchRecords) return sendRecord(kind, text, data, index);
     if (kind !== 'embedded' && text.length <= TEXT_UNITS) {
       const json = JSON.stringify([kind, index, text]);
       const bytes = Math.max(json.length * 2, Buffer.byteLength(json)) + 2;
@@ -569,7 +573,7 @@ function startAddFilesPsdWorker(port = getParentPort(), options = {}) {
     pending = null;
     const pooled = message.pooled === true;
     Promise.resolve().then(() => (options.parse || parsePsd)(message.filePath))
-      .then(parsed => sendPsdRecords(parsed, send))
+      .then(parsed => sendPsdRecords(parsed, send, { batchRecords: true }))
       .then(() => {
         if (finished) return;
         requestCount += 1;

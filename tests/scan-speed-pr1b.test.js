@@ -169,10 +169,72 @@ test('a native digest is bound to the live descriptor and path, including nanose
   await assert.rejects(digest(), /asset_baseline_source_changed/);
 });
 
+test('non-worker PSD extraction parses the preflight bytes again and propagates a second-parse failure', async t => {
+  const { root } = fixture(t);
+  const file = path.join(root, 'pending.psd');
+  const bytes = Buffer.from('synthetic PSD bytes');
+  fs.writeFileSync(file, bytes);
+  const digest = crypto.createHash('sha256').update(bytes).digest('hex');
+  for (const failExtraction of [false, true]) {
+    let reads = 0, hashes = 0, receipt;
+    const parsedBuffers = [];
+    const context = {
+      path, Buffer, MAX_PARSE_FILE_SIZE: 1024,
+      fs: { ...fs, promises: { ...fs.promises, readFile(...args) { reads++; return fs.promises.readFile(...args); } } },
+      crypto: { createHash(algorithm) { hashes++; return crypto.createHash(algorithm); } },
+      readPsd(buffer) {
+        parsedBuffers.push(buffer);
+        if (failExtraction && parsedBuffers.length === 2) throw new Error('post-preflight parse failed');
+        return { children: [], linkedFiles: [] };
+      },
+    };
+    vm.runInNewContext(section('function getAddFilesSourceIdentity(', '// A slot includes retiring IO.') +
+      section('async function assertDependableAssetBaselineSource(', 'async function getAddFilesCurrentSourceDigest(') +
+      section('async function extractPsdAssets(', 'async function extractLinkedAssetsInDesign('), context);
+    const snapshot = await context.assertDependableAssetBaselineSource(file);
+    assert.equal(snapshot.kind, 'psd-buffer-result');
+    assert.equal(snapshot.sourceDigest, digest);
+    assert.equal(parsedBuffers.length, 1);
+    const extract = context.extractPsdAssets(file, 'synthetic', () => true, {
+      strict: true, validatedPsdSnapshot: snapshot, onParsedPsd: info => { receipt = info; },
+    });
+    if (failExtraction) {
+      await assert.rejects(extract, /post-preflight parse failed/);
+      assert.equal(receipt, undefined);
+    } else {
+      await extract;
+      assert.equal(receipt.sourceDigest, digest);
+      assert.equal(receipt.byteLength, bytes.length);
+    }
+    assert.equal(parsedBuffers.length, 2);
+    assert.equal(parsedBuffers[0], snapshot.buffer);
+    assert.equal(parsedBuffers[1], snapshot.buffer);
+    assert.equal(reads, 1);
+    assert.equal(hashes, 1);
+  }
+});
+
+test('direct Quick Package PSD consumers receive every linked path as individual records', async () => {
+  const paths = Array.from({ length: 12 }, (_, i) => '/Users/synthetic/夜-' + i + '.png');
+  const psd = { linkedFiles: paths.map(fullPath => ({ linkedFile: { fullPath } })) };
+  const received = [];
+  let currentPath = null;
+  await sendPsdRecords({ psd }, async message => {
+    assert.notEqual(message.type, 'record-batch');
+    if (message.type === 'record') currentPath = message.kind === 'linked-path' ? '' : null;
+    if (message.type === 'text' && currentPath !== null) currentPath += message.text;
+    if (message.type === 'record-end' && currentPath !== null) {
+      received.push(currentPath);
+      currentPath = null;
+    }
+  });
+  assert.deepEqual(received, paths);
+});
+
 test('PSD text batches preserve logical checks, ordering and the single-record protocol for small inputs', async () => {
   const context = { fs, path, os, crypto, Buffer, setImmediate, MAX_PARSE_FILE_SIZE: 1024 };
   vm.runInNewContext(section('function createAddFilesPsdTransaction(', 'function runAddFilesWorker('), context);
-  for (const count of [1, 100, 500]) {
+  for (const count of [1, 12, 100, 500]) {
     const paths = Array.from({ length: count }, (_, i) => '/Users/synthetic/夜-' + i + '.png');
     const psd = { linkedFiles: paths.map(fullPath => ({ name: path.basename(fullPath), linkedFile: { fullPath } })) };
     const input = { psd, sourceIdentity: { dev: 1, ino: 2, size: 3, mtimeMs: 4 }, sourceDigest: 'a'.repeat(64) };
@@ -188,7 +250,7 @@ test('PSD text batches preserve logical checks, ordering and the single-record p
         }
         result = await tx.consume(message);
         tx.check();
-      });
+      }, { batchRecords: true });
       assert.deepEqual(Array.from(result.entries, item => item.filePath), paths);
       assert.equal(checks, 18 * count + 14);
       if (count === 1) {
