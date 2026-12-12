@@ -309,7 +309,7 @@ test('XD keeps raw results, reads manifest, .agc and .json, accepts a buffer, an
   // Add Files: the worker's raw result is kept and the archive still read.
   assert.deepEqual(await run(file, { strict: true, addFilesAttempt: {}, validatedRegexResult: { paths: [`${S}/stored.png`] } }), expected);
 
-  const damaged = writeZip(dir, 'Damaged.xd', [...items.slice(1), { ...items[0], cd: { crc: 1 } }]);
+  const damaged = writeZip(dir, 'Damaged.xd', [...items.slice(1), { ...items[0], cd: { crc: 1 }, local: { crc: 1 } }]);
   await assert.rejects(context.extractLinkedAssets(damaged, { strict: true }), /zip_corrupt_entry/);
   let failures = 0;
   assert.deepEqual(await run(damaged, { onOrdinaryScanFailure: () => { failures += 1; } }), expected.filter(p => !p.includes('manifest')));
@@ -442,4 +442,158 @@ test('scan on save captures new presentation media in process and reports a dama
   assert.deepEqual(project.files.map(file => file.name), ['Deck — a.png', 'Deck — b.png', 'Hurt — d.png']);
   assert.deepEqual(states.map(state => state.complete), [true, false]);
   assert.deepEqual(calls, []);
+});
+
+// ---- Follow-up round 1
+
+test('B1: linked-path matching in large ZIP entries is linear and keeps each format\'s matches', async t => {
+  const dir = tempDir(t);
+  const { context } = loadMain();
+  const names = { '.idml': 'Stories/a.xml', '.sketch': 'a.json', '.afdesign': 'a.dat', '.pxd': 'a.plist' };
+  const repeated = '/Users/'.repeat(180 * 1024); // Over 1 MiB with no extension.
+  const text = [
+    repeated, `${S}/x.pngx`, '/Users/no-extension', `${S}/Users/in/Volumes/y.woff2`, `/volumes/Z/One.ai files/z.PNG`, repeated, `${S}/last.mov`,
+  ].join('"');
+  const common = [`${S}/x.png`, `${S}/Users/in/Volumes/y.woff2`, '/volumes/Z/One.ai', `${S}/last.mov`];
+  for (const [ext, name] of Object.entries(names)) {
+    const file = writeZip(dir, `Linear${ext}`, [{ name, data: text }]);
+    const startedAt = Date.now();
+    const found = Array.from(await context.extractLinkedAssets(file, { strict: true }));
+    const elapsedMs = Date.now() - startedAt;
+    assert.deepEqual(found, common, ext);
+    assert.ok(elapsedMs < 2000, `${ext}: expected a linear scan, got ${elapsedMs}ms`);
+  }
+  // IDML: < and > end a run, and declared links still hide their own raw copy.
+  const idml = writeZip(dir, 'Spans.idml', [{ name: 'Spreads/a.xml', data: [
+    `<Link LinkResourceURI="file:${S}/My%20Folder/a.png"/>`, '<Content>/Users/none</Content>', `<Content>${S}/R&amp;D/raw.png</Content>`,
+  ].join('') }]);
+  assert.deepEqual(Array.from(await context.extractLinkedAssets(idml, { strict: true })), [`${S}/My Folder/a.png`, `${S}/R&D/raw.png`]);
+});
+
+test('B2: an unsupported Keynote entry that unzip cannot match by name is recovered by its unique tail', async t => {
+  const dir = tempDir(t);
+  const legacyName = Buffer.concat([Buffer.from('Data/Slide '), Buffer.from([0x80, 0xff]), Buffer.from(' hero-9089.png')]);
+  const run = async (label, items, unzip) => {
+    const { context, calls } = loadMain({ unzip });
+    const out = path.join(dir, `${label}-out`);
+    fs.mkdirSync(out);
+    const file = writeZip(dir, `${label}.key`, items);
+    const result = await context.extractEmbeddedMedia(file, out, [], { failClosed: true }).then(
+      paths => Array.from(paths, written => [path.basename(written), fs.readFileSync(written).equals(media(4))]),
+      error => error.constructor.name);
+    return { result, patterns: calls.map(call => call.slice(`/usr/bin/unzip -p ${file} `.length)) };
+  };
+  const noMatch = () => { throw Object.assign(new Error('caution: filename not matched'), { code: 11 }); };
+  const onlyTail = ([, , pattern]) => (pattern === 'Data/*hero-9089.png' ? media(4) : noMatch());
+  for (const [label, name] of [['legacy', legacyName], ['bracket', 'Data/[a] hero-9089.png']]) {
+    const { result, patterns } = await run(label, [{ name, data: media(4), method: 14 }, { name: 'Data/other.png', data: 'tiny' }], onlyTail);
+    assert.deepEqual(result, [[`${label} — hero.png`, true]], label);
+    assert.equal(patterns.length, 2);
+    assert.equal(patterns[1], 'Data/*hero-9089.png');
+  }
+  const unsupported = { name: 'Data/[a] hero-9089.png', data: media(4), method: 14 };
+  // A second member with the same tail: no retry.
+  const twoTails = await run('two', [unsupported, { name: 'Data/big hero-9089.png', data: media(5) }], onlyTail);
+  assert.deepEqual([twoTails.result, twoTails.patterns.length], ['PackageReviewChangedError', 1]);
+  // Bytes of another member are refused, from the name (no retry) and from the tail.
+  const wrongName = await run('wrong', [unsupported], () => media(5));
+  assert.deepEqual([wrongName.result, wrongName.patterns.length], ['PackageReviewChangedError', 1]);
+  const wrongTail = await run('tail', [unsupported], args => (args[2].includes('*') ? media(5) : noMatch()));
+  assert.deepEqual([wrongTail.result, wrongTail.patterns.length], ['PackageReviewChangedError', 2]);
+});
+
+test('B3: an XD entry with more matches than a call can take arguments keeps every distinct link', async t => {
+  const { context } = loadMain();
+  const data = `${`"${S}/repeated.png",`.repeat(200000)}"${S}/last.svg"`;
+  const file = writeZip(tempDir(t), 'Many.xd', [{ name: 'a.agc', data }, { name: 'raw', data: `${S}/raw.png`, method: 0 }]);
+  for (const strict of [false, true]) {
+    let failures = 0;
+    const found = await context.extractLinkedAssets(file, { strict, onOrdinaryScanFailure: () => { failures += 1; } });
+    assert.deepEqual(Array.from(found), [`${S}/raw.png`, `${S}/repeated.png`, `${S}/last.svg`]);
+    assert.equal(failures, 0);
+  }
+});
+
+test('B4: strict Add Files refuses an XD with an unsafe archive layout and never reads resources', async t => {
+  const dir = tempDir(t);
+  const worker = { paths: [`${S}/raw.png`], sourceDigest: 'synthetic' };
+  const { context, calls } = loadMain({ extra: { runAddFilesRegexWorker: async () => worker } });
+  const addFiles = async file => {
+    const addFilesAttempt = {};
+    const validated = await context.assertDependableAssetBaselineSource(file, { addFilesAttempt });
+    assert.equal(validated.kind, 'regex-worker-result');
+    return Array.from(await context.extractLinkedAssets(file, { strict: true, addFilesAttempt, validatedRegexResult: validated.result }));
+  };
+  const entry = { name: 'manifest', data: `"${S}/a.png"` };
+  // The bitmap does not match its own checksum, so reading it would fail.
+  const bitmap = { name: 'resources/bitmap', data: media(1), cd: { crc: 1 }, local: { crc: 1 } };
+  const valid = writeZip(dir, 'Valid.xd', [entry, bitmap]);
+  assert.deepEqual(await addFiles(valid), [`${S}/raw.png`, `${S}/a.png`]);
+
+  const renamed = fs.readFileSync(valid);
+  renamed.write('X', 30);
+  const refused = {
+    'zip_strict_local_name_mismatch': renamed,
+    'zip_strict_duplicate_name': buildZip([entry, { ...entry, name: 'MANIFEST' }]),
+    'zip_strict_overlapping_entries': buildZip([
+      { name: 'a', data: buildZip([entry]).subarray(0, -22), method: 0 }, { ...entry, cd: { offset: 31 } }]),
+  };
+  for (const [code, bytes] of Object.entries(refused)) {
+    const file = path.join(dir, `${code}.xd`);
+    fs.writeFileSync(file, bytes);
+    await assert.rejects(addFiles(file), error => isZipStrictValidationError(error) && error.message === code, code);
+    // An ordinary scan keeps its lenient open.
+    assert.ok((await context.extractLinkedAssets(file, { validatedRegexResult: worker })).includes(`${S}/a.png`), code);
+  }
+  const plain = path.join(dir, 'Plain.xd');
+  fs.writeFileSync(plain, 'not a zip');
+  assert.deepEqual(await addFiles(plain), worker.paths);
+  assert.deepEqual(calls, []);
+});
+
+test('B5: the baseline deadline covers header validation and the final payload', async t => {
+  // Each entry is larger than one grouped header read, so each needs its own.
+  const spaced = buildZip(Array.from({ length: 40 }, (_, i) => ({ name: `${i}.bin`, data: Buffer.alloc(300 * 1024), method: 0 })));
+  const reads = [];
+  spaced.copy = function countedCopy(...args) { reads.push(args[2]); return Buffer.prototype.copy.apply(this, args); };
+  const open = assertActive => openZipArchiveAsync('x', { sourceBuffer: spaced, strictOpc: true, assertActive });
+  await (await open()).close();
+  const fullReads = reads.splice(0).length;
+  const expired = new Error('expired');
+  let checks = 0;
+  await assert.rejects(open(() => { checks += 1; if (checks > 5) throw expired; }), error => error === expired);
+  assert.ok(reads.length < fullReads / 4, `${reads.length} of ${fullReads} reads after expiry`);
+
+  const file = writeZip(tempDir(t), 'Doc.sketch', [{ name: 'a.json', data: '{}' }]);
+  const verify = expireAt => {
+    let calls = 0;
+    const { context } = loadMain({ extra: { Date: { now: () => (++calls >= expireAt ? 10001 : 0) } } });
+    return context.assertDependableAssetBaselineSource(file).then(() => calls, error => error.message);
+  };
+  const clockReads = await verify(Infinity);
+  assert.ok(clockReads > 4);
+  // Expiry seen at any check, the one after the last payload included, refuses.
+  for (let expireAt = 2; expireAt <= clockReads; expireAt += 1) {
+    assert.equal(await verify(expireAt), 'asset_baseline_zip_check_timeout', `check ${expireAt} of ${clockReads}`);
+  }
+  // The strict XD open has the same limit.
+  const xd = writeZip(tempDir(t), 'Doc.xd', [{ name: 'manifest', data: '{}' }]);
+  let now = 0;
+  const { context } = loadMain({ extra: { Date: { now: () => { const value = now; now += 10001; return value; } } } });
+  await assert.rejects(context.extractLinkedAssets(xd, { strict: true }), /asset_baseline_zip_check_timeout/);
+});
+
+test('B5: strict validation of many small entries groups its header reads and still checks each entry', async () => {
+  const items = Array.from({ length: 50000 }, (_, i) => ({ name: `pages/${i}.json`, data: '{}', method: 0 }));
+  const bytes = buildZip(items);
+  let reads = 0;
+  bytes.copy = function countedCopy(...args) { reads += 1; return Buffer.prototype.copy.apply(this, args); };
+  const archive = await openZipArchiveAsync('x', { sourceBuffer: bytes, strictOpc: true });
+  assert.equal(archive.entries.length, items.length);
+  assert.ok(archive.entries.every(entry => Number.isSafeInteger(entry.dataOffset)));
+  assert.ok(reads < 100, `${reads} reads for ${items.length} entries`);
+  const late = archive.entries[49000];
+  bytes[late.localHeaderOffset + 30] ^= 1;
+  await assert.rejects(openZipArchiveAsync('x', { sourceBuffer: bytes, strictOpc: true }),
+    error => isZipStrictValidationError(error) && error.message === 'zip_strict_local_name_mismatch');
 });

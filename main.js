@@ -88,7 +88,7 @@ const { runBoundedAddFilesScan } = require('./parsers/add-files-operation');
 const { REGEX_SOURCE_EXTENSIONS } = require('./parsers/add-files-regex-worker');
 const { extractLinkedAssetPaths } = require('./parsers/linked-asset-matcher');
 const { decodeXMLPath, fileUriToPath, normalizePsdExternalPath } = require('./parsers/xml-path');
-const { ADMISSION_LIMITS, admissionError } = require('./parsers/admission-budgets');
+const { ADMISSION_LIMITS, admissionError, isChildProcessAdmissionError } = require('./parsers/admission-budgets');
 const { openZipArchiveAsync, isUnsupportedZipEntryError, computeCrc32 } = require('./parsers/zip-reader');
 let CrateSqliteStore = null;
 let crateSqliteStoreLoadError = null;
@@ -28147,12 +28147,24 @@ function selectInProcessZipTextEntries(archive, accepts) {
 
 // Only unzip can read a compression method Node does not have. Its name
 // argument is a pattern, so accept just this member's exact size and CRC-32.
-async function readUnsupportedZipEntryWithUnzip(filePath, entry, maxBytes) {
-  const { stdout: data } = await execFileAsync('/usr/bin/unzip', ['-p', filePath, entry.path], {
-    timeout: 10000, maxBuffer: maxBytes, encoding: 'buffer'
-  });
-  if (data.length !== entry.size || computeCrc32(data) !== entry.crc32) throw new Error('zip_ambiguous_entry_name');
-  return data;
+// When unzip cannot find the name itself, getRetryPattern may name one other
+// pattern to try. Output that is not this member is refused without a retry.
+async function readUnsupportedZipEntryWithUnzip(filePath, entry, maxBytes, getRetryPattern = null) {
+  const readMember = async pattern => {
+    const { stdout: data } = await execFileAsync('/usr/bin/unzip', ['-p', filePath, pattern], {
+      timeout: 10000, maxBuffer: maxBytes, encoding: 'buffer'
+    });
+    if (data.length !== entry.size || computeCrc32(data) !== entry.crc32) throw new Error('zip_ambiguous_entry_name');
+    return data;
+  };
+  try {
+    return await readMember(entry.path);
+  } catch (error) {
+    if (!getRetryPattern || error?.message === 'zip_ambiguous_entry_name' || isChildProcessAdmissionError(error)) throw error;
+    const retryPattern = getRetryPattern();
+    if (!retryPattern) throw error;
+    return readMember(retryPattern);
+  }
 }
 
 async function readInProcessZipTextEntry(archive, filePath, entry) {
@@ -28167,7 +28179,7 @@ async function readInProcessZipTextEntry(archive, filePath, entry) {
 
 // Reads one embedded media entry, with its content fingerprint computed in the
 // same pass. Two entries with one name are refused, as Quick Package does.
-async function readInProcessZipMediaEntry(archive, filePath, entry) {
+async function readInProcessZipMediaEntry(archive, filePath, entry, getRetryPattern = null) {
   if (archive.hasAmbiguousPath(entry.path)) throw new Error('zip_ambiguous_entry_name');
   const maxOutputBytes = ADMISSION_LIMITS.presentationMediaEntryBytes;
   if (entry.size > maxOutputBytes) throw admissionError(ZIP_INSPECTION_MESSAGE);
@@ -28181,9 +28193,17 @@ async function readInProcessZipMediaEntry(archive, filePath, entry) {
     return { data, contentFingerprint };
   } catch (error) {
     if (!isUnsupportedZipMethodError(error, entry)) throw error;
-    const unzipped = await readUnsupportedZipEntryWithUnzip(filePath, entry, maxOutputBytes);
+    const unzipped = await readUnsupportedZipEntryWithUnzip(filePath, entry, maxOutputBytes, getRetryPattern);
     return { data: unzipped, contentFingerprint: getPackageContentFingerprint(unzipped) };
   }
+}
+
+// Returns a check that throws once the baseline time limit has passed.
+function createZipBaselineDeadline() {
+  const deadline = Date.now() + ZIP_BASELINE_TIMEOUT_MS;
+  return () => {
+    if (Date.now() > deadline) throw new Error('asset_baseline_zip_check_timeout');
+  };
 }
 
 // In-process `unzip -tqq`: every entry must inflate to its declared size and
@@ -28192,11 +28212,8 @@ async function readInProcessZipMediaEntry(archive, filePath, entry) {
 async function verifyZipBaselineSourceInProcess(filePath, stat) {
   // Older Keynote files hold entry names that are not valid OPC names.
   const layout = path.extname(filePath).toLowerCase() === '.key' ? { strictLayout: true } : { strictOpc: true };
-  const deadline = Date.now() + ZIP_BASELINE_TIMEOUT_MS;
-  const assertInTime = () => {
-    if (Date.now() > deadline) throw new Error('asset_baseline_zip_check_timeout');
-  };
-  const archive = await openInProcessZipArchive(filePath, layout);
+  const assertInTime = createZipBaselineDeadline();
+  const archive = await openInProcessZipArchive(filePath, { ...layout, assertActive: assertInTime });
   if (!archive) return false;
   try {
     if (!isAddFilesSourceIdentityCurrent(stat, archive.sourceIdentity)) {
@@ -28226,6 +28243,7 @@ async function verifyZipBaselineSourceInProcess(filePath, stat) {
     const outcomes = await Promise.allSettled(Array.from({ length: ZIP_BASELINE_CONCURRENCY }, checkEntries));
     const failed = outcomes.find(outcome => outcome.status === 'rejected');
     if (failed) throw failed.reason;
+    assertInTime();
     return !needsUnzip;
   } finally {
     await archive.close();
@@ -28514,16 +28532,25 @@ async function extractLinkedAssetsRegex(filePath, options = {}) {
  * entries (resources/ bitmaps) are not opened.
  */
 async function extractLinkedAssetsXd(filePath, options = {}) {
-  const results = await extractLinkedAssetsRegex(filePath, options);
+  const rawResults = await extractLinkedAssetsRegex(filePath, options);
+  const results = new Set(rawResults);
   let archive = null;
   try {
-    archive = await openInProcessZipArchive(filePath, { sourceBuffer: options.sourceBuffer, allowEmpty: true });
-    if (!archive) return results;
+    // Add Files checks .xd in the regex worker only, so the strict archive
+    // checks of the other ZIP formats happen here.
+    archive = await openInProcessZipArchive(filePath, {
+      sourceBuffer: options.sourceBuffer,
+      allowEmpty: true,
+      ...(options.strict === true ? { strictOpc: true, assertActive: createZipBaselineDeadline() } : {}),
+    });
+    if (!archive) return rawResults;
     const entries = selectInProcessZipTextEntries(archive, name => name === 'manifest' || /\.(?:agc|json)$/i.test(name));
     for (const entry of entries) {
       try {
         const data = await readInProcessZipTextEntry(archive, filePath, entry);
-        results.push(...extractLinkedAssetPaths(extractLinkedAssetPaths.searchText(data), filePath));
+        for (const linkedPath of extractLinkedAssetPaths(extractLinkedAssetPaths.searchText(data), filePath)) {
+          results.add(linkedPath);
+        }
       } catch (e) {
         if (options.strict === true) throw e;
         options.onOrdinaryScanFailure?.();
@@ -28535,7 +28562,7 @@ async function extractLinkedAssetsXd(filePath, options = {}) {
   } finally {
     if (archive) await archive.close();
   }
-  return [...new Set(results)];
+  return [...results];
 }
 
 /**
@@ -29340,12 +29367,15 @@ async function extractLinkedAssetsIdml(filePath, options = {}) {
           }
         }
         // Also try the regex approach for any raw absolute paths
-        const LINKED_ASSET_REGEX = /(?:\/Users\/|\/Volumes\/)[^\x00-\x1f\x22\x27<>]+?\.(jpg|jpeg|png|gif|webp|svg|pdf|eps|ai|psd|tiff|tif|heic|ttf|otf|woff2|woff|mp4|mov|avi|webm)/gi;
+        // The last alternative consumes a run that holds no asset path, so a later
+        // prefix in it is not scanned again. Such a match has no extension group.
+        const LINKED_ASSET_REGEX = /(?:\/Users\/|\/Volumes\/)(?:[^\x00-\x1f\x22\x27<>]+?\.(jpg|jpeg|png|gif|webp|svg|pdf|eps|ai|psd|tiff|tif|heic|ttf|otf|woff2|woff|mp4|mov|avi|webm)|[^\x00-\x1f\x22\x27<>]*?(?![^\x00-\x1f\x22\x27<>]))/gi;
         let span = 0;
         // CDATA keeps & literal, so an entry with CDATA keeps raw text as before.
         // Checked once per entry, and only when a raw match contains &.
         let entryHasCdata = null;
         while ((match = LINKED_ASSET_REGEX.exec(data)) !== null) {
+          if (!match[1]) continue;
           while (span < declaredSpans.length && declaredSpans[span + 1] <= match.index) span += 3;
           if (span < declaredSpans.length && declaredSpans[span] <= match.index) {
             // Inside an admitted declared link: a partial or still-encoded copy.
@@ -29402,10 +29432,12 @@ async function extractLinkedAssetsSketch(filePath, options = {}) {
             timeout: 8000, encoding: 'utf8'
           })).stdout;
         // Scan for absolute file paths in JSON
-        const LINKED_ASSET_REGEX = /(?:\/Users\/|\/Volumes\/)[^\x00-\x1f\x22\x27]+?\.(jpg|jpeg|png|gif|webp|svg|pdf|eps|ai|psd|tiff|tif|heic|ttf|otf|woff2|woff|mp4|mov|avi|webm)/gi;
+        // The last alternative consumes a run that holds no asset path, so a later
+        // prefix in it is not scanned again. Such a match has no extension group.
+        const LINKED_ASSET_REGEX = /(?:\/Users\/|\/Volumes\/)(?:[^\x00-\x1f\x22\x27]+?\.(jpg|jpeg|png|gif|webp|svg|pdf|eps|ai|psd|tiff|tif|heic|ttf|otf|woff2|woff|mp4|mov|avi|webm)|[^\x00-\x1f\x22\x27]*?(?![^\x00-\x1f\x22\x27]))/gi;
         let match;
         while ((match = LINKED_ASSET_REGEX.exec(data)) !== null) {
-          results.push(match[0]);
+          if (match[1]) results.push(match[0]);
         }
       } catch (e) {
         if (options.strict === true) throw e;
@@ -29454,10 +29486,12 @@ async function extractLinkedAssetsAffinity(filePath, options = {}) {
           : (await execFileAsync('/usr/bin/unzip', ['-p', filePath, entry], {
             timeout: 8000, encoding: 'utf8'
           })).stdout;
-        const LINKED_ASSET_REGEX = /(?:\/Users\/|\/Volumes\/)[^\x00-\x1f\x22\x27]+?\.(jpg|jpeg|png|gif|webp|svg|pdf|eps|ai|psd|tiff|tif|heic|ttf|otf|woff2|woff|mp4|mov|avi|webm)/gi;
+        // The last alternative consumes a run that holds no asset path, so a later
+        // prefix in it is not scanned again. Such a match has no extension group.
+        const LINKED_ASSET_REGEX = /(?:\/Users\/|\/Volumes\/)(?:[^\x00-\x1f\x22\x27]+?\.(jpg|jpeg|png|gif|webp|svg|pdf|eps|ai|psd|tiff|tif|heic|ttf|otf|woff2|woff|mp4|mov|avi|webm)|[^\x00-\x1f\x22\x27]*?(?![^\x00-\x1f\x22\x27]))/gi;
         let match;
         while ((match = LINKED_ASSET_REGEX.exec(data)) !== null) {
-          results.push(match[0]);
+          if (match[1]) results.push(match[0]);
         }
       } catch (e) {
         if (options.strict === true) throw e;
@@ -29548,10 +29582,12 @@ async function extractLinkedAssetsPxd(filePath, options = {}) {
           : (await execFileAsync('/usr/bin/unzip', ['-p', filePath, entry], {
             timeout: 8000, encoding: 'utf8'
           })).stdout;
-        const LINKED_ASSET_REGEX = /(?:\/Users\/|\/Volumes\/)[^\x00-\x1f\x22\x27]+?\.(jpg|jpeg|png|gif|webp|svg|pdf|eps|ai|psd|tiff|tif|heic|ttf|otf|woff2|woff|mp4|mov|avi|webm)/gi;
+        // The last alternative consumes a run that holds no asset path, so a later
+        // prefix in it is not scanned again. Such a match has no extension group.
+        const LINKED_ASSET_REGEX = /(?:\/Users\/|\/Volumes\/)(?:[^\x00-\x1f\x22\x27]+?\.(jpg|jpeg|png|gif|webp|svg|pdf|eps|ai|psd|tiff|tif|heic|ttf|otf|woff2|woff|mp4|mov|avi|webm)|[^\x00-\x1f\x22\x27]*?(?![^\x00-\x1f\x22\x27]))/gi;
         let match;
         while ((match = LINKED_ASSET_REGEX.exec(data)) !== null) {
-          results.push(match[0]);
+          if (match[1]) results.push(match[0]);
         }
       } catch (e) {
         if (options.strict === true) throw e;
@@ -35562,7 +35598,18 @@ function parseUnzipListing(listing) {
 
 async function extractEmbeddedArchiveEntryData(presentationPath, zipPath, ext, listedZipPaths, zipArchive = null, zipEntry = null) {
   if (zipEntry) {
-    const { data, contentFingerprint } = await readInProcessZipMediaEntry(zipArchive, presentationPath, zipEntry);
+    // Keynote names that unzip cannot match directly keep their unique-tail
+    // retry, but only while the pattern selects exactly one archive member.
+    const getUniqueTailPattern = () => {
+      const fallback = getUniqueKeynoteWildcardFallback(zipPath, listedZipPaths);
+      if (!fallback) return null;
+      const matches = zipArchive.entries.filter(entry => entry.path.startsWith('Data/') && entry.path.endsWith(fallback.tail));
+      if (matches.length !== 1 || matches[0] !== zipEntry) throw new Error('zip_ambiguous_entry_name');
+      return fallback.wildcardPath;
+    };
+    const { data, contentFingerprint } = await readInProcessZipMediaEntry(
+      zipArchive, presentationPath, zipEntry, ext === '.key' ? getUniqueTailPattern : null
+    );
     return { data, contentFingerprint, outputTail: ext === '.key' ? getKeynoteArchiveEntryOutputTail(zipPath) : null };
   }
   try {

@@ -43,6 +43,10 @@ const DEFAULT_MAX_ENTRY_OUTPUT_BYTES = 512 * 1024 * 1024;
 const SILENT_DESTROY_POLL_MS = 50;
 // Below this size a thread-pool round trip costs more than inflating in place.
 const INLINE_INFLATE_BYTES = 16 * 1024;
+// Strict validation reads neighbouring local headers together, a few groups at
+// a time.
+const LOCAL_HEADER_GROUP_BYTES = 256 * 1024;
+const LOCAL_HEADER_GROUP_CONCURRENCY = 4;
 const O_NOFOLLOW = Number.isInteger(fs.constants.O_NOFOLLOW) ? fs.constants.O_NOFOLLOW : 0;
 const DEFAULT_ADMISSION_MESSAGE = 'This archive is too large or complex for Crate to inspect safely.';
 
@@ -737,21 +741,36 @@ async function readLocalSizes(fileHandle, extraOffset, extraLength, compressedSi
   return zip64 && { compressedSize, uncompressedSize, ...zip64 };
 }
 
-// Local File Headers must match the Central Directory, and entries must lie
-// inside the archive body without overlapping.
-async function validateStrictLayout(fileHandle, parsed, fileSize, cdOffset) {
-  const ranges = [];
-  let descriptorMismatch = false;
-  for (const entry of parsed.entries) {
-    if (entry.localHeaderOffset + LOCAL_HEADER_BYTES > cdOffset) {
+// Groups entries whose local headers (with names, never past the archive body)
+// fit in one bounded read, in file order.
+function groupLocalHeaders(entries, cdOffset) {
+  const groups = [];
+  let group = null;
+  for (const entry of [...entries].sort((a, b) => a.localHeaderOffset - b.localHeaderOffset)) {
+    const start = entry.localHeaderOffset;
+    if (start + LOCAL_HEADER_BYTES > cdOffset) {
       throw new ZipStrictValidationError('zip_strict_local_header_out_of_range');
     }
-    // One read for the header and the name, never past the archive body.
-    const localHeader = await readExactAsync(
-      fileHandle,
-      entry.localHeaderOffset,
-      Math.min(LOCAL_HEADER_BYTES + entry.nameBytes.length, cdOffset - entry.localHeaderOffset)
-    );
+    const end = Math.min(start + LOCAL_HEADER_BYTES + entry.nameBytes.length, cdOffset);
+    if (!group || end - group.start > LOCAL_HEADER_GROUP_BYTES) {
+      group = { start, end, entries: [] };
+      groups.push(group);
+    }
+    group.end = Math.max(group.end, end);
+    group.entries.push(entry);
+  }
+  return groups;
+}
+
+// Local File Headers must match the Central Directory, and entries must lie
+// inside the archive body without overlapping. `assertActive` may throw to stop
+// the validation; no further read starts after that.
+async function validateStrictLayout(fileHandle, parsed, fileSize, cdOffset, assertActive) {
+  const ranges = [];
+  let descriptorMismatch = false;
+  const validateEntry = async (entry, group, headerBytes) => {
+    const headerStart = entry.localHeaderOffset - group.start;
+    const localHeader = headerBytes.subarray(headerStart, headerStart + LOCAL_HEADER_BYTES + entry.nameBytes.length);
     if (localHeader.readUInt32LE(0) !== LOCAL_HEADER_SIGNATURE) {
       throw new ZipStrictValidationError('zip_strict_local_header_signature');
     }
@@ -798,7 +817,30 @@ async function validateStrictLayout(fileHandle, parsed, fileSize, cdOffset) {
     }
     entry.dataOffset = dataOffset;
     ranges.push({ start: entry.localHeaderOffset, end: dataEnd });
-  }
+  };
+
+  const groups = groupLocalHeaders(parsed.entries, cdOffset);
+  const failures = [];
+  let next = 0;
+  const validateGroups = async () => {
+    while (failures.length === 0 && next < groups.length) {
+      const index = next++;
+      const group = groups[index];
+      try {
+        assertActive();
+        const headerBytes = await readExactAsync(fileHandle, group.start, group.end - group.start);
+        for (const entry of group.entries) {
+          assertActive();
+          await validateEntry(entry, group, headerBytes);
+        }
+      } catch (error) {
+        failures.push({ index, error });
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: LOCAL_HEADER_GROUP_CONCURRENCY }, validateGroups));
+  // Report the first failure in file order, whichever read finished first.
+  if (failures.length > 0) throw failures.sort((a, b) => a.index - b.index)[0].error;
 
   ranges.sort((a, b) => a.start - b.start || a.end - b.end);
   for (let i = 1; i < ranges.length; i += 1) {
@@ -959,6 +1001,8 @@ async function deliverChunk(writer, trackedWriter, chunk) {
  *   of strictOpc, for containers whose legacy entry names are not OPC names.
  * - sourceBuffer: read these already loaded bytes instead of opening filePath.
  *   The handle's sourceIdentity is then null.
+ * - assertActive: called between the steps of opening and strict validation. It
+ *   may throw (a deadline, a cancellation) to stop the open with that error.
  */
 async function openZipArchiveAsync(filePath, options = {}) {
   const {
@@ -971,6 +1015,7 @@ async function openZipArchiveAsync(filePath, options = {}) {
     strictOpc = false,
     strictLayout = false,
     sourceBuffer = null,
+    assertActive = () => {},
   } = options;
 
   let fileHandle = null;
@@ -1001,10 +1046,12 @@ async function openZipArchiveAsync(filePath, options = {}) {
       unicodePathExtra: unicodePathExtra !== false,
     });
     if (!parsed) return null;
+    assertActive();
     if (strictOpc === true) validateStrictNames(parsed);
     if (strictOpc === true || strictLayout === true) {
-      await validateStrictLayout(fileHandle, parsed, fileSize, directory.cdOffset);
+      await validateStrictLayout(fileHandle, parsed, fileSize, directory.cdOffset, assertActive);
     }
+    assertActive();
 
     let closed = false;
     const sourceIdentity = Buffer.isBuffer(sourceBuffer) ? null : {
