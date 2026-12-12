@@ -114,7 +114,31 @@ class ProjectLifecycleController {
     this.activeTokens = new Map(); // projectId -> monotonic numeric token
   }
 
-  transition(project, event, { now = Date.now(), reason = null } = {}) {
+  // The package writer holds its own activation lease. Its transient status
+  // must never pause the live watcher, including on a rejected store commit.
+  beginPackage(project) {
+    const staged = { id: project.id, status: project.status };
+    const token = this.getActiveToken(staged.id);
+    this._transition(staged, PROJECT_LIFECYCLE_EVENTS.BEGIN_PACKAGE, {}, true);
+    const completedStatus = nextProjectState(staged.status, PROJECT_LIFECYCLE_EVENTS.FINISH_PACKAGE);
+    let settled = false;
+    return {
+      completedStatus,
+      settle: committed => {
+        if (settled) return;
+        settled = true;
+        if (committed && this.getActiveToken(staged.id) === token) this.activeTokens.delete(staged.id);
+        const event = committed ? PROJECT_LIFECYCLE_EVENTS.FINISH_PACKAGE : PROJECT_LIFECYCLE_EVENTS.FAIL_PACKAGE;
+        this._transition(staged, event, {}, true);
+      },
+    };
+  }
+
+  transition(project, event, options = {}) {
+    return this._transition(project, event, options, false);
+  }
+
+  _transition(project, event, { now = Date.now(), reason = null }, detached) {
     if (!project || typeof project.id !== 'string') {
       throw new Error('invalid_project_record');
     }
@@ -128,7 +152,7 @@ class ProjectLifecycleController {
     if (to === PROJECT_LIFECYCLE_STATES.WATCHING) {
       activationToken = ++this.activationCounter;
       this.activeTokens.set(project.id, activationToken);
-    } else if (from === PROJECT_LIFECYCLE_STATES.WATCHING && to !== PROJECT_LIFECYCLE_STATES.WATCHING) {
+    } else if (!detached && (from === PROJECT_LIFECYCLE_STATES.WATCHING || event === PROJECT_LIFECYCLE_EVENTS.DELETE)) {
       this.activeTokens.delete(project.id);
       activationToken = null;
     }

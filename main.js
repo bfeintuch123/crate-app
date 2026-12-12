@@ -102,6 +102,25 @@ try {
 } catch (_) {
   nativeWatcherBridge = null;
 }
+// Standalone VM slices and instrumented filesystem/child-process callers
+// must keep the observable, cancellable JS reader.
+const digestFs = {
+  open: fs.promises?.open, stat: fs.promises?.stat, lstat: fs.promises?.lstat,
+  readFile: fs.promises?.readFile, readFileSync: fs.readFileSync, statSync: fs.statSync,
+};
+function availableScanDigestHelper() {
+  if (!process.versions?.electron || process.platform !== 'darwin') return null;
+  try {
+    if (!nativeWatcherBridge?.usesBuiltinChildProcess(exec, execFile, execFileSync) || fs !== require('node:fs') ||
+        fs.promises.open !== digestFs.open || fs.promises.stat !== digestFs.stat || fs.promises.lstat !== digestFs.lstat ||
+        fs.promises.readFile !== digestFs.readFile || fs.readFileSync !== digestFs.readFileSync ||
+        fs.statSync !== digestFs.statSync) return null;
+    const { nativeHelper } = require('./parsers/native-helper');
+    return typeof nativeHelper?.sha256File === 'function' && nativeHelper.isAvailable() ? nativeHelper : null;
+  } catch (_) {
+    return null;
+  }
+}
 const { ProjectIpcDeltaBridge } = require('./parsers/ipc-delta-bridge');
 const {
   PROJECT_LIFECYCLE_EVENTS,
@@ -1057,6 +1076,8 @@ function normalizeTrackedFilePath(filePath) {
   } catch (e) {
     normalized = resolvedPath.toLowerCase();
   }
+  // Compare canonical spellings only. Keep the original path for disk I/O.
+  normalized = normalized.normalize('NFC').replace(/^\/system\/volumes\/data(?=\/|$)/, '');
   if (memo) memo.set(filePath, normalized);
   return normalized;
 }
@@ -1109,43 +1130,106 @@ function getFigmaAssetDedupKey(record) {
 // path within a single dedup pass.
 function deduplicateFiles(files, dedupKeyOf = getTrackedFileDedupKey) {
 
-  // Slow disk work first, before any path key is computed. Pass 2 needs a file size and pass 3 a content
-  // fingerprint. Reading them here means that between pass 1 computing a row's key and a caller reusing that key
-  // (normalizeAutoCaptureProjectState does) only in-memory work runs: a path changed by another process while a
-  // file is being read is then seen by pass 1 and by everything after it alike. The results are keyed by raw
-  // path, live only in these two maps for this call, and are used by passes 2 and 3 exactly where they used to
-  // read the disk. Which rows are kept does not change. Rows this step does not cover (no string path, no usable
-  // media name, an input that is not an array) are still read inline by the passes, as before.
-  const statCache = new Map(); // L1: cache stat results within this call
-  const presentationContent = new Map(); // raw path -> "<byte length>:<md5>", or null when the file cannot be read
+  // Do all sizing and hashing before computing the first path key. A symlink
+  // retargeted during a slow read must be seen consistently by this whole write.
+  // Only pass 1 survivors can win a content collision.
+  const embeddedGroups = new Map();
+  const embeddedContent = new Map();
+  const embeddedKeys = new Map();
+  const sameFile = (a, b) => b.isFile() && ['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs']
+    .every(key => typeof a[key] === 'bigint' && a[key] === b[key]);
+  const presentationGroups = new Map();
+  const presentationContent = new Map();
+  let scratch;
+  const readCollision = (filePath, expectedSize, algorithm) => {
+    let fd;
+    try {
+      fd = fs.openSync(filePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+      const stat = fs.fstatSync(fd, { bigint: true });
+      const size = Number(stat.size);
+      if (!stat.isFile() || !Number.isSafeInteger(size) || (expectedSize !== null && size !== expectedSize)) return null;
+      // Keep MD5 presentation keys separate from SHA-256 asset fingerprints.
+      // Never canonicalize the cache key here: that would perform a path lookup
+      // before the remaining disk work. The open fd is the identity authority.
+      const options = { cacheKey: filePath, fd, schemaVersion: algorithm === 'sha256' ? 1 : 2 };
+      const cache = typeof store !== 'undefined' ? store : null;
+      let hit;
+      try { hit = cache?.getContentFingerprintCache?.(options); } catch (_) {}
+      if (hit && sameFile(stat, hit.stat) && typeof hit.payload === 'string' && hit.payload.startsWith(`${size}:`) &&
+          (algorithm === 'sha256' ? /^\d+:[a-f0-9]{64}$/ : /^\d+:[a-f0-9]{32}$/).test(hit.payload)) {
+        return { stat, digest: hit.payload };
+      }
+      const hash = crypto.createHash(algorithm);
+      if (algorithm === 'md5' && size <= 1024 * 1024) {
+        const bytes = fs.readFileSync(fd);
+        if (bytes.length !== size) return null;
+        hash.update(bytes);
+      } else {
+        const buffer = scratch ||= new Uint8Array(1024 * 1024);
+        let offset = 0;
+        while (offset < size) {
+          const count = fs.readSync(fd, buffer, 0, Math.min(buffer.length, size - offset), offset);
+          if (!Number.isInteger(count) || count <= 0 || count > size - offset) return null;
+          hash.update(buffer.subarray(0, count));
+          offset += count;
+        }
+        if (fs.readSync(fd, buffer, 0, 1, size)) return null;
+      }
+      if (!sameFile(stat, fs.fstatSync(fd, { bigint: true }))) return null;
+      const digest = `${size}:${hash.digest('hex')}`;
+      try { cache?.setContentFingerprintCache?.({ ...options, stat, payload: digest }); } catch (_) {}
+      return { stat, digest };
+    } catch (_) {
+      return null;
+    } finally {
+      if (fd !== undefined) { try { fs.closeSync(fd); } catch (_) {} }
+    }
+  };
   const presentationNameKey = f => {
     const fileName = path.basename(f.name || f.path || '');
     const ext = path.extname(fileName).toLowerCase();
     const base = path.basename(fileName, ext).replace(/_\d+$/i, '').toLowerCase();
     return base && ext ? `${base}:${ext}` : null;
   };
-  const readPresentationContent = filePath => {
-    try {
-      const buf = fs.readFileSync(filePath);
-      return `${buf.length}:${crypto.createHash('md5').update(buf).digest('hex')}`;
-    } catch (e) {
-      return null;
-    }
-  };
   if (Array.isArray(files)) {
     for (const f of files) {
       if (!f || typeof f.path !== 'string') continue;
       if (f.source === 'embedded-media') {
-        if (statCache.has(f.path)) continue;
-        let size = -1;
-        try { size = fs.statSync(f.path).size; } catch (e) {}
-        statCache.set(f.path, size);
+        if (embeddedKeys.has(f.path)) continue;
+        let size;
+        try { size = fs.statSync(f.path).size; } catch (_) { continue; }
+        if (!Number.isSafeInteger(size) || size < 0) continue;
+        const key = `${path.basename(f.path).toLowerCase()}:${size}`;
+        embeddedKeys.set(f.path, key);
+        if (!embeddedGroups.has(key)) embeddedGroups.set(key, []);
+        embeddedGroups.get(key).push({ filePath: f.path, size });
       } else if (f.source === 'scan-on-save-presentation') {
-        if (presentationContent.has(f.path)) continue;
-        let named = false;
-        try { named = presentationNameKey(f) !== null; } catch (e) {}
-        if (named) presentationContent.set(f.path, readPresentationContent(f.path));
+        let key;
+        try { key = presentationNameKey(f); } catch (_) { continue; }
+        if (!key) continue;
+        if (!presentationGroups.has(key)) presentationGroups.set(key, []);
+        presentationGroups.get(key).push({ filePath: f.path, size: null });
       }
+    }
+  }
+
+  const fingerprintGroups = (groups, content, algorithm) => {
+    for (const group of groups.values()) {
+      if (group.length < 2) continue;
+      for (const { filePath, size } of group) {
+        if (!content.has(filePath)) content.set(filePath, readCollision(filePath, size, algorithm));
+      }
+    }
+  };
+  fingerprintGroups(embeddedGroups, embeddedContent, 'sha256');
+  fingerprintGroups(presentationGroups, presentationContent, 'md5');
+  // A later read may have raced an edit or replacement of an earlier file.
+  for (const content of [embeddedContent, presentationContent]) {
+    for (const [filePath, result] of content) {
+      try {
+        if (result && sameFile(result.stat, fs.lstatSync(filePath, { bigint: true }))) continue;
+      } catch (_) {}
+      content.delete(filePath);
     }
   }
 
@@ -1158,25 +1242,16 @@ function deduplicateFiles(files, dedupKeyOf = getTrackedFileDedupKey) {
     return true;
   });
 
-  // Pass 2 (v1.3.37): basename + file size dedup — ONLY for embedded-media sources.
-  // v1.3.38: Scoped to source === 'embedded-media' only. Previously applied to all
-  // files, which caused lsof-tracked and linked-asset files with the same basename
-  // and size (legitimately different project assets) to be incorrectly merged.
-  const seenNameSize = new Set();
+  // Pass 2: a matching basename and size are candidates only. Keep both
+  // files when either digest is unavailable or the bytes differ.
+  const seenEmbedded = new Set();
   const embeddedDeduped = pathDeduped.filter(f => {
-    if (f.source !== 'embedded-media') return true; // skip dedup for non-embedded files
-    let size = -1;
-    const cached = statCache.get(f.path);
-    if (cached !== undefined) {
-      size = cached;
-    } else {
-      try { size = fs.statSync(f.path).size; } catch (e) {}
-      statCache.set(f.path, size);
-    }
-    if (size < 0) return true; // can't stat → keep
-    const key = `${path.basename(f.path).toLowerCase()}:${size}`;
-    if (seenNameSize.has(key)) return false;
-    seenNameSize.add(key);
+    if (f.source !== 'embedded-media') return true;
+    const content = embeddedContent.get(f.path);
+    if (!content) return true;
+    const key = `${embeddedKeys.get(f.path)}:${content.digest}`;
+    if (seenEmbedded.has(key)) return false;
+    seenEmbedded.add(key);
     return true;
   });
 
@@ -1190,11 +1265,9 @@ function deduplicateFiles(files, dedupKeyOf = getTrackedFileDedupKey) {
     if (f.source !== 'scan-on-save-presentation') return true;
     const nameKey = presentationNameKey(f);
     if (nameKey === null) return true;
-    const content = typeof f.path === 'string' && presentationContent.has(f.path)
-      ? presentationContent.get(f.path)
-      : readPresentationContent(f.path);
-    if (content === null) return true;
-    const key = `${nameKey}:${content}`;
+    const content = presentationContent.get(f.path);
+    if (!content) return true;
+    const key = `${nameKey}:${content.digest}`;
     if (seenPresentationMedia.has(key)) return false;
     seenPresentationMedia.add(key);
     return true;
@@ -7647,7 +7720,7 @@ async function verifyRestoredWorkingSource(projectId, file, attempt, operation, 
         try {
           const identity = getWorkingSourceDiskIdentity(file);
           const fingerprint = await getAddFilesCurrentSourceDigest(file.path, lease, identity);
-          if (fingerprint !== await getAddFilesCurrentSourceDigest(file.path, lease, identity)) throw new Error('source-bytes-changed');
+          if (!isWorkingSourceDiskIdentityCurrent(file, { sourceIdentity: identity })) throw new Error('source-bytes-changed');
           if (!lease.current()) return;
           publishWorkingSourceScan(scan, { status: 'no-extractor', reason: 'ordinary-route-has-no-extractor', provider: 'none',
             coverage: 'ordinary-route', version: 1, requiredReferences: [], unresolved: [],
@@ -13495,6 +13568,7 @@ function clonePackageCompletionValue(value, seen = new Map()) {
 }
 
 function persistPackageCompletion(projectId, {
+  completedStatus,
   destFolder,
   packagedAt,
   packageInfo,
@@ -13513,7 +13587,7 @@ function persistPackageCompletion(projectId, {
     presentationExtractionEvents
   );
   recordPackageProvenance(projectId, packageInfo, packageEvents, nextProject);
-  nextProject.status = 'packaged';
+  nextProject.status = completedStatus;
   nextProject.packagedAt = packagedAt;
   nextProject.outputPath = destFolder;
   normalizeAutoCaptureProjectState(nextProject);
@@ -16772,13 +16846,15 @@ function isPathInsideDirectory(parentDir, filePath) {
   return relativePath === '' || (!!relativePath && !relativePath.startsWith('..') && !path.isAbsolute(relativePath));
 }
 
-function safeStoredProjectCacheIds() {
-  let projects;
+function storedProjectsForCleanup() {
   try {
-    projects = store && store.get('projects', null);
+    return store && store.get('projects', null);
   } catch (_) {
     return null;
   }
+}
+
+function safeStoredProjectCacheIds(projects = storedProjectsForCleanup()) {
   if (!Array.isArray(projects)) return null;
 
   const ids = new Set();
@@ -27552,13 +27628,42 @@ function createAddFilesPsdTransaction(projectId, scanLease, isCurrent, releaseSl
     check();
     return null;
   }
+  // Replay through the same parser, including its pre/post liveness checks
+  // and the credit check between logical messages. Only the last credit goes
+  // over the wire. Binary writes and protocol control cannot be batched.
+  async function consumeBatch(records) {
+    if (record || !sourceIdentity || finalReceived || typeof records !== 'string' ||
+        records.length * 2 > 65280 || Buffer.byteLength(records) > 65280) invalid();
+    let rows;
+    try { rows = JSON.parse(records); } catch (_) { invalid(); }
+    if (!Array.isArray(rows) || rows.length < 8 || rows.length > 128) invalid();
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (!Array.isArray(row) || row.length !== 3) invalid();
+      const [kind, index, text] = row;
+      if ((kind !== 'linked-metadata' && kind !== 'linked-path') ||
+          typeof text !== 'string' || text.length > 16384) invalid();
+      await consume({ type: 'record', kind, index, textUnits: text.length, byteLength: 0 });
+      check();
+      if (text.length) {
+        await consume({ type: 'text', text });
+        check();
+      }
+      await consume({ type: 'record-end' });
+      if (i + 1 < rows.length) {
+        if ((i + 1) % 16 === 0) await new Promise(resolve => setImmediate(resolve));
+        check();
+      }
+    }
+    return null;
+  }
   const transaction = {
     sessionId, check,
     get sourceIdentity() { return sourceIdentity; },
     get finalReceived() { return finalReceived; },
     setWorkerExit(promise) { workerExited = promise; },
     consume(message) {
-      pendingIO = consume(message);
+      pendingIO = message.type === 'record-batch' ? consumeBatch(message.records) : consume(message);
       return pendingIO;
     },
     promote(reservation = null) {
@@ -27666,6 +27771,7 @@ function runAddFilesWorker(workerPath, filePath, scanLease, options = {}) {
     const resolveSessionDone = () => {
       if (sessionDoneResolved) return;
       sessionDoneResolved = true;
+      pool.active.delete(child);
       exited();
     };
     const exitPromise = new Promise(resolveExit => { exited = resolveExit; });
@@ -27698,9 +27804,8 @@ function runAddFilesWorker(workerPath, filePath, scanLease, options = {}) {
     const onError = error => {
       if (awaitingIdle) {
         awaitingIdle = false;
-        detachJobListeners();
+        child.removeListener('message', onMessage);
         stopChild();
-        resolveSessionDone();
         return;
       }
       finish(error);
@@ -27737,7 +27842,7 @@ function runAddFilesWorker(workerPath, filePath, scanLease, options = {}) {
     };
     const onSpawn = () => dispatchParse();
     const onMessage = message => {
-      if (!message || typeof message !== 'object') return;
+      if (terminationRequested || !message || typeof message !== 'object') return;
       if (awaitingIdle) {
         if (options.consumer && message.type === 'session-idle' && message.sessionId === options.consumer.sessionId) {
           awaitingIdle = false;
@@ -27747,9 +27852,8 @@ function runAddFilesWorker(workerPath, filePath, scanLease, options = {}) {
           return;
         }
         awaitingIdle = false;
-        detachJobListeners();
+        child.removeListener('message', onMessage);
         stopChild();
-        resolveSessionDone();
         return;
       }
       if (settled) return;
@@ -27823,6 +27927,11 @@ function runAddFilesWorker(workerPath, filePath, scanLease, options = {}) {
         return;
       }
     }
+    pool.active.set(child, () => {
+      if (!settled) finish(new Error('add_files_parser_cancelled'));
+      else if (!terminationRequested) stopChild();
+      return exitPromise;
+    });
     child.on('error', onError);
     child.once('exit', onExit);
     child.on('message', onMessage);
@@ -27847,7 +27956,9 @@ function getAddFilesWorkerPool() {
       byPath: new Map(),
       nextRequestId: 0,
       maxIdlePerKind: 2,
-      idleTtlMs: 15_000,
+      idleTtlMs: 30_000,
+      active: new Map(),
+      closing: new Set(),
     };
   }
   return runAddFilesWorker._pool;
@@ -27863,11 +27974,12 @@ function detachPooledWorkerEntry(entry) {
   entry.child.removeListener('message', entry.onIdleMessage);
 }
 
-function shutdownIdleAddFilesWorker(child) {
+function shutdownIdleAddFilesWorker(child, force = false) {
   if (!child) return Promise.resolve();
   if (child.exitCode !== null && child.exitCode !== undefined) return Promise.resolve();
   if (child.signalCode !== null && child.signalCode !== undefined) return Promise.resolve();
-  return new Promise(resolve => {
+  const pool = getAddFilesWorkerPool();
+  const closing = new Promise(resolve => {
     let done = false;
     let timer = null;
     const finish = () => {
@@ -27882,26 +27994,23 @@ function shutdownIdleAddFilesWorker(child) {
     child.once('exit', finish);
     child.removeAllListeners('error');
     child.on('error', () => {});
-    try {
-      child.postMessage({ type: 'shutdown' });
-    } catch (_) {
+    const terminate = () => {
+      if (done) return;
       let killed = false;
       try { killed = child.kill() !== false; } catch (_) {}
       if (!killed) finish();
-      return;
-    }
-    if (typeof setTimeout === 'function') {
-      timer = setTimeout(() => {
-        timer = null;
-        if (!done) {
-          let killed = false;
-          try { killed = child.kill() !== false; } catch (_) {}
-          if (!killed) finish();
-        }
-      }, 250);
+    };
+    if (force) return terminate();
+    try { child.postMessage({ type: 'shutdown' }); }
+    catch (_) { return terminate(); }
+    if (!done && typeof setTimeout === 'function') {
+      timer = setTimeout(terminate, 250);
       if (typeof timer.unref === 'function') timer.unref();
     }
   });
+  pool.closing.add(closing);
+  closing.then(() => pool.closing.delete(closing));
+  return closing;
 }
 
 function acquirePooledAddFilesWorker(workerPath) {
@@ -27934,9 +28043,7 @@ function releasePooledAddFilesWorker(workerPath, child) {
       if (currentList.length === 0) pool.byPath.delete(workerPath);
     }
     detachPooledWorkerEntry(entry);
-    if (kill) {
-      try { child.kill(); } catch (_) {}
-    }
+    if (kill) shutdownIdleAddFilesWorker(child, true);
   };
   const entry = {
     child,
@@ -27961,7 +28068,10 @@ function releasePooledAddFilesWorker(workerPath, child) {
 
 async function disposeAddFilesWorkerPool() {
   const pool = getAddFilesWorkerPool();
-  const closing = [];
+  // Include sessions between the final ACK and session-idle and workers
+  // already retiring after TTL expiry or overflow.
+  const closing = [...pool.closing];
+  for (const cancel of [...pool.active.values()]) closing.push(cancel());
   for (const [, list] of [...pool.byPath.entries()]) {
     for (const entry of list) {
       detachPooledWorkerEntry(entry);
@@ -28057,11 +28167,11 @@ async function assertDependableAssetBaselineSource(filePath, options = {}) {
 
   if (ext === '.psd') {
     const buffer = await fs.promises.readFile(filePath);
-    readPsd(buffer, { skipLayerImageData: true, skipCompositeImageData: true, totalMemoryLimit: -Infinity });
+    const psd = readPsd(buffer, { skipLayerImageData: true, skipCompositeImageData: true, totalMemoryLimit: -Infinity });
     if (!isAddFilesSourceIdentityCurrent(await fs.promises.stat(filePath), getAddFilesSourceIdentity(stat))) {
       throw new Error('asset_baseline_source_changed');
     }
-    return { kind: 'psd-buffer-result', buffer, sourceIdentity: getAddFilesSourceIdentity(stat),
+    return { kind: 'psd-buffer-result', psd, byteLength: buffer.length, sourceIdentity: getAddFilesSourceIdentity(stat),
       sourceDigest: crypto.createHash('sha256').update(buffer).digest('hex') };
   } else if (STRICT_ZIP_ASSET_BASELINE_EXTENSIONS.has(ext)) {
     await execFileAsync('/usr/bin/unzip', ['-tqq', filePath], {
@@ -28081,11 +28191,45 @@ async function getAddFilesCurrentSourceDigest(filePath, scanLease, expectedIdent
   const identity = expectedIdentity || getAddFilesSourceIdentity(await fs.promises.stat(filePath));
   check();
   if (identity.size > MAX_PARSE_FILE_SIZE) throw new Error('asset_baseline_source_too_large');
-  const handle = await fs.promises.open(filePath, 'r');
+  const helper = typeof availableScanDigestHelper === 'function' ? availableScanDigestHelper() : null;
+  let handle;
+  try {
+    handle = await fs.promises.open(filePath, helper
+      ? fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK
+      : 'r');
+  } catch (error) {
+    check();
+    if (helper && error?.code === 'ELOOP') changed();
+    throw error;
+  }
   try {
     check();
     if (!isAddFilesSourceIdentityCurrent(await handle.stat(), identity)) changed();
     check();
+    if (helper) {
+      // Bind the helper's independent O_NOFOLLOW open to our pinned file
+      // and the current path at nanosecond precision. Never retry a mismatch.
+      const before = await handle.stat({ bigint: true });
+      check();
+      let result;
+      try { result = await helper.sha256File(filePath); }
+      catch (error) {
+        check();
+        if (error?.code === 'source_changed' || error?.code === 'source_symlink') changed();
+        throw error;
+      }
+      check();
+      const after = await handle.stat({ bigint: true });
+      check();
+      const live = await fs.promises.lstat(filePath, { bigint: true });
+      check();
+      if (typeof result?.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(result.sha256) ||
+          !live.isFile() || result.size !== identity.size ||
+          !['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs'].every(key =>
+            before[key] === after[key] && before[key] === live[key] &&
+            (key === 'size' ? Number(before[key]) : String(before[key])) === result[key])) changed();
+      return result.sha256;
+    }
     const hash = crypto.createHash('sha256');
     const buffer = Buffer.allocUnsafe(Math.max(1, Math.min(identity.size, 1024 * 1024)));
     let offset = 0;
@@ -28314,6 +28458,12 @@ async function extractPsdAssets(psdFilePath, projectId, isCurrent = () => true, 
         if (options.strict === true) throw new Error('asset_baseline_source_changed');
         return [];
       }
+    } else if (options.validatedPsdSnapshot) {
+      const parsed = options.validatedPsdSnapshot;
+      if (!isAddFilesSourceIdentityCurrent(stat, parsed.sourceIdentity)) throw new Error('asset_baseline_source_changed');
+      psd = parsed.psd;
+      sourceDigest = parsed.sourceDigest;
+      options.onParsedPsd?.({ psd, sourceDigest, byteLength: parsed.byteLength });
     } else if (options.addFilesAttempt) {
       workerResult = await runAddFilesPsdWorker(psdFilePath, options.addFilesAttempt, options.psdTransaction);
       if (!isCurrent()) return [];
@@ -30076,8 +30226,13 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
   let sideLedgerFailure = false;
   let sideLedgerLimit = false;
   let sourceChangedDuringScan = false;
+  const strictScan = !!baselineScan || verificationScan;
+  // The PSD and regex parsers hash the exact immutable bytes they parse.
+  // Keep the separate start read for routes without a parser fingerprint.
+  const parserHashesSource = strictScan && (ext === '.psd' ||
+    (options.addFilesAttempt && REGEX_SOURCE_EXTENSIONS.has(ext)));
   try {
-    if (workingScan) sourceFingerprint = await getAddFilesCurrentSourceDigest(filePath, scanLease, sourceIdentity);
+    if (workingScan && !parserHashesSource) sourceFingerprint = await getAddFilesCurrentSourceDigest(filePath, scanLease, sourceIdentity);
   } catch (error) {
     if (baselineScan || verificationScan || !isCurrent()) throw error;
     // A side-ledger refusal must not tighten legacy capture admission.
@@ -30085,7 +30240,6 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
     sideLedgerLimit = error?.message === 'asset_baseline_source_too_large';
     sourceChangedDuringScan = error?.message === 'asset_baseline_source_changed';
   }
-  const strictScan = !!baselineScan || verificationScan;
   const validatedSource = strictScan
     ? await assertDependableAssetBaselineSource(filePath, {
       isCurrent,
@@ -30093,6 +30247,17 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
       addFilesAttempt: options.addFilesAttempt,
     })
     : null;
+  if (parserHashesSource) {
+    const matchesStart = identity => identity && sourceIdentity &&
+      ['dev', 'ino', 'size', 'mtimeMs'].every(key => identity[key] === sourceIdentity[key]);
+    if (!matchesStart(validatedSource?.sourceIdentity) ||
+        (validatedSource.result && !matchesStart(validatedSource.result.sourceIdentity)) ||
+        typeof validatedSource.sourceDigest !== 'string' || !/^[a-f0-9]{64}$/.test(validatedSource.sourceDigest) ||
+        !isWorkingSourceDiskIdentityCurrent({ path: filePath }, { sourceIdentity })) {
+      throw new Error('asset_baseline_source_changed');
+    }
+    if (workingScan) sourceFingerprint = validatedSource.sourceDigest;
+  }
   let providerNote = null;
   const declaredIssues = [];
   let declaredIssueLimit = false;
@@ -30136,15 +30301,11 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
   if (!isCurrent()) return;
   const recheckValidatedSource = async () => {
     try {
-      if (sourceFingerprint && sourceFingerprint !== await getAddFilesCurrentSourceDigest(filePath, scanLease, sourceIdentity)) {
+      const expected = sourceFingerprint || validatedSource?.sourceDigest;
+      if (!expected) return true;
+      const current = await getAddFilesCurrentSourceDigest(filePath, scanLease, sourceIdentity);
+      if (current !== expected || (strictScan && !isWorkingSourceDiskIdentityCurrent({ path: filePath }, { sourceIdentity }))) {
         throw new Error('asset_baseline_source_changed');
-      }
-      if (!validatedSource) return true;
-      if (validatedSource.kind === 'psd-worker-result' || validatedSource.kind === 'psd-buffer-result') {
-        return await getAddFilesCurrentSourceDigest(filePath, scanLease, validatedSource.sourceIdentity) === validatedSource.sourceDigest;
-      }
-      if (validatedSource.kind === 'regex-worker-result') {
-        return await getAddFilesCurrentSourceDigest(filePath, scanLease, validatedSource.sourceIdentity) === validatedSource.sourceDigest;
       }
       return true;
     } catch (error) {
@@ -30312,7 +30473,7 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
       onOrdinaryScanLimit,
       onParsedPsd: info => { parsedPsdInfo = info; },
       psdTransaction,
-      sourceBuffer: validatedSource?.kind === 'psd-buffer-result' ? validatedSource.buffer : undefined,
+      validatedPsdSnapshot: validatedSource?.kind === 'psd-buffer-result' ? validatedSource : undefined,
       onOwnedPsdOutputs: baselineScan ? outputs => { baselinePsdOutputs = outputs; } : undefined,
       onOrdinaryPsdOutputs: !baselineScan ? outputs => { baselinePsdOutputs = outputs; } : undefined,
       addFilesAttempt: options.addFilesAttempt,
@@ -30321,7 +30482,6 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
     });
     if (!isCurrent()) return;
     if (!await recheckValidatedSource()) throw new Error('asset_baseline_source_changed');
-    if (psdTransaction && !await recheckValidatedSource()) throw new Error('asset_baseline_source_changed');
     const reconcileWorkingPsd = verificationScan && !!psdTransaction;
     const workingReconciliation = reconcileWorkingPsd
       ? await prepareWorkingPsdReconciliation(projectId, filePath, psdAssets, inventory, isCurrent) : null;
@@ -30475,7 +30635,7 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
   if (baselineScan && (ext === '.pptx' || ext === '.key')) {
     await captureExistingPresentationMediaBaseline(projectId, filePath, baselineScan, isCurrent);
   }
-  if (!psdTransaction && !await recheckValidatedSource()) throw new Error('asset_baseline_source_changed');
+  if (!workingScan && !psdTransaction && !await recheckValidatedSource()) throw new Error('asset_baseline_source_changed');
   if (psdTransaction) {
     psdTransaction.check();
     const acceptedProject = getProjects().find(proj => proj.id === projectId);
@@ -39657,6 +39817,7 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
   packageInFlightProjectId = typeof id === 'string' ? id : null;
 
   let packageActivation = null, packageWrites = null, packageDestination = null, packagePublished = false;
+  let packageLifecycle = null;
   let reviewedPackageSources = null;
   const cleanupStaging = async () => {
     if (packagePublished) return false;
@@ -39759,6 +39920,7 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
     return await createPackageDestinationReviewChangedResult(id, manifest, inspectedDestination);
   }
   const project = manifest.project;
+  packageLifecycle = projectLifecycleController.beginPackage(project);
   const packageFiles = manifest.files;
   const openSourcesStartedAt = Date.now();
   try {
@@ -40121,6 +40283,7 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
     }
 
     persistPackageCompletion(id, {
+      completedStatus: packageLifecycle.completedStatus,
       destFolder,
       packagedAt: Date.now(),
       packageInfo: packageProvenanceInfo,
@@ -40128,6 +40291,7 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
       presentationExtractionEvents,
     });
     packagePublished = true;
+    packageLifecycle.settle(true);
     packageWrites.dispose();
     packageWrites = null;
 
@@ -40182,6 +40346,7 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
     return { error: err?.code || 'package_failed' };
   }
   } finally {
+    if (!packagePublished) packageLifecycle?.settle(false);
     if (reviewedPackageSources) await reviewedPackageSources.close();
     if (packageActivation) packageActivation.close();
     packageInFlightProjectId = null;
@@ -40280,13 +40445,13 @@ registerTrustedIpcHandler('projects:delete', (event, id) => {
   figmaPollingRestartAfterScopeUpdate.delete(id);
   figmaPackageTransferBlocks.delete(id);
   figmaStillReadingProgress.delete(id);
-  let removed = false;
+  let removed = null;
   const result = withFigmaScanStateTransaction(() => {
     const deleted = mutateProject(id, (project, projects) => {
       const idx = projects.indexOf(project);
       if (idx !== -1) {
         projects.splice(idx, 1);
-        removed = true;
+        removed = { id: project.id, status: project.status };
       }
       return projects;
     });
@@ -40294,6 +40459,7 @@ registerTrustedIpcHandler('projects:delete', (event, id) => {
     return deleted;
   });
   if (removed) {
+    projectLifecycleController.transition(removed, PROJECT_LIFECYCLE_EVENTS.DELETE);
     clearFileVisualProjectCache();
     try { store?.clearStatCache?.(RASTER_THUMBNAIL_STAT_CACHE_NAMESPACE); } catch (_) {}
     scheduleProjectCacheCleanup({
@@ -40317,7 +40483,8 @@ registerTrustedIpcHandler('projects:delete-all', () => {
   incompletePackageScans.clear();
   packageScanDiagnosticState.clear();
   for (const projectId of watcherCoordinators.keys()) cancelWatcherCoordinator(projectId);
-  const projectCacheIds = safeStoredProjectCacheIds();
+  const deletedProjects = storedProjectsForCleanup();
+  const projectCacheIds = safeStoredProjectCacheIds(deletedProjects);
   // Stop all active watchers and lsof pollers
   for (const [id, watcher] of watchers) {
     watcher.close();
@@ -40390,6 +40557,11 @@ registerTrustedIpcHandler('projects:delete-all', () => {
     store.set('projects', []);
     purgeAllFigmaScanState();
   });
+  if (Array.isArray(deletedProjects)) {
+    for (const project of deletedProjects) {
+      if (typeof project?.id === 'string') projectLifecycleController.transition(project, PROJECT_LIFECYCLE_EVENTS.DELETE);
+    }
+  }
   if (projectCacheIds !== null) {
     scheduleProjectCacheCleanup({
       projectIds: projectCacheIds,

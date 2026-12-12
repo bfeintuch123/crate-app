@@ -919,16 +919,24 @@ test('main.js behavioral project write: a path retargeted while a presentation o
       h.put(slowName, 'slow row');
       fs.symlinkSync(h.at('First.png'), h.at('Alias.png'));
       const files = [h.row('Alias.png', 'indd-linked'), h.row(slowName, source)];
+      if (slow === 'content') {
+        h.put('Deck — image1_1.png', 'different picture');
+        files.push(h.row('Deck — image1_1.png', source));
+      }
       let retargets = 0;
       h.onNext((kind, target) => {
-        if (kind !== slow || target !== h.at(slowName)) return;
+        if (kind !== slow) return;
+        if (kind === 'content') {
+          if (fs.fstatSync(target).ino !== fs.statSync(h.at(slowName)).ino) return;
+        } else if (target !== h.at(slowName)) return;
         retargets += 1;
         fs.unlinkSync(h.at('Alias.png'));
         fs.symlinkSync(h.at('Second.png'), h.at('Alias.png'));
       });
       const stored = h.write({ files, pendingFiles: [h.row('Second.png', 'indd-linked')], excludedPendingFiles: [h.excluded('Second.png')] });
       assert.equal(retargets, 1, 'the symlink was retargeted once, while that one file was being read');
-      assert.deepEqual(stored.files, files, 'both project rows are kept');
+      assert.deepEqual(stored.files, files, 'all project rows are kept');
+      assert.equal(h.diskWorkBeforeLookups(), true);
       assert.deepEqual(stored.pendingFiles, [], 'the waiting row for the file the symlink now points to is dropped in this write');
       assert.deepEqual(stored.excludedPendingFiles, [], 'the excluded record for that file is retired in this write');
     });
@@ -950,14 +958,17 @@ test('main.js behavioral project write: one path lookup per row with presentatio
     return made;
   });
 
-  // 1. The two row kinds whose dedup also reads the file: one lookup and one read per row, at two sizes.
-  for (const [kind, rowOf, read] of [['presentation', presentation, 'content'], ['embedded media', embeddedMedia, 'size']]) {
+  // 1. Only colliding generated presentation names need content reads.
+  const collision = index => h.row(`Deck — photo_${index}.png`, 'scan-on-save-presentation');
+  for (const [kind, rowOf, read] of [
+    ['singleton', presentation, 'content'], ['collision', collision, 'content'], ['embedded media', embeddedMedia, 'size'],
+  ]) {
     for (const count of [40, 160]) {
       const files = make(rowOf, count);
       const stored = h.write({ files });
       assert.deepEqual(stored.files, files, `${kind}: the stored rows are unchanged`);
       assert.equal(h.count('lookup'), count, `${kind}: ${count} project rows must cost ${count} path lookups in one write`);
-      assert.equal(h.count(read), count, `${kind}: each file is read once`);
+      assert.equal(h.count(read), kind === 'singleton' ? 0 : count, `${kind}: expected disk work per file`);
       assert.equal(h.diskWorkBeforeLookups(), true, `${kind}: no file is sized or read after the first path lookup`);
     }
   }
@@ -972,7 +983,7 @@ test('main.js behavioral project write: one path lookup per row with presentatio
   assert.deepEqual(mixed.pendingFiles, pendingFiles);
   assert.deepEqual(mixed.excludedPendingFiles, excludedPendingFiles);
   assert.equal(h.count('lookup'), files.length + pendingFiles.length + excludedPendingFiles.length, 'one lookup per project row, waiting row and excluded record');
-  assert.equal(h.count('content'), 20, 'presentation files are read once each');
+  assert.equal(h.count('content'), 0, 'unique presentation names need no content reads');
   assert.equal(h.count('size'), 20, 'embedded-media files are sized once each');
   assert.equal(h.diskWorkBeforeLookups(), true, 'no file is sized or read after the first path lookup');
 });

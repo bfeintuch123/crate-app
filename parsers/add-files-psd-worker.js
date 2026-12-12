@@ -8,9 +8,10 @@ const { readVersionAndDescriptor } = require('ag-psd/dist/descriptor');
 
 const MAX_PARSE_FILE_SIZE = 300 * 1024 * 1024;
 const MAX_POOLED_PSD_REQUESTS = 16;
-const MAX_POOLED_RETAIN_FILE_BYTES = 32 * 1024 * 1024;
 const MAX_POOLED_RSS_BYTES = 256 * 1024 * 1024;
-const POOLED_IDLE_TIMEOUT_MS = 30_000;
+// The parent retires idle entries after 30 s. Leave time for its shutdown
+// message before this orphan timer can race a last reuse.
+const POOLED_IDLE_TIMEOUT_MS = 35_000;
 
 function getParentPort() {
   if (process.parentPort) return process.parentPort;
@@ -361,7 +362,36 @@ async function sendPsdRecords(parsed, send) {
     }
   }
   collectLinkedFiles(psd.linkedFiles, null);
+  // Only complete, short text records can share a credit. Leave room in
+  // 64 KiB for the session and sequence envelope, including on UTF-16 IPC.
+  const frameLimit = 64 * 1024 - 256;
+  let pending = [];
+  let frameBytes = 4;
+  async function flushRecords() {
+    if (!pending.length) return;
+    if (pending.length < 8) {
+      for (const { kind, text, index } of pending) await sendRecord(kind, text, null, index);
+    } else {
+      await send({ type: 'record-batch', records: '[' + pending.map(item => item.json).join(',') + ']' });
+    }
+    pending = [];
+    frameBytes = 4;
+  }
   async function record(kind, text, data, index) {
+    if (kind !== 'embedded' && text.length <= TEXT_UNITS) {
+      const json = JSON.stringify([kind, index, text]);
+      const bytes = Math.max(json.length * 2, Buffer.byteLength(json)) + 2;
+      if (pending.length >= 128 || frameBytes + bytes > frameLimit) await flushRecords();
+      if (frameBytes + bytes <= frameLimit) {
+        pending.push({ kind, text, index, json });
+        frameBytes += bytes;
+        return;
+      }
+    }
+    await flushRecords();
+    await sendRecord(kind, text, data, index);
+  }
+  async function sendRecord(kind, text, data, index) {
     await send({ type: 'record', kind, index, textUnits: text.length, byteLength: data ? data.byteLength : 0 });
     for (let offset = 0; offset < text.length; offset += TEXT_UNITS) {
       await send({ type: 'text', text: text.slice(offset, offset + TEXT_UNITS) });
@@ -452,6 +482,7 @@ async function sendPsdRecords(parsed, send) {
     await record('embedded', typeof file.name === 'string' ? file.name : '', file.data, embeddedCount++);
     file.data = null;
   }
+  await flushRecords();
   await send({ type: 'result', protocolVersion: PSD_RECORD_PROTOCOL_VERSION,
     metadataCount, metadataUnits, entryCount, embeddedCount, sourceIdentity, sourceDigest });
 }
@@ -464,9 +495,6 @@ function startAddFilesPsdWorker(port = getParentPort(), options = {}) {
   const maxRequests = Number.isInteger(options.maxPooledRequests) && options.maxPooledRequests > 0
     ? options.maxPooledRequests
     : MAX_POOLED_PSD_REQUESTS;
-  const maxRetainFileBytes = Number.isInteger(options.maxPooledRetainFileBytes) && options.maxPooledRetainFileBytes >= 0
-    ? options.maxPooledRetainFileBytes
-    : MAX_POOLED_RETAIN_FILE_BYTES;
   const maxRssBytes = Number.isInteger(options.maxPooledRssBytes) && options.maxPooledRssBytes > 0
     ? options.maxPooledRssBytes
     : MAX_POOLED_RSS_BYTES;
@@ -540,21 +568,14 @@ function startAddFilesPsdWorker(port = getParentPort(), options = {}) {
     seq = 0;
     pending = null;
     const pooled = message.pooled === true;
-    let parsedFileSize = 0;
     Promise.resolve().then(() => (options.parse || parsePsd)(message.filePath))
-      .then(parsed => {
-        parsedFileSize = parsed && parsed.sourceIdentity && Number.isFinite(parsed.sourceIdentity.size)
-          ? parsed.sourceIdentity.size
-          : 0;
-        return sendPsdRecords(parsed, send);
-      })
+      .then(parsed => sendPsdRecords(parsed, send))
       .then(() => {
         if (finished) return;
         requestCount += 1;
-        const rss = typeof process.memoryUsage === 'function' ? process.memoryUsage().rss : 0;
+        const rss = typeof process.memoryUsage === 'function' ? process.memoryUsage().rss : Infinity;
         const keepAlive = pooled
           && requestCount < maxRequests
-          && parsedFileSize <= maxRetainFileBytes
           && rss <= maxRssBytes;
         if (keepAlive) {
           const completedSessionId = sessionId;

@@ -5,9 +5,10 @@ const crypto = require('node:crypto');
 
 const MAX_PARSE_FILE_SIZE = 300 * 1024 * 1024;
 const MAX_POOLED_REQUESTS = 32;
-const MAX_POOLED_RETAIN_FILE_BYTES = 32 * 1024 * 1024;
 const MAX_POOLED_RSS_BYTES = 256 * 1024 * 1024;
-const POOLED_IDLE_TIMEOUT_MS = 30_000;
+// The parent retires idle entries after 30 s. Leave time for its shutdown
+// message before this orphan timer can race a last reuse.
+const POOLED_IDLE_TIMEOUT_MS = 35_000;
 const { LINKED_ASSET_REGEX, extractLinkedAssetPaths } = require('./linked-asset-matcher');
 
 const REGEX_SOURCE_EXTENSIONS = new Set(['.ai', '.pdf', '.xd', '.ppt', '.fig']);
@@ -76,9 +77,6 @@ function startAddFilesRegexWorker(port = getParentPort(), options = {}) {
   const maxRequests = Number.isInteger(options.maxPooledRequests) && options.maxPooledRequests > 0
     ? options.maxPooledRequests
     : MAX_POOLED_REQUESTS;
-  const maxRetainFileBytes = Number.isInteger(options.maxPooledRetainFileBytes) && options.maxPooledRetainFileBytes >= 0
-    ? options.maxPooledRetainFileBytes
-    : MAX_POOLED_RETAIN_FILE_BYTES;
   const maxRssBytes = Number.isInteger(options.maxPooledRssBytes) && options.maxPooledRssBytes > 0
     ? options.maxPooledRssBytes
     : MAX_POOLED_RSS_BYTES;
@@ -127,13 +125,9 @@ function startAddFilesRegexWorker(port = getParentPort(), options = {}) {
     try {
       const result = parse(message.filePath);
       requestCount += 1;
-      const rss = typeof process.memoryUsage === 'function' ? process.memoryUsage().rss : 0;
-      const fileSize = result && result.sourceIdentity && Number.isFinite(result.sourceIdentity.size)
-        ? result.sourceIdentity.size
-        : 0;
+      const rss = typeof process.memoryUsage === 'function' ? process.memoryUsage().rss : Infinity;
       const keepAlive = pooled
         && requestCount < maxRequests
-        && fileSize <= maxRetainFileBytes
         && rss <= maxRssBytes;
       port.postMessage({
         type: 'result',
