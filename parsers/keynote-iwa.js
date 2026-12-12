@@ -211,8 +211,8 @@ function readMessageInfo(context, start, end, dataIds) {
 
 // PackageMetadata { components = 3, versioned_components = 11 { data_references = 7 { data_identifier = 1 } }; datas = 4 }
 // DataInfo { identifier = 1; preferred_file_name = 3; file_name = 4 }
-function readPackageMetadata(context, start, end, dataIds) {
-  const datas = [];
+// Appends to `datas`, which all of a file's metadata payloads share.
+function readPackageMetadata(context, start, end, dataIds, datas) {
   readMessage(context, start, end, 1, (field, wireType, _value, from, to) => {
     if (field === 4) {
       requireMessage(wireType);
@@ -229,13 +229,18 @@ function readPackageMetadata(context, start, end, dataIds) {
       readMessage(context, from, to, 2, (nested, nestedWire, _nestedValue, refFrom, refTo) => {
         if (nested !== 7) return;
         requireMessage(nestedWire);
+        // An unreadable reference must not pass for an absent one: its data would look orphaned.
+        let hasId = false;
         readMessage(context, refFrom, refTo, 3, (leaf, leafWire, id) => {
-          if (leaf === 1 && leafWire === 0) addId(context.limits, dataIds, id);
+          if (leaf !== 1) return;
+          if (leafWire !== 0) fail('malformed_metadata');
+          addId(context.limits, dataIds, id);
+          hasId = true;
         });
+        if (!hasId) fail('malformed_metadata');
       });
     }
   });
-  return datas;
 }
 
 /**
@@ -273,7 +278,8 @@ function decodeIwa(input, options = {}) {
         if (payload.length > buf.length - start) fail('truncated');
         cursor.pos += payload.length;
         if (payload.type === TYPE_PACKAGE_METADATA) {
-          datas = (datas || []).concat(readPackageMetadata(context, start, cursor.pos, dataIds));
+          datas = datas || [];
+          readPackageMetadata(context, start, cursor.pos, dataIds, datas);
         } else if (payload.type === TYPE_MOVIE) {
           readMessage(context, start, cursor.pos, 1, (field, wireType, _value, from, to) => {
             // MovieArchive { movieRemoteURL = 17 }
@@ -454,7 +460,7 @@ function readKeynoteBundleEntry(bundle, entry, maxBytes = IWA_LIMITS.maxCompress
     throw new Error('Keynote bundle entry was not listed');
   }
   if (entry.size > maxBytes) throw new Error('Keynote bundle entry is too large');
-  const fd = openVerifiedBundleFile(bundle.root, entry);
+  const fd = openVerifiedBundleFile(bundle.identity, entry);
   try {
     const data = Buffer.alloc(entry.size);
     let offset = 0;

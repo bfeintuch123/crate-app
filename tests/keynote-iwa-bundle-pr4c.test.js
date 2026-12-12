@@ -167,6 +167,44 @@ test('undecodable, oversized or inconsistent archives return valid: false and fi
   }
 });
 
+test('one unreadable component data reference invalidates the scan instead of orphaning its asset', () => {
+  const metadata = (...references) => iwa(object(1, 11006, Buffer.concat([
+    bytes(3, Buffer.concat([num(1, 2), bytes(2, 'Slide'), bytes(7, num(1, 10)), ...references.map(body => bytes(7, body))])),
+    dataInfo(10, 'photo-10.jpg'), dataInfo(11, 'clip.mp4'),
+  ])));
+  const listed = ['Data/photo-10.jpg', 'Data/clip.mp4'];
+  const scanOf = data => keynote.scanKeynoteIwa([{ path: 'Index/Metadata.iwa', data }]);
+  assert.deepEqual(scanOf(metadata(num(1, 11))).activeDataPaths, listed);
+  for (const [name, reference] of Object.entries({
+    'empty message': Buffer.alloc(0),
+    'identifier missing': num(2, 11),
+    'identifier with the wrong wire type': bytes(1, varint(11)),
+    'valid then wrong wire type': Buffer.concat([num(1, 11), bytes(1, varint(11))]),
+  })) {
+    const scan = scanOf(metadata(reference));
+    assert.deepEqual(scan, { valid: false, reason: 'malformed_metadata', entry: 'Index/Metadata.iwa' }, name);
+    assert.deepEqual(keynote.filterActiveKeynoteDataPaths(listed, scan), listed, name);
+  }
+});
+
+test('repeated metadata payloads accumulate without recopying earlier rows', () => {
+  const count = 3000;
+  const data = iwa(...Array.from({ length: count }, (_, index) => object(index + 1, 11006, dataInfo(index + 1, `${index + 1}.png`))));
+  const concat = Array.prototype.concat;
+  let recopied = 0;
+  Array.prototype.concat = function countedConcat(...args) { recopied += this.length; return concat.apply(this, args); };
+  let decoded;
+  try {
+    decoded = keynote.decodeIwa(data);
+  } finally {
+    Array.prototype.concat = concat;
+  }
+  assert.equal(recopied, 0);
+  assert.equal(decoded.datas.length, count);
+  assert.deepEqual([decoded.datas[0], decoded.datas[count - 1]], [{ id: 1, fileName: '1.png' }, { id: count, fileName: `${count}.png` }]);
+  assert.equal(keynote.decodeIwa(data, { maxMessages: count }).reason, 'message_limit');
+});
+
 test('Keynote filename rules cover numeric extensions and PNG/PDF theme assets, not user files', () => {
   const uuid = '8B4A13BB-29F7-48A4-9D9C-F0C7B6E9264B';
   const internal = [
@@ -221,7 +259,7 @@ test('a .key directory bundle is detected, listed, read and mapped from its subf
   const photo = path.join(bundlePath, 'Data/photo-10.jpg');
   fs.renameSync(photo, path.join(directory, 'outside.jpg'));
   fs.symlinkSync(path.join(directory, 'outside.jpg'), photo);
-  assert.throws(() => keynote.readKeynoteBundleEntry(bundle, bundle.dataEntries[0]), { code: 'ELOOP' });
+  assert.throws(() => keynote.readKeynoteBundleEntry(bundle, bundle.dataEntries[0]), /folder changed while it was read/);
   assert.throws(() => keynote.listKeynoteDirectoryBundle(bundlePath), /contains a symlink/);
 });
 
@@ -295,4 +333,64 @@ test('any change inside a bundle alters its identity, and a change during the co
     }
     assert.deepEqual(tree(out), [], name);
   }
+});
+
+test('a bundle file opens only by a safe captured path under unchanged folders', t => {
+  const source = makeBundle(tempDir(t));
+  const identity = safety.captureDirectoryBundleIdentity(source);
+  const entry = identity.entries.find(item => item.relPath === 'Data/photo-10.jpg');
+  fs.closeSync(safety.openVerifiedBundleFile(identity, { ...entry }));
+  for (const relPath of [undefined, '', '.', '..', '../Deck.key/Data/photo-10.jpg', 'Data/../Data/photo-10.jpg', './Data/photo-10.jpg',
+    'Data//photo-10.jpg', path.join(source, 'Data/photo-10.jpg'), 'C:/photo-10.jpg', 'Data\\photo-10.jpg', 'Data/photo-10.jpg\0']) {
+    assert.throws(() => safety.openVerifiedBundleFile(identity, { ...entry, relPath }), /unsafe path/, String(relPath));
+  }
+  for (const other of [{ ...entry, relPath: 'Data/other.jpg' }, { ...entry, ino: '1' }, identity.entries.find(item => item.relPath === 'Data')]) {
+    assert.throws(() => safety.openVerifiedBundleFile(identity, other), /was not captured/);
+  }
+  const otherParent = { ...identity, entries: identity.entries.map(item => (item.relPath === 'Data' ? { ...item, ino: '1' } : item)) };
+  assert.throws(() => safety.openVerifiedBundleFile(otherParent, entry), /folder changed/);
+  // The same file reached through a replaced folder is still refused.
+  fs.renameSync(path.join(source, 'Data'), `${source}-data`);
+  fs.symlinkSync(`${source}-data`, path.join(source, 'Data'));
+  const { mtimeNs, ctimeNs, size } = fs.lstatSync(source, { bigint: true });
+  const sameRoot = { ...identity, entries: identity.entries.map(item => (item.relPath === ''
+    ? { ...item, mtimeNs: String(mtimeNs), ctimeNs: String(ctimeNs), size: Number(size) } : item)) };
+  assert.throws(() => safety.openVerifiedBundleFile(sameRoot, entry), /contains a symlink/);
+});
+
+test('a copy that changes before it is finished fails, and only its own files are removed', t => {
+  const directory = tempDir(t);
+  const source = makeBundle(directory);
+  const sourceTree = tree(source);
+  const changes = {
+    'file grew': [photo => fs.appendFileSync(photo, 'x'), []],
+    'file removed': [photo => fs.unlinkSync(photo), []],
+    'file replaced at the same size': [photo => {
+      fs.writeFileSync(`${photo}.tmp`, Buffer.alloc(3000, 7));
+      fs.renameSync(`${photo}.tmp`, photo);
+    }, ['Deck.key', 'Deck.key/Data', 'Deck.key/Data/photo-10.jpg']],
+    'file added': [photo => fs.writeFileSync(`${photo}.extra`, 'x'), ['Deck.key', 'Deck.key/Data', 'Deck.key/Data/photo-10.jpg.extra']],
+    'symlink added': [photo => fs.symlinkSync('photo-10.jpg', `${photo}.link`), ['Deck.key', 'Deck.key/Data', 'Deck.key/Data/photo-10.jpg.link']],
+  };
+  for (const [index, [name, [change, left]]] of Object.entries(changes).entries()) {
+    const out = path.join(directory, `out-${index}`);
+    const readSync = fs.readSync;
+    let reads = 0;
+    // The first file is complete once the second one is being read.
+    fs.readSync = (...args) => {
+      if ((reads += 1) === 2) change(path.join(out, 'Deck.key/Data/photo-10.jpg'));
+      return readSync(...args);
+    };
+    try {
+      assert.throws(() => safety.copyDirectoryBundleIntoPackage(source, out, 'Deck.key'),
+        /Package copy changed|contains a symlink/, name);
+    } finally {
+      fs.readSync = readSync;
+    }
+    assert.deepEqual(tree(out), left, name);
+  }
+  assert.deepEqual(tree(source), sourceTree);
+  // Unchanged, the same bundle still copies, including a non-ASCII name.
+  fs.writeFileSync(path.join(source, 'Data/W\u00fcrfel.png'), 'x');
+  assert.equal(tree(safety.copyDirectoryBundleIntoPackage(source, directory, 'Copy.key').finalPath).length, sourceTree.length + 1);
 });
