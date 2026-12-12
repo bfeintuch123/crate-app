@@ -27,11 +27,10 @@ const { isParserAdmissionError } = require('./admission-budgets');
 const { isGatedFontName } = require('./font-handoff');
 const {
   assertSafeCopySource,
-  copyFileIntoPackage,
+  createPackageDirectoryWriter,
   ensureSafePackageDirectory,
   removeCreatedPackageFiles,
   sanitizePackageFileName,
-  writeFileIntoPackage,
 } = require('./package-safety');
 
 // Import all parsers
@@ -241,15 +240,19 @@ async function packageMasterFile(filePath, outputDir, options = {}) {
     const source = readFileWithinBudget(filePath, ADMISSION_LIMITS.localParserFileBytes, 'Presentation is too large to package safely.');
     const replacements = Object.create(null);
     try {
+      // One writer for every file this block writes: each destination folder is
+      // listed once instead of once per file. Embedded media below is written by
+      // the parser afterwards, with its own fresh listing.
+      const packageWriter = createPackageDirectoryWriter(outputRoot);
       for (const asset of assets.filter(item => item.source === 'pptx-linked')) {
         if (!asset.exists) throw new Error('A linked presentation asset is unavailable.');
-        const copied = copyFileIntoPackage(asset.path, outputRoot, path.basename(asset.path));
+        const copied = packageWriter.copyFile(asset.path, path.basename(asset.path));
         result.files.push({ original: asset.path, copied, source: asset.source });
         result.assetsCopied++;
         replacements[asset.path] = path.relative(outputRoot, copied).split(path.sep).map(encodeURIComponent).join('/');
       }
       const rewritten = rewriteLinks(source, filePath, replacements);
-      const master = writeFileIntoPackage(outputRoot, path.basename(filePath), rewritten);
+      const master = packageWriter.writeFile(path.basename(filePath), rewritten);
       result.files.unshift({ original: filePath, copied: master, source: 'master' });
       if (includeEmbedded && parser.extractToDirectory) {
         const failures = [];
@@ -273,7 +276,11 @@ async function packageMasterFile(filePath, outputDir, options = {}) {
   try {
   // Copy master file to output directory
   const masterFileName = path.basename(filePath);
-  const masterDestPath = copyFileIntoPackage(filePath, outputRoot, masterFileName, {
+  // One writer for the master and every linked asset: each destination folder
+  // is listed once instead of once per file. Embedded media below is written by
+  // the parser afterwards, with its own fresh listing.
+  const packageWriter = createPackageDirectoryWriter(outputRoot);
+  const masterDestPath = packageWriter.copyFile(filePath, masterFileName, {
     fallbackName: masterFileName || 'master-file'
   });
   result.files.push({
@@ -342,7 +349,7 @@ async function packageMasterFile(filePath, outputDir, options = {}) {
 
     // Copy the file
     try {
-      const destPath = copyFileIntoPackage(asset.path, outputRoot, destName, {
+      const destPath = packageWriter.copyFile(asset.path, destName, {
         preserveRelativePath,
         fallbackName: path.basename(asset.path) || 'asset'
       });
