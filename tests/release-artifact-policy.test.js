@@ -180,6 +180,7 @@ const REVIEWED_SOURCE_BOUND_ENTRIES = Object.freeze([
   'parsers/indesign.js',
   'parsers/index.js',
   'parsers/ipc-delta-bridge.js',
+  'parsers/keynote-iwa.js',
   'parsers/linked-asset-matcher.js',
   'parsers/native-helper.js',
   'parsers/native-watcher-bridge.js',
