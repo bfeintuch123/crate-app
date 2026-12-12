@@ -88,6 +88,8 @@ const { runBoundedAddFilesScan } = require('./parsers/add-files-operation');
 const { REGEX_SOURCE_EXTENSIONS } = require('./parsers/add-files-regex-worker');
 const { extractLinkedAssetPaths } = require('./parsers/linked-asset-matcher');
 const { decodeXMLPath, fileUriToPath, normalizePsdExternalPath } = require('./parsers/xml-path');
+const { ADMISSION_LIMITS, admissionError, isChildProcessAdmissionError } = require('./parsers/admission-budgets');
+const { openZipArchiveAsync, isUnsupportedZipEntryError, computeCrc32 } = require('./parsers/zip-reader');
 let CrateSqliteStore = null;
 let crateSqliteStoreLoadError = null;
 try {
@@ -28108,6 +28110,146 @@ function runAddFilesRegexWorker(filePath, scanLease) {
   });
 }
 
+const ZIP_INSPECTION_MESSAGE = 'This archive is too large or complex for Crate to inspect safely.';
+const ZIP_BASELINE_TIMEOUT_MS = 10000;
+const ZIP_BUFFERED_CHECK_BYTES = 1024 * 1024;
+const ZIP_BASELINE_CONCURRENCY = 8;
+
+// Opens a ZIP-based source with the in-process reader. Returns null when
+// child_process is not the real builtin (test doubles match the exact unzip
+// commands) or when the reader does not recognize the container; callers then
+// use /usr/bin/unzip, which decides as before.
+async function openInProcessZipArchive(filePath, options = {}) {
+  if (!canUseHardenedProcessFallback()) return null;
+  const { allowEmpty = false, ...openOptions } = options;
+  const archive = await openZipArchiveAsync(filePath, { message: ZIP_INSPECTION_MESSAGE, ...openOptions });
+  if (archive && archive.entries.length === 0 && !allowEmpty) {
+    // unzip reports an empty archive as an error too.
+    await archive.close();
+    throw new Error('zip_archive_empty');
+  }
+  return archive;
+}
+
+function isUnsupportedZipMethodError(error, entry) {
+  return isUnsupportedZipEntryError(error) && (entry.flags & 1) === 0;
+}
+
+// The text entries one extractor reads, within the aggregate parser limits.
+function selectInProcessZipTextEntries(archive, accepts) {
+  const entries = archive.entries.filter(entry => !entry.path.endsWith('/') && accepts(entry.path));
+  const totalBytes = entries.reduce((total, entry) => total + entry.size, 0);
+  if (entries.length > ADMISSION_LIMITS.idmlXmlEntries || totalBytes > ADMISSION_LIMITS.idmlXmlBytes) {
+    throw admissionError(ZIP_INSPECTION_MESSAGE);
+  }
+  return entries;
+}
+
+// Only unzip can read a compression method Node does not have. Its name
+// argument is a pattern, so accept just this member's exact size and CRC-32.
+// When unzip cannot find the name itself, getRetryPattern may name one other
+// pattern to try. Output that is not this member is refused without a retry.
+async function readUnsupportedZipEntryWithUnzip(filePath, entry, maxBytes, getRetryPattern = null) {
+  const readMember = async pattern => {
+    const { stdout: data } = await execFileAsync('/usr/bin/unzip', ['-p', filePath, pattern], {
+      timeout: 10000, maxBuffer: maxBytes, encoding: 'buffer'
+    });
+    if (data.length !== entry.size || computeCrc32(data) !== entry.crc32) throw new Error('zip_ambiguous_entry_name');
+    return data;
+  };
+  try {
+    return await readMember(entry.path);
+  } catch (error) {
+    if (!getRetryPattern || error?.message === 'zip_ambiguous_entry_name' || isChildProcessAdmissionError(error)) throw error;
+    const retryPattern = getRetryPattern();
+    if (!retryPattern) throw error;
+    return readMember(retryPattern);
+  }
+}
+
+async function readInProcessZipTextEntry(archive, filePath, entry) {
+  const maxOutputBytes = ADMISSION_LIMITS.idmlXmlEntryBytes;
+  try {
+    return await archive.readEntryAsync(entry, { maxOutputBytes });
+  } catch (error) {
+    if (!isUnsupportedZipMethodError(error, entry)) throw error;
+    return readUnsupportedZipEntryWithUnzip(filePath, entry, maxOutputBytes);
+  }
+}
+
+// Reads one embedded media entry, with its content fingerprint computed in the
+// same pass. Two entries with one name are refused, as Quick Package does.
+async function readInProcessZipMediaEntry(archive, filePath, entry, getRetryPattern = null) {
+  if (archive.hasAmbiguousPath(entry.path)) throw new Error('zip_ambiguous_entry_name');
+  const maxOutputBytes = ADMISSION_LIMITS.presentationMediaEntryBytes;
+  if (entry.size > maxOutputBytes) throw admissionError(ZIP_INSPECTION_MESSAGE);
+  const data = Buffer.allocUnsafe(entry.size);
+  let offset = 0;
+  try {
+    const { contentFingerprint } = await archive.streamEntryToHashAndWriter(entry, {
+      maxOutputBytes,
+      writer: chunk => { offset += chunk.copy(data, offset); },
+    });
+    return { data, contentFingerprint };
+  } catch (error) {
+    if (!isUnsupportedZipMethodError(error, entry)) throw error;
+    const unzipped = await readUnsupportedZipEntryWithUnzip(filePath, entry, maxOutputBytes, getRetryPattern);
+    return { data: unzipped, contentFingerprint: getPackageContentFingerprint(unzipped) };
+  }
+}
+
+// Returns a check that throws once the baseline time limit has passed.
+function createZipBaselineDeadline() {
+  const deadline = Date.now() + ZIP_BASELINE_TIMEOUT_MS;
+  return () => {
+    if (Date.now() > deadline) throw new Error('asset_baseline_zip_check_timeout');
+  };
+}
+
+// In-process `unzip -tqq`: every entry must inflate to its declared size and
+// CRC-32, and every local header must match the directory. Returns false when
+// unzip has to decide.
+async function verifyZipBaselineSourceInProcess(filePath, stat) {
+  // Older Keynote files hold entry names that are not valid OPC names.
+  const layout = path.extname(filePath).toLowerCase() === '.key' ? { strictLayout: true } : { strictOpc: true };
+  const assertInTime = createZipBaselineDeadline();
+  const archive = await openInProcessZipArchive(filePath, { ...layout, assertActive: assertInTime });
+  if (!archive) return false;
+  try {
+    if (!isAddFilesSourceIdentityCurrent(stat, archive.sourceIdentity)) {
+      throw new Error('asset_baseline_source_changed');
+    }
+    let next = 0;
+    let stopped = false;
+    let needsUnzip = false;
+    const checkEntries = async () => {
+      while (!stopped && next < archive.entries.length) {
+        const entry = archive.entries[next++];
+        try {
+          assertInTime();
+          if (entry.size <= ZIP_BUFFERED_CHECK_BYTES) {
+            await archive.readEntryAsync(entry, { maxOutputBytes: ZIP_BUFFERED_CHECK_BYTES });
+          } else {
+            await archive.streamEntryToHashAndWriter(entry, { writer: assertInTime });
+          }
+        } catch (error) {
+          stopped = true;
+          if (!isUnsupportedZipMethodError(error, entry)) throw error;
+          needsUnzip = true;
+        }
+      }
+    };
+    // Wait for every reader before the archive closes.
+    const outcomes = await Promise.allSettled(Array.from({ length: ZIP_BASELINE_CONCURRENCY }, checkEntries));
+    const failed = outcomes.find(outcome => outcome.status === 'rejected');
+    if (failed) throw failed.reason;
+    assertInTime();
+    return !needsUnzip;
+  } finally {
+    await archive.close();
+  }
+}
+
 async function assertDependableAssetBaselineSource(filePath, options = {}) {
   const stat = await fs.promises.stat(filePath);
   if (!stat.isFile()) throw new Error('asset_baseline_source_not_file');
@@ -28175,7 +28317,7 @@ async function assertDependableAssetBaselineSource(filePath, options = {}) {
     }
     return { kind: 'psd-buffer-result', buffer, sourceIdentity: getAddFilesSourceIdentity(stat),
       sourceDigest: crypto.createHash('sha256').update(buffer).digest('hex') };
-  } else if (STRICT_ZIP_ASSET_BASELINE_EXTENSIONS.has(ext)) {
+  } else if (STRICT_ZIP_ASSET_BASELINE_EXTENSIONS.has(ext) && !await verifyZipBaselineSourceInProcess(filePath, stat)) {
     await execFileAsync('/usr/bin/unzip', ['-tqq', filePath], {
       timeout: 10000,
       encoding: 'utf8',
@@ -28280,7 +28422,7 @@ async function extractLinkedAssets(filePath, options = {}) {
       case '.ai':
       case '.pdf':
       case '.xd':
-        return await extractLinkedAssetsRegex(filePath, {
+        return await (ext === '.xd' ? extractLinkedAssetsXd : extractLinkedAssetsRegex)(filePath, {
           strict,
           onOrdinaryScanFailure: options.onOrdinaryScanFailure,
           onOrdinaryScanLimit: options.onOrdinaryScanLimit,
@@ -28382,6 +28524,45 @@ async function extractLinkedAssetsRegex(filePath, options = {}) {
     options.onOrdinaryScanFailure?.();
   }
   return results;
+}
+
+/**
+ * Adobe XD extractor: .xd is a zip. The raw byte scan sees only stored text, so
+ * also read the manifest, *.agc and *.json entries, which XD deflates. Other
+ * entries (resources/ bitmaps) are not opened.
+ */
+async function extractLinkedAssetsXd(filePath, options = {}) {
+  const rawResults = await extractLinkedAssetsRegex(filePath, options);
+  const results = new Set(rawResults);
+  let archive = null;
+  try {
+    // Add Files checks .xd in the regex worker only, so the strict archive
+    // checks of the other ZIP formats happen here.
+    archive = await openInProcessZipArchive(filePath, {
+      sourceBuffer: options.sourceBuffer,
+      allowEmpty: true,
+      ...(options.strict === true ? { strictOpc: true, assertActive: createZipBaselineDeadline() } : {}),
+    });
+    if (!archive) return rawResults;
+    const entries = selectInProcessZipTextEntries(archive, name => name === 'manifest' || /\.(?:agc|json)$/i.test(name));
+    for (const entry of entries) {
+      try {
+        const data = await readInProcessZipTextEntry(archive, filePath, entry);
+        for (const linkedPath of extractLinkedAssetPaths(extractLinkedAssetPaths.searchText(data), filePath)) {
+          results.add(linkedPath);
+        }
+      } catch (e) {
+        if (options.strict === true) throw e;
+        options.onOrdinaryScanFailure?.();
+      }
+    }
+  } catch (e) {
+    if (options.strict === true) throw e;
+    options.onOrdinaryScanFailure?.();
+  } finally {
+    if (archive) await archive.close();
+  }
+  return [...results];
 }
 
 /**
@@ -29124,12 +29305,15 @@ async function extractLinkedAssetsInDesign(filePath, options = {}) {
  */
 async function extractLinkedAssetsIdml(filePath, options = {}) {
   const results = [];
+  let archive = null;
   try {
     // List zip contents and find Spreads/*.xml or Resources/*.xml
-    const { stdout: listing } = await execFileAsync('/usr/bin/unzip', ['-l', filePath], {
+    // typeof: link-extraction tests evaluate this function on its own.
+    if (typeof openInProcessZipArchive === 'function') archive = await openInProcessZipArchive(filePath);
+    const { stdout: listing } = archive ? { stdout: '' } : await execFileAsync('/usr/bin/unzip', ['-l', filePath], {
       timeout: 10000, encoding: 'utf8'
     });
-    const xmlEntries = [];
+    const xmlEntries = archive ? selectInProcessZipTextEntries(archive, name => name.endsWith('.xml')) : [];
     for (const line of listing.split('\n')) {
       const m = line.match(/^\s+\d+\s+\d{2}-\d{2}-\d{4}\s+\d{2}:\d{2}\s+(.+)$/);
       if (!m) continue;
@@ -29140,9 +29324,11 @@ async function extractLinkedAssetsIdml(filePath, options = {}) {
 
     for (const entry of xmlEntries) {
       try {
-        const { stdout: data } = await execFileAsync('/usr/bin/unzip', ['-p', filePath, entry], {
-          timeout: 8000, encoding: 'utf8'
-        });
+        const data = archive
+          ? (await readInProcessZipTextEntry(archive, filePath, entry)).toString('utf8')
+          : (await execFileAsync('/usr/bin/unzip', ['-p', filePath, entry], {
+            timeout: 8000, encoding: 'utf8'
+          })).stdout;
         // Look for LinkResourceURI attributes
         const uriRegex = /LinkResourceURI="([^"]*)"/gi;
         // [start, end, admitted] for each attribute value, in text order.
@@ -29181,12 +29367,15 @@ async function extractLinkedAssetsIdml(filePath, options = {}) {
           }
         }
         // Also try the regex approach for any raw absolute paths
-        const LINKED_ASSET_REGEX = /(?:\/Users\/|\/Volumes\/)[^\x00-\x1f\x22\x27<>]+?\.(jpg|jpeg|png|gif|webp|svg|pdf|eps|ai|psd|tiff|tif|heic|ttf|otf|woff2|woff|mp4|mov|avi|webm)/gi;
+        // The last alternative consumes a run that holds no asset path, so a later
+        // prefix in it is not scanned again. Such a match has no extension group.
+        const LINKED_ASSET_REGEX = /(?:\/Users\/|\/Volumes\/)(?:[^\x00-\x1f\x22\x27<>]+?\.(jpg|jpeg|png|gif|webp|svg|pdf|eps|ai|psd|tiff|tif|heic|ttf|otf|woff2|woff|mp4|mov|avi|webm)|[^\x00-\x1f\x22\x27<>]*?(?![^\x00-\x1f\x22\x27<>]))/gi;
         let span = 0;
         // CDATA keeps & literal, so an entry with CDATA keeps raw text as before.
         // Checked once per entry, and only when a raw match contains &.
         let entryHasCdata = null;
         while ((match = LINKED_ASSET_REGEX.exec(data)) !== null) {
+          if (!match[1]) continue;
           while (span < declaredSpans.length && declaredSpans[span + 1] <= match.index) span += 3;
           if (span < declaredSpans.length && declaredSpans[span] <= match.index) {
             // Inside an admitted declared link: a partial or still-encoded copy.
@@ -29209,6 +29398,8 @@ async function extractLinkedAssetsIdml(filePath, options = {}) {
     options.onOrdinaryScanFailure?.();
     // fallback: try regex on the raw zip
     return await extractLinkedAssetsRegex(filePath, options);
+  } finally {
+    if (archive) await archive.close();
   }
   return [...new Set(results)];
 }
@@ -29218,12 +29409,14 @@ async function extractLinkedAssetsIdml(filePath, options = {}) {
  */
 async function extractLinkedAssetsSketch(filePath, options = {}) {
   const results = [];
+  let archive = null;
   try {
     // List zip contents
-    const { stdout: listing } = await execFileAsync('/usr/bin/unzip', ['-l', filePath], {
+    archive = await openInProcessZipArchive(filePath);
+    const { stdout: listing } = archive ? { stdout: '' } : await execFileAsync('/usr/bin/unzip', ['-l', filePath], {
       timeout: 10000, encoding: 'utf8'
     });
-    const jsonEntries = [];
+    const jsonEntries = archive ? selectInProcessZipTextEntries(archive, name => name.endsWith('.json')) : [];
     for (const line of listing.split('\n')) {
       const m = line.match(/^\s+\d+\s+\d{2}-\d{2}-\d{4}\s+\d{2}:\d{2}\s+(.+)$/);
       if (!m) continue;
@@ -29233,14 +29426,18 @@ async function extractLinkedAssetsSketch(filePath, options = {}) {
 
     for (const entry of jsonEntries) {
       try {
-        const { stdout: data } = await execFileAsync('/usr/bin/unzip', ['-p', filePath, entry], {
-          timeout: 8000, encoding: 'utf8'
-        });
+        const data = archive
+          ? (await readInProcessZipTextEntry(archive, filePath, entry)).toString('utf8')
+          : (await execFileAsync('/usr/bin/unzip', ['-p', filePath, entry], {
+            timeout: 8000, encoding: 'utf8'
+          })).stdout;
         // Scan for absolute file paths in JSON
-        const LINKED_ASSET_REGEX = /(?:\/Users\/|\/Volumes\/)[^\x00-\x1f\x22\x27]+?\.(jpg|jpeg|png|gif|webp|svg|pdf|eps|ai|psd|tiff|tif|heic|ttf|otf|woff2|woff|mp4|mov|avi|webm)/gi;
+        // The last alternative consumes a run that holds no asset path, so a later
+        // prefix in it is not scanned again. Such a match has no extension group.
+        const LINKED_ASSET_REGEX = /(?:\/Users\/|\/Volumes\/)(?:[^\x00-\x1f\x22\x27]+?\.(jpg|jpeg|png|gif|webp|svg|pdf|eps|ai|psd|tiff|tif|heic|ttf|otf|woff2|woff|mp4|mov|avi|webm)|[^\x00-\x1f\x22\x27]*?(?![^\x00-\x1f\x22\x27]))/gi;
         let match;
         while ((match = LINKED_ASSET_REGEX.exec(data)) !== null) {
-          results.push(match[0]);
+          if (match[1]) results.push(match[0]);
         }
       } catch (e) {
         if (options.strict === true) throw e;
@@ -29252,6 +29449,8 @@ async function extractLinkedAssetsSketch(filePath, options = {}) {
     options.onOrdinaryScanFailure?.();
     // fallback: try regex on the raw zip
     return await extractLinkedAssetsRegex(filePath, options);
+  } finally {
+    if (archive) await archive.close();
   }
   return [...new Set(results)];
 }
@@ -29262,33 +29461,37 @@ async function extractLinkedAssetsSketch(filePath, options = {}) {
  */
 async function extractLinkedAssetsAffinity(filePath, options = {}) {
   const results = [];
+  let archive = null;
   try {
     // List zip contents
-    const { stdout: listing } = await execFileAsync('/usr/bin/unzip', ['-l', filePath], {
+    archive = await openInProcessZipArchive(filePath);
+    const isTextEntry = entry => ['.xml', '.json', '.plist', '.dat'].includes(path.extname(entry).toLowerCase()) || entry === 'metadata';
+    const { stdout: listing } = archive ? { stdout: '' } : await execFileAsync('/usr/bin/unzip', ['-l', filePath], {
       timeout: 10000, encoding: 'utf8'
     });
-    const entries = [];
+    const entries = archive ? selectInProcessZipTextEntries(archive, isTextEntry) : [];
     for (const line of listing.split('\n')) {
       const m = line.match(/^\s+\d+\s+\d{2}-\d{2}-\d{4}\s+\d{2}:\d{2}\s+(.+)$/);
       if (!m) continue;
       const entry = m[1].trim();
       if (entry.endsWith('/')) continue;
       // Check text-parseable entries (XML, JSON, plist, or smaller binary files)
-      const entryExt = path.extname(entry).toLowerCase();
-      if (['.xml', '.json', '.plist', '.dat'].includes(entryExt) || entry === 'metadata') {
-        entries.push(entry);
-      }
+      if (isTextEntry(entry)) entries.push(entry);
     }
 
     for (const entry of entries) {
       try {
-        const { stdout: data } = await execFileAsync('/usr/bin/unzip', ['-p', filePath, entry], {
-          timeout: 8000, encoding: 'utf8'
-        });
-        const LINKED_ASSET_REGEX = /(?:\/Users\/|\/Volumes\/)[^\x00-\x1f\x22\x27]+?\.(jpg|jpeg|png|gif|webp|svg|pdf|eps|ai|psd|tiff|tif|heic|ttf|otf|woff2|woff|mp4|mov|avi|webm)/gi;
+        const data = archive
+          ? (await readInProcessZipTextEntry(archive, filePath, entry)).toString('utf8')
+          : (await execFileAsync('/usr/bin/unzip', ['-p', filePath, entry], {
+            timeout: 8000, encoding: 'utf8'
+          })).stdout;
+        // The last alternative consumes a run that holds no asset path, so a later
+        // prefix in it is not scanned again. Such a match has no extension group.
+        const LINKED_ASSET_REGEX = /(?:\/Users\/|\/Volumes\/)(?:[^\x00-\x1f\x22\x27]+?\.(jpg|jpeg|png|gif|webp|svg|pdf|eps|ai|psd|tiff|tif|heic|ttf|otf|woff2|woff|mp4|mov|avi|webm)|[^\x00-\x1f\x22\x27]*?(?![^\x00-\x1f\x22\x27]))/gi;
         let match;
         while ((match = LINKED_ASSET_REGEX.exec(data)) !== null) {
-          results.push(match[0]);
+          if (match[1]) results.push(match[0]);
         }
       } catch (e) {
         if (options.strict === true) throw e;
@@ -29303,6 +29506,8 @@ async function extractLinkedAssetsAffinity(filePath, options = {}) {
     if (options.strict === true) throw e;
     options.onOrdinaryScanFailure?.();
     return await extractLinkedAssetsRegex(filePath, options);
+  } finally {
+    if (archive) await archive.close();
   }
   return [...new Set(results)];
 }
@@ -29354,31 +29559,35 @@ async function extractLinkedAssetsZipMedia(filePath, options = {}) {
 async function extractLinkedAssetsPxd(filePath, options = {}) {
   // .pxd is zip-based — try both structured and regex approaches
   const results = [];
+  let archive = null;
   try {
-    const { stdout: listing } = await execFileAsync('/usr/bin/unzip', ['-l', filePath], {
+    archive = await openInProcessZipArchive(filePath);
+    const isTextEntry = entry => ['.xml', '.json', '.plist'].includes(path.extname(entry).toLowerCase()) || entry === 'metadata.info';
+    const { stdout: listing } = archive ? { stdout: '' } : await execFileAsync('/usr/bin/unzip', ['-l', filePath], {
       timeout: 10000, encoding: 'utf8'
     });
-    const entries = [];
+    const entries = archive ? selectInProcessZipTextEntries(archive, isTextEntry) : [];
     for (const line of listing.split('\n')) {
       const m = line.match(/^\s+\d+\s+\d{2}-\d{2}-\d{4}\s+\d{2}:\d{2}\s+(.+)$/);
       if (!m) continue;
       const entry = m[1].trim();
       if (entry.endsWith('/')) continue;
-      const entryExt = path.extname(entry).toLowerCase();
-      if (['.xml', '.json', '.plist'].includes(entryExt) || entry === 'metadata.info') {
-        entries.push(entry);
-      }
+      if (isTextEntry(entry)) entries.push(entry);
     }
 
     for (const entry of entries) {
       try {
-        const { stdout: data } = await execFileAsync('/usr/bin/unzip', ['-p', filePath, entry], {
-          timeout: 8000, encoding: 'utf8'
-        });
-        const LINKED_ASSET_REGEX = /(?:\/Users\/|\/Volumes\/)[^\x00-\x1f\x22\x27]+?\.(jpg|jpeg|png|gif|webp|svg|pdf|eps|ai|psd|tiff|tif|heic|ttf|otf|woff2|woff|mp4|mov|avi|webm)/gi;
+        const data = archive
+          ? (await readInProcessZipTextEntry(archive, filePath, entry)).toString('utf8')
+          : (await execFileAsync('/usr/bin/unzip', ['-p', filePath, entry], {
+            timeout: 8000, encoding: 'utf8'
+          })).stdout;
+        // The last alternative consumes a run that holds no asset path, so a later
+        // prefix in it is not scanned again. Such a match has no extension group.
+        const LINKED_ASSET_REGEX = /(?:\/Users\/|\/Volumes\/)(?:[^\x00-\x1f\x22\x27]+?\.(jpg|jpeg|png|gif|webp|svg|pdf|eps|ai|psd|tiff|tif|heic|ttf|otf|woff2|woff|mp4|mov|avi|webm)|[^\x00-\x1f\x22\x27]*?(?![^\x00-\x1f\x22\x27]))/gi;
         let match;
         while ((match = LINKED_ASSET_REGEX.exec(data)) !== null) {
-          results.push(match[0]);
+          if (match[1]) results.push(match[0]);
         }
       } catch (e) {
         if (options.strict === true) throw e;
@@ -29388,6 +29597,8 @@ async function extractLinkedAssetsPxd(filePath, options = {}) {
   } catch (e) {
     if (options.strict === true) throw e;
     options.onOrdinaryScanFailure?.();
+  } finally {
+    if (archive) await archive.close();
   }
   // Also try raw binary regex
   const rawResults = await extractLinkedAssetsRegex(filePath, options);
@@ -31068,6 +31279,7 @@ async function runScanOnSavePresentation(projectId, presentationPath, activation
   const isCurrent = () => (choiceCapture || isBoundWatchingActivationCurrent(projectId, activationToken)) && !!ownedOperation?.current();
   const invocationFiles = [];
   let keepInvocationFiles = false;
+  let zipArchive = null;
   try {
     if (!isCurrent()) return;
     const ext = path.extname(presentationPath).toLowerCase();
@@ -31195,20 +31407,17 @@ async function runScanOnSavePresentation(projectId, presentationPath, activation
     };
 
     // List zip contents
-    const { stdout: listing } = await execFileAsync('/usr/bin/unzip', ['-l', presentationPath], {
-      timeout: 10000, encoding: 'utf8'
-    });
+    zipArchive = await openInProcessZipArchive(presentationPath, PRESENTATION_ZIP_OPTIONS);
+    const listedEntries = zipArchive ? getInProcessZipListing(zipArchive) : parseUnzipListing(
+      (await execFileAsync('/usr/bin/unzip', ['-l', presentationPath], {
+        timeout: 10000, encoding: 'utf8'
+      })).stdout
+    );
     if (!isCurrent()) return;
 
     const newEntries = [];
 
-    for (const line of listing.split('\n')) {
-      const m = line.match(/^\s+(\d+)\s+(\d{2}-\d{2}-\d{4})\s+(\d{2}:\d{2})\s+(.+)$/);
-      if (!m) continue;
-
-      const fileSize = parseInt(m[1], 10);
-      const zipPath = m[4].trim();
-
+    for (const { fileSize, zipPath, zipEntry } of listedEntries) {
       if (zipPath.endsWith('/')) continue;
       if (zipPath.includes('__MACOSX')) continue;
       if (path.basename(zipPath).startsWith('.')) continue;
@@ -31244,10 +31453,12 @@ async function runScanOnSavePresentation(projectId, presentationPath, activation
 
       try {
         if (!isCurrent()) return;
-        const { stdout: data } = await execFileAsync('/usr/bin/unzip', ['-p', presentationPath, zipPath], {
-          timeout: 10000, maxBuffer: 50 * 1024 * 1024,
-          encoding: 'buffer'
-        });
+        const { data, contentFingerprint } = zipEntry
+          ? await readInProcessZipMediaEntry(zipArchive, presentationPath, zipEntry)
+          : { data: (await execFileAsync('/usr/bin/unzip', ['-p', presentationPath, zipPath], {
+            timeout: 10000, maxBuffer: 50 * 1024 * 1024,
+            encoding: 'buffer'
+          })).stdout };
         if (!isCurrent()) return;
         displayAttribution.used(data);
         let extractedFingerprint = null;
@@ -31258,7 +31469,7 @@ async function runScanOnSavePresentation(projectId, presentationPath, activation
           const extractedHash = crypto.createHash('md5').update(data).digest('hex');
           extractedFingerprint = `${extractedSize}:${extractedHash}`;
           deckFingerprints.add(extractedFingerprint);
-          deckContentFingerprints.add(getPackageContentFingerprint(data));
+          deckContentFingerprints.add(contentFingerprint || getPackageContentFingerprint(data));
           if (extractedPresentationFingerprints.has(extractedFingerprint)) continue;
           if (cacheHasMatchingPresentationMedia(extractedFingerprint)) continue;
           extractedPresentationFingerprints.add(extractedFingerprint);
@@ -31381,6 +31592,7 @@ async function runScanOnSavePresentation(projectId, presentationPath, activation
   } catch (e) {
     console.log('[scan-on-save-presentation] extraction failed:', redactFigmaLogText(e.message));
   } finally {
+    if (zipArchive) await zipArchive.close();
     if (!keepInvocationFiles) removeOwnedDirectCacheFiles(invocationFiles);
     if (!operation) ownedOperation?.close();
     scheduleDeletedProjectCacheCleanup(projectId);
@@ -35367,7 +35579,39 @@ function getUniqueKeynoteWildcardFallback(zipPath, listedZipPaths) {
   };
 }
 
-async function extractEmbeddedArchiveEntryData(presentationPath, zipPath, ext, listedZipPaths) {
+// Presentations are read by seeking, so a large file costs no extra memory.
+const PRESENTATION_ZIP_OPTIONS = { maxFileBytes: ADMISSION_LIMITS.archiveUncompressedBytes };
+
+function getInProcessZipListing(archive) {
+  return archive.entries.map(zipEntry => ({ fileSize: zipEntry.size, zipPath: zipEntry.path, zipEntry }));
+}
+
+// Lists the rows of `unzip -l`: "  length  MM-DD-YYYY HH:MM  filename"
+function parseUnzipListing(listing) {
+  const entries = [];
+  for (const line of listing.split('\n')) {
+    const m = line.match(/^\s+(\d+)\s+(\d{2}-\d{2}-\d{4})\s+(\d{2}:\d{2})\s+(.+)$/);
+    if (m) entries.push({ fileSize: parseInt(m[1], 10), zipPath: m[4].trim(), date: m[2] });
+  }
+  return entries;
+}
+
+async function extractEmbeddedArchiveEntryData(presentationPath, zipPath, ext, listedZipPaths, zipArchive = null, zipEntry = null) {
+  if (zipEntry) {
+    // Keynote names that unzip cannot match directly keep their unique-tail
+    // retry, but only while the pattern selects exactly one archive member.
+    const getUniqueTailPattern = () => {
+      const fallback = getUniqueKeynoteWildcardFallback(zipPath, listedZipPaths);
+      if (!fallback) return null;
+      const matches = zipArchive.entries.filter(entry => entry.path.startsWith('Data/') && entry.path.endsWith(fallback.tail));
+      if (matches.length !== 1 || matches[0] !== zipEntry) throw new Error('zip_ambiguous_entry_name');
+      return fallback.wildcardPath;
+    };
+    const { data, contentFingerprint } = await readInProcessZipMediaEntry(
+      zipArchive, presentationPath, zipEntry, ext === '.key' ? getUniqueTailPattern : null
+    );
+    return { data, contentFingerprint, outputTail: ext === '.key' ? getKeynoteArchiveEntryOutputTail(zipPath) : null };
+  }
   try {
     const { stdout: data } = await execFileAsync('/usr/bin/unzip', ['-p', presentationPath, zipPath], {
       timeout: 10000, maxBuffer: 50 * 1024 * 1024,
@@ -35428,6 +35672,7 @@ async function extractEmbeddedMedia(presentationPath, destFolder, projectFiles, 
   let expectedOutputIndex = 0;
   // Lists destFolder once per invocation instead of once per extracted file.
   let packageDirectoryWriter = null;
+  let zipArchive = null;
   if (ext !== '.pptx' && ext !== '.key') return extracted;
 
   // v1.3.10: Build a set of base names already captured by chokidar/lsof.
@@ -35482,27 +35727,15 @@ async function extractEmbeddedMedia(presentationPath, destFolder, projectFiles, 
   const extractedPresentationFingerprints = new Set(contentFingerprints);
 
   try {
-    // List the zip contents — format: "  length  MM-DD-YYYY HH:MM  filename"
-    const { stdout: listing } = await execFileAsync("/usr/bin/unzip", ["-l", presentationPath], {
-      timeout: 10000, encoding: 'utf8'
-    });
+    zipArchive = await openInProcessZipArchive(presentationPath, PRESENTATION_ZIP_OPTIONS);
+    const listedEntries = zipArchive ? getInProcessZipListing(zipArchive) : parseUnzipListing(
+      (await execFileAsync('/usr/bin/unzip', ['-l', presentationPath], {
+        timeout: 10000, encoding: 'utf8'
+      })).stdout
+    );
+    const listedZipPaths = listedEntries.map(listed => listed.zipPath);
 
-    const listingLines = listing.split('\n');
-    const listedZipPaths = listingLines
-      .map(line => {
-        const m = line.match(/^\s+(\d+)\s+(\d{2}-\d{2}-\d{4})\s+(\d{2}:\d{2})\s+(.+)$/);
-        return m ? m[4].trim() : null;
-      })
-      .filter(Boolean);
-
-    for (const line of listingLines) {
-      // Match: length, date (MM-DD-YYYY), time (HH:MM), filename
-      const m = line.match(/^\s+(\d+)\s+(\d{2}-\d{2}-\d{4})\s+(\d{2}:\d{2})\s+(.+)$/);
-      if (!m) continue;
-
-      const fileSize = parseInt(m[1], 10);
-      const zipPath = m[4].trim();
-
+    for (const { fileSize, zipPath, date, zipEntry } of listedEntries) {
       if (zipPath.endsWith('/')) continue;              // directory entries
       if (zipPath.includes('__MACOSX')) continue;       // macOS metadata cruft
       if (path.basename(zipPath).startsWith('.')) continue;
@@ -35584,7 +35817,9 @@ async function extractEmbeddedMedia(presentationPath, destFolder, projectFiles, 
       }
 
       try {
-        const { data, outputTail } = await extractEmbeddedArchiveEntryData(presentationPath, zipPath, ext, listedZipPaths);
+        const { data, outputTail, contentFingerprint } = await extractEmbeddedArchiveEntryData(
+          presentationPath, zipPath, ext, listedZipPaths, zipArchive, zipEntry
+        );
         options.displayAttribution?.used(data);
         let extractedFingerprint = null;
 
@@ -35592,7 +35827,7 @@ async function extractEmbeddedMedia(presentationPath, destFolder, projectFiles, 
         // identical to a captured file.
         if (ext === '.pptx' || ext === '.key') {
           const extractedSize = data.length;
-          extractedFingerprint = getPackageContentFingerprint(data);
+          extractedFingerprint = contentFingerprint || getPackageContentFingerprint(data);
           if (typeof options.onCandidate === 'function') {
             options.onCandidate({
               presentationPath: logicalPresentationPath,
@@ -35693,7 +35928,7 @@ async function extractEmbeddedMedia(presentationPath, destFolder, projectFiles, 
             console.warn('[crate][provenance] presentation media extraction callback skipped:', provenanceErr.message);
           }
         }
-        console.log(`[crate] extracted embedded media: ${outputName} (date: ${m[2]})`);
+        console.log(`[crate] extracted embedded media: ${outputName}${date ? ` (date: ${date})` : ''}`);
       } catch (e) {
         if (e instanceof PackageTransactionInvariantError || e instanceof PackageReviewChangedError) throw e;
         if (options.failClosed) throw new PackageReviewChangedError();
@@ -35732,6 +35967,7 @@ async function extractEmbeddedMedia(presentationPath, destFolder, projectFiles, 
       }
     }
   } finally {
+    if (zipArchive) await zipArchive.close();
     if (options.rollbackOnFailure && !extractionCompleted) {
       removeOwnedDirectCacheFiles(invocationFiles);
     }
