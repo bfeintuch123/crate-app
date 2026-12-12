@@ -58,7 +58,7 @@ function rifx(paths) {
   const payload = Buffer.from(paths.join('\0')+'\0'), padded = Buffer.concat([payload, Buffer.alloc(payload.length % 2)]);
   const header = Buffer.alloc(20); header.write('RIFX'); header.writeUInt32BE(12+padded.length,4); header.write('FaFX',8); header.write('Utf8',12); header.writeUInt32BE(payload.length,16); return Buffer.concat([header,padded]);
 }
-test('Quick registry extension inventory is exhaustive', () => assert.deepEqual(registry.SUPPORTED_EXTENSIONS.sort(), ['.ai','.ait','.psd','.psb','.indd','.idml','.prproj','.aep','.aet','.pptx','.ppt','.key','.fig'].sort()));
+test('Quick registry extension inventory is exhaustive', () => assert.deepEqual(registry.SUPPORTED_EXTENSIONS.sort(), ['.ai','.ait','.psd','.psb','.indd','.idml','.prproj','.aep','.aet','.pptx','.pptm','.ppt','.key','.fig'].sort()));
 for (const ext of ['.ai','.ait']) test(ext+' PDF fallback captures duplicate/missing paths and copies byte-exact master/asset', async t => {
   const {root,asset,missing}=workspace(t); const master=path.join(root,'document'+ext); fs.writeFileSync(master,pdfWithMetadataPaths([asset,asset,missing]));
   const refs=await registry.getParser(master).extractAssets(master); assert.deepEqual(refs.map(r=>[r.path,r.exists]), [[asset,true],[missing,false]]);
