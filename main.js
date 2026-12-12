@@ -71,10 +71,10 @@ const {
   getPackageGroupedOutputRelativePath,
   normalizePackageOutputLayoutMode,
   ensureSafePackageDirectory,
-  resolveUniquePackagePath: resolveSafeUniquePackagePath,
   resolveExactPackagePath,
   assertSafeCopySource,
   writeFileIntoPackageExact,
+  createPackageDirectoryWriter,
 } = require('./parsers/package-safety');
 const { summarizeDiagnosticPackageErrors } = require('./diagnostic-summary');
 const fontHandoff = require('./parsers/font-handoff');
@@ -30977,20 +30977,43 @@ async function runScanOnSavePresentation(projectId, presentationPath, activation
     }
     const extractedPresentationFingerprints = new Set(contentFingerprints);
 
+    // size:md5 of each presentation cache file, remembered for this save only
+    // and keyed by the file's lstat identity taken before the verified read.
+    // Any change to the file (replacement, rewrite, mode change) changes the
+    // identity, so the file is read and verified again; unsafe or unreadable
+    // files are never remembered. Answers match a fresh read of every file.
+    const cacheFingerprintMemo = new Map();
+    const getPresentationCacheFileFingerprint = (candidatePath) => {
+      let identity = null;
+      try {
+        const stat = fs.lstatSync(candidatePath);
+        if (stat.isFile()) {
+          identity = [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs, stat.mode, stat.uid].join(':');
+        }
+      } catch (_) {
+        identity = null;
+      }
+      const remembered = identity !== null ? cacheFingerprintMemo.get(candidatePath) : null;
+      if (remembered && remembered.identity === identity) return remembered.fingerprint;
+      const buf = readOwnerOnlyCacheFileSync(
+        candidatePath,
+        tempDir,
+        'presentation-cache-file',
+        PRESENTATION_ASSET_FILE_MODE
+      );
+      const fingerprint = `${buf.length}:${crypto.createHash('md5').update(buf).digest('hex')}`;
+      if (identity !== null) cacheFingerprintMemo.set(candidatePath, { identity, fingerprint });
+      else cacheFingerprintMemo.delete(candidatePath);
+      return fingerprint;
+    };
+
     const cacheHasMatchingPresentationMedia = (fingerprint) => {
       if (!fingerprint) return false;
       try {
         for (const entryName of fs.readdirSync(tempDir)) {
           const candidatePath = path.join(tempDir, entryName);
           try {
-            const buf = readOwnerOnlyCacheFileSync(
-              candidatePath,
-              tempDir,
-              'presentation-cache-file',
-              PRESENTATION_ASSET_FILE_MODE
-            );
-            const hash = crypto.createHash('md5').update(buf).digest('hex');
-            if (`${buf.length}:${hash}` === fingerprint) return true;
+            if (getPresentationCacheFileFingerprint(candidatePath) === fingerprint) return true;
           } catch (_) {
             // Unsafe or unavailable cache entries are never followed.
           }
@@ -31085,14 +31108,7 @@ async function runScanOnSavePresentation(projectId, presentationPath, activation
           hardenPresentationCacheFileIfPresent(destPath, tempDir);
           if (ext === '.pptx' || ext === '.key') {
             try {
-              const existingBuf = readOwnerOnlyCacheFileSync(
-                destPath,
-                tempDir,
-                'presentation-cache-file',
-                PRESENTATION_ASSET_FILE_MODE
-              );
-              const existingHash = crypto.createHash('md5').update(existingBuf).digest('hex');
-              if (`${existingBuf.length}:${existingHash}` === extractedFingerprint) {
+              if (getPresentationCacheFileFingerprint(destPath) === extractedFingerprint) {
                 destPath = null;
                 break;
               }
@@ -35240,6 +35256,8 @@ async function extractEmbeddedMedia(presentationPath, destFolder, projectFiles, 
   const invocationFiles = [];
   let extractionCompleted = false;
   let expectedOutputIndex = 0;
+  // Lists destFolder once per invocation instead of once per extracted file.
+  let packageDirectoryWriter = null;
   if (ext !== '.pptx' && ext !== '.key') return extracted;
 
   // v1.3.10: Build a set of base names already captured by chokidar/lsof.
@@ -35447,7 +35465,10 @@ async function extractEmbeddedMedia(presentationPath, destFolder, projectFiles, 
             ? options.getOutputRelativePath(reservedOutputName)
             : reservedOutputName,
           size: data.length,
-          sha256: crypto.createHash('sha256').update(data).digest('hex'),
+          // extractedFingerprint is `${data.length}:${sha256(data)}`; reuse its digest.
+          sha256: isPackageContentFingerprint(extractedFingerprint)
+            ? extractedFingerprint.slice(extractedFingerprint.indexOf(':') + 1)
+            : crypto.createHash('sha256').update(data).digest('hex'),
           contentFingerprint: extractedFingerprint,
         } : null;
         if (descriptor && Array.isArray(options.expectedOutputs)) {
@@ -35467,7 +35488,8 @@ async function extractEmbeddedMedia(presentationPath, destFolder, projectFiles, 
                   fallbackName: 'file',
                   preserveRelativePath: true,
                 }))
-          : resolveUniquePackagePath(destFolder, outputName);
+          : (packageDirectoryWriter ||= createPackageDirectoryWriter(destFolder))
+            .resolveUniquePath(outputName, { fallbackName: 'file' });
         if (
           descriptor &&
           typeof options.resolveOutputPath !== 'function' &&
@@ -35546,12 +35568,6 @@ async function extractEmbeddedMedia(presentationPath, destFolder, projectFiles, 
   }
 
   return extracted;
-}
-
-function resolveUniquePackagePath(destFolder, fileName) {
-  return resolveSafeUniquePackagePath(destFolder, fileName, {
-    fallbackName: 'file'
-  });
 }
 
 function getPackageFileDisplayName(file) {

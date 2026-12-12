@@ -44,10 +44,10 @@ const {
   readFileWithinBudget,
 } = require('./admission-budgets');
 const {
+  createPackageDirectoryWriter,
   ensureSafePackageDirectory,
   removeCreatedPackageFiles,
   sanitizePackageFileName,
-  writeFileIntoPackage,
 } = require('./package-safety');
 const {
   computeCrc32,
@@ -574,6 +574,8 @@ class PowerPointParser extends BaseParser {
     });
 
     const outputRoot = ensureSafePackageDirectory(destDir);
+    // Lists the output folder once for all extracted media instead of once per file.
+    const packageWriter = createPackageDirectoryWriter(outputRoot);
     let archive = null;
 
     try {
@@ -632,7 +634,7 @@ class PowerPointParser extends BaseParser {
           // Prefix with presentation name to avoid collisions
           outputName = `${baseName} — ${outputName}`;
 
-          const destPath = writeFileIntoPackage(outputRoot, outputName, data, {
+          const destPath = packageWriter.writeFile(outputName, data, {
             fallbackName: 'embedded-media'
           });
           extracted.push({
