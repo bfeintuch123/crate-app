@@ -57,11 +57,47 @@ function statCacheRowCount(store, namespace) {
 // Step 2: strict, live-verified scan-parse and content-fingerprint caches
 // ---------------------------------------------------------------------------
 
+function advanceCacheClock(t) {
+  const now = Date.now;
+  Date.now = () => now() + 10_000;
+  t.after(() => { Date.now = now; });
+}
+
 for (const kind of ['scan-parse', 'content-fingerprint']) {
   const get = (store, options) => (kind === 'scan-parse' ? store.getScanParseCache(options) : store.getContentFingerprintCache(options));
   const set = (store, options) => (kind === 'scan-parse' ? store.setScanParseCache(options) : store.setContentFingerprintCache(options));
 
+  test(`${kind}: requires an explicit path or descriptor and refuses recent timestamps and symlinks`, t => {
+    const root = makeDir(t, 'crate-strict-cache-');
+    const filePath = path.join(root, 'MixedCase.ai');
+    const store = openStore(t);
+    fs.writeFileSync(filePath, 'fresh');
+    const stat = bigStat(filePath);
+    const options = { cacheKey: filePath, schemaVersion: 1, stat, payload: 'result' };
+    const now = Date.now;
+    let clock = Number(stat.ctimeNs / 1_000_000n);
+    Date.now = () => clock;
+    t.after(() => { Date.now = now; });
+    assert.equal(set(store, { ...options, filePath }), false, 'recent bytes cannot be persisted');
+    clock += 10000;
+    assert.equal(get(store, { ...options, filePath }), null, 'aging alone cannot create a hit');
+    assert.equal(set(store, options), false);
+    assert.equal(set(store, { ...options, filePath }), true);
+    assert.equal(get(store, options), null);
+    const alias = path.join(root, 'alias.ai');
+    fs.symlinkSync(filePath, alias);
+    assert.equal(get(store, { ...options, filePath: alias }), null);
+    assert.equal(set(store, { ...options, filePath: alias }), false);
+    assert.equal(get(store, { ...options, filePath }).payload, 'result');
+    for (const field of ['mtimeNs', 'ctimeNs']) {
+      const recent = { ...stat, [field]: BigInt(clock - 1000) * 1_000_000n };
+      store._liveFileStat = () => recent;
+      assert.equal(set(store, { ...options, filePath, stat: recent }), false, field);
+    }
+  });
+
   test(`${kind}: hit on an identical live identity; miss on any edit, save, replacement or schema bump`, t => {
+    advanceCacheClock(t);
     const store = openStore(t);
     const dir = makeDir(t, `crate-pr1a-${kind}-`);
     const filePath = path.join(dir, 'Synthetic.ai');
@@ -69,67 +105,68 @@ for (const kind of ['scan-parse', 'content-fingerprint']) {
     const stat = bigStat(filePath);
     const payload = { links: ['/Users/synthetic/Links/a.png'], count: 1 };
 
-    assert.equal(get(store, { cacheKey: filePath, schemaVersion: 1 }), null, 'cold miss');
-    assert.equal(set(store, { cacheKey: filePath, schemaVersion: 1, stat, payload }), true);
-    const hit = get(store, { cacheKey: filePath, schemaVersion: 1 });
+    assert.equal(get(store, { cacheKey: filePath, filePath, schemaVersion: 1 }), null, 'cold miss');
+    assert.equal(set(store, { cacheKey: filePath, filePath, schemaVersion: 1, stat, payload }), true);
+    const hit = get(store, { cacheKey: filePath, filePath, schemaVersion: 1 });
     assert.deepEqual(hit.payload, payload, 'identical (dev, ino, size, mtimeNs, ctimeNs, schemaVersion) hits');
     assert.equal(typeof hit.stat.mtimeNs, 'bigint', 'the lookup took its own nanosecond live stat');
 
     // An open descriptor is verified with fstat.
-    const fd = fs.openSync(filePath, 'r');
+    const fd = fs.openSync(filePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
     try {
       assert.deepEqual(get(store, { cacheKey: filePath, schemaVersion: 1, fd }).payload, payload);
     } finally { fs.closeSync(fd); }
 
     // (d) schema bump
-    assert.equal(get(store, { cacheKey: filePath, schemaVersion: 2 }), null, 'schema bump misses');
+    assert.equal(get(store, { cacheKey: filePath, filePath, schemaVersion: 2 }), null, 'schema bump misses');
 
     // (a) byte edit changing size
     fs.writeFileSync(filePath, 'synthetic bytes v1 plus more');
-    assert.equal(get(store, { cacheKey: filePath, schemaVersion: 1 }), null, 'size change misses');
+    assert.equal(get(store, { cacheKey: filePath, filePath, schemaVersion: 1 }), null, 'size change misses');
 
     // (b) same-size edit advancing mtimeNs/ctimeNs
     fs.writeFileSync(filePath, 'synthetic bytes v1');
     const sameSize = bigStat(filePath);
-    assert.equal(set(store, { cacheKey: filePath, schemaVersion: 1, stat: sameSize, payload }), true);
-    assert.ok(get(store, { cacheKey: filePath, schemaVersion: 1 }), 're-cached');
+    assert.equal(set(store, { cacheKey: filePath, filePath, schemaVersion: 1, stat: sameSize, payload }), true);
+    assert.ok(get(store, { cacheKey: filePath, filePath, schemaVersion: 1 }), 're-cached');
     const rewritten = rewriteSameSize(filePath, 'synthetic bytes V1');
     assert.equal(rewritten.size, sameSize.size, 'same size');
-    assert.equal(get(store, { cacheKey: filePath, schemaVersion: 1 }), null, 'same-size save misses on mtimeNs/ctimeNs');
+    assert.equal(get(store, { cacheKey: filePath, filePath, schemaVersion: 1 }), null, 'same-size save misses on mtimeNs/ctimeNs');
 
     // (c) atomic rename replacing the inode, same bytes and size
-    assert.equal(set(store, { cacheKey: filePath, schemaVersion: 1, stat: rewritten, payload }), true);
-    assert.ok(get(store, { cacheKey: filePath, schemaVersion: 1 }));
+    assert.equal(set(store, { cacheKey: filePath, filePath, schemaVersion: 1, stat: rewritten, payload }), true);
+    assert.ok(get(store, { cacheKey: filePath, filePath, schemaVersion: 1 }));
     const temp = path.join(dir, 'Synthetic.ai.tmp');
     fs.writeFileSync(temp, 'synthetic bytes V1');
     fs.renameSync(temp, filePath);
     assert.notEqual(bigStat(filePath).ino, rewritten.ino, 'the rename replaced the inode');
-    assert.equal(get(store, { cacheKey: filePath, schemaVersion: 1 }), null, 'atomic replacement misses');
+    assert.equal(get(store, { cacheKey: filePath, filePath, schemaVersion: 1 }), null, 'atomic replacement misses');
 
     // A deleted file never hits.
-    assert.equal(set(store, { cacheKey: filePath, schemaVersion: 1, stat: bigStat(filePath), payload }), true);
+    assert.equal(set(store, { cacheKey: filePath, filePath, schemaVersion: 1, stat: bigStat(filePath), payload }), true);
     fs.rmSync(filePath);
-    assert.equal(get(store, { cacheKey: filePath, schemaVersion: 1 }), null, 'missing file misses');
+    assert.equal(get(store, { cacheKey: filePath, filePath, schemaVersion: 1 }), null, 'missing file misses');
   });
 
   test(`${kind}: a write is refused when the file changed after its pre-read stat, and loose stats are refused`, t => {
+    advanceCacheClock(t);
     const store = openStore(t);
     const dir = makeDir(t, `crate-pr1a-${kind}-write-`);
     const filePath = path.join(dir, 'Synthetic.png');
     fs.writeFileSync(filePath, 'before parse');
     const preRead = bigStat(filePath);
     fs.writeFileSync(filePath, 'changed while parsing');
-    assert.equal(set(store, { cacheKey: filePath, schemaVersion: 1, stat: preRead, payload: 'stale' }), false,
+    assert.equal(set(store, { cacheKey: filePath, filePath, schemaVersion: 1, stat: preRead, payload: 'stale' }), false,
       'a result computed from older bytes is never stored');
-    assert.equal(get(store, { cacheKey: filePath, schemaVersion: 1 }), null);
+    assert.equal(get(store, { cacheKey: filePath, filePath, schemaVersion: 1 }), null);
 
     const numberStat = fs.statSync(filePath); // millisecond times only
-    assert.equal(set(store, { cacheKey: filePath, schemaVersion: 1, stat: numberStat, payload: 'loose' }), false,
+    assert.equal(set(store, { cacheKey: filePath, filePath, schemaVersion: 1, stat: numberStat, payload: 'loose' }), false,
       'a stat without nanosecond times is refused');
-    assert.equal(set(store, { cacheKey: 'relative/path.png', schemaVersion: 1, stat: bigStat(filePath), payload: 'x' }), false);
+    assert.equal(set(store, { cacheKey: 'relative/path.png', filePath, schemaVersion: 1, stat: bigStat(filePath), payload: 'x' }), false);
     for (const schemaVersion of [0, -1, 1.5, '1', null]) {
-      assert.equal(set(store, { cacheKey: filePath, schemaVersion, stat: bigStat(filePath), payload: 'x' }), false);
-      assert.equal(get(store, { cacheKey: filePath, schemaVersion }), null);
+      assert.equal(set(store, { cacheKey: filePath, filePath, schemaVersion, stat: bigStat(filePath), payload: 'x' }), false);
+      assert.equal(get(store, { cacheKey: filePath, filePath, schemaVersion }), null);
     }
   });
 }
@@ -144,8 +181,8 @@ test('strict caches: each of dev, ino, size, mtimeNs and ctimeNs alone decides a
   let live = base;
   store._liveFileStat = () => ({ ...live, isFile: () => true });
   for (const kind of ['scan', 'content']) {
-    const get = () => (kind === 'scan' ? store.getScanParseCache({ cacheKey: filePath, schemaVersion: 1 }) : store.getContentFingerprintCache({ cacheKey: filePath, schemaVersion: 1 }));
-    const set = () => (kind === 'scan' ? store.setScanParseCache({ cacheKey: filePath, schemaVersion: 1, stat: base, payload: kind }) : store.setContentFingerprintCache({ cacheKey: filePath, schemaVersion: 1, stat: base, payload: kind }));
+    const get = () => (kind === 'scan' ? store.getScanParseCache({ cacheKey: filePath, filePath, schemaVersion: 1 }) : store.getContentFingerprintCache({ cacheKey: filePath, filePath, schemaVersion: 1 }));
+    const set = () => (kind === 'scan' ? store.setScanParseCache({ cacheKey: filePath, filePath, schemaVersion: 1, stat: base, payload: kind }) : store.setContentFingerprintCache({ cacheKey: filePath, filePath, schemaVersion: 1, stat: base, payload: kind }));
     live = base;
     assert.equal(set(), true);
     assert.equal(get().payload, kind);
@@ -168,19 +205,20 @@ test('strict caches: each of dev, ino, size, mtimeNs and ctimeNs alone decides a
 });
 
 test('scan-parse and content-fingerprint entries for the same path stay separate and survive a restart', t => {
+  advanceCacheClock(t);
   const userData = makeDir(t, 'crate-pr1a-restart-');
   const dir = makeDir(t, 'crate-pr1a-restart-asset-');
   const filePath = path.join(dir, 'Synthetic.pdf');
   fs.writeFileSync(filePath, '%PDF synthetic');
   const stat = bigStat(filePath);
   let store = new CrateSqliteStore({ userDataRealPath: userData });
-  assert.equal(store.setScanParseCache({ cacheKey: filePath, schemaVersion: 3, stat, payload: { parsed: true } }), true);
-  assert.equal(store.setContentFingerprintCache({ cacheKey: filePath, schemaVersion: 1, stat, payload: `14:${'a'.repeat(64)}` }), true);
+  assert.equal(store.setScanParseCache({ cacheKey: filePath, filePath, schemaVersion: 3, stat, payload: { parsed: true } }), true);
+  assert.equal(store.setContentFingerprintCache({ cacheKey: filePath, filePath, schemaVersion: 1, stat, payload: `14:${'a'.repeat(64)}` }), true);
   store.close();
   store = openStore(t, userData);
-  assert.deepEqual(store.getScanParseCache({ cacheKey: filePath, schemaVersion: 3 }).payload, { parsed: true });
-  assert.equal(store.getContentFingerprintCache({ cacheKey: filePath, schemaVersion: 1 }).payload, `14:${'a'.repeat(64)}`);
-  assert.equal(store.getScanParseCache({ cacheKey: filePath, schemaVersion: 1 }), null, 'another scan-parse version is another namespace');
+  assert.deepEqual(store.getScanParseCache({ cacheKey: filePath, filePath, schemaVersion: 3 }).payload, { parsed: true });
+  assert.equal(store.getContentFingerprintCache({ cacheKey: filePath, filePath, schemaVersion: 1 }).payload, `14:${'a'.repeat(64)}`);
+  assert.equal(store.getScanParseCache({ cacheKey: filePath, filePath, schemaVersion: 1 }), null, 'another scan-parse version is another namespace');
   // The legacy getter cannot read a strict entry with a loose stat.
   assert.equal(store.getStatCache('content-fingerprint', filePath, fs.statSync(filePath)), null);
 });
@@ -190,6 +228,7 @@ test('scan-parse and content-fingerprint entries for the same path stay separate
 // ---------------------------------------------------------------------------
 
 test('stat cache: filling raster-thumbnail past its cap never evicts scan-parse, font-inspect or content-fingerprint entries', t => {
+  advanceCacheClock(t);
   assert.deepEqual({ ...STAT_CACHE_NAMESPACE_LIMITS }, {
     'raster-thumbnail': 2000, 'font-inspect': 4000, 'scan-parse': 4000, 'content-fingerprint': 4000,
   });
@@ -198,8 +237,8 @@ test('stat cache: filling raster-thumbnail past its cap never evicts scan-parse,
   const strictFile = path.join(dir, 'Strict.ai');
   fs.writeFileSync(strictFile, 'strict');
   const strictStat = bigStat(strictFile);
-  assert.equal(store.setScanParseCache({ cacheKey: strictFile, schemaVersion: 1, stat: strictStat, payload: 'scan' }), true);
-  assert.equal(store.setContentFingerprintCache({ cacheKey: strictFile, schemaVersion: 1, stat: strictStat, payload: 'content' }), true);
+  assert.equal(store.setScanParseCache({ cacheKey: strictFile, filePath: strictFile, schemaVersion: 1, stat: strictStat, payload: 'scan' }), true);
+  assert.equal(store.setContentFingerprintCache({ cacheKey: strictFile, filePath: strictFile, schemaVersion: 1, stat: strictStat, payload: 'content' }), true);
   const fontStat = { dev: 1, ino: 2, size: 3, mtimeNs: 4n, ctimeNs: 5n };
   assert.equal(store.setStatCache('font-inspect', '/Users/synthetic/Font.otf', fontStat, { sha256: 'f' }), true);
 
@@ -218,8 +257,8 @@ test('stat cache: filling raster-thumbnail past its cap never evicts scan-parse,
   const thumbs = statCacheRowCount(store, 'raster-thumbnail');
   assert.ok(thumbs <= 2000 + 64, `raster-thumbnail stays near its own cap (${thumbs})`);
   assert.ok(thumbs >= 2000 - 64, `raster-thumbnail is trimmed, not cleared (${thumbs})`);
-  assert.equal(store.getScanParseCache({ cacheKey: strictFile, schemaVersion: 1 }).payload, 'scan');
-  assert.equal(store.getContentFingerprintCache({ cacheKey: strictFile, schemaVersion: 1 }).payload, 'content');
+  assert.equal(store.getScanParseCache({ cacheKey: strictFile, filePath: strictFile, schemaVersion: 1 }).payload, 'scan');
+  assert.equal(store.getContentFingerprintCache({ cacheKey: strictFile, filePath: strictFile, schemaVersion: 1 }).payload, 'content');
   assert.deepEqual(store.getStatCache('font-inspect', '/Users/synthetic/Font.otf', fontStat), { sha256: 'f' });
   // The newest thumbnails survive; the oldest were evicted.
   const newest = thumb(2299);
@@ -236,19 +275,18 @@ test('stat cache: scan-parse versions share one family cap and the oldest rows g
     files.push(filePath);
   }
   const now = Date.now;
-  let clock = 1_000_000;
+  let clock = now() + 10_000;
   Date.now = () => clock;
-  try {
-    for (let index = 0; index < files.length; index += 1) {
-      clock += 1;
-      const schemaVersion = index < 70 ? 1 : 2;
-      assert.equal(store.setScanParseCache({ cacheKey: files[index], schemaVersion, stat: bigStat(files[index]), payload: index }), true);
-    }
-  } finally { Date.now = now; }
+  t.after(() => { Date.now = now; });
+  for (let index = 0; index < files.length; index += 1) {
+    clock += 1;
+    const schemaVersion = index < 70 ? 1 : 2;
+    assert.equal(store.setScanParseCache({ cacheKey: files[index], filePath: files[index], schemaVersion, stat: bigStat(files[index]), payload: index }), true);
+  }
   const family = Number(store.db.prepare("SELECT COUNT(*) AS count FROM file_stat_cache WHERE namespace LIKE 'scan-parse:%'").get().count);
   assert.ok(family <= 64 + 64, `family stays bounded (${family})`);
-  assert.equal(store.getScanParseCache({ cacheKey: files[0], schemaVersion: 1 }), null, 'oldest v1 rows evicted first');
-  assert.equal(store.getScanParseCache({ cacheKey: files[139], schemaVersion: 2 }).payload, 139, 'newest v2 rows kept');
+  assert.equal(store.getScanParseCache({ cacheKey: files[0], filePath: files[0], schemaVersion: 1 }), null, 'oldest v1 rows evicted first');
+  assert.equal(store.getScanParseCache({ cacheKey: files[139], filePath: files[139], schemaVersion: 2 }).payload, 139, 'newest v2 rows kept');
 });
 
 test('stat cache: a hit refreshes its LRU time lazily (only when older than 60 s)', t => {
@@ -592,6 +630,18 @@ test('Add Files: warmed content fingerprints equal the synchronous result, skip 
   assert.equal(syncOnly, contentFingerprintOf('synthetic png v1'));
   assert.equal(cold.counters.openSync, 1, 'the synchronous path reads the file');
 
+  // Inside the safety window a live digest still primes this process.
+  const now = Date.now;
+  const fresh = createFingerprintHarness(store);
+  const writtenAt = Number(bigStat(image).ctimeNs / 1_000_000n);
+  try {
+    Date.now = () => writtenAt;
+    assert.deepEqual([...await fresh.api.primeAssetReviewContentFingerprints([image])], ['hashed']);
+    assert.equal(statCacheRowCount(store, 'content-fingerprint'), 0);
+    assert.equal(fresh.api.getAssetReviewContentFingerprint(row), syncOnly);
+    assert.equal(fresh.counters.openSync, 0);
+  } finally { Date.now = now; }
+  advanceCacheClock(t);
   // Warmed: hashing happens asynchronously; the synchronous call reads nothing.
   const warm = createFingerprintHarness(store);
   assert.deepEqual([...await warm.api.primeAssetReviewContentFingerprints([image, notMedia])], ['hashed']);
