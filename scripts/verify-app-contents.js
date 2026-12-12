@@ -22,6 +22,7 @@ const RUNTIME_PARSER_FILES = Object.freeze([
   'indesign.js',
   'index.js',
   'ipc-delta-bridge.js',
+  'keynote-iwa.js',
   'linked-asset-matcher.js',
   'native-helper.js',
   'native-watcher-bridge.js',
