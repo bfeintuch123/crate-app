@@ -2,6 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 
 const MAX_PACKAGE_NAME_LENGTH = 180;
 const MAX_PACKAGE_COMPONENT_BYTES = 255;
@@ -615,6 +616,298 @@ function removeCreatedPackageFiles(destFolder, filePaths) {
   return removed;
 }
 
+// --- Directory bundles (a document that is a folder, such as a .key package) ---
+
+const DIRECTORY_BUNDLE_LIMITS = Object.freeze({
+  maxDepth: 16,
+  maxEntries: 25000,
+  // Same ceiling as ADMISSION_LIMITS.archiveFileBytes, for the same document zipped.
+  maxTotalBytes: 2 * 1024 * 1024 * 1024,
+});
+const BUNDLE_COPY_BUFFER_BYTES = 1024 * 1024;
+// O_NONBLOCK so that opening a path swapped for a FIFO cannot hang.
+const BUNDLE_READ_FLAGS = fs.constants.O_RDONLY |
+  (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0);
+const BUNDLE_CREATE_FLAGS = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL |
+  (fs.constants.O_NOFOLLOW || 0);
+
+// `stat` must be a bigint stat. Ids and times are strings so entries stay
+// exact and can cross JSON and structured clone.
+function describeBundleEntry(relPath, stat) {
+  if (stat.isSymbolicLink()) throw new Error('Directory bundle contains a symlink');
+  const kind = stat.isDirectory() ? 'directory' : (stat.isFile() ? 'file' : null);
+  if (!kind) throw new Error('Directory bundle contains a special file');
+  return {
+    relPath,
+    kind,
+    dev: String(stat.dev),
+    ino: String(stat.ino),
+    size: Number(stat.size),
+    mtimeNs: String(stat.mtimeNs),
+    ctimeNs: String(stat.ctimeNs),
+  };
+}
+
+function isSameBundleEntry(left, right) {
+  return left.relPath === right.relPath && left.kind === right.kind && left.dev === right.dev &&
+    left.ino === right.ino && left.size === right.size && left.mtimeNs === right.mtimeNs &&
+    left.ctimeNs === right.ctimeNs;
+}
+
+/**
+ * Record every file and folder in a directory bundle, the bundle folder itself
+ * included (relPath ''), sorted by relPath. Throws on a symlink, a special file,
+ * or a limit. Two captures compare equal only if nothing was added, removed,
+ * replaced or written in between.
+ */
+function captureDirectoryBundleIdentity(bundlePath, options = {}) {
+  if (!bundlePath || typeof bundlePath !== 'string' || bundlePath.includes('\0')) {
+    throw new Error('Invalid source path');
+  }
+  const limits = { ...DIRECTORY_BUNDLE_LIMITS, ...options };
+  // resolve() also drops a trailing slash, which would make lstat follow a symlink.
+  const root = path.resolve(bundlePath);
+  const entries = [];
+  let totalBytes = 0;
+
+  const visit = (relPath, depth) => {
+    const absolutePath = relPath ? path.join(root, relPath) : root;
+    const entry = describeBundleEntry(relPath, fs.lstatSync(absolutePath, { bigint: true }));
+    if (!relPath && entry.kind !== 'directory') throw new Error('Source is not a directory bundle');
+    if (entries.length >= limits.maxEntries) throw new Error('Directory bundle has too many entries');
+    entries.push(entry);
+    if (entry.kind === 'file') {
+      totalBytes += entry.size;
+      if (totalBytes > limits.maxTotalBytes) throw new Error('Directory bundle is too large');
+      return;
+    }
+    if (depth > limits.maxDepth) throw new Error('Directory bundle is nested too deeply');
+    const names = [];
+    const directory = fs.opendirSync(absolutePath);
+    try {
+      for (let child = directory.readSync(); child; child = directory.readSync()) {
+        if (entries.length + names.length >= limits.maxEntries) {
+          throw new Error('Directory bundle has too many entries');
+        }
+        names.push(child.name);
+      }
+    } finally {
+      directory.closeSync();
+    }
+    for (const name of names) visit(relPath ? `${relPath}/${name}` : name, depth + 1);
+    // The listing and the children above were read by path; confirm it was this folder.
+    const after = describeBundleEntry(relPath, fs.lstatSync(absolutePath, { bigint: true }));
+    if (!isSameBundleEntry(entry, after)) throw new Error('Directory bundle changed while it was read');
+  };
+  visit('', 0);
+
+  entries.sort((left, right) => (left.relPath < right.relPath ? -1 : left.relPath > right.relPath ? 1 : 0));
+  return { root, entries, totalBytes };
+}
+
+function isSameDirectoryBundleIdentity(left, right) {
+  return Boolean(left && right) && left.root === right.root && left.entries.length === right.entries.length &&
+    left.entries.every((entry, index) => isSameBundleEntry(entry, right.entries[index]));
+}
+
+// Captured entries are sorted by relPath.
+function findBundleEntry(entries, relPath) {
+  let low = 0;
+  let high = entries.length - 1;
+  while (low <= high) {
+    const middle = (low + high) >> 1;
+    const candidate = entries[middle].relPath;
+    if (candidate === relPath) return entries[middle];
+    if (candidate < relPath) low = middle + 1;
+    else high = middle - 1;
+  }
+  return null;
+}
+
+function isSafeBundleRelPath(relPath) {
+  return typeof relPath === 'string' && !/[\0\\]/.test(relPath) && !/^[A-Za-z]:/.test(relPath) &&
+    relPath.split('/').every(part => part !== '' && part !== '.' && part !== '..');
+}
+
+/**
+ * Open a file of a captured bundle for reading. `entry` must belong to
+ * `identity`, every folder from the bundle root down to it must still be the
+ * captured folder, and the opened file must still be the captured file.
+ */
+function openVerifiedBundleFile(identity, entry) {
+  const relPath = entry && entry.relPath;
+  if (!isSafeBundleRelPath(relPath)) throw new Error('Directory bundle entry has an unsafe path');
+  const root = path.resolve(identity.root);
+  const filePath = path.resolve(root, relPath);
+  if (!filePath.startsWith(root + path.sep)) throw new Error('Directory bundle entry has an unsafe path');
+  const captured = findBundleEntry(identity.entries, relPath);
+  if (!captured || captured.kind !== 'file' || !isSameBundleEntry(captured, entry)) {
+    throw new Error('Directory bundle entry was not captured');
+  }
+  const parts = relPath.split('/');
+  for (let depth = 0; depth < parts.length; depth += 1) {
+    const folder = parts.slice(0, depth).join('/');
+    const expected = findBundleEntry(identity.entries, folder);
+    const current = describeBundleEntry(folder, fs.lstatSync(path.join(root, folder), { bigint: true }));
+    if (!expected || expected.kind !== 'directory' || !isSameBundleEntry(expected, current)) {
+      throw new Error('Directory bundle folder changed while it was read');
+    }
+  }
+
+  const fd = fs.openSync(filePath, BUNDLE_READ_FLAGS);
+  try {
+    if (!isSameBundleEntry(entry, describeBundleEntry(entry.relPath, fs.fstatSync(fd, { bigint: true })))) {
+      throw new Error('Directory bundle changed while it was read');
+    }
+    return fd;
+  } catch (error) {
+    fs.closeSync(fd);
+    throw error;
+  }
+}
+
+// Reads a captured file once through `buffer`, writing each chunk to `outputFd`
+// unless that is null. Returns the SHA-256 of the bytes read.
+function digestVerifiedBundleFile(identity, entry, buffer, outputFd = null) {
+  const digest = crypto.createHash('sha256');
+  const inputFd = openVerifiedBundleFile(identity, entry);
+  try {
+    for (let position = 0; position < entry.size;) {
+      const read = fs.readSync(inputFd, buffer, 0, Math.min(buffer.length, entry.size - position), position);
+      if (read === 0) throw new Error('Directory bundle changed while it was copied');
+      digest.update(buffer.subarray(0, read));
+      for (let written = 0; outputFd !== null && written < read;) {
+        written += fs.writeSync(outputFd, buffer, written, read - written);
+      }
+      position += read;
+    }
+    return digest.digest('hex');
+  } finally {
+    fs.closeSync(inputFd);
+  }
+}
+
+function isSameInode(targetPath, created) {
+  const stat = fs.lstatSync(targetPath, { bigint: true });
+  return stat.dev === created.dev && stat.ino === created.ino &&
+    (created.directory ? stat.isDirectory() : stat.isFile());
+}
+
+// Removes only the files and folders this copy created; a folder that has since
+// gained other content is left in place.
+function removeCreatedBundleEntries(created) {
+  for (const item of [...created].reverse()) {
+    try {
+      if (!isSameInode(item.path, item)) continue;
+      if (item.directory) fs.rmdirSync(item.path);
+      else fs.unlinkSync(item.path);
+    } catch (error) {
+      // Preserve the original copy failure while cleanup remains best effort.
+    }
+  }
+}
+
+// The finished copy must hold exactly what was created, one for one. Entries are
+// matched by inode and names compared in NFC, because HFS+ lists names in NFD.
+// File contents are then read back and compared with the bytes that were copied.
+function assertCopiedBundleMatches(copied, created, buffer) {
+  const digests = new Map(); // copied file entry -> expected SHA-256
+  const expected = new Map(created.map(record => [`${record.dev}:${record.ino}`, record]));
+  const matches = copied.entries.length === created.length && copied.entries.every(entry => {
+    const key = `${entry.dev}:${entry.ino}`;
+    const record = expected.get(key);
+    expected.delete(key);
+    if (record && !record.directory) digests.set(entry, record.sha256);
+    return record && entry.relPath.normalize('NFC') === record.relPath.normalize('NFC') &&
+      entry.kind === (record.directory ? 'directory' : 'file') && (record.directory ||
+        (entry.size === record.size && entry.mtimeNs === record.mtimeNs && entry.ctimeNs === record.ctimeNs));
+  });
+  if (!matches) throw new Error('Package copy changed before it was finished');
+  for (const [entry, sha256] of digests) {
+    if (digestVerifiedBundleFile(copied, entry, buffer) !== sha256) {
+      throw new Error('Package copy does not match the source bundle');
+    }
+  }
+}
+
+function isInsideRealDirectory(realRoot, targetPath) {
+  let existing = path.resolve(targetPath);
+  while (!lstatIfExists(existing) && path.dirname(existing) !== existing) existing = path.dirname(existing);
+  return isPathInsideDirectory(realRoot, realpathSync(existing));
+}
+
+/**
+ * Copy a directory bundle into a package folder under a unique name.
+ *
+ * Names inside the bundle are kept exactly. Each source file is opened without
+ * following symlinks and must still be the captured file; the whole bundle is
+ * captured again afterwards, and the copy is checked against what was created.
+ * Any difference, or any other failure, removes the partial copy and throws.
+ * Pass `expectedIdentity` to also require that the bundle has not changed since
+ * an earlier capture.
+ *
+ * @returns {{finalPath: string, identity: object}} identity is the source's.
+ */
+function copyDirectoryBundleIntoPackage(sourcePath, destFolder, rawName, options = {}) {
+  const { expectedIdentity = null, limits = {}, ...nameOptions } = options;
+  const identity = captureDirectoryBundleIdentity(sourcePath, limits);
+  if (expectedIdentity && !isSameDirectoryBundleIdentity(expectedIdentity, identity)) {
+    throw new Error('Directory bundle changed before it was copied');
+  }
+  if (!destFolder || typeof destFolder !== 'string' || destFolder.includes('\0')) {
+    throw new Error('Invalid package output folder');
+  }
+  if (isInsideRealDirectory(realpathSync(identity.root), destFolder)) {
+    throw new Error('Package output folder is inside the source bundle');
+  }
+
+  const finalPath = resolveUniquePackagePath(destFolder, rawName, nameOptions);
+  const created = [];
+  const directories = new Map(); // relPath -> created directory record
+  const buffer = Buffer.allocUnsafe(BUNDLE_COPY_BUFFER_BYTES);
+  try {
+    // Sorted by relPath, so a folder always precedes its contents.
+    for (const entry of identity.entries) {
+      const outputPath = entry.relPath ? path.join(finalPath, entry.relPath) : finalPath;
+      if (entry.relPath) {
+        const parentPath = path.posix.dirname(entry.relPath);
+        const parent = directories.get(parentPath === '.' ? '' : parentPath);
+        if (!isSameInode(parent.path, parent)) throw new Error('Package destination directory was replaced');
+      }
+      if (entry.kind === 'directory') {
+        fs.mkdirSync(outputPath); // fails if the name exists
+        const { dev, ino } = fs.lstatSync(outputPath, { bigint: true });
+        const record = { path: outputPath, directory: true, dev, ino, relPath: entry.relPath };
+        created.push(record);
+        directories.set(entry.relPath, record);
+        continue;
+      }
+      const outputFd = fs.openSync(outputPath, BUNDLE_CREATE_FLAGS, 0o666);
+      try {
+        const { dev, ino } = fs.fstatSync(outputFd, { bigint: true });
+        const record = { path: outputPath, directory: false, dev, ino, relPath: entry.relPath, size: entry.size };
+        created.push(record);
+        record.sha256 = digestVerifiedBundleFile(identity, entry, buffer, outputFd);
+        // Some filesystems assign the final inode number on the first write.
+        const finished = fs.fstatSync(outputFd, { bigint: true });
+        Object.assign(record, {
+          dev: finished.dev, ino: finished.ino, mtimeNs: String(finished.mtimeNs), ctimeNs: String(finished.ctimeNs),
+        });
+      } finally {
+        fs.closeSync(outputFd);
+      }
+    }
+    if (!isSameDirectoryBundleIdentity(identity, captureDirectoryBundleIdentity(sourcePath, limits))) {
+      throw new Error('Directory bundle changed while it was copied');
+    }
+    assertCopiedBundleMatches(captureDirectoryBundleIdentity(finalPath, limits), created, buffer);
+    return { finalPath, identity };
+  } catch (error) {
+    removeCreatedBundleEntries(created);
+    throw error;
+  }
+}
+
 module.exports = {
   FALLBACK_EXTENSION_FOLDER,
   FONTS_PACKAGE_FOLDER,
@@ -639,4 +932,9 @@ module.exports = {
   removeCreatedPackageFiles,
   writeFileIntoPackage,
   writeFileIntoPackageExact,
+  DIRECTORY_BUNDLE_LIMITS,
+  captureDirectoryBundleIdentity,
+  isSameDirectoryBundleIdentity,
+  openVerifiedBundleFile,
+  copyDirectoryBundleIntoPackage,
 };
