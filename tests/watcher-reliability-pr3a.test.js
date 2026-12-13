@@ -944,3 +944,89 @@ for (const [name, stop] of [
     assert.equal(f.clock.size(), 0);
   });
 }
+
+// --- 10. A deferred live-app poll settles with its reading ---
+
+// Leaves a restarted activation's first lsof queued, with the coordinator idle and
+// the drain timer not yet fired, then asks for a live-app poll of a healthy reading.
+async function deferredRecoveryPoll() {
+  const f = fixture(), account = syntheticAccount(), old = deferred(), order = [];
+  const state = { reading: 'failed', status: 'failed-closed', settled: false, outcome: null };
+  const snapshots = new Map([[PROJECT, { activationToken: 2, current: 'a' }]]);
+  Object.assign(f.context, {
+    accountSession: account.session, isActiveWatchingProject: () => true,
+    psInProgress: new Set(), psInProgressEntries: new Map(), illustratorContinuationSnapshots: snapshots,
+    pollPsForProjectCore: async () => {
+      order.push('live-app');
+      state.status = state.reading === 'healthy' ? 'ready' : 'failed-closed';
+    },
+  });
+  vm.runInContext(['captureAccountAuthorization', 'captureAccountCurrent', 'clearIllustratorContinuationSnapshot',
+    'pollPsForProject'].map(fn).join(''), f.context);
+  const coordinator = f.api.getWatcherCoordinator(PROJECT);
+
+  const oldPoll = f.api.runBackgroundWatcherOperation(PROJECT, 'live-app', () => old.promise);
+  f.api.cancelWatcherCoordinator(PROJECT);
+  f.api.activateWatcherCoordinator(PROJECT);
+  const initial = await f.api.runBackgroundWatcherOperation(PROJECT, 'lsof', () => { order.push('lsof'); });
+  assert.equal(initial.reason, 'coordinator-deferred');
+  const first = await f.context.pollPsForProject(PROJECT, 2);
+  assert.equal(first.reason, 'coordinator-coalesced', 'a poll that joins the running one settles at once');
+  old.release();
+  await oldPoll;
+  await coordinator.waitForIdle(PROJECT);
+
+  state.reading = 'healthy';
+  const recovery = f.context.pollPsForProject(PROJECT, 2).then(outcome => { state.settled = true; state.outcome = outcome; });
+  await settle();
+  const { running, pendingKinds } = coordinator.snapshot(PROJECT);
+  assert.equal(running, false);
+  assert.deepEqual([...pendingKinds], ['lsof', 'live-app']);
+  assert.deepEqual(order, [], 'the healthy reading has not run');
+  assert.equal(state.status, 'failed-closed');
+  assert.equal(state.settled, false, 'the poll has not settled before its reading');
+  return { f, account, coordinator, order, state, snapshots, recovery };
+}
+
+test('a recovery live-app poll waits for its deferred reading after reactivation', async () => {
+  const { f, coordinator, order, state, recovery } = await deferredRecoveryPoll();
+  await f.clock.advance(0);
+  assert.equal(state.settled, true);
+  await recovery;
+  assert.deepEqual(order, ['lsof', 'live-app']);
+  assert.equal(state.status, 'ready');
+  assert.equal(coordinator.snapshot(PROJECT).running, false);
+  assert.deepEqual([...coordinator.snapshot(PROJECT).pendingKinds], []);
+  assert.equal(f.clock.size(), 0);
+});
+
+for (const [name, end] of [
+  ['stopWatching', f => f.api.stopWatching(PROJECT)],
+  ['another reactivation', f => f.api.activateWatcherCoordinator(PROJECT)],
+  ['a package scan', f => f.pause()],
+]) {
+  test(`${name} settles a deferred live-app poll without its reading`, async () => {
+    const { f, order, state } = await deferredRecoveryPoll();
+    await end(f);
+    await settle();
+    assert.equal(state.settled, true);
+    assert.equal(state.outcome.reason, 'coordinator-invalidated');
+    await f.clock.advance(20000);
+    assert.deepEqual(order, []);
+    assert.equal(state.status, 'failed-closed');
+    assert.equal(f.clock.size(), 0);
+  });
+}
+
+for (const mode of ACCOUNT_STATES.filter(state => state !== 'valid')) {
+  test(`a deferred live-app poll settles without a reading once access changes: ${mode}`, async () => {
+    const { f, account, order, state, snapshots } = await deferredRecoveryPoll();
+    account.change(mode);
+    await f.clock.advance(0);
+    assert.equal(state.settled, true);
+    assert.deepEqual(order, ['lsof']);
+    assert.equal(state.status, 'failed-closed');
+    assert.equal(snapshots.size, 0, "this activation's continuation snapshot is retired");
+    assert.equal(f.clock.size(), 0);
+  });
+}

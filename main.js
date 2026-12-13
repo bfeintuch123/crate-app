@@ -27096,7 +27096,7 @@ async function pollPsForProject(projectId, activationToken = null) {
     }
     if (!accountCurrent()) { clearIllustratorContinuationSnapshot(projectId, activationToken); return; }
     return pollPsForProjectCore(projectId, activationToken, watcherGeneration, accountCurrent);
-  });
+  }, { awaitDeferred: true });
 }
 
 /**
