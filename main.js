@@ -75,6 +75,8 @@ const {
   assertSafeCopySource,
   writeFileIntoPackageExact,
   createPackageDirectoryWriter,
+  captureDirectoryBundleIdentity,
+  isSameDirectoryBundleIdentity,
 } = require('./parsers/package-safety');
 const { summarizeDiagnosticPackageErrors } = require('./diagnostic-summary');
 const fontHandoff = require('./parsers/font-handoff');
@@ -6071,7 +6073,8 @@ function isWorkingSourceFile(file) {
 function getWorkingSourceDiskIdentity(file) {
   try {
     const stat = fs.statSync(file.path);
-    if (!stat.isFile()) return null;
+    // Only a .key folder bundle has an identity; any other folder has none.
+    if (!stat.isFile()) return require('./parsers/keynote-iwa').getKeynoteBundleSourceIdentity(file.path);
     return { ...getAddFilesSourceIdentity(stat), ctimeMs: stat.ctimeMs };
   } catch (_) { return null; }
 }
@@ -11431,7 +11434,9 @@ async function getSourceFileSessionEvidence(filePath) {
 
   try {
     const stat = await fs.promises.stat(filePath);
-    evidence.mtimeMs = stat.mtimeMs || 0;
+    // Saving a .key folder bundle need not change the time of the folder itself.
+    const bundle = stat.isDirectory?.() ? require('./parsers/keynote-iwa').getKeynoteBundleSourceIdentity(filePath) : null;
+    evidence.mtimeMs = bundle?.mtimeMs || stat.mtimeMs || 0;
     evidence.birthtimeMs = stat.birthtimeMs || 0;
   } catch (e) {
     // File may have been deleted between capture and package time.
@@ -11779,8 +11784,10 @@ function getPackageSourceMasterCollisionKey(file) {
 function getPackageSourceMasterStat(file) {
   try {
     const stat = fs.statSync(file.path);
+    // Saving a .key folder bundle need not change the time of the folder itself.
+    const bundle = stat.isDirectory?.() ? require('./parsers/keynote-iwa').getKeynoteBundleSourceIdentity(file.path) : null;
     return {
-      mtimeMs: stat.mtimeMs || 0,
+      mtimeMs: bundle?.mtimeMs || stat.mtimeMs || 0,
       birthtimeMs: stat.birthtimeMs || 0,
     };
   } catch (_) {
@@ -14213,8 +14220,10 @@ function qualifyWorkingSourceWatchPath(file, { allowFolderChange = false } = {})
   try {
     const stat = fs.lstatSync(file.path);
     if (stat.isSymbolicLink()) return { status: 'unsupported', reason: 'source-symlink' };
-    if (!stat.isFile()) return { status: 'unsupported', reason: 'source-not-regular' };
-    if (stat.nlink !== 1) return { status: 'unsupported', reason: 'source-hard-linked' };
+    // A folder's link count is its number of subfolders, not a hard link.
+    const isBundle = ext === '.key' && require('./parsers/keynote-iwa').isKeynoteDirectoryBundle(file.path);
+    if (!stat.isFile() && !isBundle) return { status: 'unsupported', reason: 'source-not-regular' };
+    if (stat.nlink !== 1 && !isBundle) return { status: 'unsupported', reason: 'source-hard-linked' };
     const physicalPath = fs.realpathSync.native(file.path);
     if ([file.path, physicalPath].some(value => /(^|[\/\\])\./.test(value) || /node_modules/.test(value))) {
       return { status: 'ignored', reason: 'watcher-ignored' };
@@ -14227,7 +14236,9 @@ function qualifyWorkingSourceWatchPath(file, { allowFolderChange = false } = {})
         (name.includes('~') && !allowFolderChange) || name.endsWith('.tmp')) {
       return { status: 'ignored', reason: 'event-name-ignored' };
     }
-    return { sourcePath, physicalPath };
+    // Saves of a folder bundle are events two levels down, in Index/ and Data/. A
+    // default root covers the bundle only if it reaches that far.
+    return { sourcePath, physicalPath, eventPath: isBundle ? path.join(sourcePath, 'Index', 'Document.iwa') : sourcePath };
   } catch (_) { return { status: 'unavailable', reason: 'source-unavailable' }; }
 }
 
@@ -14247,7 +14258,7 @@ function getWorkingSourceWatchCoverage(project, file, membership, pending = fals
     allowFolderChange: isWithinDefaultWatchRoots(subscription, file?.path),
   });
   if (qualified.status) return coverage(qualified.status, qualified.reason);
-  if (isWithinDefaultWatchRoots(subscription, qualified.sourcePath)) {
+  if (isWithinDefaultWatchRoots(subscription, qualified.eventPath)) {
     return coverage('default-root', 'default-root-eligible');
   }
   if (subscription.paths.get(qualified.sourcePath) === qualified.physicalPath) {
@@ -14277,7 +14288,7 @@ function syncAcceptedSourceWatchSubscriptions(projectId) {
   for (const file of scopedProject?.files || []) {
     if (!isWorkingSourceFile(file) || membership.facts.get(getTrackedFileDedupKey(file, pathOf))?.included !== true) continue;
     const qualified = qualifyWorkingSourceWatchPath(file);
-    if (qualified.status || isWithinDefaultWatchRoots(subscription, qualified.sourcePath)) continue;
+    if (qualified.status || isWithinDefaultWatchRoots(subscription, qualified.eventPath)) continue;
     eligible.set(qualified.sourcePath, qualified.physicalPath);
   }
   for (const [sourcePath, physicalPath] of subscription.paths) {
@@ -28262,6 +28273,50 @@ async function openInProcessZipArchive(filePath, options = {}) {
   return archive;
 }
 
+// Opens a .key or .pptx for its embedded media. A .key folder bundle is never
+// given to the ZIP reader or to unzip; it answers as an archive of its files.
+async function openPresentationArchive(filePath, options = {}) {
+  const bundle = path.extname(filePath).toLowerCase() === '.key'
+    ? require('./parsers/keynote-iwa').openKeynoteBundleArchive(filePath, {
+      maxTotalBytes: options.maxFileBytes || MAX_PARSE_FILE_SIZE,
+    }) : null;
+  return bundle || openInProcessZipArchive(filePath, options);
+}
+
+// Add Files error codes for a .key folder bundle that cannot be read whole.
+function keynoteBundleSourceError(error) {
+  if (error?.code === 'keynote_source_too_large') return new Error('asset_baseline_source_too_large');
+  return /^Directory bundle .*changed/.test(error?.message || '') ? new Error('asset_baseline_source_changed') : error;
+}
+
+// Returns false if the path is not a .key folder bundle.
+async function verifyKeynoteBundleBaselineSource(filePath) {
+  if (path.extname(filePath).toLowerCase() !== '.key') return false;
+  try {
+    return await require('./parsers/keynote-iwa').verifyKeynoteBundle(filePath, {
+      maxBytes: MAX_PARSE_FILE_SIZE, check: createZipBaselineDeadline(),
+    });
+  } catch (error) {
+    throw keynoteBundleSourceError(error);
+  }
+}
+
+// Returns null if the path is not a .key folder bundle.
+async function getKeynoteBundleSourceDigest(filePath, check, expectedIdentity) {
+  let digest;
+  try {
+    digest = await require('./parsers/keynote-iwa').digestKeynoteBundle(filePath, { maxBytes: MAX_PARSE_FILE_SIZE, check });
+  } catch (error) {
+    check();
+    throw keynoteBundleSourceError(error);
+  }
+  if (digest && expectedIdentity &&
+      ['dev', 'ino', 'size', 'mtimeMs'].some(key => digest.sourceIdentity[key] !== expectedIdentity[key])) {
+    throw new Error('asset_baseline_source_changed');
+  }
+  return digest && digest.sha256;
+}
+
 function isUnsupportedZipMethodError(error, entry) {
   return isUnsupportedZipEntryError(error) && (entry.flags & 1) === 0;
 }
@@ -28383,7 +28438,10 @@ async function verifyZipBaselineSourceInProcess(filePath, stat) {
 
 async function assertDependableAssetBaselineSource(filePath, options = {}) {
   const stat = await fs.promises.stat(filePath);
-  if (!stat.isFile()) throw new Error('asset_baseline_source_not_file');
+  if (!stat.isFile()) {
+    if (await verifyKeynoteBundleBaselineSource(filePath)) return null;
+    throw new Error('asset_baseline_source_not_file');
+  }
   if (stat.size > MAX_PARSE_FILE_SIZE) throw new Error('asset_baseline_source_too_large');
   const ext = path.extname(filePath).toLowerCase();
   if (options.addFilesAttempt && REGEX_SOURCE_EXTENSIONS.has(ext)) {
@@ -28463,6 +28521,10 @@ async function getAddFilesCurrentSourceDigest(filePath, scanLease, expectedIdent
   };
   const changed = () => { throw new Error('asset_baseline_source_changed'); };
   check();
+  if (/\.key$/i.test(filePath)) {
+    const bundleDigest = await getKeynoteBundleSourceDigest(filePath, check, expectedIdentity);
+    if (bundleDigest) return bundleDigest;
+  }
   const identity = expectedIdentity || getAddFilesSourceIdentity(await fs.promises.stat(filePath));
   check();
   if (identity.size > MAX_PARSE_FILE_SIZE) throw new Error('asset_baseline_source_too_large');
@@ -29651,8 +29713,9 @@ async function extractLinkedAssetsAffinity(filePath, options = {}) {
  * For scan-on-open, we just add the presentation file — embedded media
  * extraction happens at package time via extractEmbeddedMedia().
  *
- * However, we also scan the zip for any absolute path references to
- * externally linked files (rare but possible in Keynote).
+ * However, we also scan the document for any absolute path references to
+ * externally linked files (rare but possible in Keynote). A .key is read in
+ * bounded chunks, as a ZIP or a folder bundle, and only up to the parse limit.
  */
 async function extractLinkedAssetsZipMedia(filePath, options = {}) {
   if (path.extname(filePath).toLowerCase() === '.pptx') {
@@ -29666,21 +29729,15 @@ async function extractLinkedAssetsZipMedia(filePath, options = {}) {
       return [];
     }
   }
-  const results = [];
   try {
-    const buf = await fs.promises.readFile(filePath);
-    const content = buf.toString('utf8');
-    const LINKED_ASSET_REGEX = /(?:\/Users\/|\/Volumes\/)[^\x00-\x1f\x22\x27]+?\.(jpg|jpeg|png|gif|webp|svg|pdf|eps|ai|psd|tiff|tif|heic|ttf|otf|woff2|woff|mp4|mov|avi|webm)/gi;
-    let match;
-    while ((match = LINKED_ASSET_REGEX.exec(content)) !== null) {
-      if (match[0] === filePath) continue;
-      results.push(match[0]);
-    }
+    return await require('./parsers/keynote-iwa').findKeynoteLinkedPaths(filePath, { maxBytes: MAX_PARSE_FILE_SIZE });
   } catch (e) {
-    if (options.strict === true) throw e;
-    options.onOrdinaryScanFailure?.();
+    const tooLarge = e?.code === 'keynote_source_too_large';
+    if (options.strict === true) throw tooLarge ? new Error('asset_baseline_source_too_large') : e;
+    if (tooLarge) options.onOrdinaryScanLimit?.('source-too-large');
+    else options.onOrdinaryScanFailure?.();
+    return [];
   }
-  return results;
 }
 
 /**
@@ -31584,12 +31641,14 @@ async function runScanOnSavePresentation(projectId, presentationPath, activation
     };
 
     // List zip contents
-    zipArchive = await openInProcessZipArchive(presentationPath, PRESENTATION_ZIP_OPTIONS);
+    zipArchive = await openPresentationArchive(presentationPath, PRESENTATION_ZIP_OPTIONS);
     const listedEntries = zipArchive ? getInProcessZipListing(zipArchive) : parseUnzipListing(
       (await execFileAsync('/usr/bin/unzip', ['-l', presentationPath], {
         timeout: 10000, encoding: 'utf8'
       })).stdout
     );
+    const keynoteMedia = ext === '.key' ? require('./parsers/keynote-iwa') : null;
+    const entriesInUse = keynoteMedia && zipArchive ? await keynoteMedia.findKeynoteEntriesInUse(zipArchive) : null;
     if (!isCurrent()) return;
 
     const newEntries = [];
@@ -31615,14 +31674,13 @@ async function runScanOnSavePresentation(projectId, presentationPath, activation
       if (ext === '.key') {
         const entryName = path.basename(zipPath);
 
-        if (/^st-[0-9a-f-]+\.jpe?g$/i.test(entryName)) continue;
-        if (/^(mt|bg|tx)-[0-9a-f-]+\.jpe?g$/i.test(entryName)) continue;
-        if (/-small(-\d{3,6})?\.[a-z]+$/i.test(entryName)) continue;
+        if (keynoteMedia.isKeynoteInternalMediaName(entryName)) continue;
+        // Media the document no longer uses. A repeated name is left to the read
+        // below, which refuses it, whatever the document says about that name.
+        if (entriesInUse && !entriesInUse.has(zipPath) && !zipArchive.hasAmbiguousPath(zipPath)) continue;
 
         // Cross-reference dedup: strip Keynote's numeric suffix
-        const cleanedName = entryName
-          .replace(/-\d{3,6}(\.[a-z]+)$/i, '$1')
-          .replace(/-small(\.[a-z]+)$/i, '$1');
+        const cleanedName = keynoteMedia.stripKeynoteVariantSuffix(entryName);
         const baseName = path.basename(cleanedName, path.extname(cleanedName))
           .toLowerCase().replace(/\s+/g, ' ').trim();
         if (alreadyCapturedBases.has(baseName)) { deckIncomplete = true; continue; }
@@ -31655,7 +31713,7 @@ async function runScanOnSavePresentation(projectId, presentationPath, activation
         // Recover original filename (strip Keynote's trailing -NNNN suffix)
         let outputName = path.basename(zipPath);
         if (ext === '.key') {
-          outputName = outputName.replace(/-\d{3,6}(\.[a-z]+)$/i, '$1');
+          outputName = stripKeynoteNumericSuffix(outputName);
         }
         outputName = `${base} — ${outputName}`;
 
@@ -32536,6 +32594,12 @@ async function getBoundedChokidarAddStats(filePath, isCurrent) {
   let timeoutId = null;
   const statPromise = Promise.resolve()
     .then(() => fs.promises.stat(filePath))
+    .then(found => {
+      if (!/\.key$/i.test(filePath) || !found?.isDirectory?.()) return found;
+      // Saving inside a folder bundle need not change the folder's own time.
+      const bundle = require('./parsers/keynote-iwa').getKeynoteBundleSourceIdentity(filePath);
+      return bundle ? { mtimeMs: bundle.mtimeMs, birthtimeMs: found.birthtimeMs } : found;
+    })
     .catch(() => null);
   let stats = null;
   try {
@@ -32975,6 +33039,16 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
   };
   const addScansRunning = new Set(); // normalized paths an admitted add is parsing now
   const isAcceptedNow = filePath => isAcceptedProjectFilePath(getProjectByIdFast(projectId), filePath);
+  // A .key folder bundle is one document: an event for a file inside it is an
+  // event for the bundle, and takes the same filters, authority and coordinator
+  // ticket as a .key file. An accepted path counts while it is being replaced.
+  const getEventDocumentPath = (filePath) => {
+    if (!/\.key[\/\\]/i.test(filePath)) return filePath;
+    const { findKeynoteBundleRoot, isKeynoteDirectoryBundle } = require('./parsers/keynote-iwa');
+    return findKeynoteBundleRoot(filePath, {
+      isBundle: candidate => isKeynoteDirectoryBundle(candidate) || isAcceptedNow(candidate),
+    }) || filePath;
+  };
 
   // Takes one save event through the coordinator. When it is refused or stopped
   // and `shouldRetry` agrees, it is admitted again later or held for a retry.
@@ -33009,7 +33083,8 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
   };
 
   // FIX 1: chokidar add handler uses mutateProject
-  watcher.on('add', async (filePath) => {
+  watcher.on('add', async (eventPath) => {
+    const filePath = getEventDocumentPath(eventPath);
     const ext = path.extname(filePath).toLowerCase();
     const name = path.basename(filePath);
     if (name.startsWith('.') || name.startsWith('._') || name === 'Thumbs.db') return;
@@ -33169,7 +33244,9 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
 
   // FIX 1: chokidar change handler uses mutateProject
   // v2.2.2: Also triggers scan-on-open when a design file is modified
-  watcher.on('change', async (filePath, suppliedStats = null) => {
+  watcher.on('change', async (eventPath, eventStats = null) => {
+    const filePath = getEventDocumentPath(eventPath);
+    const suppliedStats = filePath === eventPath ? eventStats : null; // of one file inside the bundle
     const ext = path.extname(filePath).toLowerCase();
     const name = path.basename(filePath);
     if (name.startsWith('.') || name === 'Thumbs.db') return;
@@ -35771,7 +35848,7 @@ const KEYNOTE_SAFE_WILDCARD_TAIL = /^[A-Za-z0-9][A-Za-z0-9._ ()-]*\.[A-Za-z0-9]{
 const KEYNOTE_SAFE_WILDCARD_CHAR = /^[A-Za-z0-9._ ()-]$/;
 
 function stripKeynoteNumericSuffix(name) {
-  return String(name || '').replace(/-\d{3,6}(\.[a-z0-9]{2,5})$/i, '$1');
+  return require('./parsers/keynote-iwa').stripKeynoteNumericSuffix(name);
 }
 
 function hasEmbeddedMediaExtension(name) {
@@ -35991,13 +36068,16 @@ async function extractEmbeddedMedia(presentationPath, destFolder, projectFiles, 
   const extractedPresentationFingerprints = new Set(contentFingerprints);
 
   try {
-    zipArchive = await openInProcessZipArchive(presentationPath, PRESENTATION_ZIP_OPTIONS);
+    zipArchive = await openPresentationArchive(presentationPath, PRESENTATION_ZIP_OPTIONS);
     const listedEntries = zipArchive ? getInProcessZipListing(zipArchive) : parseUnzipListing(
       (await execFileAsync('/usr/bin/unzip', ['-l', presentationPath], {
         timeout: 10000, encoding: 'utf8'
       })).stdout
     );
+    // Every listed name, so that a unique tail is unique in the whole archive.
     const listedZipPaths = listedEntries.map(listed => listed.zipPath);
+    const keynoteMedia = ext === '.key' ? require('./parsers/keynote-iwa') : null;
+    const entriesInUse = keynoteMedia && zipArchive ? await keynoteMedia.findKeynoteEntriesInUse(zipArchive) : null;
 
     for (const { fileSize, zipPath, date, zipEntry } of listedEntries) {
       if (zipPath.endsWith('/')) continue;              // directory entries
@@ -36030,30 +36110,17 @@ async function extractEmbeddedMedia(presentationPath, destFolder, projectFiles, 
       if (ext === '.key') {
         const entryName = path.basename(zipPath);
 
-        // Slide thumbnail/preview images.
-        // Keynote generates composite slide screenshots named "st-{UUID}.jpg".
-        // These are internal slide previews, not user content.
-        if (/^st-[0-9a-f-]+\.jpe?g$/i.test(entryName)) {
-          console.log(`[crate] skipped Keynote slide thumbnail: ${entryName}`);
+        // Slide thumbnails (st-{UUID}), theme images (mt-, bg- and tx-{UUID}) and
+        // the "-small" variant Keynote makes of every inserted image.
+        if (keynoteMedia.isKeynoteInternalMediaName(entryName)) {
+          console.log(`[crate] skipped Keynote internal media: ${entryName}`);
           continue;
         }
 
-        // v1.3.15+: Keynote internal theme/template assets.
-        // mt- = media/theme images (template backgrounds, textures, UI elements)
-        // bg- = background images baked into the theme
-        // tx- = texture assets used by theme styles
-        // All follow the same {prefix}-{UUID}.jpg naming pattern as st- thumbnails.
-        // These are NOT user content — they ship with the Keynote theme/template.
-        if (/^(mt|bg|tx)-[0-9a-f-]+\.jpe?g$/i.test(entryName)) {
-          console.log(`[crate] skipped Keynote theme/template asset: ${entryName}`);
-          continue;
-        }
-
-        // Internal thumbnail/small variants of user images.
-        // Keynote creates e.g. "shopping (6)-small-9073.jpeg" for every inserted image.
-        // The optional -NNNN is Keynote's numeric suffix appended to all embedded files.
-        if (/-small(-\d{3,6})?\.[a-z]+$/i.test(entryName)) {
-          console.log(`[crate] skipped Keynote thumbnail variant: ${entryName}`);
+        // Media the document no longer uses. A repeated name is left to the read
+        // below, which refuses it, whatever the document says about that name.
+        if (entriesInUse && !entriesInUse.has(zipPath) && !zipArchive.hasAmbiguousPath(zipPath)) {
+          console.log(`[crate] skipped unused Keynote media: ${entryName}`);
           continue;
         }
 
@@ -36069,9 +36136,7 @@ async function extractEmbeddedMedia(presentationPath, destFolder, projectFiles, 
         // and any "-small" variant suffix so thumbnails match their originals.
         // v1.3.17: .key only — PowerPoint names images generically (image1.png,
         // image2.png) so name-based dedup won't work for .pptx.
-        const cleanedName = entryName
-          .replace(/-\d{3,6}(\.[a-z]+)$/i, '$1')
-          .replace(/-small(\.[a-z]+)$/i, '$1');
+        const cleanedName = keynoteMedia.stripKeynoteVariantSuffix(entryName);
         const baseName = path.basename(cleanedName, path.extname(cleanedName))
           .toLowerCase().replace(/\s+/g, ' ').trim();
         if (alreadyCapturedBases.has(baseName)) {
@@ -36119,7 +36184,7 @@ async function extractEmbeddedMedia(presentationPath, destFolder, projectFiles, 
         // e.g. "shopping (5)-9073.jpeg" → "shopping (5).jpeg"
         let outputName = outputTail || path.basename(zipPath);
         if (ext === '.key') {
-          outputName = outputName.replace(/-\d{3,6}(\.[a-z]+)$/i, '$1');
+          outputName = stripKeynoteNumericSuffix(outputName);
         }
 
         // Prefix with presentation name to avoid collisions with other files
@@ -36343,6 +36408,14 @@ function getPackageReviewParentFingerprint(sourcePath, parentCache = null, pathO
   }
 }
 
+// A digest of the identity, size and times of every file and folder in a .key
+// folder bundle, or null if the path is not one. Throws if it may not be packaged.
+function getKeynoteBundleReviewDigest(sourcePath, identity = null) {
+  if (!require('./parsers/keynote-iwa').isKeynoteDirectoryBundle(sourcePath)) return null;
+  const { entries } = identity || captureDirectoryBundleIdentity(sourcePath);
+  return crypto.createHash('sha256').update(JSON.stringify(entries)).digest('hex');
+}
+
 function getPackageReviewSourceFingerprint(sourcePath, options = null) {
   const pathOf = typeof options?.pathOf === 'function' ? options.pathOf : normalizeTrackedFilePath;
   const parentCache = options?.parentCache instanceof Map ? options.parentCache : null;
@@ -36356,7 +36429,12 @@ function getPackageReviewSourceFingerprint(sourcePath, options = null) {
       return { state: 'symlink', normalizedPath, parent, link: serializePackageReviewStat(linkStat) };
     }
     if (!linkStat.isFile()) {
-      return { state: 'unavailable', normalizedPath, parent, link: serializePackageReviewStat(linkStat) };
+      const link = serializePackageReviewStat(linkStat);
+      // A .key folder bundle is one reviewed source: `bundle` covers every file in it.
+      const bundle = linkStat.isDirectory() && /\.key$/i.test(sourcePath) ? getKeynoteBundleReviewDigest(sourcePath) : null;
+      return bundle
+        ? { state: 'present', normalizedPath, parent, link, source: link, bundle }
+        : { state: 'unavailable', normalizedPath, parent, link };
     }
     const sourceStat = fs.statSync(sourcePath, { bigint: true });
     return {
@@ -38772,7 +38850,7 @@ function packageReviewFingerprintsMatch(expected, actual) {
 function assertReviewedPackageSource(sourcePath, expectedFingerprint) {
   let actualFingerprint;
   try {
-    assertSafeCopySource(sourcePath);
+    if (!expectedFingerprint?.bundle) assertSafeCopySource(sourcePath);
     actualFingerprint = getPackageReviewSourceFingerprint(sourcePath);
   } catch (_) {
     throw new PackageReviewChangedError();
@@ -38788,6 +38866,7 @@ function assertReviewedPackageSource(sourcePath, expectedFingerprint) {
 }
 
 async function withStableReviewedPackageSource(reviewedSource, readSource) {
+  if (reviewedSource.bundleIdentity) throw new PackageReviewChangedError(); // not one file
   assertReviewedPackageSourceHandle(reviewedSource);
   const sourceStat = fs.fstatSync(reviewedSource.handle.fd, { bigint: true });
   const result = await readSource(reviewedSource.handle, sourceStat);
@@ -38797,6 +38876,8 @@ async function withStableReviewedPackageSource(reviewedSource, readSource) {
 
 function assertReviewedPackageSourceHandle(reviewedSource) {
   assertReviewedPackageSource(reviewedSource.sourcePath, reviewedSource.expectedFingerprint);
+  // A bundle has no single handle; the fingerprint above covers all its files.
+  if (reviewedSource.bundleIdentity) return;
   let handleStat;
   try {
     handleStat = fs.fstatSync(reviewedSource.handle.fd, { bigint: true });
@@ -38816,6 +38897,27 @@ function assertReviewedPackageSourceHandle(reviewedSource) {
 
 function getReviewedPackageSourcePath(file, entry) {
   return entry && entry.embedded ? file && (file.parentPsd || file.path) : file && file.path;
+}
+
+// The identity stays in this process. The worker that copies the bundle must find
+// exactly these files, and this process checks the worker's result against them.
+function captureReviewedKeynoteBundle(sourcePath, expectedFingerprint) {
+  const identity = captureDirectoryBundleIdentity(sourcePath);
+  if (getKeynoteBundleReviewDigest(sourcePath, identity) !== expectedFingerprint.bundle) {
+    throw new PackageReviewChangedError();
+  }
+  return identity;
+}
+
+// Copies a reviewed .key folder bundle in the package worker. A source that
+// changed meanwhile is reported as changed, not as a failed write.
+async function copyReviewedKeynoteBundle(reviewedSource, finalPath, packageWrites) {
+  assertReviewedPackageSourceHandle(reviewedSource);
+  try {
+    await packageWrites.materializeBundle(finalPath, reviewedSource.bundleIdentity);
+  } finally {
+    assertReviewedPackageSourceHandle(reviewedSource);
+  }
 }
 
 async function openReviewedPackageSources(files, entries) {
@@ -38839,13 +38941,15 @@ async function openReviewedPackageSources(files, entries) {
         }
       } else {
         assertReviewedPackageSource(sourcePath, entry.sourceFingerprint);
-        let handle;
+        let handle = null;
+        let bundleIdentity = null;
         try {
-          handle = await fs.promises.open(sourcePath, 'r');
+          if (entry.sourceFingerprint.bundle) bundleIdentity = captureReviewedKeynoteBundle(sourcePath, entry.sourceFingerprint);
+          else handle = await fs.promises.open(sourcePath, 'r');
         } catch (_) {
           throw new PackageReviewChangedError();
         }
-        reviewedSource = { sourcePath, expectedFingerprint: entry.sourceFingerprint, handle };
+        reviewedSource = { sourcePath, expectedFingerprint: entry.sourceFingerprint, handle, bundleIdentity };
         sources.push(reviewedSource);
         byNormalizedPath.set(key, reviewedSource);
         assertReviewedPackageSourceHandle(reviewedSource);
@@ -38853,7 +38957,7 @@ async function openReviewedPackageSources(files, entries) {
       byEntryIndex.set(entryIndex, reviewedSource);
     }
   } catch (error) {
-    await Promise.all(sources.map(source => source.handle.close().catch(() => {})));
+    await Promise.all(sources.map(source => source.handle?.close().catch(() => {})));
     throw error;
   }
   return {
@@ -38866,7 +38970,7 @@ async function openReviewedPackageSources(files, entries) {
       for (const source of sources) assertReviewedPackageSourceHandle(source);
     },
     async close() {
-      await Promise.all(sources.map(source => source.handle.close().catch(() => {})));
+      await Promise.all(sources.map(source => source.handle?.close().catch(() => {})));
     },
   };
 }
@@ -39162,7 +39266,9 @@ function serializePrivateStagedPackageStat(stat) {
   };
 }
 
-function buildExpectedPrivateStagedPackageTree(intendedFiles) {
+// `bundles` maps the relative path of a copied .key folder bundle to the entries
+// the package worker returned for it.
+function buildExpectedPrivateStagedPackageTree(intendedFiles, bundles) {
   const expected = new Map([['', 'directory']]);
   for (const relativePath of intendedFiles) {
     const normalized = path.normalize(relativePath);
@@ -39177,12 +39283,12 @@ function buildExpectedPrivateStagedPackageTree(intendedFiles) {
 
     let parent = path.dirname(normalized);
     while (parent && parent !== '.') {
-      if (expected.get(parent) === 'file') throw new PackageReviewChangedError();
+      if (['file', 'bundle'].includes(expected.get(parent))) throw new PackageReviewChangedError();
       expected.set(parent, 'directory');
       parent = path.dirname(parent);
     }
     if (expected.has(normalized)) throw new PackageReviewChangedError();
-    expected.set(normalized, 'file');
+    expected.set(normalized, bundles.has(normalized) ? 'bundle' : 'file');
   }
   return expected;
 }
@@ -39232,7 +39338,22 @@ function inspectPrivateStagedPackageFile(filePath, hardenMode) {
   }
 }
 
-function inspectPrivateStagedPackageTree(stagingFolder, expected, hardenModes) {
+// Every file and folder in a copied bundle must still be the one the worker wrote,
+// with unchanged size and times. The worker, not this process, reads its bytes.
+function inspectPrivateStagedPackageBundle(bundlePath, recorded) {
+  let current;
+  try {
+    current = captureDirectoryBundleIdentity(bundlePath);
+  } catch (_) {
+    throw new PackageReviewChangedError();
+  }
+  if (!recorded || !isSameDirectoryBundleIdentity(current, { root: current.root, entries: recorded })) {
+    throw new PackageReviewChangedError();
+  }
+  return recorded;
+}
+
+function inspectPrivateStagedPackageTree(stagingFolder, expected, hardenModes, bundles) {
   const entries = [];
   const seen = new Set();
 
@@ -39243,6 +39364,12 @@ function inspectPrivateStagedPackageTree(stagingFolder, expected, hardenModes) {
 
     let stat = fs.lstatSync(absolutePath, { bigint: true });
     if (stat.isSymbolicLink()) throw new PackageReviewChangedError();
+    if (expectedType === 'bundle') {
+      entries.push({
+        relativePath, type: 'bundle', entries: inspectPrivateStagedPackageBundle(absolutePath, bundles.get(relativePath)),
+      });
+      return;
+    }
     const actualType = stat.isDirectory() ? 'directory' : (stat.isFile() ? 'file' : 'special');
     if (actualType !== expectedType) throw new PackageReviewChangedError();
 
@@ -39309,16 +39436,17 @@ function inspectPrivateStagedPackageTree(stagingFolder, expected, hardenModes) {
   return entries.sort((left, right) => left.relativePath.localeCompare(right.relativePath));
 }
 
-function capturePrivateStagedPackageTree(stagingFolder, intendedFiles) {
-  const expected = buildExpectedPrivateStagedPackageTree(intendedFiles);
-  return inspectPrivateStagedPackageTree(stagingFolder, expected, true);
+function capturePrivateStagedPackageTree(stagingFolder, intendedFiles, bundles = new Map()) {
+  const expected = buildExpectedPrivateStagedPackageTree(intendedFiles, bundles);
+  return inspectPrivateStagedPackageTree(stagingFolder, expected, true, bundles);
 }
 
 function assertPrivateStagedPackageTree(stagingFolder, snapshot, options = {}) {
   if (!Array.isArray(snapshot)) throw new PackageReviewChangedError();
   const expected = new Map(snapshot.map(entry => [entry.relativePath, entry.type]));
   if (expected.size !== snapshot.length) throw new PackageReviewChangedError();
-  const actual = inspectPrivateStagedPackageTree(stagingFolder, expected, false);
+  const bundles = new Map(snapshot.filter(entry => entry.type === 'bundle').map(entry => [entry.relativePath, entry.entries]));
+  const actual = inspectPrivateStagedPackageTree(stagingFolder, expected, false, bundles);
   if (options.allowRootRename === true) {
     const snapshotRoot = snapshot.find(entry => entry.relativePath === '' && entry.type === 'directory');
     const actualRoot = actual.find(entry => entry.relativePath === '' && entry.type === 'directory');
@@ -39370,6 +39498,24 @@ function serializePackageTransactionOwnedOutputs(ownedOutputs) {
     leafName,
     identity: getPackageTransactionIdentity(ownedIdentity),
   }));
+}
+
+// The worker's records of a copied bundle, the bundle folder itself first.
+function isPackageBundleRecord(value) {
+  return !!value && typeof value.relPath === 'string' && ['file', 'directory'].includes(value.kind) &&
+    /^\d+$/u.test(value.dev) && /^\d+$/u.test(value.ino);
+}
+
+// The finished copy holds every file and folder of the source, and nothing else,
+// each file with its size and a verified SHA-256. HFS+ may return names in NFD.
+function isCompletePackageBundleCopy(copied, source) {
+  if (!Array.isArray(copied) || copied.length !== source.entries.length || !copied.every(isPackageBundleRecord)) return false;
+  const byPath = new Map(copied.map(entry => [entry.relPath.normalize('NFC'), entry]));
+  return copied[0].relPath === '' && source.entries.every(entry => {
+    const match = byPath.get(entry.relPath.normalize('NFC'));
+    return !!match && match.kind === entry.kind && (entry.kind === 'directory' ||
+      (match.size === entry.size && /^[a-f0-9]{64}$/.test(match.sha256 || '')));
+  });
 }
 
 function createPackageTransactionWorkerSession(group) {
@@ -39498,7 +39644,7 @@ function createPackageTransactionWorkerSession(group) {
       const operation = activeOperation;
       if (!initialized || !operation) return fail();
       if (
-        operation.type === 'write' &&
+        (operation.type === 'write' || operation.type === 'bundle-copy') &&
         message.type === 'opened' &&
         !operation.outputIdentity &&
         message.outputIdentity &&
@@ -39510,7 +39656,12 @@ function createPackageTransactionWorkerSession(group) {
           ino: BigInt(message.outputIdentity.ino),
         };
         operation.outputIdentity = message.outputIdentity;
-        group.ownedOutputs.set(operation.leafName, outputIdentity);
+        if (operation.type === 'bundle-copy') {
+          // Kept as the copy proceeds, so that cleanup works if the worker dies.
+          group.ownedBundles.set(operation.leafName, [{ relPath: '', kind: 'directory', ...operation.outputIdentity }]);
+        } else {
+          group.ownedOutputs.set(operation.leafName, outputIdentity);
+        }
         child.postMessage({ type: 'ownership-ack', outputIdentity: operation.outputIdentity });
         armIdleTimer();
         return;
@@ -39535,13 +39686,24 @@ function createPackageTransactionWorkerSession(group) {
         sendNextChunk();
         return;
       }
+      if (operation.bundle && message.type === 'bundle-progress' && Array.isArray(message.created)) {
+        const records = operation.type === 'bundle-copy' ? group.ownedBundles.get(operation.leafName) : [];
+        if (
+          !message.created.every(record => isPackageBundleRecord(record) && record.relPath) ||
+          records.length + message.created.length > operation.bundle.entries.length ||
+          (message.created.length > 0 && (operation.type !== 'bundle-copy' || !operation.outputIdentity))
+        ) return fail();
+        for (const { relPath, kind, dev, ino } of message.created) records.push({ relPath, kind, dev, ino });
+        armIdleTimer();
+        return;
+      }
       if (
         message.type === 'complete' &&
         typeof message.bytesWritten === 'string' &&
         message.bytesWritten === `${operation.sourceLength}`
       ) {
         if (
-          operation.type === 'write' &&
+          (operation.type === 'write' || operation.type === 'bundle-copy') &&
           (!message.outputIdentity ||
             !/^\d+$/u.test(message.outputIdentity.dev) ||
             !/^\d+$/u.test(message.outputIdentity.ino) ||
@@ -39549,6 +39711,15 @@ function createPackageTransactionWorkerSession(group) {
             message.outputIdentity.dev !== operation.outputIdentity.dev ||
             message.outputIdentity.ino !== operation.outputIdentity.ino)
         ) return fail();
+        if (operation.type === 'bundle-copy') {
+          const [root] = Array.isArray(message.entries) ? message.entries : [];
+          if (
+            !isCompletePackageBundleCopy(message.entries, operation.bundle) ||
+            root.dev !== operation.outputIdentity.dev ||
+            root.ino !== operation.outputIdentity.ino
+          ) return fail();
+          group.ownedBundles.set(operation.leafName, message.entries);
+        }
         finishOperation(message, operation.type === 'cleanup');
         return;
       }
@@ -39566,6 +39737,9 @@ function createPackageTransactionWorkerSession(group) {
         identity: getPackageTransactionIdentity(group.identity),
         ancestries,
         ownedOutputs: serializePackageTransactionOwnedOutputs(group.ownedOutputs),
+        ...(group.ownedBundles?.size
+          ? { ownedBundles: [...group.ownedBundles].map(([leafName, entries]) => ({ leafName, entries })) }
+          : {}),
       });
       armIdleTimer();
     });
@@ -39583,11 +39757,12 @@ function createPackageTransactionWorkerSession(group) {
           : null;
         const sourceLength = type === 'write'
           ? (dataInput ? BigInt(inputData.length) : BigInt(source.size))
-          : 0n;
+          : (type === 'bundle-copy' ? BigInt(source.totalBytes) : 0n);
         activeOperation = {
           type,
-          leafName: type === 'write' ? message.leafName : null,
+          leafName: message.leafName || null,
           source,
+          bundle: type.startsWith('bundle-') ? source : null,
           dataInput,
           inputData,
           sourceLength,
@@ -39607,6 +39782,8 @@ function createPackageTransactionWorkerSession(group) {
     session = {
       isDead: () => dead || closing,
       write: (leafName, source) => beginOperation('write', { type: 'write-start', leafName }, source),
+      copyBundle: (leafName, identity) => beginOperation('bundle-copy', { type: 'bundle-copy', leafName, source: identity }, identity),
+      verifyBundle: (leafName, entries) => beginOperation('bundle-verify', { type: 'bundle-verify', leafName, entries }, { entries }),
       cleanup: () => beginOperation('cleanup', { type: 'cleanup' }),
       release: () => beginOperation('release', { type: 'release' }),
       dispose: stopChild,
@@ -39932,6 +40109,7 @@ function createPackageWriteTransaction(destFolder) {
     identity,
     ancestries: [rootAncestry],
     ownedOutputs: new Map(),
+    ownedBundles: new Map(),
     transactionSession: null,
     transactionSessionPromise: null,
     finalized: true,
@@ -40049,6 +40227,7 @@ function createPackageWriteTransaction(destFolder) {
           [getPackageTransactionIdentity(groupIdentity), ...rootAncestry],
         ],
         ownedOutputs: new Map(),
+        ownedBundles: new Map(), // .key folder bundles: name -> the worker's records
         transactionSession: null,
         transactionSessionPromise: null,
         finalized: false,
@@ -40097,8 +40276,28 @@ function createPackageWriteTransaction(destFolder) {
       }
     }
     const existing = lstatPackagePath(physicalPath);
+    if (existing && !existing.isSymbolicLink() && existing.isDirectory()) {
+      // Only a bundle this transaction copied may be a folder.
+      const [root] = getBundleGroup(relative)?.ownedBundles.get(path.basename(physicalPath)) || [];
+      if (!root || !privatePackageDirectoryMatches(physicalPath, { dev: BigInt(root.dev), ino: BigInt(root.ino) })) {
+        throw new PackageTransactionInvariantError();
+      }
+      return relative;
+    }
     if (existing && (existing.isSymbolicLink() || !existing.isFile())) throw new PackageTransactionInvariantError();
     return relative;
+  };
+  const getBundleGroup = relative => {
+    const parts = relative.split(path.sep);
+    return parts.length === 1 ? rootGroup : groups.get(parts[0]);
+  };
+  // Files written straight into the root are recorded here, not in the worker, so
+  // a root worker is ended after each use and the next one is told all of them.
+  const endRootSession = async () => {
+    const session = rootGroup.transactionSession;
+    rootGroup.transactionSession = null;
+    if (!session || session.isDead()) return;
+    try { await session.release(); } catch (_) { session.dispose(); }
   };
   const getDescriptorBoundGroup = filePath => {
     const relative = assertPhysicalDestination(filePath);
@@ -40252,6 +40451,28 @@ function createPackageWriteTransaction(destFolder) {
       });
       assertPhysicalDestination(filePath);
     },
+    // Copies a .key folder bundle in the worker, which checks the source against
+    // `identity` and the copy against the SHA-256 of the bytes it read.
+    async materializeBundle(filePath, identity) {
+      const group = getBundleGroup(assertPhysicalDestination(filePath));
+      if (!group || lstatPackagePath(filePath)) throw new PackageTransactionInvariantError();
+      const session = await getPackageTransactionWorkerSession(group);
+      try {
+        await session.copyBundle(path.basename(filePath), identity);
+      } finally {
+        if (group === rootGroup) await endRootSession();
+      }
+      assertPhysicalDestination(filePath);
+    },
+    // Has the worker read every copied bundle again, just before publication.
+    async verifyBundles() {
+      for (const group of [rootGroup, ...groups.values()]) {
+        if (group.ownedBundles.size === 0) continue;
+        const session = await getPackageTransactionWorkerSession(group);
+        for (const [leafName, entries] of group.ownedBundles) await session.verifyBundle(leafName, entries);
+      }
+      await endRootSession();
+    },
     rememberOwned(filePath, knownIdentity = null) {
       const relative = assertPhysicalDestination(filePath);
       const parts = relative.split(path.sep);
@@ -40278,7 +40499,9 @@ function createPackageWriteTransaction(destFolder) {
     captureTree() {
       finalizeGroups();
       assertRoot();
-      return capturePrivateStagedPackageTree(root, intended);
+      const bundles = new Map([rootGroup, ...groups.values()].flatMap(group => [...group.ownedBundles]
+        .map(([leafName, entries]) => [path.join(group.folderName || '', leafName), entries])));
+      return capturePrivateStagedPackageTree(root, intended, bundles);
     },
     adoptPublishedRoot(publishedPath) {
       const nextRoot = path.resolve(publishedPath);
@@ -40602,6 +40825,8 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
           if (getPackageContentFingerprint(rewritten) !== plannedOutput.portableReferences.outputFingerprint) throw new PackageReviewChangedError();
           if (packageWrites.isDescriptorBound(finalPath)) await packageWrites.materializeBuffer(finalPath, rewritten, OWNER_ONLY_FILE_MODE);
           else await packageWrites.materializeDirectBuffer(finalPath, rewritten, OWNER_ONLY_FILE_MODE);
+        } else if (reviewedPackageSources.get(plannedOutput.entryIndex).bundleIdentity) {
+          await copyReviewedKeynoteBundle(reviewedPackageSources.get(plannedOutput.entryIndex), finalPath, packageWrites);
         } else {
           await copyReviewedPackageSource(
             reviewedPackageSources.get(plannedOutput.entryIndex), finalPath, packageWrites.verify,
@@ -40788,6 +41013,7 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
     ) {
       throw new PackageReviewChangedError();
     }
+    await packageWrites.verifyBundles();
     if (!isPackageActivationCurrent()) throw new PackageReviewChangedError();
     reviewedPackageSources.assertCurrent();
     if (!(manifest.proofSources || []).every(ps =>
