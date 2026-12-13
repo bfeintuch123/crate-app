@@ -2844,6 +2844,15 @@ function baselineCases() {
       if (ext === '.pptx' && phase === 'read-failure' && path.resolve(file) === f.filePath) throw new Error('F4 ordinary read refusal');
       return originalBudgetRead.call(this, file, ...args);
     };
+    const originalOpen = fs.promises.open;
+    if (ext === '.pptx') {
+      // Refuse the ZIP reader, leaving the working-source digest reads intact.
+      fs.promises.open = async function controlledZipOpen(file, flags, ...args) {
+        if (phase === 'read-failure' && flags === (fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW) &&
+            path.resolve(file) === f.filePath) throw new Error('F4 ordinary read refusal');
+        return originalOpen.call(this, file, flags, ...args);
+      };
+    }
     fs.promises.readFile = async function controlledExtractorRead(file, ...args) {
       if (phase === 'read-failure' && path.resolve(file) === f.filePath) throw new Error('F4 ordinary read refusal');
       return originalRead.call(fs.promises, file, ...args);
@@ -2876,7 +2885,10 @@ function baselineCases() {
       f.current().workingSourceSelections = {};
       assert.equal((await scan()).success, false, 'engaged verification still rejects extraction refusal');
       assert.equal(Object.values(f.current().workingSourceVerification)[0].status, 'failed');
-    } finally { budgets.readFileWithinBudget = originalBudgetRead; fs.promises.readFile = originalRead; clearTrackedTimers(); }
+    } finally {
+      if (ext === '.pptx') fs.promises.open = originalOpen;
+      budgets.readFileWithinBudget = originalBudgetRead; fs.promises.readFile = originalRead; clearTrackedTimers();
+    }
   }
 
   for (const ext of ['.sketch', '.afdesign', '.afphoto', '.afpub', '.pxd']) {

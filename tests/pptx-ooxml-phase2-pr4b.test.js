@@ -39,9 +39,9 @@ const rels = (...items) => `<?xml version="1.0"?><Relationships xmlns="${RELS}">
 
 // Minimal ZIP writer. `localCrc` writes a CRC-32 into the local header that
 // disagrees with the directory.
-function buildZip(entries) {
-  const locals = [], centrals = [];
-  let offset = 0;
+function buildZip(entries, prefix = Buffer.alloc(0)) {
+  const locals = [prefix], centrals = [];
+  let offset = prefix.length;
   for (const { name, data = '', method = 8, localCrc } of entries) {
     const bytes = Buffer.from(data), packed = method === 8 ? zlib.deflateRawSync(bytes) : bytes, nameBytes = Buffer.from(name);
     const local = Buffer.alloc(30), central = Buffer.alloc(46), crc = zlib.crc32(bytes) >>> 0;
@@ -148,6 +148,44 @@ async function scan(file, options = {}) {
   return { paths, notes, failures };
 }
 
+// Exercise the production admission loops and working-source publication with
+// synthetic project state. The parser reads a real file, while linked assets
+// are only observed at the staging boundary and never accessed on disk.
+function discovery(file) {
+  const staged = [], project = { id: 'p', status: 'watching', files: [{ path: file, ext: path.extname(file) }],
+    workingSourceVerification: { deck: {} } };
+  const current = () => true, noop = () => {};
+  const stage = (_, row) => { staged.push(row.path); return { changed: false }; };
+  const receipt = () => project.workingSourceVerification.deck;
+  const context = vm.createContext({
+    ...main, project, projectId: project.id, SCAN_ON_OPEN_EXTENSIONS: new Set(main.set('SCAN_ON_OPEN_EXTENSIONS')),
+    fs: { constants: fs.constants, promises: { access: noop }, existsSync: current },
+    getProjects: () => [project], mutateProject: (_, change) => change(project),
+    isBoundWatchingActivationCurrent: current, isAcceptedProjectFilePath: current,
+    isScanOnSaveEmbeddedPsdFile: () => false, hasWorkingSourceSelectionState: () => false,
+    getWorkingSourceMembership: () => null, isUnretainedExcludedScanSource: () => false,
+    beginWorkingSourceScan: () => ({ projectId: project.id, key: 'deck', current }),
+    workingSourceScanOperations: new Set(), workingSourceScanLeases: new Map(),
+    getWorkingSourceVerification: receipt, getAssetBaselineSourceRecoveryRouteKey: () => 'deck',
+    isWorkingSourceReceiptWriteBlocked: () => false, getDormantWorkingSourceReviewFacts: noop,
+    getWorkingSourceDiskIdentity: () => ({}), getAddFilesCurrentSourceDigest: () => 'stable',
+    retainReferencedPsdOutputs: noop, finishBaselinePsdOutputs: noop, completeProjectAssetBaselineScan: noop,
+    retireInterruptedWorkingSourceScan: noop, sendToRenderer: noop,
+    admitIllustratorRelationshipPathsForProject: noop, getPrimaryDesignAppFamilyForExt: noop,
+    buildAutoCaptureFileEntry: path => ({ path }), stageLiveObservedFile: stage, stagePrePackageFile: stage,
+    operationCurrent: current, getNormalizedPathSet: () => new Set(), pendingPaths: new Set(),
+    scanSkipper: () => () => false, IN_SCAN_BUFFER_EXTENSIONS: new Set(), isAutoCaptureExcludedPath: () => false,
+    noteDependencyOwner: noop, getExplicitCaptureAppFamily: noop, ownerNotes: [],
+  });
+  vm.runInContext(['runScanOnOpen', 'collectWorkingSourceScanEvidence', 'publishWorkingSourceScan'].map(mainFunction).join('\n'), context);
+  const doubleCheck = topLevel(/^  const doubleCheckStartedAt = /m, '  // Atomic merge:');
+  return {
+    receipt, staged,
+    watch: () => context.runScanOnOpen(project.id, file, null, { current }, { workingSourceLease: {}, establishBaseline: false }),
+    prePackage: () => vm.runInContext(`(async () => {\n${doubleCheck}\n})()`, context),
+  };
+}
+
 async function reviewPlan(files, portablePictures = false, context = main) {
   const rows = files.map(file => ({ path: file, name: path.basename(file), ext: path.extname(file) }));
   const entries = rows.map(row => ({
@@ -207,16 +245,24 @@ test('watching .pptx and .pptm scans: local links survive remote ones, and stric
   await assert.rejects(reviewPlan([remote]), error => error.code === 'package_relationship_invalid');
 });
 
-test('a scan does not read a presentation whole', async t => {
-  const dir = tempDir(t), file = path.join(dir, 'Deck.pptx');
-  fs.writeFileSync(file, buildZip([...deck(rel('rId1', 'image', `${S}/a.png`)), { name: 'ppt/media/movie.mp4', data: Buffer.alloc(8 * 1024 * 1024), method: 0 }]));
-  const realAllocate = Buffer.allocUnsafe;
-  let largest = 0;
-  t.after(() => { Buffer.allocUnsafe = realAllocate; });
-  Buffer.allocUnsafe = size => { largest = Math.max(largest, size); return realAllocate.call(Buffer, size); };
-  try { assert.deepEqual((await scan(file, { strict: true })).paths, [`${S}/a.png`]); }
-  finally { Buffer.allocUnsafe = realAllocate; }
-  assert.ok(largest < 1024 * 1024, `allocated ${largest} bytes at once`);
+test('watching streams ordinary and prefixed .pptx archives, preserving local links beside remote ones', async t => {
+  const file = path.join(tempDir(t), 'Deck.pptx');
+  const entries = deck(rel('r1', 'video', 'https://example.invalid/v'), rel('r2', 'image', S + '/a.png'));
+  const movie = { name: 'ppt/media/movie.mp4', data: Buffer.alloc(8 * 1024 * 1024), method: 0 };
+  for (const prefix of [Buffer.alloc(0), Buffer.from('prefix')]) {
+    fs.writeFileSync(file, buildZip([...entries, movie], prefix));
+    const realAllocate = Buffer.allocUnsafe;
+    let largest = 0;
+    Buffer.allocUnsafe = size => { largest = Math.max(largest, size); return realAllocate.call(Buffer, size); };
+    try {
+      assert.deepEqual(await scan(file, { strict: true }), {
+        paths: [S + '/a.png'], notes: ['unsupported-declared-link-uri'], failures: 0,
+      });
+    } finally { Buffer.allocUnsafe = realAllocate; }
+    assert.ok(largest < 1024 * 1024, `allocated ${largest} bytes at once`);
+    fs.writeFileSync(file, buildZip([...entries, { name: 'PPT/VBAPROJECT.BIN' }], prefix));
+    await assert.rejects(scan(file, { strict: true }), error => error.code === 'CRATE_ZIP_STRICT_VALIDATION');
+  }
 });
 
 test('linked video, audio and workbooks are admitted for PowerPoint documents only, and polling sets are unchanged', () => {
@@ -240,6 +286,45 @@ test('linked video, audio and workbooks are admitted for PowerPoint documents on
   assert.equal(mainSource.split('if (!isAdmissibleLinkedAssetExtension(file.ext, lpExt)) continue;').length, 2);
 });
 
+test('both admission paths keep raw .ppt matches design-only and admit structured media', async t => {
+  const file = path.join(tempDir(t), 'mixed.ppt');
+  const raw = ['raw.png', 'raw.mp4', 'raw.mov', 'raw.xlsx', 'both.mov'].map(name => S + '/' + name);
+  const declared = ['both.mov', 'clip.mp4', 'sheet.xlsx'].map(name => S + '/' + name);
+  fs.writeFileSync(file, buildPpt(container(0x03e8, record(0x0fa8, Buffer.from(raw.join('\0') + '\0')),
+    ...declared.map(target => container(0x1005, cstring(target))))));
+  const expected = [raw[0], ...declared];
+  // Include a workbook even if the raw matcher does not currently recognize it.
+  assert.deepEqual((await scan(file, { validatedRegexResult: { paths: raw } })).paths, expected);
+  const f = discovery(file);
+  assert.equal((await f.watch()).success, true);
+  assert.deepEqual(f.staged, expected);
+  assert.deepEqual(Array.from(f.receipt().requiredReferences, ref => ref.path), expected);
+  f.staged.length = 0;
+  await f.prePackage();
+  assert.deepEqual(f.staged, expected);
+});
+
+test('OLE2 read failure keeps raw capture and the last structured working-source reference', async t => {
+  const file = path.join(tempDir(t), 'old.ppt'), linked = S + '/clip.mov', raw = S + '/raw.png';
+  fs.writeFileSync(file, buildPpt(container(0x1005, cstring(linked), record(0x0fa8, Buffer.from(raw + '\0')))));
+  const f = discovery(file);
+  assert.equal((await f.watch()).success, true);
+  assert.equal(f.receipt().status, 'scanned');
+  assert.deepEqual(f.staged, [raw, linked]);
+  f.staged.length = 0;
+  const open = fs.promises.open;
+  t.mock.method(fs.promises, 'open', async (name, ...args) => {
+    if (name === file) throw new Error('OLE2 read refusal');
+    return open(name, ...args);
+  });
+  assert.equal((await f.watch()).success, true);
+  assert.deepEqual(f.staged, [raw]);
+  assert.equal(f.receipt().status, 'failed');
+  assert.equal(f.receipt().reason, 'source-verification-unavailable');
+  assert.deepEqual(Array.from(f.receipt().requiredReferences, ref => ref.path), [raw, linked]);
+  await assert.rejects(scan(file, { strict: true }), /OLE2 read refusal/);
+});
+
 test('watching .ppt scans add the UTF-16LE OLE2 links; Quick Package still reports none', async t => {
   const dir = tempDir(t), file = path.join(dir, 'old.ppt');
   fs.writeFileSync(file, buildPpt(container(0x03e8, container(0x0409,
@@ -252,29 +337,40 @@ test('watching .ppt scans add the UTF-16LE OLE2 links; Quick Package still repor
   assert.deepEqual(await scan(file, { strict: true }), { paths: links, notes: ['unsupported-declared-link-uri'], failures: 0 });
   assert.deepEqual(await new PowerPointParser().extractAssets(file), []);
 
-  // A text-only, damaged or symlinked file keeps the raw results it had before.
+  // Text-only content is supported. Lenient capture salvages raw paths after a refusal.
   fs.writeFileSync(file, `synthetic ${S}/raw.png\n`);
   assert.deepEqual(await scan(file, { strict: true }), { paths: [`${S}/raw.png`], notes: [], failures: 0 });
   fs.symlinkSync(file, path.join(dir, 'link.ppt'));
-  assert.deepEqual(await scan(path.join(dir, 'link.ppt')), { paths: [`${S}/raw.png`], notes: ['presentation-links-unverified'], failures: 0 });
+  assert.deepEqual(await scan(path.join(dir, 'link.ppt')), { paths: [`${S}/raw.png`], notes: ['presentation-links-unverified'], failures: 1 });
+  await assert.rejects(scan(path.join(dir, 'link.ppt'), { strict: true }), error => error.code === 'CRATE_PARSER_ADMISSION_LIMIT');
   fs.writeFileSync(file, Buffer.concat([Buffer.from('d0cf11e0a1b11ae1', 'hex'), Buffer.alloc(600), Buffer.from(`${S}/raw.png\0`)]));
-  assert.deepEqual(await scan(file, { strict: true }), { paths: [`${S}/raw.png`], notes: ['presentation-links-unverified'], failures: 0 });
+  assert.deepEqual(await scan(file), { paths: [`${S}/raw.png`], notes: ['presentation-links-unverified'], failures: 1 });
+  await assert.rejects(scan(file, { strict: true }), error => error.code === 'legacy_presentation_invalid');
 });
 
-test('review planning and packaging stream the same bytes and fingerprint as the buffered rewrite', async t => {
+test('review and package match the buffered rewrite, with persisted portable pictures only for .pptx', async t => {
   const dir = tempDir(t), png = path.join(dir, 'a b.png'), clip = path.join(dir, 'clip.mp4');
   fs.writeFileSync(png, PNG);
   fs.writeFileSync(clip, Buffer.alloc(3000, 3));
   for (const ext of ['.pptx', '.pptm']) {
-    for (const portablePictures of [false, true]) {
+    for (const packagePortablePictures of [false, true]) {
+      const settings = vm.runInNewContext(`(${mainFunction('getRelevantPackageReviewSettings')})()`, {
+        store: { get: () => ({ packagePortablePictures }) }, sanitizeNamingTemplate: () => '', getPackageOutputLayoutModeFromSettings: () => 'organized',
+      });
+      const portablePictures = packagePortablePictures && ext === '.pptx';
       const file = path.join(dir, `Deck${ext}`), source = buildZip(deck(rel('rId1', 'image', 'a%20b.png'), rel('rId2', 'video', clip)));
       fs.writeFileSync(file, source);
-      const reviewed = await reviewPlan([file, png, clip], portablePictures), pictureData = portablePictures ? { [png]: PNG } : {};
+      const reviewed = await reviewPlan([file, png, clip], settings.portablePictures);
+      assert.equal(reviewed.references.portablePictures, portablePictures);
+      assert.deepEqual(Array.from(reviewed.references.pictureInputs, input => input.path), portablePictures ? [png] : []);
+      const pictureData = portablePictures ? { [png]: PNG } : {};
       const expected = rewriteLinks(source, file, reviewed.references.replacements, { portablePictures, pictureData });
       assert.equal(reviewed.references.outputFingerprint, `${expected.length}:${crypto.createHash('sha256').update(expected).digest('hex')}`);
       for (const descriptorBound of [true, false]) {
         const output = await packageDeck(file, reviewed, pictureData, descriptorBound);
         assert.equal(Buffer.compare(output, expected), 0);
+        assert.equal(readArchive(output).some(entry => entry.name.startsWith('ppt/media/crate-portable-')), portablePictures);
+        assert.deepEqual(inspectLinks(output, file).map(link => link.target), [reviewed.references.replacements[png], reviewed.references.replacements[clip]]);
         const part = bytes => readArchive(bytes).find(entry => entry.name === 'ppt/vbaProject.bin').data;
         assert.equal(Buffer.compare(part(output), part(source)), 0);
       }
@@ -341,17 +437,20 @@ test('a presentation over 1 MiB that is not a ZIP is checked for links, not refu
   } finally { await handle.close(); }
 });
 
-test('a scan reports a failed first read, and admits a file larger than the two bytes it checks', async t => {
-  const budgets = require('../parsers/admission-budgets'), realRead = budgets.readFileWithinBudget;
-  const dir = tempDir(t), file = path.join(dir, 'Deck.pptx');
+test('watching propagates ZIP read refusals without using the bounded whole-file reader', async t => {
+  const file = path.join(tempDir(t), 'Deck.pptx');
   fs.writeFileSync(file, buildZip(deck(rel('rId1', 'image', `${S}/a.png`))));
+  const fallback = t.mock.method(require('../parsers/admission-budgets'), 'readFileWithinBudget');
   assert.deepEqual(await scan(file, { strict: true }), { paths: [`${S}/a.png`], notes: [], failures: 0 });
-  t.after(() => { budgets.readFileWithinBudget = realRead; });
-  budgets.readFileWithinBudget = () => { throw new Error('synthetic read refusal'); };
-  try {
-    assert.deepEqual(await scan(file), { paths: [], notes: ['presentation-links-unverified'], failures: 1 });
-    await assert.rejects(scan(file, { strict: true }), /synthetic read refusal/);
-  } finally { budgets.readFileWithinBudget = realRead; }
+  const open = fs.promises.open;
+  t.mock.method(fs.promises, 'open', async (name, ...args) => {
+    const handle = await open(name, ...args);
+    if (name === file) handle.read = async () => { throw new Error('synthetic read refusal'); };
+    return handle;
+  });
+  assert.deepEqual(await scan(file), { paths: [], notes: ['presentation-links-unverified'], failures: 1 });
+  await assert.rejects(scan(file, { strict: true }), /synthetic read refusal/);
+  assert.equal(fallback.mock.callCount(), 0);
 });
 
 test('many picture edits in one slide keep their order and offsets', async t => {

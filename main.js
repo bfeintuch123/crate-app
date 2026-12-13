@@ -28677,20 +28677,27 @@ async function extractLinkedAssetsRegex(filePath, options = {}) {
 
 /**
  * Legacy PowerPoint extractor. The raw byte scan cannot see the UTF-16LE paths
- * of the binary format, so also read the link records of the OLE2 container. A
- * container that cannot be read adds an unresolved note and keeps the raw
- * results, which is all an earlier scan of the same file returned.
+ * of the binary format, so also read the link records of the OLE2 container.
  */
 async function extractLinkedAssetsLegacyPowerPoint(filePath, options = {}) {
-  const results = new Set(await extractLinkedAssetsRegex(filePath, options));
+  // Filter before merging so only structured links can use the expanded media
+  // list in scan-on-open and pre-package, even if both scans find the same path.
+  const results = new Set();
+  for (const rawPath of await extractLinkedAssetsRegex(filePath, options)) {
+    if (DESIGN_FILE_EXTENSIONS.has(path.extname(rawPath).toLowerCase())) results.add(rawPath);
+  }
   try {
     let unresolved = false;
     const { inspectLegacyPowerPointLinks } = require('./parsers/powerpoint');
     const links = await inspectLegacyPowerPointLinks(filePath, { onUnresolvedLink: () => { unresolved = true; } });
     for (const linkedPath of links || []) results.add(linkedPath);
     if (unresolved) options.onUnresolvedDependency?.('unsupported-declared-link-uri');
-  } catch (_) {
+  } catch (error) {
+    // Non-OLE2 content returns null. A refusal leaves the raw scan usable only
+    // for lenient capture and must not certify a complete working-source scan.
     options.onUnresolvedDependency?.('presentation-links-unverified');
+    if (options.strict === true) throw error;
+    options.onOrdinaryScanFailure?.();
   }
   return [...results];
 }
@@ -29697,20 +29704,14 @@ async function extractLinkedAssetsZipMedia(filePath, options = {}) {
     const message = 'Presentation is too large to inspect safely.';
     let archive = null;
     try {
-      // The first two bytes decide: a ZIP is never read whole, only its
-      // directory and relationship parts. Anything else takes the bounded
-      // whole-file check, which refuses what is not a presentation.
-      let isZip = false, source = null;
-      try {
-        source = require('./parsers/admission-budgets').readFileWithinBudget(filePath, header => {
-          isZip = header.toString('latin1') === 'PK';
-          return isZip ? -1 : MAX_PARSE_FILE_SIZE;
-        }, message);
-      } catch (error) {
-        if (!isZip) throw error;
-      }
-      if (isZip) archive = await require('./parsers/zip-reader').openZipArchiveAsync(filePath, { message, strictOpc: true });
-      if (isZip && !archive) throw Object.assign(new Error('invalid_archive'), { code: 'package_relationship_invalid' });
+      // Only the directory identifies a ZIP: valid archives can have a prefix.
+      archive = await require('./parsers/zip-reader').openZipArchiveAsync(filePath, { message, strictOpc: true });
+      // Bound the non-ZIP fallback. A rejected PK container must not fall
+      // through to a whole-file read or a less restrictive parser.
+      const source = archive ? null : require('./parsers/admission-budgets').readFileWithinBudget(filePath, header => {
+        if (header.toString('latin1') === 'PK') throw Object.assign(new Error('invalid_archive'), { code: 'package_relationship_invalid' });
+        return MAX_PARSE_FILE_SIZE;
+      }, message);
       let skippedRemote = false;
       // A remote link does not hide the local ones. Packaging still refuses it.
       const links = archive
@@ -37826,6 +37827,8 @@ async function buildAuthoritativePackagePlan(
       const replacements = Object.create(null);
       const pictureInputs = [];
       const pictureData = Object.create(null);
+      // Package Review offers portable pictures only for .pptx, even in a mixed package.
+      const portablePictures = entries[index].ext === '.pptx' && packageSettings.portablePictures === true;
       for (const link of links) {
         // A linked font is never an ordinary output, and every link must be
         // rewritten to a packaged copy, so the presentation cannot be packaged.
@@ -37835,14 +37838,13 @@ async function buildAuthoritativePackagePlan(
         if (matches.length !== 1) throw new PackageReviewChangedError();
         const relative = path.posix.relative(path.posix.dirname(input.relativePath), matches[0].relativePath);
         replacements[link.resolvedPath] = relative.split('/').map(encodeURIComponent).join('/');
-        if (packageSettings.portablePictures === true && /\/image$/.test(link.type)) {
+        if (portablePictures && /\/image$/.test(link.type)) {
           const linkedIndex = matches[0].entryIndex;
           pictureData[link.resolvedPath] = readStablePackageReviewBuffer(files[linkedIndex].path, entries[linkedIndex].sourceFingerprint);
           pictureInputs.push({ path: link.resolvedPath, entryIndex: linkedIndex });
         }
       }
       // Computes the rewritten file's fingerprint without keeping or writing it.
-      const portablePictures = packageSettings.portablePictures === true;
       const { contentFingerprint } = await rewriteOoxmlLinksToStream(
         archive, files[index].path, replacements, null, { portablePictures, pictureData });
       input.portableReferences = { replacements, portablePictures, pictureInputs, outputFingerprint: contentFingerprint };
@@ -39058,6 +39060,7 @@ async function materializeRelinkedPresentation(reviewedSource, documentPath, por
         return rewriteOoxmlLinksToStream(archive, documentPath, replacements, async chunk => {
           for (let offset = 0; offset < chunk.length;) {
             const { bytesWritten } = await spool.write(chunk, offset, chunk.length - offset, position);
+            if (bytesWritten <= 0) throw new PackageTransactionInvariantError();
             offset += bytesWritten; position += bytesWritten;
           }
         }, { sourcePath, portablePictures: portablePictures === true, pictureData });
