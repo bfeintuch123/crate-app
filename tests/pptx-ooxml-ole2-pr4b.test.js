@@ -273,6 +273,46 @@ test('rewriteLinksToStream refuses a plan over its memory limit before writing',
   assert.equal(writes, 0);
 });
 
+test('added pictures and the content types part count towards the plan limit before they are built', async t => {
+  const MIB = 1024 * 1024, dir = tempDir(t), file = path.join(dir, 'd.pptx');
+  const entries = typesSize => {
+    const [types, ...rest] = deckEntries(), [head, tail] = types.data.split('<Default');
+    const data = `${head}<!--${'a'.repeat(typesSize - types.data.length - 7)}--><Default${tail}`;
+    for (let i = 0; i < 16; i += 1) rest.push({ name: `ppt/slides/_rels/movie${i}.xml.rels`, data: rels(rel('rId1', `${OFFICE}/video`, 'file:///assets/long.mov')) });
+    return [{ ...types, data }, ...rest];
+  };
+  const options = { portablePictures: true, pictureData: { '/assets/a.png': PNG } };
+  const realFrom = Buffer.from;
+  t.after(() => { Buffer.from = realFrom; });
+  // The relationship parts alone stay 2 MiB under the 64 MiB plan limit in the
+  // first row; the second leaves no room for one more override in the part.
+  for (const [typesSize, targetSize, refusal] of [
+    [3 * MIB, 62 * MIB / 16, /rewrite_plan_too_large/],
+    [4 * MIB - 50, 8, /relationship_part_too_large/],
+    [3 * MIB, 8, null],
+  ]) {
+    const source = buildZip(entries(typesSize)), replacements = { ...REPLACEMENTS, '/assets/long.mov': 'm'.repeat(targetSize) };
+    fs.writeFileSync(file, source);
+    const archive = await openZipArchiveAsync(file, { strictOpc: true }), chunks = [];
+    let typesBuilt = 0;
+    Buffer.from = function from(value, ...rest) {
+      if (typeof value === 'string' && value.includes('<Types ')) typesBuilt += 1;
+      return Reflect.apply(realFrom, Buffer, [value, ...rest]);
+    };
+    const rewrite = rewriteLinksToStream(archive, file, replacements, chunk => { chunks.push(chunk); }, options);
+    try {
+      if (refusal) await assert.rejects(rewrite, refusal);
+      else await rewrite;
+    } finally {
+      Buffer.from = realFrom;
+      await archive.close();
+    }
+    assert.equal(typesBuilt, refusal ? 0 : 1);
+    if (refusal) assert.equal(chunks.length, 0);
+    else assert.equal(Buffer.compare(Buffer.concat(chunks), rewriteLinks(source, file, replacements, options)), 0);
+  }
+});
+
 test('rewriteLinksToStream reads a deck once over whatever order its directory lists the entries in', async t => {
   const dir = tempDir(t), file = path.join(dir, 'd.pptx'), entries = deckEntries();
   for (let i = 0; i < 400; i += 1) entries.push({ name: `ppt/media/part${i}.bin`, data: Buffer.alloc(2000, i % 251), method: 0 });

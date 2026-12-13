@@ -282,8 +282,10 @@ function partFinder(entries) {
   for (const entry of entries) { const key = entry.name.toLowerCase(); exact.set(entry.name, entry); folded.set(key, folded.has(key) ? null : entry); }
   return name => exact.get(name) || folded.get(name.toLowerCase()) || null;
 }
-// Counted per planned edit, on top of its text.
+// Counted per planned edit, on top of its text, and per added picture, on top
+// of its name in both ZIP headers and in the plan.
 const PLANNED_EDIT_OVERHEAD = 64;
+const PLANNED_PICTURE_OVERHEAD = 1024;
 // Inserts each edit's text; `edits` is ordered last offset first.
 function applyOwnerEdits(xml, edits) {
   for(const edit of edits)xml=xml.slice(0,edit.offset)+edit.value+xml.slice(edit.offset);
@@ -294,7 +296,8 @@ function applyOwnerEdits(xml, edits) {
 // rewrite share one implementation. Returns null when nothing is added.
 // Owner parts (slides) are returned as edits, not as rewritten XML, so a plan
 // does not hold every changed slide. `admit` is told the size of whatever the
-// plan keeps, before it is kept, and may throw.
+// plan keeps, before it is kept, and may throw; for the content types part,
+// which grows with every picture, it is also told the size of the whole part.
 function* planPictureCopies(links, find, pictureData, admit = () => {}) {
   for (const link of links) {
     if (![...OFFICE_REL_NAMESPACES].some(uri => link.type === uri + '/image')) throw invalid('unsupported_picture_relationship_type');
@@ -330,7 +333,7 @@ function* planPictureCopies(links, find, pictureData, admit = () => {}) {
       if(!Object.hasOwn(pictureData,link.resolvedPath))throw invalid('portable_picture_bytes_unavailable');
       const bytes=pictureData[link.resolvedPath],type=pictureType(bytes),digest=crypto.createHash('sha256').update(bytes).digest('hex');
       let media=mediaByDigest.get(digest);
-      if(!media){let suffix=0;do{media=`ppt/media/crate-portable-${digest}${suffix?'-'+suffix:''}.${type.extension}`;suffix++;}while(find(media)||additions.some(e=>e.name===media));mediaByDigest.set(digest,media);additions.push(newArchiveEntry(media));updates.set(media,bytes);contentOverrides.push({name:media,mime:type.mime});}
+      if(!media){let suffix=0;do{media=`ppt/media/crate-portable-${digest}${suffix?'-'+suffix:''}.${type.extension}`;suffix++;}while(find(media)||additions.some(e=>e.name===media));admit(media.length*3+PLANNED_PICTURE_OVERHEAD);mediaByDigest.set(digest,media);additions.push(newArchiveEntry(media));updates.set(media,bytes);contentOverrides.push({name:media,mime:type.mime});}
       let index=1,id;do{id='rIdCratePortable'+index++;}while(ids.has(id));ids.add(id);
       const relPrefix=relationships.root.name.includes(':')?relationships.root.name.split(':')[0]+':':'';
       const newRel=`<${relPrefix}Relationship Id="${id}" Type="${escapeXml(link.type)}" Target="${escapeXml(path.posix.relative(path.posix.dirname(owner),media))}"/>`;
@@ -345,7 +348,9 @@ function* planPictureCopies(links, find, pictureData, admit = () => {}) {
   if(!additions.length)return null;
   const typesEntry=locate('[Content_Types].xml');let types=yield typesEntry;const parsedTypes=partXml(types);if(parsedTypes.root.uri!==CONTENT_NS||parsedTypes.root.local!=='Types'||parsedTypes.root.selfClosing)throw invalid('invalid_content_types');
   const prefix=parsedTypes.root.name.includes(':')?parsedTypes.root.name.split(':')[0]+':':'';
-  const newTypes=contentOverrides.map(item=>`<${prefix}Override PartName="/${escapeXml(item.name)}" ContentType="${item.mime}"/>`).join('');
+  const newType=item=>`<${prefix}Override PartName="/${escapeXml(item.name)}" ContentType="${item.mime}"/>`;
+  const typesSize=contentOverrides.reduce((size,item)=>size+Buffer.byteLength(newType(item)),Buffer.byteLength(types));admit(typesSize,typesSize);
+  const newTypes=contentOverrides.map(newType).join('');
   types=types.slice(0,parsedTypes.rootClose)+newTypes+types.slice(parsedTypes.rootClose);updates.set(typesEntry.name,Buffer.from(types));
   return {updates,ownerEdits,additions};
 }
@@ -583,7 +588,7 @@ function outputDirectoryEnd(count, size, offset) {
 // the caller's picture bytes, counts towards MAX_PLANNED_BYTES.
 async function planArchiveRewrite(archive, links, linkedParts, replacements, options) {
   const updates = new Map(); let ownerEdits = new Map(), additions = [], planned = 0;
-  const admit = bytes => { planned += bytes; if (planned > MAX_PLANNED_BYTES) throw invalid('rewrite_plan_too_large'); };
+  const admit = (bytes, partSize = 0) => { if (partSize > MAX_XML) throw invalid('relationship_part_too_large'); planned += bytes; if (planned > MAX_PLANNED_BYTES) throw invalid('rewrite_plan_too_large'); };
   for (const [name, part] of linkedParts) { const xml = rewritePartTargets(part.xml, part.links, replacements); admit(Buffer.byteLength(xml)); updates.set(name, Buffer.from(xml)); }
   const pictures = options.portablePictures === true ? pictureLinks(links) : [];
   if (pictures.length) {
