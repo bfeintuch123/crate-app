@@ -36483,11 +36483,10 @@ function readStablePackageReviewBuffer(sourcePath, expectedFingerprint) {
 
 // Presentations whose links are rewritten to the packaged copies.
 const PACKAGE_RELINKED_PRESENTATION_EXTENSIONS = new Set(['.pptx', '.pptm']);
-const PACKAGE_NON_ZIP_PRESENTATION_BYTES = 1024 * 1024;
 
 // Runs `read` with a strictly validated archive of one reviewed presentation,
 // and refuses the result unless the file is the reviewed one before, at and
-// after the open. `read` receives null for a small file that is not a ZIP.
+// after the open. `read` receives null for a file that is not a ZIP.
 async function withReviewedPresentationArchive(sourcePath, expectedFingerprint, read) {
   const isReviewed = () => packageReviewFingerprintsMatch(expectedFingerprint, getPackageReviewSourceFingerprint(sourcePath));
   if (!isReviewed()) throw new PackageReviewChangedError();
@@ -37822,8 +37821,7 @@ async function buildAuthoritativePackagePlan(
     await withReviewedPresentationArchive(files[index].path, entries[index].sourceFingerprint, async archive => {
       const links = archive
         ? await inspectOoxmlLinksFromArchive(archive, files[index].path)
-        : inspectOoxmlLinks(require('./parsers/admission-budgets').readFileWithinBudget(
-          files[index].path, PACKAGE_NON_ZIP_PRESENTATION_BYTES, ZIP_INSPECTION_MESSAGE), files[index].path);
+        : inspectOoxmlLinks(readStablePackageReviewBuffer(files[index].path, entries[index].sourceFingerprint), files[index].path);
       if (!links.length) return;
       const replacements = Object.create(null);
       const pictureInputs = [];
@@ -39020,6 +39018,8 @@ async function copyReviewedPackageSource(
 // An owner-only file that has no name once this returns, so it disappears with
 // its handle however packaging ends.
 async function openPrivatePackageSpool() {
+  // The temporary folder can be cleared while Crate runs.
+  await fs.promises.mkdir(os.tmpdir(), { recursive: true, mode: OWNER_ONLY_DIR_MODE });
   const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'crate-presentation-'));
   let handle = null;
   try {

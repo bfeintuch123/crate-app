@@ -107,9 +107,12 @@ function topLevel(pattern, end) {
 const mainFunction = name => topLevel(new RegExp(`^(?:async )?function\\*? ${name}\\(`, 'm'), '\n}\n');
 const mainConst = name => topLevel(new RegExp(`^const ${name} = `, 'm'), ';\n');
 
-const main = (() => {
+// `parserOverrides` replaces exports of parsers/ooxml-links, as the main.js harness does.
+function loadMain(parserOverrides = null) {
+  const realRequire = createRequire(mainFile);
   const context = vm.createContext({
-    fs, path, os, crypto, Buffer, setImmediate, console: { log() {}, warn() {}, error() {} }, require: createRequire(mainFile),
+    fs, path, os, crypto, Buffer, setImmediate, console: { log() {}, warn() {}, error() {} },
+    require: request => (parserOverrides && request === './parsers/ooxml-links' ? { ...realRequire(request), ...parserOverrides } : realRequire(request)),
     MAX_PARSE_FILE_SIZE: 300 * 1024 * 1024, EMBEDDED_MEDIA_EXTENSIONS: new Set(),
     runAddFilesRegexWorker: () => { throw new Error('unexpected-worker-call'); },
     isGatedFontFile: () => false, isGatedFontPath: () => false, planFontOutputs: () => null, extractEmbeddedMedia: async () => [],
@@ -119,8 +122,8 @@ const main = (() => {
   vm.runInContext([
     ...mainSource.split('\n').filter(line => /^const \{[^}]*\} = require\('\.\/parsers\/(?:linked-asset-matcher|ooxml-links|zip-reader)'\);$/.test(line)),
     ...['DESIGN_FILE_EXTENSIONS', 'PRIMARY_DESIGN_EXTENSIONS', 'SCAN_ON_OPEN_EXTENSIONS', 'STRICT_ZIP_ASSET_BASELINE_EXTENSIONS',
-      'POWERPOINT_DOCUMENT_EXTENSIONS', 'POWERPOINT_LINKED_MEDIA_EXTENSIONS', 'ZIP_INSPECTION_MESSAGE', 'OWNER_ONLY_FILE_MODE',
-      'PACKAGE_RELINKED_PRESENTATION_EXTENSIONS', 'PACKAGE_NON_ZIP_PRESENTATION_BYTES', 'PACKAGE_PRESENTATION_EXTENSIONS',
+      'POWERPOINT_DOCUMENT_EXTENSIONS', 'POWERPOINT_LINKED_MEDIA_EXTENSIONS', 'ZIP_INSPECTION_MESSAGE', 'OWNER_ONLY_FILE_MODE', 'OWNER_ONLY_DIR_MODE',
+      'PACKAGE_RELINKED_PRESENTATION_EXTENSIONS', 'PACKAGE_PRESENTATION_EXTENSIONS',
       'MAX_PACKAGE_PLAN_PATH_ALLOCATION_ATTEMPTS'].map(mainConst),
     ...['PackageReviewChangedError', 'PackageTransactionInvariantError', 'PresentationFontLinkError'].map(name => topLevel(new RegExp(`^class ${name} `, 'm'), '\n}\n')),
     ...['extractLinkedAssets', 'extractLinkedAssetsRegex', 'extractLinkedAssetsLegacyPowerPoint', 'extractLinkedAssetsZipMedia',
@@ -132,7 +135,8 @@ const main = (() => {
       'buildAuthoritativePackagePlan'].map(mainFunction),
   ].join('\n'), context, { filename: mainFile });
   return { ...context, set: name => [...vm.runInContext(name, context)] };
-})();
+}
+const main = loadMain();
 const isChanged = error => error?.code === 'package_review_changed';
 
 async function scan(file, options = {}) {
@@ -144,13 +148,13 @@ async function scan(file, options = {}) {
   return { paths, notes, failures };
 }
 
-async function reviewPlan(files, portablePictures = false) {
+async function reviewPlan(files, portablePictures = false, context = main) {
   const rows = files.map(file => ({ path: file, name: path.basename(file), ext: path.extname(file) }));
   const entries = rows.map(row => ({
-    identity: { kind: 'file', normalizedPath: main.normalizeTrackedFilePath(row.path) },
-    sourceFingerprint: main.getPackageReviewSourceFingerprint(row.path), displayName: row.name, ext: row.ext, embedded: false,
+    identity: { kind: 'file', normalizedPath: context.normalizeTrackedFilePath(row.path) },
+    sourceFingerprint: context.getPackageReviewSourceFingerprint(row.path), displayName: row.name, ext: row.ext, embedded: false,
   }));
-  const plan = await main.buildAuthoritativePackagePlan(rows, entries, { outputLayoutMode: 'organized', portablePictures }, 'Out');
+  const plan = await context.buildAuthoritativePackagePlan(rows, entries, { outputLayoutMode: 'organized', portablePictures }, 'Out');
   return { fingerprint: entries[0].sourceFingerprint, references: plan.reviewedSourceInputs[0].portableReferences };
 }
 
@@ -300,6 +304,54 @@ test('review planning and packaging refuse changed sources and strict violations
   // A link to a file outside the package stays a changed review.
   fs.writeFileSync(file, buildZip(deck(rel('rId1', 'image', 'missing.png'))));
   await assert.rejects(reviewPlan([file, png]), isChanged);
+});
+
+test('packaging a relinked deck recreates a temporary folder that was removed', async t => {
+  const dir = tempDir(t), png = path.join(dir, 'a.png'), file = path.join(dir, 'Deck.pptx'), gone = path.join(dir, 'removed', 'tmp');
+  fs.writeFileSync(png, PNG);
+  const source = buildZip(deck(rel('rId1', 'image', 'a.png')));
+  fs.writeFileSync(file, source);
+  const reviewed = await reviewPlan([file, png]), expected = rewriteLinks(source, file, reviewed.references.replacements);
+  const realTmpdir = os.tmpdir;
+  t.after(() => { os.tmpdir = realTmpdir; });
+  os.tmpdir = () => gone;
+  try {
+    for (const descriptorBound of [true, false]) {
+      fs.rmSync(path.dirname(gone), { recursive: true, force: true });
+      assert.equal(Buffer.compare(await packageDeck(file, reviewed, {}, descriptorBound), expected), 0);
+      assert.deepEqual(fs.readdirSync(gone), [], 'no spool is left behind');
+    }
+  } finally { os.tmpdir = realTmpdir; }
+});
+
+test('a presentation over 1 MiB that is not a ZIP is checked for links, not refused by a size limit', async t => {
+  const dir = tempDir(t), file = path.join(dir, 'Deck.pptx'), bytes = fill => Buffer.alloc(2 * 1024 * 1024, fill);
+  fs.writeFileSync(file, bytes(0x31));
+  await assert.rejects(reviewPlan([file]), error => error.code === 'package_relationship_invalid');
+  // With the link-free containers of the main.js harness the review succeeds,
+  // and a change during the copy is what stops the package.
+  const inspected = [];
+  const harness = loadMain({ inspectLinks: buffer => { inspected.push(buffer.length); return []; } });
+  const { fingerprint, references } = await reviewPlan([file], false, harness);
+  assert.deepEqual([references, inspected], [undefined, [2 * 1024 * 1024]]);
+  const handle = await fs.promises.open(file, 'r');
+  try {
+    await assert.rejects(harness.withStableReviewedPackageSource({ sourcePath: file, expectedFingerprint: fingerprint, handle },
+      async () => fs.writeFileSync(file, bytes(0x32))), isChanged);
+  } finally { await handle.close(); }
+});
+
+test('a scan reports a failed first read, and admits a file larger than the two bytes it checks', async t => {
+  const budgets = require('../parsers/admission-budgets'), realRead = budgets.readFileWithinBudget;
+  const dir = tempDir(t), file = path.join(dir, 'Deck.pptx');
+  fs.writeFileSync(file, buildZip(deck(rel('rId1', 'image', `${S}/a.png`))));
+  assert.deepEqual(await scan(file, { strict: true }), { paths: [`${S}/a.png`], notes: [], failures: 0 });
+  t.after(() => { budgets.readFileWithinBudget = realRead; });
+  budgets.readFileWithinBudget = () => { throw new Error('synthetic read refusal'); };
+  try {
+    assert.deepEqual(await scan(file), { paths: [], notes: ['presentation-links-unverified'], failures: 1 });
+    await assert.rejects(scan(file, { strict: true }), /synthetic read refusal/);
+  } finally { budgets.readFileWithinBudget = realRead; }
 });
 
 test('many picture edits in one slide keep their order and offsets', async t => {
