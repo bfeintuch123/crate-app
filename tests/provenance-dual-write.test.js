@@ -22054,7 +22054,7 @@ test('lastused-poll broad discovery outside session scope is quarantined', async
       return { stdout: '' };
     }
     if (kind === 'execFile' && command === '/usr/bin/mdfind') {
-      return { stdout: `${filePath}\n` };
+      return { stdout: formatBulkSpotlightOutput([filePath]) };
     }
     return { stdout: '' };
   });

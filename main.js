@@ -458,7 +458,7 @@ function safeTempScriptName(name) {
 }
 
 async function runOsascriptInPrivateTemp(buildScripts, entryScriptName, options = {}) {
-  const { language, ...executionOptions } = options;
+  const { language, isCurrent, ...executionOptions } = options;
   if (language !== undefined && language !== 'JavaScript') throw new Error('Unsupported temporary script language');
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), TEMP_SCRIPT_DIR_PREFIX));
   const resolveScriptPath = (name) => path.join(tempDir, safeTempScriptName(name));
@@ -482,6 +482,10 @@ async function runOsascriptInPrivateTemp(buildScripts, entryScriptName, options 
       throw new Error('Missing temporary entry script');
     }
 
+    // The caller's right to run this can lapse while the files above are written.
+    if (typeof isCurrent === 'function' && !isCurrent()) {
+      throw Object.assign(new Error('Temporary script cancelled'), { code: 'CRATE_SCRIPT_CANCELLED' });
+    }
     return await execFileAsync('/usr/bin/osascript', [...(language ? ['-l', language] : []), entryScriptPath], executionOptions);
   } finally {
     await fs.promises.rm(tempDir, { recursive: true, force: true }).catch(() => {});
@@ -14312,6 +14316,11 @@ const CHOKIDAR_ADD_STAT_TIMEOUT_MS = 1000;
 const MAX_DEFERRED_WATCHER_OPERATIONS_PER_PROJECT = 64;
 const MAX_CURRENT_SESSION_FILESYSTEM_EVIDENCE_PER_PROJECT = 512;
 const currentSessionFilesystemEvidenceByProject = new Map();
+const runningSaveScans = new Map(); // projectId -> save scans a package drain must wait for
+const presentationSaveScans = new Map(); // `${projectId}:${normalized path}` -> the running presentation save scan
+const heldSaveEvents = new Map(); // projectId -> Map(normalized path -> latest save event waiting for admission)
+const heldSaveRetryTimers = new Map(); // projectId -> the one timer that retries its held save events
+const HELD_SAVE_RETRY_MS = 1000;
 
 function currentSessionFilesystemEvidenceKey(projectId, filePath) {
   const normalizedPath = normalizeTrackedFilePath(filePath);
@@ -14599,6 +14608,7 @@ async function pauseWatcherCoordinatorForPackage(projectId) {
     Promise.all([
       coordinator.waitForIdle(projectId),
       waitForLsofIdle(projectId),
+      flushSaveScansForPackage(projectId),
     ]).then(() => true),
     new Promise(resolve => {
       timeoutId = setTimeout(() => resolve(false), BACKGROUND_WATCHER_DRAIN_TIMEOUT_MS);
@@ -14610,6 +14620,7 @@ async function pauseWatcherCoordinatorForPackage(projectId) {
 
 function resumeWatcherCoordinatorAfterPackage(projectId) {
   getWatcherCoordinator(projectId).endPackageScan(projectId);
+  replayHeldSaveEvents(projectId);
 }
 
 function cancelWatcherCoordinator(projectId) {
@@ -14625,7 +14636,79 @@ function cancelWatcherCoordinator(projectId) {
   }
 }
 
+// A package scan neither waits out a save debounce nor races the scan behind it:
+// pending save scans start now, and the drain waits for every running one.
+function flushSaveScansForPackage(projectId) {
+  for (const timers of [scanOnSaveTimers, scanOnSavePresentationTimers, scanOnSaveIllustratorTimers]) {
+    for (const [key, pending] of [...timers]) {
+      if (key.startsWith(`${projectId}:`)) pending.runNow();
+    }
+  }
+  return Promise.allSettled([...(runningSaveScans.get(projectId) || [])]);
+}
+
+function trackRunningSaveScan(projectId, scan) {
+  const tracked = Promise.resolve(scan);
+  const running = runningSaveScans.get(projectId) || new Set();
+  runningSaveScans.set(projectId, running);
+  running.add(tracked);
+  const release = () => {
+    running.delete(tracked);
+    if (running.size === 0 && runningSaveScans.get(projectId) === running) runningSaveScans.delete(projectId);
+  };
+  tracked.then(release, release);
+  return tracked;
+}
+
+// Keeps a save event the coordinator could not admit: a package scan owns it, its
+// queue is full, or an earlier event for the same file is still running. Only the
+// latest event of each file is kept, and it keeps the authority it arrived with.
+function holdSaveEvent(projectId, operationKey, event) {
+  const held = heldSaveEvents.get(projectId) || new Map();
+  heldSaveEvents.set(projectId, held);
+  held.get(operationKey)?.close();
+  held.delete(operationKey);
+  held.set(operationKey, event);
+  scheduleHeldSaveRetry(projectId);
+}
+
+// One timer per project, whatever the number of held events. During a package
+// scan there is none: the end of that scan replays them.
+function scheduleHeldSaveRetry(projectId) {
+  if (heldSaveRetryTimers.has(projectId) || getWatcherCoordinator(projectId).snapshot(projectId).packageScanActive) return;
+  const timerId = setTimeout(() => {
+    heldSaveRetryTimers.delete(projectId);
+    replayHeldSaveEvents(projectId);
+  }, HELD_SAVE_RETRY_MS);
+  if (typeof timerId.unref === 'function') timerId.unref();
+  heldSaveRetryTimers.set(projectId, timerId);
+}
+
+function replayHeldSaveEvents(projectId) {
+  const held = heldSaveEvents.get(projectId);
+  if (!held) return;
+  const coordinator = getWatcherCoordinator(projectId);
+  for (const [operationKey, event] of [...held]) {
+    const { packageScanActive, pendingOperations } = coordinator.snapshot(projectId);
+    if (packageScanActive) return;
+    // Half the queue stays free, so a long backlog cannot shut out other observers.
+    if (pendingOperations.length >= MAX_DEFERRED_WATCHER_OPERATIONS_PER_PROJECT / 2) break;
+    held.delete(operationKey);
+    Promise.resolve(event.replay()).catch(() => {});
+  }
+  if (held.size > 0) scheduleHeldSaveRetry(projectId);
+  else heldSaveEvents.delete(projectId);
+}
+
+function clearHeldSaveEvents(projectId) {
+  clearTimeout(heldSaveRetryTimers.get(projectId));
+  heldSaveRetryTimers.delete(projectId);
+  for (const event of heldSaveEvents.get(projectId)?.values() || []) event.close();
+  heldSaveEvents.delete(projectId);
+}
+
 function clearDeferredWatcherOperations(projectId, reason = 'lifecycle') {
+  if (reason !== 'package-scan') clearHeldSaveEvents(projectId);
   const deferred = watcherDeferredOperations.get(projectId);
   watcherDeferredOperations.delete(projectId);
   const timerId = watcherDeferredTimers.get(projectId);
@@ -15006,6 +15089,19 @@ function captureWatchingScanEvent(projectId, activationToken) {
       catch (_) { open = false; return false; }
       return watchingActivationSequence === generation && isActiveWatchingProject(projectId, activationToken);
     },
+  };
+}
+
+// The account authorization in force now, as a predicate. It fails closed without
+// a valid session, and once it lapses a later sign-in or refresh cannot revive it.
+function captureAccountCurrent() {
+  const assertAccountCurrent = captureAccountAuthorization();
+  let open = true;
+  return () => {
+    if (!open) return false;
+    try { assertAccountCurrent(); }
+    catch (_) { open = false; }
+    return open;
   };
 }
 
@@ -16109,8 +16205,13 @@ const scanOnSaveTimers = new Map();   // psdFilePath -> setTimeout id
 // v2.5.3: Scan-on-save debounce timers for presentation files (2-second debounce)
 const scanOnSavePresentationTimers = new Map(); // key -> setTimeout id
 
+// Illustrator writes one save as a burst of change events; scan once it settles.
+const scanOnSaveIllustratorTimers = new Map(); // key -> pending save scan
+const SAVE_SCAN_DEBOUNCE_MS = 2000;
+const ILLUSTRATOR_SAVE_SCAN_DEBOUNCE_MS = 1500;
+
 // --- Real-time kMDItemLastUsedDate Polling (v2.3.3) ---
-const lastUsedPollers = new Map();    // projectId -> intervalId
+const lastUsedPollers = new Map();    // projectId -> intervalId, or null until the first poll
 const LAST_USED_POLL_MS = 10000;      // 10 seconds
 
 // Get PIDs of all running supported design apps so one project can span apps.
@@ -25944,8 +26045,9 @@ function isIllustratorProcessCommand(commandText) {
   return /\/(?:adobe )?illustrator(?: \d{4})?\.app\/contents\/macos\/(?:adobe )?illustrator(?:\s|$)/i.test(commandPath);
 }
 
-async function isIllustratorRunningForLiveEvidence(projectId = null, activationToken = null) {
-  const stillCurrent = () => projectId === null || !!getFreshActiveWatchingProject(projectId, activationToken);
+async function isIllustratorRunningForLiveEvidence(projectId = null, activationToken = null, accountCurrent = null) {
+  const stillCurrent = () => (!accountCurrent || accountCurrent()) &&
+    (projectId === null || !!getFreshActiveWatchingProject(projectId, activationToken));
   // One native process snapshot (< 1 ms, shared by every check in this tick)
   // replaces pgrep + two ps spawns. Any native failure uses the spawns below.
   const nativeCommands = await getNativeProcessCommands();
@@ -25953,6 +26055,7 @@ async function isIllustratorRunningForLiveEvidence(projectId = null, activationT
     if (!stillCurrent()) return null;
     return nativeCommands.some(isIllustratorProcessCommand);
   }
+  if (accountCurrent && !accountCurrent()) return null;
   const pgrep = await execFileAsync('/usr/bin/pgrep', ['-x', 'Adobe Illustrator'], {
     timeout: 3000,
     encoding: 'utf8',
@@ -25993,13 +26096,14 @@ async function isIllustratorRunningForLiveEvidence(projectId = null, activationT
     });
 }
 
-async function queryIllustratorActiveState(projectId, activationToken) {
-  const running = await isIllustratorRunningForLiveEvidence(projectId, activationToken); if (running === null || !getFreshActiveWatchingProject(projectId, activationToken)) return { stale: true };
+async function queryIllustratorActiveState(projectId, activationToken, accountCurrent = null) {
+  const stillCurrent = () => (!accountCurrent || accountCurrent()) && !!getFreshActiveWatchingProject(projectId, activationToken);
+  const running = await isIllustratorRunningForLiveEvidence(projectId, activationToken, accountCurrent); if (running === null || !stillCurrent()) return { stale: true };
   if (running === 'failed') return { running: true, errorCategory: 'illustrator-query-failed', activeState: parseIllustratorActiveSessionOutput('') };
   if (!running) return { running: false, activeState: parseIllustratorActiveSessionOutput('STATUS\tno-documents\nCOMPLETE\t0\t0') };
-  try { const { stdout } = await runOsascriptInPrivateTemp(() => ({ 'crate-ai-active-session.applescript': AI_ACTIVE_SESSION_APPLESCRIPT }), 'crate-ai-active-session.applescript', { timeout: 10000, encoding: 'utf8' });
-    if (!getFreshActiveWatchingProject(projectId, activationToken)) return { stale: true }; return { running: true, outputEmpty: !String(stdout || '').trim(), activeState: parseIllustratorActiveSessionOutput(stdout) }; }
-  catch (error) { if (!getFreshActiveWatchingProject(projectId, activationToken)) return { stale: true }; logLiveAppEvidenceUnavailable('Illustrator', error); return { running: true, errorCategory: getSafeLiveAppUnavailableReason(error), activeState: parseIllustratorActiveSessionOutput('') }; }
+  try { const { stdout } = await runOsascriptInPrivateTemp(() => ({ 'crate-ai-active-session.applescript': AI_ACTIVE_SESSION_APPLESCRIPT }), 'crate-ai-active-session.applescript', { timeout: 10000, encoding: 'utf8', isCurrent: stillCurrent });
+    if (!stillCurrent()) return { stale: true }; return { running: true, outputEmpty: !String(stdout || '').trim(), activeState: parseIllustratorActiveSessionOutput(stdout) }; }
+  catch (error) { if (!stillCurrent()) return { stale: true }; logLiveAppEvidenceUnavailable('Illustrator', error); return { running: true, errorCategory: getSafeLiveAppUnavailableReason(error), activeState: parseIllustratorActiveSessionOutput('') }; }
 }
 async function initializeIllustratorActivationScope(projectId, activationToken) {
   const queryResult = await queryIllustratorActiveState(projectId, activationToken); if (queryResult.stale || !getFreshActiveWatchingProject(projectId, activationToken)) return null;
@@ -26614,8 +26718,11 @@ function createInDesignLiveEvidenceRecords(projectId, activeState, project = nul
  * Poll Photoshop and InDesign for open smart objects / linked assets (embedded + linked).
  * Fires every 10 seconds; skips silently if no supported local app is running.
  */
-async function pollPsForProjectCore(projectId, activationToken = null, watcherGeneration = null) {
+async function pollPsForProjectCore(projectId, activationToken = null, watcherGeneration = null, accountCurrent = captureAccountCurrent()) {
   if (psInProgress.has(projectId)) return;
+  if (!accountCurrent()) { clearIllustratorContinuationSnapshot(projectId, activationToken); return; }
+  // Checked after every wait below, before anything is recorded or published.
+  const pollCurrent = () => accountCurrent() && !!getFreshActiveWatchingProject(projectId, activationToken);
 
   const project = getProjectByIdFast(projectId);
   if (!project) { clearIllustratorContinuationSnapshot(projectId, activationToken); return; }
@@ -26647,12 +26754,12 @@ async function pollPsForProjectCore(projectId, activationToken = null, watcherGe
     const polledApps = [];
 
     // --- Illustrator ---
-    const illustratorQuery = await queryIllustratorActiveState(projectId, activationToken);
-    if (illustratorQuery.stale || !getFreshActiveWatchingProject(projectId, activationToken)) return;
+    const illustratorQuery = await queryIllustratorActiveState(projectId, activationToken, accountCurrent);
+    if (illustratorQuery.stale || !pollCurrent()) return;
     if (!getIllustratorSnapshotFailureReason(illustratorQuery)) {
       await refreshWorkingSourceLocators(projectId, (illustratorQuery.activeState?.documents || []).map(doc => doc.documentPath),
-        () => watcherGeneration === null || getWatcherCoordinator(projectId).isCurrent(projectId, watcherGeneration));
-      if (!getFreshActiveWatchingProject(projectId, activationToken)) return;
+        () => accountCurrent() && (watcherGeneration === null || getWatcherCoordinator(projectId).isCurrent(projectId, watcherGeneration)));
+      if (!pollCurrent()) return;
     }
     const illustratorRunning = illustratorQuery.running;
     logLiveAppDiagnostic(projectId, 'illustrator-running', `Illustrator running=${illustratorRunning ? 'true' : 'false'} for project ${projectId}`);
@@ -26746,13 +26853,14 @@ async function pollPsForProjectCore(projectId, activationToken = null, watcherGe
     // Native snapshot (shared with the Illustrator and InDesign checks in this
     // tick) replaces the ps | grep shell; same case-insensitive match.
     const photoshopNativeCommands = await getNativeProcessCommands();
+    if (!pollCurrent()) return;
     const { stdout: psCheck } = photoshopNativeCommands
       ? { stdout: photoshopNativeCommands.filter(command => /adobe photoshop/i.test(command)).join('\n') }
       : await execAsync(
         "/bin/ps ax -o command= 2>/dev/null | grep -i 'Adobe Photoshop' | grep -v grep",
         { timeout: 3000, encoding: 'utf8' }
       ).catch(() => ({ stdout: '' }));
-    if (!getFreshActiveWatchingProject(projectId, activationToken)) return;
+    if (!pollCurrent()) return;
 
     const photoshopRunning = Boolean(psCheck.trim());
     recordLiveAppStatusBreadcrumb(projectId, 'photoshop', {
@@ -26780,9 +26888,9 @@ async function pollPsForProjectCore(projectId, activationToken = null, watcherGe
             'crate-ps-poll.applescript': psDoJavascriptAS(resolveScriptPath('crate-ps-poll.js')),
           }),
           'crate-ps-poll.applescript',
-          { timeout: 10000, encoding: 'utf8' }
+          { timeout: 10000, encoding: 'utf8', isCurrent: pollCurrent }
         );
-        if (!getFreshActiveWatchingProject(projectId, activationToken)) return;
+        if (!pollCurrent()) return;
         const psLines = psOut.split('\n').filter(Boolean);
         recordLiveAppStatusBreadcrumb(projectId, 'photoshop', {
           pollFired: true,
@@ -26806,7 +26914,7 @@ async function pollPsForProjectCore(projectId, activationToken = null, watcherGe
           if (evidence) liveEvidenceRecords.push(evidence);
         }
       } catch (e) {
-        if (!getFreshActiveWatchingProject(projectId, activationToken)) return;
+        if (!pollCurrent()) return;
         logLiveAppEvidenceUnavailable('Photoshop', e);
         recordLiveAppStatusBreadcrumb(projectId, 'photoshop', {
           pollFired: true,
@@ -26822,13 +26930,14 @@ async function pollPsForProjectCore(projectId, activationToken = null, watcherGe
 
     // --- InDesign ---
     const indesignNativeCommands = await getNativeProcessCommands();
+    if (!pollCurrent()) return;
     const { stdout: inddCheck } = indesignNativeCommands
       ? { stdout: indesignNativeCommands.filter(command => /adobe indesign/i.test(command)).join('\n') }
       : await execAsync(
         "/bin/ps ax -o command= 2>/dev/null | grep -i 'Adobe InDesign' | grep -v grep",
         { timeout: 3000, encoding: 'utf8' }
       ).catch(() => ({ stdout: '' }));
-    if (!getFreshActiveWatchingProject(projectId, activationToken)) return;
+    if (!pollCurrent()) return;
 
     const indesignRunning = Boolean(inddCheck.trim());
     recordLiveAppStatusBreadcrumb(projectId, 'indesign', {
@@ -26858,9 +26967,9 @@ async function pollPsForProjectCore(projectId, activationToken = null, watcherGe
         const { stdout: inddOut } = await runOsascriptInPrivateTemp(
           () => ({ 'crate-indd-poll.applescript': INDD_APPLESCRIPT }),
           'crate-indd-poll.applescript',
-          { timeout: 10000, encoding: 'utf8' }
+          { timeout: 10000, encoding: 'utf8', isCurrent: pollCurrent }
         );
-        if (!getFreshActiveWatchingProject(projectId, activationToken)) return;
+        if (!pollCurrent()) return;
         const inddActiveState = parseInDesignActiveSessionOutput(inddOut);
         try {
           parseDependableInDesignBaselineSnapshot(inddOut, null, { allowMissingSelectedSource: true });
@@ -26896,7 +27005,7 @@ async function pollPsForProjectCore(projectId, activationToken = null, watcherGe
         });
         liveEvidenceRecords.push(...inddRecords);
       } catch (e) {
-        if (!getFreshActiveWatchingProject(projectId, activationToken)) return;
+        if (!pollCurrent()) return;
         // Failed native collection can still reveal unsaved buffers. Retain only
         // recognizable dirty/unknown document obligations with the original
         // pre-collection order/identities; no links or clean/absence proof.
@@ -26930,8 +27039,9 @@ async function pollPsForProjectCore(projectId, activationToken = null, watcherGe
 
     const capturedOperation = captureProjectOperation(projectId);
     if (!capturedOperation) return;
-    const coordinatorCurrent = () => watcherGeneration === null ||
-      getWatcherCoordinator(projectId).isCurrent(projectId, watcherGeneration);
+    // This operation is captured late, so it is also bound to the poll's own account.
+    const coordinatorCurrent = () => accountCurrent() && (watcherGeneration === null ||
+      getWatcherCoordinator(projectId).isCurrent(projectId, watcherGeneration));
     refreshOperation = {
       ...capturedOperation,
       current: () => capturedOperation.current() && coordinatorCurrent(),
@@ -26977,6 +27087,10 @@ async function pollPsForProjectCore(projectId, activationToken = null, watcherGe
 }
 
 async function pollPsForProject(projectId, activationToken = null) {
+  // This poll can wait behind another observer's ticket, such as a save being
+  // admitted. It belongs to the account that requested it: access that lapsed
+  // or changed during the wait ends it before it writes anything.
+  const accountCurrent = captureAccountCurrent();
   return runBackgroundWatcherOperation(projectId, 'live-app', async (watcherGeneration) => {
     const activeEntry = psInProgressEntries.get(projectId);
     if (activeEntry) {
@@ -26989,8 +27103,9 @@ async function pollPsForProject(projectId, activationToken = null) {
         return;
       }
     }
-    return pollPsForProjectCore(projectId, activationToken, watcherGeneration);
-  });
+    if (!accountCurrent()) { clearIllustratorContinuationSnapshot(projectId, activationToken); return; }
+    return pollPsForProjectCore(projectId, activationToken, watcherGeneration, accountCurrent);
+  }, { awaitDeferred: true });
 }
 
 /**
@@ -27044,9 +27159,9 @@ function stopPsPolling(projectId) {
 // kMDItemLastUsedDate on that file but lsof misses it (<1 sec open).
 // This poller runs every 10s during active watch sessions to catch those files.
 
-async function pollLastUsedForProjectCore(projectId, activationToken = null, watcherGeneration = null) {
+async function pollLastUsedForProjectCore(projectId, activationToken = null, watcherGeneration = null, accountCurrent = captureAccountCurrent()) {
   try {
-  if (!isActiveWatchingProject(projectId, activationToken)) return;
+  if (!accountCurrent() || !isActiveWatchingProject(projectId, activationToken)) return;
   if (!designAppRunningCache.get(projectId)) return; // only run when a design app is open
   const project = getProjectByIdFast(projectId);
   if (!project) return;
@@ -27074,13 +27189,16 @@ async function pollLastUsedForProjectCore(projectId, activationToken = null, wat
   if (onlyinArgs.length === 0) return;
 
   try {
+    // -0 ends each path with NUL, the one byte a path cannot contain, so spaces
+    // and line breaks in file names survive.
     const { stdout: mdfindOut } = await execFileAsync('/usr/bin/mdfind', [
+      '-0',
       ...onlyinArgs,
       `kMDItemLastUsedDate >= ${mdfindTimestamp}`
-    ], { timeout: 15000, encoding: 'utf8' });
+    ], { timeout: 15000, encoding: 'buffer', maxBuffer: 16 * 1024 * 1024 });
+    if (!accountCurrent() || !isActiveWatchingProject(projectId, activationToken)) return;
 
-    for (const line of mdfindOut.split('\n')) {
-      const fullPath = line.trim();
+    for (const fullPath of mdfindOut.toString('utf8').split('\0')) {
       if (!fullPath) continue;
       const name = path.basename(fullPath);
       if (name.startsWith('.') || name.startsWith('~') || name.startsWith('._')) continue;
@@ -27117,16 +27235,17 @@ async function pollLastUsedForProjectCore(projectId, activationToken = null, wat
 
   if (
     newFiles.length === 0 ||
+    !accountCurrent() ||
     !isActiveWatchingProject(projectId, activationToken) ||
     (watcherGeneration !== null && !getWatcherCoordinator(projectId).isCurrent(projectId, watcherGeneration))
   ) return;
 
   if (project.workingSourceLocators) await refreshWorkingSourceLocators(projectId, newFiles.map(file => file.path),
-    () => watcherGeneration === null || getWatcherCoordinator(projectId).isCurrent(projectId, watcherGeneration));
-  if (!isActiveWatchingProject(projectId, activationToken) ||
+    () => accountCurrent() && (watcherGeneration === null || getWatcherCoordinator(projectId).isCurrent(projectId, watcherGeneration)));
+  if (!accountCurrent() || !isActiveWatchingProject(projectId, activationToken) ||
       (watcherGeneration !== null && !getWatcherCoordinator(projectId).isCurrent(projectId, watcherGeneration))) return;
   const result = mutateProject(projectId, (proj) => {
-    if (!isActiveWatchingProject(projectId, activationToken)) return null;
+    if (!accountCurrent() || !isActiveWatchingProject(projectId, activationToken)) return null;
     const acceptedFiles = [];
     let added = 0;
     for (const f of newFiles) {
@@ -27158,28 +27277,40 @@ async function pollLastUsedForProjectCore(projectId, activationToken = null, wat
     return { changed: true, files: proj.files, pendingFiles: proj.pendingFiles || [] };
   }, { persistIfChanged: true, trustResultChanged: true });
 
-  if (result) sendProjectFileStateToRenderer(projectId, activationToken);
+  if (result && accountCurrent()) sendProjectFileStateToRenderer(projectId, activationToken);
   } catch (e) {
     console.error('[crate][lastused-poll] pollLastUsedForProject error:', e.message);
   }
 }
 
 async function pollLastUsedForProject(projectId, activationToken = null) {
-  return runBackgroundWatcherOperation(projectId, 'last-used', (watcherGeneration) => (
-    pollLastUsedForProjectCore(projectId, activationToken, watcherGeneration)
-  ));
+  // As in pollPsForProject: no write after the requesting account is retired.
+  const accountCurrent = captureAccountCurrent();
+  return runBackgroundWatcherOperation(projectId, 'last-used', (watcherGeneration) => {
+    if (!accountCurrent()) return undefined;
+    return pollLastUsedForProjectCore(projectId, activationToken, watcherGeneration, accountCurrent);
+  });
 }
 
 function startLastUsedPolling(projectId, activationToken = null) {
   if (lastUsedPollers.has(projectId)) return;
-  scheduleWatcherStartupTimer(projectId, 'last-used', 10000, () => pollLastUsedForProject(projectId, activationToken)); // v2.4.8: 10s delay — ensures watchStartedAt is written before first poll
-  const intervalId = setInterval(() => pollLastUsedForProject(projectId, activationToken), LAST_USED_POLL_MS);
-  lastUsedPollers.set(projectId, intervalId);
+  const poll = () => pollLastUsedForProject(projectId, activationToken);
+  lastUsedPollers.set(projectId, null);
+  // v2.4.8: 10s delay — ensures watchStartedAt is written before first poll.
+  // The interval starts with that first poll, so the two never fire together.
+  scheduleWatcherStartupTimer(projectId, 'last-used', 10000, () => {
+    if (lastUsedPollers.get(projectId) !== null) return;
+    lastUsedPollers.set(projectId, setInterval(poll, LAST_USED_POLL_MS));
+    poll();
+  });
 }
 
 function stopLastUsedPolling(projectId) {
-  const intervalId = lastUsedPollers.get(projectId);
-  if (intervalId !== undefined) { clearInterval(intervalId); lastUsedPollers.delete(projectId); }
+  const startupKey = `${projectId}:last-used`;
+  clearTimeout(watcherStartupTimers.get(startupKey));
+  watcherStartupTimers.delete(startupKey);
+  clearInterval(lastUsedPollers.get(projectId));
+  lastUsedPollers.delete(projectId);
 }
 
 // --- Scan-on-Open: per-format asset extractors ---
@@ -30988,13 +31119,23 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
  * For embedded smart objects: marks as embedded (source: 'scan-on-save-embedded', embedded: true).
  * Never breaks the session — all errors caught silently.
  */
-function scheduleOwnedSaveScan(timers, projectId, filePath, activationToken, operation, run) {
+function scheduleOwnedSaveScan(timers, projectId, filePath, activationToken, operation, run, delayMs = SAVE_SCAN_DEBOUNCE_MS, runningByFile = null) {
   const ownedOperation = operation || captureProjectOperation(projectId);
   const isCurrent = () => isBoundWatchingActivationCurrent(projectId, activationToken) && !!ownedOperation?.current();
   if (!isCurrent()) { if (!operation) ownedOperation?.close(); return Promise.resolve(); }
-  const key = `${projectId}:${filePath}`;
+  const key = `${projectId}:${normalizeTrackedFilePath(filePath) || filePath}`;
   timers.get(key)?.cancel();
   return new Promise(resolve => {
+    const runPending = async () => {
+      try {
+        // The scan binds the Illustrator scope it starts under, not the one
+        // that was current when its debounce began.
+        ownedOperation.renewScope?.();
+        if (isCurrent()) await run(projectId, filePath, activationToken, ownedOperation);
+      }
+      catch (_) { /* Scan errors never break the watching session. */ }
+      finally { settle(); }
+    };
     const settle = () => { if (!operation) ownedOperation.close(); resolve(); };
     const pending = {
       cancel() {
@@ -31002,17 +31143,43 @@ function scheduleOwnedSaveScan(timers, projectId, filePath, activationToken, ope
         if (timers.get(key) === pending) timers.delete(key);
         settle();
       },
+      // The debounce ending, or a package drain that cannot wait for it.
+      runNow() {
+        if (timers.get(key) !== pending) return undefined;
+        clearTimeout(pending.timer);
+        // With `runningByFile`, scans of one file never overlap. This save waits
+        // as the file's only pending scan, where a newer save replaces it and
+        // every cancellation finds it, and a package drain waits for it.
+        const running = runningByFile?.get(key);
+        if (running) return pending.waiting ||= trackRunningSaveScan(projectId, running.then(() => pending.runNow()));
+        timers.delete(key);
+        const scan = trackRunningSaveScan(projectId, runPending());
+        if (runningByFile) {
+          runningByFile.set(key, scan);
+          scan.then(() => { if (runningByFile.get(key) === scan) runningByFile.delete(key); });
+        }
+        return scan;
+      },
       timer: null,
+      waiting: null,
     };
-    pending.timer = setTimeout(async () => {
-      if (timers.get(key) !== pending) return;
-      timers.delete(key);
-      try { if (isCurrent()) await run(projectId, filePath, activationToken, ownedOperation); }
-      catch (_) { /* Scan errors never break the watching session. */ }
-      finally { settle(); }
-    }, 2000);
+    pending.timer = setTimeout(() => pending.runNow(), delayMs);
     timers.set(key, pending);
   });
+}
+
+// Cancels every pending save scan of one project, or of all projects.
+function cancelPendingSaveScans(projectId = null) {
+  for (const timers of [scanOnSaveTimers, scanOnSavePresentationTimers, scanOnSaveIllustratorTimers]) {
+    for (const [key, pending] of [...timers]) {
+      if (projectId === null || key.startsWith(`${projectId}:`)) pending.cancel();
+    }
+  }
+}
+
+function scheduleScanOnSaveIllustrator(projectId, filePath, activationToken = null, operation = null) {
+  return scheduleOwnedSaveScan(scanOnSaveIllustratorTimers, projectId, filePath, activationToken, operation, runScanOnOpen,
+    ILLUSTRATOR_SAVE_SCAN_DEBOUNCE_MS);
 }
 
 function scheduleScanOnSave(projectId, psdFilePath, activationToken = null, operation = null) {
@@ -31268,7 +31435,17 @@ function applyPresentationMediaOwnership(project, state, stagedPaths) {
 }
 
 function scheduleScanOnSavePresentation(projectId, filePath, activationToken = null, operation = null) {
-  return scheduleOwnedSaveScan(scanOnSavePresentationTimers, projectId, filePath, activationToken, operation, runScanOnSavePresentation);
+  return scheduleOwnedSaveScan(scanOnSavePresentationTimers, projectId, filePath, activationToken, operation, runPresentationSaveScans,
+    SAVE_SCAN_DEBOUNCE_MS, presentationSaveScans);
+}
+
+// Linked references first (that scan also establishes the asset baseline), then
+// embedded media. One after the other: both read the same file and write the
+// same project rows.
+async function runPresentationSaveScans(projectId, presentationPath, activationToken = null, operation = null) {
+  try { await runScanOnOpen(projectId, presentationPath, activationToken, operation); }
+  catch (_) { /* A failed linked scan never costs the embedded media. */ }
+  await runScanOnSavePresentation(projectId, presentationPath, activationToken, operation);
 }
 
 async function runScanOnSavePresentation(projectId, presentationPath, activationToken = null, operation = null, { choiceCapture = false } = {}) {
@@ -32330,16 +32507,14 @@ function createTray() {
 
 // --- File Watching ---
 
-async function isUnacceptedGenericChangeInCurrentWatchSession(project, filePath, suppliedStats = null) {
+async function isUnacceptedGenericChangeInCurrentWatchSession(project, filePath, suppliedStats = null, isCurrent = () => true) {
   if (!project || isAcceptedProjectFilePath(project, filePath)) return !!project;
 
   let stats = suppliedStats;
   if (!stats || !Number.isFinite(stats.mtimeMs) || !Number.isFinite(stats.birthtimeMs)) {
-    try {
-      stats = await fs.promises.stat(filePath);
-    } catch (_error) {
-      return null;
-    }
+    // The caller holds the coordinator, so this wait has the same limit as an add's.
+    stats = await getBoundedChokidarAddStats(filePath, isCurrent);
+    if (!stats) return null;
   }
 
   const watchStartedAt = typeof project.watchStartedAt === 'number'
@@ -32749,6 +32924,15 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
     ignoreInitial: true,
     depth: 3
   });
+  // Without a listener, one failed directory watch throws in the main process.
+  // Messages and paths can name private files, so only the code is logged.
+  const reportedWatcherErrors = new Set();
+  watcher.on('error', (error) => {
+    const code = /^E[A-Z0-9_]{1,30}$/.test(String(error?.code)) ? error.code : 'unknown';
+    if (reportedWatcherErrors.has(code)) return;
+    reportedWatcherErrors.add(code);
+    console.error(`[crate][watcher] chokidar error: ${code}`);
+  });
   const sourceSubscription = { watcher, activationToken, accountGeneration: accountSession?.generation,
     roots: watchPaths.map(normalizeTrackedFilePath), paths: new Map() };
   acceptedSourceWatchSubscriptions.set(projectId, sourceSubscription);
@@ -32759,6 +32943,70 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
   // Initialize activity timestamp
   lastFileActivity.set(projectId, Date.now());
   inactivityNotified.delete(projectId);
+
+  // A save scan outlives the coordinator ticket that admitted its file, so it is
+  // bound to the event's account and activation and to its own scope lease.
+  // `start` must run synchronously inside that ticket: a package pause then
+  // either stops the admission first or finds the scan it has to drain.
+  const startSaveScan = (filePath, eventOperation, start) => {
+    let scopedOperation = captureProjectOperation(projectId);
+    const eventCurrent = () => watchEventCurrent(filePath) && !!eventOperation?.current();
+    const scan = Promise.resolve(start({
+      current: () => eventCurrent() && !!scopedOperation?.current(),
+      currentIgnoringScope: () => eventCurrent() && scopedOperation?.currentIgnoringScope() === true,
+      adoptScope: scope => eventCurrent() && !!scopedOperation?.adoptScope(scope),
+      renewScope() {
+        if (!eventCurrent()) return;
+        scopedOperation?.close();
+        scopedOperation = captureProjectOperation(projectId);
+      },
+    }));
+    const close = () => { scopedOperation?.close(); eventOperation?.close(); };
+    scan.then(close, close);
+    return scan;
+  };
+
+  // Binds a save event to the account and activation it arrived under. Waiting,
+  // a package hold and a retry all keep that authority; none captures a new one.
+  const openSaveEvent = (filePath) => {
+    const operation = captureWatchingScanEvent(projectId, activationToken);
+    return { filePath, operation, retried: false, heldForPackage: false, scanOwnsOperation: false,
+      current: () => watchEventCurrent(filePath) && !!operation?.current() };
+  };
+  const addScansRunning = new Set(); // normalized paths an admitted add is parsing now
+  const isAcceptedNow = filePath => isAcceptedProjectFilePath(getProjectByIdFast(projectId), filePath);
+
+  // Takes one save event through the coordinator. When it is refused or stopped
+  // and `shouldRetry` agrees, it is admitted again later or held for a retry.
+  const deliverSaveEvent = async (kind, event, admit, shouldRetry) => {
+    const operationKey = normalizeTrackedFilePath(event.filePath);
+    let held = false;
+    try {
+      while (event.current()) {
+        const addScanRunning = addScansRunning.has(operationKey);
+        const admission = await runBackgroundWatcherOperation(projectId, kind, admit, { operationKey, awaitDeferred: true });
+        if (admission?.admitted) {
+          await admission.settled;
+          return;
+        }
+        const reason = admission?.interrupted ? 'interrupted' : admission?.reason;
+        if (!['interrupted', 'coordinator-paused', 'coordinator-invalidated', 'coordinator-queue-full',
+          'coordinator-coalesced'].includes(reason) || !event.current() || !shouldRetry(reason, addScanRunning)) return;
+        const { cancelled, packageScanActive } = getWatcherCoordinator(projectId).snapshot(projectId);
+        if (cancelled) return;
+        event.retried = true;
+        event.heldForPackage ||= packageScanActive;
+        if (packageScanActive || reason === 'coordinator-queue-full' || reason === 'coordinator-coalesced') {
+          holdSaveEvent(projectId, operationKey, {
+            close: () => event.operation.close(),
+            replay: () => deliverSaveEvent(kind, event, admit, shouldRetry),
+          });
+          held = true;
+          return;
+        }
+      }
+    } finally { if (!held && !event.scanOwnsOperation) event.operation?.close(); }
+  };
 
   // FIX 1: chokidar add handler uses mutateProject
   watcher.on('add', async (filePath) => {
@@ -32776,7 +33024,9 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
     if (!PRIMARY_DESIGN_EXTENSIONS.has(ext)) return;
     if (!watchEventCurrent(filePath)) return;
     {
-      await runBackgroundWatcherOperation(projectId, 'chokidar-add', async (watcherGeneration) => {
+      const event = openSaveEvent(filePath);
+      await deliverSaveEvent('chokidar-add', event, async (watcherGeneration) => {
+        if (!event.current()) return null;
         const coordinatorCurrent = () => (
           getWatcherCoordinator(projectId).isCurrent(projectId, watcherGeneration)
         );
@@ -32785,33 +33035,38 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
         const operationCurrent = () => (
           capturedOperation.current() &&
           coordinatorCurrent() &&
-          watchEventCurrent(filePath)
+          event.current()
         );
         const operation = {
           current: operationCurrent,
-          currentIgnoringScope: () => capturedOperation.currentIgnoringScope() && coordinatorCurrent() && watchEventCurrent(filePath),
+          currentIgnoringScope: () => capturedOperation.currentIgnoringScope() && coordinatorCurrent() && event.current(),
           adoptScope(scope) {
             if (!coordinatorCurrent()) return false;
             return capturedOperation.adoptScope(scope) && coordinatorCurrent();
           },
         };
-        if (!operationCurrent()) return null;
+        // A package scan stopped this admission, not the file or its authority.
+        const stopped = () => (event.current() && !coordinatorCurrent() ? { interrupted: true } : null);
+        if (!operationCurrent()) return stopped();
 
         // Small delay to let macOS write file metadata. Keep this inside the
         // coordinator ticket so package drain cannot pass while admission is
         // still unresolved.
         await new Promise(resolve => setTimeout(resolve, 500));
-        if (!operationCurrent()) return null;
+        if (!operationCurrent()) return stopped();
 
         let currentProject = getFreshActiveWatchingProject(projectId, activationToken);
         if (currentProject?.workingSourceLocators) {
           await refreshWorkingSourceLocators(projectId, [filePath], operationCurrent);
-          if (!operationCurrent()) return null;
+          if (!operationCurrent()) return stopped();
           currentProject = getFreshActiveWatchingProject(projectId, activationToken);
         }
-        if (!currentProject || !operationCurrent()) return null;
+        if (!currentProject || !operationCurrent()) return stopped();
+        // A retry rescans an accepted file. It never admits one removed meanwhile.
+        if (event.retried && !isAcceptedProjectFilePath(currentProject, filePath)) return null;
         const stats = await getBoundedChokidarAddStats(filePath, operationCurrent);
-        if (!stats || !operationCurrent()) return null;
+        if (!operationCurrent()) return stopped();
+        if (!stats) return null;
         const addBelongsToCurrentSession = await isUnacceptedGenericChangeInCurrentWatchSession(
           currentProject,
           filePath,
@@ -32820,7 +33075,8 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
         // Fail closed when bounded filesystem evidence is unavailable. Accepted
         // files still return true from the helper so reopen/rescan behavior is
         // preserved without treating the add event as new authority.
-        if (addBelongsToCurrentSession === null || !operationCurrent()) return null;
+        if (!operationCurrent()) return stopped();
+        if (addBelongsToCurrentSession === null) return null;
 
         const fileEntry = {
           path: filePath,
@@ -32829,9 +33085,11 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
           addedAt: Date.now(),
           source: 'chokidar-add',
         };
-        if (!operationCurrent()) return null;
+        if (!operationCurrent()) return stopped();
         const result = mutateProject(projectId, (proj) => {
           if (!operationCurrent()) return null;
+          // `currentProject` is a copy: the file can have been removed during the waits above.
+          if (event.retried && !isAcceptedProjectFilePath(proj, filePath)) return null;
           const staged = stageLiveObservedFile(proj, fileEntry, {
             allowDirect: addBelongsToCurrentSession === true,
             forcePending: addBelongsToCurrentSession !== true,
@@ -32859,27 +33117,48 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
         if (result) {
           lastFileActivity.set(projectId, Date.now());
           inactivityNotified.delete(projectId);
-          if (!operationCurrent()) return null;
+          if (!operationCurrent()) return stopped();
           sendProjectFileStateToRenderer(projectId, activationToken);
         }
 
-        if (!operationCurrent()) return null;
+        if (!operationCurrent()) return stopped();
         const updatedProject = getFreshActiveWatchingProject(projectId, activationToken);
         if (
           !updatedProject ||
-          !operationCurrent() ||
           !isAcceptedProjectFilePath(updatedProject, filePath) ||
           !SCAN_ON_OPEN_EXTENSIONS.has(ext)
         ) return result;
 
-        if (!operationCurrent()) return null;
-        await runScanOnOpen(projectId, filePath, activationToken, operation);
-        if (!operationCurrent()) return null;
+        if (!operationCurrent()) return stopped();
+        // An atomic save (write a new file, rename it over the old one) can be
+        // reported as 'add' instead of 'change'. Presentations take the save
+        // route, which finds linked and embedded assets.
+        if (ext === '.pptx' || ext === '.key') {
+          event.scanOwnsOperation = true;
+          startSaveScan(filePath, event.operation, saveOperation => (
+            scheduleScanOnSavePresentation(projectId, filePath, activationToken, saveOperation)
+          ));
+          return result;
+        }
+        const scanKey = normalizeTrackedFilePath(filePath);
+        addScansRunning.add(scanKey);
+        let scan;
+        try { scan = await runScanOnOpen(projectId, filePath, activationToken, operation); }
+        finally { addScansRunning.delete(scanKey); }
+        if (!operationCurrent()) return stopped();
+        // A PSD parsed moments ago is skipped above, which would lose this save.
+        if (ext === '.psd' && scan?.skipped === 'ordinary-scan-debounced') {
+          event.scanOwnsOperation = true;
+          startSaveScan(filePath, event.operation, saveOperation => (
+            scheduleScanOnSave(projectId, filePath, activationToken, saveOperation)
+          ));
+        }
         return result;
-      }, {
-        operationKey: normalizeTrackedFilePath(filePath),
-        awaitDeferred: true,
-      });
+      }, (reason, addScanRunning) => (
+        // Only an accepted file is retried; a new one stays fail closed. A running
+        // add that has not started its scan yet reads this save too.
+        isAcceptedNow(filePath) && (reason !== 'coordinator-coalesced' || addScanRunning)
+      ));
     }
 
     // v2.4.9: CHOKIDAR_IMAGE_EXTENSIONS block permanently removed.
@@ -32899,33 +33178,38 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
     // Same rationale as the 'add' handler — image/media changes are noise here.
     if (!PRIMARY_DESIGN_EXTENSIONS.has(ext)) return;
     if (!watchEventCurrent(filePath)) return;
-    const operation = captureWatchingScanEvent(projectId, activationToken);
-    const isCurrent = () => watchEventCurrent(filePath) && !!operation?.current();
-    let childrenOwnOperation = false;
-    try {
-    if (!isCurrent()) return;
+    const event = openSaveEvent(filePath);
+    const coordinator = getWatcherCoordinator(projectId);
 
-    await new Promise(resolve => setTimeout(resolve, 500));
-    if (!isCurrent()) return;
+    // Admission only. The scans it starts run after this ticket is released:
+    // the coordinator drops a second event for the running file, so a save that
+    // arrived during a scan would otherwise be lost.
+    const admitChange = async (watcherGeneration) => {
+      const isCurrent = () => event.current() && coordinator.isCurrent(projectId, watcherGeneration);
+      const retired = () => (event.current() ? { interrupted: true } : null);
+      if (!isCurrent()) return retired();
 
-    {
+      await new Promise(resolve => setTimeout(resolve, 500));
+      if (!isCurrent()) return retired();
+
       let currentProject = getFreshActiveWatchingProject(projectId, activationToken);
       if (currentProject?.workingSourceLocators) {
         await refreshWorkingSourceLocators(projectId, [filePath], isCurrent);
-        if (!isCurrent()) return;
+        if (!isCurrent()) return retired();
         currentProject = getFreshActiveWatchingProject(projectId, activationToken);
       }
-      if (!currentProject) return;
+      if (!currentProject) return null;
       const changeBelongsToCurrentSession = await isUnacceptedGenericChangeInCurrentWatchSession(
         currentProject,
         filePath,
-        suppliedStats
+        event.heldForPackage ? null : suppliedStats, // the file can have changed again meanwhile
+        isCurrent
       );
+      if (!isCurrent()) return retired();
       if (!changeBelongsToCurrentSession) {
         const latestProject = getFreshActiveWatchingProject(projectId, activationToken);
-        if (!latestProject || !isAcceptedProjectFilePath(latestProject, filePath)) return;
+        if (!latestProject || !isAcceptedProjectFilePath(latestProject, filePath)) return null;
       }
-      if (!isCurrent()) return;
 
       const fileEntry = { path: filePath, name, ext, addedAt: Date.now() };
       const result = mutateProject(projectId, (proj) => {
@@ -32951,43 +33235,35 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
         sendProjectFileStateToRenderer(projectId, activationToken);
       }
 
-      if (!isCurrent()) return;
-      const children = [];
-      const updatedProject = getProjectByIdFast(projectId);
-      const sourceIsAccepted = isAcceptedProjectFilePath(updatedProject, filePath);
-      if (!sourceIsAccepted || !isCurrent()) return;
-      const scopedChild = captureProjectOperation(projectId);
-      const childOperation = {
-        current: () => isCurrent() && !!scopedChild?.current(),
-        currentIgnoringScope: () => isCurrent() && scopedChild?.currentIgnoringScope() === true,
-        adoptScope: scope => isCurrent() && !!scopedChild?.adoptScope(scope),
-      };
+      if (!isCurrent()) return retired();
+      if (!isAcceptedProjectFilePath(getProjectByIdFast(projectId), filePath)) return null;
 
       // v2.2.2: When a design file changes, re-scan for linked assets
-      // (designer may have added new links). Fire-and-forget.
-      // C3: Skip runScanOnOpen for .psd — scheduleScanOnSave handles it with debounce
-      // to avoid double ag-psd parse on every .psd save event.
-      if (sourceIsAccepted && SCAN_ON_OPEN_EXTENSIONS.has(ext) && ext !== '.psd') {
-        children.push(runScanOnOpen(projectId, filePath, activationToken, childOperation));
-      }
+      // (designer may have added new links). Each format takes exactly one
+      // route, so no save is parsed twice (C3) or by two scans at once.
+      const scan = startSaveScan(filePath, event.operation, (saveOperation) => {
+        if (ext === '.psd') return scheduleScanOnSave(projectId, filePath, activationToken, saveOperation);
+        if (ext === '.pptx' || ext === '.key') {
+          return scheduleScanOnSavePresentation(projectId, filePath, activationToken, saveOperation);
+        }
+        if (ext === '.ai') return scheduleScanOnSaveIllustrator(projectId, filePath, activationToken, saveOperation);
+        if (!SCAN_ON_OPEN_EXTENSIONS.has(ext)) return null;
+        return trackRunningSaveScan(projectId, runScanOnOpen(projectId, filePath, activationToken, saveOperation));
+      });
+      event.scanOwnsOperation = true;
+      // Chokidar ignores this callback's promise. An Illustrator callback settles
+      // with its scan; every other scan stays fire-and-forget.
+      return { admitted: true, settled: ext === '.ai' ? scan : null };
+    };
 
-      // v2.5.0: Scan-on-save for PSD files — debounced, completely isolated pipeline.
-      if (sourceIsAccepted && ext === '.psd') {
-        children.push(scheduleScanOnSave(projectId, filePath, activationToken, childOperation));
-      }
-
-      // v2.5.3: Scan-on-save for presentation files — extract embedded media live.
-      if (sourceIsAccepted && (ext === '.pptx' || ext === '.key')) {
-        children.push(scheduleScanOnSavePresentation(projectId, filePath, activationToken, childOperation));
-      }
-      // Chokidar does not await child scans. Transfer lifetime ownership while
-      // preserving the callback's existing fire-and-forget return contract.
-      childrenOwnOperation = true;
-      Promise.allSettled(children).finally(() => { scopedChild?.close(); operation.close(); });
-    }
+    // A running admission has not started its scan yet, so that scan reads this
+    // save too. It may still refuse a file not yet accepted, on older file times
+    // than this event's: then ask again.
+    await deliverSaveEvent('chokidar-change', event, admitChange, reason => (
+      reason !== 'coordinator-coalesced' || !isAcceptedNow(filePath)
+    ));
 
     // v2.4.9: CHOKIDAR_IMAGE_EXTENSIONS block permanently removed from 'change' handler too.
-    } finally { if (!childrenOwnOperation) operation?.close(); }
   });
 
   watchers.set(projectId, watcher);
@@ -33032,20 +33308,8 @@ function stopWatching(projectId, { invalidateActivation = true } = {}) {
   scannedDesignFiles.delete(projectId);
   designFilePids.delete(projectId);
   if (invalidateActivation) assetBaselineScans.delete(projectId);
-  // v2.5.0: Clean up scan-on-save timers for this project
-  for (const [key, pending] of scanOnSaveTimers) {
-    if (key.startsWith(projectId + ':')) {
-      pending.cancel();
-      scanOnSaveTimers.delete(key);
-    }
-  }
-  // v2.5.3: Clean up presentation scan-on-save timers
-  for (const [key, pending] of scanOnSavePresentationTimers) {
-    if (key.startsWith(projectId + ':')) {
-      pending.cancel();
-      scanOnSavePresentationTimers.delete(key);
-    }
-  }
+  // v2.5.0: Clean up pending save scans for this project
+  cancelPendingSaveScans(projectId);
 }
 
 // --- Inactivity Checker ---
@@ -40745,6 +41009,7 @@ registerTrustedIpcHandler('projects:delete-all', () => {
   incompletePackageScans.clear();
   packageScanDiagnosticState.clear();
   for (const projectId of watcherCoordinators.keys()) cancelWatcherCoordinator(projectId);
+  cancelPendingSaveScans();
   const deletedProjects = storedProjectsForCleanup();
   const projectCacheIds = safeStoredProjectCacheIds(deletedProjects);
   // Stop all active watchers and lsof pollers
@@ -41470,15 +41735,8 @@ app.on('before-quit', () => {
   try { store?.close?.(); } catch (_) {}
   try { nativeWatcherBridge?.shutdownNativeHelper?.(); } catch (_) {}
   activeNativeNotifications.clear();
-  // v2.5.0: Clean up scan-on-save timers
-  for (const [, pending] of scanOnSaveTimers) {
-    pending.cancel();
-  }
-  scanOnSaveTimers.clear();
-  for (const [, pending] of scanOnSavePresentationTimers) {
-    pending.cancel();
-  }
-  scanOnSavePresentationTimers.clear();
+  // v2.5.0: Clean up pending save scans
+  cancelPendingSaveScans();
   // Explicitly destroy tray + window so quit isn't blocked by live windows.
   if (tray && !tray.isDestroyed()) {
     tray.destroy();
