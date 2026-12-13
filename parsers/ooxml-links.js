@@ -123,10 +123,10 @@ function resolveLocalTarget(documentPath, target) {
   if (!local || /[\x00-\x1f]/u.test(local) || !path.isAbsolute(local)) throw invalid('invalid_external_path');
   return path.normalize(local);
 }
-function linksInPart(part, xml, documentPath, skipRemoteHttp = false) {
+function linksInPart(part, xml, documentPath, skipRemoteHttp = false, onSkippedRemote = null) {
   const links = [];
   for (const rel of relationshipParts(xml)) {
-    if (skipRemoteHttp && /^https?:\/\//iu.test(rel.value)) continue;
+    if (skipRemoteHttp && /^https?:\/\//iu.test(rel.value)) { onSkippedRemote?.(rel.value); continue; }
     links.push({ part, id: rel.id, type: rel.type, target: rel.value, resolvedPath: resolveLocalTarget(documentPath, rel.value), start: rel.start, end: rel.end });
   }
   return links;
@@ -286,10 +286,17 @@ function partFinder(entries) {
 // of its name in both ZIP headers and in the plan.
 const PLANNED_EDIT_OVERHEAD = 64;
 const PLANNED_PICTURE_OVERHEAD = 1024;
-// Inserts each edit's text; `edits` is ordered last offset first.
+// Inserts each edit's text; `edits` is ordered last offset first. Walks them
+// backwards and joins once, so the cost does not grow with edits times XML size.
+// Of two edits at one offset, the later one in `edits` comes out first.
 function applyOwnerEdits(xml, edits) {
-  for(const edit of edits)xml=xml.slice(0,edit.offset)+edit.value+xml.slice(edit.offset);
-  return xml;
+  const parts = []; let cursor = 0;
+  for (let i = edits.length - 1; i >= 0; i--) {
+    const { offset, value } = edits[i];
+    parts.push(xml.slice(cursor, offset), value); cursor = offset;
+  }
+  parts.push(xml.slice(cursor));
+  return parts.join('');
 }
 // Plans the additive picture edits without doing any I/O: yields each entry
 // whose XML it needs and receives the text, so the buffered and the streaming
@@ -400,7 +407,7 @@ async function readArchiveXml(archive, entry) {
 // Checks every Central Directory record as readArchive does, then reads only
 // the relationship parts, a few at a time. `keepXml` also returns each part that
 // holds links with its XML, so a rewrite does not read it again.
-async function readArchiveLinks(archive, documentPath, { skipRemoteHttp = false, keepXml = false } = {}) {
+async function readArchiveLinks(archive, documentPath, { skipRemoteHttp = false, onSkippedRemote = null, keepXml = false } = {}) {
   const names = new Set(), parts = []; let total = 0;
   for (const entry of archive.entries) {
     if (entry.nameValidUtf8 === false || isUnsafeEntryName(entry.path) || names.has(entry.path) || entry.flags & 1 || ![0, 8].includes(entry.method)) throw invalid();
@@ -413,7 +420,7 @@ async function readArchiveLinks(archive, documentPath, { skipRemoteHttp = false,
   for (let at = 0; at < parts.length; at += PARALLEL_PARTS) {
     const batch = parts.slice(at, at + PARALLEL_PARTS), texts = await Promise.all(batch.map(entry => readArchiveXml(archive, entry)));
     batch.forEach((entry, i) => {
-      const found = linksInPart(entry.path, texts[i], documentPath, skipRemoteHttp);
+      const found = linksInPart(entry.path, texts[i], documentPath, skipRemoteHttp, onSkippedRemote);
       for (const link of found) links.push(link);
       if (keepXml && found.length) linkedParts.set(entry.path, { xml: texts[i], links: found });
     });
@@ -426,12 +433,13 @@ async function readArchiveLinks(archive, documentPath, { skipRemoteHttp = false,
  * cost does not depend on the size of the presentation.
  *
  * options.skipRemoteHttp (default false) leaves http:// and https:// targets
- * out of the result instead of refusing the document. It is for discovery only;
- * every rewrite stays strict.
+ * out of the result instead of refusing the document, and passes each one to
+ * options.onSkippedRemote when given. It is for discovery only; every rewrite
+ * stays strict.
  */
 async function inspectLinksFromArchive(archive, documentPath, options = {}) {
   assertArchiveHandle(archive);
-  try { return (await readArchiveLinks(archive, documentPath, { skipRemoteHttp: options.skipRemoteHttp === true })).links; }
+  try { return (await readArchiveLinks(archive, documentPath, { skipRemoteHttp: options.skipRemoteHttp === true, onSkippedRemote: options.onSkippedRemote })).links; }
   catch (error) { throw relationshipError(error, 'invalid_relationship_archive'); }
 }
 

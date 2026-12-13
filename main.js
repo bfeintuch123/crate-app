@@ -46,7 +46,7 @@ const crypto = require('crypto');
 const os = require('os');
 const { fileURLToPath, pathToFileURL } = require('url');
 const { readPsd } = require('ag-psd');
-const { inspectLinks: inspectOoxmlLinks, rewriteLinks: rewriteOoxmlLinks } = require('./parsers/ooxml-links');
+const { inspectLinks: inspectOoxmlLinks, inspectLinksFromArchive: inspectOoxmlLinksFromArchive, rewriteLinksToStream: rewriteOoxmlLinksToStream } = require('./parsers/ooxml-links');
 const fetch = require('node-fetch');
 const {
   NODE_TYPES,
@@ -89,7 +89,7 @@ const { REGEX_SOURCE_EXTENSIONS } = require('./parsers/add-files-regex-worker');
 const { extractLinkedAssetPaths } = require('./parsers/linked-asset-matcher');
 const { decodeXMLPath, fileUriToPath, normalizePsdExternalPath } = require('./parsers/xml-path');
 const { ADMISSION_LIMITS, admissionError, isChildProcessAdmissionError } = require('./parsers/admission-budgets');
-const { openZipArchiveAsync, isUnsupportedZipEntryError, computeCrc32 } = require('./parsers/zip-reader');
+const { openZipArchiveAsync, isUnsupportedZipEntryError, isZipStrictValidationError, computeCrc32 } = require('./parsers/zip-reader');
 let CrateSqliteStore = null;
 let crateSqliteStoreLoadError = null;
 try {
@@ -1820,7 +1820,7 @@ function getPrimaryDesignAppFamilyForExt(ext) {
   if (normalizedExt === '.xd') return 'adobe-xd';
   if (['.afdesign', '.afphoto', '.afpub'].includes(normalizedExt)) return 'affinity';
   if (normalizedExt === '.key') return 'keynote';
-  if (['.pptx', '.ppt'].includes(normalizedExt)) return 'powerpoint';
+  if (['.pptx', '.pptm', '.ppt'].includes(normalizedExt)) return 'powerpoint';
   return null;
 }
 
@@ -27329,13 +27329,28 @@ const designFilePids = new Map(); // projectId -> Map<filePath, Set<pid>>
 const SCAN_ON_OPEN_EXTENSIONS = new Set([
   '.ai', '.psd', '.indd', '.idml', '.sketch',
   '.afdesign', '.afphoto', '.afpub',
-  '.key', '.pptx', '.ppt', '.pxd',
+  '.key', '.pptx', '.pptm', '.ppt', '.pxd',
   '.fig', '.pdf', '.xd',
 ]);
 
+// Media and workbooks a PowerPoint document itself declares as linked files.
+// They stay out of DESIGN_FILE_EXTENSIONS, which open-file polling also uses.
+const POWERPOINT_DOCUMENT_EXTENSIONS = new Set(['.pptx', '.pptm', '.ppt']);
+const POWERPOINT_LINKED_MEDIA_EXTENSIONS = new Set([
+  '.mp4', '.mov', '.m4v', '.avi', '.wmv', '.mpg', '.mpeg', '.webm',
+  '.mp3', '.m4a', '.wav', '.aac', '.aif', '.aiff', '.mid', '.midi', '.wma',
+  '.xlsx', '.xlsm', '.xlsb', '.xls',
+]);
+
+// Whether a link that `documentExt` declares may be admitted as a project file.
+function isAdmissibleLinkedAssetExtension(documentExt, linkedExt) {
+  return DESIGN_FILE_EXTENSIONS.has(linkedExt) ||
+    (POWERPOINT_DOCUMENT_EXTENSIONS.has(documentExt) && POWERPOINT_LINKED_MEDIA_EXTENSIONS.has(linkedExt));
+}
+
 const STRICT_ZIP_ASSET_BASELINE_EXTENSIONS = new Set([
   '.idml', '.sketch', '.afdesign', '.afphoto', '.afpub',
-  '.key', '.pptx', '.pxd', '.xd',
+  '.key', '.pptx', '.pptm', '.pxd', '.xd',
 ]);
 
 function getAddFilesSourceIdentity(stat) {
@@ -28584,12 +28599,15 @@ async function extractLinkedAssets(filePath, options = {}) {
           onOrdinaryScanLimit: options.onOrdinaryScanLimit });
       case '.key':
       case '.pptx':
+      case '.pptm':
         return await extractLinkedAssetsZipMedia(filePath, { strict,
+          onUnresolvedDependency: options.onUnresolvedDependency,
           onOrdinaryScanFailure: options.onOrdinaryScanFailure,
           onOrdinaryScanLimit: options.onOrdinaryScanLimit });
       case '.ppt':
-        return await extractLinkedAssetsRegex(filePath, {
+        return await extractLinkedAssetsLegacyPowerPoint(filePath, {
           strict,
+          onUnresolvedDependency: options.onUnresolvedDependency,
           onOrdinaryScanFailure: options.onOrdinaryScanFailure,
           onOrdinaryScanLimit: options.onOrdinaryScanLimit,
           addFilesAttempt: options.addFilesAttempt,
@@ -28655,6 +28673,26 @@ async function extractLinkedAssetsRegex(filePath, options = {}) {
     options.onOrdinaryScanFailure?.();
   }
   return results;
+}
+
+/**
+ * Legacy PowerPoint extractor. The raw byte scan cannot see the UTF-16LE paths
+ * of the binary format, so also read the link records of the OLE2 container. A
+ * container that cannot be read adds an unresolved note and keeps the raw
+ * results, which is all an earlier scan of the same file returned.
+ */
+async function extractLinkedAssetsLegacyPowerPoint(filePath, options = {}) {
+  const results = new Set(await extractLinkedAssetsRegex(filePath, options));
+  try {
+    let unresolved = false;
+    const { inspectLegacyPowerPointLinks } = require('./parsers/powerpoint');
+    const links = await inspectLegacyPowerPointLinks(filePath, { onUnresolvedLink: () => { unresolved = true; } });
+    for (const linkedPath of links || []) results.add(linkedPath);
+    if (unresolved) options.onUnresolvedDependency?.('unsupported-declared-link-uri');
+  } catch (_) {
+    options.onUnresolvedDependency?.('presentation-links-unverified');
+  }
+  return [...results];
 }
 
 /**
@@ -29655,15 +29693,41 @@ async function extractLinkedAssetsAffinity(filePath, options = {}) {
  * externally linked files (rare but possible in Keynote).
  */
 async function extractLinkedAssetsZipMedia(filePath, options = {}) {
-  if (path.extname(filePath).toLowerCase() === '.pptx') {
+  if (['.pptx', '.pptm'].includes(path.extname(filePath).toLowerCase())) {
+    const message = 'Presentation is too large to inspect safely.';
+    let archive = null;
     try {
-      const source = options.sourceBuffer || require('./parsers/admission-budgets').readFileWithinBudget(filePath, MAX_PARSE_FILE_SIZE, 'Presentation is too large to inspect safely.');
-      return [...new Set(inspectOoxmlLinks(source, filePath).map(link => link.resolvedPath))];
+      // The first two bytes decide: a ZIP is never read whole, only its
+      // directory and relationship parts. Anything else takes the bounded
+      // whole-file check, which refuses what is not a presentation.
+      let isZip = false, source = null;
+      try {
+        source = require('./parsers/admission-budgets').readFileWithinBudget(filePath, header => {
+          isZip = header.toString('latin1') === 'PK';
+          return isZip ? -1 : MAX_PARSE_FILE_SIZE;
+        }, message);
+      } catch (error) {
+        if (!isZip) throw error;
+      }
+      if (isZip) archive = await require('./parsers/zip-reader').openZipArchiveAsync(filePath, { message, strictOpc: true });
+      if (isZip && !archive) throw Object.assign(new Error('invalid_archive'), { code: 'package_relationship_invalid' });
+      let skippedRemote = false;
+      // A remote link does not hide the local ones. Packaging still refuses it.
+      const links = archive
+        ? await require('./parsers/ooxml-links').inspectLinksFromArchive(archive, filePath, {
+          skipRemoteHttp: true,
+          onSkippedRemote: () => { skippedRemote = true; },
+        })
+        : inspectOoxmlLinks(source, filePath);
+      if (skippedRemote) options.onUnresolvedDependency?.('unsupported-declared-link-uri');
+      return [...new Set(links.map(link => link.resolvedPath))];
     } catch (error) {
       options.onUnresolvedDependency?.('presentation-links-unverified');
       if (options.strict === true) throw error;
       options.onOrdinaryScanFailure?.();
       return [];
+    } finally {
+      if (archive) await archive.close();
     }
   }
   const results = [];
@@ -30707,7 +30771,7 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
   for (const p of linkedPaths) {
     if (!p.startsWith('/Users/') && !p.startsWith('/Volumes/') && !p.startsWith(os.homedir() + path.sep)) continue;
     const pExt = path.extname(p).toLowerCase();
-    if (!DESIGN_FILE_EXTENSIONS.has(pExt)) continue;
+    if (!isAdmissibleLinkedAssetExtension(ext, pExt)) continue;
     try {
       await fs.promises.access(p, fs.constants.F_OK);
       if (!isCurrent()) return;
@@ -35163,7 +35227,7 @@ end if`;
           if (existingPathsCheck.has(normalizedLinkedPath) || pendingPaths.has(normalizedLinkedPath)) { ownerNotes.push([lp, file.path]); continue; }
           if (!lp.startsWith('/Users/') && !lp.startsWith('/Volumes/')) continue;
           const lpExt = path.extname(lp).toLowerCase();
-          if (!DESIGN_FILE_EXTENSIONS.has(lpExt)) continue;
+          if (!isAdmissibleLinkedAssetExtension(file.ext, lpExt)) continue;
           if (!fs.existsSync(lp)) continue;
           const fileEntry = buildAutoCaptureFileEntry(lp, 'pre-package-doublecheck', {
             ext: lpExt,
@@ -36415,6 +36479,36 @@ function readStablePackageReviewBuffer(sourcePath, expectedFingerprint) {
         !packageReviewFingerprintsMatch(expectedFingerprint, getPackageReviewSourceFingerprint(sourcePath))) throw new PackageReviewChangedError();
     return buffer;
   } finally { fs.closeSync(fd); }
+}
+
+// Presentations whose links are rewritten to the packaged copies.
+const PACKAGE_RELINKED_PRESENTATION_EXTENSIONS = new Set(['.pptx', '.pptm']);
+const PACKAGE_NON_ZIP_PRESENTATION_BYTES = 1024 * 1024;
+
+// Runs `read` with a strictly validated archive of one reviewed presentation,
+// and refuses the result unless the file is the reviewed one before, at and
+// after the open. `read` receives null for a small file that is not a ZIP.
+async function withReviewedPresentationArchive(sourcePath, expectedFingerprint, read) {
+  const isReviewed = () => packageReviewFingerprintsMatch(expectedFingerprint, getPackageReviewSourceFingerprint(sourcePath));
+  if (!isReviewed()) throw new PackageReviewChangedError();
+  let archive = null;
+  try {
+    archive = await openZipArchiveAsync(sourcePath, { message: ZIP_INSPECTION_MESSAGE, strictOpc: true });
+    const reviewed = expectedFingerprint.source;
+    if (archive && !['dev', 'ino', 'size'].every(key => Number(reviewed?.[key]) === archive.sourceIdentity[key])) {
+      throw new PackageReviewChangedError();
+    }
+    const result = await read(archive);
+    if (!isReviewed()) throw new PackageReviewChangedError();
+    return result;
+  } catch (error) {
+    // A file that changed is reported as changed, whatever reading it raised.
+    if (!isReviewed()) throw new PackageReviewChangedError();
+    if (!isZipStrictValidationError(error)) throw error;
+    throw Object.assign(new Error('invalid_relationship_archive'), { code: 'package_relationship_invalid', cause: error });
+  } finally {
+    if (archive) await archive.close();
+  }
 }
 
 function readStablePsdForPackageReview(sourcePath, expectedFingerprint, { includeBuffer = false } = {}) {
@@ -37724,30 +37818,37 @@ async function buildAuthoritativePackagePlan(
 
   for (const input of reviewedSourceInputs) {
     const index = input.entryIndex;
-    if (entries[index].ext !== '.pptx') continue;
-    const source = readStablePackageReviewBuffer(files[index].path, entries[index].sourceFingerprint);
-    const links = inspectOoxmlLinks(source, files[index].path);
-    if (!links.length) continue;
-    const replacements = Object.create(null);
-    const pictureInputs = [];
-    const pictureData = Object.create(null);
-    for (const link of links) {
-      // A linked font is never an ordinary output, and every link must be
-      // rewritten to a packaged copy, so the presentation cannot be packaged.
-      if (isGatedFontPath(link.resolvedPath)) throw new PresentationFontLinkError();
-      const matches = reviewedSourceInputs.filter(candidate =>
-        entries[candidate.entryIndex].identity.normalizedPath === normalizeTrackedFilePath(link.resolvedPath));
-      if (matches.length !== 1) throw new PackageReviewChangedError();
-      const relative = path.posix.relative(path.posix.dirname(input.relativePath), matches[0].relativePath);
-      replacements[link.resolvedPath] = relative.split('/').map(encodeURIComponent).join('/');
-      if (packageSettings.portablePictures === true && /\/image$/.test(link.type)) {
-        const linkedIndex = matches[0].entryIndex;
-        pictureData[link.resolvedPath] = readStablePackageReviewBuffer(files[linkedIndex].path, entries[linkedIndex].sourceFingerprint);
-        pictureInputs.push({ path: link.resolvedPath, entryIndex: linkedIndex });
+    if (!PACKAGE_RELINKED_PRESENTATION_EXTENSIONS.has(entries[index].ext)) continue;
+    await withReviewedPresentationArchive(files[index].path, entries[index].sourceFingerprint, async archive => {
+      const links = archive
+        ? await inspectOoxmlLinksFromArchive(archive, files[index].path)
+        : inspectOoxmlLinks(require('./parsers/admission-budgets').readFileWithinBudget(
+          files[index].path, PACKAGE_NON_ZIP_PRESENTATION_BYTES, ZIP_INSPECTION_MESSAGE), files[index].path);
+      if (!links.length) return;
+      const replacements = Object.create(null);
+      const pictureInputs = [];
+      const pictureData = Object.create(null);
+      for (const link of links) {
+        // A linked font is never an ordinary output, and every link must be
+        // rewritten to a packaged copy, so the presentation cannot be packaged.
+        if (isGatedFontPath(link.resolvedPath)) throw new PresentationFontLinkError();
+        const matches = reviewedSourceInputs.filter(candidate =>
+          entries[candidate.entryIndex].identity.normalizedPath === normalizeTrackedFilePath(link.resolvedPath));
+        if (matches.length !== 1) throw new PackageReviewChangedError();
+        const relative = path.posix.relative(path.posix.dirname(input.relativePath), matches[0].relativePath);
+        replacements[link.resolvedPath] = relative.split('/').map(encodeURIComponent).join('/');
+        if (packageSettings.portablePictures === true && /\/image$/.test(link.type)) {
+          const linkedIndex = matches[0].entryIndex;
+          pictureData[link.resolvedPath] = readStablePackageReviewBuffer(files[linkedIndex].path, entries[linkedIndex].sourceFingerprint);
+          pictureInputs.push({ path: link.resolvedPath, entryIndex: linkedIndex });
+        }
       }
-    }
-    const rewritten = rewriteOoxmlLinks(source, files[index].path, replacements, { portablePictures: packageSettings.portablePictures === true, pictureData });
-    input.portableReferences = { replacements, portablePictures: packageSettings.portablePictures === true, pictureInputs, outputFingerprint: getPackageContentFingerprint(rewritten) };
+      // Computes the rewritten file's fingerprint without keeping or writing it.
+      const portablePictures = packageSettings.portablePictures === true;
+      const { contentFingerprint } = await rewriteOoxmlLinksToStream(
+        archive, files[index].path, replacements, null, { portablePictures, pictureData });
+      input.portableReferences = { replacements, portablePictures, pictureInputs, outputFingerprint: contentFingerprint };
+    });
   }
 
   const presentationEntryIndexes = [];
@@ -38200,7 +38301,8 @@ async function buildCanonicalPackageReviewManifest(projectId, {
           files,
           entries,
           proofSources,
-          entryStatuses: entries.map(entry => PACKAGE_PRESENTATION_EXTENSIONS.has(entry.ext) ? 'unavailable' : 'ready'),
+          entryStatuses: entries.map(entry => PACKAGE_PRESENTATION_EXTENSIONS.has(entry.ext) ||
+            PACKAGE_RELINKED_PRESENTATION_EXTENSIONS.has(entry.ext) ? 'unavailable' : 'ready'),
           reviewedInputSignature, reviewedSettingsKey: packageSettingsKey,
           materializable: false,
           ...(error instanceof PresentationFontLinkError ? { packageMessage: PRESENTATION_FONT_LINK_MESSAGE } : {}),
@@ -38913,6 +39015,62 @@ async function copyReviewedPackageSource(
     }
     verifyWrite(finalPath);
   });
+}
+
+// An owner-only file that has no name once this returns, so it disappears with
+// its handle however packaging ends.
+async function openPrivatePackageSpool() {
+  const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'crate-presentation-'));
+  let handle = null;
+  try {
+    handle = await fs.promises.open(path.join(directory, 'rewrite'), 'wx+', OWNER_ONLY_FILE_MODE);
+    await fs.promises.rm(directory, { recursive: true });
+    return handle;
+  } catch (error) {
+    if (handle) await handle.close().catch(() => {});
+    await fs.promises.rm(directory, { recursive: true, force: true }).catch(() => {});
+    throw error;
+  }
+}
+
+async function* readPackageSpool(handle, size) {
+  for (let position = 0; position < size;) {
+    const chunk = Buffer.allocUnsafe(Math.min(1024 * 1024, size - position));
+    const { bytesRead } = await handle.read(chunk, 0, chunk.length, position);
+    if (bytesRead === 0) throw new PackageTransactionInvariantError();
+    position += bytesRead;
+    yield chunk.subarray(0, bytesRead);
+  }
+}
+
+// Writes the reviewed presentation with its links rewritten. The rewrite is
+// streamed to a private spool first: the package receives it only once its
+// fingerprint equals the reviewed one.
+async function materializeRelinkedPresentation(reviewedSource, documentPath, portableReferences, pictureData, finalPath, packageWrites) {
+  const { replacements, portablePictures, outputFingerprint } = portableReferences;
+  const { sourcePath, expectedFingerprint } = reviewedSource;
+  const spool = await openPrivatePackageSpool();
+  try {
+    const { size, contentFingerprint } = await withStableReviewedPackageSource(reviewedSource, () =>
+      withReviewedPresentationArchive(sourcePath, expectedFingerprint, archive => {
+        if (!archive) throw new PackageReviewChangedError();
+        let position = 0;
+        return rewriteOoxmlLinksToStream(archive, documentPath, replacements, async chunk => {
+          for (let offset = 0; offset < chunk.length;) {
+            const { bytesWritten } = await spool.write(chunk, offset, chunk.length - offset, position);
+            offset += bytesWritten; position += bytesWritten;
+          }
+        }, { sourcePath, portablePictures: portablePictures === true, pictureData });
+      }));
+    if (contentFingerprint !== outputFingerprint) throw new PackageReviewChangedError();
+    if (packageWrites.isDescriptorBound(finalPath)) {
+      await packageWrites.materializeSource(finalPath, spool.fd, size, OWNER_ONLY_FILE_MODE);
+    } else {
+      await packageWrites.materializeDirectBuffer(finalPath, readPackageSpool(spool, size), OWNER_ONLY_FILE_MODE);
+    }
+  } finally {
+    await spool.close().catch(() => {});
+  }
 }
 
 async function readReviewedPackageSourceBuffer(sourceHandle, size) {
@@ -40584,11 +40742,6 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
         }
         const finalPath = packageWrites.prepare(plannedOutput.relativePath);
         if (plannedOutput.portableReferences) {
-          const source = await withStableReviewedPackageSource(reviewedPackageSources.get(plannedOutput.entryIndex),
-            (handle, stat) => {
-              if (stat.size > BigInt(MAX_PARSE_FILE_SIZE)) throw new PackageReviewChangedError();
-              return readReviewedPackageSourceBuffer(handle, stat.size);
-            });
           const pictureData = Object.create(null);
           for (const input of plannedOutput.portableReferences.pictureInputs || []) {
             pictureData[input.path] = await withStableReviewedPackageSource(reviewedPackageSources.get(input.entryIndex),
@@ -40597,11 +40750,9 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
                 return readReviewedPackageSourceBuffer(handle, stat.size);
               });
           }
-          const rewritten = rewriteOoxmlLinks(source, file.path, plannedOutput.portableReferences.replacements,
-            { portablePictures: plannedOutput.portableReferences.portablePictures === true, pictureData });
-          if (getPackageContentFingerprint(rewritten) !== plannedOutput.portableReferences.outputFingerprint) throw new PackageReviewChangedError();
-          if (packageWrites.isDescriptorBound(finalPath)) await packageWrites.materializeBuffer(finalPath, rewritten, OWNER_ONLY_FILE_MODE);
-          else await packageWrites.materializeDirectBuffer(finalPath, rewritten, OWNER_ONLY_FILE_MODE);
+          await materializeRelinkedPresentation(
+            reviewedPackageSources.get(plannedOutput.entryIndex), file.path, plannedOutput.portableReferences,
+            pictureData, finalPath, packageWrites);
         } else {
           await copyReviewedPackageSource(
             reviewedPackageSources.get(plannedOutput.entryIndex), finalPath, packageWrites.verify,
