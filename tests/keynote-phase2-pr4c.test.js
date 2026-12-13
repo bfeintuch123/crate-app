@@ -145,11 +145,11 @@ const PACKAGE_CODE = () => [
   section('class PackageReviewChangedError extends Error', "registerTrustedIpcHandler('projects:package',"),
 ];
 
-// Every Keynote gate of main.js. A spawned unzip, or a whole-file read of a .key,
-// fails the test that caused it.
+// Every Keynote gate of main.js. A spawned unzip, or a whole-file read of a .key by
+// main.js itself, fails the test that caused it.
 function loadMain({ extra = {}, code = [] } = {}) {
   const guardedFs = { ...fs, promises: { ...fs.promises, readFile: (file, ...rest) => {
-    assert.ok(!/\.key$/i.test(String(file)), 'a .key is never read whole');
+    assert.ok(!/\.key$/i.test(String(file)), 'main.js never reads a .key whole');
     return fs.promises.readFile(file, ...rest);
   } } };
   const context = vm.createContext({
@@ -277,6 +277,64 @@ test('without valid metadata every form keeps the raw scan and the full Data/ li
   const raw = path.join(dir, 'raw.key');
   fs.writeFileSync(raw, `SYNTH\0${LINK}\0${'x'.repeat(3 * 1024 * 1024)}\0${STALE_LINK}\0${raw}`);
   assert.deepEqual(Array.from(await context.extractLinkedAssets(raw)), [LINK, STALE_LINK], 'a file that is no ZIP is searched in chunks');
+});
+
+// The F4 contract of the scan-on-open tests: a .key that cannot be read is reported
+// as a failed scan, never as a document that links to nothing.
+test('a .key that cannot be read in full fails its scan and never passes for an empty one', async t => {
+  const dir = tempDir(t), context = loadMain();
+  const original = { readFile: fs.promises.readFile, open: fs.promises.open };
+  t.after(() => Object.assign(fs.promises, original));
+  const scan = async file => {
+    let failures = 0;
+    const links = Array.from(await context.extractLinkedAssets(file, { onOrdinaryScanFailure: () => { failures += 1; } }));
+    return { links, failures };
+  };
+  const refusal = () => Object.assign(new Error('synthetic read refusal'), { code: 'EIO', syscall: 'read' });
+  const expectRefused = async (file, label, patch) => {
+    Object.assign(fs.promises, patch);
+    try {
+      assert.deepEqual(await scan(file), { links: [], failures: 1 }, `${label}: one honest failure`);
+      await assert.rejects(context.extractLinkedAssets(file, { strict: true }), undefined, `${label}: strict`);
+    } finally { Object.assign(fs.promises, original); }
+  };
+  const readFileOf = (target, result) => ({
+    readFile: async (file, ...rest) => (path.resolve(String(file)) === target ? result(file) : original.readFile.call(fs.promises, file, ...rest)),
+  });
+  const handleReads = read => ({
+    open: async (...args) => Object.assign(await original.open.apply(fs.promises, args), { read }),
+  });
+
+  const small = path.join(dir, 'small.key'), empty = path.join(dir, 'empty.key'), large = path.join(dir, 'large.key');
+  fs.writeFileSync(small, LINK);
+  fs.writeFileSync(empty, 'empty source');
+  fs.writeFileSync(large, `SYNTH\0${LINK}\0${'x'.repeat(2 * 1024 * 1024)}`);
+  const archive = makeKey(dir, 'zip', { name: 'archive.key' });
+  assert.deepEqual(await scan(small), { links: [LINK], failures: 0 });
+  assert.deepEqual(await scan(empty), { links: [], failures: 0 }, 'a readable file without links is no failure');
+  assert.deepEqual(await scan(large), { links: [LINK], failures: 0 });
+  assert.equal((await scan(archive)).failures, 0);
+
+  for (const file of [small, empty]) {
+    await expectRefused(file, `refused ${path.basename(file)}`, readFileOf(file, () => { throw new Error('F4 ordinary read refusal'); }));
+    await expectRefused(file, `short ${path.basename(file)}`, readFileOf(file, () => Buffer.alloc(0)));
+  }
+  for (const file of [large, archive]) {
+    await expectRefused(file, `refused ${path.basename(file)}`, handleReads(async () => { throw refusal(); }));
+    await expectRefused(file, `unopened ${path.basename(file)}`, { open: async () => { throw refusal(); } });
+  }
+  await expectRefused(large, 'short large.key', handleReads(async () => ({ bytesRead: 0 })));
+  // A large file is read in chunks only.
+  Object.assign(fs.promises, readFileOf(large, () => { throw new Error('a large .key was read whole'); }));
+  try { assert.deepEqual(await scan(large), { links: [LINK], failures: 0 }); } finally { Object.assign(fs.promises, original); }
+
+  if (process.getuid?.() === 0) return; // root reads a file whatever its mode
+  for (const form of FORMS.filter(name => name !== 'zip')) {
+    const bundle = makeKey(dir, form, { name: `${form}-locked.key` });
+    const locked = path.join(bundle, form === 'index-zip' ? 'Index.zip' : path.join('Index', 'Document.iwa'));
+    fs.chmodSync(locked, 0);
+    await expectRefused(bundle, `locked ${form}`, {});
+  }
 });
 
 test('package extraction of every form writes used media once, under clean names', async t => {

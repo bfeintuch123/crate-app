@@ -749,6 +749,10 @@ function sourceTooLarge() {
   return Object.assign(new Error('keynote_source_too_large'), { code: 'keynote_source_too_large' });
 }
 
+function sourceUnreadable() {
+  return Object.assign(new Error('keynote_source_unreadable'), { code: 'keynote_source_unreadable' });
+}
+
 const BUNDLE_READ_CHUNK_BYTES = MEBIBYTE;
 
 // Streams a captured file, refusing it if it is replaced or written while read.
@@ -897,7 +901,8 @@ function* scanDecodedBytes(buffer, found) {
  *
  * With valid .iwa files their decompressed text is searched, and media the
  * document no longer uses is skipped. Otherwise the raw bytes of the document are
- * searched, as Crate always has. Throws `keynote_source_too_large` past `maxBytes`.
+ * searched, as Crate always has. Throws `keynote_source_too_large` past `maxBytes`,
+ * and throws if any byte of the document cannot be read.
  */
 async function findKeynoteLinkedPaths(filePath, { maxBytes = Infinity, ...limits } = {}) {
   const found = new Set();
@@ -941,18 +946,27 @@ async function findKeynoteLinkedPaths(filePath, { maxBytes = Infinity, ...limits
         await scanEntries(archive, entriesInUse(archive, scan));
         return withoutSelf();
       }
-    } catch (_) {
+    } catch (error) {
+      if (error?.syscall) throw error; // the disk refused a read
       // Not a ZIP Crate can read in full: search its bytes instead.
     } finally {
       if (archive) await archive.close();
     }
 
+    // A read that fails or ends early must not pass for a document without links.
     found.clear();
     const scanner = createLinkedPathScanner(found);
+    if (size <= LINKED_PATH_SCAN_BYTES) { // fits in one chunk
+      const bytes = await fs.promises.readFile(filePath);
+      if (bytes.length < size) throw sourceUnreadable();
+      scanner.write(bytes.subarray(0, size));
+      scanner.end();
+      return withoutSelf();
+    }
     const buffer = Buffer.allocUnsafe(LINKED_PATH_SCAN_BYTES);
     for (let position = 0; position < size;) {
       const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, size - position), position);
-      if (bytesRead === 0) break;
+      if (bytesRead === 0) throw sourceUnreadable();
       position += bytesRead;
       scanner.write(buffer.subarray(0, bytesRead));
     }
