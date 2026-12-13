@@ -5,7 +5,8 @@
  *
  * Both formats are ZIP archives:
  *   - .pptx/.pptm (PowerPoint): Media lives in ppt/media/ folder
- *   - .key (Keynote): Media lives in Data/ folder
+ *   - .key (Keynote): Media lives in Data/ folder. A .key may also be a folder
+ *     with the same contents (see keynote-iwa.js)
  *
  * Unlike other parsers that find LINKED assets (external files),
  * this parser extracts EMBEDDED assets (files stored inside the archive).
@@ -57,6 +58,13 @@ const {
   openZipArchive,
   openZipArchiveAsync,
 } = require('./zip-reader');
+const {
+  findKeynoteEntriesInUse,
+  isKeynoteDirectoryBundle,
+  isKeynoteInternalMediaName,
+  openKeynoteBundleArchive,
+  stripKeynoteNumericSuffix,
+} = require('./keynote-iwa');
 
 const execFileAsync = promisify(execFile);
 const PRESENTATION_ADMISSION_MESSAGE = 'This presentation contains too much embedded media for Crate to inspect safely.';
@@ -88,10 +96,6 @@ const OOXML_PRESENTATION_EXTENSIONS = new Set(['.pptx', '.pptm']);
 
 const KEYNOTE_SAFE_WILDCARD_TAIL = /^[A-Za-z0-9][A-Za-z0-9._ ()-]*\.[A-Za-z0-9]{2,5}$/;
 const KEYNOTE_SAFE_WILDCARD_CHAR = /^[A-Za-z0-9._ ()-]$/;
-
-function stripKeynoteNumericSuffix(name) {
-  return String(name || '').replace(/-\d{3,6}(\.[a-z0-9]{2,5})$/i, '$1');
-}
 
 function hasEmbeddedMediaExtension(name) {
   return EMBEDDED_MEDIA_EXTENSIONS.has(path.extname(String(name || '')).toLowerCase());
@@ -450,15 +454,19 @@ class PowerPointParser extends BaseParser {
       ? zipPath.toLowerCase().startsWith('ppt/media/')
       : zipPath.startsWith('Data/');
 
-    assertFileWithinBudget(
-      filePath,
-      ADMISSION_LIMITS.archiveFileBytes,
-      PRESENTATION_ADMISSION_MESSAGE
-    );
+    // A Keynote document may be a folder; its own limits apply when it is opened.
+    const isKeynoteBundle = ext === '.key' && isKeynoteDirectoryBundle(filePath);
+    if (!isKeynoteBundle) {
+      assertFileWithinBudget(
+        filePath,
+        ADMISSION_LIMITS.archiveFileBytes,
+        PRESENTATION_ADMISSION_MESSAGE
+      );
+    }
 
     let archive = null;
     try {
-      archive = await openPresentationArchive(filePath, ext);
+      archive = isKeynoteBundle ? openKeynoteBundleArchive(filePath) : await openPresentationArchive(filePath, ext);
 
       let entries;
       let fallbackListing = null;
@@ -482,6 +490,8 @@ class PowerPointParser extends BaseParser {
           this.appendAsset(assets, { path: linkedPath, source: 'pptx-linked', exists }, PRESENTATION_ADMISSION_MESSAGE);
         }
       }
+      // Null unless the document's own index says which Data/ media it uses.
+      const keynoteEntriesInUse = ext === '.key' && archive ? await findKeynoteEntriesInUse(archive) : null;
       for (const entry of entries) {
         const fileSize = entry.size;
         const zipPath = entry.path;
@@ -503,19 +513,8 @@ class PowerPointParser extends BaseParser {
         // Skip tiny files (likely placeholders)
         if (fileSize < 500) continue;
 
-        // Keynote-specific junk filtering
-        if (ext === '.key') {
-          const entryName = path.basename(zipPath);
-
-          // Skip slide thumbnails (st-UUID.jpg)
-          if (/^st-[0-9a-f-]+\.jpe?g$/i.test(entryName)) continue;
-
-          // Skip theme/template assets (mt-, bg-, tx- prefixes)
-          if (/^(mt|bg|tx)-[0-9a-f-]+\.jpe?g$/i.test(entryName)) continue;
-
-          // Skip thumbnail variants (-small suffix)
-          if (/-small(-\d{3,6})?\.[a-z]+$/i.test(entryName)) continue;
-        }
+        // Skip Keynote's own thumbnails, theme assets and -small variants
+        if (ext === '.key' && isKeynoteInternalMediaName(zipPath)) continue;
 
         const isAmbiguousPath = archive && typeof archive.hasAmbiguousPath === 'function'
           ? archive.hasAmbiguousPath(zipPath)
@@ -527,6 +526,7 @@ class PowerPointParser extends BaseParser {
           }
           throw Object.assign(new Error('zip_ambiguous_entry_name'), { code: 'CRATE_ZIP_AMBIGUOUS_ENTRY_NAME' });
         }
+        if (keynoteEntriesInUse && !keynoteEntriesInUse.has(zipPath)) continue;
 
         this.appendAsset(assets, {
           path: path.basename(zipPath),  // Filename only (internal)
@@ -587,11 +587,16 @@ class PowerPointParser extends BaseParser {
     const seenPowerPointMedia = new Set();
     let extractedBytes = 0;
 
-    assertFileWithinBudget(
-      archivePath,
-      ADMISSION_LIMITS.archiveFileBytes,
-      PRESENTATION_ADMISSION_MESSAGE
-    );
+    const isKeynoteBundle = ext === '.key' && isKeynoteDirectoryBundle(archivePath);
+    const writeBundleMedia = ext === '.key' && options.writeBundleMedia;
+    if (writeBundleMedia && !isKeynoteBundle) throw new Error('Keynote master changed before media extraction');
+    if (!isKeynoteBundle) {
+      assertFileWithinBudget(
+        archivePath,
+        ADMISSION_LIMITS.archiveFileBytes,
+        PRESENTATION_ADMISSION_MESSAGE
+      );
+    }
     assertEntriesWithinBudget(assets.filter(asset => asset.zipPath), {
       predicate: asset => Boolean(asset && asset.zipPath),
       maxEntries: ADMISSION_LIMITS.presentationMediaEntries,
@@ -612,7 +617,7 @@ class PowerPointParser extends BaseParser {
       let fallbackListingError = null;
       const archiveWildcardBudget = { checks: 0 };
       try {
-        archive = await openPresentationArchive(archivePath, ext);
+        archive = isKeynoteBundle ? openKeynoteBundleArchive(archivePath) : await openPresentationArchive(archivePath, ext);
       } catch (openError) {
         if (!isZipStrictValidationError(openError)) throw openError;
         fallbackListingError = openError;
@@ -655,22 +660,24 @@ class PowerPointParser extends BaseParser {
           let outputName = outputTail || path.basename(asset.zipPath);
 
           // Strip Keynote's numeric suffix (e.g., "image-9073.jpg" → "image.jpg")
-          if (ext === '.key') {
-            outputName = outputName.replace(/-\d{3,6}(\.[a-z]+)$/i, '$1');
-          }
+          if (ext === '.key') outputName = stripKeynoteNumericSuffix(outputName);
 
           // Prefix with presentation name to avoid collisions
           outputName = `${baseName} — ${outputName}`;
 
-          const destPath = packageWriter.writeFile(outputName, data, {
-            fallbackName: 'embedded-media'
-          });
+          let destPath;
+          if (writeBundleMedia) {
+            destPath = packageWriter.resolveUniquePath(outputName, { fallbackName: 'embedded-media' });
+            await writeBundleMedia(destPath, data);
+          } else {
+            destPath = packageWriter.writeFile(outputName, data, { fallbackName: 'embedded-media' });
+          }
           extracted.push({
             originalZipPath: asset.zipPath,
             extractedPath: destPath
           });
         } catch (e) {
-          if (isParserAdmissionError(e)) throw e;
+          if (writeBundleMedia || isParserAdmissionError(e)) throw e;
           const message = formatEmbeddedMediaExtractionFailure(archivePath, asset.zipPath);
           console.error(`[PowerPointParser] ${message}`);
           if (typeof options.onExtractionError === 'function') {
@@ -688,7 +695,7 @@ class PowerPointParser extends BaseParser {
         }
       }
     } catch (error) {
-      if (isParserAdmissionError(error)) {
+      if (isParserAdmissionError(error) && !writeBundleMedia) {
         removeCreatedPackageFiles(outputRoot, extracted.map(item => item.extractedPath));
       }
       throw error;
