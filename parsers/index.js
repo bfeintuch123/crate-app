@@ -65,6 +65,7 @@ const PARSER_REGISTRY = {
 
   // PowerPoint / Keynote
   '.pptx': PowerPointParser,
+  '.pptm': PowerPointParser,
   '.ppt': PowerPointParser,
   '.key': PowerPointParser,
 
@@ -229,7 +230,7 @@ async function packageMasterFile(filePath, outputDir, options = {}) {
   }
 
   result.assetsFound = assets.length;
-  if (path.extname(filePath).toLowerCase() === '.pptx' && assets.some(asset => asset.source === 'pptx-linked')) {
+  if (['.pptx', '.pptm'].includes(path.extname(filePath).toLowerCase()) && assets.some(asset => asset.source === 'pptx-linked')) {
     // Every external link must be rewritten to a packaged copy, so a linked
     // font cannot be skipped here without leaving a broken absolute link.
     if (assets.some(asset => asset.source === 'pptx-linked' && isGatedFontAsset(asset))) {
@@ -369,8 +370,7 @@ async function packageMasterFile(filePath, outputDir, options = {}) {
   // For PowerPoint/Keynote, also extract embedded media if requested
   if (includeEmbedded && parser.extractToDirectory && !archiveInspectionFailed) {
     try {
-      const embeddedAssets = await parser.extractAssets(filePath);
-      const extracted = await parser.extractToDirectory(filePath, outputRoot, embeddedAssets, {
+      const extracted = await parser.extractToDirectory(filePath, outputRoot, assets, {
         onExtractionError: (failure) => {
           result.assetsMissing.push({
             path: failure && failure.message ? failure.message : `Could not extract embedded media from ${path.basename(filePath)}.`,
