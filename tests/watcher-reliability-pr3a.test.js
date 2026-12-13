@@ -26,12 +26,13 @@ const constant = name => between(`\nconst ${name} = `, ';');
 const PRODUCTION = [
   ...['PRIMARY_DESIGN_EXTENSIONS', 'SCAN_ON_OPEN_EXTENSIONS', 'watcherCoordinators', 'watcherStartupTimers',
     'watcherDeferredOperations', 'watcherDeferredTimers', 'BACKGROUND_WATCHER_BUDGET_MS', 'BACKGROUND_WATCHER_DRAIN_TIMEOUT_MS',
-    'MAX_DEFERRED_WATCHER_OPERATIONS_PER_PROJECT', 'runningSaveScans', 'packageHeldSaveEvents', 'scanOnSaveTimers',
+    'MAX_DEFERRED_WATCHER_OPERATIONS_PER_PROJECT', 'runningSaveScans', 'presentationSaveScans',
+    'heldSaveEvents', 'heldSaveRetryTimers', 'HELD_SAVE_RETRY_MS', 'scanOnSaveTimers',
     'scanOnSavePresentationTimers', 'scanOnSaveIllustratorTimers', 'SAVE_SCAN_DEBOUNCE_MS', 'ILLUSTRATOR_SAVE_SCAN_DEBOUNCE_MS',
     'lastUsedPollers', 'LAST_USED_POLL_MS'].map(constant),
   ...['createWatcherCoordinator', 'getWatcherCoordinator', 'activateWatcherCoordinator', 'pauseWatcherCoordinatorForPackage',
     'resumeWatcherCoordinatorAfterPackage', 'cancelWatcherCoordinator', 'flushSaveScansForPackage', 'trackRunningSaveScan',
-    'holdSaveEventForPackage', 'replaySaveEventsHeldForPackage', 'clearDeferredWatcherOperations', 'deferWatcherOperation',
+    'holdSaveEvent', 'scheduleHeldSaveRetry', 'replayHeldSaveEvents', 'clearHeldSaveEvents', 'clearDeferredWatcherOperations', 'deferWatcherOperation',
     'scheduleDeferredWatcherOperation', 'scheduleWatcherStartupTimer', 'runBackgroundWatcherOperation', 'startLastUsedPolling',
     'stopLastUsedPolling', 'scheduleOwnedSaveScan', 'cancelPendingSaveScans', 'scheduleScanOnSaveIllustrator',
     'scheduleScanOnSave', 'scheduleScanOnSavePresentation', 'runPresentationSaveScans', 'stopWatching'].map(fn),
@@ -134,7 +135,7 @@ function fixture({ accepted = [], scanOnOpen = null, admitNew = true } = {}) {
     globalThis.api = { installWatcher, stopWatching, getWatcherCoordinator, activateWatcherCoordinator, cancelWatcherCoordinator,
       pauseWatcherCoordinatorForPackage, resumeWatcherCoordinatorAfterPackage, runBackgroundWatcherOperation,
       startLastUsedPolling, stopLastUsedPolling, cancelPendingSaveScans,
-      sizes: () => [runningSaveScans.size, packageHeldSaveEvents.size, watcherStartupTimers.size, lastUsedPollers.size] };`, context);
+      sizes: () => [runningSaveScans.size, heldSaveEvents.size, watcherStartupTimers.size, lastUsedPollers.size] };`, context);
   const api = context.api;
   api.activateWatcherCoordinator(PROJECT);
   api.installWatcher(PROJECT, 1, ['/synthetic']);
@@ -442,7 +443,7 @@ test('last-used polling reads NUL-delimited Spotlight output and keeps every pat
   const records = [...expected, '', '/synthetic/Desktop/notes.txt', '/synthetic/Desktop/deck.key', '/synthetic/Desktop/trailing.png '];
   const calls = [], staged = [];
   const context = vm.createContext({
-    path, Date, Set, console: { error: message => assert.fail(message) },
+    path, Date, Set, console: { error: message => assert.fail(message) }, captureAccountCurrent: () => () => true,
     os: { homedir: () => '/synthetic' }, fs: { existsSync: directory => !directory.endsWith('Downloads') },
     designAppRunningCache: new Map([[PROJECT, true]]), isActiveWatchingProject: () => true,
     getProjectByIdFast: () => ({ watchStartedAt: 1000, files: [], pendingFiles: [] }),
@@ -485,7 +486,7 @@ for (const mode of ['clock', 'generation', 'identity', 'valid']) {
       pollPsForProjectCore: async () => { writes.push('live-app'); },
       pollLastUsedForProjectCore: async () => { writes.push('last-used'); },
     });
-    vm.runInContext(['captureAccountAuthorization', 'pollPsForProject', 'pollLastUsedForProject'].map(fn).join(''), f.context);
+    vm.runInContext(['captureAccountAuthorization', 'captureAccountCurrent', 'pollPsForProject', 'pollLastUsedForProject'].map(fn).join(''), f.context);
     f.clock.setTimeout(() => f.context.pollPsForProject(PROJECT, 1), 500);
     f.clock.setTimeout(() => f.context.pollLastUsedForProject(PROJECT, 1), 500);
     await f.clock.advance(10);
@@ -504,5 +505,442 @@ for (const mode of ['clock', 'generation', 'identity', 'valid']) {
     assert.deepEqual(f.kinds(), mode === 'valid' ? ['open'] : []);
     assert.equal(coordinator.snapshot(PROJECT).running, false);
     assert.deepEqual([...coordinator.snapshot(PROJECT).pendingKinds], []);
+  });
+}
+
+// --- 6. Review round 1: saves reported only as 'add' (B1) ---
+
+const decks = ['/synthetic/Deck.pptx', '/synthetic/Deck.key'];
+for (const file of [PSD, ...decks]) {
+  const expected = file === PSD ? ['open'] : ['open', 'embedded'];
+  for (const when of ['reported during', 'interrupted by']) {
+    test(`an accepted ${path.extname(file)} save seen only as 'add' and ${when} a package scan runs once after it`, async () => {
+      const f = fixture({ accepted: [file] });
+      if (when === 'interrupted by') { f.emit('add', file); await f.clock.advance(100); }
+      const pause = await f.pause();
+      if (when === 'reported during') { f.emit('add', file); f.emit('add', file); }
+      await f.clock.advance(20000);
+      assert.equal(pause.drained, true);
+      assert.deepEqual(f.scans, [], 'nothing scans while the package scan owns the project');
+      f.api.resumeWatcherCoordinatorAfterPackage(PROJECT);
+      await f.clock.advance(20000);
+      assert.deepEqual(f.kinds(), expected);
+      assert.ok(f.scans.every(entry => entry.currentAtStart));
+      assert.equal(f.clock.size(), 0);
+    });
+  }
+}
+
+test("an 'add' parse cut short by a package scan runs again after it, with the PSD follow-up intact", async () => {
+  const f = fixture({ accepted: [PSD], scanOnOpen: () => ({ success: true, skipped: 'ordinary-scan-debounced' }) }), first = f.hold();
+  f.emit('add', PSD);
+  await f.clock.advance(600);
+  const pause = await f.pause();
+  first.release();
+  await pause.done;
+  assert.deepEqual(f.scans.map(entry => [entry.kind, entry.currentAtEnd]), [['open', false]]);
+  f.api.resumeWatcherCoordinatorAfterPackage(PROJECT);
+  await f.clock.advance(20000);
+  assert.deepEqual(f.kinds(), ['open', 'open', 'psd-save']);
+});
+
+test("a same-file 'add' during the parse of an earlier one is parsed too, and one before it is not parsed twice", async () => {
+  const f = fixture({ accepted: [PSD] }), first = f.hold();
+  f.emit('add', PSD);
+  await f.clock.advance(600);
+  assert.deepEqual(f.kinds(), ['open']);
+  f.emit('add', PSD); f.emit('add', PSD);
+  await f.clock.advance(1500);
+  assert.equal(f.scans.length, 1, 'no overlap with the running parse');
+  first.release();
+  await f.clock.advance(20000);
+  assert.deepEqual(f.kinds(), ['open', 'open']);
+  assert.equal(f.state.overlapped, false);
+
+  const early = fixture({ accepted: [PSD] });
+  early.emit('add', PSD);
+  await early.clock.advance(100);
+  early.emit('add', PSD);
+  await early.clock.advance(20000);
+  assert.deepEqual(early.kinds(), ['open'], 'the parse that had not started reads both saves');
+});
+
+test("more accepted 'add' saves than the deferred queue holds are all scanned", async () => {
+  const files = Array.from({ length: 70 }, (_, index) => `/synthetic/File_${index}.psd`), f = fixture({ accepted: files });
+  for (const file of files) f.emit('add', file);
+  await f.clock.advance(120000);
+  assert.deepEqual(f.scans.map(entry => entry.name).sort(), files.map(file => path.basename(file)).sort());
+  assert.equal(f.clock.size(), 0);
+});
+
+test("a new file's 'add' stays fail closed, and a file removed during the package scan is not admitted again", async () => {
+  const f = fixture();
+  f.emit('add', PSD);
+  await f.clock.advance(100);
+  await f.pause();
+  f.emit('add', decks[0]);
+  await f.clock.advance(5000);
+  assert.equal(f.api.sizes()[1], 0, 'nothing is held');
+  f.api.resumeWatcherCoordinatorAfterPackage(PROJECT);
+  await f.clock.advance(20000);
+  assert.equal(f.state.accepted.size, 0);
+  assert.deepEqual(f.scans, []);
+
+  const removed = fixture({ accepted: [PSD] });
+  await removed.pause();
+  removed.emit('add', PSD);
+  await settle();
+  removed.state.accepted.delete(PSD);
+  removed.api.resumeWatcherCoordinatorAfterPackage(PROJECT);
+  await removed.clock.advance(20000);
+  assert.equal(removed.state.accepted.size, 0);
+  assert.deepEqual(removed.scans, []);
+});
+
+// --- 7. Review round 1: one presentation scan per file at a time (B2) ---
+
+// Leaves save A's embedded extraction open, with a later save already past its debounce.
+async function overlappingPresentationSaves(deck, accepted = [deck]) {
+  const f = fixture({ accepted });
+  const linked = f.hold(), embedded = f.hold();
+  f.emit('change', deck);
+  await f.clock.advance(2500);
+  linked.release();
+  await settle();
+  assert.deepEqual(f.kinds(), ['open', 'embedded']);
+  for (let save = 0; save < 2; save++) { f.emit('change', deck); await f.clock.advance(3000); }
+  return { f, embedded };
+}
+
+for (const deck of decks) {
+  test(`saves during a running ${path.extname(deck)} extraction end in one later scan and never overlap it`, async () => {
+    const { f, embedded } = await overlappingPresentationSaves(deck);
+    assert.deepEqual(f.kinds(), ['open', 'embedded'], 'the next save waits for the running extraction');
+    assert.equal(f.clock.size(), 0, 'it waits without a timer');
+    f.state.scopeRevision++;
+    embedded.release();
+    await f.clock.advance(10000);
+    assert.deepEqual(f.kinds(), ['open', 'embedded', 'open', 'embedded']);
+    assert.equal(f.state.overlapped, false);
+    assert.equal(f.scans[2].currentAtStart, true, 'the later scan binds the scope it starts under');
+    assert.deepEqual([...f.api.sizes()], [0, 0, 0, 0]);
+  });
+}
+
+test('a different presentation does not wait for the running one', async () => {
+  const { f, embedded } = await overlappingPresentationSaves(decks[0], decks);
+  f.emit('change', decks[1]);
+  await f.clock.advance(3000);
+  assert.deepEqual(f.scans.slice(2).map(entry => entry.name), ['Deck.key', 'Deck.key']);
+  embedded.release();
+  await settle();
+});
+
+test('a package drain covers the running presentation scan and the save waiting behind it', async () => {
+  const { f, embedded } = await overlappingPresentationSaves(decks[0]);
+  const later = f.hold(), pause = await f.pause();
+  embedded.release();
+  await settle();
+  assert.deepEqual(f.kinds(), ['open', 'embedded', 'open']);
+  assert.equal(pause.drained, null, 'the waiting save is part of the drain');
+  later.release();
+  await pause.done;
+  assert.equal(pause.drained, true);
+  assert.deepEqual(f.kinds(), ['open', 'embedded', 'open', 'embedded']);
+  assert.equal(f.state.overlapped, false);
+  f.api.resumeWatcherCoordinatorAfterPackage(PROJECT);
+  await f.clock.advance(20000);
+  assert.equal(f.scans.length, 4);
+});
+
+for (const [name, stop] of [
+  ['stopWatching', f => f.api.stopWatching(PROJECT)],
+  ['cancelling every project', f => f.api.cancelPendingSaveScans()],
+  ['a retired activation', f => { f.state.active = false; }],
+]) {
+  test(`${name} drops the presentation save waiting behind a running scan`, async () => {
+    const { f, embedded } = await overlappingPresentationSaves(decks[0]);
+    stop(f);
+    embedded.release();
+    await f.clock.advance(20000);
+    assert.deepEqual(f.kinds(), ['open', 'embedded']);
+    assert.equal(f.state.overlapped, false);
+    assert.equal(f.clock.size(), 0);
+    assert.equal(f.api.sizes()[0], 0);
+  });
+}
+
+// --- 8. Review round 1: work belongs to the account that requested it (B3) ---
+// Only the permission predicate is simulated; no account, sign-in or network is used.
+
+const ACCOUNT_STATES = ['clock', 'generation', 'identity', 'notified', 'valid'];
+function syntheticAccount() {
+  const account = { expired: false, status: 'signed_in', generation: 1, id: 'account-a' };
+  return {
+    session: { canUseWorkspace: () => !account.expired && account.status === 'signed_in',
+      get generation() { return account.generation; }, snapshot: () => ({ identity: { id: account.id } }) },
+    change(mode) {
+      if (mode === 'clock') account.expired = true;
+      if (mode === 'generation') account.generation++;
+      if (mode === 'identity') account.id = 'account-b';
+      if (mode === 'notified') account.status = 'offline';
+    },
+  };
+}
+const deferred = () => { const gate = {}; gate.promise = new Promise(resolve => { gate.release = resolve; }); return gate; };
+const LAST_USED = ['captureAccountAuthorization', 'captureAccountCurrent', 'pollLastUsedForProjectCore', 'pollLastUsedForProject'];
+const LIVE_APP = ['captureAccountAuthorization', 'captureAccountCurrent', 'clearIllustratorContinuationSnapshot', 'pollPsForProjectCore', 'pollPsForProject'];
+
+for (const mode of ACCOUNT_STATES) {
+  for (const wait of ['Spotlight query', 'locator refresh']) {
+    test(`last-used polling records nothing once access changes during its ${wait}: ${mode}`, async () => {
+      const f = fixture(), account = syntheticAccount(), gate = deferred(), writes = [], events = [];
+      let reached = false, refreshCurrent = null;
+      const pauseAt = async name => { if (name === wait) { reached = true; await gate.promise; } };
+      Object.assign(f.context, {
+        accountSession: account.session, designAppRunningCache: new Map([[PROJECT, true]]), isActiveWatchingProject: () => true,
+        Date, os: { homedir: () => '/synthetic' }, fs: { existsSync: () => true },
+        getProjectByIdFast: () => ({ watchStartedAt: 1000, files: [], pendingFiles: [], workingSourceLocators: {} }),
+        appendICloudWorkspaceScanDirs: directories => directories, getKnownPackageOutputPaths: () => [],
+        isAutoCaptureExcludedPath: () => false, getNormalizedPathSet: () => new Set(), deduplicateFiles: files => files,
+        execFileAsync: async () => { await pauseAt('Spotlight query'); return { stdout: Buffer.from('/synthetic/Desktop/logo.png\0') }; },
+        refreshWorkingSourceLocators: async (_projectId, _paths, current) => { await pauseAt('locator refresh'); refreshCurrent = current(); },
+        stageLiveObservedFile: () => ({ changed: true }),
+        mutateProject: (_projectId, mutate) => { const result = mutate({ files: [] }); if (result) writes.push('project'); return result; },
+        sendProjectFileStateToRenderer: () => events.push('files'),
+      });
+      vm.runInContext(`${constant('LSOF_IMAGE_EXTENSIONS')}${LAST_USED.map(fn).join('')}`, f.context);
+      const polling = f.context.pollLastUsedForProject(PROJECT, 1);
+      await settle();
+      assert.equal(reached, true);
+      account.change(mode);
+      gate.release();
+      await polling;
+      assert.deepEqual([writes, events], mode === 'valid' ? [['project'], ['files']] : [[], []]);
+      assert.equal(refreshCurrent, mode === 'valid' ? true : wait === 'locator refresh' ? false : null);
+      assert.deepEqual(f.logs, []);
+    });
+  }
+
+  for (const wait of ['app query', 'locator refresh', 'Photoshop check', 'Photoshop script', 'InDesign check', 'evidence refresh']) {
+    test(`live-app polling records nothing once access changes during its ${wait}: ${mode}`, async () => {
+      const f = fixture(), account = syntheticAccount(), gate = deferred(), records = [];
+      let reached = false, checks = 0;
+      const pauseAt = async name => { if (name === wait) { reached = true; await gate.promise; } };
+      const record = name => (...args) => { records.push(name); return args; };
+      const snapshots = new Map([[PROJECT, { activationToken: 1, current: 'a' }]]);
+      const noop = () => {};
+      Object.assign(f.context, {
+        accountSession: account.session, isActiveWatchingProject: () => true, getFreshActiveWatchingProject: () => ({}),
+        watchingActivationTokens: new Map([[PROJECT, 1]]),
+        psInProgress: new Set(), psInProgressEntries: new Map(), illustratorContinuationSnapshots: snapshots,
+        createPsInProgressEntry: () => ({ settle: noop, wait: async () => {} }), clearPsInProgressEntry: noop,
+        logLiveAppDiagnostic: noop, logLiveAppEvidenceUnavailable: noop, redactFigmaLogText: value => value,
+        getIllustratorSnapshotFailureReason: () => null, getSafeLiveAppUnavailableReason: () => 'synthetic',
+        queryIllustratorActiveState: async () => { await pauseAt('app query'); return { running: false, activeState: { documents: [] } }; },
+        refreshWorkingSourceLocators: async (_projectId, _paths, current) => {
+          await pauseAt('locator refresh');
+          if (current()) records.push('locators');
+        },
+        getNativeProcessCommands: async () => {
+          const photoshop = checks++ === 0;
+          await pauseAt(photoshop ? 'Photoshop check' : 'InDesign check');
+          return photoshop ? ['Adobe Photoshop'] : [];
+        },
+        PS_DOJAVASCRIPT: '', psDoJavascriptAS: () => '', LIVE_APP_OBSERVER_METHODS: {},
+        runOsascriptInPrivateTemp: async () => { await pauseAt('Photoshop script'); return { stdout: '/synthetic/logo.png\n' }; },
+        createLinkedAssetLiveEvidenceRecord: evidence => evidence,
+        // Captured late, so on its own it would accept whoever is signed in by then.
+        captureProjectOperation: () => ({ current: () => true, currentIgnoringScope: () => true, adoptScope: () => true, close: noop }),
+        applyLiveAppEvidenceRefresh: async (_projectId, _records, _token, operation) => {
+          await pauseAt('evidence refresh');
+          if (!operation.current()) return { cancelled: true };
+          records.push('evidence');
+          return { stagedByApp: [['photoshop', 1]], stagedCount: 1, stagedStates: [] };
+        },
+        observeIllustratorWorkingSourceContinuation: record('continuation'),
+        recordLiveAppStatusBreadcrumb: record('breadcrumb'),
+      });
+      vm.runInContext(LIVE_APP.map(fn).join(''), f.context);
+      const polling = f.context.pollPsForProject(PROJECT, 1);
+      await settle();
+      assert.equal(reached, true);
+      const before = records.length;
+      account.change(mode);
+      gate.release();
+      await polling;
+      if (mode === 'valid') {
+        assert.ok(records.includes('evidence') && records.includes('continuation'));
+        assert.equal(snapshots.size, 1);
+      } else {
+        assert.deepEqual(records.slice(before), [], 'nothing is recorded after access changed');
+        assert.equal(snapshots.size, 0, "this activation's continuation snapshot is retired");
+      }
+      assert.deepEqual(f.logs, []);
+      assert.equal(f.context.psInProgress.size, 0);
+    });
+  }
+
+  for (const kind of ['queued add', 'package-held add', 'package-held change']) {
+    test(`a ${kind} keeps the account it arrived under: ${mode}`, async () => {
+      const f = fixture({ accepted: kind === 'queued add' ? [] : [PSD] }), account = syntheticAccount(), writes = [], events = [];
+      vm.runInContext(['captureAccountAuthorization', 'captureWatchingScanEvent'].map(fn).join(''), f.context);
+      Object.assign(f.context, {
+        accountSession: account.session, watchingActivationSequence: 1, isActiveWatchingProject: () => true,
+        captureProjectOperation: () => {
+          const current = f.context.captureWatchingScanEvent(PROJECT, 1), revision = f.state.scopeRevision;
+          return { close: current.close, current: () => current.current() && f.state.scopeRevision === revision,
+            currentIgnoringScope: current.current, adoptScope: () => true };
+        },
+        mutateProject: (_projectId, mutate) => { const result = mutate({ files: [] }); if (result) writes.push('project'); return result; },
+        sendProjectFileStateToRenderer: () => events.push('files'),
+      });
+      const blocker = deferred();
+      if (kind === 'queued add') f.api.runBackgroundWatcherOperation(PROJECT, 'live-app', () => blocker.promise);
+      else await f.pause();
+      f.emit(kind.endsWith('change') ? 'change' : 'add', PSD);
+      await f.clock.advance(100);
+      account.change(mode);
+      f.state.scopeRevision++;
+      if (kind === 'queued add') blocker.release(); else f.api.resumeWatcherCoordinatorAfterPackage(PROJECT);
+      await f.clock.advance(20000);
+      const valid = mode === 'valid', added = valid && kind === 'queued add';
+      assert.deepEqual([writes, events], added ? [['project'], ['files']] : [[], []]);
+      assert.deepEqual(f.kinds(), valid ? [kind.endsWith('change') ? 'psd-save' : 'open'] : []);
+      assert.ok(f.scans.every(entry => entry.currentAtStart), 'a scan binds the Illustrator scope it starts under');
+      assert.equal(f.api.sizes()[1], 0);
+      assert.equal(f.clock.size(), 0);
+    });
+  }
+}
+
+test('without a valid session the observers do not start, and a lapsed authorization does not come back', async () => {
+  const f = fixture(), started = [];
+  Object.assign(f.context, { accountSession: null, psInProgressEntries: new Map(), clearIllustratorContinuationSnapshot() {},
+    pollPsForProjectCore: async () => { started.push('live-app'); }, pollLastUsedForProjectCore: async () => { started.push('last-used'); } });
+  vm.runInContext(['captureAccountAuthorization', 'captureAccountCurrent', 'pollPsForProject', 'pollLastUsedForProject'].map(fn).join(''), f.context);
+  await f.context.pollPsForProject(PROJECT, 1);
+  await f.context.pollLastUsedForProject(PROJECT, 1);
+  assert.deepEqual(started, []);
+
+  let allowed = true;
+  f.context.accountSession = { generation: 1, canUseWorkspace: () => allowed, snapshot: () => ({}) };
+  const current = f.context.captureAccountCurrent();
+  assert.equal(current(), true);
+  allowed = false;
+  assert.equal(current(), false);
+  allowed = true;
+  assert.equal(current(), false);
+});
+
+// --- 9. Review round 1: bounded change admission and overflow retries (B4) ---
+
+function withProductionStat(f, stat) {
+  f.context.fs = { promises: { stat } };
+  vm.runInContext(`${constant('CHOKIDAR_ADD_STAT_TIMEOUT_MS')}${['isUnacceptedGenericChangeInCurrentWatchSession',
+    'getBoundedChokidarAddStats'].map(fn).join('')}`, f.context);
+  f.context.getFreshActiveWatchingProject = () => (f.state.active ? { watchStartedAt: 1000 } : null);
+}
+
+test('a change whose file times never arrive gives the coordinator back, and a late answer changes nothing', async () => {
+  const f = fixture(), gate = deferred(), ran = [];
+  let stats = 0;
+  withProductionStat(f, () => { stats++; return gate.promise; });
+  f.emit('change', PSD);
+  f.emit('change', INDD, { mtimeMs: 2000, birthtimeMs: 2000 });
+  await f.clock.advance(600);
+  f.api.runBackgroundWatcherOperation(PROJECT, 'live-app', () => { ran.push('live-app'); });
+  await f.clock.advance(800);
+  assert.deepEqual(ran, [], 'the stat has not reached its limit');
+  await f.clock.advance(10000);
+  assert.deepEqual(ran, ['live-app']);
+  assert.equal(f.api.getWatcherCoordinator(PROJECT).snapshot(PROJECT).running, false);
+  gate.release({ mtimeMs: 2000, birthtimeMs: 2000 });
+  await f.clock.advance(10000);
+  assert.deepEqual([...f.state.accepted], [INDD], 'supplied times need no stat; missing ones fail closed');
+  assert.equal(stats, 1);
+  assert.equal(f.clock.size(), 0);
+
+  const accepted = fixture({ accepted: [PSD] });
+  withProductionStat(accepted, () => assert.fail('an accepted file needs no stat'));
+  accepted.emit('change', PSD);
+  await accepted.clock.advance(5000);
+  assert.deepEqual(accepted.kinds(), ['psd-save']);
+});
+
+test('a package scan during a change stat holds the save instead of refusing it', async () => {
+  const f = fixture(), gate = deferred();
+  let stats = 0;
+  withProductionStat(f, () => (++stats === 1 ? gate.promise : Promise.resolve({ mtimeMs: 2000, birthtimeMs: 2000 })));
+  f.emit('change', PSD);
+  await f.clock.advance(600);
+  const pause = await f.pause();
+  await f.clock.advance(2000);
+  assert.equal(pause.drained, true, 'the drain is bounded by the stat limit');
+  f.api.resumeWatcherCoordinatorAfterPackage(PROJECT);
+  await f.clock.advance(10000);
+  assert.deepEqual([...f.state.accepted], [PSD]);
+  assert.deepEqual(f.kinds(), ['psd-save']);
+});
+
+test('overflow keeps the latest save of each file behind one timer, recovers and lets other observers run', async () => {
+  const files = Array.from({ length: 200 }, (_, index) => `/synthetic/File_${index}.indd`);
+  const f = fixture({ accepted: files }), ran = [];
+  withProductionStat(f, () => new Promise(() => {}));
+  f.emit('change', PSD); // unaccepted: its stat never answers
+  for (const file of files) f.emit('change', file);
+  for (const file of files.slice(100)) f.emit('change', file);
+  await settle();
+  assert.equal(f.clock.size(), 2, 'the running admission and one retry timer');
+  assert.deepEqual(f.scans, []);
+  let polledAt = null;
+  const poll = async () => {
+    const result = await f.api.runBackgroundWatcherOperation(PROJECT, 'live-app', () => { polledAt ??= f.clock.now(); }, { awaitDeferred: true });
+    ran.push(result?.reason);
+  };
+  await f.clock.advance(40000);
+  const asked = f.clock.now();
+  poll();
+  await f.clock.advance(160000);
+  assert.ok(polledAt !== null && polledAt - asked < 2000, 'another observer is not queued behind the backlog');
+  assert.deepEqual(ran, [undefined]);
+  assert.deepEqual(f.scans.map(entry => entry.name).sort(), files.map(file => path.basename(file)).sort(), 'each file once');
+  assert.equal(f.state.accepted.has(PSD), false);
+  assert.equal(f.clock.size(), 0);
+  assert.equal(f.api.sizes()[1], 0);
+});
+
+test('held saves leave room in the queue for other observers while a parse is slow', async () => {
+  const files = Array.from({ length: 150 }, (_, index) => `/synthetic/File_${index}.psd`), f = fixture({ accepted: files });
+  for (const file of files) f.emit('add', file);
+  await f.clock.advance(5000);
+  const slow = f.hold();
+  await f.clock.advance(3000);
+  let polled = false;
+  f.api.runBackgroundWatcherOperation(PROJECT, 'live-app', () => { polled = true; });
+  slow.release();
+  await f.clock.advance(2000);
+  assert.equal(polled, true);
+  await f.clock.advance(300000);
+  assert.equal(f.scans.length, 150);
+  assert.equal(f.clock.size(), 0);
+});
+
+for (const [name, stop] of [
+  ['stopWatching', f => f.api.stopWatching(PROJECT)],
+  ['cancelling the coordinator', f => { f.api.cancelWatcherCoordinator(PROJECT); f.api.cancelPendingSaveScans(); }],
+]) {
+  test(`${name} drops overflow saves and their timer at once`, async () => {
+    const files = Array.from({ length: 100 }, (_, index) => `/synthetic/File_${index}.indd`), f = fixture({ accepted: files });
+    for (const file of files) f.emit('change', file);
+    await settle();
+    assert.equal(f.api.sizes()[1], 1);
+    stop(f);
+    await settle();
+    assert.equal(f.api.sizes()[1], 0);
+    assert.equal(f.clock.size(), 1, 'only the delay of the admission that was running');
+    await f.clock.advance(60000);
+    assert.deepEqual(f.scans, []);
+    assert.equal(f.clock.size(), 0);
   });
 }
