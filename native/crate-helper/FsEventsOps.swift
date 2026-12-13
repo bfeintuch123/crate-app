@@ -26,6 +26,7 @@ enum FsEventsOps {
     static let maxRoots = 16
     static let maxExactPaths = 256
     static let maxExtensions = 64
+    static let maxKeynoteChildDepth = 4
     static let stopWaitMilliseconds = 250
 
     // WatchRoot is what makes kFSEventStreamEventFlagRootChanged deliverable.
@@ -135,7 +136,10 @@ enum FsEventsOps {
         next.maxDepth = maxDepth
         next.primaryExtensions = Set(primary.map { $0.lowercased() })
         next.lastUsedExtensions = Set(lastUsed.map { $0.lowercased() })
-        next.roots = rawRoots.map { WatchRoot(given: $0, real: canonicalPath($0)) }
+        // Updates must not follow a configured alias to a new destination.
+        next.roots = rawRoots.map { name in
+            config.roots.first(where: { $0.given == name }) ?? WatchRoot(given: name, real: canonicalPath(name))
+        }
         for filePath in rawExact {
             let parent = canonicalPath((filePath as NSString).deletingLastPathComponent)
             let name = (filePath as NSString).lastPathComponent
@@ -149,7 +153,11 @@ enum FsEventsOps {
     // FSEvents reports canonical paths. A root that does not exist yet keeps its
     // given name; FSEvents reports it once it appears.
     private static func canonicalPath(_ filePath: String) -> String {
-        guard let resolved = Darwin.realpath(filePath, nil) else { return filePath }
+        return resolvedPath(filePath) ?? filePath
+    }
+
+    private static func resolvedPath(_ filePath: String) -> String? {
+        guard let resolved = Darwin.realpath(filePath, nil) else { return nil }
         defer { free(resolved) }
         return String(cString: resolved)
     }
@@ -232,6 +240,8 @@ enum FsEventsOps {
         if isStopping || has(flags, kFSEventStreamEventFlagHistoryDone) { return }
         if let reason = rescanReason(flags) {
             handleRescan(eventPath, reason: reason)
+        } else if handleKeynoteBundle(eventPath, flags: flags) {
+            return
         } else if has(flags, kFSEventStreamEventFlagItemIsDir) {
             handleDirectory(eventPath, flags: flags)
         } else if has(flags, kFSEventStreamEventFlagItemIsFile) {
@@ -244,9 +254,15 @@ enum FsEventsOps {
         if reason == "must_scan_subdirs", let located = locateInRoots(trimmed) {
             // One subtree of a default root. Deeper than any watched file, or
             // ignored: nothing in it could have been reported anyway.
-            let touchesExact = config.exactByRealPath.keys.contains { relativeComponents($0, in: trimmed) != nil }
+            let touchesExact = config.exactByRealPath.keys.contains {
+                relativeComponents($0, in: trimmed) != nil ||
+                    ($0.lowercased().hasSuffix(".key") && relativeComponents(trimmed, in: $0) != nil)
+            }
             if !touchesExact {
-                if located.depth > config.maxDepth || isIgnored(located.path) { return }
+                let bundle = config.primaryExtensions.contains(".key") &&
+                    trimmed.split(separator: "/").contains(where: { $0.lowercased().hasSuffix(".key") })
+                if located.depth > config.maxDepth + (bundle ? maxKeynoteChildDepth : 0) || isIgnored(located.path)
+                    || !physicalDirectory(trimmed, as: located.path) { return }
                 CrateHelperMain.writeResponse(["event": "rescan", "reason": reason, "path": located.path])
                 return
             }
@@ -263,9 +279,72 @@ enum FsEventsOps {
         guard let located = locateInRoots(eventPath),
               located.depth <= config.maxDepth,
               !isIgnored(located.path) else { return }
-        var info = stat()
-        guard lstat(eventPath, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { return }
+        guard physicalDirectory(eventPath, as: located.path) else { return }
         CrateHelperMain.writeResponse(["event": "rescan", "reason": "directory", "path": located.path])
+    }
+
+    private static func physicalDirectory(_ physical: String, as given: String) -> Bool {
+        var info = stat()
+        return lstat(physical, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR && resolvedPath(given) == physical
+    }
+
+    // A folder presentation owns its children, even images and primary files.
+    // Apply the watch depth to the document and cap internal work separately.
+    // A regular .key archive still follows handleFile.
+    private static func handleKeynoteBundle(_ path: String, flags: FSEventStreamEventFlags) -> Bool {
+        guard config.primaryExtensions.contains(".key"), path.lowercased().contains(".key/") ||
+                (has(flags, kFSEventStreamEventFlagItemIsDir) && path.lowercased().hasSuffix(".key")) else { return false }
+        let parts = path.split(separator: "/")
+        for index in parts.indices where parts[index].lowercased().hasSuffix(".key") {
+            let bundle = "/" + parts[...index].joined(separator: "/")
+            guard let given = admittedPath(bundle) else { continue }
+            let children = parts.dropFirst(index + 1)
+            guard children.count <= maxKeynoteChildDepth, !isIgnored(given), !isIgnored(path),
+                  !children.contains(where: { $0.hasPrefix("~$") }),
+                  has(flags, kFSEventStreamEventFlagItemCreated) || has(flags, kFSEventStreamEventFlagItemRenamed)
+                    || has(flags, kFSEventStreamEventFlagItemCloned) || has(flags, kFSEventStreamEventFlagItemModified)
+                    || has(flags, kFSEventStreamEventFlagItemRemoved),
+                  physicalDirectory(bundle, as: given) else { return true }
+            if !children.isEmpty {
+                let parent = (path as NSString).deletingLastPathComponent
+                guard physicalDirectory(parent, as: parent) else { return true }
+            }
+            var info = stat()
+            let present = lstat(path, &info) == 0
+            if present {
+                guard info.st_mode & S_IFMT == S_IFREG || info.st_mode & S_IFMT == S_IFDIR,
+                      resolvedPath(path) == path else { return true }
+            } else if errno != ENOENT || children.isEmpty { return true }
+            // Child removal is a save of the still-present document. Never read
+            // last-used evidence or admit a child as an independent asset.
+            let created = children.isEmpty && (has(flags, kFSEventStreamEventFlagItemCreated)
+                || has(flags, kFSEventStreamEventFlagItemRenamed) || has(flags, kFSEventStreamEventFlagItemCloned))
+            let reported = children.isEmpty ? given : given + "/" + children.joined(separator: "/")
+            var event: [String: Any] = ["event": "file", "path": reported,
+                "kinds": [created ? "created" : "modified"], "exists": true]
+            if present { addIdentity(info, to: &event) }
+            CrateHelperMain.writeResponse(event)
+            return true
+        }
+        return false
+    }
+
+    private static func addIdentity(_ info: stat, to event: inout [String: Any]) {
+        event["ino"] = String(info.st_ino)
+        event["size"] = Int64(info.st_size)
+        func milliseconds(_ value: timespec) -> Double {
+            return Double(value.tv_sec) * 1000.0 + Double(value.tv_nsec) / 1_000_000.0
+        }
+        // JSON numbers cannot represent contemporary epoch nanoseconds exactly.
+        func nanoseconds(_ value: timespec) -> String? {
+            let (seconds, overflow) = Int64(value.tv_sec).multipliedReportingOverflow(by: 1_000_000_000)
+            let (ns, sumOverflow) = seconds.addingReportingOverflow(Int64(value.tv_nsec))
+            return overflow || sumOverflow ? nil : String(ns)
+        }
+        event["mtimeMs"] = milliseconds(info.st_mtimespec)
+        event["ctimeMs"] = milliseconds(info.st_ctimespec)
+        if let ns = nanoseconds(info.st_mtimespec) { event["mtimeNs"] = ns }
+        if let ns = nanoseconds(info.st_ctimespec) { event["ctimeNs"] = ns }
     }
 
     private static func handleFile(_ eventPath: String, flags: FSEventStreamEventFlags) {
@@ -298,11 +377,7 @@ enum FsEventsOps {
         if kinds.isEmpty && lastUsedMs == nil { return }
 
         var event: [String: Any] = ["event": "file", "path": filePath, "kinds": kinds, "exists": exists]
-        if exists {
-            event["ino"] = String(info.st_ino)
-            event["size"] = Int64(info.st_size)
-            event["mtimeMs"] = Double(info.st_mtimespec.tv_sec) * 1000.0 + Double(info.st_mtimespec.tv_nsec) / 1_000_000.0
-        }
+        if exists { addIdentity(info, to: &event) }
         if let lastUsedMs = lastUsedMs { event["lastUsedMs"] = lastUsedMs }
         CrateHelperMain.writeResponse(event)
     }

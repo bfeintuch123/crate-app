@@ -34,6 +34,7 @@ const FSEVENTS_RESCAN_REASONS = new Set([
 // into place) is one change. chokidar's `atomic` window is the same length.
 const FSEVENTS_SETTLE_MS = 100;
 const FSEVENTS_MAX_PENDING_PATHS = 4096;
+const FSEVENTS_MAX_KEYNOTE_CHILD_DEPTH = 4;
 const FSEVENTS_MAX_KNOWN_PATHS = 4096;
 // A reconcile reads directories only as deep as chokidar would, and stops at
 // whichever of these limits it reaches first.
@@ -444,15 +445,17 @@ function parseFsEventsMessage(msg) {
     exists: msg.exists,
     kinds: msg.kinds.filter(kind => FSEVENTS_FILE_KINDS.has(kind)),
     signature: msg.exists && typeof msg.ino === 'string' && finite(msg.size) !== null && finite(msg.mtimeMs) !== null
-      ? fileSignature(msg.ino, msg.size, msg.mtimeMs)
+      ? fileSignature(msg)
       : null,
     lastUsedMs: finite(msg.lastUsedMs),
   };
 }
 
-// Two reports with the same signature describe the same content.
-function fileSignature(ino, size, mtimeMs) {
-  return `${ino}:${size}:${Math.floor(mtimeMs)}`;
+// A stat is a hint for coalescing overlapping reports, never proof of a scan.
+function fileSignature({ ino, size, mtimeNs, mtimeMs, ctimeNs, ctimeMs }) {
+  const time = (ns, ms) => typeof ns === 'bigint' || (typeof ns === 'string' && /^-?\d{1,20}$/.test(ns))
+    ? String(ns) : Number.isFinite(ms) ? `${ms}ms` : '?';
+  return `${ino}:${size}:${time(mtimeNs, mtimeMs)}:${time(ctimeNs, ctimeMs)}`;
 }
 
 /**
@@ -530,12 +533,13 @@ class FsEventsClient extends NativeHelperClient {
  */
 function attachFsEventsStream({
   client, watcher, roots, primaryExtensions, lastUsedExtensions, maxDepth = 3,
+  coverageStart = Date.now(), reconcileCurrent = () => true,
   isAccepted = () => false, onLastUsed = () => {}, log = () => {}, reconcileLimits = FSEVENTS_RECONCILE_LIMITS,
 }) {
   const primary = new Set(primaryExtensions);
   const original = { add: watcher.add, unwatch: watcher.unwatch, close: watcher.close };
-  const exactPaths = new Set();
-  const known = new Map(); // path -> signature last routed, oldest first
+  const exactPaths = new Map(); // a fresh token per enrollment, including re-adds
+  const known = new Map(); // recent routing hints only, oldest first
   const pending = new Map(); // path -> merged events waiting for the settle timer
   const timers = new Map(); // name -> the one timer with that name
   const targets = { moved: new Set(), dropped: new Set(), everything: false };
@@ -545,7 +549,23 @@ function attachFsEventsStream({
   let configuring = false;
   let reconciling = false;
   // Content older than this was already there, or already reported.
-  let coveredSince = Date.now();
+  let coveredSince = coverageStart;
+  let cancelRead = null;
+  let reading = false;
+  // Resolve intentional aliases once at installation. Neither a root-changed
+  // signal nor an update of exact paths grants access to a different tree.
+  const bindRoot = async root => {
+    const deadline = Date.now() + reconcileLimits.maxMs;
+    const current = () => mode !== 'closed' && Date.now() < deadline && reconcileCurrent();
+    try {
+      if (!current()) return null;
+      const real = await fs.promises.realpath(root);
+      if (!current() || real === '/' || !path.isAbsolute(real)) return null;
+      const stat = await fs.promises.lstat(real, { bigint: true });
+      return current() && stat.isDirectory() ? { root, real, stat } : null;
+    } catch (_) { return null; }
+  };
+  const bindings = new Map(roots.map(root => [root, bindRoot(root)]));
 
   const later = (name, delayMs, run) => {
     if (timers.has(name) || mode === 'closed') return;
@@ -564,26 +584,48 @@ function attachFsEventsStream({
     return root === undefined ? -1 : filePath.slice(root.length).split('/').filter(Boolean).length;
   };
   const isInRoots = filePath => { const depth = depthOf(filePath); return depth >= 1 && depth <= maxDepth + 1; };
-  const isAdmitted = filePath => !isIgnored(filePath) && (exactPaths.has(filePath) || isInRoots(filePath));
+  const isAdmitted = filePath => path.resolve(filePath) === filePath && !isIgnored(filePath) &&
+    (exactPaths.has(filePath) || isInRoots(filePath));
+  const isKeynote = value => primary.has('.key') && path.extname(value).toLowerCase() === '.key';
+  // Swift has checked the physical child. Apply enrollment and depth to the
+  // enclosing document, never feed its images to the last-used observer.
+  const bundleOf = filePath => {
+    if (!primary.has('.key') || !/\.key\//i.test(filePath)) return null;
+    const parts = filePath.split('/');
+    for (let i = 1; i < parts.length - 1; i++) {
+      if (!isKeynote(parts[i])) continue;
+      const bundle = parts.slice(0, i + 1).join('/');
+      if (isAdmitted(bundle)) return bundle;
+    }
+    return null;
+  };
   const config = () => ({
-    roots: [...roots], exactPaths: [...exactPaths], primaryExtensions: [...primary],
+    roots: [...roots], exactPaths: [...exactPaths.keys()], primaryExtensions: [...primary],
     lastUsedExtensions: [...lastUsedExtensions], maxDepth,
   });
 
   // Routes one settled file. `isNew` is whether it may be new to its folder.
-  const route = (filePath, signature, isNew) => {
-    if (signature !== null && known.get(filePath) === signature) return false;
-    const wasKnown = known.delete(filePath);
-    known.set(filePath, signature);
+  const route = (filePath, signature, isNew, fromWalk = false) => {
+    if (!isAdmitted(filePath)) return;
+    const previous = known.get(filePath);
+    // emit() cannot acknowledge asynchronous admission. Coalesce only the
+    // immediate burst (including its overlapping recovery pass), never renew
+    // the window on a duplicate or suppress a later retry.
+    if (fromWalk && pending.has(filePath)) return;
+    const overlapMs = fromWalk ? 2 * FSEVENTS_RECONCILE_DELAY_MS : FSEVENTS_SETTLE_MS;
+    if (signature !== null && previous?.signature === signature && Date.now() - previous.at <= overlapMs) return;
+    known.delete(filePath);
+    known.set(filePath, { signature, at: Date.now() });
     if (known.size > FSEVENTS_MAX_KNOWN_PATHS) known.delete(known.keys().next().value);
-    emit(isNew && !wasKnown && !isAccepted(filePath) ? 'add' : 'change', filePath);
-    return true;
+    const firstOrRetry = !previous || previous.signature === signature;
+    emit(isNew && firstOrRetry && !isAccepted(filePath) ? 'add' : 'change', filePath);
   };
 
   const flush = () => {
     const settled = [...pending];
     pending.clear();
     for (const [filePath, entry] of settled) {
+      if (!isAdmitted(filePath)) continue;
       if (entry.exists) { route(filePath, entry.signature, entry.isNew && !entry.wentAway); continue; }
       known.delete(filePath);
       emit('unlink', filePath);
@@ -591,17 +633,24 @@ function attachFsEventsStream({
   };
 
   const onFile = (event) => {
-    const ext = path.extname(event.path).toLowerCase();
-    if (!isAdmitted(event.path)) return;
-    if (event.lastUsedMs !== null && event.exists && lastUsedExtensions.has(ext)) onLastUsed(event.path, event.lastUsedMs);
+    if (isIgnored(event.path) || path.resolve(event.path) !== event.path) return;
+    const bundle = bundleOf(event.path);
+    if (bundle) {
+      const children = event.path.slice(bundle.length + 1).split('/');
+      if (children.length > FSEVENTS_MAX_KEYNOTE_CHILD_DEPTH || children.some(name => name.startsWith('~$'))) return;
+    }
+    const filePath = bundle || event.path;
+    const ext = path.extname(filePath).toLowerCase();
+    if (!isAdmitted(filePath)) return;
+    if (!bundle && event.lastUsedMs !== null && event.exists && lastUsedExtensions.has(ext)) onLastUsed(filePath, event.lastUsedMs);
     if (event.kinds.length === 0 || !primary.has(ext)) return;
-    if (!pending.has(event.path) && pending.size >= FSEVENTS_MAX_PENDING_PATHS) { requestReconcile(null); return; }
-    const entry = pending.get(event.path) || { isNew: false, wentAway: false };
-    entry.isNew ||= event.kinds.some(kind => kind === 'created' || kind === 'renamed' || kind === 'cloned');
-    entry.wentAway ||= !event.exists;
-    entry.exists = event.exists;
+    if (!pending.has(filePath) && pending.size >= FSEVENTS_MAX_PENDING_PATHS) { requestReconcile(null); return; }
+    const entry = pending.get(filePath) || { isNew: false, wentAway: false };
+    entry.isNew ||= !bundle && event.kinds.some(kind => kind === 'created' || kind === 'renamed' || kind === 'cloned');
+    entry.wentAway ||= !bundle && !event.exists;
+    entry.exists = !!bundle || event.exists;
     entry.signature = event.signature;
-    pending.set(event.path, entry);
+    pending.set(filePath, entry);
     later('settle', FSEVENTS_SETTLE_MS, flush);
   };
 
@@ -624,45 +673,138 @@ function attachFsEventsStream({
     targets.everything = false;
     const budget = { directories: 0, entries: 0, files: 0, deadline: startedAt + reconcileLimits.maxMs };
     let complete = true;
-    const within = () => mode !== 'closed' && budget.directories < reconcileLimits.maxDirectories &&
-      budget.entries < reconcileLimits.maxEntries && budget.files < reconcileLimits.maxFiles && Date.now() < budget.deadline;
-    const check = async (filePath, isMoved) => {
-      let stat;
-      try { stat = await fs.promises.lstat(filePath); } catch (_) { return; }
-      if (mode === 'closed' || !stat.isFile()) return;
-      budget.files += 1;
-      const isRecent = Math.max(stat.mtimeMs, stat.birthtimeMs) >= coveredSince;
-      if (!isMoved && !isRecent && !(stat.ctimeMs >= coveredSince && isAccepted(filePath))) return;
-      route(filePath, fileSignature(stat.ino, stat.size, stat.mtimeMs), isMoved || stat.birthtimeMs >= coveredSince);
+    const active = () => mode !== 'closed' && Date.now() < budget.deadline && reconcileCurrent();
+    const within = () => active() && !reading && budget.entries < reconcileLimits.maxEntries &&
+      budget.files < reconcileLimits.maxFiles;
+    const canOpen = () => within() && budget.directories < reconcileLimits.maxDirectories;
+    const closeDir = dir => { if (dir) void dir.close().catch(() => {}); };
+    // Node cannot cancel an in-flight lstat. Bound the caller's wait and keep
+    // the slot occupied until the OS returns, even across subsequent passes.
+    const read = async (start, discard = null) => {
+      if (!within()) { complete = false; return null; }
+      reading = true;
+      let expired = false;
+      let timer;
+      const stop = new Promise(resolve => {
+        cancelRead = () => { expired = true; resolve(null); };
+        timer = setTimeout(cancelRead, Math.max(0, budget.deadline - Date.now()));
+        timer.unref?.();
+      });
+      try {
+        let operation;
+        try { operation = start(); } catch (_) { reading = false; return null; }
+        const io = Promise.resolve(operation).catch(() => null).then(value => {
+          reading = false;
+          if (expired) discard?.(value);
+          return value;
+        });
+        const result = await Promise.race([io, stop]);
+        if (expired || !active()) {
+          complete = false;
+          if (!expired) discard?.(result);
+          return null;
+        }
+        return result;
+      } finally {
+        clearTimeout(timer);
+        cancelRead = null;
+      }
     };
-    // Shallowest first, one directory at a time, never through a symlink.
-    const walk = async (start, isMoved) => {
-      const queue = [start];
-      while (queue.length > 0) {
-        if (!within()) { complete = false; return; }
-        const directory = queue.shift();
+    const statOf = value => read(() => fs.promises.lstat(value, { bigint: true }));
+    const realOf = value => read(() => fs.promises.realpath(value));
+    const sameDirectory = (stat, expected) => stat?.isDirectory() && stat.dev != null && stat.ino != null &&
+      stat.dev === expected.dev && stat.ino === expected.ino;
+    const reported = new Set();
+    const report = (filePath, stat, movedHere) => {
+      if (!active() || reported.has(filePath) || !isAdmitted(filePath)) return;
+      const born = Number(stat.birthtimeMs) >= coveredSince;
+      const recent = born || Number(stat.mtimeMs) >= coveredSince;
+      if (!movedHere && !recent && !(Number(stat.ctimeMs) >= coveredSince && isAccepted(filePath))) return;
+      reported.add(filePath);
+      route(filePath, fileSignature(stat), movedHere || born, true);
+    };
+    // Only the configured alias may resolve differently. Walk its pinned
+    // physical tree, checking both the name and inode around each open.
+    const walk = async (start, isMoved, binding, enrolled = () => true) => {
+      if (!binding || !enrolled()) return;
+      const { root, real, stat: rootStat } = binding;
+      const physical = name => path.join(real, path.relative(root, name));
+      const queue = [{ directory: start, bundle: isKeynote(start) ? start : null }];
+      while (queue.length > 0 && enrolled()) {
+        if (!canOpen()) { complete = false; return; }
+        const { directory, bundle } = queue.shift();
         const depth = depthOf(directory);
-        if (depth < 0 || depth > maxDepth || isIgnored(directory)) continue;
+        if (isIgnored(directory) || path.resolve(directory) !== directory) continue;
+        if (bundle ? !isAdmitted(bundle) : depth < 0 || depth > maxDepth) continue;
+        const target = physical(directory);
+        if (target !== real && !target.startsWith(real + path.sep)) continue;
         budget.directories += 1;
+        const valid = async () => enrolled() && await realOf(directory) === target && enrolled() &&
+          sameDirectory(await statOf(real), rootStat) && enrolled();
+        if (!await valid()) continue;
+        const before = await statOf(target);
+        if (!before?.isDirectory() || !enrolled() || await realOf(target) !== target || !enrolled()) continue;
+        const dir = await read(() => fs.promises.opendir(target), closeDir);
+        if (!dir) continue;
         try {
-          for await (const item of await fs.promises.opendir(directory)) {
+          if (!await valid() || !sameDirectory(await statOf(target), before)) continue;
+          if (bundle === directory && enrolled()) report(bundle, before, isMoved);
+          while (enrolled()) {
             if (!within()) { complete = false; return; }
-            budget.entries += 1;
+            const item = await read(() => dir.read());
+            if (!item || !enrolled()) break;
             const itemPath = path.join(directory, item.name);
-            if (isIgnored(itemPath)) continue;
-            if (item.isDirectory()) { if (depth < maxDepth) queue.push(itemPath); }
-            else if (item.isFile() && primary.has(path.extname(item.name).toLowerCase())) await check(itemPath, isMoved);
+            if (isIgnored(itemPath)) { budget.entries += 1; continue; }
+            if (item.isDirectory()) {
+              const owner = bundle || (isKeynote(item.name) ? itemPath : null);
+              if (owner ? path.relative(owner, itemPath).split(path.sep).length < FSEVENTS_MAX_KEYNOTE_CHILD_DEPTH : depth < maxDepth) {
+                queue.push({ directory: itemPath, bundle: owner });
+              }
+            } else if (item.isFile() && (bundle || primary.has(path.extname(item.name).toLowerCase()))) {
+              const candidate = physical(itemPath);
+              if (await realOf(itemPath) === candidate && enrolled()) {
+                const stat = await statOf(candidate);
+                if (stat?.isFile() && await valid() && sameDirectory(await statOf(target), before) && enrolled()) {
+                  report(bundle || itemPath, stat, isMoved);
+                }
+              }
+              budget.files += 1;
+            }
+            budget.entries += 1;
           }
-        } catch (_) {} // unreadable or gone
+        } finally { closeDir(dir); }
       }
     };
     try {
-      for (const exactPath of [...exactPaths]) {
-        if (everything || dropped.some(directory => exactPath.startsWith(`${directory}/`))) await check(exactPath, false);
+      for (const [exactPath, token] of [...exactPaths]) {
+        if (!canOpen()) { complete = false; break; }
+        if (!everything && !dropped.some(directory => exactPath.startsWith(directory + path.sep))) continue;
+        const enrolled = () => exactPaths.get(exactPath) === token && active();
+        if (!enrolled() || !isAdmitted(exactPath) || !primary.has(path.extname(exactPath).toLowerCase())) continue;
+        // Enrollment supplies canonical physical paths, including for aliases.
+        // Charge even a missing or invalid path against this pass.
+        let stat;
+        try {
+          if (await realOf(exactPath) !== exactPath || !enrolled()) continue;
+          stat = await statOf(exactPath);
+          if (!stat || !enrolled() || await realOf(exactPath) !== exactPath || !enrolled()) continue;
+        } finally { budget.files += 1; }
+        if (stat.isFile()) report(exactPath, stat, false);
+        else if (isKeynote(exactPath) && stat.isDirectory()) {
+          await walk(exactPath, false, { root: exactPath, real: exactPath, stat }, enrolled);
+        }
       }
-      for (const directory of moved) await walk(directory, true);
-      for (const directory of dropped) await walk(directory, false);
-      if (everything && complete) coveredSince = startedAt - 1000;
+      for (const directories of [moved, dropped]) {
+        for (const directory of directories) {
+          if (!canOpen()) { complete = false; break; }
+          if (isIgnored(directory) || path.resolve(directory) !== directory) continue;
+          const root = roots.find(name => directory === name || directory.startsWith(name + path.sep));
+          if (!root) continue;
+          const binding = await read(() => bindings.get(root));
+          await walk(bundleOf(directory) || directory, directories === moved, binding);
+        }
+      }
+      if (everything && complete) coveredSince = Math.max(coveredSince, startedAt - 1000);
       if (!complete && mode !== 'closed') log('reconcile_limit');
     } finally {
       reconciling = false;
@@ -687,6 +829,8 @@ function attachFsEventsStream({
         if (!stream) {
           stream = client.openStream(config(), { onEvent, onEnd: useChokidar });
           await stream.ready;
+          // The helper's first event ID was sampled after watcher installation.
+          if (mode === 'native' && reconcileCurrent()) requestReconcile(null);
         } else {
           await stream.update(config());
         }
@@ -700,7 +844,7 @@ function attachFsEventsStream({
     if (mode !== 'native') return;
     if (event.type === 'file') { onFile(event); return; }
     requestReconcile(event.path, event.reason === 'directory');
-    // The directory behind a root's name is another one now: resolve it again.
+    // Refresh the stream without granting a new destination to an alias.
     if (event.reason === 'root_changed') later('configure', FSEVENTS_CONFIG_RETRY_MS, () => { void configure(); });
   }
 
@@ -708,28 +852,40 @@ function attachFsEventsStream({
     if (mode !== 'native') return;
     mode = 'chokidar';
     watcher.add = original.add;
-    watcher.unwatch = original.unwatch;
+    // The recovery pass still owns its exact-path snapshot until ready.
+    watcher.unwatch = paths => {
+      retirePaths(paths);
+      return original.unwatch.call(watcher, paths);
+    };
     void Promise.resolve(stream?.close()).catch(() => {});
     log(/^[a-z][a-z0-9_]{0,63}$/.test(String(reason)) ? reason : 'fsevents_failed');
     flush();
     // chokidar reports nothing it finds while it starts, so saves made since the
     // stream was lost are looked up once it is watching.
     watcher.once('ready', () => requestReconcile(null));
-    watcher.add([...roots, ...exactPaths]);
+    watcher.add([...roots, ...exactPaths.keys()]);
   }
 
   watcher.add = (paths) => {
-    for (const filePath of [paths].flat()) exactPaths.add(filePath);
+    for (const filePath of [paths].flat()) if (!exactPaths.has(filePath)) exactPaths.set(filePath, {});
     void configure();
     return watcher;
   };
+  function retirePaths(paths) {
+    for (const filePath of [paths].flat()) {
+      exactPaths.delete(filePath);
+      pending.delete(filePath);
+      known.delete(filePath);
+    }
+  }
   watcher.unwatch = (paths) => {
-    for (const filePath of [paths].flat()) exactPaths.delete(filePath);
+    retirePaths(paths);
     void configure();
     return watcher;
   };
   watcher.close = () => {
     mode = 'closed';
+    cancelRead?.();
     for (const timer of timers.values()) clearTimeout(timer);
     timers.clear();
     pending.clear();

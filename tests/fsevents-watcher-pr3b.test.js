@@ -122,6 +122,21 @@ test('a file is checked for extension, scope and ignored patterns before any get
   assert.match(FSEVENTS_SWIFT, /contains\("\/\."\)\n\s+\|\| filePath\.contains\("node_modules"\)\n\s+\|\| [^\n]+hasPrefix\("~\$"\)/);
 });
 
+test('Swift recognizes physical Keynote children before the regular extension and xattr filters', () => {
+  const dispatch = between(FSEVENTS_SWIFT, 'private static func handleEvent(', '\n    }\n');
+  assert.match(dispatch, /handleKeynoteBundle\(eventPath,[\s\S]*handleFile\(eventPath,/);
+  const bundle = between(FSEVENTS_SWIFT, 'private static func handleKeynoteBundle(', '\n    }\n');
+  assert.match(bundle, /admittedPath\(bundle\)/);
+  assert.match(bundle, /physicalDirectory\(bundle, as: given\)/);
+  assert.match(bundle, /resolvedPath\(path\) == path/);
+  assert.doesNotMatch(bundle, /lastUsedMilliseconds/);
+  assert.match(FSEVENTS_SWIFT, /maxKeynoteChildDepth = 4/);
+  assert.match(HELPER, /FSEVENTS_MAX_KEYNOTE_CHILD_DEPTH = 4/);
+  for (const field of ['mtimeNs', 'ctimeNs', 'mtimeMs', 'ctimeMs']) {
+    assert.ok(FSEVENTS_SWIFT.includes(`event["${field}"]`));
+  }
+});
+
 // ---------------------------------------------------------------------------
 // 2. FsEventsClient
 // ---------------------------------------------------------------------------
@@ -184,7 +199,7 @@ test('the client delivers only well-formed events and survives every malformed l
   await stream.ready;
   await waitFor(() => events.length >= 2, 'the valid events');
   assert.deepEqual(events, [
-    { type: 'file', path: '/synthetic/Desktop/a.psd', exists: true, kinds: ['modified'], signature: '7:3:10', lastUsedMs: 5 },
+    { type: 'file', path: '/synthetic/Desktop/a.psd', exists: true, kinds: ['modified'], signature: '7:3:10.5ms:?', lastUsedMs: 5 },
     { type: 'rescan', reason: 'directory', path: '/synthetic/Desktop/new' },
   ]);
   assert.deepEqual(ends, []);
@@ -318,16 +333,25 @@ function createClock() {
 
 // Just enough of fs.promises for a reconcile, and a record of what it read.
 function memoryFiles() {
-  const files = new Map(), read = [];
+  const files = new Map(), read = [], directories = new Map(), aliases = new Map();
   let inode = 100;
+  const resolve = value => {
+    for (const [alias, real] of [...aliases].reverse()) {
+      if (value === alias || value.startsWith(alias + '/')) return real + value.slice(alias.length);
+    }
+    return value;
+  };
   return {
-    read,
+    read, aliases, directories,
     set: (filePath, times = {}) => files.set(filePath, { ino: ++inode, size: 1, mtimeMs: 0, birthtimeMs: 0, ctimeMs: 0, ...times }),
     promises: {
+      async realpath(value) { return resolve(value); },
       async lstat(filePath) {
         const stat = files.get(filePath);
-        if (!stat) throw Object.assign(new Error('missing'), { code: 'ENOENT' });
-        return { ...stat, isFile: () => true };
+        if (stat) return { ...stat, isFile: () => true, isDirectory: () => false };
+        if (!directories.has(filePath)) directories.set(filePath, ++inode);
+        return { dev: 1, ino: directories.get(filePath), size: 1, mtimeMs: 0, birthtimeMs: 0, ctimeMs: 0,
+          isFile: () => false, isDirectory: () => !aliases.has(filePath) };
       },
       async opendir(directory) {
         read.push(directory);
@@ -337,9 +361,16 @@ function memoryFiles() {
           const [name, ...rest] = filePath.slice(directory.length + 1).split('/');
           children.set(name, rest.length > 0);
         }
-        return (async function* entries() {
-          for (const [name, isDirectory] of children) yield { name, isDirectory: () => isDirectory, isFile: () => !isDirectory };
-        }());
+        const entries = children.entries();
+        return {
+          async read() {
+            const next = entries.next();
+            if (next.done) return null;
+            const [name, isDirectory] = next.value;
+            return { name, isDirectory: () => isDirectory, isFile: () => !isDirectory };
+          },
+          async close() {},
+        };
       },
     },
   };
@@ -353,7 +384,7 @@ function recordedStreamClient() {
       record.opened.push(plain(config));
       Object.assign(record, listeners);
       record.stream = {
-        ready: record.failStart ? Promise.reject(new Error(record.failStart)) : Promise.resolve(),
+        ready: record.failStart ? Promise.reject(new Error(record.failStart)) : record.ready || Promise.resolve(),
         update: async config => { record.updates.push(plain(config)); if (record.failUpdate) throw new Error(record.failUpdate); },
         close: async () => { record.closed++; },
       };
@@ -378,12 +409,13 @@ function router(options = {}) {
   const watcher = new FakeWatcher([]), events = [], logs = [], lastUsed = [], accepted = new Set(options.accepted || []);
   for (const name of ['add', 'change', 'unlink']) watcher.on(name, filePath => events.push(`${name} ${filePath}`));
   Object.assign(record, options.record);
+  options.prepare?.(files);
   const context = vm.createContext({ path, fs: files, Set, Map, Promise, Date: { now: clock.now },
     setTimeout: clock.setTimeout, clearTimeout: clock.clear });
   vm.runInContext(ATTACH, context);
   const attached = context.attachFsEventsStream({
     client: record.client, watcher, roots: ['/r/Desktop', '/r/Documents'],
-    primaryExtensions: new Set(['.psd', '.ai']), lastUsedExtensions: new Set(['.psd', '.ai', '.png']),
+    primaryExtensions: new Set(options.primary || ['.psd', '.ai']), lastUsedExtensions: new Set(['.psd', '.ai', '.png']),
     isAccepted: filePath => accepted.has(filePath), onLastUsed: (...args) => lastUsed.push(args), log: code => logs.push(code),
     ...(options.reconcileLimits ? { reconcileLimits: options.reconcileLimits } : {}),
   });
@@ -411,10 +443,11 @@ test('new files are adds, saves are changes, and one settled event comes out of 
   r.file('/r/Desktop/new.psd', ['created', 'modified']);
   await r.clock.advance(100);
   assert.deepEqual(r.take(), ['change /r/Desktop/new.psd'], 'FSEvents repeats old flags; a file is new once');
+  await r.clock.advance(50); // initial coverage pass
   assert.equal(r.clock.size(), 0);
 });
 
-test('an atomic save is one change, a removal is an unlink, and unchanged content is nothing', async () => {
+test('an atomic save is one change, a removal is an unlink, and unchanged content coalesces within the burst', async () => {
   const r = router(), saved = '/r/Desktop/saved.psd';
   await settle();
   r.file(saved, ['renamed'], { exists: false });
@@ -534,6 +567,7 @@ for (const reason of ['kernel_dropped', 'user_dropped', 'must_scan_subdirs', 'ro
     r.watcher.add('/work/exact.ai');
     await settle();
     await r.clock.advance(1000);
+    r.files.read.length = 0;
     const now = { mtimeMs: start + 500, birthtimeMs: start + 500, ctimeMs: start + 500 };
     r.files.set('/r/Desktop/new.psd', now);
     r.files.set('/r/Desktop/1/2/3/deep.psd', { ...now, birthtimeMs: 0 });
@@ -560,6 +594,8 @@ for (const reason of ['kernel_dropped', 'user_dropped', 'must_scan_subdirs', 'ro
 test('one lost subtree is read alone, and a folder moved into place reports the files in it', async () => {
   const r = router();
   await settle();
+  await r.clock.advance(250);
+  r.files.read.length = 0;
   r.files.set('/r/Desktop/lost/a.psd', { mtimeMs: r.clock.now(), birthtimeMs: r.clock.now() });
   r.files.set('/r/Desktop/lost/old.psd', {});
   r.files.set('/r/Documents/b.psd', { mtimeMs: r.clock.now() });
@@ -593,6 +629,153 @@ test('a reconcile stops at its limits, and a burst of signals stays one pass at 
   }
   const { maxDirectories, maxEntries, maxFiles, maxMs } = helperModule.FSEVENTS_RECONCILE_LIMITS;
   assert.ok([maxDirectories, maxEntries, maxFiles, maxMs].every(limit => Number.isSafeInteger(limit) && limit > 0));
+});
+
+test('only the first native acknowledgement covers saves made while start was pending', async () => {
+  let acknowledge;
+  const r = router({ record: { ready: new Promise(resolve => { acknowledge = resolve; }) } });
+  await r.clock.advance(500);
+  r.files.set('/r/Desktop/before.psd', { mtimeMs: r.clock.now() - 501 });
+  r.files.set('/r/Desktop/gap.psd', { mtimeMs: r.clock.now() });
+  await r.clock.advance(500);
+  assert.deepEqual(r.files.read, []);
+  acknowledge();
+  await r.clock.advance(250);
+  assert.deepEqual(r.take(), ['change /r/Desktop/gap.psd']);
+  r.watcher.add('/work/other.ai');
+  await r.clock.advance(1000);
+  assert.deepEqual(r.files.read, ['/r/Desktop', '/r/Documents']);
+  assert.deepEqual(r.take(), []);
+});
+
+test('the configured alias is pinned and a redirected subtree or changed directory is skipped', async () => {
+  const root = '/r/Desktop', real = '/volume/Desktop';
+  const r = router({ prepare: files => files.aliases.set(root, real) });
+  r.files.set(real + '/valid.psd', { mtimeMs: r.clock.now() });
+  await r.clock.advance(250);
+  assert.deepEqual(r.take(), ['change /r/Desktop/valid.psd']);
+  r.files.read.length = 0;
+  r.files.aliases.set(root + '/sub', '/outside');
+  r.rescan('directory', root + '/sub');
+  await r.clock.advance(250);
+  assert.deepEqual(r.files.read, []);
+  const open = r.files.promises.opendir;
+  r.files.set(real + '/changed/source.psd');
+  r.files.promises.opendir = async name => {
+    const dir = await open(name);
+    r.files.directories.set(name, 9876);
+    return dir;
+  };
+  r.rescan('directory', root + '/changed');
+  await r.clock.advance(250);
+  assert.deepEqual(r.files.read, [real + '/changed']);
+  assert.deepEqual(r.take(), []);
+  r.files.aliases.set(root, '/elsewhere');
+  r.rescan('directory', root);
+  await r.clock.advance(250);
+  assert.deepEqual(r.files.read, [real + '/changed']);
+});
+
+for (const reason of ['close', 'deadline', 'unwatch']) {
+  test(`exact reconciliation stops on ${reason} while a read is outstanding`, async () => {
+    const r = router({ reconcileLimits: { ...helperModule.FSEVENTS_RECONCILE_LIMITS, maxMs: 50 } });
+    const first = '/work/one.ai', second = '/work/two.ai', reads = [];
+    r.watcher.add([first, second]);
+    r.files.set(first, { mtimeMs: r.clock.now() });
+    r.files.set(second, { mtimeMs: r.clock.now() });
+    const lookup = r.files.promises.lstat;
+    let release;
+    r.files.promises.lstat = async name => {
+      if (name.startsWith('/work/')) reads.push(name);
+      if (name === first) await new Promise(resolve => { release = resolve; });
+      return lookup(name);
+    };
+    await r.clock.advance(250);
+    assert.deepEqual(reads, [first]);
+    if (reason === 'close') await r.watcher.close();
+    if (reason === 'unwatch') { r.watcher.unwatch([first, second]); r.watcher.add(first); }
+    if (reason === 'deadline') {
+      await r.clock.advance(50);
+      assert.deepEqual(r.logs, ['reconcile_limit']);
+      r.rescan('user_dropped');
+      await r.clock.advance(250);
+    }
+    release();
+    await r.clock.advance(1000);
+    assert.deepEqual(reads, [first]);
+    assert.deepEqual(r.take(), []);
+    assert.equal(r.clock.size(), 0);
+  });
+}
+
+test('an exact source removed during fallback startup stays retired in the recovery pass', async () => {
+  const r = router(), file = '/work/retired.ai';
+  r.watcher.add(file);
+  await settle();
+  r.record.onEnd('native_helper_exited');
+  r.watcher.unwatch(file);
+  r.files.set(file, { mtimeMs: r.clock.now() });
+  r.watcher.emit('ready');
+  await r.clock.advance(500);
+  assert.deepEqual(r.watcher.removed, [file]);
+  assert.deepEqual(r.take(), []);
+});
+
+test('exact reconciliation observes the file count even before walking roots', async () => {
+  const r = router({ reconcileLimits: { ...helperModule.FSEVENTS_RECONCILE_LIMITS, maxFiles: 1 } });
+  for (const file of ['/work/a.ai', '/work/b.ai']) {
+    r.files.set(file, { mtimeMs: r.clock.now() });
+    r.watcher.add(file);
+  }
+  await r.clock.advance(250);
+  assert.deepEqual(r.take(), ['change /work/a.ai']);
+  assert.deepEqual(r.files.read, []);
+  assert.deepEqual(r.logs, ['reconcile_limit']);
+});
+
+test('Keynote child edits belong only to the in-scope bundle, including exact and newly saved documents', async () => {
+  const r = router({ primary: ['.key', '.psd'] });
+  const deck = '/r/Desktop/1/2/3/Deck.key', exact = '/work/Exact.key';
+  r.watcher.add(exact);
+  await settle();
+  r.file(deck, ['created']);
+  r.file(deck + '/Index/Metadata.iwa', ['modified']);
+  r.file(exact + '/Data/photo.png', ['modified'], { lastUsedMs: 123 });
+  r.file('/work/Other.key/Data/photo.png', ['modified']);
+  r.file('/r/Desktop/1/2/3/4/Deep.key/Data/photo.png', ['modified']);
+  for (const suffix of ['.hidden/a.psd', 'node_modules/a.psd', 'Data/~$temp', '1/2/3/4/photo.png']) {
+    r.file('/r/Desktop/Skipped.key/' + suffix, ['modified']);
+  }
+  await r.clock.advance(100);
+  assert.deepEqual(r.take(), ['add ' + deck, 'change ' + exact]);
+  assert.deepEqual(r.lastUsed, []);
+  r.files.set(deck + '/Index/Metadata.iwa', { mtimeMs: r.clock.now() });
+  r.files.set(exact + '/Data/photo.png', { mtimeMs: r.clock.now() });
+  await r.clock.advance(150);
+  assert.deepEqual(r.take().sort(), ['change ' + deck, 'change ' + exact].sort());
+  r.watcher.unwatch(exact);
+  r.file(exact + '/Data/photo.png', ['modified']);
+  await r.clock.advance(100);
+  assert.deepEqual(r.take(), []);
+});
+
+test('same-size saves in consecutive settle windows keep distinct nanosecond identities', async () => {
+  const r = router(), file = '/r/Desktop/rapid.ai';
+  await settle();
+  for (const ctimeNs of ['1700000000000000001', '1700000000000000002']) {
+    r.file(file, ['modified'], { mtimeMs: 10.5, ctimeMs: 10.5, mtimeNs: '1700000000000000000', ctimeNs });
+    await r.clock.advance(100);
+    assert.deepEqual(r.take(), ['change ' + file]);
+  }
+});
+
+test('signature precision includes fractional milliseconds and lossless mtime and ctime nanoseconds', () => {
+  const signature = extra => parseFsEventsMessage(fileEvent('/r/Desktop/rapid.ai', extra)).signature;
+  const ns = { mtimeNs: '1700000000000000001', ctimeNs: '1700000000000000002' };
+  assert.notEqual(signature(ns), signature({ ...ns, ctimeNs: '1700000000000000003' }));
+  assert.notEqual(signature(ns), signature({ ...ns, mtimeNs: '1700000000000000002' }));
+  assert.notEqual(signature({ mtimeMs: 10.1 }), signature({ mtimeMs: 10.2 }));
+  assert.notEqual(signature({ ctimeMs: 10.1 }), signature({ ctimeMs: 10.2 }));
 });
 
 test('more waiting files than the bound become one reconcile instead of more memory', async () => {
@@ -654,7 +837,7 @@ const PRODUCTION = [
     'isAcceptedSourceWatchSubscriptionCurrent', 'syncAcceptedSourceWatchSubscriptions', 'captureAccountAuthorization',
     'captureAccountCurrent', 'captureWatchingScanEvent', 'pollLastUsedForProjectCore', 'createNativeLastUsedIntake'].map(fn),
   'function installWatcher(projectId, activationToken, watchPaths) {',
-  between(MAIN, '  const nativeWatchRoots = canUseNativeFsEventsWatcher()', '  syncAcceptedSourceWatchSubscriptions(projectId);\n  startLsofPolling', { exclusive: true }),
+  between(MAIN, '  const nativeCoverageStart = Date.now();', '  syncAcceptedSourceWatchSubscriptions(projectId);\n  startLsofPolling', { exclusive: true }),
   '  syncAcceptedSourceWatchSubscriptions(projectId);\n}',
 ].join('\n');
 
@@ -682,6 +865,7 @@ function mainFixture({ accepted = [], native = true, record = {} } = {}) {
     os: { homedir: () => '/home' }, fs: { existsSync: () => true, promises: memoryFiles().promises },
     chokidar: { watch: paths => { const made = new FakeWatcher(paths); watchersMade.push(made); return made; } },
     canUseNativeFsEventsWatcher: () => native, fseventsClient: stream.client,
+    store: { getProjectRevisionById: () => state.revision ?? 1 },
     accountSession: { canUseWorkspace: () => account.allowed, get generation() { return account.generation; },
       snapshot: () => ({ identity: { id: account.identity } }) },
     acceptedSourceWatchSubscriptions: new Map(), watchers: new Map(),
@@ -782,6 +966,58 @@ test('native saves take the same routes: .ai debounce, one presentation pass, PS
   assert.ok(f.scans.every(entry => entry.current));
   assert.deepEqual(f.logs, []);
   assert.equal(f.clock.size(), 0);
+});
+
+test('Keynote Index and Data changes use the presentation scan, never last-used capture', async () => {
+  const deck = DESKTOP + '/Deck.key', f = mainFixture({ accepted: [deck] });
+  await settle();
+  for (const suffix of ['Index/Metadata.iwa', 'Data/photo.png']) {
+    f.event(deck + '/' + suffix, ['modified'], { lastUsedMs: f.clock.now() });
+    await f.clock.advance(5000);
+    assert.deepEqual(f.scans.splice(0).map(row => [row.name, row.kind]), [['Deck.key', 'open'], ['Deck.key', 'embedded']]);
+    assert.ok(f.staged.every(row => row.name === 'Deck.key'));
+  }
+});
+
+test('a refused save can retry identical metadata and a rapid same-size rewrite reaches admission', async () => {
+  const file = DESKTOP + '/retry.psd', f = mainFixture();
+  await settle();
+  const identity = { mtimeMs: 10.25, ctimeNs: '1700000000000000001' };
+  f.context.getBoundedChokidarAddStats = async () => null;
+  f.event(file, ['created'], identity);
+  await f.clock.advance(1000);
+  assert.deepEqual(f.staged, []);
+  f.context.getBoundedChokidarAddStats = async () => ({});
+  f.event(file, ['created'], identity);
+  await f.clock.advance(1000);
+  assert.equal(f.staged[0].source, 'chokidar-add');
+  f.event(file, ['modified'], { ...identity, ctimeNs: '1700000000000000002' });
+  await f.clock.advance(5000);
+  assert.deepEqual(f.scans.map(row => row.kind), ['open', 'psd-save']);
+});
+
+test('native membership builds once per revision and refreshes on add, remove and account replacement', async () => {
+  const file = DESKTOP + '/logo.png', f = mainFixture();
+  await settle();
+  const normalize = f.context.getNormalizedPathSet;
+  let builds = 0;
+  f.context.getNormalizedPathSet = rows => { builds++; return normalize(rows); };
+  for (let i = 0; i < 100; i++) f.used(file);
+  assert.equal(builds, 1);
+  f.state.files.push({ path: file });
+  f.state.revision = 2;
+  f.used(file);
+  assert.equal(builds, 2);
+  f.state.files.splice(0);
+  f.state.revision++;
+  f.used(file);
+  assert.equal(builds, 3);
+  f.account.identity = 'account-b';
+  f.state.files.push({ path: file });
+  f.used(file);
+  assert.equal(builds, 4);
+  await f.clock.advance(1000);
+  assert.deepEqual(f.staged, []);
 });
 
 test('a native save during a package scan is held and replayed once', async () => {
@@ -902,6 +1138,39 @@ test('last-used evidence waits out a package scan, keeps its account, and stays 
   f.api.resumeWatcherCoordinatorAfterPackage(PROJECT);
   await f.clock.advance(5000);
   assert.deepEqual(f.staged.map(entry => entry.name), ['new-account.png']);
+});
+
+test('package pause during admitted locator refresh preserves the batch and newer reports under the original authority', async () => {
+  for (const retire of ['none', 'account', 'activation', 'replacement']) {
+    const f = mainFixture();
+    await settle();
+    f.project.workingSourceLocators = {};
+    let release;
+    f.context.refreshWorkingSourceLocators = () => new Promise(resolve => { release = resolve; });
+    f.used(DESKTOP + '/first.png');
+    f.used(DESKTOP + '/second.png');
+    await f.clock.advance(250);
+    assert.equal(typeof release, 'function');
+    const paused = f.pause();
+    f.used(DESKTOP + '/second.png');
+    f.used(DESKTOP + '/third.png');
+    if (retire === 'account') f.account.generation++;
+    if (retire === 'activation') f.context.watchingActivationTokens.set(PROJECT, 2);
+    if (retire === 'replacement') {
+      f.account.identity = 'account-b';
+      f.used(DESKTOP + '/new.png');
+    }
+    release();
+    assert.equal(await paused, true);
+    f.context.refreshWorkingSourceLocators = async () => {};
+    await f.clock.advance(1500);
+    assert.deepEqual(f.staged, []);
+    f.api.resumeWatcherCoordinatorAfterPackage(PROJECT);
+    await f.clock.advance(5000);
+    const expected = { none: ['first.png', 'second.png', 'third.png'], replacement: ['new.png'] };
+    assert.deepEqual(f.staged.map(row => row.name), expected[retire] || []);
+    assert.equal(f.clock.size(), 0);
+  }
 });
 
 test('access that lapses while a last-used pass waits ends that pass before it stages anything', async () => {

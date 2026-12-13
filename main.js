@@ -14211,7 +14211,7 @@ function isAcceptedSourceWatchSubscriptionCurrent(projectId, subscription) {
     isActiveWatchingProject(projectId, subscription.activationToken);
 }
 
-function qualifyWorkingSourceWatchPath(file, { allowFolderChange = false } = {}) {
+function qualifyWorkingSourceWatchPath(file, { allowFolderChange = false, nativeEvents = false } = {}) {
   const sourcePath = normalizeTrackedFilePath(file?.path);
   if (!sourcePath) return { status: 'unavailable', reason: 'source-unavailable' };
   const ext = path.extname(sourcePath).toLowerCase();
@@ -14221,8 +14221,9 @@ function qualifyWorkingSourceWatchPath(file, { allowFolderChange = false } = {})
   try {
     const stat = fs.lstatSync(file.path);
     if (stat.isSymbolicLink()) return { status: 'unsupported', reason: 'source-symlink' };
-    if (!stat.isFile()) return { status: 'unsupported', reason: 'source-not-regular' };
-    if (stat.nlink !== 1) return { status: 'unsupported', reason: 'source-hard-linked' };
+    const keynoteBundle = nativeEvents && ext === '.key' && stat.isDirectory();
+    if (!stat.isFile() && !keynoteBundle) return { status: 'unsupported', reason: 'source-not-regular' };
+    if (!keynoteBundle && stat.nlink !== 1) return { status: 'unsupported', reason: 'source-hard-linked' };
     const physicalPath = fs.realpathSync.native(file.path);
     if ([file.path, physicalPath].some(value => /(^|[\/\\])\./.test(value) || /node_modules/.test(value))) {
       return { status: 'ignored', reason: 'watcher-ignored' };
@@ -14253,6 +14254,7 @@ function getWorkingSourceWatchCoverage(project, file, membership, pending = fals
   }
   const qualified = qualifyWorkingSourceWatchPath(file, {
     allowFolderChange: isWithinDefaultWatchRoots(subscription, file?.path),
+    nativeEvents: subscription.nativeEvents,
   });
   if (qualified.status) return coverage(qualified.status, qualified.reason);
   if (isWithinDefaultWatchRoots(subscription, qualified.sourcePath)) {
@@ -14284,7 +14286,7 @@ function syncAcceptedSourceWatchSubscriptions(projectId) {
   const eligible = new Map();
   for (const file of scopedProject?.files || []) {
     if (!isWorkingSourceFile(file) || membership.facts.get(getTrackedFileDedupKey(file, pathOf))?.included !== true) continue;
-    const qualified = qualifyWorkingSourceWatchPath(file);
+    const qualified = qualifyWorkingSourceWatchPath(file, { nativeEvents: subscription.nativeEvents });
     if (qualified.status || isWithinDefaultWatchRoots(subscription, qualified.sourcePath)) continue;
     eligible.set(qualified.sourcePath, qualified.physicalPath);
   }
@@ -27250,17 +27252,20 @@ async function pollLastUsedForProjectCore(projectId, activationToken = null, wat
     // mdfind failed — skip this poll cycle
   }
 
-  if (
-    newFiles.length === 0 ||
-    !accountCurrent() ||
-    !isActiveWatchingProject(projectId, activationToken) ||
-    (watcherGeneration !== null && !getWatcherCoordinator(projectId).isCurrent(projectId, watcherGeneration))
-  ) return;
-
-  if (project.workingSourceLocators) await refreshWorkingSourceLocators(projectId, newFiles.map(file => file.path),
-    () => accountCurrent() && (watcherGeneration === null || getWatcherCoordinator(projectId).isCurrent(projectId, watcherGeneration)));
-  if (!accountCurrent() || !isActiveWatchingProject(projectId, activationToken) ||
-      (watcherGeneration !== null && !getWatcherCoordinator(projectId).isCurrent(projectId, watcherGeneration))) return;
+  const current = () => accountCurrent() && isActiveWatchingProject(projectId, activationToken);
+  const coordinated = () => watcherGeneration === null || getWatcherCoordinator(projectId).isCurrent(projectId, watcherGeneration);
+  if (newFiles.length === 0 || !current()) return;
+  if (!coordinated()) return { interrupted: true };
+  if (project.workingSourceLocators) {
+    try {
+      await refreshWorkingSourceLocators(projectId, newFiles.map(file => file.path), () => current() && coordinated());
+    } catch (error) {
+      if (observed && current() && !coordinated()) return { interrupted: true };
+      throw error;
+    }
+  }
+  if (!current()) return;
+  if (!coordinated()) return { interrupted: true };
   const result = mutateProject(projectId, (proj) => {
     if (!accountCurrent() || !isActiveWatchingProject(projectId, activationToken)) return null;
     const acceptedFiles = [];
@@ -27315,26 +27320,40 @@ async function pollLastUsedForProject(projectId, activationToken = null) {
 const NATIVE_LAST_USED_SETTLE_MS = 250;
 const NATIVE_LAST_USED_RETRY_MS = 1000;
 const MAX_NATIVE_LAST_USED_PATHS = 256;
-function createNativeLastUsedIntake(projectId, activationToken, isObservable) {
+function createNativeLastUsedIntake(projectId, activationToken, isObservable, subscriptionCurrent) {
   const pending = new Map(); // path -> newest last-used time
   let accountCurrent = null; // the account the waiting reports arrived under
   let timerId = null;
+  let flushing = false;
   const schedule = (delayMs) => {
-    if (timerId || pending.size === 0) return;
+    if (flushing || timerId || pending.size === 0) return;
     timerId = setTimeout(() => { timerId = null; void flush(); }, delayMs);
     if (typeof timerId.unref === 'function') timerId.unref();
   };
   const flush = async () => {
-    if (!accountCurrent() || !isActiveWatchingProject(projectId, activationToken)) { pending.clear(); return; }
-    let started = false;
-    await runBackgroundWatcherOperation(projectId, 'last-used', (watcherGeneration) => {
-      started = true;
-      // Every waiting report is of one account: see the clear() below.
-      const observed = [...pending].map(([filePath, lastUsedMs]) => ({ path: filePath, lastUsedMs }));
-      pending.clear();
-      return pollLastUsedForProjectCore(projectId, activationToken, watcherGeneration, accountCurrent, observed);
-    }, { operationKey: 'last-used-xattr', awaitDeferred: true });
-    schedule(started ? NATIVE_LAST_USED_SETTLE_MS : NATIVE_LAST_USED_RETRY_MS);
+    const owner = accountCurrent;
+    const current = () => owner === accountCurrent && owner() && subscriptionCurrent();
+    if (!current()) { pending.clear(); return; }
+    flushing = true;
+    let consumed = false;
+    try {
+      await runBackgroundWatcherOperation(projectId, 'last-used', async (watcherGeneration) => {
+        if (!current()) return;
+        // Keep the batch in the same bounded map while locator refresh yields.
+        // Package invalidation leaves it there. Never remove a newer report.
+        const observed = [...pending].map(([filePath, lastUsedMs]) => ({ path: filePath, lastUsedMs }));
+        const result = await pollLastUsedForProjectCore(projectId, activationToken, watcherGeneration, current, observed);
+        if (result?.interrupted || !current()) return;
+        for (const item of observed) {
+          if (pending.get(item.path) === item.lastUsedMs) pending.delete(item.path);
+        }
+        consumed = true;
+      }, { operationKey: 'last-used-xattr', awaitDeferred: true });
+    } finally {
+      flushing = false;
+      if (owner === accountCurrent && !current()) pending.clear();
+      schedule(consumed || owner !== accountCurrent ? NATIVE_LAST_USED_SETTLE_MS : NATIVE_LAST_USED_RETRY_MS);
+    }
   };
   return (filePath, lastUsedMs) => {
     if (!designAppRunningCache.get(projectId) || !isObservable(filePath)) return;
@@ -27342,6 +27361,7 @@ function createNativeLastUsedIntake(projectId, activationToken, isObservable) {
       pending.clear();
       accountCurrent = captureAccountCurrent();
     }
+    if (pending.get(filePath) >= lastUsedMs) return;
     pending.delete(filePath);
     pending.set(filePath, lastUsedMs);
     if (pending.size > MAX_NATIVE_LAST_USED_PATHS) pending.delete(pending.keys().next().value);
@@ -32987,6 +33007,7 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
 
   // With the native FSEvents stream, chokidar starts with no paths: its watcher
   // only carries the handlers below, and takes these roots over as the fallback.
+  const nativeCoverageStart = Date.now();
   const nativeWatchRoots = canUseNativeFsEventsWatcher() ? watchPaths.splice(0) : null;
   const watcher = chokidar.watch(watchPaths, {
     ignored: [
@@ -33048,7 +33069,19 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
       current: () => watchEventCurrent(filePath) && !!operation?.current() };
   };
   const addScansRunning = new Set(); // normalized paths an admitted add is parsing now
-  const isAcceptedNow = filePath => isAcceptedProjectFilePath(getProjectByIdFast(projectId), filePath);
+  let acceptedIndex = null;
+  const isAcceptedNow = filePath => {
+    if (!sourceSubscription.nativeEvents) return isAcceptedProjectFilePath(getProjectByIdFast(projectId), filePath);
+    // The SQLite revision is monotonic within one store. A different account,
+    // store or project revision cannot reuse an earlier membership decision.
+    const revision = store?.getProjectRevisionById?.(projectId);
+    if (!Number.isSafeInteger(revision)) return isAcceptedProjectFilePath(getProjectByIdFast(projectId), filePath);
+    if (acceptedIndex?.revision !== revision || acceptedIndex.store !== store || !acceptedIndex.current()) {
+      acceptedIndex = { revision, store, current: captureAccountCurrent(),
+        paths: getNormalizedPathSet(getProjectByIdFast(projectId)?.files) };
+    }
+    return acceptedIndex.paths.has(normalizeTrackedFilePath(filePath));
+  };
 
   // Takes one save event through the coordinator. When it is refused or stopped
   // and `shouldRetry` agrees, it is admitted again later or held for a retry.
@@ -33343,17 +33376,22 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
   watchers.set(projectId, watcher);
   if (nativeWatchRoots) {
     sourceSubscription.roots = nativeWatchRoots.map(normalizeTrackedFilePath);
+    sourceSubscription.nativeEvents = true;
+    const accountCurrent = captureAccountCurrent();
+    const subscriptionCurrent = () => isAcceptedSourceWatchSubscriptionCurrent(projectId, sourceSubscription);
     attachFsEventsStream({
       client: fseventsClient,
       watcher,
       roots: nativeWatchRoots,
+      coverageStart: nativeCoverageStart,
+      reconcileCurrent: () => accountCurrent() && subscriptionCurrent(),
       primaryExtensions: PRIMARY_DESIGN_EXTENSIONS,
       lastUsedExtensions: new Set([...PRIMARY_DESIGN_EXTENSIONS, ...LSOF_IMAGE_EXTENSIONS]),
       isAccepted: isAcceptedNow,
       // An exact working source is already accepted, so only default roots count.
       onLastUsed: createNativeLastUsedIntake(projectId, activationToken, filePath => (
         watchEventCurrent(filePath) && isWithinDefaultWatchRoots(sourceSubscription, filePath) && !isAcceptedNow(filePath)
-      )),
+      ), subscriptionCurrent),
       log: code => console.error(code === 'reconcile_limit'
         ? '[crate][watcher] native reconcile stopped at its limit'
         : `[crate][watcher] native file events unavailable (${code}); chokidar is watching`),
