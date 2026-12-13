@@ -605,7 +605,7 @@ function attachFsEventsStream({
   });
 
   // Routes one settled file. `isNew` is whether it may be new to its folder.
-  const route = (filePath, signature, isNew, fromWalk = false) => {
+  const route = (filePath, signature, isNew, { fromWalk = false, observedAt = Date.now() } = {}) => {
     if (!isAdmitted(filePath)) return;
     const previous = known.get(filePath);
     // emit() cannot acknowledge asynchronous admission. Coalesce only the
@@ -613,7 +613,9 @@ function attachFsEventsStream({
     // the window on a duplicate or suppress a later retry.
     if (fromWalk && pending.has(filePath)) return;
     const overlapMs = fromWalk ? 2 * FSEVENTS_RECONCILE_DELAY_MS : FSEVENTS_SETTLE_MS;
-    if (signature !== null && previous?.signature === signature && Date.now() - previous.at <= overlapMs) return;
+    // Compare arrival to the last emission. Waiting for the next settle timer
+    // can itself consume the entire live coalescing window.
+    if (signature !== null && previous?.signature === signature && observedAt - previous.at <= overlapMs) return;
     known.delete(filePath);
     known.set(filePath, { signature, at: Date.now() });
     if (known.size > FSEVENTS_MAX_KNOWN_PATHS) known.delete(known.keys().next().value);
@@ -626,7 +628,10 @@ function attachFsEventsStream({
     pending.clear();
     for (const [filePath, entry] of settled) {
       if (!isAdmitted(filePath)) continue;
-      if (entry.exists) { route(filePath, entry.signature, entry.isNew && !entry.wentAway); continue; }
+      if (entry.exists) {
+        route(filePath, entry.signature, entry.isNew && !entry.wentAway, { observedAt: entry.observedAt });
+        continue;
+      }
       known.delete(filePath);
       emit('unlink', filePath);
     }
@@ -650,6 +655,7 @@ function attachFsEventsStream({
     entry.wentAway ||= !bundle && !event.exists;
     entry.exists = !!bundle || event.exists;
     entry.signature = event.signature;
+    entry.observedAt = Date.now();
     pending.set(filePath, entry);
     later('settle', FSEVENTS_SETTLE_MS, flush);
   };
@@ -721,7 +727,7 @@ function attachFsEventsStream({
       const recent = born || Number(stat.mtimeMs) >= coveredSince;
       if (!movedHere && !recent && !(Number(stat.ctimeMs) >= coveredSince && isAccepted(filePath))) return;
       reported.add(filePath);
-      route(filePath, fileSignature(stat), movedHere || born, true);
+      route(filePath, fileSignature(stat), movedHere || born, { fromWalk: true });
     };
     // Only the configured alias may resolve differently. Walk its pinned
     // physical tree, checking both the name and inode around each open.
