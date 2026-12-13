@@ -31538,17 +31538,20 @@ async function runScanOnSavePresentation(projectId, presentationPath, activation
     // this turn, so no owner waits for a drain that includes itself.
     extraction = await acquirePresentationExtraction(projectId, presentationPath);
     if (!extraction || !isCurrent()) return false;
-    // A stopped activation must settle its drain even if an archive read is
-    // still pending. The retired reader closes its own archive when it returns.
+    // Cancellation releases the drain immediately. Only the reader knows
+    // when I/O has finished and a deleted project's cache can be checked again.
     const stopped = new Promise(resolve => { extraction.stop = () => resolve(false); });
-    return await Promise.race([extract(ext).finally(() => zipArchive?.close()), stopped]);
+    const reader = extract(ext).finally(async () => {
+      try { await zipArchive?.close(); }
+      finally { scheduleDeletedProjectCacheCleanup(projectId); }
+    });
+    return await Promise.race([reader, stopped]);
   } catch (e) {
     console.log('[scan-on-save-presentation] extraction failed:', redactFigmaLogText(e.message));
   } finally {
     extraction?.release();
     if (!keepInvocationFiles) removeOwnedDirectCacheFiles(invocationFiles);
     if (!operation) ownedOperation?.close();
-    scheduleDeletedProjectCacheCleanup(projectId);
   }
 
   async function extract(ext) {

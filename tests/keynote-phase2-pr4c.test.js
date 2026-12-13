@@ -812,6 +812,63 @@ test('S4: stop and reset drain a blocked Restore and its queue before the same p
   }
 });
 
+test('S4: delete and delete-all recheck the presentation cache after a cancelled media read settles', async t => {
+  for (const deleteAll of [false, true]) {
+    const dir = tempDir(t), file = path.join(dir, 'Delete.pptx');
+    fs.writeFileSync(file, 'synthetic presentation');
+    const { c, project } = overlapFixture(dir, file), projects = [project];
+    const category = path.join(dir, '.crate', 'presentation-assets'), cache = path.join(category, project.id);
+    const started = Promise.withResolvers(), read = Promise.withResolvers();
+    Object.assign(c, {
+      os: { homedir: () => dir }, getProjects: () => projects,
+      store: { get: key => key === 'projects' ? projects : null },
+      nativeWatcherBridge: { usesBuiltinChildProcess: () => false },
+      execFileAsync: async (_command, [flag]) => {
+        if (flag === '-l') return { stdout: '  3000  05-26-2026 12:34   ppt/media/image1.jpeg\n' };
+        assert.equal(flag, '-p');
+        started.resolve();
+        return read.promise;
+      },
+    });
+    // Use the production cache directory, active-project checks and serialized cleanup queue.
+    vm.runInContext([
+      section('const CACHE_CLEANUP_BATCH_SIZE =', 'const DEFAULT_NAMING_TEMPLATE ='),
+      section('const PRESENTATION_ASSETS_DIR =', 'const SAFE_FIGMA_ASSET_FORMATS ='),
+      section('function hardenOwnerOnlyDirectory(', 'function preflightLocalStorePaths('),
+      section('function hardenOwnerOnlyFile(', 'function captureCacheDirectoryIdentity('),
+    ].join('\n'), c);
+    const save = c.scheduleScanOnSavePresentation(project.id, file, 1);
+    const drain = c.flushSaveScansForPackage(project.id);
+    try {
+      assert.equal(await Promise.race([started.promise.then(() => true), save.then(() => false)]), true);
+      assert.equal(fs.existsSync(cache), true);
+      // Model the two deletion handlers at the point they cancel saves and remove the project.
+      c.cancelPendingSaveScans(deleteAll ? null : project.id);
+      projects.length = 0;
+      assert.equal(await c.scheduleProjectCacheCleanup({ projectIds: [project.id], removeOrphans: deleteAll }), true);
+      await vm.runInContext('projectCacheCleanupQueue', c);
+      assert.equal(fs.existsSync(cache), false);
+      assert.equal(c.runningSaveScans.size, 0);
+      await Promise.all([save, drain]);
+
+      // Only a fresh inspection after the read returns counts.
+      let inspected = false, writes = 0;
+      c.fs.lstatSync = (candidate, ...args) => {
+        if (path.resolve(candidate) === category) inspected = true;
+        return fs.lstatSync(candidate, ...args);
+      };
+      c.writeOwnerOnlyCacheFileSync = () => { writes++; };
+      read.resolve({ stdout: photo });
+      await new Promise(resolve => setImmediate(resolve));
+      await vm.runInContext('projectCacheCleanupQueue', c);
+      assert.equal(inspected, true, deleteAll ? 'delete-all' : 'delete');
+      assert.equal(writes, 0);
+      assert.equal(fs.existsSync(cache), false);
+      assert.equal(project.files.length, 1);
+    } finally { read.resolve({ stdout: photo }); }
+  }
+});
+
 test('S4: another deck cannot deduplicate against provisional bytes that cancellation removes', async t => {
   const dir = tempDir(t), file = makeKey(dir, 'folder'), { c, project } = overlapFixture(dir, file);
   const second = makeKey(path.join(dir, 'other'), 'folder'); // same basename and bytes
