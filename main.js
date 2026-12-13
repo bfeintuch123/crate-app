@@ -7964,14 +7964,17 @@ function getExplicitWorkingFileIdentity(project, file) {
   try {
     const stat = fs.lstatSync(file.path, { bigint: true });
     if (stat.isSymbolicLink() || stat.birthtimeNs <= 0n) return null;
-    if (stat.isDirectory() && path.extname(file.path).toLowerCase() === '.key') {
+    if (stat.isFile()) {
+      if (stat.nlink !== 1n) return null;
+    } else {
+      if (path.extname(file.path).toLowerCase() !== '.key' || !stat.isDirectory()) return null;
       // Choices bind the physical working file. The separate verification
       // receipt and digest bind its current contents, including inner files.
       const { identity } = require('./parsers/keynote-iwa').listKeynoteDirectoryBundle(file.path);
       const root = identity.entries[0];
       if (root.dev !== String(stat.dev) || root.ino !== String(stat.ino) ||
         root.ctimeNs !== String(stat.ctimeNs) || identity.totalBytes > MAX_PARSE_FILE_SIZE) return null;
-    } else if (!stat.isFile() || stat.nlink !== 1n) return null;
+    }
     return getAssetBaselineSourcePhysicalIdentityHash(project, stat);
   } catch (_) { return null; }
 }
@@ -31237,6 +31240,7 @@ function scheduleOwnedSaveScan(timers, projectId, filePath, activationToken, ope
 
 // Cancels every pending save scan of one project, or of all projects.
 function cancelPendingSaveScans(projectId = null) {
+  if (typeof cancelPresentationExtractions === 'function') cancelPresentationExtractions(projectId);
   for (const timers of [scanOnSaveTimers, scanOnSavePresentationTimers, scanOnSaveIllustratorTimers]) {
     for (const [key, pending] of [...timers]) {
       if (projectId === null || key.startsWith(`${projectId}:`)) pending.cancel();
@@ -31520,8 +31524,9 @@ async function runScanOnSavePresentation(projectId, presentationPath, activation
   // `choiceCapture`: the pre-package scan's capture for a deck whose chosen
   // media changed. It runs in any watch status and changes nothing unless an
   // earlier individual choice lost its media and new media needs a choice.
-  const isCurrent = () => (choiceCapture || isBoundWatchingActivationCurrent(projectId, activationToken)) && !!ownedOperation?.current();
-  let releaseExtraction = null;
+  let extraction = null;
+  const isCurrent = () => !extraction?.cancelled &&
+    (choiceCapture || isBoundWatchingActivationCurrent(projectId, activationToken)) && !!ownedOperation?.current();
   const invocationFiles = [];
   let keepInvocationFiles = false;
   let zipArchive = null;
@@ -31529,11 +31534,24 @@ async function runScanOnSavePresentation(projectId, presentationPath, activation
     if (!isCurrent()) return;
     const ext = path.extname(presentationPath).toLowerCase();
     if (ext !== '.pptx' && ext !== '.key') return;
-    // Scheduled saves also own the debounce slot during their linked scan.
-    // All callers acquire this separate turn only for embedded extraction,
-    // never while waiting for the watcher or package drain.
-    releaseExtraction = await acquirePresentationExtraction(projectId, presentationPath);
-    if (!releaseExtraction || !isCurrent()) return false;
+    // Saves already own their debounce slot. Only the embedded capture takes
+    // this turn, so no owner waits for a drain that includes itself.
+    extraction = await acquirePresentationExtraction(projectId, presentationPath);
+    if (!extraction || !isCurrent()) return false;
+    // A stopped activation must settle its drain even if an archive read is
+    // still pending. The retired reader closes its own archive when it returns.
+    const stopped = new Promise(resolve => { extraction.stop = () => resolve(false); });
+    return await Promise.race([extract(ext).finally(() => zipArchive?.close()), stopped]);
+  } catch (e) {
+    console.log('[scan-on-save-presentation] extraction failed:', redactFigmaLogText(e.message));
+  } finally {
+    extraction?.release();
+    if (!keepInvocationFiles) removeOwnedDirectCacheFiles(invocationFiles);
+    if (!operation) ownedOperation?.close();
+    scheduleDeletedProjectCacheCleanup(projectId);
+  }
+
+  async function extract(ext) {
     const base = path.basename(presentationPath, ext);
     const currentProject = getProjects().find(p => p.id === projectId);
     if (!currentProject || !isAcceptedProjectFilePath(currentProject, presentationPath)) return;
@@ -31662,6 +31680,7 @@ async function runScanOnSavePresentation(projectId, presentationPath, activation
 
     // List zip contents
     zipArchive = await openPresentationArchive(presentationPath, PRESENTATION_ZIP_OPTIONS);
+    if (!isCurrent()) return;
     const listedEntries = zipArchive ? getInProcessZipListing(zipArchive) : parseUnzipListing(
       (await execFileAsync('/usr/bin/unzip', ['-l', presentationPath], {
         timeout: 10000, encoding: 'utf8'
@@ -31777,6 +31796,7 @@ async function runScanOnSavePresentation(projectId, presentationPath, activation
           presentationPath,
         });
       } catch (e) {
+        if (!isCurrent()) return;
         displayScanFailed = true;
         console.error(`[crate] scan-on-save-presentation: failed to extract ${zipPath}:`, redactFigmaLogText(e.message));
       }
@@ -31844,47 +31864,55 @@ async function runScanOnSavePresentation(projectId, presentationPath, activation
       inactivityNotified.delete(projectId);
       sendProjectFileStateToRenderer(projectId, activationToken);
     }
-  } catch (e) {
-    console.log('[scan-on-save-presentation] extraction failed:', redactFigmaLogText(e.message));
-  } finally {
-    try {
-      if (zipArchive) await zipArchive.close();
-    } finally {
-      releaseExtraction?.();
-      if (!keepInvocationFiles) removeOwnedDirectCacheFiles(invocationFiles);
-      if (!operation) ownedOperation?.close();
-      scheduleDeletedProjectCacheCleanup(projectId);
-    }
   }
 }
 
 // One FIFO per project and presentation. A timed-out waiter leaves the
 // queue without releasing the active reader or starting late work.
 const presentationExtractions = new Map();
+function presentationExtractionKey(projectId, presentationPath) {
+  return `${projectId}:${normalizeTrackedFilePath(presentationPath) || presentationPath}`;
+}
+
 function acquirePresentationExtraction(projectId, presentationPath) {
-  const key = `${projectId}:${normalizeTrackedFilePath(presentationPath) || presentationPath}`;
-  let waiters = presentationExtractions.get(key);
-  if (waiters) {
+  const key = presentationExtractionKey(projectId, presentationPath);
+  const current = presentationExtractions.get(key);
+  if (current) {
     return new Promise(resolve => {
-      const grant = release => { clearTimeout(timer); resolve(release); };
+      const grant = turn => { clearTimeout(timer); resolve(turn); };
       const timer = setTimeout(() => {
-        waiters.delete(grant);
+        current.waiters.delete(grant);
         resolve(null);
       }, BACKGROUND_WATCHER_DRAIN_TIMEOUT_MS);
-      waiters.add(grant);
+      current.waiters.add(grant);
     });
   }
-  waiters = new Set();
-  presentationExtractions.set(key, waiters);
-  const release = () => {
-    const next = waiters.values().next().value;
-    if (!next) presentationExtractions.delete(key);
-    else {
-      waiters.delete(next);
-      next(release);
-    }
+  const turn = {
+    projectId, waiters: new Set(), cancelled: false, stop: null,
+    release() {
+      if (presentationExtractions.get(key) !== turn) return;
+      turn.stop = null;
+      const next = turn.waiters.values().next().value;
+      if (!next) presentationExtractions.delete(key);
+      else {
+        turn.waiters.delete(next);
+        next(turn);
+      }
+    },
   };
-  return release;
+  presentationExtractions.set(key, turn);
+  return turn;
+}
+
+function cancelPresentationExtractions(projectId) {
+  for (const [key, turn] of presentationExtractions) {
+    if (projectId !== null && turn.projectId !== projectId) continue;
+    presentationExtractions.delete(key);
+    turn.cancelled = true;
+    turn.stop?.();
+    for (const grant of turn.waiters) grant(null);
+    turn.waiters.clear();
+  }
 }
 
 function clearMainWindowShowFallback() {
@@ -37976,10 +38004,10 @@ async function buildAuthoritativePackagePlan(
 
 // A selected presentation with an individually chosen media row: if that media
 // changed while Crate was not capturing it, list the new media now (held for the
-// owner's choice). Other presentations are not read. Used by the pre-package scan
-// and before review planning, so a refusal always names rows the per-asset
-// control can act on. Returns null when the operation is no longer current.
-async function captureChoiceChangedPresentations(projectId, operation) {
+// owner's choice). Pre-package scans wait their turn. Review can instead
+// record a busy deck until its reader publishes the rows. A cancelled
+// operation or a timed-out wait returns null.
+async function captureChoiceChangedPresentations(projectId, operation, pendingReviewDeckKeys = null) {
   try {
     const latest = getProjects().find(item => item.id === projectId);
     const membership = latest && hasWorkingSourceSelectionState(latest) ? getWorkingSourceMembership(latest) : null;
@@ -37991,6 +38019,12 @@ async function captureChoiceChangedPresentations(projectId, operation) {
         hasIndividualAssetChoice(latest, row, excludedKeys)));
     for (const deck of decks) {
       if (!operation?.current()) return null;
+      // Review must answer while Restore is still capturing the deck. Leave
+      // that reader in charge of the rows and withhold the review token.
+      if (pendingReviewDeckKeys && presentationExtractions.has(presentationExtractionKey(projectId, deck.path))) {
+        pendingReviewDeckKeys.add(getTrackedFileDedupKey(deck));
+        continue;
+      }
       const captured = await trackRunningSaveScan(projectId,
         runScanOnSavePresentation(projectId, deck.path, null, operation, { choiceCapture: true }));
       if (captured === false || !operation.current()) return null;
@@ -38186,6 +38220,7 @@ function getMismatchedPsdOutputEntries(project, files, entries) {
 }
 
 async function buildCanonicalPackageReviewManifest(projectId, {
+  pendingReviewDeckKeys = null,
   actionProofHandoff = null,
   invocationProofEntries = null,
 } = {}) {
@@ -38284,14 +38319,18 @@ async function buildCanonicalPackageReviewManifest(projectId, {
         packageMessage: ILLUSTRATOR_VERIFICATION_INCOMPLETE_PACKAGE_MESSAGE,
       };
     }
-    // An asset whose earlier individual choice could not be carried to it.
-    if (membership.choiceReviewNames.length > 0) {
+    // Until a capture has published its rows, hold the deck itself. Afterwards
+    // the individual media rows carry any outstanding choice.
+    if (membership.choiceReviewNames.length > 0 || pendingReviewDeckKeys?.size) {
       const held = new Set(files.filter(file => file.individualChoiceReview !== undefined).map(getTrackedFileDedupKey));
+      for (const key of pendingReviewDeckKeys || []) held.add(key);
       return {
         project: currentProject, files, entries, proofSources,
         entryStatuses: entryStatuses.map((status, index) => held.has(getTrackedFileDedupKey(files[index])) ? 'unavailable' : status),
         reviewedInputSignature, reviewedSettingsKey: packageSettingsKey, materializable: false,
-        packageMessage: getIndividualChoiceReviewMessage(membership.choiceReviewNames),
+        packageMessage: membership.choiceReviewNames.length
+          ? getIndividualChoiceReviewMessage(membership.choiceReviewNames)
+          : 'Crate is still checking this presentation. It cannot carry your earlier Include or Exclude to changed media. Open Package Review again when the check finishes.',
       };
     }
     const unavailableOutputs = getUnsatisfiedWorkingPsdOutputEntries(currentProject, membership, files, entries);
@@ -38725,12 +38764,13 @@ registerTrustedIpcHandler('projects:prepare-package-review', async (event, proje
     if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(projectId, preScanProofToken);
     return { error: 'package_review_changed' };
   }
-  // List media of a changed presentation whose earlier choice it lost, so the
-  // review names held rows (never media without a row).
+  // List changed presentation media for review. If a capture already owns
+  // the deck, block this review without waiting for it or reading it twice.
+  const pendingReviewDeckKeys = new Set();
   const captureOperation = captureProjectOperation(projectId);
   if (captureOperation) {
     try {
-      if (await captureChoiceChangedPresentations(projectId, captureOperation) === null) {
+      if (await captureChoiceChangedPresentations(projectId, captureOperation, pendingReviewDeckKeys) === null) {
         if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(projectId, preScanProofToken);
         return { error: 'package_scan_in_flight' };
       }
@@ -38741,7 +38781,7 @@ registerTrustedIpcHandler('projects:prepare-package-review', async (event, proje
     return { error: 'package_in_flight' };
   }
   const actionProofHandoff = consumeVerifiedPsdProofActionHandoff(projectId, preScanProofToken);
-  const manifest = await buildCanonicalPackageReviewManifest(projectId, { actionProofHandoff });
+  const manifest = await buildCanonicalPackageReviewManifest(projectId, { actionProofHandoff, pendingReviewDeckKeys });
   if (manifest.error) {
     if (['working_source_continuation_choice_required', 'working_file_choice_required'].includes(manifest.error)) {
       invalidatePackageReviewForProject(projectId);

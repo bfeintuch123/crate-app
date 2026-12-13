@@ -256,6 +256,19 @@ function loadWorkingChoices(project) {
   return context;
 }
 
+function useWorkingSourceMembership(c) {
+  Object.assign(c, {
+    deduplicateFiles: files => files, normalizeTrackedFilePath: value => value?.toLowerCase() || '',
+    DEPENDENCY_CAPTURE_SOURCES: new Set(['scan-on-save-presentation']), getFileCaptureSource: row => row.source,
+    isAssetReviewFileExcluded: () => false, getWorkingSourceRecoveryGuardKeys: () => new Set(),
+    hasWorkingSourceRecoveryHold: () => false,
+  });
+  vm.runInContext([
+    section('const MAX_DEPENDENCY_OWNERS =', '// Fence disk-dependent presentation facts'),
+    section('function getCurrentWorkingSourceContinuationPair(', 'function isWorkingSourceContinuationDecisionCurrent('),
+  ].join('\n'), c);
+}
+
 test('B3: Add Files, Retry, Keep Both and Package Review accept each verified directory layout', async t => {
   for (const form of ['folder', 'index-zip']) {
     const dir = tempDir(t);
@@ -295,6 +308,35 @@ test('B3: Add Files, Retry, Keep Both and Package Review accept each verified di
     fs.symlinkSync(prior.path, path.join(next.path, 'Data', 'alias'));
     assert.equal(c.getExplicitWorkingFileIdentity(project, next), null);
   }
+});
+
+test('B3: a lost Replace successor still offers Restore on a regular-file predecessor', () => {
+  const file = { name: 'Original.ai', path: '/Users/synthetic/Original.ai', projectRole: 'source' };
+  const project = { id: 'p', files: [file] }, c = loadWorkingChoices(project);
+  c.SCAN_ON_OPEN_EXTENSIONS.add('.ai');
+  // Regular-file identity needs no directory inspection.
+  const stat = { isFile: () => true, isSymbolicLink: () => false, dev: 1n, ino: 1n, birthtimeNs: 100n, nlink: 1n };
+  c.fs.lstatSync = () => stat;
+  useWorkingSourceMembership(c);
+  const key = c.getAssetBaselineSourceRecoveryRouteKey(project, file), pairIdentity = 'a'.repeat(64);
+  project.workingSourceSelections = {
+    [key]: { state: 'excluded', reason: 'continuation-replaced', revision: 1, pairIdentity },
+  };
+  project.workingSourceContinuations = { version: 1, pairs: { [pairIdentity]: {
+    version: 1, revision: 1, evidenceIdentity: 'b'.repeat(64),
+    predecessorKey: key, predecessorIdentity: c.getAssetBaselineSourcePhysicalIdentityHash(project, stat),
+    successorKey: 'c'.repeat(64), successorIdentity: 'd'.repeat(64),
+    decision: { authority: 'owner-choice', choice: 'replace', predecessorSelectionRevision: 1, successorSelectionRevision: 1 },
+  } } };
+  const recovery = () => {
+    const membership = c.getWorkingSourceMembership(project);
+    assert.equal(membership.blocked, true);
+    return plain(membership.facts.get(file.path).selectionRecovery);
+  };
+  assert.deepEqual(recovery(), { version: 1, reason: 'continuation-identity-changed', expectedRevision: 1,
+    actions: ['exclude', 'restore'] });
+  stat.nlink = 2n;
+  assert.deepEqual(recovery().actions, ['exclude']);
 });
 
 test('Add Files accepts every .key form, and refuses a damaged, linked or oversized bundle', async t => {
@@ -555,11 +597,57 @@ function overlapFixture(dir, file) {
   vm.runInContext([
     section('async function setWorkingSourceSelection(', 'function noteWorkingFileChoiceAdmission('),
     section('function flushSaveScansForPackage(', 'function holdSaveEvent('),
-    section('function scheduleOwnedSaveScan(', 'function cancelPendingSaveScans('),
+    section('function scheduleOwnedSaveScan(', 'function scheduleScanOnSaveIllustrator('),
     section('function scheduleScanOnSavePresentation(', 'async function runScanOnSavePresentation('),
     section('async function captureChoiceChangedPresentations(', 'function getUnchosenChangedPresentationOutputs('),
   ].join('\n'), c);
   return { c, project };
+}
+
+// Use the real review handler, planner, membership and changed-media holds.
+// The store, verification provider, renderer and other app gates are doubles.
+function loadRestoreReview(c, project, deckBytes) {
+  const planner = loadWorkingChoices(project);
+  planner.PACKAGE_PRESENTATION_EXTENSIONS.add('.pptx');
+  useWorkingSourceMembership(planner);
+  const deck = project.files[0], key = planner.getAssetBaselineSourceRecoveryRouteKey(project, deck);
+  deck.projectRole = 'source';
+  project.workingSourceSelections = { [key]: { state: 'excluded', reason: 'user-excluded', revision: 1 } };
+  let review;
+  Object.assign(planner, {
+    registerTrustedIpcHandler: (_name, handler) => { review = handler; },
+    beginPackageReviewPreparing() {}, endPackageReviewPreparing() {}, getProjectByIdFast: () => project,
+    figmaFirstImportRuns: new Map(), figmaHydrationRuns: new Map(), flushFigmaFirstImportEffects() {},
+    getFigmaFirstImportReviewRefusal: () => null, getFigmaUnlinkedUnfinishedImportNotice() {},
+    packageInFlight: false, incompletePackageScans: new Set(), consumeVerifiedPsdProofActionHandoff() {},
+    scanInFlight: new Set(), figmaCommitInProgress: new Set(), hasInFlightAssetBaselineScan: () => false,
+    PACKAGE_SCAN_WAIT_TIMEOUT_MS: 1000, captureChoiceChangedPresentations: c.captureChoiceChangedPresentations,
+    captureWorkingSourcePresentationDiskInput: () => '', getCurrentWorkingFileAttribution() {},
+    createRendererFilePresentation: (_p, row) => ({ name: row.name }),
+    issuePackageReviewSnapshot() { assert.fail('a pending capture or held choice must never issue a token'); },
+  });
+  vm.runInContext([
+    section('function hasInFlightPackageInputScan(', 'function packageReviewStatValue('),
+    section('function getIndividualChoiceReviewMessage(', '// A rename or reorder'),
+    section('async function createUnavailablePackageReview(', 'function consumePackageReviewSnapshot('),
+    section("registerTrustedIpcHandler('projects:prepare-package-review',", "registerTrustedIpcHandler('projects:package-review-closed',"),
+  ].join('\n'), planner);
+  Object.assign(c, {
+    normalizeTrackedFilePath: planner.normalizeTrackedFilePath, noteDependencyOwner: planner.noteDependencyOwner,
+    getWorkingSourceMembership: planner.getWorkingSourceMembership, isWorkingSourceFile: planner.isWorkingSourceFile,
+    getWorkingSourceSelection: planner.getWorkingSourceSelection, getWorkingSourceVerification: planner.getWorkingSourceVerification,
+    getAssetBaselineSourceRecoveryRouteKey: planner.getAssetBaselineSourceRecoveryRouteKey,
+    hasExplicitUserAuthority: () => false, getAssetReviewExclusionKey: row => row.path,
+    verifyRestoredWorkingSource: (_id, row) => Object.assign(project.workingSourceVerification[key], {
+      status: 'scanned', sourceIdentity: planner.getWorkingSourceDiskIdentity(row),
+      sourceFingerprint: crypto.createHash('sha256').update(deckBytes).digest('hex'),
+    }),
+  });
+  vm.runInContext([
+    section('function hasIndividualAssetChoice(', 'function getIndividualChoiceReviewMessage('),
+    section('function isPresentationMediaRowOf(', 'function scheduleScanOnSavePresentation('),
+  ].join('\n'), c);
+  return () => review(null, project.id, path.dirname(deck.path));
 }
 
 test('S4: Restore, choice capture and scheduled saves serialize and drain without reviving stale waiters', async t => {
@@ -598,6 +686,130 @@ test('S4: Restore, choice capture and scheduled saves serialize and drain withou
   assert.equal(project.files.length, 3);
   assert.equal(c.runningSaveScans.size, 0);
   assert.equal(vm.runInContext('presentationExtractions.size', c), 0);
+});
+
+test('S4: review during Restore returns without a token and the changed-media hold survives reload', async t => {
+  for (const ext of ['.key', '.pptx']) {
+    const dir = tempDir(t), file = path.join(dir, 'Deck' + ext);
+    const deckBytes = zip([[ext === '.key' ? 'Data/next.png' : 'ppt/media/next.png', photo]]);
+    fs.writeFileSync(file, deckBytes);
+    const { c, project } = overlapFixture(dir, file), review = loadRestoreReview(c, project, deckBytes);
+    const old = { name: 'old.png', path: path.join(dir, 'old.png'), source: 'scan-on-save-presentation',
+      dependencyOwners: [file], keptAfterSourceExclusion: true };
+    fs.writeFileSync(old.path, Buffer.alloc(800, 88));
+    project.files.push(old);
+    const open = c.openPresentationArchive, entered = Promise.withResolvers(), resume = Promise.withResolvers();
+    let opens = 0, waits = 0;
+    c.openPresentationArchive = async (...args) => {
+      if (++opens === 1) { entered.resolve(); await resume.promise; }
+      return open(...args);
+    };
+    c.setTimeout = (callback, ms) => {
+      if (ms === c.BACKGROUND_WATCHER_DRAIN_TIMEOUT_MS) waits++;
+      return setTimeout(callback, Math.min(ms, 50));
+    };
+    const restoring = c.setWorkingSourceSelection('p', 'deck', { action: 'restore', expectedRevision: 1 });
+    try {
+      assert.equal(await Promise.race([entered.promise.then(() => true), restoring.then(() => false)]), true,
+        'Restore did not reach the listing');
+      assert.equal(c.getWorkingSourceVerification(project, project.files[0]).status, 'scanned');
+      const during = await review();
+      assert.equal(during.error, undefined);
+      assert.equal(during.materializable, false);
+      assert.equal(during.token, undefined);
+      assert.equal(during.files[0].status, 'unavailable');
+      assert.match(during.message, /cannot carry your earlier Include or Exclude/);
+      assert.equal(opens, 1);
+      assert.equal(waits, 0, 'review must not wait for the capture timeout');
+      assert.equal(c.runningSaveScans.get('p').size, 1);
+    } finally { resume.resolve(); }
+    assert.equal((await restoring).success, true);
+    await c.flushSaveScansForPackage('p');
+    assert.equal(c.runningSaveScans.size, 0);
+    assert.equal(vm.runInContext('presentationExtractions.size', c), 0);
+    Object.assign(project, plain(project));
+    assert.equal(project.files[1].keptAfterSourceExclusion, true);
+    assert.deepEqual(project.files[2].individualChoiceReview, { version: 1, reason: 'presentation-media-changed' });
+    const after = await review();
+    assert.equal(after.materializable, false);
+    assert.equal(after.token, undefined);
+    assert.match(after.message, /next\.png/);
+    assert.equal(c.runningSaveScans.size, 0);
+    assert.equal(vm.runInContext('presentationExtractions.size', c), 0);
+  }
+});
+
+test('S4: stop and reset drain a blocked Restore and its queue before the same project ID is reused', async t => {
+  for (const mode of ['watch-stop', 'project-reset']) {
+    const dir = tempDir(t), file = makeKey(dir, 'folder'), { c, project } = overlapFixture(dir, file);
+    Object.assign(c, {
+      closeExistingAssetsNotifications() {}, closeNeedsSaveNotifications() {}, dropFigmaInitialSnapshotGate() {},
+      discardFigmaFirstImportRun() {}, cancelWatcherCoordinator() {}, stopLsofPolling() {}, stopFigmaPolling() {},
+      stopPsPolling() {}, stopLastUsedPolling() {}, watchingActivationTokens: new Map(), figmaFirstImportIntents: new Map(),
+      acceptedSourceWatchSubscriptions: new Map(), watchers: new Map(), designAppRunningCache: new Map(),
+      scannedDesignFiles: new Map(), designFilePids: new Map(), assetBaselineScans: new Map(),
+      getWatcherCoordinator: () => ({ beginPackageScan() {}, waitForIdle() {} }),
+      clearDeferredWatcherOperations() {}, waitForLsofIdle() {},
+    });
+    vm.runInContext([
+      section('function stopWatching(', '// --- Inactivity Checker'),
+      section('async function pauseWatcherCoordinatorForPackage(', 'function resumeWatcherCoordinatorAfterPackage('),
+    ].join('\n'), c);
+    const read = c.readInProcessZipMediaEntry, cache = path.join(dir, 'cache');
+    const held = Promise.withResolvers(), resume = Promise.withResolvers(), closed = Promise.withResolvers();
+    const next = Promise.withResolvers(), finish = Promise.withResolvers();
+    let reads = 0, drained = false;
+    c.readInProcessZipMediaEntry = async (archive, ...args) => {
+      if (++reads === 2) {
+        const close = archive.close.bind(archive);
+        archive.close = async () => { await close(); closed.resolve(); };
+        held.resolve(); await resume.promise;
+      } else if (reads === 3) {
+        next.resolve(); await finish.promise;
+      }
+      return read(archive, ...args);
+    };
+    const restoring = c.setWorkingSourceSelection('p', 'deck', { action: 'restore', expectedRevision: 1 });
+    try {
+      assert.equal(await Promise.race([held.promise.then(() => true), restoring.then(() => false)]), true,
+        'Restore did not reach the second entry');
+      assert.equal(fs.readdirSync(cache).length, 1);
+      const choice = c.captureChoiceChangedPresentations('p', c.captureProjectOperation('p'));
+      const save = c.scheduleScanOnSavePresentation('p', file, 1);
+      const drain = c.pauseWatcherCoordinatorForPackage('p').then(value => { drained = value; });
+      await new Promise(resolve => setImmediate(resolve));
+      c.cancelPendingSaveScans('other');
+      assert.equal(c.runningSaveScans.get('p').size, 3);
+      assert.equal(drained, false);
+      if (mode === 'watch-stop') c.stopWatching('p');
+      else c.cancelPendingSaveScans(); // projects:delete-all and quit
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(drained, true, mode);
+      assert.equal(await choice, null);
+      await Promise.all([drain, save, restoring]);
+      assert.equal(c.runningSaveScans.size, 0);
+      assert.equal(c.presentationSaveScans.size, 0);
+      assert.equal(vm.runInContext('presentationExtractions.size', c), 0);
+      assert.deepEqual(fs.readdirSync(cache), []);
+
+      // The same project ID and deck path may be reused before retired I/O returns.
+      const replacement = c.scheduleScanOnSavePresentation('p', file, 1);
+      const nextDrain = c.flushSaveScansForPackage('p');
+      assert.equal(await Promise.race([next.promise.then(() => true), replacement.then(() => false)]), true,
+        'replacement did not start');
+      resume.resolve();
+      await closed.promise;
+      assert.equal(project.files.length, 1);
+      assert.equal(vm.runInContext('presentationExtractions.size', c), 1);
+      assert.equal(c.runningSaveScans.get('p').size, 1);
+      finish.resolve();
+      await Promise.all([replacement, nextDrain]);
+      assert.equal(project.files.length, 3);
+      assert.equal(fs.readdirSync(cache).length, 2);
+      assert.equal(c.runningSaveScans.size, 0);
+      assert.equal(vm.runInContext('presentationExtractions.size', c), 0);
+    } finally { resume.resolve(); finish.resolve(); }
+  }
 });
 
 test('S4: another deck cannot deduplicate against provisional bytes that cancellation removes', async t => {
