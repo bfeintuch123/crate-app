@@ -887,7 +887,9 @@ function isInsideRealDirectory(realRoot, targetPath) {
  * Pass `expectedIdentity` to also require that the bundle has not changed since
  * an earlier capture.
  *
- * @returns {{finalPath: string, identity: object}} identity is the source's.
+ * @returns {{finalPath: string, identity: object, verify: Function, cleanup: Function}}
+ * The identity belongs to the source. The caller can recheck the finished
+ * copy or remove its owned entries if a later package step fails.
  */
 function copyDirectoryBundleIntoPackage(sourcePath, destFolder, rawName, options = {}) {
   const { expectedIdentity = null, limits = {}, ...nameOptions } = options;
@@ -905,8 +907,12 @@ function copyDirectoryBundleIntoPackage(sourcePath, destFolder, rawName, options
   const finalPath = resolveUniquePackagePath(destFolder, rawName, nameOptions);
   const created = [];
   try {
-    drainSteps(copyDirectoryBundleSteps(identity, finalPath, created, limits));
-    return { finalPath, identity };
+    const entries = drainSteps(copyDirectoryBundleSteps(identity, finalPath, created, limits));
+    return {
+      finalPath, identity,
+      verify: () => drainSteps(verifyDirectoryBundleCopySteps(finalPath, entries, limits)),
+      cleanup: () => removeCreatedBundleEntries(created),
+    };
   } catch (error) {
     removeCreatedBundleEntries(created);
     throw error;
@@ -925,6 +931,7 @@ function* copyDirectoryBundleSteps(identity, outputRoot, created, limits = {}) {
   const buffer = Buffer.allocUnsafe(BUNDLE_COPY_BUFFER_BYTES);
   // Sorted by relPath, so a folder always precedes its contents.
   for (const entry of identity.entries) {
+    if (entry.relPath && !isSafeBundleRelPath(entry.relPath)) throw new Error('Directory bundle entry has an unsafe path');
     const outputPath = entry.relPath ? path.join(outputRoot, entry.relPath) : outputRoot;
     if (entry.relPath) {
       const parentPath = path.posix.dirname(entry.relPath);
@@ -932,7 +939,7 @@ function* copyDirectoryBundleSteps(identity, outputRoot, created, limits = {}) {
       if (!isSameInode(parent.path, parent)) throw new Error('Package destination directory was replaced');
     }
     if (entry.kind === 'directory') {
-      fs.mkdirSync(outputPath); // fails if the name exists
+      fs.mkdirSync(outputPath, { mode: 0o700 }); // fails if the name exists
       const { dev, ino } = fs.lstatSync(outputPath, { bigint: true });
       const record = { path: outputPath, directory: true, dev, ino, relPath: entry.relPath };
       created.push(record);
@@ -940,11 +947,15 @@ function* copyDirectoryBundleSteps(identity, outputRoot, created, limits = {}) {
       yield;
       continue;
     }
-    const outputFd = fs.openSync(outputPath, BUNDLE_CREATE_FLAGS, 0o666);
+    const outputFd = fs.openSync(outputPath, BUNDLE_CREATE_FLAGS, 0o600);
     try {
       const { dev, ino } = fs.fstatSync(outputFd, { bigint: true });
       const record = { path: outputPath, directory: false, dev, ino, relPath: entry.relPath, size: entry.size };
       created.push(record);
+      yield; // The worker must obtain ownership acknowledgement before writing.
+      if (!isSameInode(outputPath, record) || fs.fstatSync(outputFd, { bigint: true }).nlink !== 1n) {
+        throw new Error('Package destination file was replaced');
+      }
       record.sha256 = yield* digestVerifiedBundleFile(identity, entry, buffer, outputFd);
       // Some filesystems assign the final inode number on the first write.
       const finished = fs.fstatSync(outputFd, { bigint: true });
@@ -977,6 +988,7 @@ module.exports = {
   packageCollisionKey,
   createPackageNameAllocator,
   isPathInsideDirectory,
+  isInsideRealDirectory,
   ensureSafePackageDirectory,
   resolveUniquePackagePath,
   resolveExactPackagePath,
@@ -988,6 +1000,7 @@ module.exports = {
   writeFileIntoPackageExact,
   DIRECTORY_BUNDLE_LIMITS,
   captureDirectoryBundleIdentity,
+  isSafeBundleRelPath,
   isSameDirectoryBundleIdentity,
   openVerifiedBundleFile,
   copyDirectoryBundleIntoPackage,

@@ -569,6 +569,8 @@ class PowerPointParser extends BaseParser {
     let extractedBytes = 0;
 
     const isKeynoteBundle = ext === '.key' && isKeynoteDirectoryBundle(archivePath);
+    const writeBundleMedia = ext === '.key' && options.writeBundleMedia;
+    if (writeBundleMedia && !isKeynoteBundle) throw new Error('Keynote master changed before media extraction');
     if (!isKeynoteBundle) {
       assertFileWithinBudget(
         archivePath,
@@ -644,15 +646,19 @@ class PowerPointParser extends BaseParser {
           // Prefix with presentation name to avoid collisions
           outputName = `${baseName} — ${outputName}`;
 
-          const destPath = packageWriter.writeFile(outputName, data, {
-            fallbackName: 'embedded-media'
-          });
+          let destPath;
+          if (writeBundleMedia) {
+            destPath = packageWriter.resolveUniquePath(outputName, { fallbackName: 'embedded-media' });
+            await writeBundleMedia(destPath, data);
+          } else {
+            destPath = packageWriter.writeFile(outputName, data, { fallbackName: 'embedded-media' });
+          }
           extracted.push({
             originalZipPath: asset.zipPath,
             extractedPath: destPath
           });
         } catch (e) {
-          if (isParserAdmissionError(e)) throw e;
+          if (writeBundleMedia || isParserAdmissionError(e)) throw e;
           const message = formatEmbeddedMediaExtractionFailure(archivePath, asset.zipPath);
           console.error(`[PowerPointParser] ${message}`);
           if (typeof options.onExtractionError === 'function') {
@@ -670,7 +676,7 @@ class PowerPointParser extends BaseParser {
         }
       }
     } catch (error) {
-      if (isParserAdmissionError(error)) {
+      if (isParserAdmissionError(error) && !writeBundleMedia) {
         removeCreatedPackageFiles(outputRoot, extracted.map(item => item.extractedPath));
       }
       throw error;

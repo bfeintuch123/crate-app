@@ -205,6 +205,98 @@ function loadSaveScan(dir, project) {
 
 // --- Gates 1 to 5 ---
 
+// Use the production verification ledger, Retry, Keep Both and review planner.
+// The store, queue scheduling, other app gates and account session are local doubles.
+function loadWorkingChoices(project) {
+  const context = loadMain({ code: [
+    ...PACKAGE_CODE(),
+    section('function getAssetBaselineSourceRecoveryRouteKey(', 'function getWorkingSourceDiskIdentity('),
+    section('function isStructurallyValidWorkingSourceRecord(', 'function getOwnerAcceptanceRecords('),
+    section('const workingSourceScanLeases =', 'function failWorkingSourceScan('),
+    section('async function verifyRestoredWorkingSource(', 'async function setWorkingSourceSelection('),
+    section('function noteWorkingFileChoiceAdmission(', 'async function collectInDesignRecoveryReceipt('),
+    section('function getWorkingSourceRecoveryChoiceHolds(', 'function getWorkingSourceRecoveryGuardKeys('),
+    section('const workingFileChoiceOperations =', 'function getWorkingMediaDiskIdentity('),
+    section('async function getBoundedWorkingSourceContinuationDigest(', 'function sameAssetBaselineSourcePhysicalIdentity('),
+    section('async function runScanOnOpen(', 'function scheduleOwnedSaveScan('),
+    section('function getPackageFileDisplayName(', 'function isScanOnSaveEmbeddedPsdFile('),
+    section('function getPackageReviewManifestEntry(', 'function readStablePackageReviewBuffer('),
+    section('function getPackageReviewEntryStatus(', 'async function captureChoiceChangedPresentations('),
+    section('async function buildCanonicalPackageReviewManifest(', 'function cleanExpiredPackageReviewTokens('),
+  ], extra: {
+    accountSession: { generation: 1 }, getActiveWatchingActivationToken: () => null,
+    SCAN_ON_OPEN_EXTENSIONS: new Set(['.key']), DESIGN_FILE_EXTENSIONS: new Set(),
+    getProjects: () => [project], mutateProject: (_id, change) => change(project),
+    captureProjectOperation: () => ({ current: () => true, close() {} }), isBoundWatchingActivationCurrent: () => true,
+    isAcceptedProjectFilePath: (p, file) => p.files.some(row => row.path === file),
+    isProjectAssetBaselineSource: () => false, getTrackedFileDedupKey: file => file.path,
+    getIllustratorScopedProjectView: p => p, getPackageSelectionInputSignature: p => JSON.stringify(p),
+    sanitizeRendererSourceName: name => name, createProjectFileVisualIdentity: (_id, file) => file.name,
+    resolveProjectOwnedFileVisualRecord: (_id, name, p) => p.files.find(file => file.name === name),
+    sendToRenderer() {}, invalidatePackageReviewForProject() {}, retireInterruptedWorkingSourceScan() {},
+    runBoundedAddFilesScan: async (work, options) => ({ value: await work({ current: options.parentCurrent }) }),
+    runBoundedScanOnOpenQueue: async (id, paths, token, operation, options) => ({
+      outcomes: [await context.runScanOnOpen(id, paths[0], token, operation, options)],
+    }),
+    beginProjectAssetBaselineScan: () => null, completeProjectAssetBaselineScan() {},
+    retainReferencedPsdOutputs() {}, finishBaselinePsdOutputs() {}, isUnretainedExcludedScanSource: () => false,
+    capturePackageReviewAuthorization: () => ({}), isPackageReviewAuthorizationCurrent: () => true,
+    refreshWorkingSourceLocators() {}, projectHasUnresolvedLocalAssetBaseline: () => false,
+    getRelevantPackageReviewSettings: () => ({}), selectProjectFilesForPackaging: p => p.files,
+    isDeferredFigmaAssetFile: () => false, getWorkingSourceContinuationPresentation: () => ({ candidates: [] }),
+    captureProofDependentLegacyPsdSources: () => [], getWorkingSourceMembership: () => ({ facts: new Map(), choiceReviewNames: [] }),
+    bindEmbeddedPsdPackageReviewResources() {}, isIllustratorPackageVerificationIncomplete: () => false,
+    getUnsatisfiedWorkingPsdOutputEntries: () => new Set(), getMismatchedPsdOutputEntries: () => [],
+    inferProjectFileRole: () => 'source', evaluateFontHandoff: () => null, planFontOutputs: () => null,
+    getReviewedPackageFolderName: () => 'Package', getSkippedExistingPresentationMediaSuppression: () => undefined,
+    normalizePresentationMediaOccurrences: () => [], getUnchosenChangedPresentationOutputs: () => ({ names: [] }),
+    areProofDependentLegacyPsdsConsistentForReview: () => true, PACKAGE_PRESENTATION_EXTENSIONS: new Set(['.key']),
+    MAX_PACKAGE_PLAN_PATH_ALLOCATION_ATTEMPTS: 100, redactFigmaLogText: text => text,
+  } });
+  return context;
+}
+
+test('B3: Add Files, Retry, Keep Both and Package Review accept each verified directory layout', async t => {
+  for (const form of ['folder', 'index-zip']) {
+    const dir = tempDir(t);
+    const row = name => ({ name, path: makeKey(dir, form, { name, overrides: { 'Index/Document.iwa': null } }),
+      ext: '.key', projectRole: 'source' });
+    const prior = row('Prior.key'), next = row('Added.key');
+    if (form === 'index-zip') next.path += path.sep; // Directory paths can include their trailing separator.
+    const project = { id: 'p', files: [prior], workingSourceSelections: {} }, c = loadWorkingChoices(project);
+    const review = () => c.buildCanonicalPackageReviewManifest('p');
+    const card = () => c.getWorkingFileChoicePresentation(project).choices[0];
+    const choose = (choice, { id, revision } = card()) => c.resolveWorkingFileChoice('p', { id, revision, choice, predecessorIdentity: null });
+    await c.assertDependableAssetBaselineSource(next.path);
+    c.noteWorkingFileChoiceAdmission(project, next, 'add-files');
+    project.files.push(next);
+    assert.equal((await review()).error, 'working_file_choice_required');
+    assert.equal(card().ready, false);
+    assert.equal(card().predecessors[0].name, prior.name);
+    assert.equal((await choose('retry')).success, true);
+    assert.equal(c.getWorkingSourceVerification(project, next).status, 'scanned');
+    const ready = card();
+    assert.equal(ready.ready, true);
+    fs.appendFileSync(path.join(next.path, 'Data', 'photo-1010.jpg'), 'changed');
+    assert.equal((await choose('keep-both', ready)).success, false);
+    assert.equal((await choose('retry')).success, true);
+    assert.equal((await choose('keep-both')).success, true);
+    const manifest = await review();
+    assert.equal(manifest.materializable, true);
+    assert.equal(manifest.entries.length, 2);
+    assert.ok(manifest.entries.every(entry => entry.sourceFingerprint.bundle));
+    assert.equal(manifest.plan.reviewedSourceInputs.length, 2);
+    const identity = c.getExplicitWorkingFileIdentity(project, next);
+    assert.match(identity, /^[a-f0-9]{64}$/);
+    const alternatePath = next.path.endsWith(path.sep) ? path.resolve(next.path) : next.path + path.sep;
+    assert.equal(c.getExplicitWorkingFileIdentity(project, { ...next, path: alternatePath }), identity);
+    assert.notEqual(c.getExplicitWorkingFileIdentity({ ...project, id: 'another-project' }, next), identity);
+    assert.equal(c.getExplicitWorkingFileIdentity(project, { ...next, virtual: true }), null);
+    fs.symlinkSync(prior.path, path.join(next.path, 'Data', 'alias'));
+    assert.equal(c.getExplicitWorkingFileIdentity(project, next), null);
+  }
+});
+
 test('Add Files accepts every .key form, and refuses a damaged, linked or oversized bundle', async t => {
   const dir = tempDir(t), context = loadMain();
   for (const form of FORMS) {
@@ -315,18 +407,17 @@ test('a .key that cannot be read in full fails its scan and never passes for an 
   assert.deepEqual(await scan(large), { links: [LINK], failures: 0 });
   assert.equal((await scan(archive)).failures, 0);
 
-  for (const file of [small, empty]) {
-    await expectRefused(file, `refused ${path.basename(file)}`, readFileOf(file, () => { throw new Error('F4 ordinary read refusal'); }));
-    await expectRefused(file, `short ${path.basename(file)}`, readFileOf(file, () => Buffer.alloc(0)));
-  }
-  for (const file of [large, archive]) {
+  for (const file of [small, empty, large, archive]) {
     await expectRefused(file, `refused ${path.basename(file)}`, handleReads(async () => { throw refusal(); }));
+    await expectRefused(file, `short ${path.basename(file)}`, handleReads(async () => ({ bytesRead: 0 })));
     await expectRefused(file, `unopened ${path.basename(file)}`, { open: async () => { throw refusal(); } });
+    let wholeReads = 0;
+    Object.assign(fs.promises, readFileOf(file, () => { wholeReads++; throw new Error('whole-file read'); }));
+    try {
+      assert.equal((await scan(file)).failures, 0);
+      assert.equal(wholeReads, 0);
+    } finally { Object.assign(fs.promises, original); }
   }
-  await expectRefused(large, 'short large.key', handleReads(async () => ({ bytesRead: 0 })));
-  // A large file is read in chunks only.
-  Object.assign(fs.promises, readFileOf(large, () => { throw new Error('a large .key was read whole'); }));
-  try { assert.deepEqual(await scan(large), { links: [LINK], failures: 0 }); } finally { Object.assign(fs.promises, original); }
 
   if (process.getuid?.() === 0) return; // root reads a file whatever its mode
   for (const form of FORMS.filter(name => name !== 'zip')) {
@@ -334,6 +425,77 @@ test('a .key that cannot be read in full fails its scan and never passes for an 
     const locked = path.join(bundle, form === 'index-zip' ? 'Index.zip' : path.join('Index', 'Document.iwa'));
     fs.chmodSync(locked, 0);
     await expectRefused(bundle, `locked ${form}`, {});
+  }
+});
+
+test('B1: a bounded .key read rejects growth, replacement and a different ZIP descriptor', async t => {
+  const dir = tempDir(t), open = fs.promises.open;
+  t.after(() => { fs.promises.open = open; });
+  for (const form of ['raw', 'zip']) {
+    const file = path.join(dir, form + '.key');
+    const data = form === 'raw' ? Buffer.from(LINK) : zip(contents());
+    fs.writeFileSync(file, data);
+    const maxBytes = data.length;
+    await assert.rejects(keynote.findKeynoteLinkedPaths(file, { maxBytes: maxBytes - 1 }), /too_large/);
+    assert.deepEqual(await keynote.findKeynoteLinkedPaths(file, { maxBytes }), [LINK]);
+    for (const change of ['grow', 'replace', 'rewrite']) {
+      let changed = false, largestEnd = 0;
+      fs.promises.open = async (...args) => {
+        const handle = await open(...args), read = handle.read.bind(handle);
+        handle.read = async (buffer, offset, length, position) => {
+          largestEnd = Math.max(largestEnd, position + length);
+          const result = await read(buffer, offset, length, position);
+          if (!changed) {
+            changed = true;
+            if (change === 'grow') fs.appendFileSync(file, 'more');
+            if (change === 'replace') { fs.renameSync(file, file + '.old'); fs.writeFileSync(file, data); }
+            if (change === 'rewrite') {
+              fs.writeFileSync(file, Buffer.alloc(data.length));
+              fs.utimesSync(file, 1, 1);
+            }
+          }
+          return result;
+        };
+        return handle;
+      };
+      try {
+        await assert.rejects(keynote.findKeynoteLinkedPaths(file, { maxBytes }));
+        assert.ok(changed && largestEnd <= maxBytes, change);
+      } finally { fs.promises.open = open; fs.writeFileSync(file, data); }
+    }
+  }
+  const file = path.join(dir, 'zip.key'), other = path.join(dir, 'other.key');
+  fs.copyFileSync(file, other);
+  let opens = 0;
+  fs.promises.open = async (target, flags) => open(++opens === 2 ? other : target, flags);
+  await assert.rejects(keynote.findKeynoteLinkedPaths(file), /keynote_source_unreadable/);
+  assert.equal(opens, 2);
+});
+
+test('B2: metadata I/O failure or premature EOF after ZIP admission cannot certify an empty scan', async t => {
+  const dir = tempDir(t), file = makeKey(dir, 'zip'), context = loadMain(), open = fs.promises.open;
+  t.after(() => { fs.promises.open = open; });
+  for (const mode of ['refusal', 'eof']) {
+    let failures = 0, injected = 0;
+    fs.promises.open = async (...args) => {
+      const handle = await open(...args), read = handle.read.bind(handle);
+      handle.read = async (buffer, offset, length, position) => {
+        // First entry is Metadata.iwa. Refuse only its compressed payload,
+        // after the tail, central directory and local header were read.
+        if (position === 30 + Buffer.byteLength('Index/Metadata.iwa')) {
+          injected++;
+          if (mode === 'eof') return { bytesRead: 0 };
+          throw Object.assign(new Error('metadata read refused'), { syscall: 'read', code: 'EIO' });
+        }
+        return read(buffer, offset, length, position);
+      };
+      return handle;
+    };
+    const links = await context.extractLinkedAssets(file, { onOrdinaryScanFailure: () => { failures++; } });
+    assert.deepEqual(Array.from(links), []);
+    assert.equal(failures, 1);
+    await assert.rejects(context.extractLinkedAssets(file, { strict: true }), mode === 'eof' ? /zip_unexpected_eof/ : /metadata read refused/);
+    assert.equal(injected, 2);
   }
 });
 
@@ -369,6 +531,98 @@ test('a save scan of every form adds used media only, and a bundle being written
   assert.deepEqual(project.files, []);
 });
 
+// Production save scheduling, Restore and the shared pre-scan/review capture.
+// Only the selection store and unrelated verification work are simulated.
+function overlapFixture(dir, file) {
+  const deck = { path: file, name: path.basename(file) };
+  const project = { id: 'p', files: [deck] }, c = loadSaveScan(dir, project);
+  Object.assign(c, {
+    runningSaveScans: new Map(), presentationSaveScans: new Map(), workingSourceScanLeases: new Map(),
+    scanOnSaveTimers: new Map(), scanOnSavePresentationTimers: new Map(), scanOnSaveIllustratorTimers: new Map(),
+    SAVE_SCAN_DEBOUNCE_MS: 2000, BACKGROUND_WATCHER_DRAIN_TIMEOUT_MS: 15000,
+    getTrackedFileDedupKey: row => row.path, getAssetBaselineSourceRecoveryRouteKey: (_p, row) => row.path,
+    createProjectFileVisualIdentity: () => 'deck', resolveProjectOwnedFileVisualRecord: () => deck,
+    getWorkingSourceSelection: p => p.workingSourceSelections?.[file] || { state: 'excluded', revision: 1 },
+    getWorkingSourceVerification: p => p.workingSourceVerification?.[file], hasInvalidWorkingSourceReceipt: () => false,
+    hasWorkingSourceRecoveryRecord: () => false, verifyRestoredWorkingSource() {}, invalidatePackageReviewForProject() {},
+    syncAcceptedSourceWatchSubscriptions() {}, reconcileProjectAssetBaselineScanSources() {}, sendToRenderer() {},
+    getActiveWatchingActivationToken: () => 1, isWorkingSourceFile: row => row === deck,
+    hasWorkingSourceSelectionState: () => true, getWorkingSourceMembership: () => ({ facts: new Map() }),
+    isUnretainedExcludedScanSource: () => false, isPresentationMediaRowOf: () => true, hasIndividualAssetChoice: () => true,
+    getSupersededPresentationChoiceRows: () => [], runScanOnOpen() {},
+    removeOwnedDirectCacheFiles: records => { for (const record of records) fs.unlinkSync(record.filePath); },
+  });
+  vm.runInContext([
+    section('async function setWorkingSourceSelection(', 'function noteWorkingFileChoiceAdmission('),
+    section('function flushSaveScansForPackage(', 'function holdSaveEvent('),
+    section('function scheduleOwnedSaveScan(', 'function cancelPendingSaveScans('),
+    section('function scheduleScanOnSavePresentation(', 'async function runScanOnSavePresentation('),
+    section('async function captureChoiceChangedPresentations(', 'function getUnchosenChangedPresentationOutputs('),
+  ].join('\n'), c);
+  return { c, project };
+}
+
+test('S4: Restore, choice capture and scheduled saves serialize and drain without reviving stale waiters', async t => {
+  const dir = tempDir(t), file = makeKey(dir, 'folder'), { c, project } = overlapFixture(dir, file);
+  const open = c.openPresentationArchive, entered = Promise.withResolvers(), resume = Promise.withResolvers();
+  let active = 0, peak = 0, opened = 0, drained = false;
+  c.openPresentationArchive = async (...args) => {
+    opened++;
+    peak = Math.max(peak, ++active);
+    if (opened === 1) { entered.resolve(); await resume.promise; }
+    const archive = await open(...args), close = archive.close.bind(archive);
+    archive.close = async () => { active--; await close(); };
+    return archive;
+  };
+  const restoring = c.setWorkingSourceSelection('p', 'deck', { action: 'restore', expectedRevision: 1 });
+  await entered.promise;
+  let current = true;
+  const stale = c.captureChoiceChangedPresentations('p', { current: () => current });
+  current = false;
+  const choice = c.captureChoiceChangedPresentations('p', c.captureProjectOperation('p'));
+  const saving = c.scheduleScanOnSavePresentation('p', file, 1);
+  const drain = c.flushSaveScansForPackage('p').then(() => { drained = true; });
+  try {
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(opened, 1);
+    assert.equal(drained, false);
+    c.BACKGROUND_WATCHER_DRAIN_TIMEOUT_MS = 1;
+    assert.equal(await c.captureChoiceChangedPresentations('p', c.captureProjectOperation('p')), null);
+  } finally { resume.resolve(); }
+  assert.equal((await restoring).success, true);
+  assert.equal(await stale, null);
+  assert.equal(await choice, true);
+  await Promise.all([saving, drain]);
+  assert.equal(peak, 1);
+  assert.equal(opened, 3);
+  assert.equal(project.files.length, 3);
+  assert.equal(c.runningSaveScans.size, 0);
+  assert.equal(vm.runInContext('presentationExtractions.size', c), 0);
+});
+
+test('S4: another deck cannot deduplicate against provisional bytes that cancellation removes', async t => {
+  const dir = tempDir(t), file = makeKey(dir, 'folder'), { c, project } = overlapFixture(dir, file);
+  const second = makeKey(path.join(dir, 'other'), 'folder'); // same basename and bytes
+  const read = c.readInProcessZipMediaEntry, entered = Promise.withResolvers(), resume = Promise.withResolvers();
+  let current = true, reads = 0;
+  c.readInProcessZipMediaEntry = async (archive, source, ...args) => {
+    if (source === file && ++reads === 2) { entered.resolve(); await resume.promise; }
+    return read(archive, source, ...args);
+  };
+  const first = c.runScanOnSavePresentation('p', file, 1, { current: () => current });
+  await entered.promise;
+  const cache = path.join(dir, 'cache');
+  try {
+    assert.equal(fs.readdirSync(cache).length, 1);
+    await c.runScanOnSavePresentation('p', second, 1);
+    assert.equal(project.files.length, 3);
+  } finally { current = false; resume.resolve(); await first; }
+  assert.equal(fs.readdirSync(cache).length, 2);
+  assert.deepEqual(project.files.slice(1).map(row => fs.readFileSync(row.path)[0]).sort(), [5, 7]);
+  await c.runScanOnSavePresentation('p', second, 1);
+  assert.equal(project.files.length, 3, 'committed bytes still deduplicate');
+});
+
 test('PowerPointParser reads every .key form, with Keynote audio and BMP in the inventory', async t => {
   const dir = tempDir(t);
   for (const form of FORMS) {
@@ -390,6 +644,13 @@ function forkWorkers(t, dir) {
   const bootstrap = path.join(dir, 'worker-bootstrap.js');
   fs.writeFileSync(bootstrap, `
     const { EventEmitter } = require('node:events');
+    if (process.argv[2] === 'stop-after-first-write') {
+      const fs = require('node:fs'), write = fs.writeSync;
+      fs.writeSync = (...args) => {
+        write(...args);
+        process.exit(71); // mid-file, before the next progress message
+      };
+    }
     const port = new EventEmitter();
     port.postMessage = message => process.send(message);
     process.on('message', message => port.emit('message', { data: message }));
@@ -400,7 +661,8 @@ function forkWorkers(t, dir) {
   return {
     children, sent, onMessage: null,
     fork(_file, _args, { cwd }) {
-      const child = childProcess.fork(bootstrap, [], { cwd, env: {}, stdio: 'ignore', execArgv: [], serialization: 'advanced' });
+      const args = this.stopAfterFirstWrite && !children.length ? ['stop-after-first-write'] : [];
+      const child = childProcess.fork(bootstrap, args, { cwd, env: {}, stdio: 'ignore', execArgv: [], serialization: 'advanced' });
       children.push(child);
       const handle = {
         on: (event, listener) => child.on(event, event === 'message' ? message => { this.onMessage?.(message, child); listener(message); } : listener),
@@ -539,6 +801,124 @@ test('a worker that dies while copying is cleaned up from the records it sent', 
   await assert.rejects(f.context.copyReviewedKeynoteBundle(sources.get(0), f.writes.prepare(f.relative), f.writes), error => error.code === 'package_output_changed');
   assert.equal(killed, true);
   assert.equal(f.leftovers().length > 0, true);
+  assert.equal(await f.writes.cleanup(), true);
+  assert.deepEqual(f.leftovers(), []);
+});
+
+test('B4: parent and worker both reject unsafe ownership records before cleanup', () => {
+  const context = loadMain({ code: PACKAGE_CODE() });
+  const worker = fs.readFileSync(path.join(__dirname, '..', 'parsers', 'package-transaction-worker.js'), 'utf8');
+  const parse = vm.runInNewContext([
+    worker.slice(worker.indexOf('function parseIdentity('), worker.indexOf('function parseAncestries(')),
+    worker.slice(worker.indexOf('function parseBundleEntries('), worker.indexOf('function parseOwnedBundles(')),
+    'parseBundleEntries',
+  ].join('\n'), { isSafeBundleRelPath: safety.isSafeBundleRelPath });
+  const root = { kind: 'directory', relPath: '', dev: '1', ino: '2' };
+  const entry = { kind: 'file', relPath: 'Data/photo.jpg', dev: '1', ino: '3' };
+  assert.ok(parse([root, entry]) && context.isPackageBundleRecord(entry));
+  for (const relPath of ['.', '..', '/absolute', 'Data//file', 'Data/../file', 'Data\\file', 'C:/file']) {
+    assert.equal(parse([root, { ...entry, relPath }]), null);
+    assert.equal(context.isPackageBundleRecord({ ...entry, relPath }), false);
+  }
+});
+
+test('B4: a worker exit on the first partial write leaves only acknowledged entries for cleanup', async t => {
+  for (const layout of ['flat', 'grouped']) {
+    const f = packageFixture(t, 'folder', { layout });
+    const first = 'Data/000-first.mov';
+    fs.writeFileSync(path.join(f.file, first), Buffer.alloc(2 * 1024 * 1024, 3));
+    f.entry.sourceFingerprint = f.context.getPackageReviewSourceFingerprint(f.file);
+    const sources = await f.open(), final = f.writes.prepare(f.relative), created = [];
+    f.workers.stopAfterFirstWrite = true;
+    f.workers.onMessage = message => {
+      if (message.type !== 'bundle-progress' || !message.created.length) return;
+      assert.equal(message.created.length, 1);
+      const [record] = message.created;
+      created.push(record.relPath);
+      if (record.kind === 'file') assert.equal(fs.statSync(path.join(final, record.relPath)).size, 0);
+    };
+    await assert.rejects(f.context.copyReviewedKeynoteBundle(sources.get(0), final, f.writes),
+      error => error.code === 'package_output_changed');
+    assert.deepEqual(created, ['Data', first]);
+    assert.equal(f.workers.sent.filter(type => type === 'ownership-ack').length, 3);
+    assert.equal(fs.statSync(path.join(final, first)).size, 1024 * 1024);
+    assert.equal(await f.writes.cleanup(), true);
+    await sources.close();
+    assert.deepEqual(f.leftovers(), []);
+    assert.deepEqual(fs.readdirSync(f.output), []);
+  }
+});
+
+test('B5: Quick Package copies both layouts and the IPC publishes only verified, authorized output', async t => {
+  const { packageMasterFile } = require('../parsers');
+  for (const form of ['folder', 'index-zip']) {
+    const dir = tempDir(t), file = makeKey(dir, form), out = path.join(dir, 'standalone');
+    fs.mkdirSync(out);
+    fs.writeFileSync(path.join(out, 'Deck.key'), 'existing');
+    const direct = await packageMasterFile(file, out);
+    assert.equal(path.basename(direct.files[0].copied), 'Deck_1.key');
+    assert.equal(fs.readFileSync(path.join(out, 'Deck.key'), 'utf8'), 'existing');
+    assert.deepEqual(listTree(direct.files[0].copied), listTree(file));
+    assert.equal(direct.assetsCopied, 4);
+
+    const workers = forkWorkers(t, dir), desktop = path.join(dir, 'Desktop');
+    fs.mkdirSync(desktop);
+    let handler, usage = 0, retire = true;
+    loadMain({ code: [...PACKAGE_CODE(),
+      section("registerTrustedIpcHandler('v2:package-file',", "registerTrustedIpcHandler('v2:supported-extensions',")],
+    extra: {
+      utilityProcess: workers, PACKAGE_TRANSACTION_WORKER_PATH: 'worker', os: { homedir: () => dir },
+      registerTrustedIpcHandler: (_channel, invoke) => { handler = invoke; },
+      packageInFlight: false, getPackageLimitResult: () => null, retryPendingFigmaCommits() {},
+      incrementPackageUsage: () => { usage++; }, rememberGeneratedPackageOutputPath() {},
+      captureAccountAuthorization: () => () => {
+        if (retire && workers.sent.includes('bundle-verify')) throw new Error('account retired');
+      },
+    } });
+    assert.equal((await handler(null, file)).error, 'account retired');
+    assert.equal(usage, 0);
+    assert.deepEqual(fs.readdirSync(desktop), []);
+    assert.deepEqual(fs.readdirSync(dir).filter(name => name.startsWith('.crate-package')), []);
+    retire = false;
+    workers.sent.length = 0;
+    const result = await handler(null, file);
+    assert.equal(result.success, true);
+    assert.equal(usage, 1);
+    assert.equal(result.assetsMissing.length, 0);
+    assert.equal(result.assetsCopied, 4);
+    assert.equal(result.files.length, 5);
+    assert.ok(workers.sent.includes('bundle-copy') && workers.sent.includes('bundle-verify'));
+    assert.deepEqual(listTree(result.files[0].copied), listTree(file));
+    for (const item of result.files.slice(1)) {
+      assert.equal(item.source, 'embedded');
+      assert.deepEqual(fs.readFileSync(item.copied), fs.readFileSync(path.join(file, item.original.split('!')[1])));
+    }
+  }
+});
+
+test('B5: Quick Package rejects non-bundles and rolls back changed masters without removing foreign files', async t => {
+  const { packageMasterFile } = require('../parsers');
+  const dir = tempDir(t), out = path.join(dir, 'standalone'), file = makeKey(dir, 'folder');
+  for (const name of ['empty.key', 'plain.pptx', 'plain.ai']) {
+    const invalid = path.join(dir, name);
+    fs.mkdirSync(invalid);
+    await assert.rejects(packageMasterFile(invalid, out));
+  }
+  await assert.rejects(packageMasterFile(file, path.join(file, 'Data', 'out')), /inside the source/);
+  assert.equal(fs.existsSync(path.join(file, 'Data', 'out')), false);
+  const broken = makeKey(dir, 'index-zip', { name: 'Broken.key' });
+  fs.writeFileSync(path.join(broken, 'Index.zip'), 'damaged');
+  await assert.rejects(packageMasterFile(broken, out));
+  await assert.rejects(packageMasterFile(file, out, { onProgress({ stage }) {
+    if (stage !== 'copying') return;
+    fs.writeFileSync(path.join(out, 'Deck.key', 'extra.txt'), 'keep');
+  } }), /changed/);
+  assert.deepEqual(listTree(out).map(([name]) => name), ['Deck.key/extra.txt']);
+  const f = packageFixture(t, 'index-zip', { layout: 'flat' });
+  await assert.rejects(packageMasterFile(f.file, f.destination.stagingFolder, {
+    createBundleTransaction: () => f.writes,
+    onProgress({ stage }) { if (stage === 'copying') fs.appendFileSync(path.join(f.file, 'Data', 'photo-1010.jpg'), 'late'); },
+  }), /changed/);
   assert.equal(await f.writes.cleanup(), true);
   assert.deepEqual(f.leftovers(), []);
 });

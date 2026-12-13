@@ -2840,6 +2840,14 @@ function baselineCases() {
     });
     if (ext === '.pptx') writeLinkedPresentationArchive(f.filePath, phase === 'zero' ? null : known);
     else if (!container) fs.writeFileSync(f.filePath, phase === 'zero' ? 'empty source' : known);
+    const originalOpen = fs.promises.open;
+    if (ext === '.key') fs.promises.open = async function controlledKeynoteOpen(file, ...args) {
+      const handle = await originalOpen.call(this, file, ...args);
+      if (phase === 'read-failure' && path.resolve(file) === f.filePath) {
+        handle.read = async () => { throw Object.assign(new Error('F4 ordinary read refusal'), { syscall: 'read', code: 'EIO' }); };
+      }
+      return handle;
+    };
     budgets.readFileWithinBudget = function controlledPresentationRead(file, ...args) {
       if (ext === '.pptx' && phase === 'read-failure' && path.resolve(file) === f.filePath) throw new Error('F4 ordinary read refusal');
       return originalBudgetRead.call(this, file, ...args);
@@ -2876,7 +2884,7 @@ function baselineCases() {
       f.current().workingSourceSelections = {};
       assert.equal((await scan()).success, false, 'engaged verification still rejects extraction refusal');
       assert.equal(Object.values(f.current().workingSourceVerification)[0].status, 'failed');
-    } finally { budgets.readFileWithinBudget = originalBudgetRead; fs.promises.readFile = originalRead; clearTrackedTimers(); }
+    } finally { budgets.readFileWithinBudget = originalBudgetRead; fs.promises.readFile = originalRead; fs.promises.open = originalOpen; clearTrackedTimers(); }
   }
 
   for (const ext of ['.sketch', '.afdesign', '.afphoto', '.afpub', '.pxd']) {

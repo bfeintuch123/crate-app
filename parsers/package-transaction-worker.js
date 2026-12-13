@@ -6,6 +6,7 @@ const {
   captureDirectoryBundleIdentity,
   copyDirectoryBundleSteps,
   isPathInsideDirectory,
+  isSafeBundleRelPath,
   isSameDirectoryBundleIdentity,
   removeCreatedBundleEntries,
   verifyDirectoryBundleCopySteps,
@@ -108,7 +109,7 @@ function parseOwnedOutputs(value) {
 function parseBundleEntries(value) {
   if (!Array.isArray(value) || value.length === 0) return null;
   const valid = value.every((entry, index) => entry && typeof entry.relPath === 'string' &&
-    (index === 0) === (entry.relPath === '') && (entry.kind === 'directory' || entry.kind === 'file') &&
+    (index === 0 ? entry.relPath === '' : isSafeBundleRelPath(entry.relPath)) && (entry.kind === 'directory' || entry.kind === 'file') &&
     parseIdentity(entry));
   return valid && value[0].kind === 'directory' ? value : null;
 }
@@ -504,23 +505,33 @@ function startPackageTransactionWorker(port = process.parentPort, options = {}) 
       };
     });
     if (!started) return;
-    bundleOperation.steps.next(); // creates the bundle folder only
-    const [root] = bundleOperation.created;
+    state = 'bundle';
+    advanceBundle();
+  };
+
+  // The generator yields immediately after exclusive creation. Never resume
+  // into a file write (or create a child) until the parent owns that inode.
+  const reportBundleCreation = record => {
     state = 'awaiting-bundle-ack';
     ownershipTimer = setTimeout(fail, ownershipAckTimeoutMs);
     ownershipTimer.unref?.();
-    port.postMessage({ type: 'opened', outputIdentity: { dev: `${root.dev}`, ino: `${root.ino}` } });
+    const outputIdentity = { dev: String(record.dev), ino: String(record.ino) };
+    if (!record.relPath) port.postMessage({ type: 'opened', outputIdentity });
+    else port.postMessage({ type: 'bundle-progress', created: [{
+      relPath: record.relPath, kind: record.directory ? 'directory' : 'file', ...outputIdentity,
+    }] });
   };
 
   const acknowledgeBundleOwnership = message => {
     const acknowledged = parseIdentity(message.outputIdentity);
-    const [root] = bundleOperation.created;
-    if (!acknowledged || acknowledged.dev !== root.dev || acknowledged.ino !== root.ino) {
+    const record = bundleOperation.created[bundleOperation.reported];
+    if (!acknowledged || acknowledged.dev !== record.dev || acknowledged.ino !== record.ino ||
+      (message.relPath ?? '') !== record.relPath) {
       fail();
       return;
     }
     clearOwnershipTimer();
-    bundleOperation.reported = 1;
+    bundleOperation.reported++;
     state = 'bundle';
     advanceBundle();
   };
@@ -544,7 +555,7 @@ function startPackageTransactionWorker(port = process.parentPort, options = {}) 
     advanceBundle();
   };
 
-  // Works for one slice, reports what it created, then lets messages through.
+  // Yield for each creation, and send heartbeats during long copies and verification.
   const advanceBundle = () => {
     if (state !== 'bundle') return;
     try {
@@ -555,16 +566,15 @@ function startPackageTransactionWorker(port = process.parentPort, options = {}) 
       }
       const sliceStarted = Date.now();
       let step;
-      do step = operation.steps.next(); while (!step.done && Date.now() - sliceStarted < BUNDLE_SLICE_MS);
+      do {
+        step = operation.steps.next();
+        if (operation.created.length > operation.reported) {
+          reportBundleCreation(operation.created[operation.reported]);
+          return;
+        }
+      } while (!step.done && Date.now() - sliceStarted < BUNDLE_SLICE_MS);
       if (!step.done) {
-        const created = operation.created.slice(operation.reported).map(record => ({
-          relPath: record.relPath,
-          kind: record.directory ? 'directory' : 'file',
-          dev: `${record.dev}`,
-          ino: `${record.ino}`,
-        }));
-        operation.reported = operation.created.length;
-        port.postMessage({ type: 'bundle-progress', created });
+        port.postMessage({ type: 'bundle-progress', created: [] });
         setImmediate(advanceBundle);
         return;
       }

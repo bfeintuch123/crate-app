@@ -76,6 +76,7 @@ const {
   writeFileIntoPackageExact,
   createPackageDirectoryWriter,
   captureDirectoryBundleIdentity,
+  isSafeBundleRelPath,
   isSameDirectoryBundleIdentity,
 } = require('./parsers/package-safety');
 const { summarizeDiagnosticPackageErrors } = require('./diagnostic-summary');
@@ -7879,7 +7880,8 @@ async function setWorkingSourceSelection(projectId, visualIdentity, request) {
       // excluded reaches its choice guard instead of only package extraction.
       const activationToken = ['.pptx', '.key'].includes(path.extname(result.file.path || '').toLowerCase()) &&
         getActiveWatchingActivationToken(projectId);
-      if (activationToken) await runScanOnSavePresentation(projectId, result.file.path, activationToken).catch(() => null);
+      if (activationToken && operation.current()) await trackRunningSaveScan(projectId,
+        runScanOnSavePresentation(projectId, result.file.path, activationToken, operation)).catch(() => null);
     }
     const project = getProjects().find(item => item.id === projectId);
     const currentFile = project && resolveProjectOwnedFileVisualRecord(projectId, visualIdentity, project);
@@ -7961,7 +7963,15 @@ function getExplicitWorkingFileIdentity(project, file) {
       !path.isAbsolute(file.path || '') || !SCAN_ON_OPEN_EXTENSIONS.has(path.extname(file.path).toLowerCase())) return null;
   try {
     const stat = fs.lstatSync(file.path, { bigint: true });
-    if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n || stat.birthtimeNs <= 0n) return null;
+    if (stat.isSymbolicLink() || stat.birthtimeNs <= 0n) return null;
+    if (stat.isDirectory() && path.extname(file.path).toLowerCase() === '.key') {
+      // Choices bind the physical working file. The separate verification
+      // receipt and digest bind its current contents, including inner files.
+      const { identity } = require('./parsers/keynote-iwa').listKeynoteDirectoryBundle(file.path);
+      const root = identity.entries[0];
+      if (root.dev !== String(stat.dev) || root.ino !== String(stat.ino) ||
+        root.ctimeNs !== String(stat.ctimeNs) || identity.totalBytes > MAX_PARSE_FILE_SIZE) return null;
+    } else if (!stat.isFile() || stat.nlink !== 1n) return null;
     return getAssetBaselineSourcePhysicalIdentityHash(project, stat);
   } catch (_) { return null; }
 }
@@ -8106,7 +8116,7 @@ function getWorkingFileChoicePresentation(project) {
     // input state. Renderer text/path hints are never mutation authority.
     const revision = crypto.createHash('sha256').update(JSON.stringify([event.id, identity, accountSession?.generation, getActiveWatchingActivationToken(project.id),
       receipt?.sourceFingerprint, getWorkingSourceDiskIdentity(source), inputSignature,
-      predecessors.map(file => [getExplicitWorkingFileIdentity(project, file), present(file)])])).digest('hex');
+      predecessors.map(file => [predecessorChecks.get(file), present(file)])])).digest('hex');
     const recoveryRecord = project.workingSourceRecovery?.records?.[key];
     const recoveryReason = recoveryRecord && (recoveryRecord.identity !== identity || recoveryRecord.selectionRevision !== getWorkingSourceSelection(project,source).revision)
       ? 'working-source-recovery-identity-changed'
@@ -28521,7 +28531,7 @@ async function getAddFilesCurrentSourceDigest(filePath, scanLease, expectedIdent
   };
   const changed = () => { throw new Error('asset_baseline_source_changed'); };
   check();
-  if (/\.key$/i.test(filePath)) {
+  if (/\.key\/*$/i.test(filePath)) {
     const bundleDigest = await getKeynoteBundleSourceDigest(filePath, check, expectedIdentity);
     if (bundleDigest) return bundleDigest;
   }
@@ -31511,6 +31521,7 @@ async function runScanOnSavePresentation(projectId, presentationPath, activation
   // media changed. It runs in any watch status and changes nothing unless an
   // earlier individual choice lost its media and new media needs a choice.
   const isCurrent = () => (choiceCapture || isBoundWatchingActivationCurrent(projectId, activationToken)) && !!ownedOperation?.current();
+  let releaseExtraction = null;
   const invocationFiles = [];
   let keepInvocationFiles = false;
   let zipArchive = null;
@@ -31518,6 +31529,11 @@ async function runScanOnSavePresentation(projectId, presentationPath, activation
     if (!isCurrent()) return;
     const ext = path.extname(presentationPath).toLowerCase();
     if (ext !== '.pptx' && ext !== '.key') return;
+    // Scheduled saves also own the debounce slot during their linked scan.
+    // All callers acquire this separate turn only for embedded extraction,
+    // never while waiting for the watcher or package drain.
+    releaseExtraction = await acquirePresentationExtraction(projectId, presentationPath);
+    if (!releaseExtraction || !isCurrent()) return false;
     const base = path.basename(presentationPath, ext);
     const currentProject = getProjects().find(p => p.id === projectId);
     if (!currentProject || !isAcceptedProjectFilePath(currentProject, presentationPath)) return;
@@ -31562,7 +31578,8 @@ async function runScanOnSavePresentation(projectId, presentationPath, activation
     const rowFingerprints = new Map(), deckFingerprints = new Set(), deckContentFingerprints = new Set();
     let deckIncomplete = false;
     // A row's cache path stays reserved even if the cached file is missing.
-    const rowCachePaths = new Set(projectFiles.map(file => typeof file?.path === 'string' ? path.resolve(file.path) : null).filter(Boolean));
+    const rowCachePaths = new Set([...projectFiles, ...(project.pendingFiles || [])]
+      .map(file => typeof file?.path === 'string' ? path.resolve(file.path) : null).filter(Boolean));
     if (ext === '.pptx' || ext === '.key') {
       for (const f of projectFiles) {
         const candidateExt = path.extname(f && (f.path || f.name) || '').toLowerCase();
@@ -31597,9 +31614,12 @@ async function runScanOnSavePresentation(projectId, presentationPath, activation
     // and keyed by the file's lstat identity taken before the verified read.
     // Any change to the file (replacement, rewrite, mode change) changes the
     // identity, so the file is read and verified again; unsafe or unreadable
-    // files are never remembered. Answers match a fresh read of every file.
+    // files are never remembered. Only committed cache rows can match.
     const cacheFingerprintMemo = new Map();
     const getPresentationCacheFileFingerprint = (candidatePath) => {
+      // Another deck may still roll back a file it just wrote. A directory
+      // listing or a name collision alone cannot prove those bytes are saved.
+      if (!rowCachePaths.has(path.resolve(candidatePath))) return null;
       let identity = null;
       try {
         const stat = fs.lstatSync(candidatePath);
@@ -31742,9 +31762,9 @@ async function runScanOnSavePresentation(projectId, presentationPath, activation
 
         if (!isCurrent()) return;
         writeOwnerOnlyCacheFileSync(destPath, data, tempDir, PRESENTATION_ASSET_FILE_MODE);
+        invocationFiles.push(captureOwnedDirectCacheFile(destPath, tempDir, 'presentation-cache-file'));
         displayAttribution.candidate(destPath, data, getWorkingSourceDiskIdentity({ path: destPath }));
         displayAttribution.used(data);
-        invocationFiles.push(captureOwnedDirectCacheFile(destPath, tempDir, 'presentation-cache-file'));
         console.log(`[crate] scan-on-save-presentation: extracted ${outputName}`);
 
         newEntries.push({
@@ -31827,11 +31847,44 @@ async function runScanOnSavePresentation(projectId, presentationPath, activation
   } catch (e) {
     console.log('[scan-on-save-presentation] extraction failed:', redactFigmaLogText(e.message));
   } finally {
-    if (zipArchive) await zipArchive.close();
-    if (!keepInvocationFiles) removeOwnedDirectCacheFiles(invocationFiles);
-    if (!operation) ownedOperation?.close();
-    scheduleDeletedProjectCacheCleanup(projectId);
+    try {
+      if (zipArchive) await zipArchive.close();
+    } finally {
+      releaseExtraction?.();
+      if (!keepInvocationFiles) removeOwnedDirectCacheFiles(invocationFiles);
+      if (!operation) ownedOperation?.close();
+      scheduleDeletedProjectCacheCleanup(projectId);
+    }
   }
+}
+
+// One FIFO per project and presentation. A timed-out waiter leaves the
+// queue without releasing the active reader or starting late work.
+const presentationExtractions = new Map();
+function acquirePresentationExtraction(projectId, presentationPath) {
+  const key = `${projectId}:${normalizeTrackedFilePath(presentationPath) || presentationPath}`;
+  let waiters = presentationExtractions.get(key);
+  if (waiters) {
+    return new Promise(resolve => {
+      const grant = release => { clearTimeout(timer); resolve(release); };
+      const timer = setTimeout(() => {
+        waiters.delete(grant);
+        resolve(null);
+      }, BACKGROUND_WATCHER_DRAIN_TIMEOUT_MS);
+      waiters.add(grant);
+    });
+  }
+  waiters = new Set();
+  presentationExtractions.set(key, waiters);
+  const release = () => {
+    const next = waiters.values().next().value;
+    if (!next) presentationExtractions.delete(key);
+    else {
+      waiters.delete(next);
+      next(release);
+    }
+  };
+  return release;
 }
 
 function clearMainWindowShowFallback() {
@@ -36431,7 +36484,7 @@ function getPackageReviewSourceFingerprint(sourcePath, options = null) {
     if (!linkStat.isFile()) {
       const link = serializePackageReviewStat(linkStat);
       // A .key folder bundle is one reviewed source: `bundle` covers every file in it.
-      const bundle = linkStat.isDirectory() && /\.key$/i.test(sourcePath) ? getKeynoteBundleReviewDigest(sourcePath) : null;
+      const bundle = linkStat.isDirectory() && path.extname(sourcePath).toLowerCase() === '.key' ? getKeynoteBundleReviewDigest(sourcePath) : null;
       return bundle
         ? { state: 'present', normalizedPath, parent, link, source: link, bundle }
         : { state: 'unavailable', normalizedPath, parent, link };
@@ -37938,7 +37991,9 @@ async function captureChoiceChangedPresentations(projectId, operation) {
         hasIndividualAssetChoice(latest, row, excludedKeys)));
     for (const deck of decks) {
       if (!operation?.current()) return null;
-      await runScanOnSavePresentation(projectId, deck.path, null, operation, { choiceCapture: true });
+      const captured = await trackRunningSaveScan(projectId,
+        runScanOnSavePresentation(projectId, deck.path, null, operation, { choiceCapture: true }));
+      if (captured === false || !operation.current()) return null;
     }
   } catch (_) { /* review planning fails closed on the same condition */ }
   return true;
@@ -38674,7 +38729,12 @@ registerTrustedIpcHandler('projects:prepare-package-review', async (event, proje
   // review names held rows (never media without a row).
   const captureOperation = captureProjectOperation(projectId);
   if (captureOperation) {
-    try { await captureChoiceChangedPresentations(projectId, captureOperation); } finally { captureOperation.close(); }
+    try {
+      if (await captureChoiceChangedPresentations(projectId, captureOperation) === null) {
+        if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(projectId, preScanProofToken);
+        return { error: 'package_scan_in_flight' };
+      }
+    } finally { captureOperation.close(); }
   }
   if (packageInFlight) {
     if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(projectId, preScanProofToken);
@@ -39502,7 +39562,7 @@ function serializePackageTransactionOwnedOutputs(ownedOutputs) {
 
 // The worker's records of a copied bundle, the bundle folder itself first.
 function isPackageBundleRecord(value) {
-  return !!value && typeof value.relPath === 'string' && ['file', 'directory'].includes(value.kind) &&
+  return !!value && (value.relPath === '' || isSafeBundleRelPath(value.relPath)) && ['file', 'directory'].includes(value.kind) &&
     /^\d+$/u.test(value.dev) && /^\d+$/u.test(value.ino);
 }
 
@@ -39687,13 +39747,18 @@ function createPackageTransactionWorkerSession(group) {
         return;
       }
       if (operation.bundle && message.type === 'bundle-progress' && Array.isArray(message.created)) {
-        const records = operation.type === 'bundle-copy' ? group.ownedBundles.get(operation.leafName) : [];
-        if (
-          !message.created.every(record => isPackageBundleRecord(record) && record.relPath) ||
-          records.length + message.created.length > operation.bundle.entries.length ||
-          (message.created.length > 0 && (operation.type !== 'bundle-copy' || !operation.outputIdentity))
-        ) return fail();
-        for (const { relPath, kind, dev, ino } of message.created) records.push({ relPath, kind, dev, ino });
+        if (message.created.length > 1) return fail();
+        if (message.created.length === 1) {
+          if (operation.type !== 'bundle-copy' || !operation.outputIdentity) return fail();
+          const records = group.ownedBundles.get(operation.leafName);
+          const expected = operation.bundle.entries[records.length];
+          const record = message.created[0];
+          if (!expected || !isPackageBundleRecord(record) || !record.relPath ||
+            record.relPath !== expected.relPath || record.kind !== expected.kind) return fail();
+          const { relPath, kind, dev, ino } = record;
+          records.push({ relPath, kind, dev, ino });
+          child.postMessage({ type: 'ownership-ack', relPath, outputIdentity: { dev, ino } });
+        }
         armIdleTimer();
         return;
       }
@@ -39714,6 +39779,7 @@ function createPackageTransactionWorkerSession(group) {
         if (operation.type === 'bundle-copy') {
           const [root] = Array.isArray(message.entries) ? message.entries : [];
           if (
+            group.ownedBundles.get(operation.leafName).length !== operation.bundle.entries.length ||
             !isCompletePackageBundleCopy(message.entries, operation.bundle) ||
             root.dev !== operation.outputIdentity.dev ||
             root.ino !== operation.outputIdentity.ino
@@ -41362,12 +41428,19 @@ registerTrustedIpcHandler('v2:package-file', async (event, filePath) => {
     const folderName = `${baseName}_${dateStr}`;
     const destination = createPrivatePackageDestination(inspectPrivatePackageDestination(outputDir, folderName));
     const destFolder = destination.destFolder;
-    let published = false;
+    let published = false, bundleWrites = null;
 
     try {
-      const result = await packageMasterFile(filePath, destination.stagingFolder);
+      const result = await packageMasterFile(filePath, destination.stagingFolder, {
+        createBundleTransaction() {
+          assertAccountCurrent();
+          bundleWrites = createPackageWriteTransaction(destination.stagingFolder);
+          return bundleWrites;
+        },
+      });
       assertAccountCurrent();
-      const tree = capturePrivateStagedPackageTree(destination.stagingFolder, result.files.map(file => path.relative(destination.stagingFolder, file.copied)));
+      const tree = bundleWrites ? bundleWrites.captureTree() :
+        capturePrivateStagedPackageTree(destination.stagingFolder, result.files.map(file => path.relative(destination.stagingFolder, file.copied)));
       assertAccountCurrent();
       publishPrivatePackageDestination(destination, tree);
       published = true;
@@ -41385,9 +41458,11 @@ registerTrustedIpcHandler('v2:package-file', async (event, filePath) => {
         files: result.files
       };
     } catch (err) {
+      if (bundleWrites && !published && !await bundleWrites.cleanup()) return { error: 'package_cleanup_failed' };
       return { error: err.message };
     } finally {
-      if (!published) await cleanupPrivatePackageDestination(destination);
+      if (bundleWrites) bundleWrites.dispose();
+      else if (!published) await cleanupPrivatePackageDestination(destination);
     }
   } finally {
     packageInFlight = false;

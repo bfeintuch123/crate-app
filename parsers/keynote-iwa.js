@@ -21,6 +21,7 @@ const {
   isSameDirectoryBundleIdentity,
   openVerifiedBundleFile,
 } = require('./package-safety');
+const { ADMISSION_LIMITS } = require('./admission-budgets');
 const { openZipArchiveAsync } = require('./zip-reader');
 
 const readAsync = promisify(fs.read);
@@ -482,12 +483,19 @@ async function scanKeynoteArchive(archive, options = {}) {
       else scan.invalid('index_zip_unreadable', INDEX_ZIP_ENTRY);
     }
   } catch (error) {
-    if (archive.bundle) throw error;
+    if (archive.bundle || isKeynoteReadFailure(error)) throw error;
     scan.invalid('unreadable_entry');
   } finally {
     if (nested) await nested.close();
   }
   return scan.finish();
+}
+
+// A corrupt document permits a raw fallback. A failed read cannot establish
+// that the document contains no links, even if a later raw read succeeds.
+function isKeynoteReadFailure(error) {
+  return !!error?.syscall || error?.code === 'EIO' || error?.message === 'zip_unexpected_eof' ||
+    error?.code === 'zip_unexpected_eof' || error?.code === 'keynote_source_unreadable';
 }
 
 async function openNestedIndexZip(sourceBuffer, limits) {
@@ -905,6 +913,7 @@ function* scanDecodedBytes(buffer, found) {
  * and throws if any byte of the document cannot be read.
  */
 async function findKeynoteLinkedPaths(filePath, { maxBytes = Infinity, ...limits } = {}) {
+  if (!(maxBytes === Infinity || (Number.isSafeInteger(maxBytes) && maxBytes >= 0))) throw sourceTooLarge();
   const found = new Set();
   const withoutSelf = () => [...found].filter(linkedPath => linkedPath !== filePath);
   const scanEntries = async (archive, entries) => {
@@ -934,44 +943,61 @@ async function findKeynoteLinkedPaths(filePath, { maxBytes = Infinity, ...limits
     return withoutSelf();
   }
 
-  const handle = await fs.promises.open(filePath, 'r');
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0);
+  const handle = await fs.promises.open(filePath, flags);
   try {
-    const { size } = await handle.stat();
-    if (size > maxBytes) throw sourceTooLarge();
-    let archive = null;
+    const initial = await handle.stat({ bigint: true });
+    if (!initial.isFile()) throw sourceUnreadable();
+    const size = Number(initial.size);
+    if (!Number.isSafeInteger(size) || size > maxBytes) throw sourceTooLarge();
+    const finish = async () => {
+      for (const stat of [await handle.stat({ bigint: true }), await fs.promises.lstat(filePath, { bigint: true })]) {
+        if (!stat.isFile() || stat.dev !== initial.dev || stat.ino !== initial.ino ||
+          stat.size !== initial.size || stat.mtimeNs !== initial.mtimeNs || stat.ctimeNs !== initial.ctimeNs) {
+          throw sourceUnreadable();
+        }
+      }
+      return withoutSelf();
+    };
+
+    let archive = null, scanned = false;
     try {
-      archive = await openZipArchiveAsync(filePath);
-      const scan = await scanKeynoteArchive(archive, scanOptions);
-      if (scan.valid) {
-        await scanEntries(archive, entriesInUse(archive, scan));
-        return withoutSelf();
+      // The ZIP reader opens its own no-follow descriptor. Cap it at the
+      // admitted size and bind its fstat before consuming any entry.
+      archive = await openZipArchiveAsync(filePath, {
+        maxFileBytes: Math.min(size, maxBytes, ADMISSION_LIMITS.archiveFileBytes),
+      });
+      if (archive) {
+        const opened = archive.sourceIdentity;
+        const stat = await handle.stat();
+        if (!opened || opened.dev !== stat.dev || opened.ino !== stat.ino ||
+          opened.size !== size || opened.mtimeMs !== stat.mtimeMs) throw sourceUnreadable();
+        const scan = await scanKeynoteArchive(archive, scanOptions);
+        if (scan.valid) {
+          await scanEntries(archive, entriesInUse(archive, scan));
+          scanned = true;
+        }
       }
     } catch (error) {
-      if (error?.syscall) throw error; // the disk refused a read
+      if (isKeynoteReadFailure(error)) throw error;
       // Not a ZIP Crate can read in full: search its bytes instead.
     } finally {
       if (archive) await archive.close();
     }
+    if (scanned) return await finish();
 
-    // A read that fails or ends early must not pass for a document without links.
     found.clear();
     const scanner = createLinkedPathScanner(found);
-    if (size <= LINKED_PATH_SCAN_BYTES) { // fits in one chunk
-      const bytes = await fs.promises.readFile(filePath);
-      if (bytes.length < size) throw sourceUnreadable();
-      scanner.write(bytes.subarray(0, size));
-      scanner.end();
-      return withoutSelf();
-    }
-    const buffer = Buffer.allocUnsafe(LINKED_PATH_SCAN_BYTES);
+    const buffer = Buffer.allocUnsafe(Math.min(size, LINKED_PATH_SCAN_BYTES));
     for (let position = 0; position < size;) {
-      const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, size - position), position);
-      if (bytesRead === 0) throw sourceUnreadable();
+      const length = Math.min(buffer.length, size - position);
+      const { bytesRead } = await handle.read(buffer, 0, length, position);
+      if (!Number.isSafeInteger(bytesRead) || bytesRead <= 0 || bytesRead > length) throw sourceUnreadable();
       position += bytesRead;
       scanner.write(buffer.subarray(0, bytesRead));
     }
     scanner.end();
-    return withoutSelf();
+    return await finish();
   } finally {
     await handle.close();
   }
