@@ -1030,3 +1030,139 @@ for (const mode of ACCOUNT_STATES.filter(state => state !== 'valid')) {
     assert.equal(f.clock.size(), 0);
   });
 }
+
+// --- 11. Review round 2: a file removed during a retried 'add' stays removed (B1) ---
+
+for (const file of [PSD, decks[0]]) for (const wait of ['file times', 'session check']) for (const removed of [true, false]) {
+  test(`a retried ${path.extname(file)} 'add' ${removed ? 'does not re-admit a file removed' : 'still scans a file kept'} during its ${wait}`, async () => {
+    const f = fixture({ accepted: [file] }), gate = deferred(), staged = [], events = [];
+    let reached = false;
+    const pauseAt = async name => { if (name === wait) { reached = true; await gate.promise; } };
+    // As with the SQLite store, every read is a detached copy of the project.
+    const copy = () => ({ files: [...f.state.accepted].map(filePath => ({ path: filePath })) });
+    const has = (project, filePath) => project.files.some(row => row.path === filePath);
+    Object.assign(f.context, {
+      getFreshActiveWatchingProject: copy, getProjectByIdFast: copy, isAcceptedProjectFilePath: has,
+      getBoundedChokidarAddStats: async () => { await pauseAt('file times'); return {}; },
+      isUnacceptedGenericChangeInCurrentWatchSession: async () => { await pauseAt('session check'); return true; },
+      mutateProject: (_projectId, mutate) => mutate(copy()),
+      stageLiveObservedFile: (project, entry) => {
+        if (has(project, entry.path)) return { changed: false };
+        staged.push(entry.path);
+        f.state.accepted.add(entry.path);
+        return { changed: true, decision: 'direct-add' };
+      },
+      sendProjectFileStateToRenderer: () => events.push('files'),
+    });
+    await f.pause();
+    f.emit('add', file);
+    await settle();
+    f.api.resumeWatcherCoordinatorAfterPackage(PROJECT);
+    await f.clock.advance(500);
+    assert.equal(reached, true);
+    if (removed) f.state.accepted.delete(file);
+    gate.release();
+    await f.clock.advance(20000);
+    assert.deepEqual([staged, events], [[], []], 'nothing is admitted or published');
+    assert.equal(f.state.accepted.has(file), !removed);
+    assert.deepEqual(f.kinds(), removed ? [] : file === PSD ? ['open'] : ['open', 'embedded']);
+    assert.equal(f.api.sizes()[1], 0);
+    assert.equal(f.clock.size(), 0);
+  });
+}
+
+// --- 12. Review round 2: no further query once access lapses (B3) ---
+// Every process list and script is a recorded stand-in; only the predicate changes.
+
+function liveAppFixture(account, pauseAt, { native }) {
+  const f = fixture(), queries = [], noop = () => {};
+  let nativeChecks = 0;
+  const command = async name => { queries.push(name); await pauseAt(name); return { stdout: '' }; };
+  Object.assign(f.context, {
+    accountSession: account.session, isActiveWatchingProject: () => true, getFreshActiveWatchingProject: () => ({}),
+    watchingActivationTokens: new Map([[PROJECT, 1]]),
+    psInProgress: new Set(), psInProgressEntries: new Map(), illustratorContinuationSnapshots: new Map(),
+    createPsInProgressEntry: () => ({ settle: noop, wait: async () => {} }), clearPsInProgressEntry: noop,
+    logLiveAppDiagnostic: noop, logLiveAppEvidenceUnavailable: noop, recordLiveAppStatusBreadcrumb: noop,
+    redactFigmaLogText: value => value, getSafeLiveAppUnavailableReason: () => 'synthetic',
+    getIllustratorSnapshotFailureReason: () => 'synthetic', formatLiveAppSkipCounts: () => '',
+    parseIllustratorActiveSessionOutput: () => ({ documents: [], links: [] }), normalizeLiveAppStatusErrorCategory: () => null,
+    mergeLiveAppStatusCounts: () => ({}), countLiveAppStatusReasons: () => ({}), updateIllustratorActivationScope: () => null,
+    AI_ACTIVE_SESSION_APPLESCRIPT: '',
+    getNativeProcessCommands: async () => {
+      const app = ['Illustrator', 'Photoshop', 'InDesign'][nativeChecks++];
+      await pauseAt(`${app} native check`);
+      return native(app);
+    },
+    execFileAsync: async (file, args) => {
+      await command(`${path.basename(file)} ${args.at(-1)}`);
+      return { stdout: args.at(-1) === 'command=' ? 'Adobe Illustrator\n' : '' };
+    },
+    execAsync: text => command(/Adobe \w+/.exec(text)[0]),
+    runOsascriptInPrivateTemp: (_build, name) => command(name),
+  });
+  vm.runInContext([...LIVE_APP, 'isIllustratorProcessCommand', 'isIllustratorRunningForLiveEvidence',
+    'queryIllustratorActiveState'].map(fn).join(''), f.context);
+  return { f, queries };
+}
+
+const AI_SCRIPT = 'crate-ai-active-session.applescript';
+const FALLBACK_QUERIES = ['pgrep Adobe Illustrator', 'ps comm=', 'ps command=', AI_SCRIPT, 'Adobe Photoshop', 'Adobe InDesign'];
+for (const mode of ACCOUNT_STATES) {
+  for (const [wait, native, expected] of [
+    ['Illustrator native check', app => (app === 'Illustrator' ? ['Adobe Illustrator'] : []), [AI_SCRIPT]],
+    ...['Illustrator native check', 'pgrep Adobe Illustrator', 'ps comm=', 'ps command=', 'Photoshop native check',
+      'InDesign native check'].map(name => [name, () => null, FALLBACK_QUERIES]),
+  ]) {
+    test(`live-app polling asks nothing further once access changes during its ${wait}${native('') ? '' : ' (no native list)'}: ${mode}`, async () => {
+      const account = syntheticAccount(), gate = deferred();
+      let reached = false;
+      const { f, queries } = liveAppFixture(account, async name => { if (name === wait) { reached = true; await gate.promise; } }, { native });
+      const polling = f.context.pollPsForProject(PROJECT, 1);
+      await settle();
+      assert.equal(reached, true);
+      const before = [...queries];
+      account.change(mode);
+      gate.release();
+      await polling;
+      assert.deepEqual(queries, mode === 'valid' ? expected : before);
+      assert.deepEqual(f.logs, []);
+    });
+  }
+
+  test(`last-used polling reads no project or package paths once access changes during its Spotlight query: ${mode}`, async () => {
+    const f = fixture(), account = syntheticAccount(), gate = deferred(), reads = [], published = [];
+    Object.assign(f.context, {
+      accountSession: account.session, designAppRunningCache: new Map([[PROJECT, true]]), isActiveWatchingProject: () => true,
+      Date, os: { homedir: () => '/synthetic' }, fs: { existsSync: () => true },
+      getProjectByIdFast: () => ({ watchStartedAt: 1000, files: [], pendingFiles: [] }),
+      appendICloudWorkspaceScanDirs: directories => directories, deduplicateFiles: files => files,
+      getKnownPackageOutputPaths: () => { reads.push('outputs'); return []; },
+      getNormalizedPathSet: () => { reads.push('files'); return new Set(); }, isAutoCaptureExcludedPath: () => false,
+      execFileAsync: async () => { await gate.promise; return { stdout: Buffer.from('/synthetic/Desktop/logo.png\0') }; },
+      stageLiveObservedFile: () => { published.push('staged'); return { changed: true }; },
+      sendProjectFileStateToRenderer: () => published.push('files'),
+    });
+    vm.runInContext(`${constant('LSOF_IMAGE_EXTENSIONS')}${LAST_USED.map(fn).join('')}`, f.context);
+    const polling = f.context.pollLastUsedForProject(PROJECT, 1);
+    await settle();
+    account.change(mode);
+    gate.release();
+    await polling;
+    const valid = mode === 'valid';
+    assert.deepEqual(reads, valid ? ['outputs', 'files', 'files'] : []);
+    assert.deepEqual(published, valid ? ['staged', 'files'] : []);
+    assert.deepEqual(f.logs, []);
+  });
+}
+
+test('an Illustrator query without an account predicate behaves as before, and with a lapsed one is stale', async () => {
+  const { f, queries } = liveAppFixture(syntheticAccount(), async () => {}, { native: () => ['Adobe Illustrator'] });
+  const direct = await f.context.queryIllustratorActiveState(PROJECT, 1);
+  assert.equal(direct.stale, undefined);
+  assert.equal(direct.running, true);
+  assert.deepEqual(queries, [AI_SCRIPT]);
+  const lapsed = await f.context.queryIllustratorActiveState(PROJECT, 1, () => false);
+  assert.deepEqual(Object.entries(lapsed), [['stale', true]]);
+  assert.deepEqual(queries, [AI_SCRIPT]);
+});

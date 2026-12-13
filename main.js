@@ -26041,8 +26041,9 @@ function isIllustratorProcessCommand(commandText) {
   return /\/(?:adobe )?illustrator(?: \d{4})?\.app\/contents\/macos\/(?:adobe )?illustrator(?:\s|$)/i.test(commandPath);
 }
 
-async function isIllustratorRunningForLiveEvidence(projectId = null, activationToken = null) {
-  const stillCurrent = () => projectId === null || !!getFreshActiveWatchingProject(projectId, activationToken);
+async function isIllustratorRunningForLiveEvidence(projectId = null, activationToken = null, accountCurrent = null) {
+  const stillCurrent = () => (!accountCurrent || accountCurrent()) &&
+    (projectId === null || !!getFreshActiveWatchingProject(projectId, activationToken));
   // One native process snapshot (< 1 ms, shared by every check in this tick)
   // replaces pgrep + two ps spawns. Any native failure uses the spawns below.
   const nativeCommands = await getNativeProcessCommands();
@@ -26050,6 +26051,7 @@ async function isIllustratorRunningForLiveEvidence(projectId = null, activationT
     if (!stillCurrent()) return null;
     return nativeCommands.some(isIllustratorProcessCommand);
   }
+  if (accountCurrent && !accountCurrent()) return null;
   const pgrep = await execFileAsync('/usr/bin/pgrep', ['-x', 'Adobe Illustrator'], {
     timeout: 3000,
     encoding: 'utf8',
@@ -26090,13 +26092,14 @@ async function isIllustratorRunningForLiveEvidence(projectId = null, activationT
     });
 }
 
-async function queryIllustratorActiveState(projectId, activationToken) {
-  const running = await isIllustratorRunningForLiveEvidence(projectId, activationToken); if (running === null || !getFreshActiveWatchingProject(projectId, activationToken)) return { stale: true };
+async function queryIllustratorActiveState(projectId, activationToken, accountCurrent = null) {
+  const stillCurrent = () => (!accountCurrent || accountCurrent()) && !!getFreshActiveWatchingProject(projectId, activationToken);
+  const running = await isIllustratorRunningForLiveEvidence(projectId, activationToken, accountCurrent); if (running === null || !stillCurrent()) return { stale: true };
   if (running === 'failed') return { running: true, errorCategory: 'illustrator-query-failed', activeState: parseIllustratorActiveSessionOutput('') };
   if (!running) return { running: false, activeState: parseIllustratorActiveSessionOutput('STATUS\tno-documents\nCOMPLETE\t0\t0') };
   try { const { stdout } = await runOsascriptInPrivateTemp(() => ({ 'crate-ai-active-session.applescript': AI_ACTIVE_SESSION_APPLESCRIPT }), 'crate-ai-active-session.applescript', { timeout: 10000, encoding: 'utf8' });
-    if (!getFreshActiveWatchingProject(projectId, activationToken)) return { stale: true }; return { running: true, outputEmpty: !String(stdout || '').trim(), activeState: parseIllustratorActiveSessionOutput(stdout) }; }
-  catch (error) { if (!getFreshActiveWatchingProject(projectId, activationToken)) return { stale: true }; logLiveAppEvidenceUnavailable('Illustrator', error); return { running: true, errorCategory: getSafeLiveAppUnavailableReason(error), activeState: parseIllustratorActiveSessionOutput('') }; }
+    if (!stillCurrent()) return { stale: true }; return { running: true, outputEmpty: !String(stdout || '').trim(), activeState: parseIllustratorActiveSessionOutput(stdout) }; }
+  catch (error) { if (!stillCurrent()) return { stale: true }; logLiveAppEvidenceUnavailable('Illustrator', error); return { running: true, errorCategory: getSafeLiveAppUnavailableReason(error), activeState: parseIllustratorActiveSessionOutput('') }; }
 }
 async function initializeIllustratorActivationScope(projectId, activationToken) {
   const queryResult = await queryIllustratorActiveState(projectId, activationToken); if (queryResult.stale || !getFreshActiveWatchingProject(projectId, activationToken)) return null;
@@ -26747,7 +26750,7 @@ async function pollPsForProjectCore(projectId, activationToken = null, watcherGe
     const polledApps = [];
 
     // --- Illustrator ---
-    const illustratorQuery = await queryIllustratorActiveState(projectId, activationToken);
+    const illustratorQuery = await queryIllustratorActiveState(projectId, activationToken, accountCurrent);
     if (illustratorQuery.stale || !pollCurrent()) return;
     if (!getIllustratorSnapshotFailureReason(illustratorQuery)) {
       await refreshWorkingSourceLocators(projectId, (illustratorQuery.activeState?.documents || []).map(doc => doc.documentPath),
@@ -26846,6 +26849,7 @@ async function pollPsForProjectCore(projectId, activationToken = null, watcherGe
     // Native snapshot (shared with the Illustrator and InDesign checks in this
     // tick) replaces the ps | grep shell; same case-insensitive match.
     const photoshopNativeCommands = await getNativeProcessCommands();
+    if (!pollCurrent()) return;
     const { stdout: psCheck } = photoshopNativeCommands
       ? { stdout: photoshopNativeCommands.filter(command => /adobe photoshop/i.test(command)).join('\n') }
       : await execAsync(
@@ -26922,6 +26926,7 @@ async function pollPsForProjectCore(projectId, activationToken = null, watcherGe
 
     // --- InDesign ---
     const indesignNativeCommands = await getNativeProcessCommands();
+    if (!pollCurrent()) return;
     const { stdout: inddCheck } = indesignNativeCommands
       ? { stdout: indesignNativeCommands.filter(command => /adobe indesign/i.test(command)).join('\n') }
       : await execAsync(
@@ -27187,6 +27192,7 @@ async function pollLastUsedForProjectCore(projectId, activationToken = null, wat
       ...onlyinArgs,
       `kMDItemLastUsedDate >= ${mdfindTimestamp}`
     ], { timeout: 15000, encoding: 'buffer', maxBuffer: 16 * 1024 * 1024 });
+    if (!accountCurrent() || !isActiveWatchingProject(projectId, activationToken)) return;
 
     for (const fullPath of mdfindOut.toString('utf8').split('\0')) {
       if (!fullPath) continue;
@@ -33078,6 +33084,8 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
         if (!operationCurrent()) return stopped();
         const result = mutateProject(projectId, (proj) => {
           if (!operationCurrent()) return null;
+          // `currentProject` is a copy: the file can have been removed during the waits above.
+          if (event.retried && !isAcceptedProjectFilePath(proj, filePath)) return null;
           const staged = stageLiveObservedFile(proj, fileEntry, {
             allowDirect: addBelongsToCurrentSession === true,
             forcePending: addBelongsToCurrentSession !== true,
