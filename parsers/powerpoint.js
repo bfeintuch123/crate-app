@@ -736,20 +736,25 @@ async function readLegacyBytes(handle, position, length) {
   return buffer;
 }
 
-// Follows `count` links of an allocation table, or to the end marker when
-// count is null. Refuses a repeated, reserved or out-of-range sector.
+// Follows an allocation table to its end marker and returns the first `count`
+// sectors, or all of them when count is null. Sectors allocated beyond `count`
+// are valid but unused; they are still followed, so a chain that repeats a
+// sector or points at a reserved, free or out-of-range one is refused wherever
+// that happens. An empty stream has no chain, whatever its start sector says.
 function followCfbChain(table, start, limit, count = null) {
   const chain = [];
+  if (count === 0) return chain;
   const seen = new Uint8Array(limit);
   let sector = start;
-  while (count === null ? sector !== CFB_END_OF_CHAIN : chain.length < count) {
+  while (sector !== CFB_END_OF_CHAIN) {
     if (sector >= limit || sector >= table.length || seen[sector]) {
       throw invalidLegacyPresentation('cfb_invalid_chain');
     }
     seen[sector] = 1;
-    chain.push(sector);
+    if (count === null || chain.length < count) chain.push(sector);
     sector = table[sector];
   }
+  if (count !== null && chain.length < count) throw invalidLegacyPresentation('cfb_invalid_chain');
   return chain;
 }
 
@@ -820,13 +825,15 @@ async function openPowerPointDocumentStream(handle, fileSize, header) {
     }
   };
   addFatSectors(header, 76, 109);
-  // Each DIFAT sector adds at least one FAT sector, so this loop ends.
+  // Each DIFAT sector adds at least one FAT sector, so this loop ends. The last
+  // one read must carry the end marker.
   for (let difat = header.readUInt32LE(68); fatSectors.length < fatCount;) {
     if (seenSectors.has(difat)) throw invalidLegacyPresentation('cfb_invalid_chain');
     const sector = await readSector(difat);
     seenSectors.add(difat);
     addFatSectors(sector, 0, idsPerSector - 1);
     difat = sector.readUInt32LE(sectorBytes - 4);
+    if (fatSectors.length === fatCount && difat !== CFB_END_OF_CHAIN) throw invalidLegacyPresentation('cfb_invalid_chain');
   }
   const loadTable = async sectors => {
     const table = new Uint32Array(sectors.length * idsPerSector);

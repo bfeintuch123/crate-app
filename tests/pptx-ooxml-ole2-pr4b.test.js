@@ -37,8 +37,9 @@ function rel(id, type, target, external = true) {
 function rels(...items) { return `<?xml version="1.0"?><Relationships xmlns="${RELS}">${items.join('')}</Relationships>`; }
 
 // Minimal ZIP writer. Per entry: method, descriptor (sizes after the data),
-// extra. `zip64` writes every size and offset through ZIP64 fields.
-function buildZip(entries, { zip64 = false } = {}) {
+// extra. `zip64` writes every size and offset through ZIP64 fields;
+// `reverseDirectory` lists the entries last to first in the directory.
+function buildZip(entries, { zip64 = false, reverseDirectory = false } = {}) {
   const locals = [], centrals = [];
   let offset = 0;
   for (const { name, data = '', method = 8, descriptor = false, extra = Buffer.alloc(0) } of entries) {
@@ -70,10 +71,10 @@ function buildZip(entries, { zip64 = false } = {}) {
       trailer.writeUInt32LE(0x08074b50, 0); trailer.writeUInt32LE(crc, 4);
       trailer.writeUInt32LE(packed.length, 8); trailer.writeUInt32LE(bytes.length, 12);
     }
-    locals.push(local, nameBytes, localExtra, packed, trailer); centrals.push(central, nameBytes, centralExtra);
+    locals.push(local, nameBytes, localExtra, packed, trailer); centrals.push(Buffer.concat([central, nameBytes, centralExtra]));
     offset += 30 + nameBytes.length + localExtra.length + packed.length + trailer.length;
   }
-  const directory = Buffer.concat(centrals), end = Buffer.alloc(22), zip64End = Buffer.alloc(zip64 ? 76 : 0);
+  const directory = Buffer.concat(reverseDirectory ? centrals.reverse() : centrals), end = Buffer.alloc(22), zip64End = Buffer.alloc(zip64 ? 76 : 0);
   if (zip64) {
     zip64End.writeUInt32LE(0x06064b50, 0); zip64End.writeBigUInt64LE(44n, 4);
     zip64End.writeBigUInt64LE(BigInt(entries.length), 24); zip64End.writeBigUInt64LE(BigInt(entries.length), 32);
@@ -208,6 +209,94 @@ test('rewriteLinksToStream turns a ZIP64 deck into a valid archive with matching
   }
 });
 
+test('rewriteLinksToStream needs a complete source identity and refuses a file replaced by another of the same size', async t => {
+  const dir = tempDir(t), file = path.join(dir, 'd.pptx');
+  const unlinked = fill => buildZip([{ name: '_rels/.rels', data: rels() }, { name: 'ppt/media/a.png', data: Buffer.alloc(900, fill), method: 0 }]);
+  fs.writeFileSync(file, unlinked(1));
+  fs.utimesSync(file, 1_700_000_000, 1_700_000_000);
+  let writes = 0;
+  const writer = () => { writes += 1; };
+
+  const sync = openZipArchive(file), archive = await openZipArchiveAsync(file);
+  t.after(() => { sync.close(); return archive.close(); });
+  assert.deepEqual(await inspectLinksFromArchive(sync, file), []);
+  await assert.rejects(rewriteLinksToStream(sync, file, {}, writer), /source_identity_required/);
+  for (const key of ['dev', 'ino', 'size', 'mtimeMs']) {
+    const partial = { ...archive, sourceIdentity: { ...archive.sourceIdentity, [key]: undefined } };
+    await assert.rejects(rewriteLinksToStream(partial, file, {}, writer), /source_identity_required/, key);
+  }
+
+  // Same path, size and modification time, other contents.
+  const other = path.join(dir, 'other.pptx');
+  fs.writeFileSync(other, unlinked(2));
+  fs.utimesSync(other, 1_700_000_000, 1_700_000_000);
+  fs.renameSync(other, file);
+  const { size, mtimeMs } = fs.statSync(file);
+  assert.deepEqual([size, mtimeMs], [archive.fileSize, archive.sourceIdentity.mtimeMs]);
+  await assert.rejects(rewriteLinksToStream(archive, file, {}, writer), /source_changed/);
+  assert.equal(writes, 0);
+});
+
+test('rewriteLinksToStream does not hold the rewritten slides of a deck in memory', async t => {
+  const MIB = 1024 * 1024, SLIDES = 24, dir = tempDir(t), file = path.join(dir, 'd.pptx');
+  // A prefix this long is where V8 shares, rather than copies, parsed text.
+  const prefix = 'officeRelationships', text = 'a'.repeat(MIB);
+  const entries = [deckEntries()[0]];
+  for (let i = 0; i < SLIDES; i += 1) {
+    entries.push({ name: `ppt/slides/slide${i}.xml`, data: `<p:sld xmlns:p="urn:p" xmlns:a="${DRAWING}" xmlns:${prefix}="${OFFICE}"><a:blip ${prefix}:link="rId1"/><a:t>${text}</a:t></p:sld>` },
+      { name: `ppt/slides/_rels/slide${i}.xml.rels`, data: rels(rel('rId1', `${OFFICE}/image`, 'file:///assets/a.png')) });
+  }
+  const source = buildZip(entries), options = { portablePictures: true, pictureData: { '/assets/a.png': PNG } };
+  fs.writeFileSync(file, source);
+  const expected = rewriteLinks(source, file, REPLACEMENTS, options);
+  const archive = await openZipArchiveAsync(file, { strictOpc: true });
+  t.after(() => archive.close());
+
+  require('node:v8').setFlagsFromString('--expose-gc');
+  const gc = require('node:vm').runInNewContext('gc');
+  const held = () => { gc(); gc(); const usage = process.memoryUsage(); return usage.heapUsed + usage.arrayBuffers; };
+  const chunks = [];
+  let before = null, atFirstWrite = null;
+  before = held();
+  await rewriteLinksToStream(archive, file, REPLACEMENTS, chunk => { atFirstWrite ??= held(); chunks.push(Buffer.from(chunk)); }, options);
+  assert.ok(atFirstWrite - before < 6 * MIB, `the plan for ${SLIDES} MiB of slides held ${((atFirstWrite - before) / MIB).toFixed(1)} MiB`);
+  assert.equal(Buffer.compare(Buffer.concat(chunks), expected), 0);
+});
+
+test('rewriteLinksToStream refuses a plan over its memory limit before writing', async t => {
+  const dir = tempDir(t), file = path.join(dir, 'd.pptx'), target = 'a'.repeat(4_000_000);
+  fs.writeFileSync(file, buildZip(Array.from({ length: 17 }, (_, i) => ({ name: `ppt/slides/_rels/slide${i}.xml.rels`, data: rels(rel('rId1', `${OFFICE}/image`, 'file:///assets/a.png')) }))));
+  const archive = await openZipArchiveAsync(file);
+  t.after(() => archive.close());
+  let writes = 0;
+  await assert.rejects(rewriteLinksToStream(archive, file, { '/assets/a.png': target }, () => { writes += 1; }), /rewrite_plan_too_large/);
+  assert.equal(writes, 0);
+});
+
+test('rewriteLinksToStream reads a deck once over whatever order its directory lists the entries in', async t => {
+  const dir = tempDir(t), file = path.join(dir, 'd.pptx'), entries = deckEntries();
+  for (let i = 0; i < 400; i += 1) entries.push({ name: `ppt/media/part${i}.bin`, data: Buffer.alloc(2000, i % 251), method: 0 });
+  const realOpen = fs.promises.open;
+  t.after(() => { fs.promises.open = realOpen; });
+  for (const reverseDirectory of [false, true]) {
+    const source = buildZip(entries, { reverseDirectory });
+    fs.writeFileSync(file, source);
+    const archive = await openZipArchiveAsync(file, { strictOpc: true });
+    let bytes = 0;
+    fs.promises.open = async (...args) => {
+      const handle = await realOpen(...args), read = handle.read;
+      handle.read = async (...readArgs) => { const result = await read.apply(handle, readArgs); bytes += result.bytesRead; return result; };
+      return handle;
+    };
+    const chunks = [];
+    await rewriteLinksToStream(archive, file, REPLACEMENTS, chunk => { chunks.push(Buffer.from(chunk)); });
+    fs.promises.open = realOpen;
+    await archive.close();
+    assert.equal(Buffer.compare(Buffer.concat(chunks), rewriteLinks(source, file, REPLACEMENTS)), 0);
+    assert.ok(bytes < source.length * 1.25, `reverse ${reverseDirectory}: read ${bytes} bytes of ${source.length}`);
+  }
+});
+
 test('PowerPointParser reads .pptm like .pptx, finds media case-insensitively, and Quick Package inspects a deck once', async t => {
   const { packageMasterFile } = require('../parsers');
   const dir = tempDir(t), media = (name, fill) => ({ name, data: Buffer.alloc(800, fill) });
@@ -263,6 +352,25 @@ function buildPpt(document) {
   document.copy(file, dataAt);
   return file;
 }
+// The same compound file with 110 FAT sectors, one more than the header lists,
+// so the last is found through a DIFAT sector. Sectors: 0-109 FAT, 110 DIFAT,
+// 111 directory, 112.. data, then free sectors.
+const DIFAT_AT = 512 * 111;
+function buildDifatPpt(document) {
+  const source = buildPpt(document), file = Buffer.alloc(512 * 13_901), dataSectors = source.length / 512 - 4;
+  source.copy(file, 0, 0, 512);
+  file.writeUInt32LE(110, 44); file.writeUInt32LE(111, 48); file.writeUInt32LE(110, 68); file.writeUInt32LE(1, 72);
+  for (let i = 0; i < 109; i += 1) file.writeUInt32LE(i, 76 + i * 4);
+  file.fill(0xff, 512, DIFAT_AT + 512);
+  const fat = (sector, next) => file.writeUInt32LE(next, 512 + sector * 4);
+  for (let i = 0; i < 110; i += 1) fat(i, 0xfffffffd);
+  fat(110, 0xfffffffc); fat(111, 0xfffffffe);
+  for (let i = 0; i < dataSectors; i += 1) fat(112 + i, i + 1 < dataSectors ? 113 + i : 0xfffffffe);
+  file.writeUInt32LE(109, DIFAT_AT); file.writeUInt32LE(0xfffffffe, DIFAT_AT + 508);
+  source.copy(file, 512 * 112, 1024, 1536); file.writeUInt32LE(112, 512 * 112 + 128 + 116);
+  source.copy(file, 512 * 113, 2048);
+  return file;
+}
 const PPT_DOCUMENT = container(0x03e8,
   container(0x0409,
     container(0x1006, container(0x1005, record(0x1004, Buffer.alloc(8)), cstring('/Users/synthetic/Üñí #1 100%.mov'))),
@@ -292,12 +400,19 @@ test('legacy .ppt: cyclic, truncated and corrupt containers are refused without 
   const dir = tempDir(t), file = path.join(dir, 'bad.ppt');
   const large = buildPpt(Buffer.concat([record(0x0fa8, Buffer.alloc(9001, 0x41)), PPT_DOCUMENT])), small = buildPpt(PPT_DOCUMENT);
   const patch = (source, edit) => { const copy = Buffer.from(source); edit(copy); return copy; };
+  const single = buildPpt(cstring('/Users/synthetic/a.png')), difat = buildDifatPpt(Buffer.concat([record(0x0fa8, Buffer.alloc(9001, 0x41)), PPT_DOCUMENT]));
+  const lastFat = 512 + (large.length / 512 - 2) * 4, lastMini = 1536 + (Math.ceil(PPT_DOCUMENT.length / 64) - 1) * 4;
   const rows = {
     'FAT self-cycle': patch(large, b => b.writeUInt32LE(5, 512 + 5 * 4)),
     'FAT back-cycle': patch(large, b => b.writeUInt32LE(3, 512 + 6 * 4)),
     'directory cycle': patch(large, b => b.writeUInt32LE(1, 512 + 4)),
     'miniFAT cycle': patch(small, b => b.writeUInt32LE(0, 1536 + 4)),
-    'DIFAT self-cycle': patch(large, b => { b.writeUInt32LE(2, 44); b.writeUInt32LE(0, 68); }),
+    'last FAT pointer back to the first sector': patch(large, b => b.writeUInt32LE(3, lastFat)),
+    'last FAT pointer to a free sector': patch(large, b => b.writeUInt32LE(0xffffffff, lastFat)),
+    'last miniFAT pointer back to the first sector': patch(small, b => b.writeUInt32LE(0, lastMini)),
+    'one-sector miniFAT self-cycle': patch(single, b => b.writeUInt32LE(0, 1536)),
+    'DIFAT self-cycle': patch(difat, b => b.writeUInt32LE(110, DIFAT_AT + 508)),
+    'DIFAT pointer to a free sector': patch(difat, b => b.writeUInt32LE(0xffffffff, DIFAT_AT + 508)),
     'sibling cycle': patch(large, b => { b.write('X', 1024 + 128, 'utf16le'); b.writeUInt32LE(1, 1024 + 128 + 68); }),
     'stream size past the file': patch(large, b => b.writeUInt32LE(0x7fffffff, 1024 + 128 + 120)),
     'truncated file': large.subarray(0, 5000),
@@ -307,5 +422,11 @@ test('legacy .ppt: cyclic, truncated and corrupt containers are refused without 
   for (const [label, bytes] of Object.entries(rows)) {
     fs.writeFileSync(file, bytes);
     await assert.rejects(inspectLegacyPowerPointLinks(file), error => error.code === 'legacy_presentation_invalid', label);
+  }
+  // The unpatched files are valid, as is a stream with a spare sector.
+  const spare = patch(Buffer.concat([large, Buffer.alloc(512)]), b => { b.writeUInt32LE(large.length / 512 - 1, lastFat); b.writeUInt32LE(0xfffffffe, lastFat + 4); });
+  for (const [bytes, count] of [[large, 3], [small, 3], [single, 1], [difat, 3], [spare, 3]]) {
+    fs.writeFileSync(file, bytes);
+    assert.equal((await inspectLegacyPowerPointLinks(file)).length, count);
   }
 });

@@ -282,14 +282,24 @@ function partFinder(entries) {
   for (const entry of entries) { const key = entry.name.toLowerCase(); exact.set(entry.name, entry); folded.set(key, folded.has(key) ? null : entry); }
   return name => exact.get(name) || folded.get(name.toLowerCase()) || null;
 }
+// Counted per planned edit, on top of its text.
+const PLANNED_EDIT_OVERHEAD = 64;
+// Inserts each edit's text; `edits` is ordered last offset first.
+function applyOwnerEdits(xml, edits) {
+  for(const edit of edits)xml=xml.slice(0,edit.offset)+edit.value+xml.slice(edit.offset);
+  return xml;
+}
 // Plans the additive picture edits without doing any I/O: yields each entry
 // whose XML it needs and receives the text, so the buffered and the streaming
 // rewrite share one implementation. Returns null when nothing is added.
-function* planPictureCopies(links, find, pictureData) {
+// Owner parts (slides) are returned as edits, not as rewritten XML, so a plan
+// does not hold every changed slide. `admit` is told the size of whatever the
+// plan keeps, before it is kept, and may throw.
+function* planPictureCopies(links, find, pictureData, admit = () => {}) {
   for (const link of links) {
     if (![...OFFICE_REL_NAMESPACES].some(uri => link.type === uri + '/image')) throw invalid('unsupported_picture_relationship_type');
   }
-  const updates=new Map(),additions=[],mediaByDigest=new Map(),contentOverrides=[];
+  const updates=new Map(),ownerEdits=new Map(),additions=[],mediaByDigest=new Map(),contentOverrides=[];
   const locate=name=>{const entry=find(name);if(!entry)throw invalid('picture_part_missing');return entry;};
   for(const part of new Set(links.map(link=>link.part))){
     const match=part.match(/^(.*\/)??_rels\/([^/]+)\.rels$/iu);if(!match)throw invalid('unsupported_picture_relationship_part');
@@ -323,25 +333,31 @@ function* planPictureCopies(links, find, pictureData) {
       if(!media){let suffix=0;do{media=`ppt/media/crate-portable-${digest}${suffix?'-'+suffix:''}.${type.extension}`;suffix++;}while(find(media)||additions.some(e=>e.name===media));mediaByDigest.set(digest,media);additions.push(newArchiveEntry(media));updates.set(media,bytes);contentOverrides.push({name:media,mime:type.mime});}
       let index=1,id;do{id='rIdCratePortable'+index++;}while(ids.has(id));ids.add(id);
       const relPrefix=relationships.root.name.includes(':')?relationships.root.name.split(':')[0]+':':'';
-      newRels.push(`<${relPrefix}Relationship Id="${id}" Type="${escapeXml(link.type)}" Target="${escapeXml(path.posix.relative(path.posix.dirname(owner),media))}"/>`);
-      for(const node of needs){const attribute=node.attrs.find(a=>OFFICE_REL_NAMESPACES.has(a.uri)&&a.local==='link'&&a.value===link.id);edits.push({offset:node.end-(node.selfClosing?2:1),value:` ${attribute.prefix}:embed="${id}"`});}
+      const newRel=`<${relPrefix}Relationship Id="${id}" Type="${escapeXml(link.type)}" Target="${escapeXml(path.posix.relative(path.posix.dirname(owner),media))}"/>`;
+      admit(Buffer.byteLength(newRel));newRels.push(newRel);
+      for(const node of needs){const attribute=node.attrs.find(a=>OFFICE_REL_NAMESPACES.has(a.uri)&&a.local==='link'&&a.value===link.id);admit(attribute.prefix.length+id.length+PLANNED_EDIT_OVERHEAD);
+        // Copied through a Buffer: the prefix may be a slice that keeps the whole slide XML alive.
+        edits.push({offset:node.end-(node.selfClosing?2:1),value:Buffer.from(` ${attribute.prefix}:embed="${id}"`).toString()});}
     }
-    for(const edit of edits.sort((a,b)=>b.offset-a.offset))xml=xml.slice(0,edit.offset)+edit.value+xml.slice(edit.offset);
-    if(newRels.length){rels=rels.slice(0,relationships.rootClose)+newRels.join('')+rels.slice(relationships.rootClose);updates.set(part,Buffer.from(rels));updates.set(owner,Buffer.from(xml));}
+    edits.sort((a,b)=>b.offset-a.offset);
+    if(newRels.length){rels=rels.slice(0,relationships.rootClose)+newRels.join('')+rels.slice(relationships.rootClose);updates.set(part,Buffer.from(rels));ownerEdits.set(owner,{edits,size:edits.reduce((size,edit)=>size+edit.value.length,Buffer.byteLength(xml))});}
   }
   if(!additions.length)return null;
   const typesEntry=locate('[Content_Types].xml');let types=yield typesEntry;const parsedTypes=partXml(types);if(parsedTypes.root.uri!==CONTENT_NS||parsedTypes.root.local!=='Types'||parsedTypes.root.selfClosing)throw invalid('invalid_content_types');
   const prefix=parsedTypes.root.name.includes(':')?parsedTypes.root.name.split(':')[0]+':':'';
   const newTypes=contentOverrides.map(item=>`<${prefix}Override PartName="/${escapeXml(item.name)}" ContentType="${item.mime}"/>`).join('');
   types=types.slice(0,parsedTypes.rootClose)+newTypes+types.slice(parsedTypes.rootClose);updates.set(typesEntry.name,Buffer.from(types));
-  return {updates,additions};
+  return {updates,ownerEdits,additions};
 }
 function pictureLinks(links) { return links.filter(link=>/\/image$/u.test(link.type)); }
 function addPictureCopies(buffer, originalLinks, pictureData) {
   const links=pictureLinks(originalLinks);if(!links.length)return buffer;
-  const entries=readArchive(buffer),plan=planPictureCopies(links,partFinder(entries),pictureData);
+  const entries=readArchive(buffer),find=partFinder(entries),plan=planPictureCopies(links,find,pictureData);
   let step=plan.next();while(!step.done)step=plan.next(decoder.decode(inflate(step.value)));
-  return step.value?rebuildArchive(entries,step.value.updates,step.value.additions):buffer;
+  if(!step.value)return buffer;
+  const {updates,ownerEdits,additions}=step.value;
+  for(const [name,{edits}] of ownerEdits)if(!updates.has(name))updates.set(name,Buffer.from(applyOwnerEdits(decoder.decode(inflate(find(name))),edits)));
+  return rebuildArchive(entries,updates,additions);
 }
 function rewriteLinks(buffer, documentPath, replacements, options = {}) {
   try {
@@ -356,6 +372,7 @@ function rewriteLinks(buffer, documentPath, replacements, options = {}) {
 
 const MAX_RELS_TOTAL = 64 * 1024 * 1024;
 const MAX_CENTRAL_DIRECTORY = 32 * 1024 * 1024;
+const MAX_PLANNED_BYTES = 64 * 1024 * 1024;
 const PARALLEL_PARTS = 8;
 const COPY_CHUNK = 256 * 1024;
 const U32 = 0xffffffff;
@@ -423,21 +440,31 @@ async function readExact(handle, position, length) {
   return buffer;
 }
 // Forward reader with one read-ahead window. Each refill allocates a new
-// buffer, so a chunk already handed to a writer is never overwritten.
+// buffer, so a chunk already handed to a writer is never overwritten. The
+// window only moves forward: a position before it (the directory may list
+// entries in any order) is read exactly, without read-ahead, so no order makes
+// the total read more than a small multiple of the file.
 function createRangeReader(handle, fileSize) {
   let start = 0, window = Buffer.alloc(0);
+  const readBehind = (position, length) => {
+    if (position + length > fileSize) throw invalid();
+    return readExact(handle, position, length);
+  };
   const fill = async (position, length) => {
     if (position + length > fileSize) throw invalid();
     window = await readExact(handle, position, Math.min(Math.max(length, COPY_CHUNK), fileSize - position)); start = position;
   };
   return {
     async read(position, length) {
-      if (position < start || position + length > start + window.length) await fill(position, length);
+      if (position < start) return readBehind(position, length);
+      if (position + length > start + window.length) await fill(position, length);
       return window.subarray(position - start, position - start + length);
     },
-    // Between 1 and `max` bytes at `position`: whatever the window holds.
+    // Between 1 and `max` bytes at `position`: whatever the window holds, or
+    // one chunk when the position is behind it.
     async some(position, max) {
-      if (position < start || position >= start + window.length) await fill(position, 1);
+      if (position < start) return readBehind(position, Math.min(max, COPY_CHUNK));
+      if (position >= start + window.length) await fill(position, 1);
       return window.subarray(position - start, Math.min(position - start + max, window.length));
     },
   };
@@ -550,25 +577,30 @@ function outputDirectoryEnd(count, size, offset) {
   locator.writeUInt32LE(0x07064b50); locator.writeBigUInt64LE(BigInt(offset + size), 8); locator.writeUInt32LE(1, 16);
   return Buffer.concat([record, locator, end]);
 }
-// The new contents of every part the rewrite changes, and any added pictures.
+// What the rewrite changes: new contents for relationship parts, content types
+// and added pictures, and edits for slides, whose XML is read again and
+// rewritten only when it is written out. Everything the plan keeps, apart from
+// the caller's picture bytes, counts towards MAX_PLANNED_BYTES.
 async function planArchiveRewrite(archive, links, linkedParts, replacements, options) {
-  const updates = new Map(), rewritten = new Map(); let additions = [];
-  for (const [name, part] of linkedParts) { const xml = rewritePartTargets(part.xml, part.links, replacements); rewritten.set(name, xml); updates.set(name, Buffer.from(xml)); }
+  const updates = new Map(); let ownerEdits = new Map(), additions = [], planned = 0;
+  const admit = bytes => { planned += bytes; if (planned > MAX_PLANNED_BYTES) throw invalid('rewrite_plan_too_large'); };
+  for (const [name, part] of linkedParts) { const xml = rewritePartTargets(part.xml, part.links, replacements); admit(Buffer.byteLength(xml)); updates.set(name, Buffer.from(xml)); }
   const pictures = options.portablePictures === true ? pictureLinks(links) : [];
   if (pictures.length) {
     const find = partFinder(archive.entries.map(entry => ({ name: entry.path, uncompressedSize: entry.size, source: entry })));
-    const plan = planPictureCopies(pictures, find, options.assetBytes || options.pictureData || Object.create(null));
+    const plan = planPictureCopies(pictures, find, options.assetBytes || options.pictureData || Object.create(null), admit);
     let step = plan.next();
-    while (!step.done) step = plan.next(rewritten.get(step.value.name) ?? await readArchiveXml(archive, step.value.source));
-    if (step.value) { for (const [name, bytes] of step.value.updates) updates.set(name, bytes); additions = step.value.additions; }
+    while (!step.done) step = plan.next(updates.get(step.value.name)?.toString() ?? await readArchiveXml(archive, step.value.source));
+    if (step.value) { for (const [name, bytes] of step.value.updates) updates.set(name, bytes); ({ ownerEdits, additions } = step.value); }
   }
   for (const [name, bytes] of updates) if (/\.(?:xml|rels)$/iu.test(name) && bytes.length > MAX_XML) throw invalid('relationship_part_too_large');
-  return { updates, additions };
+  for (const { size } of ownerEdits.values()) if (size > MAX_XML) throw invalid('relationship_part_too_large');
+  return { updates, ownerEdits, additions };
 }
 async function copyRange(reader, output, position, length) {
   for (const end = position + length; position < end;) { const chunk = await reader.some(position, end - position); await output.write(chunk); position += chunk.length; }
 }
-async function writeRewrittenArchive(handle, archive, { updates, additions }, output) {
+async function writeRewrittenArchive(handle, archive, { updates, ownerEdits, additions }, output) {
   const { records, offset: directoryOffset } = await readRawDirectory(handle, archive.fileSize, archive.entries);
   const reader = createRangeReader(handle, directoryOffset), centrals = [], ranges = []; let copied = 0;
   const emit = async (rawLocal, rawCentral, flags, method, bytes) => {
@@ -579,13 +611,17 @@ async function writeRewrittenArchive(handle, archive, { updates, additions }, ou
   for (const [index, entry] of archive.entries.entries()) {
     const start = entry.localHeaderOffset, fixed = await reader.read(start, 30);
     if (fixed.readUInt32LE(0) !== 0x04034b50 || fixed.readUInt16LE(6) !== entry.flags || fixed.readUInt16LE(8) !== entry.method || fixed.readUInt16LE(26) !== entry.nameBytes.length) throw invalid();
-    const headerLength = 30 + entry.nameBytes.length + fixed.readUInt16LE(28), raw = Buffer.from(await reader.read(start, headerLength)), dataStart = start + headerLength;
-    if (!raw.subarray(30, 30 + entry.nameBytes.length).equals(entry.nameBytes) || dataStart + entry.compressedSize > directoryOffset) throw invalid();
-    // Overlapping entries could make the output far larger than the source, so
-    // the running total is bounded here and the ranges are compared at the end.
-    ranges.push([start, dataStart + entry.compressedSize]); copied += entry.compressedSize;
+    const headerLength = 30 + entry.nameBytes.length + fixed.readUInt16LE(28);
+    // Overlapping entries could make the reads and the output far larger than
+    // the source, so the running total of headers and data is bounded before
+    // they are read, and the ranges are compared at the end.
+    copied += headerLength + entry.compressedSize;
     if (copied > directoryOffset) throw invalid();
-    const bytes = updates.get(entry.path);
+    const raw = Buffer.from(await reader.read(start, headerLength)), dataStart = start + headerLength;
+    if (!raw.subarray(30, 30 + entry.nameBytes.length).equals(entry.nameBytes) || dataStart + entry.compressedSize > directoryOffset) throw invalid();
+    ranges.push([start, dataStart + entry.compressedSize]);
+    const edits = updates.has(entry.path) ? null : ownerEdits.get(entry.path)?.edits;
+    const bytes = edits ? Buffer.from(applyOwnerEdits(await readArchiveXml(archive, entry), edits)) : updates.get(entry.path);
     if (bytes) { await emit(raw, records[index], entry.flags, entry.method, bytes); continue; }
     const offset = output.size;
     await output.write(outputLocalHeader(raw, entry.flags, entry.crc32, entry.compressedSize, entry.size));
@@ -598,13 +634,19 @@ async function writeRewrittenArchive(handle, archive, { updates, additions }, ou
   const offset = output.size, central = Buffer.concat(centrals);
   await output.write(central); await output.write(outputDirectoryEnd(centrals.length, central.length, offset));
 }
-function isSameSource(stats, identity) { return ['dev', 'ino', 'size', 'mtimeMs'].every(key => stats[key] === identity[key]); }
+const SOURCE_IDENTITY_KEYS = ['dev', 'ino', 'size', 'mtimeMs'];
+function isSameSource(stats, identity) { return SOURCE_IDENTITY_KEYS.every(key => stats[key] === identity[key]); }
+function hasSourceIdentity(archive) { return SOURCE_IDENTITY_KEYS.every(key => Number.isFinite(archive.sourceIdentity?.[key])) && archive.sourceIdentity.size === archive.fileSize; }
 /**
  * rewriteLinks for an open zip-reader.js archive: one forward pass that copies
  * every unchanged entry's raw bytes in bounded chunks and hashes the output on
  * the way. Output bytes equal rewriteLinks' for the same input; ZIP64 input,
  * which rewriteLinks refuses, stays valid. A document without links is copied
  * byte for byte.
+ *
+ * The file is opened a second time for the copy, so the handle must carry a
+ * complete `sourceIdentity` (openZipArchiveAsync) to prove it is the same file.
+ * A handle without one (openZipArchive) is refused before anything is written.
  *
  * `writer` is an async function, a Writable (not ended here), or null to only
  * compute the fingerprint. When this rejects, discard what the writer received.
@@ -615,11 +657,12 @@ function isSameSource(stats, identity) { return ['dev', 'ino', 'size', 'mtimeMs'
  */
 async function rewriteLinksToStream(archive, documentPath, replacements, writer = null, options = {}) {
   assertArchiveHandle(archive);
+  if (!hasSourceIdentity(archive)) throw invalid('source_identity_required');
   const output = createOutput(writer); let handle = null;
   try {
     handle = await fs.promises.open(options.sourcePath || documentPath, fs.constants.O_RDONLY | O_NOFOLLOW);
     const before = await handle.stat();
-    if (!before.isFile() || before.size !== archive.fileSize || archive.sourceIdentity && !isSameSource(before, archive.sourceIdentity)) throw invalid('source_changed');
+    if (!before.isFile() || !isSameSource(before, archive.sourceIdentity)) throw invalid('source_changed');
     const { links, linkedParts } = await readArchiveLinks(archive, documentPath, { keepXml: true });
     if (!links.length) await copyRange(createRangeReader(handle, before.size), output, 0, before.size);
     else {
