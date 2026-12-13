@@ -14672,7 +14672,7 @@ async function pauseWatcherCoordinatorForPackage(projectId) {
   // presentation reader, or time out with its physical work still retiring.
   // The pre-package scan already owns scanInFlight here.
   if (!drained) return false;
-  while (typeof hasActivePackageInputMutation === 'function' && hasActivePackageInputMutation(projectId)) {
+  while (typeof hasActivePackageInputMutation === 'function' && hasActivePackageInputMutation(projectId, { preScan: true })) {
     const remaining = deadline - Date.now();
     if (remaining <= 0) return false;
     await new Promise(resolve => setTimeout(resolve, Math.min(200, remaining)));
@@ -26181,7 +26181,10 @@ async function queryIllustratorActiveState(projectId, activationToken, accountCu
 async function initializeIllustratorActivationScope(projectId, activationToken) {
   const queryResult = await queryIllustratorActiveState(projectId, activationToken); if (queryResult.stale || !getFreshActiveWatchingProject(projectId, activationToken)) return null;
   const updated = updateIllustratorActivationScope(projectId, activationToken, queryResult, true); if (!updated || !updated.ready) return updated;
-  await applyLiveAppEvidenceRefresh(projectId, createIllustratorLiveEvidenceRecords(projectId, queryResult.activeState, updated.project), activationToken);
+  // The initial reading can overlap package recovery. Once it publishes
+  // evidence, both package drains must wait for any resulting scans.
+  await trackPackageInputMutation(projectId, applyLiveAppEvidenceRefresh(projectId,
+    createIllustratorLiveEvidenceRecords(projectId, queryResult.activeState, updated.project), activationToken));
   observeIllustratorWorkingSourceContinuation(projectId, activationToken, queryResult);
   return updated;
 }
@@ -26195,7 +26198,11 @@ function admitIllustratorSourcesForProject(projectId, filePaths) {
   // drains count it, without queueing behind (or awaiting) the caller.
   if (revised?.status === 'ready') {
     const state = getWatcherCoordinator(projectId).snapshot(projectId);
-    if (!state.cancelled && !state.packageScanActive) pollPsForProjectCore(projectId, activationToken, null);
+    // During restart the old watcher stays cancelled until activation reads
+    // finish. A package reading can already have recovered the new scope.
+    const recoveredActivation = activationToken !== null && revised.activationToken === activationToken &&
+      revised.baselineFlag === 'recovered';
+    if (!state.packageScanActive && (!state.cancelled || recoveredActivation)) pollPsForProjectCore(projectId, activationToken, null);
   }
   return revised;
 }
@@ -26833,7 +26840,12 @@ async function pollPsForProjectCore(projectId, activationToken = null, watcherGe
     const polledApps = [];
 
     // --- Illustrator ---
+    // A standalone recovery reading can race the package scan's own reading.
+    // Admissions start in ready scope and coordinated polls own a ticket.
+    inProgressEntry.awaitingRecoveryRead = watcherGeneration === null &&
+      getIllustratorActivationScope(projectId, activationToken)?.status === 'recovering-explicit';
     const illustratorQuery = await queryIllustratorActiveState(projectId, activationToken, accountCurrent);
+    inProgressEntry.awaitingRecoveryRead = false;
     if (illustratorQuery.stale || !pollCurrent()) return;
     if (!getIllustratorSnapshotFailureReason(illustratorQuery)) {
       await refreshWorkingSourceLocators(projectId, (illustratorQuery.activeState?.documents || []).map(doc => doc.documentPath),
@@ -27226,8 +27238,14 @@ function stopPsPolling(projectId) {
     psPollers.delete(projectId);
   }
   psPollerStarting.delete(projectId);
-  psInProgress.delete(projectId);
-  clearPsInProgressEntry(projectId);
+  // Replacing the previous watcher after activation must not retire an
+  // admission refresh already running under the new token. A real stop
+  // removes the token before stopping the poller.
+  const refresh = psInProgressEntries.get(projectId);
+  if (!refresh || refresh.activationToken !== watchingActivationTokens.get(projectId)) {
+    psInProgress.delete(projectId);
+    clearPsInProgressEntry(projectId);
+  }
   for (const key of [...liveAppDiagnosticLogTimestamps.keys()]) {
     if (key.startsWith(`${projectId}:`)) liveAppDiagnosticLogTimestamps.delete(key);
   }
@@ -30826,6 +30844,9 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
       allowPaused: options.allowPausedBaseline === true,
       baselineReservation: options.baselineReservation,
     });
+  // Ordinary PSD readers arbitrate competing pre-scan repairs through their
+  // output holds. Review and Package still wait for physical retirement.
+  scanLifecycle.ordinaryPsd = ext === '.psd' && !manual && !verificationScan && !baselineScan && !options.addFilesAttempt;
   if ((options.baselineReservation || baselineObserverOnly) && !baselineScan) {
     workingSourceScanOperations.delete(scanLifecycle);
     if (leaseKey && workingSourceScanLeases.get(leaseKey) === scanLease) workingSourceScanLeases.delete(leaseKey);
@@ -32930,7 +32951,7 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
   const activation = activateSingleWatchingProject(projectId, settings, { preserveWatchStartedAt });
   if (!activation) return null;
   const { activationToken, projectSnapshot } = activation;
-  await trackPackageInputMutation(projectId, initializeIllustratorActivationScope(projectId, activationToken));
+  await initializeIllustratorActivationScope(projectId, activationToken);
   if (!getFreshActiveWatchingProject(projectId, activationToken)) return null;
 
   // Replace any prior watcher before the initial lsof snapshot, then account
@@ -36700,11 +36721,12 @@ function findEmbeddedPsdLinkedFileMatch(file, linkedFiles) {
 // Use the owners' lifetimes, not the replaceable source lease or a snapshot
 // of its promise. In particular the inner workingSourceScanOperations entry
 // survives a bounded scan's timeout/cancellation until its work settles.
-function hasActivePackageInputMutation(projectId, pendingReviewDeckKeys = null) {
-  if (psInProgressEntries.has(projectId) || workingFileChoiceOperations.has(projectId) ||
+function hasActivePackageInputMutation(projectId, { preScan = false, pendingReviewDeckKeys = null } = {}) {
+  const refresh = psInProgressEntries.get(projectId);
+  if ((refresh && !(preScan && refresh.awaitingRecoveryRead)) || workingFileChoiceOperations.has(projectId) ||
       (activeAddFilesOperations.has(projectId) && !pendingNativeAddFilesPickers.has(projectId))) return true;
   for (const operation of workingSourceScanOperations) {
-    if (operation.projectId === projectId) return true;
+    if (operation.projectId === projectId && !(preScan && operation.ordinaryPsd)) return true;
   }
   for (const turn of presentationExtractions.values()) {
     if (turn.projectId !== projectId) continue;
@@ -36729,13 +36751,32 @@ function hasInFlightPackageInputScan(projectId, pendingReviewDeckKeys = null) {
   return scanInFlight.has(projectId) ||
     hasInFlightAssetBaselineScan(projectId) ||
     figmaCommitInProgress.has(projectId) ||
-    (typeof hasActivePackageInputMutation === 'function' && hasActivePackageInputMutation(projectId, pendingReviewDeckKeys));
+    (typeof hasActivePackageInputMutation === 'function' && hasActivePackageInputMutation(projectId, { pendingReviewDeckKeys }));
 }
 
-async function waitForPackageInputScans(projectId, timeoutMs = PACKAGE_SCAN_WAIT_TIMEOUT_MS, pendingReviewDeckKeys = null) {
+async function waitForPackageInputScans(projectId, timeoutMs = PACKAGE_SCAN_WAIT_TIMEOUT_MS, review = null) {
   const scanWaitStart = Date.now();
-  while (hasInFlightPackageInputScan(projectId, pendingReviewDeckKeys)) {
-    if (pendingReviewDeckKeys?.size) return false;
+  while (hasInFlightPackageInputScan(projectId, review?.pendingReviewDeckKeys)) {
+    // Review can report an existing refusal without waiting for cleanup.
+    // A pre-scan still settling retains precedence, even after its deadline.
+    if (review && !scanInFlight.has(projectId)) {
+      if (incompletePackageScans.has(projectId) || review.pendingReviewDeckKeys.size) return false;
+      // A timed-out worker may still own its output cleanup. Only its exact
+      // failed receipt can explain an unanswered choice while it retires.
+      let project, pendingKeys;
+      for (const lease of workingSourceScanLeases.values()) {
+        const scan = lease.workingSourceScan;
+        if (!lease.manual || lease.state !== 'timed-out' || scan?.projectId !== projectId) continue;
+        project ||= getProjectByIdFast(projectId);
+        if (!project) break;
+        const receipt = project.workingSourceVerification?.[scan.key];
+        if (receipt?.status !== 'failed' || !WORKING_FILE_VERIFICATION_TIMEOUT_REASONS.has(receipt.reason)) continue;
+        pendingKeys ||= new Set(getWorkingFileChoiceObligations(project).pending.map(([key]) => key));
+        if (!pendingKeys.has(scan.key) || !scan.ownsReceipt(project)) continue;
+        review.workingFileChoices = getWorkingFileChoicePresentation(project);
+        return false;
+      }
+    }
     const remaining = timeoutMs - (Date.now() - scanWaitStart);
     if (remaining <= 0) return false;
     await new Promise(resolve => setTimeout(resolve, Math.min(200, remaining)));
@@ -39083,10 +39124,21 @@ registerTrustedIpcHandler('projects:prepare-package-review', async (event, proje
   }
   const scanWaitStartedAt = Date.now();
   const pendingReviewDeckKeys = new Set();
+  const reviewWait = { pendingReviewDeckKeys };
   // An active reader with earlier media choices gets the existing blocked
   // review. The pinned deck forces a non-materializable manifest, never a token.
-  if (!await waitForPackageInputScans(projectId, PACKAGE_SCAN_WAIT_TIMEOUT_MS, pendingReviewDeckKeys) && !pendingReviewDeckKeys.size) {
+  const drained = await waitForPackageInputScans(projectId, PACKAGE_SCAN_WAIT_TIMEOUT_MS, reviewWait);
+  if (incompletePackageScans.has(projectId) && !scanInFlight.has(projectId)) {
+    clearVerifiedPsdProofHandoffsForProject(projectId);
+    return createPackageReviewErrorResult(projectId, 'package_scan_incomplete');
+  }
+  if (!drained && !pendingReviewDeckKeys.size) {
     if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(projectId, preScanProofToken);
+    if (reviewWait.workingFileChoices) {
+      if (!isPackageReviewAuthorizationCurrent(accountAuthorization)) return { error: 'package_review_changed' };
+      invalidatePackageReviewForProject(projectId);
+      return { error: 'working_file_choice_required', projectId, workingFileChoices: reviewWait.workingFileChoices };
+    }
     // A package scan still waiting on a long Figma read says so.
     const figmaReadBytes = getFigmaPrePackageReadProgress(projectId);
     if (figmaReadBytes !== null) return figmaStillReadingResult(figmaReadBytes);
@@ -39094,10 +39146,6 @@ registerTrustedIpcHandler('projects:prepare-package-review', async (event, proje
       failurePhase: 'package-input-scan-wait',
       phaseElapsedMs: Math.max(0, Date.now() - scanWaitStartedAt),
     });
-  }
-  if (incompletePackageScans.has(projectId)) {
-    clearVerifiedPsdProofHandoffsForProject(projectId);
-    return createPackageReviewErrorResult(projectId, 'package_scan_incomplete');
   }
   if (packageInFlight) {
     if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(projectId, preScanProofToken);
