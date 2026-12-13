@@ -198,6 +198,7 @@ const NATIVE_HELPER_SOURCE_FILES = Object.freeze([
   'PdfAiParser.swift',
   'PackageOps.swift',
   'WatchOps.swift',
+  'FsEventsOps.swift',
 ]);
 // Must stay token-for-token identical to scripts/build-native-helper.sh.
 const NATIVE_HELPER_SWIFTC_ARGS = Object.freeze([
