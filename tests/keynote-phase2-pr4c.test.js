@@ -155,7 +155,7 @@ function loadMain({ extra = {}, code = [] } = {}) {
   const context = vm.createContext({
     ...safety, Buffer, URL, crypto, path, fs: guardedFs, setImmediate, setTimeout, clearTimeout, structuredClone, process,
     realpathSync: fs.realpathSync.native, console: { log() {}, warn() {}, error() {} },
-    require: createRequire(mainFile), inspectOoxmlLinks: () => [],
+    require: createRequire(mainFile),
     nativeWatcherBridge: { usesBuiltinChildProcess: require('../parsers/native-watcher-bridge').usesBuiltinChildProcess },
     exec: childProcess.exec, execFile: childProcess.execFile, execFileSync: childProcess.execFileSync,
     execFileAsync: async () => { throw new Error('unexpected child process'); },
@@ -170,10 +170,10 @@ function loadMain({ extra = {}, code = [] } = {}) {
   });
   const packageCode = code.length ? '' : 'class PackageReviewChangedError extends Error {}\nclass PackageTransactionInvariantError extends Error {}';
   vm.runInContext([
-    ...mainSource.split('\n').filter(line => /^const \{[^}]*\} = require\('\.\/parsers\/(?:linked-asset-matcher|xml-path|admission-budgets|zip-reader)'\);$/.test(line)),
+    ...mainSource.split('\n').filter(line => /^const \{[^}]*\} = require\('\.\/parsers\/(?:linked-asset-matcher|xml-path|admission-budgets|zip-reader|ooxml-links)'\);$/.test(line)),
     section('const canUseHardenedProcessFallback', '// Every extension any live'),
     section('function getWorkingSourceDiskIdentity(', '// The structural checks of a stored'),
-    section('const STRICT_ZIP_ASSET_BASELINE_EXTENSIONS', '// A slot includes retiring IO.'),
+    section('const POWERPOINT_DOCUMENT_EXTENSIONS', '// A slot includes retiring IO.'),
     section('const ZIP_INSPECTION_MESSAGE', '/**\n * Extract linked/embedded asset paths'),
     section('async function extractLinkedAssets(', '/**\n * v2.2.7: Photoshop AppleScript extractor.'),
     section('async function extractLinkedAssetsIdml(', 'function markExistingBaselineAssetMetadata('),
@@ -220,7 +220,9 @@ function loadWorkingChoices(project) {
     section('async function getBoundedWorkingSourceContinuationDigest(', 'function sameAssetBaselineSourcePhysicalIdentity('),
     section('async function runScanOnOpen(', 'function scheduleOwnedSaveScan('),
     section('function getPackageFileDisplayName(', 'function isScanOnSaveEmbeddedPsdFile('),
-    section('function getPackageReviewManifestEntry(', 'function readStablePackageReviewBuffer('),
+    section('function getPackageReviewManifestEntry(', 'function readStablePsdForPackageReview('),
+    section('function getStablePackageReviewSourceContentFingerprint(', 'function getEmbeddedPsdResourceFingerprint('),
+    section('class PresentationFontLinkError extends Error', 'class FontOperationStaleError extends Error'),
     section('function getPackageReviewEntryStatus(', 'async function captureChoiceChangedPresentations('),
     section('async function buildCanonicalPackageReviewManifest(', 'function cleanExpiredPackageReviewTokens('),
   ], extra: {
@@ -248,6 +250,7 @@ function loadWorkingChoices(project) {
     bindEmbeddedPsdPackageReviewResources() {}, isIllustratorPackageVerificationIncomplete: () => false,
     getUnsatisfiedWorkingPsdOutputEntries: () => new Set(), getMismatchedPsdOutputEntries: () => [],
     inferProjectFileRole: () => 'source', evaluateFontHandoff: () => null, planFontOutputs: () => null,
+    isGatedFontPath: require('../parsers/font-handoff').isGatedFontName,
     getReviewedPackageFolderName: () => 'Package', getSkippedExistingPresentationMediaSuppression: () => undefined,
     normalizePresentationMediaOccurrences: () => [], getUnchosenChangedPresentationOutputs: () => ({ names: [] }),
     areProofDependentLegacyPsdsConsistentForReview: () => true, PACKAGE_PRESENTATION_EXTENSIONS: new Set(['.key']),
