@@ -1166,3 +1166,64 @@ test('an Illustrator query without an account predicate behaves as before, and w
   assert.deepEqual(Object.entries(lapsed), [['stale', true]]);
   assert.deepEqual(queries, [AI_SCRIPT]);
 });
+
+// --- 13. Review round 3: no script starts once access lapses while its file is written (B3) ---
+
+// The production script runner over a recorded file system and launcher.
+function withProductionScriptRunner(f, writeFile) {
+  const calls = [];
+  Object.assign(f.context, {
+    os: { tmpdir: () => '/synthetic' }, TEMP_SCRIPT_DIR_PREFIX: 'test-', TEMP_SCRIPT_DIR_MODE: 0o700, TEMP_SCRIPT_FILE_MODE: 0o600,
+    fs: { mkdtempSync: () => '/synthetic/private', chmodSync() {}, promises: {
+      writeFile: async file => { calls.push(`write ${path.basename(file)}`); await writeFile(); },
+      rm: async directory => { calls.push(`remove ${directory}`); },
+    } },
+    execFileAsync: async (file, args, options) => {
+      calls.push(`${file} ${path.basename(args.at(-1))} ${Object.keys(options)}`);
+      return { stdout: '' };
+    },
+  });
+  vm.runInContext(['safeTempScriptName', 'runOsascriptInPrivateTemp'].map(fn).join(''), f.context);
+  return calls;
+}
+
+for (const [app, script] of [['Illustrator', AI_SCRIPT], ['Photoshop', 'crate-ps-poll.applescript'], ['InDesign', 'crate-indd-poll.applescript']]) {
+  test(`${app} polling starts no script once access changes while the script file is written`, async () => {
+    for (const mode of ACCOUNT_STATES) {
+      const account = syntheticAccount(), gate = deferred(), records = [];
+      const { f } = liveAppFixture(account, async () => {}, { native: name => (name === app ? [`Adobe ${app}`] : []) });
+      const calls = withProductionScriptRunner(f, () => gate.promise);
+      Object.assign(f.context, {
+        PS_DOJAVASCRIPT: '', psDoJavascriptAS: () => '', INDD_APPLESCRIPT: '', beginInDesignObservation: () => 1,
+        parseInDesignActiveSessionOutput: () => ({ documents: [], links: [] }), parseDependableInDesignBaselineSnapshot() {},
+        createInDesignLiveEvidenceRecords: () => [],
+        recordLiveAppStatusBreadcrumb: (_projectId, family) => records.push(family),
+        logLiveAppEvidenceUnavailable: family => records.push(`log ${family}`),
+      });
+      const polling = f.context.pollPsForProject(PROJECT, 1);
+      await settle();
+      assert.equal(calls.length, 1, 'the poll is waiting for its script file');
+      const before = records.length;
+      account.change(mode);
+      gate.release();
+      await polling;
+      const started = calls.filter(call => call.startsWith('/usr/bin/osascript'));
+      assert.deepEqual(started, mode === 'valid' ? [`/usr/bin/osascript ${script} timeout,encoding`] : [], mode);
+      assert.equal(calls.at(-1), 'remove /synthetic/private', 'the private folder is always removed');
+      assert.equal(records.length > before, mode === 'valid', 'nothing is recorded or logged after access changed');
+      assert.deepEqual(f.logs, []);
+    }
+  });
+}
+
+test('a script caller without a predicate runs as before, and a lapsed one gets a coded cancellation', async () => {
+  const f = fixture(), calls = withProductionScriptRunner(f, async () => {});
+  const run = options => f.context.runOsascriptInPrivateTemp(() => ({ 'a.js': '' }), 'a.js', options);
+  const ran = ['write a.js', '/usr/bin/osascript a.js timeout', 'remove /synthetic/private'];
+  await run({ language: 'JavaScript', timeout: 1 });
+  assert.deepEqual(calls.splice(0), ran);
+  await run({ timeout: 1, isCurrent: () => true });
+  assert.deepEqual(calls.splice(0), ran, 'the predicate is not passed to the launcher');
+  await assert.rejects(run({ timeout: 1, isCurrent: () => false }), { code: 'CRATE_SCRIPT_CANCELLED' });
+  assert.deepEqual(calls, ['write a.js', 'remove /synthetic/private']);
+});

@@ -458,7 +458,7 @@ function safeTempScriptName(name) {
 }
 
 async function runOsascriptInPrivateTemp(buildScripts, entryScriptName, options = {}) {
-  const { language, ...executionOptions } = options;
+  const { language, isCurrent, ...executionOptions } = options;
   if (language !== undefined && language !== 'JavaScript') throw new Error('Unsupported temporary script language');
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), TEMP_SCRIPT_DIR_PREFIX));
   const resolveScriptPath = (name) => path.join(tempDir, safeTempScriptName(name));
@@ -482,6 +482,10 @@ async function runOsascriptInPrivateTemp(buildScripts, entryScriptName, options 
       throw new Error('Missing temporary entry script');
     }
 
+    // The caller's right to run this can lapse while the files above are written.
+    if (typeof isCurrent === 'function' && !isCurrent()) {
+      throw Object.assign(new Error('Temporary script cancelled'), { code: 'CRATE_SCRIPT_CANCELLED' });
+    }
     return await execFileAsync('/usr/bin/osascript', [...(language ? ['-l', language] : []), entryScriptPath], executionOptions);
   } finally {
     await fs.promises.rm(tempDir, { recursive: true, force: true }).catch(() => {});
@@ -26097,7 +26101,7 @@ async function queryIllustratorActiveState(projectId, activationToken, accountCu
   const running = await isIllustratorRunningForLiveEvidence(projectId, activationToken, accountCurrent); if (running === null || !stillCurrent()) return { stale: true };
   if (running === 'failed') return { running: true, errorCategory: 'illustrator-query-failed', activeState: parseIllustratorActiveSessionOutput('') };
   if (!running) return { running: false, activeState: parseIllustratorActiveSessionOutput('STATUS\tno-documents\nCOMPLETE\t0\t0') };
-  try { const { stdout } = await runOsascriptInPrivateTemp(() => ({ 'crate-ai-active-session.applescript': AI_ACTIVE_SESSION_APPLESCRIPT }), 'crate-ai-active-session.applescript', { timeout: 10000, encoding: 'utf8' });
+  try { const { stdout } = await runOsascriptInPrivateTemp(() => ({ 'crate-ai-active-session.applescript': AI_ACTIVE_SESSION_APPLESCRIPT }), 'crate-ai-active-session.applescript', { timeout: 10000, encoding: 'utf8', isCurrent: stillCurrent });
     if (!stillCurrent()) return { stale: true }; return { running: true, outputEmpty: !String(stdout || '').trim(), activeState: parseIllustratorActiveSessionOutput(stdout) }; }
   catch (error) { if (!stillCurrent()) return { stale: true }; logLiveAppEvidenceUnavailable('Illustrator', error); return { running: true, errorCategory: getSafeLiveAppUnavailableReason(error), activeState: parseIllustratorActiveSessionOutput('') }; }
 }
@@ -26884,7 +26888,7 @@ async function pollPsForProjectCore(projectId, activationToken = null, watcherGe
             'crate-ps-poll.applescript': psDoJavascriptAS(resolveScriptPath('crate-ps-poll.js')),
           }),
           'crate-ps-poll.applescript',
-          { timeout: 10000, encoding: 'utf8' }
+          { timeout: 10000, encoding: 'utf8', isCurrent: pollCurrent }
         );
         if (!pollCurrent()) return;
         const psLines = psOut.split('\n').filter(Boolean);
@@ -26963,7 +26967,7 @@ async function pollPsForProjectCore(projectId, activationToken = null, watcherGe
         const { stdout: inddOut } = await runOsascriptInPrivateTemp(
           () => ({ 'crate-indd-poll.applescript': INDD_APPLESCRIPT }),
           'crate-indd-poll.applescript',
-          { timeout: 10000, encoding: 'utf8' }
+          { timeout: 10000, encoding: 'utf8', isCurrent: pollCurrent }
         );
         if (!pollCurrent()) return;
         const inddActiveState = parseInDesignActiveSessionOutput(inddOut);
