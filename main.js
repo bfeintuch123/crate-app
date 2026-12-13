@@ -27026,6 +27026,10 @@ async function pollPsForProjectCore(projectId, activationToken = null, watcherGe
 }
 
 async function pollPsForProject(projectId, activationToken = null) {
+  // This poll can wait behind another observer's ticket, such as a save being
+  // admitted. It belongs to the account that requested it: access that lapsed
+  // or changed during the wait ends it before it writes anything.
+  const assertAccountCurrent = accountSession ? captureAccountAuthorization() : null;
   return runBackgroundWatcherOperation(projectId, 'live-app', async (watcherGeneration) => {
     const activeEntry = psInProgressEntries.get(projectId);
     if (activeEntry) {
@@ -27038,6 +27042,8 @@ async function pollPsForProject(projectId, activationToken = null) {
         return;
       }
     }
+    try { assertAccountCurrent?.(); }
+    catch (_) { clearIllustratorContinuationSnapshot(projectId, activationToken); return; }
     return pollPsForProjectCore(projectId, activationToken, watcherGeneration);
   });
 }
@@ -27216,9 +27222,12 @@ async function pollLastUsedForProjectCore(projectId, activationToken = null, wat
 }
 
 async function pollLastUsedForProject(projectId, activationToken = null) {
-  return runBackgroundWatcherOperation(projectId, 'last-used', (watcherGeneration) => (
-    pollLastUsedForProjectCore(projectId, activationToken, watcherGeneration)
-  ));
+  // As in pollPsForProject: no write after the requesting account is retired.
+  const assertAccountCurrent = accountSession ? captureAccountAuthorization() : null;
+  return runBackgroundWatcherOperation(projectId, 'last-used', (watcherGeneration) => {
+    try { assertAccountCurrent?.(); } catch (_) { return undefined; }
+    return pollLastUsedForProjectCore(projectId, activationToken, watcherGeneration);
+  });
 }
 
 function startLastUsedPolling(projectId, activationToken = null) {

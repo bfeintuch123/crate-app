@@ -139,7 +139,7 @@ function fixture({ accepted = [], scanOnOpen = null, admitNew = true } = {}) {
   api.activateWatcherCoordinator(PROJECT);
   api.installWatcher(PROJECT, 1, ['/synthetic']);
   return {
-    api, clock, state, scans, logs, polls, handlers,
+    api, context, clock, state, scans, logs, polls, handlers,
     kinds: () => scans.map(entry => entry.kind),
     emit: (event, filePath, stats) => Promise.resolve(handlers[event](filePath, stats)),
     hold() { const gate = {}; gate.promise = new Promise(resolve => { gate.release = resolve; }); gates.push(gate); return gate; },
@@ -462,3 +462,47 @@ test('last-used polling reads NUL-delimited Spotlight output and keeps every pat
     { timeout: 15000, encoding: 'buffer', maxBuffer: 16 * 1024 * 1024 }]]);
   assert.deepEqual(staged, expected.map(filePath => [filePath, 'lastused-poll', true]));
 });
+
+// CI regression (provenance-dual-write 'chokidar deferred stat'): a change
+// admission held on a deferred stat makes the 500 ms live-app poll wait, so the
+// poll starts only after the account was retired.
+for (const mode of ['clock', 'generation', 'identity', 'valid']) {
+  test(`observers queued behind a deferred change stat write nothing after account retirement: ${mode}`, async () => {
+    const f = fixture(), account = { allowed: true, generation: 1, identity: { id: 'account-a' } };
+    let releaseStat, statStarted = false;
+    const writes = [];
+    Object.assign(f.context, {
+      accountSession: { canUseWorkspace: () => account.allowed, get generation() { return account.generation; },
+        snapshot: () => ({ identity: account.identity }) },
+      // Nothing stops watching here: access lapses before any account event arrives.
+      captureWatchingScanEvent: () => {
+        const assertCurrent = f.context.captureAccountAuthorization();
+        return { close() {}, current: () => { try { assertCurrent(); return true; } catch (_) { return false; } } };
+      },
+      isUnacceptedGenericChangeInCurrentWatchSession: () => new Promise(resolve => { releaseStat = () => resolve(true); statStarted = true; }),
+      mutateProject: (_projectId, mutate) => { const result = mutate({ files: [] }); if (result) writes.push('change'); return result; },
+      psInProgressEntries: new Map(), clearIllustratorContinuationSnapshot() {},
+      pollPsForProjectCore: async () => { writes.push('live-app'); },
+      pollLastUsedForProjectCore: async () => { writes.push('last-used'); },
+    });
+    vm.runInContext(['captureAccountAuthorization', 'pollPsForProject', 'pollLastUsedForProject'].map(fn).join(''), f.context);
+    f.clock.setTimeout(() => f.context.pollPsForProject(PROJECT, 1), 500);
+    f.clock.setTimeout(() => f.context.pollLastUsedForProject(PROJECT, 1), 500);
+    await f.clock.advance(10);
+    const changing = f.emit('change', AI);
+    await f.clock.advance(600);
+    assert.equal(statStarted, true);
+    const coordinator = f.api.getWatcherCoordinator(PROJECT);
+    assert.deepEqual([...coordinator.snapshot(PROJECT).pendingKinds], ['live-app', 'last-used']);
+    if (mode === 'clock') account.allowed = false;
+    if (mode === 'generation') account.generation++;
+    if (mode === 'identity') account.identity = { id: 'account-b' };
+    releaseStat();
+    await f.clock.advance(10000);
+    await changing;
+    assert.deepEqual(writes, mode === 'valid' ? ['change', 'live-app', 'last-used'] : []);
+    assert.deepEqual(f.kinds(), mode === 'valid' ? ['open'] : []);
+    assert.equal(coordinator.snapshot(PROJECT).running, false);
+    assert.deepEqual([...coordinator.snapshot(PROJECT).pendingKinds], []);
+  });
+}
