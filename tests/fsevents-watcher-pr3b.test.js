@@ -845,7 +845,7 @@ const PRODUCTION = [
 const DESKTOP = '/home/Desktop';
 
 // The whole main.js side: stream event in, parser scan or staged file out.
-function mainFixture({ accepted = [], directories = [], native = true, record = {} } = {}) {
+function mainFixture({ accepted = [], directories = [], bundles = [], native = true, record = {} } = {}) {
   const clock = createClock(), stream = recordedStreamClient();
   Object.assign(stream, record);
   const state = { accepted: new Set(accepted), files: accepted.map(filePath => ({ path: filePath })), birthAndMtime: clock.now(), excluded: new Set() };
@@ -867,9 +867,14 @@ function mainFixture({ accepted = [], directories = [], native = true, record = 
     fs: {
       existsSync: () => true, promises: memoryFiles().promises, realpathSync: { native: value => value },
       lstatSync(filePath) {
-        const directory = directories.includes(filePath);
+        const directory = directories.includes(filePath) || bundles.includes(filePath);
         return { isSymbolicLink: () => false, isDirectory: () => directory, isFile: () => !directory, nlink: directory ? 3 : 1 };
       },
+    },
+    require: name => {
+      assert.equal(name, './parsers/keynote-iwa');
+      return { isKeynoteDirectoryBundle: candidate => bundles.includes(candidate),
+        findKeynoteBundleRoot: require('../parsers/keynote-iwa').findKeynoteBundleRoot };
     },
     chokidar: { watch: paths => { const made = new FakeWatcher(paths); watchersMade.push(made); return made; } },
     canUseNativeFsEventsWatcher: () => native, fseventsClient: stream.client,
@@ -1081,9 +1086,10 @@ test('stopping closes the stream and the watcher together', async () => {
   assert.deepEqual([f.staged, f.clock.size()], [[], 0]);
 });
 
-test('runtime fallback retires native Keynote directories before handing regular files to chokidar', async () => {
+test('runtime fallback retires plain .key folders and hands valid bundles and regular files to chokidar', async () => {
   const bundle = '/work/Deck.key', local = DESKTOP + '/Local.key', archive = '/work/Archive.key', design = '/work/Design.ai';
-  const f = mainFixture({ accepted: [bundle, local, archive, design], directories: [bundle, local] });
+  const valid = '/work/Valid.key';
+  const f = mainFixture({ accepted: [bundle, local, archive, design, valid], directories: [bundle, local], bundles: [valid] });
   await settle();
   const subscription = f.context.acceptedSourceWatchSubscriptions.get(PROJECT);
   const membership = f.context.getWorkingSourceMembership(f.project);
@@ -1091,25 +1097,25 @@ test('runtime fallback retires native Keynote directories before handing regular
   assert.equal(subscription.nativeEvents, true);
   assert.equal(coverage(bundle).status, 'exact-enrolled');
   assert.equal(coverage(local).status, 'default-root');
-  assert.deepEqual(f.stream.opened[0].exactPaths, [archive, bundle, design]);
+  assert.deepEqual(f.stream.opened[0].exactPaths, [archive, bundle, design, valid]);
   assert.equal(f.stream.options.isAccepted(design), true); // warm the native index
 
   f.stream.onEnd('native_helper_exited');
   assert.equal(subscription.nativeEvents, false);
-  assert.deepEqual([...subscription.paths.values()], [archive, design]);
-  assert.deepEqual(f.watcher.added, [DESKTOP, archive, design]);
+  assert.deepEqual([...subscription.paths.values()], [archive, design, valid]);
+  assert.deepEqual(f.watcher.added, [DESKTOP, archive, design, valid]);
   assert.deepEqual(f.watcher.removed, [], 'chokidar never owned the retired folder');
   for (const filePath of [bundle, local]) {
     assert.deepEqual(plain(coverage(filePath)), { status: 'unsupported', reason: 'source-not-regular', nativeDelivery: 'unverified' });
   }
-  for (const filePath of [archive, design]) assert.equal(coverage(filePath).status, 'exact-enrolled');
+  for (const filePath of [archive, design, valid]) assert.equal(coverage(filePath).status, 'exact-enrolled');
   const checks = [];
   f.context.isAcceptedProjectFilePath = (project, filePath) => { checks.push([project.id, filePath]); return false; };
   assert.equal(f.stream.options.isAccepted(design), false);
   assert.deepEqual(checks, [[PROJECT, design]]);
   f.state.files = [];
   f.api.syncAcceptedSourceWatchSubscriptions(PROJECT);
-  assert.deepEqual(f.watcher.removed, [archive, design], 'later removals reach the active chokidar watcher');
+  assert.deepEqual(f.watcher.removed, [archive, design, valid], 'later removals reach the active chokidar watcher');
 });
 
 test('late fallback from a closed watcher cannot resync its replacement', async () => {
