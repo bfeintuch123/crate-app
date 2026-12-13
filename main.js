@@ -33385,6 +33385,13 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
       roots: nativeWatchRoots,
       coverageStart: nativeCoverageStart,
       reconcileCurrent: () => accountCurrent() && subscriptionCurrent(),
+      onFallback: () => {
+        if (acceptedSourceWatchSubscriptions.get(projectId) !== sourceSubscription ||
+            !accountCurrent() || !subscriptionCurrent()) return;
+        sourceSubscription.nativeEvents = false;
+        acceptedIndex = null;
+        syncAcceptedSourceWatchSubscriptions(projectId);
+      },
       primaryExtensions: PRIMARY_DESIGN_EXTENSIONS,
       lastUsedExtensions: new Set([...PRIMARY_DESIGN_EXTENSIONS, ...LSOF_IMAGE_EXTENSIONS]),
       isAccepted: isAcceptedNow,

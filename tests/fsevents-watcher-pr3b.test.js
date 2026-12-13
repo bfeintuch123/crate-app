@@ -834,7 +834,8 @@ const PRODUCTION = [
     'deferWatcherOperation', 'scheduleDeferredWatcherOperation', 'runBackgroundWatcherOperation', 'stopLastUsedPolling',
     'scheduleOwnedSaveScan', 'cancelPendingSaveScans', 'scheduleScanOnSaveIllustrator', 'scheduleScanOnSave',
     'scheduleScanOnSavePresentation', 'runPresentationSaveScans', 'stopWatching', 'isWithinDefaultWatchRoots',
-    'isAcceptedSourceWatchSubscriptionCurrent', 'syncAcceptedSourceWatchSubscriptions', 'captureAccountAuthorization',
+    'isAcceptedSourceWatchSubscriptionCurrent', 'qualifyWorkingSourceWatchPath', 'getWorkingSourceWatchCoverage',
+    'syncAcceptedSourceWatchSubscriptions', 'captureAccountAuthorization',
     'captureAccountCurrent', 'captureWatchingScanEvent', 'pollLastUsedForProjectCore', 'createNativeLastUsedIntake'].map(fn),
   'function installWatcher(projectId, activationToken, watchPaths) {',
   between(MAIN, '  const nativeCoverageStart = Date.now();', '  syncAcceptedSourceWatchSubscriptions(projectId);\n  startLsofPolling', { exclusive: true }),
@@ -844,7 +845,7 @@ const PRODUCTION = [
 const DESKTOP = '/home/Desktop';
 
 // The whole main.js side: stream event in, parser scan or staged file out.
-function mainFixture({ accepted = [], native = true, record = {} } = {}) {
+function mainFixture({ accepted = [], directories = [], native = true, record = {} } = {}) {
   const clock = createClock(), stream = recordedStreamClient();
   Object.assign(stream, record);
   const state = { accepted: new Set(accepted), files: accepted.map(filePath => ({ path: filePath })), birthAndMtime: clock.now(), excluded: new Set() };
@@ -862,7 +863,14 @@ function mainFixture({ accepted = [], native = true, record = {} } = {}) {
     Date: class extends Date { static now() { return clock.now(); } },
     setTimeout: clock.setTimeout, setInterval: clock.setInterval, clearTimeout: clock.clear, clearInterval: clock.clear,
     console: { log: noop, warn: noop, error: (...args) => logs.push(args.join(' ')) },
-    os: { homedir: () => '/home' }, fs: { existsSync: () => true, promises: memoryFiles().promises },
+    os: { homedir: () => '/home' },
+    fs: {
+      existsSync: () => true, promises: memoryFiles().promises, realpathSync: { native: value => value },
+      lstatSync(filePath) {
+        const directory = directories.includes(filePath);
+        return { isSymbolicLink: () => false, isDirectory: () => directory, isFile: () => !directory, nlink: directory ? 3 : 1 };
+      },
+    },
     chokidar: { watch: paths => { const made = new FakeWatcher(paths); watchersMade.push(made); return made; } },
     canUseNativeFsEventsWatcher: () => native, fseventsClient: stream.client,
     store: { getProjectRevisionById: () => state.revision ?? 1 },
@@ -897,7 +905,6 @@ function mainFixture({ accepted = [], native = true, record = {} } = {}) {
     isScanOnSaveEmbeddedPsdFile: () => false, hasWorkingSourceSelectionState: () => true, isWorkingSourceFile: () => true, getTrackedFileDedupKey: file => file.path,
     getIllustratorScopedProjectView: value => value,
     getWorkingSourceMembership: value => ({ facts: new Map(value.files.map(file => [file.path, { included: true }])) }),
-    qualifyWorkingSourceWatchPath: file => ({ sourcePath: normalize(file.path), physicalPath: file.path }),
     appendICloudWorkspaceScanDirs: directories => directories, getKnownPackageOutputPaths: () => [],
     isAutoCaptureExcludedPath: filePath => state.excluded.has(filePath),
     execFileAsync: async () => assert.fail('no subprocess is started for a file event'),
@@ -912,6 +919,11 @@ function mainFixture({ accepted = [], native = true, record = {} } = {}) {
   vm.runInContext(`${ATTACH}${PRODUCTION}
     globalThis.api = { installWatcher, stopWatching, activateWatcherCoordinator, pauseWatcherCoordinatorForPackage,
       resumeWatcherCoordinatorAfterPackage, syncAcceptedSourceWatchSubscriptions };`, context);
+  const attach = context.attachFsEventsStream;
+  context.attachFsEventsStream = options => {
+    stream.options = options;
+    return attach(options);
+  };
   context.api.activateWatcherCoordinator(PROJECT);
   context.api.installWatcher(PROJECT, 1, [DESKTOP]);
   let mtime = 0;
@@ -1067,6 +1079,55 @@ test('stopping closes the stream and the watcher together', async () => {
   assert.deepEqual([f.stream.closed, f.watcher.closes], [1, 1]);
   await f.clock.advance(5000);
   assert.deepEqual([f.staged, f.clock.size()], [[], 0]);
+});
+
+test('runtime fallback retires native Keynote directories before handing regular files to chokidar', async () => {
+  const bundle = '/work/Deck.key', local = DESKTOP + '/Local.key', archive = '/work/Archive.key', design = '/work/Design.ai';
+  const f = mainFixture({ accepted: [bundle, local, archive, design], directories: [bundle, local] });
+  await settle();
+  const subscription = f.context.acceptedSourceWatchSubscriptions.get(PROJECT);
+  const membership = f.context.getWorkingSourceMembership(f.project);
+  const coverage = filePath => f.context.getWorkingSourceWatchCoverage(f.project, { path: filePath }, membership);
+  assert.equal(subscription.nativeEvents, true);
+  assert.equal(coverage(bundle).status, 'exact-enrolled');
+  assert.equal(coverage(local).status, 'default-root');
+  assert.deepEqual(f.stream.opened[0].exactPaths, [archive, bundle, design]);
+  assert.equal(f.stream.options.isAccepted(design), true); // warm the native index
+
+  f.stream.onEnd('native_helper_exited');
+  assert.equal(subscription.nativeEvents, false);
+  assert.deepEqual([...subscription.paths.values()], [archive, design]);
+  assert.deepEqual(f.watcher.added, [DESKTOP, archive, design]);
+  assert.deepEqual(f.watcher.removed, [], 'chokidar never owned the retired folder');
+  for (const filePath of [bundle, local]) {
+    assert.deepEqual(plain(coverage(filePath)), { status: 'unsupported', reason: 'source-not-regular', nativeDelivery: 'unverified' });
+  }
+  for (const filePath of [archive, design]) assert.equal(coverage(filePath).status, 'exact-enrolled');
+  const checks = [];
+  f.context.isAcceptedProjectFilePath = (project, filePath) => { checks.push([project.id, filePath]); return false; };
+  assert.equal(f.stream.options.isAccepted(design), false);
+  assert.deepEqual(checks, [[PROJECT, design]]);
+  f.state.files = [];
+  f.api.syncAcceptedSourceWatchSubscriptions(PROJECT);
+  assert.deepEqual(f.watcher.removed, [archive, design], 'later removals reach the active chokidar watcher');
+});
+
+test('late fallback from a closed watcher cannot resync its replacement', async () => {
+  const bundle = '/work/Deck.key';
+  const f = mainFixture({ accepted: [bundle], directories: [bundle] });
+  await settle();
+  const { onEnd, options } = f.stream;
+  await f.watcher.close();
+  f.api.installWatcher(PROJECT, 1, [DESKTOP]);
+  await settle();
+  const replacement = f.context.acceptedSourceWatchSubscriptions.get(PROJECT);
+  f.state.files = []; // a stale sync would now retire the replacement's path
+  onEnd('native_helper_exited');
+  options.onFallback();
+  assert.equal(replacement.nativeEvents, true);
+  assert.deepEqual([...replacement.paths.values()], [bundle]);
+  assert.deepEqual(replacement.watcher.added, []);
+  assert.deepEqual(f.watcher.added, []);
 });
 
 test('a lost stream is logged as a code and chokidar continues with the same handlers', async () => {

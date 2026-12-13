@@ -533,7 +533,7 @@ class FsEventsClient extends NativeHelperClient {
  */
 function attachFsEventsStream({
   client, watcher, roots, primaryExtensions, lastUsedExtensions, maxDepth = 3,
-  coverageStart = Date.now(), reconcileCurrent = () => true,
+  coverageStart = Date.now(), reconcileCurrent = () => true, onFallback = () => {},
   isAccepted = () => false, onLastUsed = () => {}, log = () => {}, reconcileLimits = FSEVENTS_RECONCILE_LIMITS,
 }) {
   const primary = new Set(primaryExtensions);
@@ -858,10 +858,12 @@ function attachFsEventsStream({
     if (mode !== 'native') return;
     mode = 'chokidar';
     watcher.add = original.add;
-    // The recovery pass still owns its exact-path snapshot until ready.
+    // Requalification can retire native-only paths before chokidar has
+    // received them. Keep those removals local to the recovery snapshot.
+    let handedOff = false;
     watcher.unwatch = paths => {
       retirePaths(paths);
-      return original.unwatch.call(watcher, paths);
+      return handedOff ? original.unwatch.call(watcher, paths) : watcher;
     };
     void Promise.resolve(stream?.close()).catch(() => {});
     log(/^[a-z][a-z0-9_]{0,63}$/.test(String(reason)) ? reason : 'fsevents_failed');
@@ -869,6 +871,9 @@ function attachFsEventsStream({
     // chokidar reports nothing it finds while it starts, so saves made since the
     // stream was lost are looked up once it is watching.
     watcher.once('ready', () => requestReconcile(null));
+    try { onFallback(); } catch {}
+    if (mode !== 'chokidar') return;
+    handedOff = true;
     watcher.add([...roots, ...exactPaths.keys()]);
   }
 
