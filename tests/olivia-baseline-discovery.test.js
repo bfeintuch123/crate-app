@@ -2852,6 +2852,14 @@ function baselineCases() {
       if (ext === '.pptx' && phase === 'read-failure' && path.resolve(file) === f.filePath) throw new Error('F4 ordinary read refusal');
       return originalBudgetRead.call(this, file, ...args);
     };
+    if (ext === '.pptx') {
+      // Refuse the ZIP reader, leaving the working-source digest reads intact.
+      fs.promises.open = async function controlledZipOpen(file, flags, ...args) {
+        if (phase === 'read-failure' && flags === (fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW) &&
+            path.resolve(file) === f.filePath) throw new Error('F4 ordinary read refusal');
+        return originalOpen.call(this, file, flags, ...args);
+      };
+    }
     fs.promises.readFile = async function controlledExtractorRead(file, ...args) {
       if (phase === 'read-failure' && path.resolve(file) === f.filePath) throw new Error('F4 ordinary read refusal');
       return originalRead.call(fs.promises, file, ...args);

@@ -54,7 +54,9 @@ const {
 const {
   computeCrc32,
   isUnsupportedZipEntryError,
+  isZipStrictValidationError,
   openZipArchive,
+  openZipArchiveAsync,
 } = require('./zip-reader');
 const {
   findKeynoteEntriesInUse,
@@ -265,12 +267,15 @@ async function extractArchiveEntryData(
     const exactEntry = archive.findEntry(zipPath);
     if (exactEntry) {
       expectedEntry = exactEntry;
+      const readOptions = {
+        maxOutputBytes: ADMISSION_LIMITS.presentationMediaEntryBytes,
+        message: PRESENTATION_ADMISSION_MESSAGE,
+      };
       try {
         const data = assertBufferWithinBudget(
-          archive.readEntry(exactEntry, {
-            maxOutputBytes: ADMISSION_LIMITS.presentationMediaEntryBytes,
-            message: PRESENTATION_ADMISSION_MESSAGE,
-          }),
+          archive.readEntryAsync
+            ? await archive.readEntryAsync(exactEntry, readOptions)
+            : archive.readEntry(exactEntry, readOptions),
           ADMISSION_LIMITS.presentationMediaEntryBytes,
           PRESENTATION_ADMISSION_MESSAGE
         );
@@ -411,6 +416,20 @@ async function readArchiveEntryData(archivePath, zipPath) {
   }
 }
 
+// Office Open XML files open through the asynchronous reader with the strict OPC
+// checks; Keynote keeps the synchronous reader. Null when it is not a ZIP.
+async function openPresentationArchive(filePath, ext) {
+  const options = {
+    maxFileBytes: ADMISSION_LIMITS.archiveFileBytes,
+    maxEntries: ADMISSION_LIMITS.archiveEntries,
+    maxTotalBytes: ADMISSION_LIMITS.archiveUncompressedBytes,
+    message: PRESENTATION_ADMISSION_MESSAGE,
+  };
+  return OOXML_PRESENTATION_EXTENSIONS.has(ext)
+    ? openZipArchiveAsync(filePath, { ...options, strictOpc: true })
+    : openZipArchive(filePath, options);
+}
+
 class PowerPointParser extends BaseParser {
   /**
    * Extract embedded media metadata from a presentation file.
@@ -447,12 +466,7 @@ class PowerPointParser extends BaseParser {
 
     let archive = null;
     try {
-      archive = isKeynoteBundle ? openKeynoteBundleArchive(filePath) : openZipArchive(filePath, {
-        maxFileBytes: ADMISSION_LIMITS.archiveFileBytes,
-        maxEntries: ADMISSION_LIMITS.archiveEntries,
-        maxTotalBytes: ADMISSION_LIMITS.archiveUncompressedBytes,
-        message: PRESENTATION_ADMISSION_MESSAGE,
-      });
+      archive = isKeynoteBundle ? openKeynoteBundleArchive(filePath) : await openPresentationArchive(filePath, ext);
 
       let entries;
       let fallbackListing = null;
@@ -465,10 +479,12 @@ class PowerPointParser extends BaseParser {
       }
 
       if (isOoxml) {
-        const source = readFileWithinBudget(filePath, ADMISSION_LIMITS.localParserFileBytes, PRESENTATION_ADMISSION_MESSAGE);
-        // A ZIP may have a prefix; inspect every validated container.
-        const { inspectLinks } = require('./ooxml-links');
-        for (const linkedPath of new Set(inspectLinks(source, filePath).map(link => link.resolvedPath))) {
+        const { inspectLinks, inspectLinksFromArchive } = require('./ooxml-links');
+        // Only a file the ZIP reader does not recognize is read whole.
+        const links = archive
+          ? await inspectLinksFromArchive(archive, filePath)
+          : inspectLinks(readFileWithinBudget(filePath, ADMISSION_LIMITS.localParserFileBytes, PRESENTATION_ADMISSION_MESSAGE), filePath);
+        for (const linkedPath of new Set(links.map(link => link.resolvedPath))) {
           let exists = false;
           try { const stat = fs.lstatSync(linkedPath); exists = stat.isFile() && !stat.isSymbolicLink(); } catch (_) {}
           this.appendAsset(assets, { path: linkedPath, source: 'pptx-linked', exists }, PRESENTATION_ADMISSION_MESSAGE);
@@ -528,6 +544,9 @@ class PowerPointParser extends BaseParser {
       });
     } catch (e) {
       if (isParserAdmissionError(e) || e?.code === 'package_relationship_invalid') throw e;
+      if (isZipStrictValidationError(e)) {
+        throw Object.assign(new Error('invalid_relationship_archive'), { code: 'package_relationship_invalid', cause: e });
+      }
       if (isChildProcessAdmissionError(e)) throw admissionError(PRESENTATION_ADMISSION_MESSAGE);
       const message = formatEmbeddedMediaInspectionFailure(filePath);
       console.error(`[PowerPointParser] ${message}`);
@@ -543,7 +562,7 @@ class PowerPointParser extends BaseParser {
         }
       }
     } finally {
-      if (archive) archive.close();
+      if (archive) await archive.close();
     }
 
     return this.deduplicateAssets(assets);
@@ -593,17 +612,17 @@ class PowerPointParser extends BaseParser {
     let archive = null;
 
     try {
-      archive = isKeynoteBundle ? openKeynoteBundleArchive(archivePath) : openZipArchive(archivePath, {
-        maxFileBytes: ADMISSION_LIMITS.archiveFileBytes,
-        maxEntries: ADMISSION_LIMITS.archiveEntries,
-        maxTotalBytes: ADMISSION_LIMITS.archiveUncompressedBytes,
-        message: PRESENTATION_ADMISSION_MESSAGE,
-      });
-
       let fallbackListing = null;
+      // Why no entry of this archive can be read; reported for each asset.
       let fallbackListingError = null;
       const archiveWildcardBudget = { checks: 0 };
-      if (!archive && assets.some(asset => asset && asset.zipPath)) {
+      try {
+        archive = isKeynoteBundle ? openKeynoteBundleArchive(archivePath) : await openPresentationArchive(archivePath, ext);
+      } catch (openError) {
+        if (!isZipStrictValidationError(openError)) throw openError;
+        fallbackListingError = openError;
+      }
+      if (!archive && !fallbackListingError && assets.some(asset => asset && asset.zipPath)) {
         try {
           fallbackListing = await listArchiveEntriesWithUnzip(archivePath);
         } catch (listError) {
@@ -681,7 +700,7 @@ class PowerPointParser extends BaseParser {
       }
       throw error;
     } finally {
-      if (archive) archive.close();
+      if (archive) await archive.close();
     }
 
     return extracted;
@@ -717,9 +736,10 @@ const PPT_MAX_RECORDS = 2_000_000;
 const PPT_MAX_RECORD_DEPTH = 64;
 const PPT_CSTRING = 0x0fba;
 const PPT_HYPERLINK_CONTAINER = 0x0fd7;
-// ExVideo, ExAviMovie, ExMCIMovie and ExWAVAudioLink containers: their CString
-// is the linked file's path, so a relative name there is a real reference.
-const PPT_LINKED_MEDIA_CONTAINERS = new Set([0x1005, 0x1006, 0x1007, 0x1010]);
+// ExVideo, ExAviMovie, ExMCIMovie, ExMIDIAudio and ExWAVAudioLink containers:
+// their CString is the linked file's path, so a relative name there is a real
+// reference.
+const PPT_LINKED_MEDIA_CONTAINERS = new Set([0x1005, 0x1006, 0x1007, 0x100d, 0x1010]);
 // Elsewhere a CString can be any text (tags, comments, sound names), so only an
 // absolute path to a known asset type counts.
 const PPT_LINKED_ASSET_EXTENSIONS = new Set([
