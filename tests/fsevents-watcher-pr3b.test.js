@@ -80,6 +80,14 @@ test('the stream reports files without delay at 50 ms latency, on its own queue'
     'a change of paths continues from the last delivered event');
 });
 
+test('synchronous dispatch never uses the overload that compiles the source path length into the helper', () => {
+  assert.match(FSEVENTS_SWIFT, /\n\s+queue\.sync\(flags: \[\]\) \{\n/);
+  for (const name of NATIVE_HELPER_SOURCE_FILES) {
+    const code = read(`native/crate-helper/${name}`).replace(/\/\/[^\n]*/g, '');
+    assert.equal(/\.sync\s*(?:\{|\(\s*execute:)/.test(code), false, `${name}: use sync(flags: []) { ... }`);
+  }
+});
+
 test('stop, shutdown and stdin EOF each tear the stream down and exit 0', () => {
   const serve = between(FSEVENTS_SWIFT, 'static func serve(', '\n    }\n');
   assert.match(serve, /case "fsevents_stop", "shutdown":\n\s+stopStream\(\)\n\s+CrateHelperMain\.writeResponse\([^\n]+\n\s+exit\(0\)/);

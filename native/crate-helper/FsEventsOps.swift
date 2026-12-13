@@ -104,7 +104,9 @@ enum FsEventsOps {
 
     private static func handleConfigure(_ req: [String: Any]) {
         let reqId: Any = req["id"] ?? NSNull()
-        queue.sync {
+        // Keep `flags: []`: without it Swift picks the Objective-C dispatch_sync overload, whose
+        // escape check embeds the source path's length and breaks byte-identical rebuilds.
+        queue.sync(flags: []) {
             // Answered on the queue, so the response precedes every event of the new stream.
             do {
                 try replaceStream(with: try parseConfig(req))
