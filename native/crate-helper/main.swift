@@ -17,6 +17,9 @@ import Foundation
 //     never interleave on stdout.
 //   - On stdin EOF the helper drains in-flight work and exits 0, so the parent
 //     never leaves a helper process behind.
+//   - `fsevents_start` hands the process over to FsEventsOps, which streams file
+//     events until `fsevents_stop` or stdin EOF. Crate uses a separate process for
+//     it, so a stream never waits behind, or holds up, the ops above.
 
 @main
 struct CrateHelperMain {
@@ -57,6 +60,13 @@ struct CrateHelperMain {
                 inFlight.wait()
                 writeResponse(["id": reqId, "ok": true])
                 exit(0)
+            }
+
+            if op == "fsevents_start" {
+                // This process becomes a dedicated file watcher. `serve` owns stdin
+                // from here and tears its stream down before its own exit(0).
+                inFlight.wait()
+                FsEventsOps.serve(startRequest: req)
             }
 
             if concurrentReadOnlyOps.contains(op) {

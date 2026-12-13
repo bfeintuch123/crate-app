@@ -123,6 +123,14 @@ function availableScanDigestHelper() {
     return null;
   }
 }
+// The persistent FSEvents stream has its own helper process and client.
+let fseventsClient = null;
+let attachFsEventsStream = null;
+try {
+  ({ fseventsClient, attachFsEventsStream } = require('./parsers/native-helper'));
+} catch (_) {
+  fseventsClient = null;
+}
 const { ProjectIpcDeltaBridge } = require('./parsers/ipc-delta-bridge');
 const {
   PROJECT_LIFECYCLE_EVENTS,
@@ -27159,7 +27167,10 @@ function stopPsPolling(projectId) {
 // kMDItemLastUsedDate on that file but lsof misses it (<1 sec open).
 // This poller runs every 10s during active watch sessions to catch those files.
 
-async function pollLastUsedForProjectCore(projectId, activationToken = null, watcherGeneration = null, accountCurrent = captureAccountCurrent()) {
+// `observed` is null for the periodic Spotlight query. The FSEvents stream passes
+// the files it just saw a last-used date written to, as { path, lastUsedMs }, and
+// they take the same filters, staging and provenance as a Spotlight result.
+async function pollLastUsedForProjectCore(projectId, activationToken = null, watcherGeneration = null, accountCurrent = captureAccountCurrent(), observed = null) {
   try {
   if (!accountCurrent() || !isActiveWatchingProject(projectId, activationToken)) return;
   if (!designAppRunningCache.get(projectId)) return; // only run when a design app is open
@@ -27189,16 +27200,22 @@ async function pollLastUsedForProjectCore(projectId, activationToken = null, wat
   if (onlyinArgs.length === 0) return;
 
   try {
-    // -0 ends each path with NUL, the one byte a path cannot contain, so spaces
-    // and line breaks in file names survive.
-    const { stdout: mdfindOut } = await execFileAsync('/usr/bin/mdfind', [
-      '-0',
-      ...onlyinArgs,
-      `kMDItemLastUsedDate >= ${mdfindTimestamp}`
-    ], { timeout: 15000, encoding: 'buffer', maxBuffer: 16 * 1024 * 1024 });
-    if (!accountCurrent() || !isActiveWatchingProject(projectId, activationToken)) return;
+    let usedPaths;
+    if (observed) {
+      usedPaths = observed.filter(item => item.lastUsedMs >= watchStartDate.getTime()).map(item => item.path);
+    } else {
+      // -0 ends each path with NUL, the one byte a path cannot contain, so spaces
+      // and line breaks in file names survive.
+      const { stdout: mdfindOut } = await execFileAsync('/usr/bin/mdfind', [
+        '-0',
+        ...onlyinArgs,
+        `kMDItemLastUsedDate >= ${mdfindTimestamp}`
+      ], { timeout: 15000, encoding: 'buffer', maxBuffer: 16 * 1024 * 1024 });
+      if (!accountCurrent() || !isActiveWatchingProject(projectId, activationToken)) return;
+      usedPaths = mdfindOut.toString('utf8').split('\0');
+    }
 
-    for (const fullPath of mdfindOut.toString('utf8').split('\0')) {
+    for (const fullPath of usedPaths) {
       if (!fullPath) continue;
       const name = path.basename(fullPath);
       if (name.startsWith('.') || name.startsWith('~') || name.startsWith('._')) continue;
@@ -27290,6 +27307,46 @@ async function pollLastUsedForProject(projectId, activationToken = null) {
     if (!accountCurrent()) return undefined;
     return pollLastUsedForProjectCore(projectId, activationToken, watcherGeneration, accountCurrent);
   });
+}
+
+// Last-used evidence from the FSEvents stream, for files opened too briefly for
+// lsof to see. A burst of reports becomes one coordinated pass. Reports that
+// arrive during a package scan, or behind another pass, wait here for the next.
+const NATIVE_LAST_USED_SETTLE_MS = 250;
+const NATIVE_LAST_USED_RETRY_MS = 1000;
+const MAX_NATIVE_LAST_USED_PATHS = 256;
+function createNativeLastUsedIntake(projectId, activationToken, isObservable) {
+  const pending = new Map(); // path -> newest last-used time
+  let accountCurrent = null; // the account the waiting reports arrived under
+  let timerId = null;
+  const schedule = (delayMs) => {
+    if (timerId || pending.size === 0) return;
+    timerId = setTimeout(() => { timerId = null; void flush(); }, delayMs);
+    if (typeof timerId.unref === 'function') timerId.unref();
+  };
+  const flush = async () => {
+    if (!accountCurrent() || !isActiveWatchingProject(projectId, activationToken)) { pending.clear(); return; }
+    let started = false;
+    await runBackgroundWatcherOperation(projectId, 'last-used', (watcherGeneration) => {
+      started = true;
+      // Every waiting report is of one account: see the clear() below.
+      const observed = [...pending].map(([filePath, lastUsedMs]) => ({ path: filePath, lastUsedMs }));
+      pending.clear();
+      return pollLastUsedForProjectCore(projectId, activationToken, watcherGeneration, accountCurrent, observed);
+    }, { operationKey: 'last-used-xattr', awaitDeferred: true });
+    schedule(started ? NATIVE_LAST_USED_SETTLE_MS : NATIVE_LAST_USED_RETRY_MS);
+  };
+  return (filePath, lastUsedMs) => {
+    if (!designAppRunningCache.get(projectId) || !isObservable(filePath)) return;
+    if (!accountCurrent || !accountCurrent()) {
+      pending.clear();
+      accountCurrent = captureAccountCurrent();
+    }
+    pending.delete(filePath);
+    pending.set(filePath, lastUsedMs);
+    if (pending.size > MAX_NATIVE_LAST_USED_PATHS) pending.delete(pending.keys().next().value);
+    schedule(NATIVE_LAST_USED_SETTLE_MS);
+  };
 }
 
 function startLastUsedPolling(projectId, activationToken = null) {
@@ -32507,6 +32564,19 @@ function createTray() {
 
 // --- File Watching ---
 
+// The native FSEvents stream runs only beside the real chokidar, which it feeds
+// and falls back to. A suite that replaces chokidar or child_process keeps the
+// chokidar path, and so does every platform without the helper.
+const loadedChokidarWatch = chokidar.watch;
+function canUseNativeFsEventsWatcher() {
+  if (process.platform !== 'darwin') return false;
+  if (!fseventsClient || typeof attachFsEventsStream !== 'function') return false;
+  if (typeof chokidar.FSWatcher !== 'function' || typeof chokidar.FSWatcher.prototype?.emit !== 'function' ||
+      typeof loadedChokidarWatch !== 'function' || chokidar.watch !== loadedChokidarWatch) return false;
+  if (!canUseHardenedProcessFallback()) return false;
+  return fseventsClient.isAvailable();
+}
+
 async function isUnacceptedGenericChangeInCurrentWatchSession(project, filePath, suppliedStats = null, isCurrent = () => true) {
   if (!project || isAcceptedProjectFilePath(project, filePath)) return !!project;
 
@@ -32914,6 +32984,10 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
   // it is Figma Desktop's live Chromium/Electron cache/IndexedDB/log directory;
   // cloud Figma files sync via the Figma API and local .fig files are handled by
   // lsof and pre-package scans.
+
+  // With the native FSEvents stream, chokidar starts with no paths: its watcher
+  // only carries the handlers below, and takes these roots over as the fallback.
+  const nativeWatchRoots = canUseNativeFsEventsWatcher() ? watchPaths.splice(0) : null;
   const watcher = chokidar.watch(watchPaths, {
     ignored: [
       /(^|[\/\\])\./,        // dotfiles
@@ -33267,6 +33341,24 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
   });
 
   watchers.set(projectId, watcher);
+  if (nativeWatchRoots) {
+    sourceSubscription.roots = nativeWatchRoots.map(normalizeTrackedFilePath);
+    attachFsEventsStream({
+      client: fseventsClient,
+      watcher,
+      roots: nativeWatchRoots,
+      primaryExtensions: PRIMARY_DESIGN_EXTENSIONS,
+      lastUsedExtensions: new Set([...PRIMARY_DESIGN_EXTENSIONS, ...LSOF_IMAGE_EXTENSIONS]),
+      isAccepted: isAcceptedNow,
+      // An exact working source is already accepted, so only default roots count.
+      onLastUsed: createNativeLastUsedIntake(projectId, activationToken, filePath => (
+        watchEventCurrent(filePath) && isWithinDefaultWatchRoots(sourceSubscription, filePath) && !isAcceptedNow(filePath)
+      )),
+      log: code => console.error(code === 'reconcile_limit'
+        ? '[crate][watcher] native reconcile stopped at its limit'
+        : `[crate][watcher] native file events unavailable (${code}); chokidar is watching`),
+    });
+  }
   syncAcceptedSourceWatchSubscriptions(projectId);
   startLsofPolling(projectId, activationToken); // begin lsof polling for linked assets
   startPsPolling(projectId, activationToken);    // begin live app evidence refresh

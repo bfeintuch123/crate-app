@@ -23,6 +23,27 @@ const CRASH_LOOP_WINDOW_MS = 30_000;
 const CRASH_LOOP_BASE_BACKOFF_MS = 1000;
 const CRASH_LOOP_MAX_BACKOFF_MS = 60_000;
 
+// FSEvents watcher stream. One event is one path and a few numbers.
+const MAX_FSEVENTS_LINE_BYTES = 64 * 1024;
+const FSEVENTS_REQUEST_TIMEOUT_MS = 5000;
+const FSEVENTS_FILE_KINDS = new Set(['created', 'renamed', 'cloned', 'modified', 'removed']);
+const FSEVENTS_RESCAN_REASONS = new Set([
+  'kernel_dropped', 'user_dropped', 'root_changed', 'event_ids_wrapped', 'must_scan_subdirs', 'directory',
+]);
+// A path's events settle for this long, so an atomic save (remove, then rename
+// into place) is one change. chokidar's `atomic` window is the same length.
+const FSEVENTS_SETTLE_MS = 100;
+const FSEVENTS_MAX_PENDING_PATHS = 4096;
+const FSEVENTS_MAX_KNOWN_PATHS = 4096;
+// A reconcile reads directories only as deep as chokidar would, and stops at
+// whichever of these limits it reaches first.
+const FSEVENTS_RECONCILE_DELAY_MS = 250;
+const FSEVENTS_RECONCILE_MAX_TARGETS = 64;
+const FSEVENTS_RECONCILE_LIMITS = Object.freeze({
+  maxDirectories: 2000, maxEntries: 50_000, maxFiles: 1000, maxMs: 10_000,
+});
+const FSEVENTS_CONFIG_RETRY_MS = 1000;
+
 // Sends SIGTERM, then SIGKILL after the grace period if the child has neither
 // exited nor been reaped. The escalation timer never keeps Node alive.
 function terminateChild(child, graceMs = TERMINATE_GRACE_MS) {
@@ -226,6 +247,7 @@ class NativeHelperClient {
         session.pending.delete(id);
         entry.reject(new Error(reason));
       }
+      this._onSessionEnd(session, reason);
     };
     session.onTerminate = onTerminate;
     // A helper that dies or fails to start while nobody asked it to stop counts
@@ -264,6 +286,10 @@ class NativeHelperClient {
     } catch (_) {
       return;
     }
+    if (msg && typeof msg.event === 'string') {
+      this._onSessionEvent(session, msg);
+      return;
+    }
     const id = msg && msg.id;
     const entry = session.pending.get(id);
     if (!entry) return;
@@ -278,6 +304,10 @@ class NativeHelperClient {
       entry.reject(err);
     }
   }
+
+  // Only a streaming client listens for unsolicited lines and for its child's end.
+  _onSessionEvent() {}
+  _onSessionEnd() {}
 
   call(op, payload = {}, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS) {
     const session = this._ensureSession();
@@ -396,21 +426,342 @@ class NativeHelperClient {
   }
 }
 
+// One untrusted event line as a plain, validated object, or null to drop it.
+function parseFsEventsMessage(msg) {
+  const usablePath = value => typeof value === 'string' && value.length > 1 && value.length <= 4096 &&
+    value.startsWith('/') && !value.includes('\0');
+  const finite = value => (typeof value === 'number' && Number.isFinite(value) ? value : null);
+  if (!msg || typeof msg !== 'object') return null;
+  if (msg.event === 'rescan') {
+    if (!FSEVENTS_RESCAN_REASONS.has(msg.reason)) return null;
+    if (msg.path !== null && !usablePath(msg.path)) return null;
+    return { type: 'rescan', reason: msg.reason, path: msg.path };
+  }
+  if (msg.event !== 'file' || !usablePath(msg.path) || typeof msg.exists !== 'boolean' || !Array.isArray(msg.kinds)) return null;
+  return {
+    type: 'file',
+    path: msg.path,
+    exists: msg.exists,
+    kinds: msg.kinds.filter(kind => FSEVENTS_FILE_KINDS.has(kind)),
+    signature: msg.exists && typeof msg.ino === 'string' && finite(msg.size) !== null && finite(msg.mtimeMs) !== null
+      ? fileSignature(msg.ino, msg.size, msg.mtimeMs)
+      : null,
+    lastUsedMs: finite(msg.lastUsedMs),
+  };
+}
+
+// Two reports with the same signature describe the same content.
+function fileSignature(ino, size, mtimeMs) {
+  return `${ino}:${size}:${Math.floor(mtimeMs)}`;
+}
+
+/**
+ * Owns the helper process that streams file events. It is never used for other
+ * requests, so a stream cannot hold up a parse, hash or process read, and a
+ * timeout there cannot end the stream. It holds one stream at a time.
+ */
+class FsEventsClient extends NativeHelperClient {
+  constructor(binaryPath = null, { maxStdoutLineBytes = MAX_FSEVENTS_LINE_BYTES } = {}) {
+    super(binaryPath, { maxStdoutLineBytes });
+    this.opening = false;
+  }
+
+  // A lost stream process is replaced only by openStream, never by a request.
+  _ensureSession() {
+    const { session } = this;
+    if (session && !session.disposing && !session.terminated && session.child.exitCode === null) return session;
+    if (!this.opening) throw new Error('fsevents_stream_closed');
+    return super._ensureSession();
+  }
+
+  _onSessionEvent(session, msg) {
+    const event = session.stream && !session.stream.closed ? parseFsEventsMessage(msg) : null;
+    if (!event) return;
+    try { session.stream.onEvent(event); } catch (_) {}
+  }
+
+  _onSessionEnd(session, reason) {
+    session.stream?.end(reason);
+  }
+
+  /**
+   * Starts a stream. `ready` settles with the first answer. `onEnd(code)` runs at
+   * most once, when the stream ends without close().
+   */
+  openStream(config, { onEvent = () => {}, onEnd = () => {} } = {}) {
+    if (this.session) void this.shutdown();
+    this.opening = true;
+    let session;
+    try { session = this._ensureSession(); } finally { this.opening = false; }
+    const request = (op, payload) => {
+      if (stream.closed || this.session !== session) return Promise.reject(new Error('fsevents_stream_closed'));
+      return this.call(op, payload, FSEVENTS_REQUEST_TIMEOUT_MS);
+    };
+    const stream = {
+      closed: false,
+      onEvent,
+      end(reason) {
+        if (stream.closed) return;
+        stream.closed = true;
+        onEnd(reason);
+      },
+      update: next => request('fsevents_update', next),
+      close: () => {
+        if (stream.closed) return Promise.resolve();
+        stream.closed = true;
+        return this.session === session ? this.shutdown() : Promise.resolve();
+      },
+    };
+    session.stream = stream;
+    stream.ready = request('fsevents_start', config);
+    stream.ready.catch(() => {});
+    return stream;
+  }
+}
+
+/**
+ * Feeds a chokidar FSWatcher from a native FSEvents stream.
+ *
+ * `watcher` was created with no paths. It keeps its identity, its listeners and
+ * its close(), so every add/change goes through the one set of handlers its owner
+ * installed, whichever source saw the file first. While the stream runs, add()
+ * and unwatch() manage the stream's exact paths. If the stream cannot start or
+ * ends, the same watcher takes over `roots` and the exact paths itself, for good.
+ */
+function attachFsEventsStream({
+  client, watcher, roots, primaryExtensions, lastUsedExtensions, maxDepth = 3,
+  isAccepted = () => false, onLastUsed = () => {}, log = () => {}, reconcileLimits = FSEVENTS_RECONCILE_LIMITS,
+}) {
+  const primary = new Set(primaryExtensions);
+  const original = { add: watcher.add, unwatch: watcher.unwatch, close: watcher.close };
+  const exactPaths = new Set();
+  const known = new Map(); // path -> signature last routed, oldest first
+  const pending = new Map(); // path -> merged events waiting for the settle timer
+  const timers = new Map(); // name -> the one timer with that name
+  const targets = { moved: new Set(), dropped: new Set(), everything: false };
+  let mode = 'native'; // then 'chokidar' or 'closed'
+  let stream = null;
+  let configDirty = false;
+  let configuring = false;
+  let reconciling = false;
+  // Content older than this was already there, or already reported.
+  let coveredSince = Date.now();
+
+  const later = (name, delayMs, run) => {
+    if (timers.has(name) || mode === 'closed') return;
+    const timer = setTimeout(() => {
+      timers.delete(name);
+      if (mode !== 'closed') run();
+    }, delayMs);
+    if (typeof timer.unref === 'function') timer.unref();
+    timers.set(name, timer);
+  };
+  const emit = (event, filePath) => { if (mode !== 'closed') watcher.emit(event, filePath); };
+  const isIgnored = filePath => /(^|[\/\\])\./.test(filePath) || /node_modules/.test(filePath) || path.basename(filePath).startsWith('~$');
+  // Folders below the default root that holds `filePath`, or -1 outside them all.
+  const depthOf = (filePath) => {
+    const root = roots.find(candidate => filePath === candidate || filePath.startsWith(`${candidate}/`));
+    return root === undefined ? -1 : filePath.slice(root.length).split('/').filter(Boolean).length;
+  };
+  const isInRoots = filePath => { const depth = depthOf(filePath); return depth >= 1 && depth <= maxDepth + 1; };
+  const isAdmitted = filePath => !isIgnored(filePath) && (exactPaths.has(filePath) || isInRoots(filePath));
+  const config = () => ({
+    roots: [...roots], exactPaths: [...exactPaths], primaryExtensions: [...primary],
+    lastUsedExtensions: [...lastUsedExtensions], maxDepth,
+  });
+
+  // Routes one settled file. `isNew` is whether it may be new to its folder.
+  const route = (filePath, signature, isNew) => {
+    if (signature !== null && known.get(filePath) === signature) return false;
+    const wasKnown = known.delete(filePath);
+    known.set(filePath, signature);
+    if (known.size > FSEVENTS_MAX_KNOWN_PATHS) known.delete(known.keys().next().value);
+    emit(isNew && !wasKnown && !isAccepted(filePath) ? 'add' : 'change', filePath);
+    return true;
+  };
+
+  const flush = () => {
+    const settled = [...pending];
+    pending.clear();
+    for (const [filePath, entry] of settled) {
+      if (entry.exists) { route(filePath, entry.signature, entry.isNew && !entry.wentAway); continue; }
+      known.delete(filePath);
+      emit('unlink', filePath);
+    }
+  };
+
+  const onFile = (event) => {
+    const ext = path.extname(event.path).toLowerCase();
+    if (!isAdmitted(event.path)) return;
+    if (event.lastUsedMs !== null && event.exists && lastUsedExtensions.has(ext)) onLastUsed(event.path, event.lastUsedMs);
+    if (event.kinds.length === 0 || !primary.has(ext)) return;
+    if (!pending.has(event.path) && pending.size >= FSEVENTS_MAX_PENDING_PATHS) { requestReconcile(null); return; }
+    const entry = pending.get(event.path) || { isNew: false, wentAway: false };
+    entry.isNew ||= event.kinds.some(kind => kind === 'created' || kind === 'renamed' || kind === 'cloned');
+    entry.wentAway ||= !event.exists;
+    entry.exists = event.exists;
+    entry.signature = event.signature;
+    pending.set(event.path, entry);
+    later('settle', FSEVENTS_SETTLE_MS, flush);
+  };
+
+  // `directory` null means the events lost could have been anywhere.
+  function requestReconcile(directory, moved = false) {
+    const set = moved ? targets.moved : targets.dropped;
+    if (directory === null || set.size >= FSEVENTS_RECONCILE_MAX_TARGETS) targets.everything = true;
+    else set.add(directory);
+    if (!reconciling) later('reconcile', FSEVENTS_RECONCILE_DELAY_MS, () => { void reconcile(); });
+  }
+
+  async function reconcile() {
+    reconciling = true;
+    const startedAt = Date.now();
+    const moved = [...targets.moved];
+    const everything = targets.everything;
+    const dropped = everything ? [...roots] : [...targets.dropped];
+    targets.moved.clear();
+    targets.dropped.clear();
+    targets.everything = false;
+    const budget = { directories: 0, entries: 0, files: 0, deadline: startedAt + reconcileLimits.maxMs };
+    let complete = true;
+    const within = () => mode !== 'closed' && budget.directories < reconcileLimits.maxDirectories &&
+      budget.entries < reconcileLimits.maxEntries && budget.files < reconcileLimits.maxFiles && Date.now() < budget.deadline;
+    const check = async (filePath, isMoved) => {
+      let stat;
+      try { stat = await fs.promises.lstat(filePath); } catch (_) { return; }
+      if (mode === 'closed' || !stat.isFile()) return;
+      budget.files += 1;
+      const isRecent = Math.max(stat.mtimeMs, stat.birthtimeMs) >= coveredSince;
+      if (!isMoved && !isRecent && !(stat.ctimeMs >= coveredSince && isAccepted(filePath))) return;
+      route(filePath, fileSignature(stat.ino, stat.size, stat.mtimeMs), isMoved || stat.birthtimeMs >= coveredSince);
+    };
+    // Shallowest first, one directory at a time, never through a symlink.
+    const walk = async (start, isMoved) => {
+      const queue = [start];
+      while (queue.length > 0) {
+        if (!within()) { complete = false; return; }
+        const directory = queue.shift();
+        const depth = depthOf(directory);
+        if (depth < 0 || depth > maxDepth || isIgnored(directory)) continue;
+        budget.directories += 1;
+        try {
+          for await (const item of await fs.promises.opendir(directory)) {
+            if (!within()) { complete = false; return; }
+            budget.entries += 1;
+            const itemPath = path.join(directory, item.name);
+            if (isIgnored(itemPath)) continue;
+            if (item.isDirectory()) { if (depth < maxDepth) queue.push(itemPath); }
+            else if (item.isFile() && primary.has(path.extname(item.name).toLowerCase())) await check(itemPath, isMoved);
+          }
+        } catch (_) {} // unreadable or gone
+      }
+    };
+    try {
+      for (const exactPath of [...exactPaths]) {
+        if (everything || dropped.some(directory => exactPath.startsWith(`${directory}/`))) await check(exactPath, false);
+      }
+      for (const directory of moved) await walk(directory, true);
+      for (const directory of dropped) await walk(directory, false);
+      if (everything && complete) coveredSince = startedAt - 1000;
+      if (!complete && mode !== 'closed') log('reconcile_limit');
+    } finally {
+      reconciling = false;
+      if (targets.everything || targets.moved.size > 0 || targets.dropped.size > 0) {
+        // Idle at least as long as the last pass took, so a burst of dropped
+        // events cannot keep the disk busy.
+        later('reconcile', Math.max(FSEVENTS_RECONCILE_DELAY_MS, Date.now() - startedAt), () => { void reconcile(); });
+      }
+    }
+  }
+
+  // Applies the current roots and exact paths. Changes made meanwhile are sent
+  // together in the next request.
+  async function configure() {
+    configDirty = true;
+    if (configuring) return;
+    configuring = true;
+    try {
+      await null; // paths added in the same turn belong to the first request
+      while (configDirty && mode === 'native') {
+        configDirty = false;
+        if (!stream) {
+          stream = client.openStream(config(), { onEvent, onEnd: useChokidar });
+          await stream.ready;
+        } else {
+          await stream.update(config());
+        }
+      }
+    } catch (error) {
+      useChokidar(error?.message);
+    } finally { configuring = false; }
+  }
+
+  function onEvent(event) {
+    if (mode !== 'native') return;
+    if (event.type === 'file') { onFile(event); return; }
+    requestReconcile(event.path, event.reason === 'directory');
+    // The directory behind a root's name is another one now: resolve it again.
+    if (event.reason === 'root_changed') later('configure', FSEVENTS_CONFIG_RETRY_MS, () => { void configure(); });
+  }
+
+  function useChokidar(reason) {
+    if (mode !== 'native') return;
+    mode = 'chokidar';
+    watcher.add = original.add;
+    watcher.unwatch = original.unwatch;
+    void Promise.resolve(stream?.close()).catch(() => {});
+    log(/^[a-z][a-z0-9_]{0,63}$/.test(String(reason)) ? reason : 'fsevents_failed');
+    flush();
+    // chokidar reports nothing it finds while it starts, so saves made since the
+    // stream was lost are looked up once it is watching.
+    watcher.once('ready', () => requestReconcile(null));
+    watcher.add([...roots, ...exactPaths]);
+  }
+
+  watcher.add = (paths) => {
+    for (const filePath of [paths].flat()) exactPaths.add(filePath);
+    void configure();
+    return watcher;
+  };
+  watcher.unwatch = (paths) => {
+    for (const filePath of [paths].flat()) exactPaths.delete(filePath);
+    void configure();
+    return watcher;
+  };
+  watcher.close = () => {
+    mode = 'closed';
+    for (const timer of timers.values()) clearTimeout(timer);
+    timers.clear();
+    pending.clear();
+    void Promise.resolve(stream?.close()).catch(() => {});
+    return original.close.call(watcher);
+  };
+  void configure();
+  return { mode: () => mode };
+}
+
 const defaultClient = new NativeHelperClient();
 const watcherClient = new NativeHelperClient();
 const packageClient = new NativeHelperClient();
+const fseventsClient = new FsEventsClient();
 
 module.exports = {
   AVAILABILITY_CACHE_MS,
   CRASH_LOOP_EXIT_LIMIT,
   DEFAULT_BINARY_PATH,
   DEV_BINARY_PATH,
+  FSEVENTS_RECONCILE_LIMITS,
+  FsEventsClient,
+  MAX_FSEVENTS_LINE_BYTES,
   MAX_STDOUT_LINE_BYTES,
   MAX_STDOUT_LINE_CHARS,
   NativeHelperClient,
+  attachFsEventsStream,
+  fseventsClient,
   isExecutableRegularFile,
   nativeHelper: defaultClient,
   packageNativeHelper: packageClient,
+  parseFsEventsMessage,
   resolveNativeHelperBinaryPath,
   TERMINATE_GRACE_MS,
   terminateChild,
