@@ -27,11 +27,15 @@ const { isParserAdmissionError } = require('./admission-budgets');
 const { isGatedFontName } = require('./font-handoff');
 const {
   assertSafeCopySource,
-  copyFileIntoPackage,
+  captureDirectoryBundleIdentity,
+  copyDirectoryBundleIntoPackage,
+  isInsideRealDirectory,
+  isSameDirectoryBundleIdentity,
+  removeCreatedBundleEntries,
+  createPackageDirectoryWriter,
   ensureSafePackageDirectory,
   removeCreatedPackageFiles,
   sanitizePackageFileName,
-  writeFileIntoPackage,
 } = require('./package-safety');
 
 // Import all parsers
@@ -66,6 +70,7 @@ const PARSER_REGISTRY = {
 
   // PowerPoint / Keynote
   '.pptx': PowerPointParser,
+  '.pptm': PowerPointParser,
   '.ppt': PowerPointParser,
   '.key': PowerPointParser,
 
@@ -201,7 +206,17 @@ async function packageMasterFile(filePath, outputDir, options = {}) {
   if (!parser) {
     throw new Error(`No parser available for file type: ${path.extname(filePath)}`);
   }
-  assertSafeCopySource(filePath);
+  let bundle = null;
+  if (path.extname(filePath).toLowerCase() === '.key' && fs.lstatSync(filePath).isDirectory()) {
+    const { listKeynoteDirectoryBundle, verifyKeynoteBundle } = require('./keynote-iwa');
+    bundle = listKeynoteDirectoryBundle(filePath).identity;
+    if (isInsideRealDirectory(fs.realpathSync(bundle.root), outputDir)) {
+      throw new Error('Package output folder is inside the source bundle');
+    }
+    if (!await verifyKeynoteBundle(filePath)) throw new Error('Keynote bundle is unavailable');
+  } else {
+    assertSafeCopySource(filePath);
+  }
 
   const outputRoot = ensureSafePackageDirectory(outputDir);
 
@@ -229,8 +244,9 @@ async function packageMasterFile(filePath, outputDir, options = {}) {
     throw new Error(`Parser error for ${path.basename(filePath)}: ${e.message}`);
   }
 
+  if (bundle && archiveInspectionFailed) throw new Error('Could not inspect Keynote bundle media');
   result.assetsFound = assets.length;
-  if (path.extname(filePath).toLowerCase() === '.pptx' && assets.some(asset => asset.source === 'pptx-linked')) {
+  if (['.pptx', '.pptm'].includes(path.extname(filePath).toLowerCase()) && assets.some(asset => asset.source === 'pptx-linked')) {
     // Every external link must be rewritten to a packaged copy, so a linked
     // font cannot be skipped here without leaving a broken absolute link.
     if (assets.some(asset => asset.source === 'pptx-linked' && isGatedFontAsset(asset))) {
@@ -241,15 +257,19 @@ async function packageMasterFile(filePath, outputDir, options = {}) {
     const source = readFileWithinBudget(filePath, ADMISSION_LIMITS.localParserFileBytes, 'Presentation is too large to package safely.');
     const replacements = Object.create(null);
     try {
+      // One writer for every file this block writes: each destination folder is
+      // listed once instead of once per file. Embedded media below is written by
+      // the parser afterwards, with its own fresh listing.
+      const packageWriter = createPackageDirectoryWriter(outputRoot);
       for (const asset of assets.filter(item => item.source === 'pptx-linked')) {
         if (!asset.exists) throw new Error('A linked presentation asset is unavailable.');
-        const copied = copyFileIntoPackage(asset.path, outputRoot, path.basename(asset.path));
+        const copied = packageWriter.copyFile(asset.path, path.basename(asset.path));
         result.files.push({ original: asset.path, copied, source: asset.source });
         result.assetsCopied++;
         replacements[asset.path] = path.relative(outputRoot, copied).split(path.sep).map(encodeURIComponent).join('/');
       }
       const rewritten = rewriteLinks(source, filePath, replacements);
-      const master = writeFileIntoPackage(outputRoot, path.basename(filePath), rewritten);
+      const master = packageWriter.writeFile(path.basename(filePath), rewritten);
       result.files.unshift({ original: filePath, copied: master, source: 'master' });
       if (includeEmbedded && parser.extractToDirectory) {
         const failures = [];
@@ -270,12 +290,33 @@ async function packageMasterFile(filePath, outputDir, options = {}) {
   }
 
 
+  let bundleCopy = null, transaction = null;
+  const standaloneMedia = [];
   try {
   // Copy master file to output directory
   const masterFileName = path.basename(filePath);
-  const masterDestPath = copyFileIntoPackage(filePath, outputRoot, masterFileName, {
-    fallbackName: masterFileName || 'master-file'
-  });
+  // One writer for the master and every linked asset: each destination folder
+  // is listed once instead of once per file. Embedded media below is written by
+  // the parser afterwards, with its own fresh listing.
+  const packageWriter = createPackageDirectoryWriter(outputRoot);
+  let masterDestPath;
+  if (bundle) {
+    // Electron owns the private staging transaction and its crash cleanup.
+    // Standalone callers use the same verified copy steps in this process.
+    transaction = options.createBundleTransaction?.();
+    if (transaction) {
+      const destination = packageWriter.resolveUniquePath(masterFileName);
+      masterDestPath = transaction.prepare(path.basename(destination));
+      await transaction.materializeBundle(masterDestPath, bundle);
+    } else {
+      bundleCopy = copyDirectoryBundleIntoPackage(filePath, outputRoot, masterFileName, { expectedIdentity: bundle });
+      masterDestPath = bundleCopy.finalPath;
+    }
+  } else {
+    masterDestPath = packageWriter.copyFile(filePath, masterFileName, {
+      fallbackName: masterFileName || 'master-file'
+    });
+  }
   result.files.push({
     original: filePath,
     copied: masterDestPath,
@@ -342,7 +383,7 @@ async function packageMasterFile(filePath, outputDir, options = {}) {
 
     // Copy the file
     try {
-      const destPath = copyFileIntoPackage(asset.path, outputRoot, destName, {
+      const destPath = packageWriter.copyFile(asset.path, destName, {
         preserveRelativePath,
         fallbackName: path.basename(asset.path) || 'asset'
       });
@@ -362,8 +403,21 @@ async function packageMasterFile(filePath, outputDir, options = {}) {
   // For PowerPoint/Keynote, also extract embedded media if requested
   if (includeEmbedded && parser.extractToDirectory && !archiveInspectionFailed) {
     try {
-      const embeddedAssets = await parser.extractAssets(filePath);
-      const extracted = await parser.extractToDirectory(filePath, outputRoot, embeddedAssets, {
+      const extracted = await parser.extractToDirectory(bundle ? masterDestPath : filePath, outputRoot, assets, {
+        // Record the exclusively created file before writing any private media.
+        writeBundleMedia: bundle ? async (file, data) => {
+          if (transaction) {
+            const output = transaction.prepare(path.relative(outputRoot, file));
+            await transaction.materializeDirectBuffer(output, data);
+          } else {
+            const handle = await fs.promises.open(file, 'wx', 0o600);
+            try {
+              const { dev, ino } = await handle.stat({ bigint: true });
+              standaloneMedia.push({ path: file, dev, ino, directory: false });
+              await handle.writeFile(data);
+            } finally { await handle.close(); }
+          }
+        } : undefined,
         onExtractionError: (failure) => {
           result.assetsMissing.push({
             path: failure && failure.message ? failure.message : `Could not extract embedded media from ${path.basename(filePath)}.`,
@@ -381,11 +435,20 @@ async function packageMasterFile(filePath, outputDir, options = {}) {
         });
       }
     } catch (e) {
+      if (bundle) throw e;
       if (isParserAdmissionError(e)) {
         removeCreatedPackageFiles(outputRoot, result.files.map(file => file.copied));
         throw e;
       }
       console.warn(`[packageMasterFile] Could not extract embedded media from ${path.basename(filePath)}.`);
+    }
+  }
+
+  if (bundle) {
+    if (transaction) await transaction.verifyBundles();
+    else bundleCopy.verify();
+    if (!isSameDirectoryBundleIdentity(bundle, captureDirectoryBundleIdentity(filePath))) {
+      throw new Error('Keynote bundle changed while it was packaged');
     }
   }
 
@@ -396,7 +459,9 @@ async function packageMasterFile(filePath, outputDir, options = {}) {
 
   return result;
   } catch (error) {
-    removeCreatedPackageFiles(outputRoot, result.files.map(item => item.copied));
+    bundleCopy?.cleanup();
+    if (bundle) removeCreatedBundleEntries(standaloneMedia);
+    else removeCreatedPackageFiles(outputRoot, result.files.map(item => item.copied));
     throw error;
   }
 }

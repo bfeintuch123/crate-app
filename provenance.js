@@ -224,8 +224,44 @@ function normalizeTimestamp(value, fallback = null) {
   return fallback;
 }
 
+// normalizeForHash already builds a fresh tree, so this is that tree with the
+// only differences a JSON.stringify/JSON.parse round trip would make, done in
+// the same single pass instead of two extra whole-value passes:
+// - an array hole becomes null (JSON writes null there);
+// - -0 becomes 0 (JSON writes 0);
+// - a '__proto__' key is dropped (assigning it sets the prototype, so JSON never
+//   wrote it as a property, and a stray prototype must not survive);
+// - no toJSON hook can run (every value here is a plain object, array or primitive).
+// The result is a plain, JSON-safe value whose JSON text equals the old result's.
+function normalizeJsonValue(value) {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (value instanceof Date) return value.toISOString();
+  if (Array.isArray(value)) {
+    const normalized = new Array(value.length);
+    for (let index = 0; index < value.length; index += 1) {
+      const item = normalizeJsonValue(value[index]);
+      normalized[index] = item === undefined ? null : item;
+    }
+    return normalized;
+  }
+  if (isPlainObject(value)) {
+    const normalized = {};
+    for (const key of Object.keys(value).sort()) {
+      if (key === '__proto__') continue;
+      const nextValue = normalizeJsonValue(value[key]);
+      if (nextValue !== undefined) normalized[key] = nextValue;
+    }
+    return normalized;
+  }
+  if (typeof value === 'number') return Number.isFinite(value) ? (value === 0 ? 0 : value) : null;
+  if (typeof value === 'string') return value.trim();
+  if (typeof value === 'boolean') return value;
+  return String(value);
+}
+
 function normalizeJsonObject(value) {
-  return isPlainObject(value) ? JSON.parse(JSON.stringify(normalizeForHash(value))) : {};
+  return isPlainObject(value) ? normalizeJsonValue(value) : {};
 }
 
 function normalizeObserver(observer) {
@@ -326,13 +362,72 @@ function ensureProjectProvenance(project, options = {}) {
   return project.provenance;
 }
 
+// dedupeKey -> index of the first observation with that key, per observations
+// array. Kept outside the provenance object (a WeakMap, so nothing is stored or
+// serialized with it) and keyed by the array itself, so a replaced array is
+// simply indexed afresh.
+//
+// The index is only ever a shortcut for the linear search it replaces:
+// - a hit is re-verified against the array (same object still at that index,
+//   still carrying that key) before it is trusted, so a hit can never skip a
+//   new observation;
+// - any change to the array other than appendObservation's own push (length
+//   or last element differs) rebuilds the index before it is used;
+// - a failed hit verification rebuilds the index and searches again.
+const observationDedupeIndexes = new WeakMap();
+
+function buildObservationDedupeIndex(observations) {
+  const byKey = new Map();
+  for (let index = 0; index < observations.length; index += 1) {
+    const item = observations[index];
+    if (!item) continue;
+    const key = item.dedupeKey;
+    if (!byKey.has(key)) byKey.set(key, index);
+  }
+  const index = { byKey, length: observations.length, last: observations[observations.length - 1] };
+  observationDedupeIndexes.set(observations, index);
+  return index;
+}
+
+function getObservationDedupeIndex(observations) {
+  const index = observationDedupeIndexes.get(observations);
+  if (index && index.length === observations.length && index.last === observations[observations.length - 1]) return index;
+  return buildObservationDedupeIndex(observations);
+}
+
+function findIndexedObservation(observations, dedupeKey) {
+  let index = getObservationDedupeIndex(observations);
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (!index.byKey.has(dedupeKey)) {
+      if (attempt === 0) return null;
+      break;
+    }
+    const position = index.byKey.get(dedupeKey);
+    const item = observations[position];
+    if (item && item.dedupeKey === dedupeKey) {
+      // The first match: nothing earlier in the array may carry this key.
+      return item;
+    }
+    index = buildObservationDedupeIndex(observations);
+  }
+  // The rebuilt index has no verified entry for this key.
+  return null;
+}
+
 function appendObservation(provenance, input = {}) {
   if (!isPlainObject(provenance)) return { observation: createObservationRecord(input), added: false };
   Object.assign(provenance, normalizeProvenanceShape(provenance));
   const observation = createObservationRecord(input);
-  const existing = provenance.observations.find(item => item && item.dedupeKey === observation.dedupeKey);
+  const observations = provenance.observations;
+  const existing = findIndexedObservation(observations, observation.dedupeKey);
   if (existing) return { observation: existing, added: false };
-  provenance.observations.push(observation);
+  observations.push(observation);
+  const index = observationDedupeIndexes.get(observations);
+  if (index && index.length === observations.length - 1) {
+    if (!index.byKey.has(observation.dedupeKey)) index.byKey.set(observation.dedupeKey, observations.length - 1);
+    index.length = observations.length;
+    index.last = observation;
+  }
   return { observation, added: true };
 }
 

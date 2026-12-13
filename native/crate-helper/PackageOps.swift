@@ -16,17 +16,19 @@ import CryptoKit
 //     streaming copy + single-pass SHA-256 for cross-volume destinations.
 
 enum PackageOps {
-    private static let chunkBytes = 1024 * 1024 // 1 MiB
+    private static let chunkBytes = 4 * 1024 * 1024 // 4 MiB
     private static let ownerOnlyFileMode: mode_t = 0o600
 
     static func computeSha256FromFd(fd: Int32, fileSize: Int64) throws -> String {
+        if fileSize < 0 { throw HelperError("source_stat_failed") }
         var hasher = SHA256()
-        var buf = [UInt8](repeating: 0, count: chunkBytes)
+        var buf = [UInt8](repeating: 0, count: Int(min(Int64(chunkBytes), fileSize)))
         var offset: Int64 = 0
         while offset < fileSize {
             let toRead = Int(min(Int64(chunkBytes), fileSize - offset))
-            let r = buf.withUnsafeMutableBytes { raw -> Int in
-                Darwin.pread(fd, raw.baseAddress!, toRead, off_t(offset))
+            let r = buf.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.pread(fd, base, toRead, off_t(offset))
             }
             if r <= 0 { throw HelperError("sha256_read_failed") }
             hasher.update(data: buf[0..<r])
@@ -36,8 +38,17 @@ enum PackageOps {
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
+    // Decimal strings keep nanosecond timestamps and inode numbers lossless
+    // through JSON. Refuse values outside Int64 instead of trapping.
+    private static func nanoseconds(_ value: timespec) throws -> String {
+        let (seconds, overflow) = Int64(value.tv_sec).multipliedReportingOverflow(by: 1_000_000_000)
+        let (total, additionOverflow) = seconds.addingReportingOverflow(Int64(value.tv_nsec))
+        if overflow || additionOverflow { throw HelperError("source_stat_failed") }
+        return String(total)
+    }
+
     static func sha256File(filePath: String) throws -> [String: Any] {
-        let fd = Darwin.open(filePath, O_RDONLY | O_NOFOLLOW)
+        let fd = Darwin.open(filePath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
         if fd < 0 {
             if errno == ELOOP { throw HelperError("source_symlink") }
             throw HelperError("source_open_failed")
@@ -57,15 +68,19 @@ enum PackageOps {
             || before.st_ino != after.st_ino
             || before.st_size != after.st_size
             || before.st_mtimespec.tv_sec != after.st_mtimespec.tv_sec
-            || before.st_mtimespec.tv_nsec != after.st_mtimespec.tv_nsec {
+            || before.st_mtimespec.tv_nsec != after.st_mtimespec.tv_nsec
+            || before.st_ctimespec.tv_sec != after.st_ctimespec.tv_sec
+            || before.st_ctimespec.tv_nsec != after.st_ctimespec.tv_nsec {
             throw HelperError("source_changed")
         }
 
         return [
             "sha256": sha256,
             "size": size,
-            "dev": Int64(before.st_dev),
-            "ino": Int64(before.st_ino),
+            "dev": String(before.st_dev),
+            "ino": String(before.st_ino),
+            "mtimeNs": try nanoseconds(before.st_mtimespec),
+            "ctimeNs": try nanoseconds(before.st_ctimespec),
         ]
     }
 

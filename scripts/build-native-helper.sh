@@ -22,6 +22,7 @@ mkdir -p "$OUT_DIR"
   "$SRC_DIR/PdfAiParser.swift" \
   "$SRC_DIR/PackageOps.swift" \
   "$SRC_DIR/WatchOps.swift" \
+  "$SRC_DIR/FsEventsOps.swift" \
   -o "$OUT_BIN"
 
 chmod 755 "$OUT_BIN"

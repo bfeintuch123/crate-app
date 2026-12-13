@@ -2,10 +2,21 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const {
+  captureDirectoryBundleIdentity,
+  copyDirectoryBundleSteps,
+  isPathInsideDirectory,
+  isSafeBundleRelPath,
+  isSameDirectoryBundleIdentity,
+  removeCreatedBundleEntries,
+  verifyDirectoryBundleCopySteps,
+} = require('./package-safety');
 
 const MAX_CHUNK_BYTES = 1024 * 1024;
 const OWNER_ONLY_FILE_MODE = 0o600;
 const OWNERSHIP_ACK_TIMEOUT_MS = 30_000;
+// How long a bundle copy works before it reports progress and takes messages.
+const BUNDLE_SLICE_MS = 50;
 
 function parseIdentity(value) {
   if (!value || !/^\d+$/u.test(value.dev) || !/^\d+$/u.test(value.ino)) return null;
@@ -94,6 +105,22 @@ function parseOwnedOutputs(value) {
   return { valid, outputs };
 }
 
+// Records of a bundle copy, the bundle folder itself first (relPath '').
+function parseBundleEntries(value) {
+  if (!Array.isArray(value) || value.length === 0) return null;
+  const valid = value.every((entry, index) => entry && typeof entry.relPath === 'string' &&
+    (index === 0 ? entry.relPath === '' : isSafeBundleRelPath(entry.relPath)) && (entry.kind === 'directory' || entry.kind === 'file') &&
+    parseIdentity(entry));
+  return valid && value[0].kind === 'directory' ? value : null;
+}
+
+function parseOwnedBundles(value) {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) return null;
+  const bundles = value.map(item => ({ leafName: item?.leafName, entries: parseBundleEntries(item?.entries) }));
+  return bundles.every(item => isSafeLeafName(item.leafName) && item.entries) ? bundles : null;
+}
+
 function isSafeLeafName(value) {
   return typeof value === 'string' &&
     value.length > 0 &&
@@ -133,6 +160,8 @@ function startPackageTransactionWorker(port = process.parentPort, options = {}) 
   let ownedOutputs = [];
   const ownedOutputKeys = new Set();
   let ownershipTimer = null;
+  let ownedBundles = []; // { leafName, entries }
+  let bundleOperation = null; // { leafName, steps, created, reported, totalBytes }
 
   const clearOwnershipTimer = () => {
     if (ownershipTimer) clearTimeout(ownershipTimer);
@@ -299,6 +328,35 @@ function startPackageTransactionWorker(port = process.parentPort, options = {}) 
     }
     removeOwnedRecordsFromDirectory(ownedOutputs);
   };
+  // Deletes only what the copy created, each item by inode. Anything else found in
+  // the bundle stays, so the folder is not empty and cleanup reports failure.
+  const removeOwnedBundles = () => {
+    if (bundleOperation) {
+      try { bundleOperation.steps.return(); } catch (_) {} // closes open files
+      removeCreatedBundleEntries(bundleOperation.created);
+      bundleOperation = null;
+    }
+    if (!transactionIdentity || ownedBundles.length === 0) return;
+    let names = [];
+    try {
+      const cwdStat = fs.statSync('.', { bigint: true });
+      if (cwdStat.dev !== transactionIdentity.dev || cwdStat.ino !== transactionIdentity.ino) return;
+      names = fs.readdirSync('.');
+    } catch (_) {
+      return;
+    }
+    for (const { leafName, entries } of ownedBundles) {
+      const rootIdentity = parseIdentity(entries[0]);
+      // The copy may have been renamed within this folder.
+      const name = [leafName, ...names].find(candidate => exactDirectoryMatches(candidate, rootIdentity));
+      if (!name) continue;
+      removeCreatedBundleEntries(entries.map(entry => ({
+        path: path.join(name, entry.relPath),
+        directory: entry.kind === 'directory',
+        ...parseIdentity(entry),
+      })));
+    }
+  };
   const resetOutput = () => {
     clearOwnershipTimer();
     outputFd = null;
@@ -321,6 +379,7 @@ function startPackageTransactionWorker(port = process.parentPort, options = {}) 
     if (code === 0) closeOutput();
     else {
       removeOutput();
+      removeOwnedBundles();
       removeOwnedOutputs();
     }
     if (message) {
@@ -334,13 +393,15 @@ function startPackageTransactionWorker(port = process.parentPort, options = {}) 
     const identity = parseIdentity(message.identity);
     const parsedAncestries = identity ? parseAncestries(message.ancestries, identity) : null;
     const parsedOwnedOutputs = parseOwnedOutputs(message.ownedOutputs);
+    const parsedOwnedBundles = parseOwnedBundles(message.ownedBundles);
     transactionIdentity = identity;
-    if (!identity || !parsedAncestries || !parsedOwnedOutputs.valid) {
+    if (!identity || !parsedAncestries || !parsedOwnedOutputs.valid || !parsedOwnedBundles) {
       ownedOutputs = [];
       fail();
       return;
     }
     ownedOutputs = parsedOwnedOutputs.outputs;
+    ownedBundles = parsedOwnedBundles;
     for (const owned of ownedOutputs) {
       ownedOutputKeys.add(`${owned.leafName}\0${owned.identity.dev}\0${owned.identity.ino}`);
     }
@@ -398,6 +459,145 @@ function startPackageTransactionWorker(port = process.parentPort, options = {}) 
     });
   };
 
+  // --- Directory bundles (.key) ---
+  //
+  // The main process sends the bundle it reviewed; this process, not Crate's
+  // window, does the reading, writing and hashing. The exchange starts like a
+  // file's: the new folder's identity is acknowledged before content is written.
+
+  const startBundle = (message, createOperation) => {
+    if (!isSafeLeafName(message.leafName) || !currentDirectoryMatches(transactionIdentity, ancestries)) {
+      fail();
+      return false;
+    }
+    // Node caches the working directory's path; this folder may have moved since.
+    process.chdir('.');
+    if (!currentDirectoryMatches(transactionIdentity, ancestries)) {
+      fail();
+      return false;
+    }
+    bundleOperation = createOperation();
+    return true;
+  };
+
+  const initializeBundleCopy = message => {
+    const source = message.source;
+    if (!source || typeof source.root !== 'string' || !path.isAbsolute(source.root) ||
+      !parseBundleEntries(source.entries) || !Number.isSafeInteger(source.totalBytes)) {
+      fail();
+      return;
+    }
+    if (!isSameDirectoryBundleIdentity(source, captureDirectoryBundleIdentity(source.root)) ||
+      isPathInsideDirectory(fs.realpathSync(source.root), fs.realpathSync('.'))) {
+      fail();
+      return;
+    }
+    const started = startBundle(message, () => {
+      const created = [];
+      return {
+        kind: 'copy',
+        leafName: message.leafName,
+        // Relative, so it stays bound to this folder wherever the folder moves.
+        steps: copyDirectoryBundleSteps(source, message.leafName, created),
+        created,
+        reported: 0,
+        totalBytes: source.totalBytes,
+      };
+    });
+    if (!started) return;
+    state = 'bundle';
+    advanceBundle();
+  };
+
+  // The generator yields immediately after exclusive creation. Never resume
+  // into a file write (or create a child) until the parent owns that inode.
+  const reportBundleCreation = record => {
+    state = 'awaiting-bundle-ack';
+    ownershipTimer = setTimeout(fail, ownershipAckTimeoutMs);
+    ownershipTimer.unref?.();
+    const outputIdentity = { dev: String(record.dev), ino: String(record.ino) };
+    if (!record.relPath) port.postMessage({ type: 'opened', outputIdentity });
+    else port.postMessage({ type: 'bundle-progress', created: [{
+      relPath: record.relPath, kind: record.directory ? 'directory' : 'file', ...outputIdentity,
+    }] });
+  };
+
+  const acknowledgeBundleOwnership = message => {
+    const acknowledged = parseIdentity(message.outputIdentity);
+    const record = bundleOperation.created[bundleOperation.reported];
+    if (!acknowledged || acknowledged.dev !== record.dev || acknowledged.ino !== record.ino ||
+      (message.relPath ?? '') !== record.relPath) {
+      fail();
+      return;
+    }
+    clearOwnershipTimer();
+    bundleOperation.reported++;
+    state = 'bundle';
+    advanceBundle();
+  };
+
+  const initializeBundleVerification = message => {
+    const entries = parseBundleEntries(message.entries);
+    if (!entries) {
+      fail();
+      return;
+    }
+    const started = startBundle(message, () => ({
+      kind: 'verify',
+      leafName: message.leafName,
+      steps: verifyDirectoryBundleCopySteps(message.leafName, entries),
+      created: [],
+      reported: 0,
+      totalBytes: 0,
+    }));
+    if (!started) return;
+    state = 'bundle';
+    advanceBundle();
+  };
+
+  // Yield for each creation, and send heartbeats during long copies and verification.
+  const advanceBundle = () => {
+    if (state !== 'bundle') return;
+    try {
+      const operation = bundleOperation;
+      if (!currentDirectoryMatches(transactionIdentity, ancestries)) {
+        fail();
+        return;
+      }
+      const sliceStarted = Date.now();
+      let step;
+      do {
+        step = operation.steps.next();
+        if (operation.created.length > operation.reported) {
+          reportBundleCreation(operation.created[operation.reported]);
+          return;
+        }
+      } while (!step.done && Date.now() - sliceStarted < BUNDLE_SLICE_MS);
+      if (!step.done) {
+        port.postMessage({ type: 'bundle-progress', created: [] });
+        setImmediate(advanceBundle);
+        return;
+      }
+      if (!currentDirectoryMatches(transactionIdentity, ancestries)) {
+        fail();
+        return;
+      }
+      bundleOperation = null;
+      state = 'idle';
+      if (operation.kind === 'copy') ownedBundles.push({ leafName: operation.leafName, entries: step.value });
+      port.postMessage({
+        type: 'complete',
+        bytesWritten: `${operation.totalBytes}`,
+        ...(operation.kind === 'copy' ? {
+          outputIdentity: { dev: step.value[0].dev, ino: step.value[0].ino },
+          entries: step.value,
+        } : {}),
+      });
+    } catch (_) {
+      fail();
+    }
+  };
+
   const acknowledgeOwnership = message => {
     const acknowledgedIdentity = parseIdentity(message.outputIdentity);
     if (
@@ -438,6 +638,7 @@ function startPackageTransactionWorker(port = process.parentPort, options = {}) 
       fail();
       return;
     }
+    removeOwnedBundles();
     removeOwnedOutputs();
     if (!currentDirectoryMatches(transactionIdentity, ancestries) || fs.readdirSync('.').length !== 0) {
       fail();
@@ -568,6 +769,12 @@ function startPackageTransactionWorker(port = process.parentPort, options = {}) 
         initializeWrite(message);
       } else if (state === 'awaiting-ownership-ack' && message.type === 'ownership-ack') {
         acknowledgeOwnership(message);
+      } else if (state === 'idle' && message.type === 'bundle-copy') {
+        initializeBundleCopy(message);
+      } else if (state === 'awaiting-bundle-ack' && message.type === 'ownership-ack') {
+        acknowledgeBundleOwnership(message);
+      } else if (state === 'idle' && message.type === 'bundle-verify') {
+        initializeBundleVerification(message);
       } else if (state === 'idle' && message.type === 'cleanup') {
         initializeCleanup();
       } else if (state === 'idle' && message.type === 'release') {

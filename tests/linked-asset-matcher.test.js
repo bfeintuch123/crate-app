@@ -68,10 +68,10 @@ test('no product link pattern lists woff before woff2, and every inline copy rea
       assert.ok(names.includes('woff2') && names.indexOf('woff2') < names.indexOf('woff'), `${file}: ${group}`);
     }
   }
-  assert.equal(groups, 8, 'shared matcher plus seven inline main.js copies');
+  assert.equal(groups, 8, 'shared matcher, Keynote matcher and six inline main.js copies');
   const inline = fs.readFileSync(path.join(root, 'main.js'), 'utf8')
     .match(/const LINKED_ASSET_REGEX(?:_SNAPSHOT)? = \/.+\/gi;/g) || [];
-  assert.equal(inline.length, 7);
+  assert.equal(inline.length, 6);
   for (const line of inline) {
     const literal = line.slice(line.indexOf('= /') + 3, line.lastIndexOf('/gi;'));
     const regex = new RegExp(literal, 'gi');

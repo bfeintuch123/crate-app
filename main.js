@@ -46,7 +46,7 @@ const crypto = require('crypto');
 const os = require('os');
 const { fileURLToPath, pathToFileURL } = require('url');
 const { readPsd } = require('ag-psd');
-const { inspectLinks: inspectOoxmlLinks, rewriteLinks: rewriteOoxmlLinks } = require('./parsers/ooxml-links');
+const { inspectLinks: inspectOoxmlLinks, inspectLinksFromArchive: inspectOoxmlLinksFromArchive, rewriteLinksToStream: rewriteOoxmlLinksToStream } = require('./parsers/ooxml-links');
 const fetch = require('node-fetch');
 const {
   NODE_TYPES,
@@ -71,10 +71,13 @@ const {
   getPackageGroupedOutputRelativePath,
   normalizePackageOutputLayoutMode,
   ensureSafePackageDirectory,
-  resolveUniquePackagePath: resolveSafeUniquePackagePath,
   resolveExactPackagePath,
   assertSafeCopySource,
   writeFileIntoPackageExact,
+  createPackageDirectoryWriter,
+  captureDirectoryBundleIdentity,
+  isSafeBundleRelPath,
+  isSameDirectoryBundleIdentity,
 } = require('./parsers/package-safety');
 const { summarizeDiagnosticPackageErrors } = require('./diagnostic-summary');
 const fontHandoff = require('./parsers/font-handoff');
@@ -88,6 +91,8 @@ const { runBoundedAddFilesScan } = require('./parsers/add-files-operation');
 const { REGEX_SOURCE_EXTENSIONS } = require('./parsers/add-files-regex-worker');
 const { extractLinkedAssetPaths } = require('./parsers/linked-asset-matcher');
 const { decodeXMLPath, fileUriToPath, normalizePsdExternalPath } = require('./parsers/xml-path');
+const { ADMISSION_LIMITS, admissionError, isChildProcessAdmissionError } = require('./parsers/admission-budgets');
+const { openZipArchiveAsync, isUnsupportedZipEntryError, isZipStrictValidationError, computeCrc32 } = require('./parsers/zip-reader');
 let CrateSqliteStore = null;
 let crateSqliteStoreLoadError = null;
 try {
@@ -101,6 +106,33 @@ try {
   nativeWatcherBridge = require('./parsers/native-watcher-bridge');
 } catch (_) {
   nativeWatcherBridge = null;
+}
+// Standalone VM slices and instrumented filesystem/child-process callers
+// must keep the observable, cancellable JS reader.
+const digestFs = {
+  open: fs.promises?.open, stat: fs.promises?.stat, lstat: fs.promises?.lstat,
+  readFile: fs.promises?.readFile, readFileSync: fs.readFileSync, statSync: fs.statSync,
+};
+function availableScanDigestHelper() {
+  if (!process.versions?.electron || process.platform !== 'darwin') return null;
+  try {
+    if (!nativeWatcherBridge?.usesBuiltinChildProcess(exec, execFile, execFileSync) || fs !== require('node:fs') ||
+        fs.promises.open !== digestFs.open || fs.promises.stat !== digestFs.stat || fs.promises.lstat !== digestFs.lstat ||
+        fs.promises.readFile !== digestFs.readFile || fs.readFileSync !== digestFs.readFileSync ||
+        fs.statSync !== digestFs.statSync) return null;
+    const { nativeHelper } = require('./parsers/native-helper');
+    return typeof nativeHelper?.sha256File === 'function' && nativeHelper.isAvailable() ? nativeHelper : null;
+  } catch (_) {
+    return null;
+  }
+}
+// The persistent FSEvents stream has its own helper process and client.
+let fseventsClient = null;
+let attachFsEventsStream = null;
+try {
+  ({ fseventsClient, attachFsEventsStream } = require('./parsers/native-helper'));
+} catch (_) {
+  fseventsClient = null;
 }
 const { ProjectIpcDeltaBridge } = require('./parsers/ipc-delta-bridge');
 const {
@@ -437,7 +469,7 @@ function safeTempScriptName(name) {
 }
 
 async function runOsascriptInPrivateTemp(buildScripts, entryScriptName, options = {}) {
-  const { language, ...executionOptions } = options;
+  const { language, isCurrent, ...executionOptions } = options;
   if (language !== undefined && language !== 'JavaScript') throw new Error('Unsupported temporary script language');
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), TEMP_SCRIPT_DIR_PREFIX));
   const resolveScriptPath = (name) => path.join(tempDir, safeTempScriptName(name));
@@ -461,6 +493,10 @@ async function runOsascriptInPrivateTemp(buildScripts, entryScriptName, options 
       throw new Error('Missing temporary entry script');
     }
 
+    // The caller's right to run this can lapse while the files above are written.
+    if (typeof isCurrent === 'function' && !isCurrent()) {
+      throw Object.assign(new Error('Temporary script cancelled'), { code: 'CRATE_SCRIPT_CANCELLED' });
+    }
     return await execFileAsync('/usr/bin/osascript', [...(language ? ['-l', language] : []), entryScriptPath], executionOptions);
   } finally {
     await fs.promises.rm(tempDir, { recursive: true, force: true }).catch(() => {});
@@ -1109,74 +1145,132 @@ function getFigmaAssetDedupKey(record) {
 // path within a single dedup pass.
 function deduplicateFiles(files, dedupKeyOf = getTrackedFileDedupKey) {
 
-  // Slow disk work first, before any path key is computed. Pass 2 needs a file size and pass 3 a content
-  // fingerprint. Reading them here means that between pass 1 computing a row's key and a caller reusing that key
-  // (normalizeAutoCaptureProjectState does) only in-memory work runs: a path changed by another process while a
-  // file is being read is then seen by pass 1 and by everything after it alike. The results are keyed by raw
-  // path, live only in these two maps for this call, and are used by passes 2 and 3 exactly where they used to
-  // read the disk. Which rows are kept does not change. Rows this step does not cover (no string path, no usable
-  // media name, an input that is not an array) are still read inline by the passes, as before.
-  const statCache = new Map(); // L1: cache stat results within this call
-  const presentationContent = new Map(); // raw path -> "<byte length>:<md5>", or null when the file cannot be read
+  // Do all sizing and hashing before computing the first path key. A symlink
+  // retargeted during a slow read must be seen consistently by this whole write.
+  // Only pass 1 survivors can win a content collision.
+  const embeddedGroups = new Map();
+  const embeddedContent = new Map();
+  const embeddedKeys = new Map();
+  const sameFile = (a, b) => b.isFile() && ['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs']
+    .every(key => typeof a[key] === 'bigint' && a[key] === b[key]);
+  const presentationGroups = new Map();
+  const presentationContent = new Map();
+  let scratch;
+  const readCollision = (filePath, expectedSize, algorithm) => {
+    let fd;
+    try {
+      fd = fs.openSync(filePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+      const stat = fs.fstatSync(fd, { bigint: true });
+      const size = Number(stat.size);
+      if (!stat.isFile() || !Number.isSafeInteger(size) || (expectedSize !== null && size !== expectedSize)) return null;
+      // Keep MD5 presentation keys separate from SHA-256 asset fingerprints.
+      // Never canonicalize the cache key here: that would perform a path lookup
+      // before the remaining disk work. The open fd is the identity authority.
+      const options = { cacheKey: filePath, fd, schemaVersion: algorithm === 'sha256' ? 1 : 2 };
+      const cache = typeof store !== 'undefined' ? store : null;
+      let hit;
+      try { hit = cache?.getContentFingerprintCache?.(options); } catch (_) {}
+      if (hit && sameFile(stat, hit.stat) && typeof hit.payload === 'string' && hit.payload.startsWith(`${size}:`) &&
+          (algorithm === 'sha256' ? /^\d+:[a-f0-9]{64}$/ : /^\d+:[a-f0-9]{32}$/).test(hit.payload)) {
+        return { stat, digest: hit.payload };
+      }
+      const hash = crypto.createHash(algorithm);
+      if (algorithm === 'md5' && size <= 1024 * 1024) {
+        const bytes = fs.readFileSync(fd);
+        if (bytes.length !== size) return null;
+        hash.update(bytes);
+      } else {
+        const buffer = scratch ||= new Uint8Array(1024 * 1024);
+        let offset = 0;
+        while (offset < size) {
+          const count = fs.readSync(fd, buffer, 0, Math.min(buffer.length, size - offset), offset);
+          if (!Number.isInteger(count) || count <= 0 || count > size - offset) return null;
+          hash.update(buffer.subarray(0, count));
+          offset += count;
+        }
+        if (fs.readSync(fd, buffer, 0, 1, size)) return null;
+      }
+      if (!sameFile(stat, fs.fstatSync(fd, { bigint: true }))) return null;
+      const digest = `${size}:${hash.digest('hex')}`;
+      try { cache?.setContentFingerprintCache?.({ ...options, stat, payload: digest }); } catch (_) {}
+      return { stat, digest };
+    } catch (_) {
+      return null;
+    } finally {
+      if (fd !== undefined) { try { fs.closeSync(fd); } catch (_) {} }
+    }
+  };
   const presentationNameKey = f => {
     const fileName = path.basename(f.name || f.path || '');
     const ext = path.extname(fileName).toLowerCase();
     const base = path.basename(fileName, ext).replace(/_\d+$/i, '').toLowerCase();
     return base && ext ? `${base}:${ext}` : null;
   };
-  const readPresentationContent = filePath => {
-    try {
-      const buf = fs.readFileSync(filePath);
-      return `${buf.length}:${crypto.createHash('md5').update(buf).digest('hex')}`;
-    } catch (e) {
-      return null;
-    }
-  };
   if (Array.isArray(files)) {
     for (const f of files) {
       if (!f || typeof f.path !== 'string') continue;
       if (f.source === 'embedded-media') {
-        if (statCache.has(f.path)) continue;
-        let size = -1;
-        try { size = fs.statSync(f.path).size; } catch (e) {}
-        statCache.set(f.path, size);
+        if (embeddedKeys.has(f.path)) continue;
+        let size;
+        try { size = fs.statSync(f.path).size; } catch (_) { continue; }
+        if (!Number.isSafeInteger(size) || size < 0) continue;
+        const key = `${path.basename(f.path).toLowerCase()}:${size}`;
+        embeddedKeys.set(f.path, key);
+        if (!embeddedGroups.has(key)) embeddedGroups.set(key, []);
+        embeddedGroups.get(key).push({ filePath: f.path, size });
       } else if (f.source === 'scan-on-save-presentation') {
-        if (presentationContent.has(f.path)) continue;
-        let named = false;
-        try { named = presentationNameKey(f) !== null; } catch (e) {}
-        if (named) presentationContent.set(f.path, readPresentationContent(f.path));
+        let key;
+        try { key = presentationNameKey(f); } catch (_) { continue; }
+        if (!key) continue;
+        if (!presentationGroups.has(key)) presentationGroups.set(key, []);
+        presentationGroups.get(key).push({ filePath: f.path, size: null });
       }
+    }
+  }
+
+  const fingerprintGroups = (groups, content, algorithm) => {
+    for (const group of groups.values()) {
+      if (group.length < 2) continue;
+      for (const { filePath, size } of group) {
+        if (!content.has(filePath)) content.set(filePath, readCollision(filePath, size, algorithm));
+      }
+    }
+  };
+  fingerprintGroups(embeddedGroups, embeddedContent, 'sha256');
+  fingerprintGroups(presentationGroups, presentationContent, 'md5');
+  // A later read may have raced an edit or replacement of an earlier file.
+  for (const content of [embeddedContent, presentationContent]) {
+    for (const [filePath, result] of content) {
+      try {
+        if (result && sameFile(result.stat, fs.lstatSync(filePath, { bigint: true }))) continue;
+      } catch (_) {}
+      content.delete(filePath);
     }
   }
 
   // Pass 1: normalized path dedup (catches case/trailing-slash/relative variants)
   const seenPaths = new Set();
   const pathDeduped = files.filter(f => {
-    const norm = dedupKeyOf(f);
+    // Compare aliases only here. Persisted keys and the surviving row keep their original spelling.
+    const key = dedupKeyOf(f);
+    const norm = typeof key === 'string' && key.startsWith('/')
+      ? key.normalize('NFC').replace(/^\/system\/volumes\/data(?=\/)/, '')
+      : key;
     if (seenPaths.has(norm)) return false;
     seenPaths.add(norm);
     return true;
   });
 
-  // Pass 2 (v1.3.37): basename + file size dedup — ONLY for embedded-media sources.
-  // v1.3.38: Scoped to source === 'embedded-media' only. Previously applied to all
-  // files, which caused lsof-tracked and linked-asset files with the same basename
-  // and size (legitimately different project assets) to be incorrectly merged.
-  const seenNameSize = new Set();
+  // Pass 2: a matching basename and size are candidates only. Keep both
+  // files when either digest is unavailable or the bytes differ.
+  const seenEmbedded = new Set();
   const embeddedDeduped = pathDeduped.filter(f => {
-    if (f.source !== 'embedded-media') return true; // skip dedup for non-embedded files
-    let size = -1;
-    const cached = statCache.get(f.path);
-    if (cached !== undefined) {
-      size = cached;
-    } else {
-      try { size = fs.statSync(f.path).size; } catch (e) {}
-      statCache.set(f.path, size);
-    }
-    if (size < 0) return true; // can't stat → keep
-    const key = `${path.basename(f.path).toLowerCase()}:${size}`;
-    if (seenNameSize.has(key)) return false;
-    seenNameSize.add(key);
+    if (f.source !== 'embedded-media') return true;
+    const content = embeddedContent.get(f.path);
+    if (!content) return true;
+    const key = `${embeddedKeys.get(f.path)}:${content.digest}`;
+    if (seenEmbedded.has(key)) return false;
+    seenEmbedded.add(key);
     return true;
   });
 
@@ -1190,11 +1284,9 @@ function deduplicateFiles(files, dedupKeyOf = getTrackedFileDedupKey) {
     if (f.source !== 'scan-on-save-presentation') return true;
     const nameKey = presentationNameKey(f);
     if (nameKey === null) return true;
-    const content = typeof f.path === 'string' && presentationContent.has(f.path)
-      ? presentationContent.get(f.path)
-      : readPresentationContent(f.path);
-    if (content === null) return true;
-    const key = `${nameKey}:${content}`;
+    const content = presentationContent.get(f.path);
+    if (!content) return true;
+    const key = `${nameKey}:${content.digest}`;
     if (seenPresentationMedia.has(key)) return false;
     seenPresentationMedia.add(key);
     return true;
@@ -1739,7 +1831,7 @@ function getPrimaryDesignAppFamilyForExt(ext) {
   if (normalizedExt === '.xd') return 'adobe-xd';
   if (['.afdesign', '.afphoto', '.afpub'].includes(normalizedExt)) return 'affinity';
   if (normalizedExt === '.key') return 'keynote';
-  if (['.pptx', '.ppt'].includes(normalizedExt)) return 'powerpoint';
+  if (['.pptx', '.pptm', '.ppt'].includes(normalizedExt)) return 'powerpoint';
   return null;
 }
 
@@ -5990,7 +6082,8 @@ function isWorkingSourceFile(file) {
 function getWorkingSourceDiskIdentity(file) {
   try {
     const stat = fs.statSync(file.path);
-    if (!stat.isFile()) return null;
+    // Only a .key folder bundle has an identity; any other folder has none.
+    if (!stat.isFile()) return require('./parsers/keynote-iwa').getKeynoteBundleSourceIdentity(file.path);
     return { ...getAddFilesSourceIdentity(stat), ctimeMs: stat.ctimeMs };
   } catch (_) { return null; }
 }
@@ -6158,6 +6251,24 @@ function noteDependencyOwnerOnRows(rows, assetPath, ownerPath) {
   const key = normalizeTrackedFilePath(assetPath);
   let changed = false;
   for (const row of rows || []) if (normalizeTrackedFilePath(row?.path) === key) changed = noteDependencyOwner(row, ownerPath) || changed;
+  return changed;
+}
+// noteDependencyOwnerOnRows for many [assetPath, ownerPath] notes over one set
+// of rows: each row path is normalized once instead of once per note. Notes
+// apply in order and each note's rows in row order, the same sequence of
+// noteDependencyOwner calls as one noteDependencyOwnerOnRows call per note
+// (which never changes a row's path).
+function noteDependencyOwnersOnRows(rows, notes) {
+  const rowsByKey = new Map();
+  for (const row of rows || []) {
+    const rowKey = normalizeTrackedFilePath(row?.path);
+    const matches = rowsByKey.get(rowKey);
+    if (matches) matches.push(row); else rowsByKey.set(rowKey, [row]);
+  }
+  let changed = false;
+  for (const [assetPath, ownerPath] of notes || []) {
+    for (const row of rowsByKey.get(normalizeTrackedFilePath(assetPath)) || []) changed = noteDependencyOwner(row, ownerPath) || changed;
+  }
   return changed;
 }
 // Guard for scans run on a working file's behalf (G1/G3/G4). Nothing is read or
@@ -7629,7 +7740,7 @@ async function verifyRestoredWorkingSource(projectId, file, attempt, operation, 
         try {
           const identity = getWorkingSourceDiskIdentity(file);
           const fingerprint = await getAddFilesCurrentSourceDigest(file.path, lease, identity);
-          if (fingerprint !== await getAddFilesCurrentSourceDigest(file.path, lease, identity)) throw new Error('source-bytes-changed');
+          if (!isWorkingSourceDiskIdentityCurrent(file, { sourceIdentity: identity })) throw new Error('source-bytes-changed');
           if (!lease.current()) return;
           publishWorkingSourceScan(scan, { status: 'no-extractor', reason: 'ordinary-route-has-no-extractor', provider: 'none',
             coverage: 'ordinary-route', version: 1, requiredReferences: [], unresolved: [],
@@ -7777,7 +7888,8 @@ async function setWorkingSourceSelection(projectId, visualIdentity, request) {
       // excluded reaches its choice guard instead of only package extraction.
       const activationToken = ['.pptx', '.key'].includes(path.extname(result.file.path || '').toLowerCase()) &&
         getActiveWatchingActivationToken(projectId);
-      if (activationToken) await runScanOnSavePresentation(projectId, result.file.path, activationToken).catch(() => null);
+      if (activationToken && operation.current()) await trackRunningSaveScan(projectId,
+        runScanOnSavePresentation(projectId, result.file.path, activationToken, operation)).catch(() => null);
     }
     const project = getProjects().find(item => item.id === projectId);
     const currentFile = project && resolveProjectOwnedFileVisualRecord(projectId, visualIdentity, project);
@@ -7859,7 +7971,18 @@ function getExplicitWorkingFileIdentity(project, file) {
       !path.isAbsolute(file.path || '') || !SCAN_ON_OPEN_EXTENSIONS.has(path.extname(file.path).toLowerCase())) return null;
   try {
     const stat = fs.lstatSync(file.path, { bigint: true });
-    if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n || stat.birthtimeNs <= 0n) return null;
+    if (stat.isSymbolicLink() || stat.birthtimeNs <= 0n) return null;
+    if (stat.isFile()) {
+      if (stat.nlink !== 1n) return null;
+    } else {
+      if (path.extname(file.path).toLowerCase() !== '.key' || !stat.isDirectory()) return null;
+      // Choices bind the physical working file. The separate verification
+      // receipt and digest bind its current contents, including inner files.
+      const { identity } = require('./parsers/keynote-iwa').listKeynoteDirectoryBundle(file.path);
+      const root = identity.entries[0];
+      if (root.dev !== String(stat.dev) || root.ino !== String(stat.ino) ||
+        root.ctimeNs !== String(stat.ctimeNs) || identity.totalBytes > MAX_PARSE_FILE_SIZE) return null;
+    }
     return getAssetBaselineSourcePhysicalIdentityHash(project, stat);
   } catch (_) { return null; }
 }
@@ -8004,7 +8127,7 @@ function getWorkingFileChoicePresentation(project) {
     // input state. Renderer text/path hints are never mutation authority.
     const revision = crypto.createHash('sha256').update(JSON.stringify([event.id, identity, accountSession?.generation, getActiveWatchingActivationToken(project.id),
       receipt?.sourceFingerprint, getWorkingSourceDiskIdentity(source), inputSignature,
-      predecessors.map(file => [getExplicitWorkingFileIdentity(project, file), present(file)])])).digest('hex');
+      predecessors.map(file => [predecessorChecks.get(file), present(file)])])).digest('hex');
     const recoveryRecord = project.workingSourceRecovery?.records?.[key];
     const recoveryReason = recoveryRecord && (recoveryRecord.identity !== identity || recoveryRecord.selectionRevision !== getWorkingSourceSelection(project,source).revision)
       ? 'working-source-recovery-identity-changed'
@@ -10360,6 +10483,111 @@ function getAssetReviewContentFingerprint(file) {
     return value;
   } catch (_) { return null; }
 }
+
+// Add Files computes each selected media asset's content fingerprint inside its
+// synchronous project write (getAssetReviewContentFingerprint), which used to
+// read and hash every selected file on the main thread there. This warms the
+// same in-memory entry first, off the main thread: from the persisted
+// 'content-fingerprint' cache when the file's live stat still equals the
+// stored one in all five identity fields, otherwise by an async read that is
+// held to the same stability checks as the synchronous read. The synchronous
+// function is unchanged: it recomputes the live fingerprint and uses a warmed
+// entry only under that exact fingerprint, so a file that changed after
+// warming is read again there, as before. Warming never decides membership.
+const ASSET_REVIEW_CONTENT_FINGERPRINT_SCHEMA = 1;
+const ASSET_REVIEW_CONTENT_FINGERPRINT_PRIME_LIMIT = 256;
+
+function rememberAssetContentFingerprint(key, value) {
+  if (assetContentFingerprintCache.has(key)) return;
+  if (assetContentFingerprintCache.size >= 256) assetContentFingerprintCache.delete(assetContentFingerprintCache.keys().next().value);
+  assetContentFingerprintCache.set(key, value);
+}
+
+function isPersistedAssetContentFingerprintCurrent(value, source, liveStat) {
+  if (!isPackageContentFingerprint(value) || !source || !liveStat) return false;
+  const live = serializePackageReviewStat(liveStat);
+  return ['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs'].every(field => live[field] === source[field]) &&
+    value.startsWith(`${source.size}:`);
+}
+
+async function getStablePackageReviewSourceContentFingerprintAsync(sourcePath, expectedFingerprint, maxBytes, isCurrent) {
+  if (!packageReviewFingerprintsMatch(expectedFingerprint, getPackageReviewSourceFingerprint(sourcePath))) return null;
+  const noFollow = Number.isInteger(fs.constants.O_NOFOLLOW) ? fs.constants.O_NOFOLLOW : 0;
+  let handle = null;
+  try {
+    handle = await fs.promises.open(sourcePath, fs.constants.O_RDONLY | noFollow);
+    const beforeStat = await handle.stat({ bigint: true });
+    if (!beforeStat.isFile() ||
+        !packageReviewFingerprintsMatch(expectedFingerprint.source, serializePackageReviewStat(beforeStat)) ||
+        beforeStat.size > BigInt(maxBytes)) return null;
+    const hash = crypto.createHash('sha256');
+    const buffer = Buffer.allocUnsafe(1024 * 1024);
+    let size = 0;
+    for (let chunk = 0; ; chunk += 1) {
+      // A full lease check per chunk would reread the project store per MiB.
+      if (chunk % 32 === 0 && !isCurrent()) return null;
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
+      if (bytesRead === 0) break;
+      if (size + bytesRead > maxBytes) return null;
+      hash.update(buffer.subarray(0, bytesRead));
+      size += bytesRead;
+    }
+    const afterStat = await handle.stat({ bigint: true });
+    // Sign-out, account switch, delete-all or cancellation may have happened
+    // during the awaited reads: never hand back a result from a stale operation.
+    if (!isCurrent()) return null;
+    if (!packageReviewFingerprintsMatch(expectedFingerprint.source, serializePackageReviewStat(afterStat))) return null;
+    if (!packageReviewFingerprintsMatch(expectedFingerprint, getPackageReviewSourceFingerprint(sourcePath))) return null;
+    return { value: `${size}:${hash.digest('hex')}`, stat: beforeStat };
+  } catch (_) {
+    return null;
+  } finally {
+    if (handle) { try { await handle.close(); } catch (_) {} }
+  }
+}
+
+async function primeAssetReviewContentFingerprints(filePaths, isCurrent = () => true) {
+  const primed = [];
+  for (const filePath of (Array.isArray(filePaths) ? filePaths : []).slice(0, ASSET_REVIEW_CONTENT_FINGERPRINT_PRIME_LIMIT)) {
+    if (!isCurrent()) return primed;
+    if (typeof filePath !== 'string' || !path.isAbsolute(filePath)) continue;
+    const ext = path.extname(filePath).toLowerCase();
+    if (!EMBEDDED_MEDIA_EXTENSIONS.has(ext)) continue;
+    const candidate = { path: filePath, name: path.basename(filePath), ext, source: 'manual-browse' };
+    if (inferProjectFileRole(candidate) !== 'asset' || isDeferredFigmaAssetFile(candidate)) continue;
+    try {
+      const fingerprint = getPackageReviewSourceFingerprint(filePath);
+      if (fingerprint.state !== 'present' || BigInt(fingerprint.source.size) > BigInt(MAX_PARSE_FILE_SIZE)) continue;
+      const key = JSON.stringify(fingerprint);
+      if (assetContentFingerprintCache.has(key)) { primed.push('memory'); continue; }
+      const persisted = typeof store?.getContentFingerprintCache === 'function'
+        ? store.getContentFingerprintCache({ cacheKey: fingerprint.normalizedPath, filePath, schemaVersion: ASSET_REVIEW_CONTENT_FINGERPRINT_SCHEMA })
+        : null;
+      if (persisted && isPersistedAssetContentFingerprintCurrent(persisted.payload, fingerprint.source, persisted.stat)) {
+        rememberAssetContentFingerprint(key, persisted.payload);
+        primed.push('persisted');
+        continue;
+      }
+      const hashed = await getStablePackageReviewSourceContentFingerprintAsync(filePath, fingerprint, MAX_PARSE_FILE_SIZE, isCurrent);
+      // Re-check after the await, immediately before either cache is written,
+      // so a cleared or switched account never gets this path and hash back.
+      if (!isCurrent()) return primed;
+      if (!hashed) continue;
+      rememberAssetContentFingerprint(key, hashed.value);
+      if (typeof store?.setContentFingerprintCache === 'function') {
+        store.setContentFingerprintCache({
+          cacheKey: fingerprint.normalizedPath,
+          filePath,
+          schemaVersion: ASSET_REVIEW_CONTENT_FINGERPRINT_SCHEMA,
+          stat: hashed.stat,
+          payload: hashed.value,
+        });
+      }
+      primed.push('hashed');
+    } catch (_) {}
+  }
+  return primed;
+}
 function createAssetReviewExclusionContext(project) {
   return {
     project,
@@ -11227,7 +11455,9 @@ async function getSourceFileSessionEvidence(filePath) {
 
   try {
     const stat = await fs.promises.stat(filePath);
-    evidence.mtimeMs = stat.mtimeMs || 0;
+    // Saving a .key folder bundle need not change the time of the folder itself.
+    const bundle = stat.isDirectory?.() ? require('./parsers/keynote-iwa').getKeynoteBundleSourceIdentity(filePath) : null;
+    evidence.mtimeMs = bundle?.mtimeMs || stat.mtimeMs || 0;
     evidence.birthtimeMs = stat.birthtimeMs || 0;
   } catch (e) {
     // File may have been deleted between capture and package time.
@@ -11575,8 +11805,10 @@ function getPackageSourceMasterCollisionKey(file) {
 function getPackageSourceMasterStat(file) {
   try {
     const stat = fs.statSync(file.path);
+    // Saving a .key folder bundle need not change the time of the folder itself.
+    const bundle = stat.isDirectory?.() ? require('./parsers/keynote-iwa').getKeynoteBundleSourceIdentity(file.path) : null;
     return {
-      mtimeMs: stat.mtimeMs || 0,
+      mtimeMs: bundle?.mtimeMs || stat.mtimeMs || 0,
       birthtimeMs: stat.birthtimeMs || 0,
     };
   } catch (_) {
@@ -13372,6 +13604,7 @@ function clonePackageCompletionValue(value, seen = new Map()) {
 }
 
 function persistPackageCompletion(projectId, {
+  completedStatus,
   destFolder,
   packagedAt,
   packageInfo,
@@ -13390,7 +13623,7 @@ function persistPackageCompletion(projectId, {
     presentationExtractionEvents
   );
   recordPackageProvenance(projectId, packageInfo, packageEvents, nextProject);
-  nextProject.status = 'packaged';
+  nextProject.status = completedStatus;
   nextProject.packagedAt = packagedAt;
   nextProject.outputPath = destFolder;
   normalizeAutoCaptureProjectState(nextProject);
@@ -13998,7 +14231,7 @@ function isAcceptedSourceWatchSubscriptionCurrent(projectId, subscription) {
     isActiveWatchingProject(projectId, subscription.activationToken);
 }
 
-function qualifyWorkingSourceWatchPath(file, { allowFolderChange = false } = {}) {
+function qualifyWorkingSourceWatchPath(file, { allowFolderChange = false, nativeEvents = false } = {}) {
   const sourcePath = normalizeTrackedFilePath(file?.path);
   if (!sourcePath) return { status: 'unavailable', reason: 'source-unavailable' };
   const ext = path.extname(sourcePath).toLowerCase();
@@ -14008,8 +14241,11 @@ function qualifyWorkingSourceWatchPath(file, { allowFolderChange = false } = {})
   try {
     const stat = fs.lstatSync(file.path);
     if (stat.isSymbolicLink()) return { status: 'unsupported', reason: 'source-symlink' };
-    if (!stat.isFile()) return { status: 'unsupported', reason: 'source-not-regular' };
-    if (stat.nlink !== 1) return { status: 'unsupported', reason: 'source-hard-linked' };
+    // A folder's link count is its number of subfolders, not a hard link.
+    const isBundle = ext === '.key' && stat.isDirectory() &&
+      (nativeEvents || require('./parsers/keynote-iwa').isKeynoteDirectoryBundle(file.path));
+    if (!stat.isFile() && !isBundle) return { status: 'unsupported', reason: 'source-not-regular' };
+    if (stat.nlink !== 1 && !isBundle) return { status: 'unsupported', reason: 'source-hard-linked' };
     const physicalPath = fs.realpathSync.native(file.path);
     if ([file.path, physicalPath].some(value => /(^|[\/\\])\./.test(value) || /node_modules/.test(value))) {
       return { status: 'ignored', reason: 'watcher-ignored' };
@@ -14022,7 +14258,9 @@ function qualifyWorkingSourceWatchPath(file, { allowFolderChange = false } = {})
         (name.includes('~') && !allowFolderChange) || name.endsWith('.tmp')) {
       return { status: 'ignored', reason: 'event-name-ignored' };
     }
-    return { sourcePath, physicalPath };
+    // Native events are scoped to the bundle itself. Chokidar needs enough
+    // depth to reach the files inside Index/ and Data/.
+    return { sourcePath, physicalPath, eventPath: isBundle && !nativeEvents ? path.join(sourcePath, 'Index', 'Document.iwa') : sourcePath };
   } catch (_) { return { status: 'unavailable', reason: 'source-unavailable' }; }
 }
 
@@ -14040,9 +14278,10 @@ function getWorkingSourceWatchCoverage(project, file, membership, pending = fals
   }
   const qualified = qualifyWorkingSourceWatchPath(file, {
     allowFolderChange: isWithinDefaultWatchRoots(subscription, file?.path),
+    nativeEvents: subscription.nativeEvents,
   });
   if (qualified.status) return coverage(qualified.status, qualified.reason);
-  if (isWithinDefaultWatchRoots(subscription, qualified.sourcePath)) {
+  if (isWithinDefaultWatchRoots(subscription, qualified.eventPath)) {
     return coverage('default-root', 'default-root-eligible');
   }
   if (subscription.paths.get(qualified.sourcePath) === qualified.physicalPath) {
@@ -14071,8 +14310,8 @@ function syncAcceptedSourceWatchSubscriptions(projectId) {
   const eligible = new Map();
   for (const file of scopedProject?.files || []) {
     if (!isWorkingSourceFile(file) || membership.facts.get(getTrackedFileDedupKey(file, pathOf))?.included !== true) continue;
-    const qualified = qualifyWorkingSourceWatchPath(file);
-    if (qualified.status || isWithinDefaultWatchRoots(subscription, qualified.sourcePath)) continue;
+    const qualified = qualifyWorkingSourceWatchPath(file, { nativeEvents: subscription.nativeEvents });
+    if (qualified.status || isWithinDefaultWatchRoots(subscription, qualified.eventPath)) continue;
     eligible.set(qualified.sourcePath, qualified.physicalPath);
   }
   for (const [sourcePath, physicalPath] of subscription.paths) {
@@ -14111,6 +14350,11 @@ const CHOKIDAR_ADD_STAT_TIMEOUT_MS = 1000;
 const MAX_DEFERRED_WATCHER_OPERATIONS_PER_PROJECT = 64;
 const MAX_CURRENT_SESSION_FILESYSTEM_EVIDENCE_PER_PROJECT = 512;
 const currentSessionFilesystemEvidenceByProject = new Map();
+const runningSaveScans = new Map(); // projectId -> save scans a package drain must wait for
+const presentationSaveScans = new Map(); // `${projectId}:${normalized path}` -> the running presentation save scan
+const heldSaveEvents = new Map(); // projectId -> Map(normalized path -> latest save event waiting for admission)
+const heldSaveRetryTimers = new Map(); // projectId -> the one timer that retries its held save events
+const HELD_SAVE_RETRY_MS = 1000;
 
 function currentSessionFilesystemEvidenceKey(projectId, filePath) {
   const normalizedPath = normalizeTrackedFilePath(filePath);
@@ -14398,6 +14642,7 @@ async function pauseWatcherCoordinatorForPackage(projectId) {
     Promise.all([
       coordinator.waitForIdle(projectId),
       waitForLsofIdle(projectId),
+      flushSaveScansForPackage(projectId),
     ]).then(() => true),
     new Promise(resolve => {
       timeoutId = setTimeout(() => resolve(false), BACKGROUND_WATCHER_DRAIN_TIMEOUT_MS);
@@ -14409,6 +14654,7 @@ async function pauseWatcherCoordinatorForPackage(projectId) {
 
 function resumeWatcherCoordinatorAfterPackage(projectId) {
   getWatcherCoordinator(projectId).endPackageScan(projectId);
+  replayHeldSaveEvents(projectId);
 }
 
 function cancelWatcherCoordinator(projectId) {
@@ -14424,7 +14670,79 @@ function cancelWatcherCoordinator(projectId) {
   }
 }
 
+// A package scan neither waits out a save debounce nor races the scan behind it:
+// pending save scans start now, and the drain waits for every running one.
+function flushSaveScansForPackage(projectId) {
+  for (const timers of [scanOnSaveTimers, scanOnSavePresentationTimers, scanOnSaveIllustratorTimers]) {
+    for (const [key, pending] of [...timers]) {
+      if (key.startsWith(`${projectId}:`)) pending.runNow();
+    }
+  }
+  return Promise.allSettled([...(runningSaveScans.get(projectId) || [])]);
+}
+
+function trackRunningSaveScan(projectId, scan) {
+  const tracked = Promise.resolve(scan);
+  const running = runningSaveScans.get(projectId) || new Set();
+  runningSaveScans.set(projectId, running);
+  running.add(tracked);
+  const release = () => {
+    running.delete(tracked);
+    if (running.size === 0 && runningSaveScans.get(projectId) === running) runningSaveScans.delete(projectId);
+  };
+  tracked.then(release, release);
+  return tracked;
+}
+
+// Keeps a save event the coordinator could not admit: a package scan owns it, its
+// queue is full, or an earlier event for the same file is still running. Only the
+// latest event of each file is kept, and it keeps the authority it arrived with.
+function holdSaveEvent(projectId, operationKey, event) {
+  const held = heldSaveEvents.get(projectId) || new Map();
+  heldSaveEvents.set(projectId, held);
+  held.get(operationKey)?.close();
+  held.delete(operationKey);
+  held.set(operationKey, event);
+  scheduleHeldSaveRetry(projectId);
+}
+
+// One timer per project, whatever the number of held events. During a package
+// scan there is none: the end of that scan replays them.
+function scheduleHeldSaveRetry(projectId) {
+  if (heldSaveRetryTimers.has(projectId) || getWatcherCoordinator(projectId).snapshot(projectId).packageScanActive) return;
+  const timerId = setTimeout(() => {
+    heldSaveRetryTimers.delete(projectId);
+    replayHeldSaveEvents(projectId);
+  }, HELD_SAVE_RETRY_MS);
+  if (typeof timerId.unref === 'function') timerId.unref();
+  heldSaveRetryTimers.set(projectId, timerId);
+}
+
+function replayHeldSaveEvents(projectId) {
+  const held = heldSaveEvents.get(projectId);
+  if (!held) return;
+  const coordinator = getWatcherCoordinator(projectId);
+  for (const [operationKey, event] of [...held]) {
+    const { packageScanActive, pendingOperations } = coordinator.snapshot(projectId);
+    if (packageScanActive) return;
+    // Half the queue stays free, so a long backlog cannot shut out other observers.
+    if (pendingOperations.length >= MAX_DEFERRED_WATCHER_OPERATIONS_PER_PROJECT / 2) break;
+    held.delete(operationKey);
+    Promise.resolve(event.replay()).catch(() => {});
+  }
+  if (held.size > 0) scheduleHeldSaveRetry(projectId);
+  else heldSaveEvents.delete(projectId);
+}
+
+function clearHeldSaveEvents(projectId) {
+  clearTimeout(heldSaveRetryTimers.get(projectId));
+  heldSaveRetryTimers.delete(projectId);
+  for (const event of heldSaveEvents.get(projectId)?.values() || []) event.close();
+  heldSaveEvents.delete(projectId);
+}
+
 function clearDeferredWatcherOperations(projectId, reason = 'lifecycle') {
+  if (reason !== 'package-scan') clearHeldSaveEvents(projectId);
   const deferred = watcherDeferredOperations.get(projectId);
   watcherDeferredOperations.delete(projectId);
   const timerId = watcherDeferredTimers.get(projectId);
@@ -14805,6 +15123,19 @@ function captureWatchingScanEvent(projectId, activationToken) {
       catch (_) { open = false; return false; }
       return watchingActivationSequence === generation && isActiveWatchingProject(projectId, activationToken);
     },
+  };
+}
+
+// The account authorization in force now, as a predicate. It fails closed without
+// a valid session, and once it lapses a later sign-in or refresh cannot revive it.
+function captureAccountCurrent() {
+  const assertAccountCurrent = captureAccountAuthorization();
+  let open = true;
+  return () => {
+    if (!open) return false;
+    try { assertAccountCurrent(); }
+    catch (_) { open = false; }
+    return open;
   };
 }
 
@@ -15908,8 +16239,13 @@ const scanOnSaveTimers = new Map();   // psdFilePath -> setTimeout id
 // v2.5.3: Scan-on-save debounce timers for presentation files (2-second debounce)
 const scanOnSavePresentationTimers = new Map(); // key -> setTimeout id
 
+// Illustrator writes one save as a burst of change events; scan once it settles.
+const scanOnSaveIllustratorTimers = new Map(); // key -> pending save scan
+const SAVE_SCAN_DEBOUNCE_MS = 2000;
+const ILLUSTRATOR_SAVE_SCAN_DEBOUNCE_MS = 1500;
+
 // --- Real-time kMDItemLastUsedDate Polling (v2.3.3) ---
-const lastUsedPollers = new Map();    // projectId -> intervalId
+const lastUsedPollers = new Map();    // projectId -> intervalId, or null until the first poll
 const LAST_USED_POLL_MS = 10000;      // 10 seconds
 
 // Get PIDs of all running supported design apps so one project can span apps.
@@ -16649,13 +16985,15 @@ function isPathInsideDirectory(parentDir, filePath) {
   return relativePath === '' || (!!relativePath && !relativePath.startsWith('..') && !path.isAbsolute(relativePath));
 }
 
-function safeStoredProjectCacheIds() {
-  let projects;
+function storedProjectsForCleanup() {
   try {
-    projects = store && store.get('projects', null);
+    return store && store.get('projects', null);
   } catch (_) {
     return null;
   }
+}
+
+function safeStoredProjectCacheIds(projects = storedProjectsForCleanup()) {
   if (!Array.isArray(projects)) return null;
 
   const ids = new Set();
@@ -25741,8 +26079,9 @@ function isIllustratorProcessCommand(commandText) {
   return /\/(?:adobe )?illustrator(?: \d{4})?\.app\/contents\/macos\/(?:adobe )?illustrator(?:\s|$)/i.test(commandPath);
 }
 
-async function isIllustratorRunningForLiveEvidence(projectId = null, activationToken = null) {
-  const stillCurrent = () => projectId === null || !!getFreshActiveWatchingProject(projectId, activationToken);
+async function isIllustratorRunningForLiveEvidence(projectId = null, activationToken = null, accountCurrent = null) {
+  const stillCurrent = () => (!accountCurrent || accountCurrent()) &&
+    (projectId === null || !!getFreshActiveWatchingProject(projectId, activationToken));
   // One native process snapshot (< 1 ms, shared by every check in this tick)
   // replaces pgrep + two ps spawns. Any native failure uses the spawns below.
   const nativeCommands = await getNativeProcessCommands();
@@ -25750,6 +26089,7 @@ async function isIllustratorRunningForLiveEvidence(projectId = null, activationT
     if (!stillCurrent()) return null;
     return nativeCommands.some(isIllustratorProcessCommand);
   }
+  if (accountCurrent && !accountCurrent()) return null;
   const pgrep = await execFileAsync('/usr/bin/pgrep', ['-x', 'Adobe Illustrator'], {
     timeout: 3000,
     encoding: 'utf8',
@@ -25790,13 +26130,14 @@ async function isIllustratorRunningForLiveEvidence(projectId = null, activationT
     });
 }
 
-async function queryIllustratorActiveState(projectId, activationToken) {
-  const running = await isIllustratorRunningForLiveEvidence(projectId, activationToken); if (running === null || !getFreshActiveWatchingProject(projectId, activationToken)) return { stale: true };
+async function queryIllustratorActiveState(projectId, activationToken, accountCurrent = null) {
+  const stillCurrent = () => (!accountCurrent || accountCurrent()) && !!getFreshActiveWatchingProject(projectId, activationToken);
+  const running = await isIllustratorRunningForLiveEvidence(projectId, activationToken, accountCurrent); if (running === null || !stillCurrent()) return { stale: true };
   if (running === 'failed') return { running: true, errorCategory: 'illustrator-query-failed', activeState: parseIllustratorActiveSessionOutput('') };
   if (!running) return { running: false, activeState: parseIllustratorActiveSessionOutput('STATUS\tno-documents\nCOMPLETE\t0\t0') };
-  try { const { stdout } = await runOsascriptInPrivateTemp(() => ({ 'crate-ai-active-session.applescript': AI_ACTIVE_SESSION_APPLESCRIPT }), 'crate-ai-active-session.applescript', { timeout: 10000, encoding: 'utf8' });
-    if (!getFreshActiveWatchingProject(projectId, activationToken)) return { stale: true }; return { running: true, outputEmpty: !String(stdout || '').trim(), activeState: parseIllustratorActiveSessionOutput(stdout) }; }
-  catch (error) { if (!getFreshActiveWatchingProject(projectId, activationToken)) return { stale: true }; logLiveAppEvidenceUnavailable('Illustrator', error); return { running: true, errorCategory: getSafeLiveAppUnavailableReason(error), activeState: parseIllustratorActiveSessionOutput('') }; }
+  try { const { stdout } = await runOsascriptInPrivateTemp(() => ({ 'crate-ai-active-session.applescript': AI_ACTIVE_SESSION_APPLESCRIPT }), 'crate-ai-active-session.applescript', { timeout: 10000, encoding: 'utf8', isCurrent: stillCurrent });
+    if (!stillCurrent()) return { stale: true }; return { running: true, outputEmpty: !String(stdout || '').trim(), activeState: parseIllustratorActiveSessionOutput(stdout) }; }
+  catch (error) { if (!stillCurrent()) return { stale: true }; logLiveAppEvidenceUnavailable('Illustrator', error); return { running: true, errorCategory: getSafeLiveAppUnavailableReason(error), activeState: parseIllustratorActiveSessionOutput('') }; }
 }
 async function initializeIllustratorActivationScope(projectId, activationToken) {
   const queryResult = await queryIllustratorActiveState(projectId, activationToken); if (queryResult.stale || !getFreshActiveWatchingProject(projectId, activationToken)) return null;
@@ -26411,8 +26752,11 @@ function createInDesignLiveEvidenceRecords(projectId, activeState, project = nul
  * Poll Photoshop and InDesign for open smart objects / linked assets (embedded + linked).
  * Fires every 10 seconds; skips silently if no supported local app is running.
  */
-async function pollPsForProjectCore(projectId, activationToken = null, watcherGeneration = null) {
+async function pollPsForProjectCore(projectId, activationToken = null, watcherGeneration = null, accountCurrent = captureAccountCurrent()) {
   if (psInProgress.has(projectId)) return;
+  if (!accountCurrent()) { clearIllustratorContinuationSnapshot(projectId, activationToken); return; }
+  // Checked after every wait below, before anything is recorded or published.
+  const pollCurrent = () => accountCurrent() && !!getFreshActiveWatchingProject(projectId, activationToken);
 
   const project = getProjectByIdFast(projectId);
   if (!project) { clearIllustratorContinuationSnapshot(projectId, activationToken); return; }
@@ -26444,12 +26788,12 @@ async function pollPsForProjectCore(projectId, activationToken = null, watcherGe
     const polledApps = [];
 
     // --- Illustrator ---
-    const illustratorQuery = await queryIllustratorActiveState(projectId, activationToken);
-    if (illustratorQuery.stale || !getFreshActiveWatchingProject(projectId, activationToken)) return;
+    const illustratorQuery = await queryIllustratorActiveState(projectId, activationToken, accountCurrent);
+    if (illustratorQuery.stale || !pollCurrent()) return;
     if (!getIllustratorSnapshotFailureReason(illustratorQuery)) {
       await refreshWorkingSourceLocators(projectId, (illustratorQuery.activeState?.documents || []).map(doc => doc.documentPath),
-        () => watcherGeneration === null || getWatcherCoordinator(projectId).isCurrent(projectId, watcherGeneration));
-      if (!getFreshActiveWatchingProject(projectId, activationToken)) return;
+        () => accountCurrent() && (watcherGeneration === null || getWatcherCoordinator(projectId).isCurrent(projectId, watcherGeneration)));
+      if (!pollCurrent()) return;
     }
     const illustratorRunning = illustratorQuery.running;
     logLiveAppDiagnostic(projectId, 'illustrator-running', `Illustrator running=${illustratorRunning ? 'true' : 'false'} for project ${projectId}`);
@@ -26543,13 +26887,14 @@ async function pollPsForProjectCore(projectId, activationToken = null, watcherGe
     // Native snapshot (shared with the Illustrator and InDesign checks in this
     // tick) replaces the ps | grep shell; same case-insensitive match.
     const photoshopNativeCommands = await getNativeProcessCommands();
+    if (!pollCurrent()) return;
     const { stdout: psCheck } = photoshopNativeCommands
       ? { stdout: photoshopNativeCommands.filter(command => /adobe photoshop/i.test(command)).join('\n') }
       : await execAsync(
         "/bin/ps ax -o command= 2>/dev/null | grep -i 'Adobe Photoshop' | grep -v grep",
         { timeout: 3000, encoding: 'utf8' }
       ).catch(() => ({ stdout: '' }));
-    if (!getFreshActiveWatchingProject(projectId, activationToken)) return;
+    if (!pollCurrent()) return;
 
     const photoshopRunning = Boolean(psCheck.trim());
     recordLiveAppStatusBreadcrumb(projectId, 'photoshop', {
@@ -26577,9 +26922,9 @@ async function pollPsForProjectCore(projectId, activationToken = null, watcherGe
             'crate-ps-poll.applescript': psDoJavascriptAS(resolveScriptPath('crate-ps-poll.js')),
           }),
           'crate-ps-poll.applescript',
-          { timeout: 10000, encoding: 'utf8' }
+          { timeout: 10000, encoding: 'utf8', isCurrent: pollCurrent }
         );
-        if (!getFreshActiveWatchingProject(projectId, activationToken)) return;
+        if (!pollCurrent()) return;
         const psLines = psOut.split('\n').filter(Boolean);
         recordLiveAppStatusBreadcrumb(projectId, 'photoshop', {
           pollFired: true,
@@ -26603,7 +26948,7 @@ async function pollPsForProjectCore(projectId, activationToken = null, watcherGe
           if (evidence) liveEvidenceRecords.push(evidence);
         }
       } catch (e) {
-        if (!getFreshActiveWatchingProject(projectId, activationToken)) return;
+        if (!pollCurrent()) return;
         logLiveAppEvidenceUnavailable('Photoshop', e);
         recordLiveAppStatusBreadcrumb(projectId, 'photoshop', {
           pollFired: true,
@@ -26619,13 +26964,14 @@ async function pollPsForProjectCore(projectId, activationToken = null, watcherGe
 
     // --- InDesign ---
     const indesignNativeCommands = await getNativeProcessCommands();
+    if (!pollCurrent()) return;
     const { stdout: inddCheck } = indesignNativeCommands
       ? { stdout: indesignNativeCommands.filter(command => /adobe indesign/i.test(command)).join('\n') }
       : await execAsync(
         "/bin/ps ax -o command= 2>/dev/null | grep -i 'Adobe InDesign' | grep -v grep",
         { timeout: 3000, encoding: 'utf8' }
       ).catch(() => ({ stdout: '' }));
-    if (!getFreshActiveWatchingProject(projectId, activationToken)) return;
+    if (!pollCurrent()) return;
 
     const indesignRunning = Boolean(inddCheck.trim());
     recordLiveAppStatusBreadcrumb(projectId, 'indesign', {
@@ -26655,9 +27001,9 @@ async function pollPsForProjectCore(projectId, activationToken = null, watcherGe
         const { stdout: inddOut } = await runOsascriptInPrivateTemp(
           () => ({ 'crate-indd-poll.applescript': INDD_APPLESCRIPT }),
           'crate-indd-poll.applescript',
-          { timeout: 10000, encoding: 'utf8' }
+          { timeout: 10000, encoding: 'utf8', isCurrent: pollCurrent }
         );
-        if (!getFreshActiveWatchingProject(projectId, activationToken)) return;
+        if (!pollCurrent()) return;
         const inddActiveState = parseInDesignActiveSessionOutput(inddOut);
         try {
           parseDependableInDesignBaselineSnapshot(inddOut, null, { allowMissingSelectedSource: true });
@@ -26693,7 +27039,7 @@ async function pollPsForProjectCore(projectId, activationToken = null, watcherGe
         });
         liveEvidenceRecords.push(...inddRecords);
       } catch (e) {
-        if (!getFreshActiveWatchingProject(projectId, activationToken)) return;
+        if (!pollCurrent()) return;
         // Failed native collection can still reveal unsaved buffers. Retain only
         // recognizable dirty/unknown document obligations with the original
         // pre-collection order/identities; no links or clean/absence proof.
@@ -26727,8 +27073,9 @@ async function pollPsForProjectCore(projectId, activationToken = null, watcherGe
 
     const capturedOperation = captureProjectOperation(projectId);
     if (!capturedOperation) return;
-    const coordinatorCurrent = () => watcherGeneration === null ||
-      getWatcherCoordinator(projectId).isCurrent(projectId, watcherGeneration);
+    // This operation is captured late, so it is also bound to the poll's own account.
+    const coordinatorCurrent = () => accountCurrent() && (watcherGeneration === null ||
+      getWatcherCoordinator(projectId).isCurrent(projectId, watcherGeneration));
     refreshOperation = {
       ...capturedOperation,
       current: () => capturedOperation.current() && coordinatorCurrent(),
@@ -26774,6 +27121,10 @@ async function pollPsForProjectCore(projectId, activationToken = null, watcherGe
 }
 
 async function pollPsForProject(projectId, activationToken = null) {
+  // This poll can wait behind another observer's ticket, such as a save being
+  // admitted. It belongs to the account that requested it: access that lapsed
+  // or changed during the wait ends it before it writes anything.
+  const accountCurrent = captureAccountCurrent();
   return runBackgroundWatcherOperation(projectId, 'live-app', async (watcherGeneration) => {
     const activeEntry = psInProgressEntries.get(projectId);
     if (activeEntry) {
@@ -26786,8 +27137,9 @@ async function pollPsForProject(projectId, activationToken = null) {
         return;
       }
     }
-    return pollPsForProjectCore(projectId, activationToken, watcherGeneration);
-  });
+    if (!accountCurrent()) { clearIllustratorContinuationSnapshot(projectId, activationToken); return; }
+    return pollPsForProjectCore(projectId, activationToken, watcherGeneration, accountCurrent);
+  }, { awaitDeferred: true });
 }
 
 /**
@@ -26841,9 +27193,12 @@ function stopPsPolling(projectId) {
 // kMDItemLastUsedDate on that file but lsof misses it (<1 sec open).
 // This poller runs every 10s during active watch sessions to catch those files.
 
-async function pollLastUsedForProjectCore(projectId, activationToken = null, watcherGeneration = null) {
+// `observed` is null for the periodic Spotlight query. The FSEvents stream passes
+// the files it just saw a last-used date written to, as { path, lastUsedMs }, and
+// they take the same filters, staging and provenance as a Spotlight result.
+async function pollLastUsedForProjectCore(projectId, activationToken = null, watcherGeneration = null, accountCurrent = captureAccountCurrent(), observed = null) {
   try {
-  if (!isActiveWatchingProject(projectId, activationToken)) return;
+  if (!accountCurrent() || !isActiveWatchingProject(projectId, activationToken)) return;
   if (!designAppRunningCache.get(projectId)) return; // only run when a design app is open
   const project = getProjectByIdFast(projectId);
   if (!project) return;
@@ -26871,13 +27226,22 @@ async function pollLastUsedForProjectCore(projectId, activationToken = null, wat
   if (onlyinArgs.length === 0) return;
 
   try {
-    const { stdout: mdfindOut } = await execFileAsync('/usr/bin/mdfind', [
-      ...onlyinArgs,
-      `kMDItemLastUsedDate >= ${mdfindTimestamp}`
-    ], { timeout: 15000, encoding: 'utf8' });
+    let usedPaths;
+    if (observed) {
+      usedPaths = observed.filter(item => item.lastUsedMs >= watchStartDate.getTime()).map(item => item.path);
+    } else {
+      // -0 ends each path with NUL, the one byte a path cannot contain, so spaces
+      // and line breaks in file names survive.
+      const { stdout: mdfindOut } = await execFileAsync('/usr/bin/mdfind', [
+        '-0',
+        ...onlyinArgs,
+        `kMDItemLastUsedDate >= ${mdfindTimestamp}`
+      ], { timeout: 15000, encoding: 'buffer', maxBuffer: 16 * 1024 * 1024 });
+      if (!accountCurrent() || !isActiveWatchingProject(projectId, activationToken)) return;
+      usedPaths = mdfindOut.toString('utf8').split('\0');
+    }
 
-    for (const line of mdfindOut.split('\n')) {
-      const fullPath = line.trim();
+    for (const fullPath of usedPaths) {
       if (!fullPath) continue;
       const name = path.basename(fullPath);
       if (name.startsWith('.') || name.startsWith('~') || name.startsWith('._')) continue;
@@ -26912,18 +27276,22 @@ async function pollLastUsedForProjectCore(projectId, activationToken = null, wat
     // mdfind failed — skip this poll cycle
   }
 
-  if (
-    newFiles.length === 0 ||
-    !isActiveWatchingProject(projectId, activationToken) ||
-    (watcherGeneration !== null && !getWatcherCoordinator(projectId).isCurrent(projectId, watcherGeneration))
-  ) return;
-
-  if (project.workingSourceLocators) await refreshWorkingSourceLocators(projectId, newFiles.map(file => file.path),
-    () => watcherGeneration === null || getWatcherCoordinator(projectId).isCurrent(projectId, watcherGeneration));
-  if (!isActiveWatchingProject(projectId, activationToken) ||
-      (watcherGeneration !== null && !getWatcherCoordinator(projectId).isCurrent(projectId, watcherGeneration))) return;
+  const current = () => accountCurrent() && isActiveWatchingProject(projectId, activationToken);
+  const coordinated = () => watcherGeneration === null || getWatcherCoordinator(projectId).isCurrent(projectId, watcherGeneration);
+  if (newFiles.length === 0 || !current()) return;
+  if (!coordinated()) return { interrupted: true };
+  if (project.workingSourceLocators) {
+    try {
+      await refreshWorkingSourceLocators(projectId, newFiles.map(file => file.path), () => current() && coordinated());
+    } catch (error) {
+      if (observed && current() && !coordinated()) return { interrupted: true };
+      throw error;
+    }
+  }
+  if (!current()) return;
+  if (!coordinated()) return { interrupted: true };
   const result = mutateProject(projectId, (proj) => {
-    if (!isActiveWatchingProject(projectId, activationToken)) return null;
+    if (!accountCurrent() || !isActiveWatchingProject(projectId, activationToken)) return null;
     const acceptedFiles = [];
     let added = 0;
     for (const f of newFiles) {
@@ -26955,28 +27323,95 @@ async function pollLastUsedForProjectCore(projectId, activationToken = null, wat
     return { changed: true, files: proj.files, pendingFiles: proj.pendingFiles || [] };
   }, { persistIfChanged: true, trustResultChanged: true });
 
-  if (result) sendProjectFileStateToRenderer(projectId, activationToken);
+  if (result && accountCurrent()) sendProjectFileStateToRenderer(projectId, activationToken);
   } catch (e) {
     console.error('[crate][lastused-poll] pollLastUsedForProject error:', e.message);
   }
 }
 
 async function pollLastUsedForProject(projectId, activationToken = null) {
-  return runBackgroundWatcherOperation(projectId, 'last-used', (watcherGeneration) => (
-    pollLastUsedForProjectCore(projectId, activationToken, watcherGeneration)
-  ));
+  // As in pollPsForProject: no write after the requesting account is retired.
+  const accountCurrent = captureAccountCurrent();
+  return runBackgroundWatcherOperation(projectId, 'last-used', (watcherGeneration) => {
+    if (!accountCurrent()) return undefined;
+    return pollLastUsedForProjectCore(projectId, activationToken, watcherGeneration, accountCurrent);
+  });
+}
+
+// Last-used evidence from the FSEvents stream, for files opened too briefly for
+// lsof to see. A burst of reports becomes one coordinated pass. Reports that
+// arrive during a package scan, or behind another pass, wait here for the next.
+const NATIVE_LAST_USED_SETTLE_MS = 250;
+const NATIVE_LAST_USED_RETRY_MS = 1000;
+const MAX_NATIVE_LAST_USED_PATHS = 256;
+function createNativeLastUsedIntake(projectId, activationToken, isObservable, subscriptionCurrent) {
+  const pending = new Map(); // path -> newest last-used time
+  let accountCurrent = null; // the account the waiting reports arrived under
+  let timerId = null;
+  let flushing = false;
+  const schedule = (delayMs) => {
+    if (flushing || timerId || pending.size === 0) return;
+    timerId = setTimeout(() => { timerId = null; void flush(); }, delayMs);
+    if (typeof timerId.unref === 'function') timerId.unref();
+  };
+  const flush = async () => {
+    const owner = accountCurrent;
+    const current = () => owner === accountCurrent && owner() && subscriptionCurrent();
+    if (!current()) { pending.clear(); return; }
+    flushing = true;
+    let consumed = false;
+    try {
+      await runBackgroundWatcherOperation(projectId, 'last-used', async (watcherGeneration) => {
+        if (!current()) return;
+        // Keep the batch in the same bounded map while locator refresh yields.
+        // Package invalidation leaves it there. Never remove a newer report.
+        const observed = [...pending].map(([filePath, lastUsedMs]) => ({ path: filePath, lastUsedMs }));
+        const result = await pollLastUsedForProjectCore(projectId, activationToken, watcherGeneration, current, observed);
+        if (result?.interrupted || !current()) return;
+        for (const item of observed) {
+          if (pending.get(item.path) === item.lastUsedMs) pending.delete(item.path);
+        }
+        consumed = true;
+      }, { operationKey: 'last-used-xattr', awaitDeferred: true });
+    } finally {
+      flushing = false;
+      if (owner === accountCurrent && !current()) pending.clear();
+      schedule(consumed || owner !== accountCurrent ? NATIVE_LAST_USED_SETTLE_MS : NATIVE_LAST_USED_RETRY_MS);
+    }
+  };
+  return (filePath, lastUsedMs) => {
+    if (!designAppRunningCache.get(projectId) || !isObservable(filePath)) return;
+    if (!accountCurrent || !accountCurrent()) {
+      pending.clear();
+      accountCurrent = captureAccountCurrent();
+    }
+    if (pending.get(filePath) >= lastUsedMs) return;
+    pending.delete(filePath);
+    pending.set(filePath, lastUsedMs);
+    if (pending.size > MAX_NATIVE_LAST_USED_PATHS) pending.delete(pending.keys().next().value);
+    schedule(NATIVE_LAST_USED_SETTLE_MS);
+  };
 }
 
 function startLastUsedPolling(projectId, activationToken = null) {
   if (lastUsedPollers.has(projectId)) return;
-  scheduleWatcherStartupTimer(projectId, 'last-used', 10000, () => pollLastUsedForProject(projectId, activationToken)); // v2.4.8: 10s delay — ensures watchStartedAt is written before first poll
-  const intervalId = setInterval(() => pollLastUsedForProject(projectId, activationToken), LAST_USED_POLL_MS);
-  lastUsedPollers.set(projectId, intervalId);
+  const poll = () => pollLastUsedForProject(projectId, activationToken);
+  lastUsedPollers.set(projectId, null);
+  // v2.4.8: 10s delay — ensures watchStartedAt is written before first poll.
+  // The interval starts with that first poll, so the two never fire together.
+  scheduleWatcherStartupTimer(projectId, 'last-used', 10000, () => {
+    if (lastUsedPollers.get(projectId) !== null) return;
+    lastUsedPollers.set(projectId, setInterval(poll, LAST_USED_POLL_MS));
+    poll();
+  });
 }
 
 function stopLastUsedPolling(projectId) {
-  const intervalId = lastUsedPollers.get(projectId);
-  if (intervalId !== undefined) { clearInterval(intervalId); lastUsedPollers.delete(projectId); }
+  const startupKey = `${projectId}:last-used`;
+  clearTimeout(watcherStartupTimers.get(startupKey));
+  watcherStartupTimers.delete(startupKey);
+  clearInterval(lastUsedPollers.get(projectId));
+  lastUsedPollers.delete(projectId);
 }
 
 // --- Scan-on-Open: per-format asset extractors ---
@@ -26995,13 +27430,28 @@ const designFilePids = new Map(); // projectId -> Map<filePath, Set<pid>>
 const SCAN_ON_OPEN_EXTENSIONS = new Set([
   '.ai', '.psd', '.indd', '.idml', '.sketch',
   '.afdesign', '.afphoto', '.afpub',
-  '.key', '.pptx', '.ppt', '.pxd',
+  '.key', '.pptx', '.pptm', '.ppt', '.pxd',
   '.fig', '.pdf', '.xd',
 ]);
 
+// Media and workbooks a PowerPoint document itself declares as linked files.
+// They stay out of DESIGN_FILE_EXTENSIONS, which open-file polling also uses.
+const POWERPOINT_DOCUMENT_EXTENSIONS = new Set(['.pptx', '.pptm', '.ppt']);
+const POWERPOINT_LINKED_MEDIA_EXTENSIONS = new Set([
+  '.mp4', '.mov', '.m4v', '.avi', '.wmv', '.mpg', '.mpeg', '.webm',
+  '.mp3', '.m4a', '.wav', '.aac', '.aif', '.aiff', '.mid', '.midi', '.wma',
+  '.xlsx', '.xlsm', '.xlsb', '.xls',
+]);
+
+// Whether a link that `documentExt` declares may be admitted as a project file.
+function isAdmissibleLinkedAssetExtension(documentExt, linkedExt) {
+  return DESIGN_FILE_EXTENSIONS.has(linkedExt) ||
+    (POWERPOINT_DOCUMENT_EXTENSIONS.has(documentExt) && POWERPOINT_LINKED_MEDIA_EXTENSIONS.has(linkedExt));
+}
+
 const STRICT_ZIP_ASSET_BASELINE_EXTENSIONS = new Set([
   '.idml', '.sketch', '.afdesign', '.afphoto', '.afpub',
-  '.key', '.pptx', '.pxd', '.xd',
+  '.key', '.pptx', '.pptm', '.pxd', '.xd',
 ]);
 
 function getAddFilesSourceIdentity(stat) {
@@ -27429,13 +27879,42 @@ function createAddFilesPsdTransaction(projectId, scanLease, isCurrent, releaseSl
     check();
     return null;
   }
+  // Replay through the same parser, including its pre/post liveness checks
+  // and the credit check between logical messages. Only the last credit goes
+  // over the wire. Binary writes and protocol control cannot be batched.
+  async function consumeBatch(records) {
+    if (record || !sourceIdentity || finalReceived || typeof records !== 'string' ||
+        records.length * 2 > 65280 || Buffer.byteLength(records) > 65280) invalid();
+    let rows;
+    try { rows = JSON.parse(records); } catch (_) { invalid(); }
+    if (!Array.isArray(rows) || rows.length < 8 || rows.length > 128) invalid();
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (!Array.isArray(row) || row.length !== 3) invalid();
+      const [kind, index, text] = row;
+      if ((kind !== 'linked-metadata' && kind !== 'linked-path') ||
+          typeof text !== 'string' || text.length > 16384) invalid();
+      await consume({ type: 'record', kind, index, textUnits: text.length, byteLength: 0 });
+      check();
+      if (text.length) {
+        await consume({ type: 'text', text });
+        check();
+      }
+      await consume({ type: 'record-end' });
+      if (i + 1 < rows.length) {
+        if ((i + 1) % 16 === 0) await new Promise(resolve => setImmediate(resolve));
+        check();
+      }
+    }
+    return null;
+  }
   const transaction = {
     sessionId, check,
     get sourceIdentity() { return sourceIdentity; },
     get finalReceived() { return finalReceived; },
     setWorkerExit(promise) { workerExited = promise; },
     consume(message) {
-      pendingIO = consume(message);
+      pendingIO = message.type === 'record-batch' ? consumeBatch(message.records) : consume(message);
       return pendingIO;
     },
     promote(reservation = null) {
@@ -27543,6 +28022,7 @@ function runAddFilesWorker(workerPath, filePath, scanLease, options = {}) {
     const resolveSessionDone = () => {
       if (sessionDoneResolved) return;
       sessionDoneResolved = true;
+      pool.active.delete(child);
       exited();
     };
     const exitPromise = new Promise(resolveExit => { exited = resolveExit; });
@@ -27575,9 +28055,8 @@ function runAddFilesWorker(workerPath, filePath, scanLease, options = {}) {
     const onError = error => {
       if (awaitingIdle) {
         awaitingIdle = false;
-        detachJobListeners();
+        child.removeListener('message', onMessage);
         stopChild();
-        resolveSessionDone();
         return;
       }
       finish(error);
@@ -27614,7 +28093,7 @@ function runAddFilesWorker(workerPath, filePath, scanLease, options = {}) {
     };
     const onSpawn = () => dispatchParse();
     const onMessage = message => {
-      if (!message || typeof message !== 'object') return;
+      if (terminationRequested || !message || typeof message !== 'object') return;
       if (awaitingIdle) {
         if (options.consumer && message.type === 'session-idle' && message.sessionId === options.consumer.sessionId) {
           awaitingIdle = false;
@@ -27624,9 +28103,8 @@ function runAddFilesWorker(workerPath, filePath, scanLease, options = {}) {
           return;
         }
         awaitingIdle = false;
-        detachJobListeners();
+        child.removeListener('message', onMessage);
         stopChild();
-        resolveSessionDone();
         return;
       }
       if (settled) return;
@@ -27700,6 +28178,11 @@ function runAddFilesWorker(workerPath, filePath, scanLease, options = {}) {
         return;
       }
     }
+    pool.active.set(child, () => {
+      if (!settled) finish(new Error('add_files_parser_cancelled'));
+      else if (!terminationRequested) stopChild();
+      return exitPromise;
+    });
     child.on('error', onError);
     child.once('exit', onExit);
     child.on('message', onMessage);
@@ -27724,7 +28207,9 @@ function getAddFilesWorkerPool() {
       byPath: new Map(),
       nextRequestId: 0,
       maxIdlePerKind: 2,
-      idleTtlMs: 15_000,
+      idleTtlMs: 30_000,
+      active: new Map(),
+      closing: new Set(),
     };
   }
   return runAddFilesWorker._pool;
@@ -27740,11 +28225,12 @@ function detachPooledWorkerEntry(entry) {
   entry.child.removeListener('message', entry.onIdleMessage);
 }
 
-function shutdownIdleAddFilesWorker(child) {
+function shutdownIdleAddFilesWorker(child, force = false) {
   if (!child) return Promise.resolve();
   if (child.exitCode !== null && child.exitCode !== undefined) return Promise.resolve();
   if (child.signalCode !== null && child.signalCode !== undefined) return Promise.resolve();
-  return new Promise(resolve => {
+  const pool = getAddFilesWorkerPool();
+  const closing = new Promise(resolve => {
     let done = false;
     let timer = null;
     const finish = () => {
@@ -27759,26 +28245,23 @@ function shutdownIdleAddFilesWorker(child) {
     child.once('exit', finish);
     child.removeAllListeners('error');
     child.on('error', () => {});
-    try {
-      child.postMessage({ type: 'shutdown' });
-    } catch (_) {
+    const terminate = () => {
+      if (done) return;
       let killed = false;
       try { killed = child.kill() !== false; } catch (_) {}
       if (!killed) finish();
-      return;
-    }
-    if (typeof setTimeout === 'function') {
-      timer = setTimeout(() => {
-        timer = null;
-        if (!done) {
-          let killed = false;
-          try { killed = child.kill() !== false; } catch (_) {}
-          if (!killed) finish();
-        }
-      }, 250);
+    };
+    if (force) return terminate();
+    try { child.postMessage({ type: 'shutdown' }); }
+    catch (_) { return terminate(); }
+    if (!done && typeof setTimeout === 'function') {
+      timer = setTimeout(terminate, 250);
       if (typeof timer.unref === 'function') timer.unref();
     }
   });
+  pool.closing.add(closing);
+  closing.then(() => pool.closing.delete(closing));
+  return closing;
 }
 
 function acquirePooledAddFilesWorker(workerPath) {
@@ -27811,9 +28294,7 @@ function releasePooledAddFilesWorker(workerPath, child) {
       if (currentList.length === 0) pool.byPath.delete(workerPath);
     }
     detachPooledWorkerEntry(entry);
-    if (kill) {
-      try { child.kill(); } catch (_) {}
-    }
+    if (kill) shutdownIdleAddFilesWorker(child, true);
   };
   const entry = {
     child,
@@ -27838,7 +28319,10 @@ function releasePooledAddFilesWorker(workerPath, child) {
 
 async function disposeAddFilesWorkerPool() {
   const pool = getAddFilesWorkerPool();
-  const closing = [];
+  // Include sessions between the final ACK and session-idle and workers
+  // already retiring after TTL expiry or overflow.
+  const closing = [...pool.closing];
+  for (const cancel of [...pool.active.values()]) closing.push(cancel());
   for (const [, list] of [...pool.byPath.entries()]) {
     for (const entry of list) {
       detachPooledWorkerEntry(entry);
@@ -27873,9 +28357,196 @@ function runAddFilesRegexWorker(filePath, scanLease) {
   });
 }
 
+const ZIP_INSPECTION_MESSAGE = 'This archive is too large or complex for Crate to inspect safely.';
+const ZIP_BASELINE_TIMEOUT_MS = 10000;
+const ZIP_BUFFERED_CHECK_BYTES = 1024 * 1024;
+const ZIP_BASELINE_CONCURRENCY = 8;
+
+// Opens a ZIP-based source with the in-process reader. Returns null when
+// child_process is not the real builtin (test doubles match the exact unzip
+// commands) or when the reader does not recognize the container; callers then
+// use /usr/bin/unzip, which decides as before.
+async function openInProcessZipArchive(filePath, options = {}) {
+  if (!canUseHardenedProcessFallback()) return null;
+  const { allowEmpty = false, ...openOptions } = options;
+  const archive = await openZipArchiveAsync(filePath, { message: ZIP_INSPECTION_MESSAGE, ...openOptions });
+  if (archive && archive.entries.length === 0 && !allowEmpty) {
+    // unzip reports an empty archive as an error too.
+    await archive.close();
+    throw new Error('zip_archive_empty');
+  }
+  return archive;
+}
+
+// Opens a .key or .pptx for its embedded media. A .key folder bundle is never
+// given to the ZIP reader or to unzip; it answers as an archive of its files.
+async function openPresentationArchive(filePath, options = {}) {
+  const bundle = path.extname(filePath).toLowerCase() === '.key'
+    ? require('./parsers/keynote-iwa').openKeynoteBundleArchive(filePath, {
+      maxTotalBytes: options.maxFileBytes || MAX_PARSE_FILE_SIZE,
+    }) : null;
+  return bundle || openInProcessZipArchive(filePath, options);
+}
+
+// Add Files error codes for a .key folder bundle that cannot be read whole.
+function keynoteBundleSourceError(error) {
+  if (error?.code === 'keynote_source_too_large') return new Error('asset_baseline_source_too_large');
+  return /^Directory bundle .*changed/.test(error?.message || '') ? new Error('asset_baseline_source_changed') : error;
+}
+
+// Returns false if the path is not a .key folder bundle.
+async function verifyKeynoteBundleBaselineSource(filePath) {
+  if (path.extname(filePath).toLowerCase() !== '.key') return false;
+  try {
+    return await require('./parsers/keynote-iwa').verifyKeynoteBundle(filePath, {
+      maxBytes: MAX_PARSE_FILE_SIZE, check: createZipBaselineDeadline(),
+    });
+  } catch (error) {
+    throw keynoteBundleSourceError(error);
+  }
+}
+
+// Returns null if the path is not a .key folder bundle.
+async function getKeynoteBundleSourceDigest(filePath, check, expectedIdentity) {
+  let digest;
+  try {
+    digest = await require('./parsers/keynote-iwa').digestKeynoteBundle(filePath, { maxBytes: MAX_PARSE_FILE_SIZE, check });
+  } catch (error) {
+    check();
+    throw keynoteBundleSourceError(error);
+  }
+  if (digest && expectedIdentity &&
+      ['dev', 'ino', 'size', 'mtimeMs'].some(key => digest.sourceIdentity[key] !== expectedIdentity[key])) {
+    throw new Error('asset_baseline_source_changed');
+  }
+  return digest && digest.sha256;
+}
+
+function isUnsupportedZipMethodError(error, entry) {
+  return isUnsupportedZipEntryError(error) && (entry.flags & 1) === 0;
+}
+
+// The text entries one extractor reads, within the aggregate parser limits.
+function selectInProcessZipTextEntries(archive, accepts) {
+  const entries = archive.entries.filter(entry => !entry.path.endsWith('/') && accepts(entry.path));
+  const totalBytes = entries.reduce((total, entry) => total + entry.size, 0);
+  if (entries.length > ADMISSION_LIMITS.idmlXmlEntries || totalBytes > ADMISSION_LIMITS.idmlXmlBytes) {
+    throw admissionError(ZIP_INSPECTION_MESSAGE);
+  }
+  return entries;
+}
+
+// Only unzip can read a compression method Node does not have. Its name
+// argument is a pattern, so accept just this member's exact size and CRC-32.
+// When unzip cannot find the name itself, getRetryPattern may name one other
+// pattern to try. Output that is not this member is refused without a retry.
+async function readUnsupportedZipEntryWithUnzip(filePath, entry, maxBytes, getRetryPattern = null) {
+  const readMember = async pattern => {
+    const { stdout: data } = await execFileAsync('/usr/bin/unzip', ['-p', filePath, pattern], {
+      timeout: 10000, maxBuffer: maxBytes, encoding: 'buffer'
+    });
+    if (data.length !== entry.size || computeCrc32(data) !== entry.crc32) throw new Error('zip_ambiguous_entry_name');
+    return data;
+  };
+  try {
+    return await readMember(entry.path);
+  } catch (error) {
+    if (!getRetryPattern || error?.message === 'zip_ambiguous_entry_name' || isChildProcessAdmissionError(error)) throw error;
+    const retryPattern = getRetryPattern();
+    if (!retryPattern) throw error;
+    return readMember(retryPattern);
+  }
+}
+
+async function readInProcessZipTextEntry(archive, filePath, entry) {
+  const maxOutputBytes = ADMISSION_LIMITS.idmlXmlEntryBytes;
+  try {
+    return await archive.readEntryAsync(entry, { maxOutputBytes });
+  } catch (error) {
+    if (!isUnsupportedZipMethodError(error, entry)) throw error;
+    return readUnsupportedZipEntryWithUnzip(filePath, entry, maxOutputBytes);
+  }
+}
+
+// Reads one embedded media entry, with its content fingerprint computed in the
+// same pass. Two entries with one name are refused, as Quick Package does.
+async function readInProcessZipMediaEntry(archive, filePath, entry, getRetryPattern = null) {
+  if (archive.hasAmbiguousPath(entry.path)) throw new Error('zip_ambiguous_entry_name');
+  const maxOutputBytes = ADMISSION_LIMITS.presentationMediaEntryBytes;
+  if (entry.size > maxOutputBytes) throw admissionError(ZIP_INSPECTION_MESSAGE);
+  const data = Buffer.allocUnsafe(entry.size);
+  let offset = 0;
+  try {
+    const { contentFingerprint } = await archive.streamEntryToHashAndWriter(entry, {
+      maxOutputBytes,
+      writer: chunk => { offset += chunk.copy(data, offset); },
+    });
+    return { data, contentFingerprint };
+  } catch (error) {
+    if (!isUnsupportedZipMethodError(error, entry)) throw error;
+    const unzipped = await readUnsupportedZipEntryWithUnzip(filePath, entry, maxOutputBytes, getRetryPattern);
+    return { data: unzipped, contentFingerprint: getPackageContentFingerprint(unzipped) };
+  }
+}
+
+// Returns a check that throws once the baseline time limit has passed.
+function createZipBaselineDeadline() {
+  const deadline = Date.now() + ZIP_BASELINE_TIMEOUT_MS;
+  return () => {
+    if (Date.now() > deadline) throw new Error('asset_baseline_zip_check_timeout');
+  };
+}
+
+// In-process `unzip -tqq`: every entry must inflate to its declared size and
+// CRC-32, and every local header must match the directory. Returns false when
+// unzip has to decide.
+async function verifyZipBaselineSourceInProcess(filePath, stat) {
+  // Older Keynote files hold entry names that are not valid OPC names.
+  const layout = path.extname(filePath).toLowerCase() === '.key' ? { strictLayout: true } : { strictOpc: true };
+  const assertInTime = createZipBaselineDeadline();
+  const archive = await openInProcessZipArchive(filePath, { ...layout, assertActive: assertInTime });
+  if (!archive) return false;
+  try {
+    if (!isAddFilesSourceIdentityCurrent(stat, archive.sourceIdentity)) {
+      throw new Error('asset_baseline_source_changed');
+    }
+    let next = 0;
+    let stopped = false;
+    let needsUnzip = false;
+    const checkEntries = async () => {
+      while (!stopped && next < archive.entries.length) {
+        const entry = archive.entries[next++];
+        try {
+          assertInTime();
+          if (entry.size <= ZIP_BUFFERED_CHECK_BYTES) {
+            await archive.readEntryAsync(entry, { maxOutputBytes: ZIP_BUFFERED_CHECK_BYTES });
+          } else {
+            await archive.streamEntryToHashAndWriter(entry, { writer: assertInTime });
+          }
+        } catch (error) {
+          stopped = true;
+          if (!isUnsupportedZipMethodError(error, entry)) throw error;
+          needsUnzip = true;
+        }
+      }
+    };
+    // Wait for every reader before the archive closes.
+    const outcomes = await Promise.allSettled(Array.from({ length: ZIP_BASELINE_CONCURRENCY }, checkEntries));
+    const failed = outcomes.find(outcome => outcome.status === 'rejected');
+    if (failed) throw failed.reason;
+    assertInTime();
+    return !needsUnzip;
+  } finally {
+    await archive.close();
+  }
+}
+
 async function assertDependableAssetBaselineSource(filePath, options = {}) {
   const stat = await fs.promises.stat(filePath);
-  if (!stat.isFile()) throw new Error('asset_baseline_source_not_file');
+  if (!stat.isFile()) {
+    if (await verifyKeynoteBundleBaselineSource(filePath)) return null;
+    throw new Error('asset_baseline_source_not_file');
+  }
   if (stat.size > MAX_PARSE_FILE_SIZE) throw new Error('asset_baseline_source_too_large');
   const ext = path.extname(filePath).toLowerCase();
   if (options.addFilesAttempt && REGEX_SOURCE_EXTENSIONS.has(ext)) {
@@ -27940,7 +28611,7 @@ async function assertDependableAssetBaselineSource(filePath, options = {}) {
     }
     return { kind: 'psd-buffer-result', buffer, sourceIdentity: getAddFilesSourceIdentity(stat),
       sourceDigest: crypto.createHash('sha256').update(buffer).digest('hex') };
-  } else if (STRICT_ZIP_ASSET_BASELINE_EXTENSIONS.has(ext)) {
+  } else if (STRICT_ZIP_ASSET_BASELINE_EXTENSIONS.has(ext) && !await verifyZipBaselineSourceInProcess(filePath, stat)) {
     await execFileAsync('/usr/bin/unzip', ['-tqq', filePath], {
       timeout: 10000,
       encoding: 'utf8',
@@ -27955,14 +28626,62 @@ async function getAddFilesCurrentSourceDigest(filePath, scanLease, expectedIdent
   };
   const changed = () => { throw new Error('asset_baseline_source_changed'); };
   check();
+  if (/\.key\/*$/i.test(filePath)) {
+    const bundleDigest = await getKeynoteBundleSourceDigest(filePath, check, expectedIdentity);
+    if (bundleDigest) return bundleDigest;
+  }
   const identity = expectedIdentity || getAddFilesSourceIdentity(await fs.promises.stat(filePath));
   check();
   if (identity.size > MAX_PARSE_FILE_SIZE) throw new Error('asset_baseline_source_too_large');
-  const handle = await fs.promises.open(filePath, 'r');
+  const helper = typeof availableScanDigestHelper === 'function' ? availableScanDigestHelper() : null;
+  let handle;
+  try {
+    handle = await fs.promises.open(filePath, helper
+      ? fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK
+      : 'r');
+  } catch (error) {
+    check();
+    if (helper && error?.code === 'ELOOP') changed();
+    throw error;
+  }
   try {
     check();
     if (!isAddFilesSourceIdentityCurrent(await handle.stat(), identity)) changed();
     check();
+    if (helper) {
+      // Bind the helper's independent O_NOFOLLOW open to our pinned file
+      // and the current path at nanosecond precision. Never retry a mismatch.
+      const before = await handle.stat({ bigint: true });
+      check();
+      const timeoutMs = Number.isFinite(scanLease?.timeoutMs)
+        ? Math.min(scanLease.timeoutMs, ADD_FILES_SCAN_TIMEOUT_MS) : ADD_FILES_SCAN_TIMEOUT_MS;
+      let result;
+      let transportFailed = false;
+      try { result = await helper.sha256File(filePath, timeoutMs); }
+      catch (error) {
+        check();
+        if (error?.code === 'source_changed' || error?.code === 'source_symlink') changed();
+        // Only transport failures are message-only. Coded helper responses are authoritative.
+        if (error?.code !== undefined || ![
+          'native_helper_unavailable', 'native_helper_exited', 'native_helper_error',
+          'native_helper_stdin_error', 'native_helper_timeout', 'native_helper_response_too_large',
+        ].includes(error?.message)) throw error;
+        transportFailed = true;
+      }
+      check();
+      const after = await handle.stat({ bigint: true });
+      check();
+      const live = await fs.promises.lstat(filePath, { bigint: true });
+      check();
+      const fields = ['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs'];
+      if (!live.isFile() || !fields.every(key => before[key] === after[key] && before[key] === live[key])) changed();
+      if (!transportFailed) {
+        if (typeof result?.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(result.sha256) ||
+            result.size !== identity.size || !fields.every(key =>
+              (key === 'size' ? Number(before[key]) : String(before[key])) === result[key])) changed();
+        return result.sha256;
+      }
+    }
     const hash = crypto.createHash('sha256');
     const buffer = Buffer.allocUnsafe(Math.max(1, Math.min(identity.size, 1024 * 1024)));
     let offset = 0;
@@ -28001,7 +28720,7 @@ async function extractLinkedAssets(filePath, options = {}) {
       case '.ai':
       case '.pdf':
       case '.xd':
-        return await extractLinkedAssetsRegex(filePath, {
+        return await (ext === '.xd' ? extractLinkedAssetsXd : extractLinkedAssetsRegex)(filePath, {
           strict,
           onOrdinaryScanFailure: options.onOrdinaryScanFailure,
           onOrdinaryScanLimit: options.onOrdinaryScanLimit,
@@ -28032,12 +28751,15 @@ async function extractLinkedAssets(filePath, options = {}) {
           onOrdinaryScanLimit: options.onOrdinaryScanLimit });
       case '.key':
       case '.pptx':
+      case '.pptm':
         return await extractLinkedAssetsZipMedia(filePath, { strict,
+          onUnresolvedDependency: options.onUnresolvedDependency,
           onOrdinaryScanFailure: options.onOrdinaryScanFailure,
           onOrdinaryScanLimit: options.onOrdinaryScanLimit });
       case '.ppt':
-        return await extractLinkedAssetsRegex(filePath, {
+        return await extractLinkedAssetsLegacyPowerPoint(filePath, {
           strict,
+          onUnresolvedDependency: options.onUnresolvedDependency,
           onOrdinaryScanFailure: options.onOrdinaryScanFailure,
           onOrdinaryScanLimit: options.onOrdinaryScanLimit,
           addFilesAttempt: options.addFilesAttempt,
@@ -28103,6 +28825,72 @@ async function extractLinkedAssetsRegex(filePath, options = {}) {
     options.onOrdinaryScanFailure?.();
   }
   return results;
+}
+
+/**
+ * Legacy PowerPoint extractor. The raw byte scan cannot see the UTF-16LE paths
+ * of the binary format, so also read the link records of the OLE2 container.
+ */
+async function extractLinkedAssetsLegacyPowerPoint(filePath, options = {}) {
+  // Filter before merging so only structured links can use the expanded media
+  // list in scan-on-open and pre-package, even if both scans find the same path.
+  const results = new Set();
+  for (const rawPath of await extractLinkedAssetsRegex(filePath, options)) {
+    if (DESIGN_FILE_EXTENSIONS.has(path.extname(rawPath).toLowerCase())) results.add(rawPath);
+  }
+  try {
+    let unresolved = false;
+    const { inspectLegacyPowerPointLinks } = require('./parsers/powerpoint');
+    const links = await inspectLegacyPowerPointLinks(filePath, { onUnresolvedLink: () => { unresolved = true; } });
+    for (const linkedPath of links || []) results.add(linkedPath);
+    if (unresolved) options.onUnresolvedDependency?.('unsupported-declared-link-uri');
+  } catch (error) {
+    // Non-OLE2 content returns null. A refusal leaves the raw scan usable only
+    // for lenient capture and must not certify a complete working-source scan.
+    options.onUnresolvedDependency?.('presentation-links-unverified');
+    if (options.strict === true) throw error;
+    options.onOrdinaryScanFailure?.();
+  }
+  return [...results];
+}
+
+/**
+ * Adobe XD extractor: .xd is a zip. The raw byte scan sees only stored text, so
+ * also read the manifest, *.agc and *.json entries, which XD deflates. Other
+ * entries (resources/ bitmaps) are not opened.
+ */
+async function extractLinkedAssetsXd(filePath, options = {}) {
+  const rawResults = await extractLinkedAssetsRegex(filePath, options);
+  const results = new Set(rawResults);
+  let archive = null;
+  try {
+    // Add Files checks .xd in the regex worker only, so the strict archive
+    // checks of the other ZIP formats happen here.
+    archive = await openInProcessZipArchive(filePath, {
+      sourceBuffer: options.sourceBuffer,
+      allowEmpty: true,
+      ...(options.strict === true ? { strictOpc: true, assertActive: createZipBaselineDeadline() } : {}),
+    });
+    if (!archive) return rawResults;
+    const entries = selectInProcessZipTextEntries(archive, name => name === 'manifest' || /\.(?:agc|json)$/i.test(name));
+    for (const entry of entries) {
+      try {
+        const data = await readInProcessZipTextEntry(archive, filePath, entry);
+        for (const linkedPath of extractLinkedAssetPaths(extractLinkedAssetPaths.searchText(data), filePath)) {
+          results.add(linkedPath);
+        }
+      } catch (e) {
+        if (options.strict === true) throw e;
+        options.onOrdinaryScanFailure?.();
+      }
+    }
+  } catch (e) {
+    if (options.strict === true) throw e;
+    options.onOrdinaryScanFailure?.();
+  } finally {
+    if (archive) await archive.close();
+  }
+  return [...results];
 }
 
 /**
@@ -28195,7 +28983,11 @@ async function extractPsdAssets(psdFilePath, projectId, isCurrent = () => true, 
       workerResult = await runAddFilesPsdWorker(psdFilePath, options.addFilesAttempt, options.psdTransaction);
       if (!isCurrent()) return [];
     } else {
-      const buf = options.sourceBuffer || await fs.promises.readFile(psdFilePath);
+      // Non-worker extraction must still fail if parsing fails after preflight.
+      // Reuse only the validated bytes and their digest.
+      const snapshot = options.validatedPsdSnapshot;
+      if (snapshot && !isAddFilesSourceIdentityCurrent(stat, snapshot.sourceIdentity)) throw new Error('asset_baseline_source_changed');
+      const buf = snapshot ? snapshot.buffer : options.sourceBuffer || await fs.promises.readFile(psdFilePath);
       if (!isCurrent()) return [];
       try {
         psd = readPsd(buf, { skipLayerImageData: true, skipCompositeImageData: true, totalMemoryLimit: -Infinity });
@@ -28203,7 +28995,7 @@ async function extractPsdAssets(psdFilePath, projectId, isCurrent = () => true, 
         options.onPsdParseError?.(parseError);
         throw parseError;
       }
-      sourceDigest = crypto.createHash('sha256').update(buf).digest('hex');
+      sourceDigest = snapshot ? snapshot.sourceDigest : crypto.createHash('sha256').update(buf).digest('hex');
       options.onParsedPsd?.({ psd, sourceDigest, byteLength: buf.length });
     }
     const discoveredPaths = [];
@@ -28841,12 +29633,15 @@ async function extractLinkedAssetsInDesign(filePath, options = {}) {
  */
 async function extractLinkedAssetsIdml(filePath, options = {}) {
   const results = [];
+  let archive = null;
   try {
     // List zip contents and find Spreads/*.xml or Resources/*.xml
-    const { stdout: listing } = await execFileAsync('/usr/bin/unzip', ['-l', filePath], {
+    // typeof: link-extraction tests evaluate this function on its own.
+    if (typeof openInProcessZipArchive === 'function') archive = await openInProcessZipArchive(filePath);
+    const { stdout: listing } = archive ? { stdout: '' } : await execFileAsync('/usr/bin/unzip', ['-l', filePath], {
       timeout: 10000, encoding: 'utf8'
     });
-    const xmlEntries = [];
+    const xmlEntries = archive ? selectInProcessZipTextEntries(archive, name => name.endsWith('.xml')) : [];
     for (const line of listing.split('\n')) {
       const m = line.match(/^\s+\d+\s+\d{2}-\d{2}-\d{4}\s+\d{2}:\d{2}\s+(.+)$/);
       if (!m) continue;
@@ -28857,9 +29652,11 @@ async function extractLinkedAssetsIdml(filePath, options = {}) {
 
     for (const entry of xmlEntries) {
       try {
-        const { stdout: data } = await execFileAsync('/usr/bin/unzip', ['-p', filePath, entry], {
-          timeout: 8000, encoding: 'utf8'
-        });
+        const data = archive
+          ? (await readInProcessZipTextEntry(archive, filePath, entry)).toString('utf8')
+          : (await execFileAsync('/usr/bin/unzip', ['-p', filePath, entry], {
+            timeout: 8000, encoding: 'utf8'
+          })).stdout;
         // Look for LinkResourceURI attributes
         const uriRegex = /LinkResourceURI="([^"]*)"/gi;
         // [start, end, admitted] for each attribute value, in text order.
@@ -28898,12 +29695,15 @@ async function extractLinkedAssetsIdml(filePath, options = {}) {
           }
         }
         // Also try the regex approach for any raw absolute paths
-        const LINKED_ASSET_REGEX = /(?:\/Users\/|\/Volumes\/)[^\x00-\x1f\x22\x27<>]+?\.(jpg|jpeg|png|gif|webp|svg|pdf|eps|ai|psd|tiff|tif|heic|ttf|otf|woff2|woff|mp4|mov|avi|webm)/gi;
+        // The last alternative consumes a run that holds no asset path, so a later
+        // prefix in it is not scanned again. Such a match has no extension group.
+        const LINKED_ASSET_REGEX = /(?:\/Users\/|\/Volumes\/)(?:[^\x00-\x1f\x22\x27<>]+?\.(jpg|jpeg|png|gif|webp|svg|pdf|eps|ai|psd|tiff|tif|heic|ttf|otf|woff2|woff|mp4|mov|avi|webm)|[^\x00-\x1f\x22\x27<>]*?(?![^\x00-\x1f\x22\x27<>]))/gi;
         let span = 0;
         // CDATA keeps & literal, so an entry with CDATA keeps raw text as before.
         // Checked once per entry, and only when a raw match contains &.
         let entryHasCdata = null;
         while ((match = LINKED_ASSET_REGEX.exec(data)) !== null) {
+          if (!match[1]) continue;
           while (span < declaredSpans.length && declaredSpans[span + 1] <= match.index) span += 3;
           if (span < declaredSpans.length && declaredSpans[span] <= match.index) {
             // Inside an admitted declared link: a partial or still-encoded copy.
@@ -28926,6 +29726,8 @@ async function extractLinkedAssetsIdml(filePath, options = {}) {
     options.onOrdinaryScanFailure?.();
     // fallback: try regex on the raw zip
     return await extractLinkedAssetsRegex(filePath, options);
+  } finally {
+    if (archive) await archive.close();
   }
   return [...new Set(results)];
 }
@@ -28935,12 +29737,14 @@ async function extractLinkedAssetsIdml(filePath, options = {}) {
  */
 async function extractLinkedAssetsSketch(filePath, options = {}) {
   const results = [];
+  let archive = null;
   try {
     // List zip contents
-    const { stdout: listing } = await execFileAsync('/usr/bin/unzip', ['-l', filePath], {
+    archive = await openInProcessZipArchive(filePath);
+    const { stdout: listing } = archive ? { stdout: '' } : await execFileAsync('/usr/bin/unzip', ['-l', filePath], {
       timeout: 10000, encoding: 'utf8'
     });
-    const jsonEntries = [];
+    const jsonEntries = archive ? selectInProcessZipTextEntries(archive, name => name.endsWith('.json')) : [];
     for (const line of listing.split('\n')) {
       const m = line.match(/^\s+\d+\s+\d{2}-\d{2}-\d{4}\s+\d{2}:\d{2}\s+(.+)$/);
       if (!m) continue;
@@ -28950,14 +29754,18 @@ async function extractLinkedAssetsSketch(filePath, options = {}) {
 
     for (const entry of jsonEntries) {
       try {
-        const { stdout: data } = await execFileAsync('/usr/bin/unzip', ['-p', filePath, entry], {
-          timeout: 8000, encoding: 'utf8'
-        });
+        const data = archive
+          ? (await readInProcessZipTextEntry(archive, filePath, entry)).toString('utf8')
+          : (await execFileAsync('/usr/bin/unzip', ['-p', filePath, entry], {
+            timeout: 8000, encoding: 'utf8'
+          })).stdout;
         // Scan for absolute file paths in JSON
-        const LINKED_ASSET_REGEX = /(?:\/Users\/|\/Volumes\/)[^\x00-\x1f\x22\x27]+?\.(jpg|jpeg|png|gif|webp|svg|pdf|eps|ai|psd|tiff|tif|heic|ttf|otf|woff2|woff|mp4|mov|avi|webm)/gi;
+        // The last alternative consumes a run that holds no asset path, so a later
+        // prefix in it is not scanned again. Such a match has no extension group.
+        const LINKED_ASSET_REGEX = /(?:\/Users\/|\/Volumes\/)(?:[^\x00-\x1f\x22\x27]+?\.(jpg|jpeg|png|gif|webp|svg|pdf|eps|ai|psd|tiff|tif|heic|ttf|otf|woff2|woff|mp4|mov|avi|webm)|[^\x00-\x1f\x22\x27]*?(?![^\x00-\x1f\x22\x27]))/gi;
         let match;
         while ((match = LINKED_ASSET_REGEX.exec(data)) !== null) {
-          results.push(match[0]);
+          if (match[1]) results.push(match[0]);
         }
       } catch (e) {
         if (options.strict === true) throw e;
@@ -28969,6 +29777,8 @@ async function extractLinkedAssetsSketch(filePath, options = {}) {
     options.onOrdinaryScanFailure?.();
     // fallback: try regex on the raw zip
     return await extractLinkedAssetsRegex(filePath, options);
+  } finally {
+    if (archive) await archive.close();
   }
   return [...new Set(results)];
 }
@@ -28979,33 +29789,37 @@ async function extractLinkedAssetsSketch(filePath, options = {}) {
  */
 async function extractLinkedAssetsAffinity(filePath, options = {}) {
   const results = [];
+  let archive = null;
   try {
     // List zip contents
-    const { stdout: listing } = await execFileAsync('/usr/bin/unzip', ['-l', filePath], {
+    archive = await openInProcessZipArchive(filePath);
+    const isTextEntry = entry => ['.xml', '.json', '.plist', '.dat'].includes(path.extname(entry).toLowerCase()) || entry === 'metadata';
+    const { stdout: listing } = archive ? { stdout: '' } : await execFileAsync('/usr/bin/unzip', ['-l', filePath], {
       timeout: 10000, encoding: 'utf8'
     });
-    const entries = [];
+    const entries = archive ? selectInProcessZipTextEntries(archive, isTextEntry) : [];
     for (const line of listing.split('\n')) {
       const m = line.match(/^\s+\d+\s+\d{2}-\d{2}-\d{4}\s+\d{2}:\d{2}\s+(.+)$/);
       if (!m) continue;
       const entry = m[1].trim();
       if (entry.endsWith('/')) continue;
       // Check text-parseable entries (XML, JSON, plist, or smaller binary files)
-      const entryExt = path.extname(entry).toLowerCase();
-      if (['.xml', '.json', '.plist', '.dat'].includes(entryExt) || entry === 'metadata') {
-        entries.push(entry);
-      }
+      if (isTextEntry(entry)) entries.push(entry);
     }
 
     for (const entry of entries) {
       try {
-        const { stdout: data } = await execFileAsync('/usr/bin/unzip', ['-p', filePath, entry], {
-          timeout: 8000, encoding: 'utf8'
-        });
-        const LINKED_ASSET_REGEX = /(?:\/Users\/|\/Volumes\/)[^\x00-\x1f\x22\x27]+?\.(jpg|jpeg|png|gif|webp|svg|pdf|eps|ai|psd|tiff|tif|heic|ttf|otf|woff2|woff|mp4|mov|avi|webm)/gi;
+        const data = archive
+          ? (await readInProcessZipTextEntry(archive, filePath, entry)).toString('utf8')
+          : (await execFileAsync('/usr/bin/unzip', ['-p', filePath, entry], {
+            timeout: 8000, encoding: 'utf8'
+          })).stdout;
+        // The last alternative consumes a run that holds no asset path, so a later
+        // prefix in it is not scanned again. Such a match has no extension group.
+        const LINKED_ASSET_REGEX = /(?:\/Users\/|\/Volumes\/)(?:[^\x00-\x1f\x22\x27]+?\.(jpg|jpeg|png|gif|webp|svg|pdf|eps|ai|psd|tiff|tif|heic|ttf|otf|woff2|woff|mp4|mov|avi|webm)|[^\x00-\x1f\x22\x27]*?(?![^\x00-\x1f\x22\x27]))/gi;
         let match;
         while ((match = LINKED_ASSET_REGEX.exec(data)) !== null) {
-          results.push(match[0]);
+          if (match[1]) results.push(match[0]);
         }
       } catch (e) {
         if (options.strict === true) throw e;
@@ -29020,6 +29834,8 @@ async function extractLinkedAssetsAffinity(filePath, options = {}) {
     if (options.strict === true) throw e;
     options.onOrdinaryScanFailure?.();
     return await extractLinkedAssetsRegex(filePath, options);
+  } finally {
+    if (archive) await archive.close();
   }
   return [...new Set(results)];
 }
@@ -29032,36 +29848,51 @@ async function extractLinkedAssetsAffinity(filePath, options = {}) {
  * For scan-on-open, we just add the presentation file — embedded media
  * extraction happens at package time via extractEmbeddedMedia().
  *
- * However, we also scan the zip for any absolute path references to
- * externally linked files (rare but possible in Keynote).
+ * However, we also scan the document for any absolute path references to
+ * externally linked files (rare but possible in Keynote). A .key is read in
+ * bounded chunks, as a ZIP or a folder bundle, and only up to the parse limit.
  */
 async function extractLinkedAssetsZipMedia(filePath, options = {}) {
-  if (path.extname(filePath).toLowerCase() === '.pptx') {
+  if (['.pptx', '.pptm'].includes(path.extname(filePath).toLowerCase())) {
+    const message = 'Presentation is too large to inspect safely.';
+    let archive = null;
     try {
-      const source = options.sourceBuffer || require('./parsers/admission-budgets').readFileWithinBudget(filePath, MAX_PARSE_FILE_SIZE, 'Presentation is too large to inspect safely.');
-      return [...new Set(inspectOoxmlLinks(source, filePath).map(link => link.resolvedPath))];
+      // Only the directory identifies a ZIP: valid archives can have a prefix.
+      archive = await require('./parsers/zip-reader').openZipArchiveAsync(filePath, { message, strictOpc: true });
+      // Bound the non-ZIP fallback. A rejected PK container must not fall
+      // through to a whole-file read or a less restrictive parser.
+      const source = archive ? null : require('./parsers/admission-budgets').readFileWithinBudget(filePath, header => {
+        if (header.toString('latin1') === 'PK') throw Object.assign(new Error('invalid_archive'), { code: 'package_relationship_invalid' });
+        return MAX_PARSE_FILE_SIZE;
+      }, message);
+      let skippedRemote = false;
+      // A remote link does not hide the local ones. Packaging still refuses it.
+      const links = archive
+        ? await require('./parsers/ooxml-links').inspectLinksFromArchive(archive, filePath, {
+          skipRemoteHttp: true,
+          onSkippedRemote: () => { skippedRemote = true; },
+        })
+        : inspectOoxmlLinks(source, filePath);
+      if (skippedRemote) options.onUnresolvedDependency?.('unsupported-declared-link-uri');
+      return [...new Set(links.map(link => link.resolvedPath))];
     } catch (error) {
       options.onUnresolvedDependency?.('presentation-links-unverified');
       if (options.strict === true) throw error;
       options.onOrdinaryScanFailure?.();
       return [];
+    } finally {
+      if (archive) await archive.close();
     }
   }
-  const results = [];
   try {
-    const buf = await fs.promises.readFile(filePath);
-    const content = buf.toString('utf8');
-    const LINKED_ASSET_REGEX = /(?:\/Users\/|\/Volumes\/)[^\x00-\x1f\x22\x27]+?\.(jpg|jpeg|png|gif|webp|svg|pdf|eps|ai|psd|tiff|tif|heic|ttf|otf|woff2|woff|mp4|mov|avi|webm)/gi;
-    let match;
-    while ((match = LINKED_ASSET_REGEX.exec(content)) !== null) {
-      if (match[0] === filePath) continue;
-      results.push(match[0]);
-    }
+    return await require('./parsers/keynote-iwa').findKeynoteLinkedPaths(filePath, { maxBytes: MAX_PARSE_FILE_SIZE });
   } catch (e) {
-    if (options.strict === true) throw e;
-    options.onOrdinaryScanFailure?.();
+    const tooLarge = e?.code === 'keynote_source_too_large';
+    if (options.strict === true) throw tooLarge ? new Error('asset_baseline_source_too_large') : e;
+    if (tooLarge) options.onOrdinaryScanLimit?.('source-too-large');
+    else options.onOrdinaryScanFailure?.();
+    return [];
   }
-  return results;
 }
 
 /**
@@ -29071,31 +29902,35 @@ async function extractLinkedAssetsZipMedia(filePath, options = {}) {
 async function extractLinkedAssetsPxd(filePath, options = {}) {
   // .pxd is zip-based — try both structured and regex approaches
   const results = [];
+  let archive = null;
   try {
-    const { stdout: listing } = await execFileAsync('/usr/bin/unzip', ['-l', filePath], {
+    archive = await openInProcessZipArchive(filePath);
+    const isTextEntry = entry => ['.xml', '.json', '.plist'].includes(path.extname(entry).toLowerCase()) || entry === 'metadata.info';
+    const { stdout: listing } = archive ? { stdout: '' } : await execFileAsync('/usr/bin/unzip', ['-l', filePath], {
       timeout: 10000, encoding: 'utf8'
     });
-    const entries = [];
+    const entries = archive ? selectInProcessZipTextEntries(archive, isTextEntry) : [];
     for (const line of listing.split('\n')) {
       const m = line.match(/^\s+\d+\s+\d{2}-\d{2}-\d{4}\s+\d{2}:\d{2}\s+(.+)$/);
       if (!m) continue;
       const entry = m[1].trim();
       if (entry.endsWith('/')) continue;
-      const entryExt = path.extname(entry).toLowerCase();
-      if (['.xml', '.json', '.plist'].includes(entryExt) || entry === 'metadata.info') {
-        entries.push(entry);
-      }
+      if (isTextEntry(entry)) entries.push(entry);
     }
 
     for (const entry of entries) {
       try {
-        const { stdout: data } = await execFileAsync('/usr/bin/unzip', ['-p', filePath, entry], {
-          timeout: 8000, encoding: 'utf8'
-        });
-        const LINKED_ASSET_REGEX = /(?:\/Users\/|\/Volumes\/)[^\x00-\x1f\x22\x27]+?\.(jpg|jpeg|png|gif|webp|svg|pdf|eps|ai|psd|tiff|tif|heic|ttf|otf|woff2|woff|mp4|mov|avi|webm)/gi;
+        const data = archive
+          ? (await readInProcessZipTextEntry(archive, filePath, entry)).toString('utf8')
+          : (await execFileAsync('/usr/bin/unzip', ['-p', filePath, entry], {
+            timeout: 8000, encoding: 'utf8'
+          })).stdout;
+        // The last alternative consumes a run that holds no asset path, so a later
+        // prefix in it is not scanned again. Such a match has no extension group.
+        const LINKED_ASSET_REGEX = /(?:\/Users\/|\/Volumes\/)(?:[^\x00-\x1f\x22\x27]+?\.(jpg|jpeg|png|gif|webp|svg|pdf|eps|ai|psd|tiff|tif|heic|ttf|otf|woff2|woff|mp4|mov|avi|webm)|[^\x00-\x1f\x22\x27]*?(?![^\x00-\x1f\x22\x27]))/gi;
         let match;
         while ((match = LINKED_ASSET_REGEX.exec(data)) !== null) {
-          results.push(match[0]);
+          if (match[1]) results.push(match[0]);
         }
       } catch (e) {
         if (options.strict === true) throw e;
@@ -29105,6 +29940,8 @@ async function extractLinkedAssetsPxd(filePath, options = {}) {
   } catch (e) {
     if (options.strict === true) throw e;
     options.onOrdinaryScanFailure?.();
+  } finally {
+    if (archive) await archive.close();
   }
   // Also try raw binary regex
   const rawResults = await extractLinkedAssetsRegex(filePath, options);
@@ -29953,8 +30790,13 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
   let sideLedgerFailure = false;
   let sideLedgerLimit = false;
   let sourceChangedDuringScan = false;
+  const strictScan = !!baselineScan || verificationScan;
+  // The PSD and regex parsers hash the exact immutable bytes they parse.
+  // Keep the separate start read for routes without a parser fingerprint.
+  const parserHashesSource = strictScan && (ext === '.psd' ||
+    (options.addFilesAttempt && REGEX_SOURCE_EXTENSIONS.has(ext)));
   try {
-    if (workingScan) sourceFingerprint = await getAddFilesCurrentSourceDigest(filePath, scanLease, sourceIdentity);
+    if (workingScan && !parserHashesSource) sourceFingerprint = await getAddFilesCurrentSourceDigest(filePath, scanLease, sourceIdentity);
   } catch (error) {
     if (baselineScan || verificationScan || !isCurrent()) throw error;
     // A side-ledger refusal must not tighten legacy capture admission.
@@ -29962,7 +30804,6 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
     sideLedgerLimit = error?.message === 'asset_baseline_source_too_large';
     sourceChangedDuringScan = error?.message === 'asset_baseline_source_changed';
   }
-  const strictScan = !!baselineScan || verificationScan;
   const validatedSource = strictScan
     ? await assertDependableAssetBaselineSource(filePath, {
       isCurrent,
@@ -29970,6 +30811,17 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
       addFilesAttempt: options.addFilesAttempt,
     })
     : null;
+  if (parserHashesSource) {
+    const matchesStart = identity => identity && sourceIdentity &&
+      ['dev', 'ino', 'size', 'mtimeMs'].every(key => identity[key] === sourceIdentity[key]);
+    if (!matchesStart(validatedSource?.sourceIdentity) ||
+        (validatedSource.result && !matchesStart(validatedSource.result.sourceIdentity)) ||
+        typeof validatedSource.sourceDigest !== 'string' || !/^[a-f0-9]{64}$/.test(validatedSource.sourceDigest) ||
+        !isWorkingSourceDiskIdentityCurrent({ path: filePath }, { sourceIdentity })) {
+      throw new Error('asset_baseline_source_changed');
+    }
+    if (workingScan) sourceFingerprint = validatedSource.sourceDigest;
+  }
   let providerNote = null;
   const declaredIssues = [];
   let declaredIssueLimit = false;
@@ -30013,15 +30865,11 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
   if (!isCurrent()) return;
   const recheckValidatedSource = async () => {
     try {
-      if (sourceFingerprint && sourceFingerprint !== await getAddFilesCurrentSourceDigest(filePath, scanLease, sourceIdentity)) {
+      const expected = sourceFingerprint || validatedSource?.sourceDigest;
+      if (!expected) return true;
+      const current = await getAddFilesCurrentSourceDigest(filePath, scanLease, sourceIdentity);
+      if (current !== expected || (strictScan && !isWorkingSourceDiskIdentityCurrent({ path: filePath }, { sourceIdentity }))) {
         throw new Error('asset_baseline_source_changed');
-      }
-      if (!validatedSource) return true;
-      if (validatedSource.kind === 'psd-worker-result' || validatedSource.kind === 'psd-buffer-result') {
-        return await getAddFilesCurrentSourceDigest(filePath, scanLease, validatedSource.sourceIdentity) === validatedSource.sourceDigest;
-      }
-      if (validatedSource.kind === 'regex-worker-result') {
-        return await getAddFilesCurrentSourceDigest(filePath, scanLease, validatedSource.sourceIdentity) === validatedSource.sourceDigest;
       }
       return true;
     } catch (error) {
@@ -30071,7 +30919,7 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
   for (const p of linkedPaths) {
     if (!p.startsWith('/Users/') && !p.startsWith('/Volumes/') && !p.startsWith(os.homedir() + path.sep)) continue;
     const pExt = path.extname(p).toLowerCase();
-    if (!DESIGN_FILE_EXTENSIONS.has(pExt)) continue;
+    if (!isAdmissibleLinkedAssetExtension(ext, pExt)) continue;
     try {
       await fs.promises.access(p, fs.constants.F_OK);
       if (!isCurrent()) return;
@@ -30189,7 +31037,7 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
       onOrdinaryScanLimit,
       onParsedPsd: info => { parsedPsdInfo = info; },
       psdTransaction,
-      sourceBuffer: validatedSource?.kind === 'psd-buffer-result' ? validatedSource.buffer : undefined,
+      validatedPsdSnapshot: validatedSource?.kind === 'psd-buffer-result' ? validatedSource : undefined,
       onOwnedPsdOutputs: baselineScan ? outputs => { baselinePsdOutputs = outputs; } : undefined,
       onOrdinaryPsdOutputs: !baselineScan ? outputs => { baselinePsdOutputs = outputs; } : undefined,
       addFilesAttempt: options.addFilesAttempt,
@@ -30198,7 +31046,6 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
     });
     if (!isCurrent()) return;
     if (!await recheckValidatedSource()) throw new Error('asset_baseline_source_changed');
-    if (psdTransaction && !await recheckValidatedSource()) throw new Error('asset_baseline_source_changed');
     const reconcileWorkingPsd = verificationScan && !!psdTransaction;
     const workingReconciliation = reconcileWorkingPsd
       ? await prepareWorkingPsdReconciliation(projectId, filePath, psdAssets, inventory, isCurrent) : null;
@@ -30352,7 +31199,7 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
   if (baselineScan && (ext === '.pptx' || ext === '.key')) {
     await captureExistingPresentationMediaBaseline(projectId, filePath, baselineScan, isCurrent);
   }
-  if (!psdTransaction && !await recheckValidatedSource()) throw new Error('asset_baseline_source_changed');
+  if (!workingScan && !psdTransaction && !await recheckValidatedSource()) throw new Error('asset_baseline_source_changed');
   if (psdTransaction) {
     psdTransaction.check();
     const acceptedProject = getProjects().find(proj => proj.id === projectId);
@@ -30484,13 +31331,23 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
  * For embedded smart objects: marks as embedded (source: 'scan-on-save-embedded', embedded: true).
  * Never breaks the session — all errors caught silently.
  */
-function scheduleOwnedSaveScan(timers, projectId, filePath, activationToken, operation, run) {
+function scheduleOwnedSaveScan(timers, projectId, filePath, activationToken, operation, run, delayMs = SAVE_SCAN_DEBOUNCE_MS, runningByFile = null) {
   const ownedOperation = operation || captureProjectOperation(projectId);
   const isCurrent = () => isBoundWatchingActivationCurrent(projectId, activationToken) && !!ownedOperation?.current();
   if (!isCurrent()) { if (!operation) ownedOperation?.close(); return Promise.resolve(); }
-  const key = `${projectId}:${filePath}`;
+  const key = `${projectId}:${normalizeTrackedFilePath(filePath) || filePath}`;
   timers.get(key)?.cancel();
   return new Promise(resolve => {
+    const runPending = async () => {
+      try {
+        // The scan binds the Illustrator scope it starts under, not the one
+        // that was current when its debounce began.
+        ownedOperation.renewScope?.();
+        if (isCurrent()) await run(projectId, filePath, activationToken, ownedOperation);
+      }
+      catch (_) { /* Scan errors never break the watching session. */ }
+      finally { settle(); }
+    };
     const settle = () => { if (!operation) ownedOperation.close(); resolve(); };
     const pending = {
       cancel() {
@@ -30498,17 +31355,44 @@ function scheduleOwnedSaveScan(timers, projectId, filePath, activationToken, ope
         if (timers.get(key) === pending) timers.delete(key);
         settle();
       },
+      // The debounce ending, or a package drain that cannot wait for it.
+      runNow() {
+        if (timers.get(key) !== pending) return undefined;
+        clearTimeout(pending.timer);
+        // With `runningByFile`, scans of one file never overlap. This save waits
+        // as the file's only pending scan, where a newer save replaces it and
+        // every cancellation finds it, and a package drain waits for it.
+        const running = runningByFile?.get(key);
+        if (running) return pending.waiting ||= trackRunningSaveScan(projectId, running.then(() => pending.runNow()));
+        timers.delete(key);
+        const scan = trackRunningSaveScan(projectId, runPending());
+        if (runningByFile) {
+          runningByFile.set(key, scan);
+          scan.then(() => { if (runningByFile.get(key) === scan) runningByFile.delete(key); });
+        }
+        return scan;
+      },
       timer: null,
+      waiting: null,
     };
-    pending.timer = setTimeout(async () => {
-      if (timers.get(key) !== pending) return;
-      timers.delete(key);
-      try { if (isCurrent()) await run(projectId, filePath, activationToken, ownedOperation); }
-      catch (_) { /* Scan errors never break the watching session. */ }
-      finally { settle(); }
-    }, 2000);
+    pending.timer = setTimeout(() => pending.runNow(), delayMs);
     timers.set(key, pending);
   });
+}
+
+// Cancels every pending save scan of one project, or of all projects.
+function cancelPendingSaveScans(projectId = null) {
+  if (typeof cancelPresentationExtractions === 'function') cancelPresentationExtractions(projectId);
+  for (const timers of [scanOnSaveTimers, scanOnSavePresentationTimers, scanOnSaveIllustratorTimers]) {
+    for (const [key, pending] of [...timers]) {
+      if (projectId === null || key.startsWith(`${projectId}:`)) pending.cancel();
+    }
+  }
+}
+
+function scheduleScanOnSaveIllustrator(projectId, filePath, activationToken = null, operation = null) {
+  return scheduleOwnedSaveScan(scanOnSaveIllustratorTimers, projectId, filePath, activationToken, operation, runScanOnOpen,
+    ILLUSTRATOR_SAVE_SCAN_DEBOUNCE_MS);
 }
 
 function scheduleScanOnSave(projectId, psdFilePath, activationToken = null, operation = null) {
@@ -30764,7 +31648,17 @@ function applyPresentationMediaOwnership(project, state, stagedPaths) {
 }
 
 function scheduleScanOnSavePresentation(projectId, filePath, activationToken = null, operation = null) {
-  return scheduleOwnedSaveScan(scanOnSavePresentationTimers, projectId, filePath, activationToken, operation, runScanOnSavePresentation);
+  return scheduleOwnedSaveScan(scanOnSavePresentationTimers, projectId, filePath, activationToken, operation, runPresentationSaveScans,
+    SAVE_SCAN_DEBOUNCE_MS, presentationSaveScans);
+}
+
+// Linked references first (that scan also establishes the asset baseline), then
+// embedded media. One after the other: both read the same file and write the
+// same project rows.
+async function runPresentationSaveScans(projectId, presentationPath, activationToken = null, operation = null) {
+  try { await runScanOnOpen(projectId, presentationPath, activationToken, operation); }
+  catch (_) { /* A failed linked scan never costs the embedded media. */ }
+  await runScanOnSavePresentation(projectId, presentationPath, activationToken, operation);
 }
 
 async function runScanOnSavePresentation(projectId, presentationPath, activationToken = null, operation = null, { choiceCapture = false } = {}) {
@@ -30772,13 +31666,37 @@ async function runScanOnSavePresentation(projectId, presentationPath, activation
   // `choiceCapture`: the pre-package scan's capture for a deck whose chosen
   // media changed. It runs in any watch status and changes nothing unless an
   // earlier individual choice lost its media and new media needs a choice.
-  const isCurrent = () => (choiceCapture || isBoundWatchingActivationCurrent(projectId, activationToken)) && !!ownedOperation?.current();
+  let extraction = null;
+  const isCurrent = () => !extraction?.cancelled &&
+    (choiceCapture || isBoundWatchingActivationCurrent(projectId, activationToken)) && !!ownedOperation?.current();
   const invocationFiles = [];
   let keepInvocationFiles = false;
+  let zipArchive = null;
   try {
     if (!isCurrent()) return;
     const ext = path.extname(presentationPath).toLowerCase();
     if (ext !== '.pptx' && ext !== '.key') return;
+    // Saves already own their debounce slot. Only the embedded capture takes
+    // this turn, so no owner waits for a drain that includes itself.
+    extraction = await acquirePresentationExtraction(projectId, presentationPath);
+    if (!extraction || !isCurrent()) return false;
+    // Cancellation releases the drain immediately. Only the reader knows
+    // when I/O has finished and a deleted project's cache can be checked again.
+    const stopped = new Promise(resolve => { extraction.stop = () => resolve(false); });
+    const reader = extract(ext).finally(async () => {
+      try { await zipArchive?.close(); }
+      finally { scheduleDeletedProjectCacheCleanup(projectId); }
+    });
+    return await Promise.race([reader, stopped]);
+  } catch (e) {
+    console.log('[scan-on-save-presentation] extraction failed:', redactFigmaLogText(e.message));
+  } finally {
+    extraction?.release();
+    if (!keepInvocationFiles) removeOwnedDirectCacheFiles(invocationFiles);
+    if (!operation) ownedOperation?.close();
+  }
+
+  async function extract(ext) {
     const base = path.basename(presentationPath, ext);
     const currentProject = getProjects().find(p => p.id === projectId);
     if (!currentProject || !isAcceptedProjectFilePath(currentProject, presentationPath)) return;
@@ -30823,7 +31741,8 @@ async function runScanOnSavePresentation(projectId, presentationPath, activation
     const rowFingerprints = new Map(), deckFingerprints = new Set(), deckContentFingerprints = new Set();
     let deckIncomplete = false;
     // A row's cache path stays reserved even if the cached file is missing.
-    const rowCachePaths = new Set(projectFiles.map(file => typeof file?.path === 'string' ? path.resolve(file.path) : null).filter(Boolean));
+    const rowCachePaths = new Set([...projectFiles, ...(project.pendingFiles || [])]
+      .map(file => typeof file?.path === 'string' ? path.resolve(file.path) : null).filter(Boolean));
     if (ext === '.pptx' || ext === '.key') {
       for (const f of projectFiles) {
         const candidateExt = path.extname(f && (f.path || f.name) || '').toLowerCase();
@@ -30854,20 +31773,46 @@ async function runScanOnSavePresentation(projectId, presentationPath, activation
     }
     const extractedPresentationFingerprints = new Set(contentFingerprints);
 
+    // size:md5 of each presentation cache file, remembered for this save only
+    // and keyed by the file's lstat identity taken before the verified read.
+    // Any change to the file (replacement, rewrite, mode change) changes the
+    // identity, so the file is read and verified again; unsafe or unreadable
+    // files are never remembered. Only committed cache rows can match.
+    const cacheFingerprintMemo = new Map();
+    const getPresentationCacheFileFingerprint = (candidatePath) => {
+      // Another deck may still roll back a file it just wrote. A directory
+      // listing or a name collision alone cannot prove those bytes are saved.
+      if (!rowCachePaths.has(path.resolve(candidatePath))) return null;
+      let identity = null;
+      try {
+        const stat = fs.lstatSync(candidatePath);
+        if (stat.isFile()) {
+          identity = [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs, stat.mode, stat.uid].join(':');
+        }
+      } catch (_) {
+        identity = null;
+      }
+      const remembered = identity !== null ? cacheFingerprintMemo.get(candidatePath) : null;
+      if (remembered && remembered.identity === identity) return remembered.fingerprint;
+      const buf = readOwnerOnlyCacheFileSync(
+        candidatePath,
+        tempDir,
+        'presentation-cache-file',
+        PRESENTATION_ASSET_FILE_MODE
+      );
+      const fingerprint = `${buf.length}:${crypto.createHash('md5').update(buf).digest('hex')}`;
+      if (identity !== null) cacheFingerprintMemo.set(candidatePath, { identity, fingerprint });
+      else cacheFingerprintMemo.delete(candidatePath);
+      return fingerprint;
+    };
+
     const cacheHasMatchingPresentationMedia = (fingerprint) => {
       if (!fingerprint) return false;
       try {
         for (const entryName of fs.readdirSync(tempDir)) {
           const candidatePath = path.join(tempDir, entryName);
           try {
-            const buf = readOwnerOnlyCacheFileSync(
-              candidatePath,
-              tempDir,
-              'presentation-cache-file',
-              PRESENTATION_ASSET_FILE_MODE
-            );
-            const hash = crypto.createHash('md5').update(buf).digest('hex');
-            if (`${buf.length}:${hash}` === fingerprint) return true;
+            if (getPresentationCacheFileFingerprint(candidatePath) === fingerprint) return true;
           } catch (_) {
             // Unsafe or unavailable cache entries are never followed.
           }
@@ -30879,20 +31824,20 @@ async function runScanOnSavePresentation(projectId, presentationPath, activation
     };
 
     // List zip contents
-    const { stdout: listing } = await execFileAsync('/usr/bin/unzip', ['-l', presentationPath], {
-      timeout: 10000, encoding: 'utf8'
-    });
+    zipArchive = await openPresentationArchive(presentationPath, PRESENTATION_ZIP_OPTIONS);
+    if (!isCurrent()) return;
+    const listedEntries = zipArchive ? getInProcessZipListing(zipArchive) : parseUnzipListing(
+      (await execFileAsync('/usr/bin/unzip', ['-l', presentationPath], {
+        timeout: 10000, encoding: 'utf8'
+      })).stdout
+    );
+    const keynoteMedia = ext === '.key' ? require('./parsers/keynote-iwa') : null;
+    const entriesInUse = keynoteMedia && zipArchive ? await keynoteMedia.findKeynoteEntriesInUse(zipArchive) : null;
     if (!isCurrent()) return;
 
     const newEntries = [];
 
-    for (const line of listing.split('\n')) {
-      const m = line.match(/^\s+(\d+)\s+(\d{2}-\d{2}-\d{4})\s+(\d{2}:\d{2})\s+(.+)$/);
-      if (!m) continue;
-
-      const fileSize = parseInt(m[1], 10);
-      const zipPath = m[4].trim();
-
+    for (const { fileSize, zipPath, zipEntry } of listedEntries) {
       if (zipPath.endsWith('/')) continue;
       if (zipPath.includes('__MACOSX')) continue;
       if (path.basename(zipPath).startsWith('.')) continue;
@@ -30913,14 +31858,13 @@ async function runScanOnSavePresentation(projectId, presentationPath, activation
       if (ext === '.key') {
         const entryName = path.basename(zipPath);
 
-        if (/^st-[0-9a-f-]+\.jpe?g$/i.test(entryName)) continue;
-        if (/^(mt|bg|tx)-[0-9a-f-]+\.jpe?g$/i.test(entryName)) continue;
-        if (/-small(-\d{3,6})?\.[a-z]+$/i.test(entryName)) continue;
+        if (keynoteMedia.isKeynoteInternalMediaName(entryName)) continue;
+        // Media the document no longer uses. A repeated name is left to the read
+        // below, which refuses it, whatever the document says about that name.
+        if (entriesInUse && !entriesInUse.has(zipPath) && !zipArchive.hasAmbiguousPath(zipPath)) continue;
 
         // Cross-reference dedup: strip Keynote's numeric suffix
-        const cleanedName = entryName
-          .replace(/-\d{3,6}(\.[a-z]+)$/i, '$1')
-          .replace(/-small(\.[a-z]+)$/i, '$1');
+        const cleanedName = keynoteMedia.stripKeynoteVariantSuffix(entryName);
         const baseName = path.basename(cleanedName, path.extname(cleanedName))
           .toLowerCase().replace(/\s+/g, ' ').trim();
         if (alreadyCapturedBases.has(baseName)) { deckIncomplete = true; continue; }
@@ -30928,10 +31872,12 @@ async function runScanOnSavePresentation(projectId, presentationPath, activation
 
       try {
         if (!isCurrent()) return;
-        const { stdout: data } = await execFileAsync('/usr/bin/unzip', ['-p', presentationPath, zipPath], {
-          timeout: 10000, maxBuffer: 50 * 1024 * 1024,
-          encoding: 'buffer'
-        });
+        const { data, contentFingerprint } = zipEntry
+          ? await readInProcessZipMediaEntry(zipArchive, presentationPath, zipEntry)
+          : { data: (await execFileAsync('/usr/bin/unzip', ['-p', presentationPath, zipPath], {
+            timeout: 10000, maxBuffer: 50 * 1024 * 1024,
+            encoding: 'buffer'
+          })).stdout };
         if (!isCurrent()) return;
         displayAttribution.used(data);
         let extractedFingerprint = null;
@@ -30942,7 +31888,7 @@ async function runScanOnSavePresentation(projectId, presentationPath, activation
           const extractedHash = crypto.createHash('md5').update(data).digest('hex');
           extractedFingerprint = `${extractedSize}:${extractedHash}`;
           deckFingerprints.add(extractedFingerprint);
-          deckContentFingerprints.add(getPackageContentFingerprint(data));
+          deckContentFingerprints.add(contentFingerprint || getPackageContentFingerprint(data));
           if (extractedPresentationFingerprints.has(extractedFingerprint)) continue;
           if (cacheHasMatchingPresentationMedia(extractedFingerprint)) continue;
           extractedPresentationFingerprints.add(extractedFingerprint);
@@ -30951,7 +31897,7 @@ async function runScanOnSavePresentation(projectId, presentationPath, activation
         // Recover original filename (strip Keynote's trailing -NNNN suffix)
         let outputName = path.basename(zipPath);
         if (ext === '.key') {
-          outputName = outputName.replace(/-\d{3,6}(\.[a-z]+)$/i, '$1');
+          outputName = stripKeynoteNumericSuffix(outputName);
         }
         outputName = `${base} — ${outputName}`;
 
@@ -30962,14 +31908,7 @@ async function runScanOnSavePresentation(projectId, presentationPath, activation
           hardenPresentationCacheFileIfPresent(destPath, tempDir);
           if (ext === '.pptx' || ext === '.key') {
             try {
-              const existingBuf = readOwnerOnlyCacheFileSync(
-                destPath,
-                tempDir,
-                'presentation-cache-file',
-                PRESENTATION_ASSET_FILE_MODE
-              );
-              const existingHash = crypto.createHash('md5').update(existingBuf).digest('hex');
-              if (`${existingBuf.length}:${existingHash}` === extractedFingerprint) {
+              if (getPresentationCacheFileFingerprint(destPath) === extractedFingerprint) {
                 destPath = null;
                 break;
               }
@@ -30987,9 +31926,9 @@ async function runScanOnSavePresentation(projectId, presentationPath, activation
 
         if (!isCurrent()) return;
         writeOwnerOnlyCacheFileSync(destPath, data, tempDir, PRESENTATION_ASSET_FILE_MODE);
+        invocationFiles.push(captureOwnedDirectCacheFile(destPath, tempDir, 'presentation-cache-file'));
         displayAttribution.candidate(destPath, data, getWorkingSourceDiskIdentity({ path: destPath }));
         displayAttribution.used(data);
-        invocationFiles.push(captureOwnedDirectCacheFile(destPath, tempDir, 'presentation-cache-file'));
         console.log(`[crate] scan-on-save-presentation: extracted ${outputName}`);
 
         newEntries.push({
@@ -31002,6 +31941,7 @@ async function runScanOnSavePresentation(projectId, presentationPath, activation
           presentationPath,
         });
       } catch (e) {
+        if (!isCurrent()) return;
         displayScanFailed = true;
         console.error(`[crate] scan-on-save-presentation: failed to extract ${zipPath}:`, redactFigmaLogText(e.message));
       }
@@ -31069,12 +32009,54 @@ async function runScanOnSavePresentation(projectId, presentationPath, activation
       inactivityNotified.delete(projectId);
       sendProjectFileStateToRenderer(projectId, activationToken);
     }
-  } catch (e) {
-    console.log('[scan-on-save-presentation] extraction failed:', redactFigmaLogText(e.message));
-  } finally {
-    if (!keepInvocationFiles) removeOwnedDirectCacheFiles(invocationFiles);
-    if (!operation) ownedOperation?.close();
-    scheduleDeletedProjectCacheCleanup(projectId);
+  }
+}
+
+// One FIFO per project and presentation. A timed-out waiter leaves the
+// queue without releasing the active reader or starting late work.
+const presentationExtractions = new Map();
+function presentationExtractionKey(projectId, presentationPath) {
+  return `${projectId}:${normalizeTrackedFilePath(presentationPath) || presentationPath}`;
+}
+
+function acquirePresentationExtraction(projectId, presentationPath) {
+  const key = presentationExtractionKey(projectId, presentationPath);
+  const current = presentationExtractions.get(key);
+  if (current) {
+    return new Promise(resolve => {
+      const grant = turn => { clearTimeout(timer); resolve(turn); };
+      const timer = setTimeout(() => {
+        current.waiters.delete(grant);
+        resolve(null);
+      }, BACKGROUND_WATCHER_DRAIN_TIMEOUT_MS);
+      current.waiters.add(grant);
+    });
+  }
+  const turn = {
+    projectId, waiters: new Set(), cancelled: false, stop: null,
+    release() {
+      if (presentationExtractions.get(key) !== turn) return;
+      turn.stop = null;
+      const next = turn.waiters.values().next().value;
+      if (!next) presentationExtractions.delete(key);
+      else {
+        turn.waiters.delete(next);
+        next(turn);
+      }
+    },
+  };
+  presentationExtractions.set(key, turn);
+  return turn;
+}
+
+function cancelPresentationExtractions(projectId) {
+  for (const [key, turn] of presentationExtractions) {
+    if (projectId !== null && turn.projectId !== projectId) continue;
+    presentationExtractions.delete(key);
+    turn.cancelled = true;
+    turn.stop?.();
+    for (const grant of turn.waiters) grant(null);
+    turn.waiters.clear();
   }
 }
 
@@ -31809,16 +32791,27 @@ function createTray() {
 
 // --- File Watching ---
 
-async function isUnacceptedGenericChangeInCurrentWatchSession(project, filePath, suppliedStats = null) {
+// The native FSEvents stream runs only beside the real chokidar, which it feeds
+// and falls back to. A suite that replaces chokidar or child_process keeps the
+// chokidar path, and so does every platform without the helper.
+const loadedChokidarWatch = chokidar.watch;
+function canUseNativeFsEventsWatcher() {
+  if (process.platform !== 'darwin') return false;
+  if (!fseventsClient || typeof attachFsEventsStream !== 'function') return false;
+  if (typeof chokidar.FSWatcher !== 'function' || typeof chokidar.FSWatcher.prototype?.emit !== 'function' ||
+      typeof loadedChokidarWatch !== 'function' || chokidar.watch !== loadedChokidarWatch) return false;
+  if (!canUseHardenedProcessFallback()) return false;
+  return fseventsClient.isAvailable();
+}
+
+async function isUnacceptedGenericChangeInCurrentWatchSession(project, filePath, suppliedStats = null, isCurrent = () => true) {
   if (!project || isAcceptedProjectFilePath(project, filePath)) return !!project;
 
   let stats = suppliedStats;
   if (!stats || !Number.isFinite(stats.mtimeMs) || !Number.isFinite(stats.birthtimeMs)) {
-    try {
-      stats = await fs.promises.stat(filePath);
-    } catch (_error) {
-      return null;
-    }
+    // The caller holds the coordinator, so this wait has the same limit as an add's.
+    stats = await getBoundedChokidarAddStats(filePath, isCurrent);
+    if (!stats) return null;
   }
 
   const watchStartedAt = typeof project.watchStartedAt === 'number'
@@ -31840,6 +32833,12 @@ async function getBoundedChokidarAddStats(filePath, isCurrent) {
   let timeoutId = null;
   const statPromise = Promise.resolve()
     .then(() => fs.promises.stat(filePath))
+    .then(found => {
+      if (!/\.key$/i.test(filePath) || !found?.isDirectory?.()) return found;
+      // Saving inside a folder bundle need not change the folder's own time.
+      const bundle = require('./parsers/keynote-iwa').getKeynoteBundleSourceIdentity(filePath);
+      return bundle ? { mtimeMs: bundle.mtimeMs, birthtimeMs: found.birthtimeMs } : found;
+    })
     .catch(() => null);
   let stats = null;
   try {
@@ -32218,6 +33217,11 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
   // it is Figma Desktop's live Chromium/Electron cache/IndexedDB/log directory;
   // cloud Figma files sync via the Figma API and local .fig files are handled by
   // lsof and pre-package scans.
+
+  // With the native FSEvents stream, chokidar starts with no paths: its watcher
+  // only carries the handlers below, and takes these roots over as the fallback.
+  const nativeCoverageStart = Date.now();
+  const nativeWatchRoots = canUseNativeFsEventsWatcher() ? watchPaths.splice(0) : null;
   const watcher = chokidar.watch(watchPaths, {
     ignored: [
       /(^|[\/\\])\./,        // dotfiles
@@ -32227,6 +33231,15 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
     persistent: true,
     ignoreInitial: true,
     depth: 3
+  });
+  // Without a listener, one failed directory watch throws in the main process.
+  // Messages and paths can name private files, so only the code is logged.
+  const reportedWatcherErrors = new Set();
+  watcher.on('error', (error) => {
+    const code = /^E[A-Z0-9_]{1,30}$/.test(String(error?.code)) ? error.code : 'unknown';
+    if (reportedWatcherErrors.has(code)) return;
+    reportedWatcherErrors.add(code);
+    console.error(`[crate][watcher] chokidar error: ${code}`);
   });
   const sourceSubscription = { watcher, activationToken, accountGeneration: accountSession?.generation,
     roots: watchPaths.map(normalizeTrackedFilePath), paths: new Map() };
@@ -32239,8 +33252,95 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
   lastFileActivity.set(projectId, Date.now());
   inactivityNotified.delete(projectId);
 
+  // A save scan outlives the coordinator ticket that admitted its file, so it is
+  // bound to the event's account and activation and to its own scope lease.
+  // `start` must run synchronously inside that ticket: a package pause then
+  // either stops the admission first or finds the scan it has to drain.
+  const startSaveScan = (filePath, eventOperation, start) => {
+    let scopedOperation = captureProjectOperation(projectId);
+    const eventCurrent = () => watchEventCurrent(filePath) && !!eventOperation?.current();
+    const scan = Promise.resolve(start({
+      current: () => eventCurrent() && !!scopedOperation?.current(),
+      currentIgnoringScope: () => eventCurrent() && scopedOperation?.currentIgnoringScope() === true,
+      adoptScope: scope => eventCurrent() && !!scopedOperation?.adoptScope(scope),
+      renewScope() {
+        if (!eventCurrent()) return;
+        scopedOperation?.close();
+        scopedOperation = captureProjectOperation(projectId);
+      },
+    }));
+    const close = () => { scopedOperation?.close(); eventOperation?.close(); };
+    scan.then(close, close);
+    return scan;
+  };
+
+  // Binds a save event to the account and activation it arrived under. Waiting,
+  // a package hold and a retry all keep that authority; none captures a new one.
+  const openSaveEvent = (filePath) => {
+    const operation = captureWatchingScanEvent(projectId, activationToken);
+    return { filePath, operation, retried: false, heldForPackage: false, scanOwnsOperation: false,
+      current: () => watchEventCurrent(filePath) && !!operation?.current() };
+  };
+  const addScansRunning = new Set(); // normalized paths an admitted add is parsing now
+  let acceptedIndex = null;
+  const isAcceptedNow = filePath => {
+    if (!sourceSubscription.nativeEvents) return isAcceptedProjectFilePath(getProjectByIdFast(projectId), filePath);
+    // The SQLite revision is monotonic within one store. A different account,
+    // store or project revision cannot reuse an earlier membership decision.
+    const revision = store?.getProjectRevisionById?.(projectId);
+    if (!Number.isSafeInteger(revision)) return isAcceptedProjectFilePath(getProjectByIdFast(projectId), filePath);
+    if (acceptedIndex?.revision !== revision || acceptedIndex.store !== store || !acceptedIndex.current()) {
+      acceptedIndex = { revision, store, current: captureAccountCurrent(),
+        paths: getNormalizedPathSet(getProjectByIdFast(projectId)?.files) };
+    }
+    return acceptedIndex.paths.has(normalizeTrackedFilePath(filePath));
+  };
+  // A .key folder bundle is one document: an event for a file inside it is an
+  // event for the bundle, and takes the same filters, authority and coordinator
+  // ticket as a .key file. An accepted path counts while it is being replaced.
+  const getEventDocumentPath = (filePath) => {
+    if (!/\.key[\/\\]/i.test(filePath)) return filePath;
+    const { findKeynoteBundleRoot, isKeynoteDirectoryBundle } = require('./parsers/keynote-iwa');
+    return findKeynoteBundleRoot(filePath, {
+      isBundle: candidate => isKeynoteDirectoryBundle(candidate) || isAcceptedNow(candidate),
+    }) || filePath;
+  };
+
+  // Takes one save event through the coordinator. When it is refused or stopped
+  // and `shouldRetry` agrees, it is admitted again later or held for a retry.
+  const deliverSaveEvent = async (kind, event, admit, shouldRetry) => {
+    const operationKey = normalizeTrackedFilePath(event.filePath);
+    let held = false;
+    try {
+      while (event.current()) {
+        const addScanRunning = addScansRunning.has(operationKey);
+        const admission = await runBackgroundWatcherOperation(projectId, kind, admit, { operationKey, awaitDeferred: true });
+        if (admission?.admitted) {
+          await admission.settled;
+          return;
+        }
+        const reason = admission?.interrupted ? 'interrupted' : admission?.reason;
+        if (!['interrupted', 'coordinator-paused', 'coordinator-invalidated', 'coordinator-queue-full',
+          'coordinator-coalesced'].includes(reason) || !event.current() || !shouldRetry(reason, addScanRunning)) return;
+        const { cancelled, packageScanActive } = getWatcherCoordinator(projectId).snapshot(projectId);
+        if (cancelled) return;
+        event.retried = true;
+        event.heldForPackage ||= packageScanActive;
+        if (packageScanActive || reason === 'coordinator-queue-full' || reason === 'coordinator-coalesced') {
+          holdSaveEvent(projectId, operationKey, {
+            close: () => event.operation.close(),
+            replay: () => deliverSaveEvent(kind, event, admit, shouldRetry),
+          });
+          held = true;
+          return;
+        }
+      }
+    } finally { if (!held && !event.scanOwnsOperation) event.operation?.close(); }
+  };
+
   // FIX 1: chokidar add handler uses mutateProject
-  watcher.on('add', async (filePath) => {
+  watcher.on('add', async (eventPath) => {
+    const filePath = getEventDocumentPath(eventPath);
     const ext = path.extname(filePath).toLowerCase();
     const name = path.basename(filePath);
     if (name.startsWith('.') || name.startsWith('._') || name === 'Thumbs.db') return;
@@ -32255,7 +33355,9 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
     if (!PRIMARY_DESIGN_EXTENSIONS.has(ext)) return;
     if (!watchEventCurrent(filePath)) return;
     {
-      await runBackgroundWatcherOperation(projectId, 'chokidar-add', async (watcherGeneration) => {
+      const event = openSaveEvent(filePath);
+      await deliverSaveEvent('chokidar-add', event, async (watcherGeneration) => {
+        if (!event.current()) return null;
         const coordinatorCurrent = () => (
           getWatcherCoordinator(projectId).isCurrent(projectId, watcherGeneration)
         );
@@ -32264,33 +33366,38 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
         const operationCurrent = () => (
           capturedOperation.current() &&
           coordinatorCurrent() &&
-          watchEventCurrent(filePath)
+          event.current()
         );
         const operation = {
           current: operationCurrent,
-          currentIgnoringScope: () => capturedOperation.currentIgnoringScope() && coordinatorCurrent() && watchEventCurrent(filePath),
+          currentIgnoringScope: () => capturedOperation.currentIgnoringScope() && coordinatorCurrent() && event.current(),
           adoptScope(scope) {
             if (!coordinatorCurrent()) return false;
             return capturedOperation.adoptScope(scope) && coordinatorCurrent();
           },
         };
-        if (!operationCurrent()) return null;
+        // A package scan stopped this admission, not the file or its authority.
+        const stopped = () => (event.current() && !coordinatorCurrent() ? { interrupted: true } : null);
+        if (!operationCurrent()) return stopped();
 
         // Small delay to let macOS write file metadata. Keep this inside the
         // coordinator ticket so package drain cannot pass while admission is
         // still unresolved.
         await new Promise(resolve => setTimeout(resolve, 500));
-        if (!operationCurrent()) return null;
+        if (!operationCurrent()) return stopped();
 
         let currentProject = getFreshActiveWatchingProject(projectId, activationToken);
         if (currentProject?.workingSourceLocators) {
           await refreshWorkingSourceLocators(projectId, [filePath], operationCurrent);
-          if (!operationCurrent()) return null;
+          if (!operationCurrent()) return stopped();
           currentProject = getFreshActiveWatchingProject(projectId, activationToken);
         }
-        if (!currentProject || !operationCurrent()) return null;
+        if (!currentProject || !operationCurrent()) return stopped();
+        // A retry rescans an accepted file. It never admits one removed meanwhile.
+        if (event.retried && !isAcceptedProjectFilePath(currentProject, filePath)) return null;
         const stats = await getBoundedChokidarAddStats(filePath, operationCurrent);
-        if (!stats || !operationCurrent()) return null;
+        if (!operationCurrent()) return stopped();
+        if (!stats) return null;
         const addBelongsToCurrentSession = await isUnacceptedGenericChangeInCurrentWatchSession(
           currentProject,
           filePath,
@@ -32299,7 +33406,8 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
         // Fail closed when bounded filesystem evidence is unavailable. Accepted
         // files still return true from the helper so reopen/rescan behavior is
         // preserved without treating the add event as new authority.
-        if (addBelongsToCurrentSession === null || !operationCurrent()) return null;
+        if (!operationCurrent()) return stopped();
+        if (addBelongsToCurrentSession === null) return null;
 
         const fileEntry = {
           path: filePath,
@@ -32308,9 +33416,11 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
           addedAt: Date.now(),
           source: 'chokidar-add',
         };
-        if (!operationCurrent()) return null;
+        if (!operationCurrent()) return stopped();
         const result = mutateProject(projectId, (proj) => {
           if (!operationCurrent()) return null;
+          // `currentProject` is a copy: the file can have been removed during the waits above.
+          if (event.retried && !isAcceptedProjectFilePath(proj, filePath)) return null;
           const staged = stageLiveObservedFile(proj, fileEntry, {
             allowDirect: addBelongsToCurrentSession === true,
             forcePending: addBelongsToCurrentSession !== true,
@@ -32338,27 +33448,48 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
         if (result) {
           lastFileActivity.set(projectId, Date.now());
           inactivityNotified.delete(projectId);
-          if (!operationCurrent()) return null;
+          if (!operationCurrent()) return stopped();
           sendProjectFileStateToRenderer(projectId, activationToken);
         }
 
-        if (!operationCurrent()) return null;
+        if (!operationCurrent()) return stopped();
         const updatedProject = getFreshActiveWatchingProject(projectId, activationToken);
         if (
           !updatedProject ||
-          !operationCurrent() ||
           !isAcceptedProjectFilePath(updatedProject, filePath) ||
           !SCAN_ON_OPEN_EXTENSIONS.has(ext)
         ) return result;
 
-        if (!operationCurrent()) return null;
-        await runScanOnOpen(projectId, filePath, activationToken, operation);
-        if (!operationCurrent()) return null;
+        if (!operationCurrent()) return stopped();
+        // An atomic save (write a new file, rename it over the old one) can be
+        // reported as 'add' instead of 'change'. Presentations take the save
+        // route, which finds linked and embedded assets.
+        if (ext === '.pptx' || ext === '.key') {
+          event.scanOwnsOperation = true;
+          startSaveScan(filePath, event.operation, saveOperation => (
+            scheduleScanOnSavePresentation(projectId, filePath, activationToken, saveOperation)
+          ));
+          return result;
+        }
+        const scanKey = normalizeTrackedFilePath(filePath);
+        addScansRunning.add(scanKey);
+        let scan;
+        try { scan = await runScanOnOpen(projectId, filePath, activationToken, operation); }
+        finally { addScansRunning.delete(scanKey); }
+        if (!operationCurrent()) return stopped();
+        // A PSD parsed moments ago is skipped above, which would lose this save.
+        if (ext === '.psd' && scan?.skipped === 'ordinary-scan-debounced') {
+          event.scanOwnsOperation = true;
+          startSaveScan(filePath, event.operation, saveOperation => (
+            scheduleScanOnSave(projectId, filePath, activationToken, saveOperation)
+          ));
+        }
         return result;
-      }, {
-        operationKey: normalizeTrackedFilePath(filePath),
-        awaitDeferred: true,
-      });
+      }, (reason, addScanRunning) => (
+        // Only an accepted file is retried; a new one stays fail closed. A running
+        // add that has not started its scan yet reads this save too.
+        isAcceptedNow(filePath) && (reason !== 'coordinator-coalesced' || addScanRunning)
+      ));
     }
 
     // v2.4.9: CHOKIDAR_IMAGE_EXTENSIONS block permanently removed.
@@ -32369,7 +33500,9 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
 
   // FIX 1: chokidar change handler uses mutateProject
   // v2.2.2: Also triggers scan-on-open when a design file is modified
-  watcher.on('change', async (filePath, suppliedStats = null) => {
+  watcher.on('change', async (eventPath, eventStats = null) => {
+    const filePath = getEventDocumentPath(eventPath);
+    const suppliedStats = filePath === eventPath ? eventStats : null; // of one file inside the bundle
     const ext = path.extname(filePath).toLowerCase();
     const name = path.basename(filePath);
     if (name.startsWith('.') || name === 'Thumbs.db') return;
@@ -32378,33 +33511,38 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
     // Same rationale as the 'add' handler — image/media changes are noise here.
     if (!PRIMARY_DESIGN_EXTENSIONS.has(ext)) return;
     if (!watchEventCurrent(filePath)) return;
-    const operation = captureWatchingScanEvent(projectId, activationToken);
-    const isCurrent = () => watchEventCurrent(filePath) && !!operation?.current();
-    let childrenOwnOperation = false;
-    try {
-    if (!isCurrent()) return;
+    const event = openSaveEvent(filePath);
+    const coordinator = getWatcherCoordinator(projectId);
 
-    await new Promise(resolve => setTimeout(resolve, 500));
-    if (!isCurrent()) return;
+    // Admission only. The scans it starts run after this ticket is released:
+    // the coordinator drops a second event for the running file, so a save that
+    // arrived during a scan would otherwise be lost.
+    const admitChange = async (watcherGeneration) => {
+      const isCurrent = () => event.current() && coordinator.isCurrent(projectId, watcherGeneration);
+      const retired = () => (event.current() ? { interrupted: true } : null);
+      if (!isCurrent()) return retired();
 
-    {
+      await new Promise(resolve => setTimeout(resolve, 500));
+      if (!isCurrent()) return retired();
+
       let currentProject = getFreshActiveWatchingProject(projectId, activationToken);
       if (currentProject?.workingSourceLocators) {
         await refreshWorkingSourceLocators(projectId, [filePath], isCurrent);
-        if (!isCurrent()) return;
+        if (!isCurrent()) return retired();
         currentProject = getFreshActiveWatchingProject(projectId, activationToken);
       }
-      if (!currentProject) return;
+      if (!currentProject) return null;
       const changeBelongsToCurrentSession = await isUnacceptedGenericChangeInCurrentWatchSession(
         currentProject,
         filePath,
-        suppliedStats
+        event.heldForPackage ? null : suppliedStats, // the file can have changed again meanwhile
+        isCurrent
       );
+      if (!isCurrent()) return retired();
       if (!changeBelongsToCurrentSession) {
         const latestProject = getFreshActiveWatchingProject(projectId, activationToken);
-        if (!latestProject || !isAcceptedProjectFilePath(latestProject, filePath)) return;
+        if (!latestProject || !isAcceptedProjectFilePath(latestProject, filePath)) return null;
       }
-      if (!isCurrent()) return;
 
       const fileEntry = { path: filePath, name, ext, addedAt: Date.now() };
       const result = mutateProject(projectId, (proj) => {
@@ -32430,46 +33568,68 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
         sendProjectFileStateToRenderer(projectId, activationToken);
       }
 
-      if (!isCurrent()) return;
-      const children = [];
-      const updatedProject = getProjectByIdFast(projectId);
-      const sourceIsAccepted = isAcceptedProjectFilePath(updatedProject, filePath);
-      if (!sourceIsAccepted || !isCurrent()) return;
-      const scopedChild = captureProjectOperation(projectId);
-      const childOperation = {
-        current: () => isCurrent() && !!scopedChild?.current(),
-        currentIgnoringScope: () => isCurrent() && scopedChild?.currentIgnoringScope() === true,
-        adoptScope: scope => isCurrent() && !!scopedChild?.adoptScope(scope),
-      };
+      if (!isCurrent()) return retired();
+      if (!isAcceptedProjectFilePath(getProjectByIdFast(projectId), filePath)) return null;
 
       // v2.2.2: When a design file changes, re-scan for linked assets
-      // (designer may have added new links). Fire-and-forget.
-      // C3: Skip runScanOnOpen for .psd — scheduleScanOnSave handles it with debounce
-      // to avoid double ag-psd parse on every .psd save event.
-      if (sourceIsAccepted && SCAN_ON_OPEN_EXTENSIONS.has(ext) && ext !== '.psd') {
-        children.push(runScanOnOpen(projectId, filePath, activationToken, childOperation));
-      }
+      // (designer may have added new links). Each format takes exactly one
+      // route, so no save is parsed twice (C3) or by two scans at once.
+      const scan = startSaveScan(filePath, event.operation, (saveOperation) => {
+        if (ext === '.psd') return scheduleScanOnSave(projectId, filePath, activationToken, saveOperation);
+        if (ext === '.pptx' || ext === '.key') {
+          return scheduleScanOnSavePresentation(projectId, filePath, activationToken, saveOperation);
+        }
+        if (ext === '.ai') return scheduleScanOnSaveIllustrator(projectId, filePath, activationToken, saveOperation);
+        if (!SCAN_ON_OPEN_EXTENSIONS.has(ext)) return null;
+        return trackRunningSaveScan(projectId, runScanOnOpen(projectId, filePath, activationToken, saveOperation));
+      });
+      event.scanOwnsOperation = true;
+      // Chokidar ignores this callback's promise. An Illustrator callback settles
+      // with its scan; every other scan stays fire-and-forget.
+      return { admitted: true, settled: ext === '.ai' ? scan : null };
+    };
 
-      // v2.5.0: Scan-on-save for PSD files — debounced, completely isolated pipeline.
-      if (sourceIsAccepted && ext === '.psd') {
-        children.push(scheduleScanOnSave(projectId, filePath, activationToken, childOperation));
-      }
-
-      // v2.5.3: Scan-on-save for presentation files — extract embedded media live.
-      if (sourceIsAccepted && (ext === '.pptx' || ext === '.key')) {
-        children.push(scheduleScanOnSavePresentation(projectId, filePath, activationToken, childOperation));
-      }
-      // Chokidar does not await child scans. Transfer lifetime ownership while
-      // preserving the callback's existing fire-and-forget return contract.
-      childrenOwnOperation = true;
-      Promise.allSettled(children).finally(() => { scopedChild?.close(); operation.close(); });
-    }
+    // A running admission has not started its scan yet, so that scan reads this
+    // save too. It may still refuse a file not yet accepted, on older file times
+    // than this event's: then ask again.
+    await deliverSaveEvent('chokidar-change', event, admitChange, reason => (
+      reason !== 'coordinator-coalesced' || !isAcceptedNow(filePath)
+    ));
 
     // v2.4.9: CHOKIDAR_IMAGE_EXTENSIONS block permanently removed from 'change' handler too.
-    } finally { if (!childrenOwnOperation) operation?.close(); }
   });
 
   watchers.set(projectId, watcher);
+  if (nativeWatchRoots) {
+    sourceSubscription.roots = nativeWatchRoots.map(normalizeTrackedFilePath);
+    sourceSubscription.nativeEvents = true;
+    const accountCurrent = captureAccountCurrent();
+    const subscriptionCurrent = () => isAcceptedSourceWatchSubscriptionCurrent(projectId, sourceSubscription);
+    attachFsEventsStream({
+      client: fseventsClient,
+      watcher,
+      roots: nativeWatchRoots,
+      coverageStart: nativeCoverageStart,
+      reconcileCurrent: () => accountCurrent() && subscriptionCurrent(),
+      onFallback: () => {
+        if (acceptedSourceWatchSubscriptions.get(projectId) !== sourceSubscription ||
+            !accountCurrent() || !subscriptionCurrent()) return;
+        sourceSubscription.nativeEvents = false;
+        acceptedIndex = null;
+        syncAcceptedSourceWatchSubscriptions(projectId);
+      },
+      primaryExtensions: PRIMARY_DESIGN_EXTENSIONS,
+      lastUsedExtensions: new Set([...PRIMARY_DESIGN_EXTENSIONS, ...LSOF_IMAGE_EXTENSIONS]),
+      isAccepted: isAcceptedNow,
+      // An exact working source is already accepted, so only default roots count.
+      onLastUsed: createNativeLastUsedIntake(projectId, activationToken, filePath => (
+        watchEventCurrent(filePath) && isWithinDefaultWatchRoots(sourceSubscription, filePath) && !isAcceptedNow(filePath)
+      ), subscriptionCurrent),
+      log: code => console.error(code === 'reconcile_limit'
+        ? '[crate][watcher] native reconcile stopped at its limit'
+        : `[crate][watcher] native file events unavailable (${code}); chokidar is watching`),
+    });
+  }
   syncAcceptedSourceWatchSubscriptions(projectId);
   startLsofPolling(projectId, activationToken); // begin lsof polling for linked assets
   startPsPolling(projectId, activationToken);    // begin live app evidence refresh
@@ -32511,20 +33671,8 @@ function stopWatching(projectId, { invalidateActivation = true } = {}) {
   scannedDesignFiles.delete(projectId);
   designFilePids.delete(projectId);
   if (invalidateActivation) assetBaselineScans.delete(projectId);
-  // v2.5.0: Clean up scan-on-save timers for this project
-  for (const [key, pending] of scanOnSaveTimers) {
-    if (key.startsWith(projectId + ':')) {
-      pending.cancel();
-      scanOnSaveTimers.delete(key);
-    }
-  }
-  // v2.5.3: Clean up presentation scan-on-save timers
-  for (const [key, pending] of scanOnSavePresentationTimers) {
-    if (key.startsWith(projectId + ':')) {
-      pending.cancel();
-      scanOnSavePresentationTimers.delete(key);
-    }
-  }
+  // v2.5.0: Clean up pending save scans for this project
+  cancelPendingSaveScans(projectId);
 }
 
 // --- Inactivity Checker ---
@@ -33245,6 +34393,10 @@ registerTrustedIpcHandler('projects:add-files', async (event, projectId, request
         .filter(([normalizedPath, filePath]) => normalizedPath && typeof filePath === 'string' && filePath)
     ).values()];
     const newSourcePaths = [];
+    // Hash selected media off the main thread before the synchronous write
+    // below. A selection with no media file keeps its previous timing exactly.
+    const primeCandidates = filePaths.filter(filePath => EMBEDDED_MEDIA_EXTENSIONS.has(path.extname(filePath).toLowerCase()));
+    if (primeCandidates.length > 0) await primeAssetReviewContentFingerprints(primeCandidates, () => operation.current());
     const result = mutateProject(projectId, (project) => {
       if (!operation.current()) return null;
       const acceptedByKey = new Map();
@@ -33253,6 +34405,11 @@ registerTrustedIpcHandler('projects:add-files', async (event, projectId, request
         const key = getTrackedFileDedupKey(file);
         if (key && !acceptedByKey.has(key)) acceptedByKey.set(key, file);
       }
+      // First pending row per key, so each selected file finds its pending row
+      // and decides whether to filter the pending list without rescanning it.
+      // A key leaves this index when its rows are filtered out, exactly as a
+      // rescan of the filtered list would no longer find them.
+      let pendingByKey = null;
       for (const filePath of filePaths) {
         const fileEntry = {
           path: filePath,
@@ -33267,14 +34424,26 @@ registerTrustedIpcHandler('projects:add-files', async (event, projectId, request
         const includedFingerprint = getAssetReviewContentFingerprint(authorizedFile);
         if (includedFingerprint) authorizedFile.individualContentInclude = includedFingerprint;
         delete authorizedFile.individualContentExclusion;
-        const pendingFile = (project.pendingFiles || []).find(file => getTrackedFileDedupKey(file) === key);
+        if (!pendingByKey) {
+          pendingByKey = new Map();
+          for (const file of project.pendingFiles || []) {
+            const pendingKey = getTrackedFileDedupKey(file);
+            if (!pendingByKey.has(pendingKey)) pendingByKey.set(pendingKey, file);
+          }
+        }
+        const pendingFile = pendingByKey.get(key);
         if (!existingFile) {
           noteWorkingFileChoiceAdmission(project, authorizedFile, 'manual-browse');
           project.files.push(authorizedFile);
           acceptedByKey.set(key, authorizedFile);
           if (isProjectAssetBaselineSource(authorizedFile)) newSourcePaths.push(filePath);
         }
-        project.pendingFiles = (project.pendingFiles || []).filter(file => getTrackedFileDedupKey(file) !== key);
+        if (pendingByKey.has(key)) {
+          project.pendingFiles = (project.pendingFiles || []).filter(file => getTrackedFileDedupKey(file) !== key);
+          pendingByKey.delete(key);
+        } else if (!project.pendingFiles) {
+          project.pendingFiles = [];
+        }
         for (const exclusionKey of [
           getAssetReviewExclusionKey(existingFile),
           getAssetReviewExclusionKey(pendingFile),
@@ -33581,6 +34750,7 @@ registerTrustedIpcHandler('projects:pre-package-scan', async (event, projectId) 
   ], homedir);
   const watchStart = project.watchStartedAt || project.createdAt;
   const preScanExistingKeys = getTrackedFileKeySet(project.files);
+  const preScanPendingKeys = getTrackedFileKeySet(project.pendingFiles);
   const existingPaths = getNormalizedPathSet(project.files);
   const pendingPaths = getNormalizedPathSet(project.pendingFiles);
   const scanMetrics = {
@@ -33911,7 +35081,28 @@ registerTrustedIpcHandler('projects:pre-package-scan', async (event, projectId) 
       const scopeResult = updateIllustratorActivationScope(projectId, illustratorActivationToken, illustratorQuery, false); if (!scopeResult || !operation.adoptScope(scopeResult.scope) || !operationCurrent()) return;
       if (scopeResult && scopeResult.ready) {
         const records = createIllustratorLiveEvidenceRecords(projectId, illustratorQuery.activeState, scopeResult.project, { skipped: {} }), refreshed = await applyLiveAppEvidenceRefresh(projectId, records, illustratorActivationToken, operation); newCount += refreshed.stagedCount || 0;
-        project = getFreshActiveWatchingProject(projectId, illustratorActivationToken) || project;
+        const freshProject = getFreshActiveWatchingProject(projectId, illustratorActivationToken);
+        if (freshProject) {
+          // #456: the fresh read lacks the rows discovery staged on the local snapshot and has not
+          // saved yet. Carry them over so the final merge still persists them. A row the refresh
+          // has already stored for the same file stays as stored and is counted once.
+          const freshRows = new Set([...(freshProject.files || []), ...(freshProject.pendingFiles || [])]);
+          const freshKeys = new Set([...getTrackedFileKeySet(freshProject.files), ...getTrackedFileKeySet(freshProject.pendingFiles)]);
+          const freshPaths = new Set([...getNormalizedPathSet(freshProject.files), ...getNormalizedPathSet(freshProject.pendingFiles)]);
+          for (const [list, startKeys] of [['files', preScanExistingKeys], ['pendingFiles', preScanPendingKeys]]) {
+            for (const file of project[list] || []) {
+              const key = getTrackedFileDedupKey(file), normalizedPath = normalizeTrackedFilePath(file.path);
+              // The same row object is already on the fresh read (a store that hands out live objects).
+              if (!key || startKeys.has(key) || freshRows.has(file)) continue;
+              if (freshKeys.has(key) || freshPaths.has(normalizedPath)) { newCount--; continue; }
+              if (!Array.isArray(freshProject[list])) freshProject[list] = [];
+              freshProject[list].push(file);
+              freshKeys.add(key);
+              freshPaths.add(normalizedPath);
+            }
+          }
+          project = freshProject;
+        }
         for (const file of project.files || []) existingPaths.add(normalizeTrackedFilePath(file.path));
         for (const file of project.pendingFiles || []) pendingPaths.add(normalizeTrackedFilePath(file.path));
       }
@@ -33975,7 +35166,7 @@ registerTrustedIpcHandler('projects:pre-package-scan', async (event, projectId) 
     const skipPsd = scanSkipper(project, { photoshopParse: true });
     for (const psdFile of psdFiles) {
       if (skipPsd(psdFile)) continue;
-      const freshForProof = getProjects().find(p => p.id === projectId);
+      const freshForProof = getProjectByIdFast(projectId);
       const proofTarget = !!freshForProof && isEligibleLegacyIncludedPsdProofTarget(freshForProof, psdFile);
       const priorProof = proofTarget ? getPsdExternalLinkProof(freshForProof, psdFile) : null;
       const priorProofAttempt = priorProof && !priorProof.invalid && !priorProof.revisionMismatch ? priorProof.attempt : null;
@@ -34090,7 +35281,7 @@ registerTrustedIpcHandler('projects:pre-package-scan', async (event, projectId) 
               });
             }
           } else if (routeKey && isPackageReviewAuthorizationCurrent(preScanAuthorization)) {
-            const latestProj = getProjects().find(p => p.id === projectId);
+            const latestProj = getProjectByIdFast(projectId);
             const latestRow = latestProj?.files?.find(item => !isScanOnSaveEmbeddedPsdFile(item) &&
               normalizeTrackedFilePath(item.path) === normalizeTrackedFilePath(psdFile.path));
             const latestProof = latestProj && latestRow ? getPsdExternalLinkProof(latestProj, latestRow) : null;
@@ -34335,7 +35526,7 @@ end if`;
           if (existingPathsCheck.has(normalizedLinkedPath) || pendingPaths.has(normalizedLinkedPath)) { ownerNotes.push([lp, file.path]); continue; }
           if (!lp.startsWith('/Users/') && !lp.startsWith('/Volumes/')) continue;
           const lpExt = path.extname(lp).toLowerCase();
-          if (!DESIGN_FILE_EXTENSIONS.has(lpExt)) continue;
+          if (!isAdmissibleLinkedAssetExtension(file.ext, lpExt)) continue;
           if (!fs.existsSync(lp)) continue;
           const fileEntry = buildAutoCaptureFileEntry(lp, 'pre-package-doublecheck', {
             ext: lpExt,
@@ -34418,7 +35609,7 @@ end if`;
       for (const outputs of ordinaryPsdOutputBatches) {
         retainReferencedPsdOutputs(outputs, proj);
       }
-      for (const [assetPath, ownerPath] of ownerNotes) noteDependencyOwnerOnRows([...proj.files, ...(proj.pendingFiles || [])], assetPath, ownerPath);
+      noteDependencyOwnersOnRows([...proj.files, ...(proj.pendingFiles || [])], ownerNotes);
       return { files: proj.files };
     }, { packageStageContext: true });
     if (!operationCurrent()) return null;
@@ -34432,7 +35623,7 @@ end if`;
     const noted = mutateProject(projectId, proj => {
       if (!operationCurrent()) return null;
       let changed = false;
-      for (const [assetPath, ownerPath] of ownerNotes) changed = noteDependencyOwnerOnRows([...proj.files, ...(proj.pendingFiles || [])], assetPath, ownerPath) || changed;
+      changed = noteDependencyOwnersOnRows([...proj.files, ...(proj.pendingFiles || [])], ownerNotes) || changed;
       return { changed };
     }, { persistIfChanged: true, trustResultChanged: true });
     if (noted?.changed) clearFileVisualProjectCache(projectId);
@@ -34943,7 +36134,7 @@ const KEYNOTE_SAFE_WILDCARD_TAIL = /^[A-Za-z0-9][A-Za-z0-9._ ()-]*\.[A-Za-z0-9]{
 const KEYNOTE_SAFE_WILDCARD_CHAR = /^[A-Za-z0-9._ ()-]$/;
 
 function stripKeynoteNumericSuffix(name) {
-  return String(name || '').replace(/-\d{3,6}(\.[a-z0-9]{2,5})$/i, '$1');
+  return require('./parsers/keynote-iwa').stripKeynoteNumericSuffix(name);
 }
 
 function hasEmbeddedMediaExtension(name) {
@@ -35015,7 +36206,39 @@ function getUniqueKeynoteWildcardFallback(zipPath, listedZipPaths) {
   };
 }
 
-async function extractEmbeddedArchiveEntryData(presentationPath, zipPath, ext, listedZipPaths) {
+// Presentations are read by seeking, so a large file costs no extra memory.
+const PRESENTATION_ZIP_OPTIONS = { maxFileBytes: ADMISSION_LIMITS.archiveUncompressedBytes };
+
+function getInProcessZipListing(archive) {
+  return archive.entries.map(zipEntry => ({ fileSize: zipEntry.size, zipPath: zipEntry.path, zipEntry }));
+}
+
+// Lists the rows of `unzip -l`: "  length  MM-DD-YYYY HH:MM  filename"
+function parseUnzipListing(listing) {
+  const entries = [];
+  for (const line of listing.split('\n')) {
+    const m = line.match(/^\s+(\d+)\s+(\d{2}-\d{2}-\d{4})\s+(\d{2}:\d{2})\s+(.+)$/);
+    if (m) entries.push({ fileSize: parseInt(m[1], 10), zipPath: m[4].trim(), date: m[2] });
+  }
+  return entries;
+}
+
+async function extractEmbeddedArchiveEntryData(presentationPath, zipPath, ext, listedZipPaths, zipArchive = null, zipEntry = null) {
+  if (zipEntry) {
+    // Keynote names that unzip cannot match directly keep their unique-tail
+    // retry, but only while the pattern selects exactly one archive member.
+    const getUniqueTailPattern = () => {
+      const fallback = getUniqueKeynoteWildcardFallback(zipPath, listedZipPaths);
+      if (!fallback) return null;
+      const matches = zipArchive.entries.filter(entry => entry.path.startsWith('Data/') && entry.path.endsWith(fallback.tail));
+      if (matches.length !== 1 || matches[0] !== zipEntry) throw new Error('zip_ambiguous_entry_name');
+      return fallback.wildcardPath;
+    };
+    const { data, contentFingerprint } = await readInProcessZipMediaEntry(
+      zipArchive, presentationPath, zipEntry, ext === '.key' ? getUniqueTailPattern : null
+    );
+    return { data, contentFingerprint, outputTail: ext === '.key' ? getKeynoteArchiveEntryOutputTail(zipPath) : null };
+  }
   try {
     const { stdout: data } = await execFileAsync('/usr/bin/unzip', ['-p', presentationPath, zipPath], {
       timeout: 10000, maxBuffer: 50 * 1024 * 1024,
@@ -35074,6 +36297,9 @@ async function extractEmbeddedMedia(presentationPath, destFolder, projectFiles, 
   const invocationFiles = [];
   let extractionCompleted = false;
   let expectedOutputIndex = 0;
+  // Lists destFolder once per invocation instead of once per extracted file.
+  let packageDirectoryWriter = null;
+  let zipArchive = null;
   if (ext !== '.pptx' && ext !== '.key') return extracted;
 
   // v1.3.10: Build a set of base names already captured by chokidar/lsof.
@@ -35128,27 +36354,18 @@ async function extractEmbeddedMedia(presentationPath, destFolder, projectFiles, 
   const extractedPresentationFingerprints = new Set(contentFingerprints);
 
   try {
-    // List the zip contents — format: "  length  MM-DD-YYYY HH:MM  filename"
-    const { stdout: listing } = await execFileAsync("/usr/bin/unzip", ["-l", presentationPath], {
-      timeout: 10000, encoding: 'utf8'
-    });
+    zipArchive = await openPresentationArchive(presentationPath, PRESENTATION_ZIP_OPTIONS);
+    const listedEntries = zipArchive ? getInProcessZipListing(zipArchive) : parseUnzipListing(
+      (await execFileAsync('/usr/bin/unzip', ['-l', presentationPath], {
+        timeout: 10000, encoding: 'utf8'
+      })).stdout
+    );
+    // Every listed name, so that a unique tail is unique in the whole archive.
+    const listedZipPaths = listedEntries.map(listed => listed.zipPath);
+    const keynoteMedia = ext === '.key' ? require('./parsers/keynote-iwa') : null;
+    const entriesInUse = keynoteMedia && zipArchive ? await keynoteMedia.findKeynoteEntriesInUse(zipArchive) : null;
 
-    const listingLines = listing.split('\n');
-    const listedZipPaths = listingLines
-      .map(line => {
-        const m = line.match(/^\s+(\d+)\s+(\d{2}-\d{2}-\d{4})\s+(\d{2}:\d{2})\s+(.+)$/);
-        return m ? m[4].trim() : null;
-      })
-      .filter(Boolean);
-
-    for (const line of listingLines) {
-      // Match: length, date (MM-DD-YYYY), time (HH:MM), filename
-      const m = line.match(/^\s+(\d+)\s+(\d{2}-\d{2}-\d{4})\s+(\d{2}:\d{2})\s+(.+)$/);
-      if (!m) continue;
-
-      const fileSize = parseInt(m[1], 10);
-      const zipPath = m[4].trim();
-
+    for (const { fileSize, zipPath, date, zipEntry } of listedEntries) {
       if (zipPath.endsWith('/')) continue;              // directory entries
       if (zipPath.includes('__MACOSX')) continue;       // macOS metadata cruft
       if (path.basename(zipPath).startsWith('.')) continue;
@@ -35179,30 +36396,17 @@ async function extractEmbeddedMedia(presentationPath, destFolder, projectFiles, 
       if (ext === '.key') {
         const entryName = path.basename(zipPath);
 
-        // Slide thumbnail/preview images.
-        // Keynote generates composite slide screenshots named "st-{UUID}.jpg".
-        // These are internal slide previews, not user content.
-        if (/^st-[0-9a-f-]+\.jpe?g$/i.test(entryName)) {
-          console.log(`[crate] skipped Keynote slide thumbnail: ${entryName}`);
+        // Slide thumbnails (st-{UUID}), theme images (mt-, bg- and tx-{UUID}) and
+        // the "-small" variant Keynote makes of every inserted image.
+        if (keynoteMedia.isKeynoteInternalMediaName(entryName)) {
+          console.log(`[crate] skipped Keynote internal media: ${entryName}`);
           continue;
         }
 
-        // v1.3.15+: Keynote internal theme/template assets.
-        // mt- = media/theme images (template backgrounds, textures, UI elements)
-        // bg- = background images baked into the theme
-        // tx- = texture assets used by theme styles
-        // All follow the same {prefix}-{UUID}.jpg naming pattern as st- thumbnails.
-        // These are NOT user content — they ship with the Keynote theme/template.
-        if (/^(mt|bg|tx)-[0-9a-f-]+\.jpe?g$/i.test(entryName)) {
-          console.log(`[crate] skipped Keynote theme/template asset: ${entryName}`);
-          continue;
-        }
-
-        // Internal thumbnail/small variants of user images.
-        // Keynote creates e.g. "shopping (6)-small-9073.jpeg" for every inserted image.
-        // The optional -NNNN is Keynote's numeric suffix appended to all embedded files.
-        if (/-small(-\d{3,6})?\.[a-z]+$/i.test(entryName)) {
-          console.log(`[crate] skipped Keynote thumbnail variant: ${entryName}`);
+        // Media the document no longer uses. A repeated name is left to the read
+        // below, which refuses it, whatever the document says about that name.
+        if (entriesInUse && !entriesInUse.has(zipPath) && !zipArchive.hasAmbiguousPath(zipPath)) {
+          console.log(`[crate] skipped unused Keynote media: ${entryName}`);
           continue;
         }
 
@@ -35218,9 +36422,7 @@ async function extractEmbeddedMedia(presentationPath, destFolder, projectFiles, 
         // and any "-small" variant suffix so thumbnails match their originals.
         // v1.3.17: .key only — PowerPoint names images generically (image1.png,
         // image2.png) so name-based dedup won't work for .pptx.
-        const cleanedName = entryName
-          .replace(/-\d{3,6}(\.[a-z]+)$/i, '$1')
-          .replace(/-small(\.[a-z]+)$/i, '$1');
+        const cleanedName = keynoteMedia.stripKeynoteVariantSuffix(entryName);
         const baseName = path.basename(cleanedName, path.extname(cleanedName))
           .toLowerCase().replace(/\s+/g, ' ').trim();
         if (alreadyCapturedBases.has(baseName)) {
@@ -35230,7 +36432,9 @@ async function extractEmbeddedMedia(presentationPath, destFolder, projectFiles, 
       }
 
       try {
-        const { data, outputTail } = await extractEmbeddedArchiveEntryData(presentationPath, zipPath, ext, listedZipPaths);
+        const { data, outputTail, contentFingerprint } = await extractEmbeddedArchiveEntryData(
+          presentationPath, zipPath, ext, listedZipPaths, zipArchive, zipEntry
+        );
         options.displayAttribution?.used(data);
         let extractedFingerprint = null;
 
@@ -35238,7 +36442,7 @@ async function extractEmbeddedMedia(presentationPath, destFolder, projectFiles, 
         // identical to a captured file.
         if (ext === '.pptx' || ext === '.key') {
           const extractedSize = data.length;
-          extractedFingerprint = getPackageContentFingerprint(data);
+          extractedFingerprint = contentFingerprint || getPackageContentFingerprint(data);
           if (typeof options.onCandidate === 'function') {
             options.onCandidate({
               presentationPath: logicalPresentationPath,
@@ -35266,7 +36470,7 @@ async function extractEmbeddedMedia(presentationPath, destFolder, projectFiles, 
         // e.g. "shopping (5)-9073.jpeg" → "shopping (5).jpeg"
         let outputName = outputTail || path.basename(zipPath);
         if (ext === '.key') {
-          outputName = outputName.replace(/-\d{3,6}(\.[a-z]+)$/i, '$1');
+          outputName = stripKeynoteNumericSuffix(outputName);
         }
 
         // Prefix with presentation name to avoid collisions with other files
@@ -35281,7 +36485,10 @@ async function extractEmbeddedMedia(presentationPath, destFolder, projectFiles, 
             ? options.getOutputRelativePath(reservedOutputName)
             : reservedOutputName,
           size: data.length,
-          sha256: crypto.createHash('sha256').update(data).digest('hex'),
+          // extractedFingerprint is `${data.length}:${sha256(data)}`; reuse its digest.
+          sha256: isPackageContentFingerprint(extractedFingerprint)
+            ? extractedFingerprint.slice(extractedFingerprint.indexOf(':') + 1)
+            : crypto.createHash('sha256').update(data).digest('hex'),
           contentFingerprint: extractedFingerprint,
         } : null;
         if (descriptor && Array.isArray(options.expectedOutputs)) {
@@ -35301,7 +36508,8 @@ async function extractEmbeddedMedia(presentationPath, destFolder, projectFiles, 
                   fallbackName: 'file',
                   preserveRelativePath: true,
                 }))
-          : resolveUniquePackagePath(destFolder, outputName);
+          : (packageDirectoryWriter ||= createPackageDirectoryWriter(destFolder))
+            .resolveUniquePath(outputName, { fallbackName: 'file' });
         if (
           descriptor &&
           typeof options.resolveOutputPath !== 'function' &&
@@ -35335,7 +36543,7 @@ async function extractEmbeddedMedia(presentationPath, destFolder, projectFiles, 
             console.warn('[crate][provenance] presentation media extraction callback skipped:', provenanceErr.message);
           }
         }
-        console.log(`[crate] extracted embedded media: ${outputName} (date: ${m[2]})`);
+        console.log(`[crate] extracted embedded media: ${outputName}${date ? ` (date: ${date})` : ''}`);
       } catch (e) {
         if (e instanceof PackageTransactionInvariantError || e instanceof PackageReviewChangedError) throw e;
         if (options.failClosed) throw new PackageReviewChangedError();
@@ -35374,18 +36582,13 @@ async function extractEmbeddedMedia(presentationPath, destFolder, projectFiles, 
       }
     }
   } finally {
+    if (zipArchive) await zipArchive.close();
     if (options.rollbackOnFailure && !extractionCompleted) {
       removeOwnedDirectCacheFiles(invocationFiles);
     }
   }
 
   return extracted;
-}
-
-function resolveUniquePackagePath(destFolder, fileName) {
-  return resolveSafeUniquePackagePath(destFolder, fileName, {
-    fallbackName: 'file'
-  });
 }
 
 function getPackageFileDisplayName(file) {
@@ -35491,6 +36694,14 @@ function getPackageReviewParentFingerprint(sourcePath, parentCache = null, pathO
   }
 }
 
+// A digest of the identity, size and times of every file and folder in a .key
+// folder bundle, or null if the path is not one. Throws if it may not be packaged.
+function getKeynoteBundleReviewDigest(sourcePath, identity = null) {
+  if (!require('./parsers/keynote-iwa').isKeynoteDirectoryBundle(sourcePath)) return null;
+  const { entries } = identity || captureDirectoryBundleIdentity(sourcePath);
+  return crypto.createHash('sha256').update(JSON.stringify(entries)).digest('hex');
+}
+
 function getPackageReviewSourceFingerprint(sourcePath, options = null) {
   const pathOf = typeof options?.pathOf === 'function' ? options.pathOf : normalizeTrackedFilePath;
   const parentCache = options?.parentCache instanceof Map ? options.parentCache : null;
@@ -35504,7 +36715,12 @@ function getPackageReviewSourceFingerprint(sourcePath, options = null) {
       return { state: 'symlink', normalizedPath, parent, link: serializePackageReviewStat(linkStat) };
     }
     if (!linkStat.isFile()) {
-      return { state: 'unavailable', normalizedPath, parent, link: serializePackageReviewStat(linkStat) };
+      const link = serializePackageReviewStat(linkStat);
+      // A .key folder bundle is one reviewed source: `bundle` covers every file in it.
+      const bundle = linkStat.isDirectory() && path.extname(sourcePath).toLowerCase() === '.key' ? getKeynoteBundleReviewDigest(sourcePath) : null;
+      return bundle
+        ? { state: 'present', normalizedPath, parent, link, source: link, bundle }
+        : { state: 'unavailable', normalizedPath, parent, link };
     }
     const sourceStat = fs.statSync(sourcePath, { bigint: true });
     return {
@@ -35563,6 +36779,35 @@ function readStablePackageReviewBuffer(sourcePath, expectedFingerprint) {
         !packageReviewFingerprintsMatch(expectedFingerprint, getPackageReviewSourceFingerprint(sourcePath))) throw new PackageReviewChangedError();
     return buffer;
   } finally { fs.closeSync(fd); }
+}
+
+// Presentations whose links are rewritten to the packaged copies.
+const PACKAGE_RELINKED_PRESENTATION_EXTENSIONS = new Set(['.pptx', '.pptm']);
+
+// Runs `read` with a strictly validated archive of one reviewed presentation,
+// and refuses the result unless the file is the reviewed one before, at and
+// after the open. `read` receives null for a file that is not a ZIP.
+async function withReviewedPresentationArchive(sourcePath, expectedFingerprint, read) {
+  const isReviewed = () => packageReviewFingerprintsMatch(expectedFingerprint, getPackageReviewSourceFingerprint(sourcePath));
+  if (!isReviewed()) throw new PackageReviewChangedError();
+  let archive = null;
+  try {
+    archive = await openZipArchiveAsync(sourcePath, { message: ZIP_INSPECTION_MESSAGE, strictOpc: true });
+    const reviewed = expectedFingerprint.source;
+    if (archive && !['dev', 'ino', 'size'].every(key => Number(reviewed?.[key]) === archive.sourceIdentity[key])) {
+      throw new PackageReviewChangedError();
+    }
+    const result = await read(archive);
+    if (!isReviewed()) throw new PackageReviewChangedError();
+    return result;
+  } catch (error) {
+    // A file that changed is reported as changed, whatever reading it raised.
+    if (!isReviewed()) throw new PackageReviewChangedError();
+    if (!isZipStrictValidationError(error)) throw error;
+    throw Object.assign(new Error('invalid_relationship_archive'), { code: 'package_relationship_invalid', cause: error });
+  } finally {
+    if (archive) await archive.close();
+  }
 }
 
 function readStablePsdForPackageReview(sourcePath, expectedFingerprint, { includeBuffer = false } = {}) {
@@ -36872,30 +38117,37 @@ async function buildAuthoritativePackagePlan(
 
   for (const input of reviewedSourceInputs) {
     const index = input.entryIndex;
-    if (entries[index].ext !== '.pptx') continue;
-    const source = readStablePackageReviewBuffer(files[index].path, entries[index].sourceFingerprint);
-    const links = inspectOoxmlLinks(source, files[index].path);
-    if (!links.length) continue;
-    const replacements = Object.create(null);
-    const pictureInputs = [];
-    const pictureData = Object.create(null);
-    for (const link of links) {
-      // A linked font is never an ordinary output, and every link must be
-      // rewritten to a packaged copy, so the presentation cannot be packaged.
-      if (isGatedFontPath(link.resolvedPath)) throw new PresentationFontLinkError();
-      const matches = reviewedSourceInputs.filter(candidate =>
-        entries[candidate.entryIndex].identity.normalizedPath === normalizeTrackedFilePath(link.resolvedPath));
-      if (matches.length !== 1) throw new PackageReviewChangedError();
-      const relative = path.posix.relative(path.posix.dirname(input.relativePath), matches[0].relativePath);
-      replacements[link.resolvedPath] = relative.split('/').map(encodeURIComponent).join('/');
-      if (packageSettings.portablePictures === true && /\/image$/.test(link.type)) {
-        const linkedIndex = matches[0].entryIndex;
-        pictureData[link.resolvedPath] = readStablePackageReviewBuffer(files[linkedIndex].path, entries[linkedIndex].sourceFingerprint);
-        pictureInputs.push({ path: link.resolvedPath, entryIndex: linkedIndex });
+    if (!PACKAGE_RELINKED_PRESENTATION_EXTENSIONS.has(entries[index].ext)) continue;
+    await withReviewedPresentationArchive(files[index].path, entries[index].sourceFingerprint, async archive => {
+      const links = archive
+        ? await inspectOoxmlLinksFromArchive(archive, files[index].path)
+        : inspectOoxmlLinks(readStablePackageReviewBuffer(files[index].path, entries[index].sourceFingerprint), files[index].path);
+      if (!links.length) return;
+      const replacements = Object.create(null);
+      const pictureInputs = [];
+      const pictureData = Object.create(null);
+      // Package Review offers portable pictures only for .pptx, even in a mixed package.
+      const portablePictures = entries[index].ext === '.pptx' && packageSettings.portablePictures === true;
+      for (const link of links) {
+        // A linked font is never an ordinary output, and every link must be
+        // rewritten to a packaged copy, so the presentation cannot be packaged.
+        if (isGatedFontPath(link.resolvedPath)) throw new PresentationFontLinkError();
+        const matches = reviewedSourceInputs.filter(candidate =>
+          entries[candidate.entryIndex].identity.normalizedPath === normalizeTrackedFilePath(link.resolvedPath));
+        if (matches.length !== 1) throw new PackageReviewChangedError();
+        const relative = path.posix.relative(path.posix.dirname(input.relativePath), matches[0].relativePath);
+        replacements[link.resolvedPath] = relative.split('/').map(encodeURIComponent).join('/');
+        if (portablePictures && /\/image$/.test(link.type)) {
+          const linkedIndex = matches[0].entryIndex;
+          pictureData[link.resolvedPath] = readStablePackageReviewBuffer(files[linkedIndex].path, entries[linkedIndex].sourceFingerprint);
+          pictureInputs.push({ path: link.resolvedPath, entryIndex: linkedIndex });
+        }
       }
-    }
-    const rewritten = rewriteOoxmlLinks(source, files[index].path, replacements, { portablePictures: packageSettings.portablePictures === true, pictureData });
-    input.portableReferences = { replacements, portablePictures: packageSettings.portablePictures === true, pictureInputs, outputFingerprint: getPackageContentFingerprint(rewritten) };
+      // Computes the rewritten file's fingerprint without keeping or writing it.
+      const { contentFingerprint } = await rewriteOoxmlLinksToStream(
+        archive, files[index].path, replacements, null, { portablePictures, pictureData });
+      input.portableReferences = { replacements, portablePictures, pictureInputs, outputFingerprint: contentFingerprint };
+    });
   }
 
   const presentationEntryIndexes = [];
@@ -36993,10 +38245,10 @@ async function buildAuthoritativePackagePlan(
 
 // A selected presentation with an individually chosen media row: if that media
 // changed while Crate was not capturing it, list the new media now (held for the
-// owner's choice). Other presentations are not read. Used by the pre-package scan
-// and before review planning, so a refusal always names rows the per-asset
-// control can act on. Returns null when the operation is no longer current.
-async function captureChoiceChangedPresentations(projectId, operation) {
+// owner's choice). Pre-package scans wait their turn. Review can instead
+// record a busy deck until its reader publishes the rows. A cancelled
+// operation or a timed-out wait returns null.
+async function captureChoiceChangedPresentations(projectId, operation, pendingReviewDeckKeys = null) {
   try {
     const latest = getProjects().find(item => item.id === projectId);
     const membership = latest && hasWorkingSourceSelectionState(latest) ? getWorkingSourceMembership(latest) : null;
@@ -37008,7 +38260,15 @@ async function captureChoiceChangedPresentations(projectId, operation) {
         hasIndividualAssetChoice(latest, row, excludedKeys)));
     for (const deck of decks) {
       if (!operation?.current()) return null;
-      await runScanOnSavePresentation(projectId, deck.path, null, operation, { choiceCapture: true });
+      // Review must answer while Restore is still capturing the deck. Leave
+      // that reader in charge of the rows and withhold the review token.
+      if (pendingReviewDeckKeys && presentationExtractions.has(presentationExtractionKey(projectId, deck.path))) {
+        pendingReviewDeckKeys.add(getTrackedFileDedupKey(deck));
+        continue;
+      }
+      const captured = await trackRunningSaveScan(projectId,
+        runScanOnSavePresentation(projectId, deck.path, null, operation, { choiceCapture: true }));
+      if (captured === false || !operation.current()) return null;
     }
   } catch (_) { /* review planning fails closed on the same condition */ }
   return true;
@@ -37201,6 +38461,7 @@ function getMismatchedPsdOutputEntries(project, files, entries) {
 }
 
 async function buildCanonicalPackageReviewManifest(projectId, {
+  pendingReviewDeckKeys = null,
   actionProofHandoff = null,
   invocationProofEntries = null,
 } = {}) {
@@ -37299,14 +38560,18 @@ async function buildCanonicalPackageReviewManifest(projectId, {
         packageMessage: ILLUSTRATOR_VERIFICATION_INCOMPLETE_PACKAGE_MESSAGE,
       };
     }
-    // An asset whose earlier individual choice could not be carried to it.
-    if (membership.choiceReviewNames.length > 0) {
+    // Until a capture has published its rows, hold the deck itself. Afterwards
+    // the individual media rows carry any outstanding choice.
+    if (membership.choiceReviewNames.length > 0 || pendingReviewDeckKeys?.size) {
       const held = new Set(files.filter(file => file.individualChoiceReview !== undefined).map(getTrackedFileDedupKey));
+      for (const key of pendingReviewDeckKeys || []) held.add(key);
       return {
         project: currentProject, files, entries, proofSources,
         entryStatuses: entryStatuses.map((status, index) => held.has(getTrackedFileDedupKey(files[index])) ? 'unavailable' : status),
         reviewedInputSignature, reviewedSettingsKey: packageSettingsKey, materializable: false,
-        packageMessage: getIndividualChoiceReviewMessage(membership.choiceReviewNames),
+        packageMessage: membership.choiceReviewNames.length
+          ? getIndividualChoiceReviewMessage(membership.choiceReviewNames)
+          : 'Crate is still checking this presentation. It cannot carry your earlier Include or Exclude to changed media. Open Package Review again when the check finishes.',
       };
     }
     const unavailableOutputs = getUnsatisfiedWorkingPsdOutputEntries(currentProject, membership, files, entries);
@@ -37348,7 +38613,8 @@ async function buildCanonicalPackageReviewManifest(projectId, {
           files,
           entries,
           proofSources,
-          entryStatuses: entries.map(entry => PACKAGE_PRESENTATION_EXTENSIONS.has(entry.ext) ? 'unavailable' : 'ready'),
+          entryStatuses: entries.map(entry => PACKAGE_PRESENTATION_EXTENSIONS.has(entry.ext) ||
+            PACKAGE_RELINKED_PRESENTATION_EXTENSIONS.has(entry.ext) ? 'unavailable' : 'ready'),
           reviewedInputSignature, reviewedSettingsKey: packageSettingsKey,
           materializable: false,
           ...(error instanceof PresentationFontLinkError ? { packageMessage: PRESENTATION_FONT_LINK_MESSAGE } : {}),
@@ -37740,18 +39006,24 @@ registerTrustedIpcHandler('projects:prepare-package-review', async (event, proje
     if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(projectId, preScanProofToken);
     return { error: 'package_review_changed' };
   }
-  // List media of a changed presentation whose earlier choice it lost, so the
-  // review names held rows (never media without a row).
+  // List changed presentation media for review. If a capture already owns
+  // the deck, block this review without waiting for it or reading it twice.
+  const pendingReviewDeckKeys = new Set();
   const captureOperation = captureProjectOperation(projectId);
   if (captureOperation) {
-    try { await captureChoiceChangedPresentations(projectId, captureOperation); } finally { captureOperation.close(); }
+    try {
+      if (await captureChoiceChangedPresentations(projectId, captureOperation, pendingReviewDeckKeys) === null) {
+        if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(projectId, preScanProofToken);
+        return { error: 'package_scan_in_flight' };
+      }
+    } finally { captureOperation.close(); }
   }
   if (packageInFlight) {
     if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(projectId, preScanProofToken);
     return { error: 'package_in_flight' };
   }
   const actionProofHandoff = consumeVerifiedPsdProofActionHandoff(projectId, preScanProofToken);
-  const manifest = await buildCanonicalPackageReviewManifest(projectId, { actionProofHandoff });
+  const manifest = await buildCanonicalPackageReviewManifest(projectId, { actionProofHandoff, pendingReviewDeckKeys });
   if (manifest.error) {
     if (['working_source_continuation_choice_required', 'working_file_choice_required'].includes(manifest.error)) {
       invalidatePackageReviewForProject(projectId);
@@ -37920,7 +39192,7 @@ function packageReviewFingerprintsMatch(expected, actual) {
 function assertReviewedPackageSource(sourcePath, expectedFingerprint) {
   let actualFingerprint;
   try {
-    assertSafeCopySource(sourcePath);
+    if (!expectedFingerprint?.bundle) assertSafeCopySource(sourcePath);
     actualFingerprint = getPackageReviewSourceFingerprint(sourcePath);
   } catch (_) {
     throw new PackageReviewChangedError();
@@ -37936,6 +39208,7 @@ function assertReviewedPackageSource(sourcePath, expectedFingerprint) {
 }
 
 async function withStableReviewedPackageSource(reviewedSource, readSource) {
+  if (reviewedSource.bundleIdentity) throw new PackageReviewChangedError(); // not one file
   assertReviewedPackageSourceHandle(reviewedSource);
   const sourceStat = fs.fstatSync(reviewedSource.handle.fd, { bigint: true });
   const result = await readSource(reviewedSource.handle, sourceStat);
@@ -37945,6 +39218,8 @@ async function withStableReviewedPackageSource(reviewedSource, readSource) {
 
 function assertReviewedPackageSourceHandle(reviewedSource) {
   assertReviewedPackageSource(reviewedSource.sourcePath, reviewedSource.expectedFingerprint);
+  // A bundle has no single handle; the fingerprint above covers all its files.
+  if (reviewedSource.bundleIdentity) return;
   let handleStat;
   try {
     handleStat = fs.fstatSync(reviewedSource.handle.fd, { bigint: true });
@@ -37964,6 +39239,27 @@ function assertReviewedPackageSourceHandle(reviewedSource) {
 
 function getReviewedPackageSourcePath(file, entry) {
   return entry && entry.embedded ? file && (file.parentPsd || file.path) : file && file.path;
+}
+
+// The identity stays in this process. The worker that copies the bundle must find
+// exactly these files, and this process checks the worker's result against them.
+function captureReviewedKeynoteBundle(sourcePath, expectedFingerprint) {
+  const identity = captureDirectoryBundleIdentity(sourcePath);
+  if (getKeynoteBundleReviewDigest(sourcePath, identity) !== expectedFingerprint.bundle) {
+    throw new PackageReviewChangedError();
+  }
+  return identity;
+}
+
+// Copies a reviewed .key folder bundle in the package worker. A source that
+// changed meanwhile is reported as changed, not as a failed write.
+async function copyReviewedKeynoteBundle(reviewedSource, finalPath, packageWrites) {
+  assertReviewedPackageSourceHandle(reviewedSource);
+  try {
+    await packageWrites.materializeBundle(finalPath, reviewedSource.bundleIdentity);
+  } finally {
+    assertReviewedPackageSourceHandle(reviewedSource);
+  }
 }
 
 async function openReviewedPackageSources(files, entries) {
@@ -37987,13 +39283,15 @@ async function openReviewedPackageSources(files, entries) {
         }
       } else {
         assertReviewedPackageSource(sourcePath, entry.sourceFingerprint);
-        let handle;
+        let handle = null;
+        let bundleIdentity = null;
         try {
-          handle = await fs.promises.open(sourcePath, 'r');
+          if (entry.sourceFingerprint.bundle) bundleIdentity = captureReviewedKeynoteBundle(sourcePath, entry.sourceFingerprint);
+          else handle = await fs.promises.open(sourcePath, 'r');
         } catch (_) {
           throw new PackageReviewChangedError();
         }
-        reviewedSource = { sourcePath, expectedFingerprint: entry.sourceFingerprint, handle };
+        reviewedSource = { sourcePath, expectedFingerprint: entry.sourceFingerprint, handle, bundleIdentity };
         sources.push(reviewedSource);
         byNormalizedPath.set(key, reviewedSource);
         assertReviewedPackageSourceHandle(reviewedSource);
@@ -38001,7 +39299,7 @@ async function openReviewedPackageSources(files, entries) {
       byEntryIndex.set(entryIndex, reviewedSource);
     }
   } catch (error) {
-    await Promise.all(sources.map(source => source.handle.close().catch(() => {})));
+    await Promise.all(sources.map(source => source.handle?.close().catch(() => {})));
     throw error;
   }
   return {
@@ -38014,7 +39312,7 @@ async function openReviewedPackageSources(files, entries) {
       for (const source of sources) assertReviewedPackageSourceHandle(source);
     },
     async close() {
-      await Promise.all(sources.map(source => source.handle.close().catch(() => {})));
+      await Promise.all(sources.map(source => source.handle?.close().catch(() => {})));
     },
   };
 }
@@ -38061,6 +39359,65 @@ async function copyReviewedPackageSource(
     }
     verifyWrite(finalPath);
   });
+}
+
+// An owner-only file that has no name once this returns, so it disappears with
+// its handle however packaging ends.
+async function openPrivatePackageSpool() {
+  // The temporary folder can be cleared while Crate runs.
+  await fs.promises.mkdir(os.tmpdir(), { recursive: true, mode: OWNER_ONLY_DIR_MODE });
+  const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'crate-presentation-'));
+  let handle = null;
+  try {
+    handle = await fs.promises.open(path.join(directory, 'rewrite'), 'wx+', OWNER_ONLY_FILE_MODE);
+    await fs.promises.rm(directory, { recursive: true });
+    return handle;
+  } catch (error) {
+    if (handle) await handle.close().catch(() => {});
+    await fs.promises.rm(directory, { recursive: true, force: true }).catch(() => {});
+    throw error;
+  }
+}
+
+async function* readPackageSpool(handle, size) {
+  for (let position = 0; position < size;) {
+    const chunk = Buffer.allocUnsafe(Math.min(1024 * 1024, size - position));
+    const { bytesRead } = await handle.read(chunk, 0, chunk.length, position);
+    if (bytesRead === 0) throw new PackageTransactionInvariantError();
+    position += bytesRead;
+    yield chunk.subarray(0, bytesRead);
+  }
+}
+
+// Writes the reviewed presentation with its links rewritten. The rewrite is
+// streamed to a private spool first: the package receives it only once its
+// fingerprint equals the reviewed one.
+async function materializeRelinkedPresentation(reviewedSource, documentPath, portableReferences, pictureData, finalPath, packageWrites) {
+  const { replacements, portablePictures, outputFingerprint } = portableReferences;
+  const { sourcePath, expectedFingerprint } = reviewedSource;
+  const spool = await openPrivatePackageSpool();
+  try {
+    const { size, contentFingerprint } = await withStableReviewedPackageSource(reviewedSource, () =>
+      withReviewedPresentationArchive(sourcePath, expectedFingerprint, archive => {
+        if (!archive) throw new PackageReviewChangedError();
+        let position = 0;
+        return rewriteOoxmlLinksToStream(archive, documentPath, replacements, async chunk => {
+          for (let offset = 0; offset < chunk.length;) {
+            const { bytesWritten } = await spool.write(chunk, offset, chunk.length - offset, position);
+            if (bytesWritten <= 0) throw new PackageTransactionInvariantError();
+            offset += bytesWritten; position += bytesWritten;
+          }
+        }, { sourcePath, portablePictures: portablePictures === true, pictureData });
+      }));
+    if (contentFingerprint !== outputFingerprint) throw new PackageReviewChangedError();
+    if (packageWrites.isDescriptorBound(finalPath)) {
+      await packageWrites.materializeSource(finalPath, spool.fd, size, OWNER_ONLY_FILE_MODE);
+    } else {
+      await packageWrites.materializeDirectBuffer(finalPath, readPackageSpool(spool, size), OWNER_ONLY_FILE_MODE);
+    }
+  } finally {
+    await spool.close().catch(() => {});
+  }
 }
 
 async function readReviewedPackageSourceBuffer(sourceHandle, size) {
@@ -38310,7 +39667,9 @@ function serializePrivateStagedPackageStat(stat) {
   };
 }
 
-function buildExpectedPrivateStagedPackageTree(intendedFiles) {
+// `bundles` maps the relative path of a copied .key folder bundle to the entries
+// the package worker returned for it.
+function buildExpectedPrivateStagedPackageTree(intendedFiles, bundles) {
   const expected = new Map([['', 'directory']]);
   for (const relativePath of intendedFiles) {
     const normalized = path.normalize(relativePath);
@@ -38325,12 +39684,12 @@ function buildExpectedPrivateStagedPackageTree(intendedFiles) {
 
     let parent = path.dirname(normalized);
     while (parent && parent !== '.') {
-      if (expected.get(parent) === 'file') throw new PackageReviewChangedError();
+      if (['file', 'bundle'].includes(expected.get(parent))) throw new PackageReviewChangedError();
       expected.set(parent, 'directory');
       parent = path.dirname(parent);
     }
     if (expected.has(normalized)) throw new PackageReviewChangedError();
-    expected.set(normalized, 'file');
+    expected.set(normalized, bundles.has(normalized) ? 'bundle' : 'file');
   }
   return expected;
 }
@@ -38380,7 +39739,22 @@ function inspectPrivateStagedPackageFile(filePath, hardenMode) {
   }
 }
 
-function inspectPrivateStagedPackageTree(stagingFolder, expected, hardenModes) {
+// Every file and folder in a copied bundle must still be the one the worker wrote,
+// with unchanged size and times. The worker, not this process, reads its bytes.
+function inspectPrivateStagedPackageBundle(bundlePath, recorded) {
+  let current;
+  try {
+    current = captureDirectoryBundleIdentity(bundlePath);
+  } catch (_) {
+    throw new PackageReviewChangedError();
+  }
+  if (!recorded || !isSameDirectoryBundleIdentity(current, { root: current.root, entries: recorded })) {
+    throw new PackageReviewChangedError();
+  }
+  return recorded;
+}
+
+function inspectPrivateStagedPackageTree(stagingFolder, expected, hardenModes, bundles) {
   const entries = [];
   const seen = new Set();
 
@@ -38391,6 +39765,12 @@ function inspectPrivateStagedPackageTree(stagingFolder, expected, hardenModes) {
 
     let stat = fs.lstatSync(absolutePath, { bigint: true });
     if (stat.isSymbolicLink()) throw new PackageReviewChangedError();
+    if (expectedType === 'bundle') {
+      entries.push({
+        relativePath, type: 'bundle', entries: inspectPrivateStagedPackageBundle(absolutePath, bundles.get(relativePath)),
+      });
+      return;
+    }
     const actualType = stat.isDirectory() ? 'directory' : (stat.isFile() ? 'file' : 'special');
     if (actualType !== expectedType) throw new PackageReviewChangedError();
 
@@ -38457,16 +39837,17 @@ function inspectPrivateStagedPackageTree(stagingFolder, expected, hardenModes) {
   return entries.sort((left, right) => left.relativePath.localeCompare(right.relativePath));
 }
 
-function capturePrivateStagedPackageTree(stagingFolder, intendedFiles) {
-  const expected = buildExpectedPrivateStagedPackageTree(intendedFiles);
-  return inspectPrivateStagedPackageTree(stagingFolder, expected, true);
+function capturePrivateStagedPackageTree(stagingFolder, intendedFiles, bundles = new Map()) {
+  const expected = buildExpectedPrivateStagedPackageTree(intendedFiles, bundles);
+  return inspectPrivateStagedPackageTree(stagingFolder, expected, true, bundles);
 }
 
 function assertPrivateStagedPackageTree(stagingFolder, snapshot, options = {}) {
   if (!Array.isArray(snapshot)) throw new PackageReviewChangedError();
   const expected = new Map(snapshot.map(entry => [entry.relativePath, entry.type]));
   if (expected.size !== snapshot.length) throw new PackageReviewChangedError();
-  const actual = inspectPrivateStagedPackageTree(stagingFolder, expected, false);
+  const bundles = new Map(snapshot.filter(entry => entry.type === 'bundle').map(entry => [entry.relativePath, entry.entries]));
+  const actual = inspectPrivateStagedPackageTree(stagingFolder, expected, false, bundles);
   if (options.allowRootRename === true) {
     const snapshotRoot = snapshot.find(entry => entry.relativePath === '' && entry.type === 'directory');
     const actualRoot = actual.find(entry => entry.relativePath === '' && entry.type === 'directory');
@@ -38518,6 +39899,24 @@ function serializePackageTransactionOwnedOutputs(ownedOutputs) {
     leafName,
     identity: getPackageTransactionIdentity(ownedIdentity),
   }));
+}
+
+// The worker's records of a copied bundle, the bundle folder itself first.
+function isPackageBundleRecord(value) {
+  return !!value && (value.relPath === '' || isSafeBundleRelPath(value.relPath)) && ['file', 'directory'].includes(value.kind) &&
+    /^\d+$/u.test(value.dev) && /^\d+$/u.test(value.ino);
+}
+
+// The finished copy holds every file and folder of the source, and nothing else,
+// each file with its size and a verified SHA-256. HFS+ may return names in NFD.
+function isCompletePackageBundleCopy(copied, source) {
+  if (!Array.isArray(copied) || copied.length !== source.entries.length || !copied.every(isPackageBundleRecord)) return false;
+  const byPath = new Map(copied.map(entry => [entry.relPath.normalize('NFC'), entry]));
+  return copied[0].relPath === '' && source.entries.every(entry => {
+    const match = byPath.get(entry.relPath.normalize('NFC'));
+    return !!match && match.kind === entry.kind && (entry.kind === 'directory' ||
+      (match.size === entry.size && /^[a-f0-9]{64}$/.test(match.sha256 || '')));
+  });
 }
 
 function createPackageTransactionWorkerSession(group) {
@@ -38646,7 +40045,7 @@ function createPackageTransactionWorkerSession(group) {
       const operation = activeOperation;
       if (!initialized || !operation) return fail();
       if (
-        operation.type === 'write' &&
+        (operation.type === 'write' || operation.type === 'bundle-copy') &&
         message.type === 'opened' &&
         !operation.outputIdentity &&
         message.outputIdentity &&
@@ -38658,7 +40057,12 @@ function createPackageTransactionWorkerSession(group) {
           ino: BigInt(message.outputIdentity.ino),
         };
         operation.outputIdentity = message.outputIdentity;
-        group.ownedOutputs.set(operation.leafName, outputIdentity);
+        if (operation.type === 'bundle-copy') {
+          // Kept as the copy proceeds, so that cleanup works if the worker dies.
+          group.ownedBundles.set(operation.leafName, [{ relPath: '', kind: 'directory', ...operation.outputIdentity }]);
+        } else {
+          group.ownedOutputs.set(operation.leafName, outputIdentity);
+        }
         child.postMessage({ type: 'ownership-ack', outputIdentity: operation.outputIdentity });
         armIdleTimer();
         return;
@@ -38683,13 +40087,29 @@ function createPackageTransactionWorkerSession(group) {
         sendNextChunk();
         return;
       }
+      if (operation.bundle && message.type === 'bundle-progress' && Array.isArray(message.created)) {
+        if (message.created.length > 1) return fail();
+        if (message.created.length === 1) {
+          if (operation.type !== 'bundle-copy' || !operation.outputIdentity) return fail();
+          const records = group.ownedBundles.get(operation.leafName);
+          const expected = operation.bundle.entries[records.length];
+          const record = message.created[0];
+          if (!expected || !isPackageBundleRecord(record) || !record.relPath ||
+            record.relPath !== expected.relPath || record.kind !== expected.kind) return fail();
+          const { relPath, kind, dev, ino } = record;
+          records.push({ relPath, kind, dev, ino });
+          child.postMessage({ type: 'ownership-ack', relPath, outputIdentity: { dev, ino } });
+        }
+        armIdleTimer();
+        return;
+      }
       if (
         message.type === 'complete' &&
         typeof message.bytesWritten === 'string' &&
         message.bytesWritten === `${operation.sourceLength}`
       ) {
         if (
-          operation.type === 'write' &&
+          (operation.type === 'write' || operation.type === 'bundle-copy') &&
           (!message.outputIdentity ||
             !/^\d+$/u.test(message.outputIdentity.dev) ||
             !/^\d+$/u.test(message.outputIdentity.ino) ||
@@ -38697,6 +40117,16 @@ function createPackageTransactionWorkerSession(group) {
             message.outputIdentity.dev !== operation.outputIdentity.dev ||
             message.outputIdentity.ino !== operation.outputIdentity.ino)
         ) return fail();
+        if (operation.type === 'bundle-copy') {
+          const [root] = Array.isArray(message.entries) ? message.entries : [];
+          if (
+            group.ownedBundles.get(operation.leafName).length !== operation.bundle.entries.length ||
+            !isCompletePackageBundleCopy(message.entries, operation.bundle) ||
+            root.dev !== operation.outputIdentity.dev ||
+            root.ino !== operation.outputIdentity.ino
+          ) return fail();
+          group.ownedBundles.set(operation.leafName, message.entries);
+        }
         finishOperation(message, operation.type === 'cleanup');
         return;
       }
@@ -38714,6 +40144,9 @@ function createPackageTransactionWorkerSession(group) {
         identity: getPackageTransactionIdentity(group.identity),
         ancestries,
         ownedOutputs: serializePackageTransactionOwnedOutputs(group.ownedOutputs),
+        ...(group.ownedBundles?.size
+          ? { ownedBundles: [...group.ownedBundles].map(([leafName, entries]) => ({ leafName, entries })) }
+          : {}),
       });
       armIdleTimer();
     });
@@ -38731,11 +40164,12 @@ function createPackageTransactionWorkerSession(group) {
           : null;
         const sourceLength = type === 'write'
           ? (dataInput ? BigInt(inputData.length) : BigInt(source.size))
-          : 0n;
+          : (type === 'bundle-copy' ? BigInt(source.totalBytes) : 0n);
         activeOperation = {
           type,
-          leafName: type === 'write' ? message.leafName : null,
+          leafName: message.leafName || null,
           source,
+          bundle: type.startsWith('bundle-') ? source : null,
           dataInput,
           inputData,
           sourceLength,
@@ -38755,6 +40189,8 @@ function createPackageTransactionWorkerSession(group) {
     session = {
       isDead: () => dead || closing,
       write: (leafName, source) => beginOperation('write', { type: 'write-start', leafName }, source),
+      copyBundle: (leafName, identity) => beginOperation('bundle-copy', { type: 'bundle-copy', leafName, source: identity }, identity),
+      verifyBundle: (leafName, entries) => beginOperation('bundle-verify', { type: 'bundle-verify', leafName, entries }, { entries }),
       cleanup: () => beginOperation('cleanup', { type: 'cleanup' }),
       release: () => beginOperation('release', { type: 'release' }),
       dispose: stopChild,
@@ -39080,6 +40516,7 @@ function createPackageWriteTransaction(destFolder) {
     identity,
     ancestries: [rootAncestry],
     ownedOutputs: new Map(),
+    ownedBundles: new Map(),
     transactionSession: null,
     transactionSessionPromise: null,
     finalized: true,
@@ -39197,6 +40634,7 @@ function createPackageWriteTransaction(destFolder) {
           [getPackageTransactionIdentity(groupIdentity), ...rootAncestry],
         ],
         ownedOutputs: new Map(),
+        ownedBundles: new Map(), // .key folder bundles: name -> the worker's records
         transactionSession: null,
         transactionSessionPromise: null,
         finalized: false,
@@ -39245,8 +40683,28 @@ function createPackageWriteTransaction(destFolder) {
       }
     }
     const existing = lstatPackagePath(physicalPath);
+    if (existing && !existing.isSymbolicLink() && existing.isDirectory()) {
+      // Only a bundle this transaction copied may be a folder.
+      const [root] = getBundleGroup(relative)?.ownedBundles.get(path.basename(physicalPath)) || [];
+      if (!root || !privatePackageDirectoryMatches(physicalPath, { dev: BigInt(root.dev), ino: BigInt(root.ino) })) {
+        throw new PackageTransactionInvariantError();
+      }
+      return relative;
+    }
     if (existing && (existing.isSymbolicLink() || !existing.isFile())) throw new PackageTransactionInvariantError();
     return relative;
+  };
+  const getBundleGroup = relative => {
+    const parts = relative.split(path.sep);
+    return parts.length === 1 ? rootGroup : groups.get(parts[0]);
+  };
+  // Files written straight into the root are recorded here, not in the worker, so
+  // a root worker is ended after each use and the next one is told all of them.
+  const endRootSession = async () => {
+    const session = rootGroup.transactionSession;
+    rootGroup.transactionSession = null;
+    if (!session || session.isDead()) return;
+    try { await session.release(); } catch (_) { session.dispose(); }
   };
   const getDescriptorBoundGroup = filePath => {
     const relative = assertPhysicalDestination(filePath);
@@ -39400,6 +40858,28 @@ function createPackageWriteTransaction(destFolder) {
       });
       assertPhysicalDestination(filePath);
     },
+    // Copies a .key folder bundle in the worker, which checks the source against
+    // `identity` and the copy against the SHA-256 of the bytes it read.
+    async materializeBundle(filePath, identity) {
+      const group = getBundleGroup(assertPhysicalDestination(filePath));
+      if (!group || lstatPackagePath(filePath)) throw new PackageTransactionInvariantError();
+      const session = await getPackageTransactionWorkerSession(group);
+      try {
+        await session.copyBundle(path.basename(filePath), identity);
+      } finally {
+        if (group === rootGroup) await endRootSession();
+      }
+      assertPhysicalDestination(filePath);
+    },
+    // Has the worker read every copied bundle again, just before publication.
+    async verifyBundles() {
+      for (const group of [rootGroup, ...groups.values()]) {
+        if (group.ownedBundles.size === 0) continue;
+        const session = await getPackageTransactionWorkerSession(group);
+        for (const [leafName, entries] of group.ownedBundles) await session.verifyBundle(leafName, entries);
+      }
+      await endRootSession();
+    },
     rememberOwned(filePath, knownIdentity = null) {
       const relative = assertPhysicalDestination(filePath);
       const parts = relative.split(path.sep);
@@ -39426,7 +40906,9 @@ function createPackageWriteTransaction(destFolder) {
     captureTree() {
       finalizeGroups();
       assertRoot();
-      return capturePrivateStagedPackageTree(root, intended);
+      const bundles = new Map([rootGroup, ...groups.values()].flatMap(group => [...group.ownedBundles]
+        .map(([leafName, entries]) => [path.join(group.folderName || '', leafName), entries])));
+      return capturePrivateStagedPackageTree(root, intended, bundles);
     },
     adoptPublishedRoot(publishedPath) {
       const nextRoot = path.resolve(publishedPath);
@@ -39491,6 +40973,7 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
   packageInFlightProjectId = typeof id === 'string' ? id : null;
 
   let packageActivation = null, packageWrites = null, packageDestination = null, packagePublished = false;
+  let packageLifecycle = null;
   let reviewedPackageSources = null;
   const cleanupStaging = async () => {
     if (packagePublished) return false;
@@ -39593,6 +41076,7 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
     return await createPackageDestinationReviewChangedResult(id, manifest, inspectedDestination);
   }
   const project = manifest.project;
+  packageLifecycle = projectLifecycleController.beginPackage(project);
   const packageFiles = manifest.files;
   const openSourcesStartedAt = Date.now();
   try {
@@ -39730,11 +41214,6 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
         }
         const finalPath = packageWrites.prepare(plannedOutput.relativePath);
         if (plannedOutput.portableReferences) {
-          const source = await withStableReviewedPackageSource(reviewedPackageSources.get(plannedOutput.entryIndex),
-            (handle, stat) => {
-              if (stat.size > BigInt(MAX_PARSE_FILE_SIZE)) throw new PackageReviewChangedError();
-              return readReviewedPackageSourceBuffer(handle, stat.size);
-            });
           const pictureData = Object.create(null);
           for (const input of plannedOutput.portableReferences.pictureInputs || []) {
             pictureData[input.path] = await withStableReviewedPackageSource(reviewedPackageSources.get(input.entryIndex),
@@ -39743,11 +41222,11 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
                 return readReviewedPackageSourceBuffer(handle, stat.size);
               });
           }
-          const rewritten = rewriteOoxmlLinks(source, file.path, plannedOutput.portableReferences.replacements,
-            { portablePictures: plannedOutput.portableReferences.portablePictures === true, pictureData });
-          if (getPackageContentFingerprint(rewritten) !== plannedOutput.portableReferences.outputFingerprint) throw new PackageReviewChangedError();
-          if (packageWrites.isDescriptorBound(finalPath)) await packageWrites.materializeBuffer(finalPath, rewritten, OWNER_ONLY_FILE_MODE);
-          else await packageWrites.materializeDirectBuffer(finalPath, rewritten, OWNER_ONLY_FILE_MODE);
+          await materializeRelinkedPresentation(
+            reviewedPackageSources.get(plannedOutput.entryIndex), file.path, plannedOutput.portableReferences,
+            pictureData, finalPath, packageWrites);
+        } else if (reviewedPackageSources.get(plannedOutput.entryIndex).bundleIdentity) {
+          await copyReviewedKeynoteBundle(reviewedPackageSources.get(plannedOutput.entryIndex), finalPath, packageWrites);
         } else {
           await copyReviewedPackageSource(
             reviewedPackageSources.get(plannedOutput.entryIndex), finalPath, packageWrites.verify,
@@ -39934,6 +41413,7 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
     ) {
       throw new PackageReviewChangedError();
     }
+    await packageWrites.verifyBundles();
     if (!isPackageActivationCurrent()) throw new PackageReviewChangedError();
     reviewedPackageSources.assertCurrent();
     if (!(manifest.proofSources || []).every(ps =>
@@ -39955,6 +41435,7 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
     }
 
     persistPackageCompletion(id, {
+      completedStatus: packageLifecycle.completedStatus,
       destFolder,
       packagedAt: Date.now(),
       packageInfo: packageProvenanceInfo,
@@ -39962,6 +41443,7 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
       presentationExtractionEvents,
     });
     packagePublished = true;
+    packageLifecycle.settle(true);
     packageWrites.dispose();
     packageWrites = null;
 
@@ -40016,6 +41498,7 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
     return { error: err?.code || 'package_failed' };
   }
   } finally {
+    if (!packagePublished) packageLifecycle?.settle(false);
     if (reviewedPackageSources) await reviewedPackageSources.close();
     if (packageActivation) packageActivation.close();
     packageInFlightProjectId = null;
@@ -40114,13 +41597,13 @@ registerTrustedIpcHandler('projects:delete', (event, id) => {
   figmaPollingRestartAfterScopeUpdate.delete(id);
   figmaPackageTransferBlocks.delete(id);
   figmaStillReadingProgress.delete(id);
-  let removed = false;
+  let removed = null;
   const result = withFigmaScanStateTransaction(() => {
     const deleted = mutateProject(id, (project, projects) => {
       const idx = projects.indexOf(project);
       if (idx !== -1) {
         projects.splice(idx, 1);
-        removed = true;
+        removed = { id: project.id, status: project.status };
       }
       return projects;
     });
@@ -40128,6 +41611,7 @@ registerTrustedIpcHandler('projects:delete', (event, id) => {
     return deleted;
   });
   if (removed) {
+    projectLifecycleController.transition(removed, PROJECT_LIFECYCLE_EVENTS.DELETE);
     clearFileVisualProjectCache();
     try { store?.clearStatCache?.(RASTER_THUMBNAIL_STAT_CACHE_NAMESPACE); } catch (_) {}
     scheduleProjectCacheCleanup({
@@ -40151,7 +41635,9 @@ registerTrustedIpcHandler('projects:delete-all', () => {
   incompletePackageScans.clear();
   packageScanDiagnosticState.clear();
   for (const projectId of watcherCoordinators.keys()) cancelWatcherCoordinator(projectId);
-  const projectCacheIds = safeStoredProjectCacheIds();
+  cancelPendingSaveScans();
+  const deletedProjects = storedProjectsForCleanup();
+  const projectCacheIds = safeStoredProjectCacheIds(deletedProjects);
   // Stop all active watchers and lsof pollers
   for (const [id, watcher] of watchers) {
     watcher.close();
@@ -40224,6 +41710,11 @@ registerTrustedIpcHandler('projects:delete-all', () => {
     store.set('projects', []);
     purgeAllFigmaScanState();
   });
+  if (Array.isArray(deletedProjects)) {
+    for (const project of deletedProjects) {
+      if (typeof project?.id === 'string') projectLifecycleController.transition(project, PROJECT_LIFECYCLE_EVENTS.DELETE);
+    }
+  }
   if (projectCacheIds !== null) {
     scheduleProjectCacheCleanup({
       projectIds: projectCacheIds,
@@ -40271,12 +41762,19 @@ registerTrustedIpcHandler('v2:package-file', async (event, filePath) => {
     const folderName = `${baseName}_${dateStr}`;
     const destination = createPrivatePackageDestination(inspectPrivatePackageDestination(outputDir, folderName));
     const destFolder = destination.destFolder;
-    let published = false;
+    let published = false, bundleWrites = null;
 
     try {
-      const result = await packageMasterFile(filePath, destination.stagingFolder);
+      const result = await packageMasterFile(filePath, destination.stagingFolder, {
+        createBundleTransaction() {
+          assertAccountCurrent();
+          bundleWrites = createPackageWriteTransaction(destination.stagingFolder);
+          return bundleWrites;
+        },
+      });
       assertAccountCurrent();
-      const tree = capturePrivateStagedPackageTree(destination.stagingFolder, result.files.map(file => path.relative(destination.stagingFolder, file.copied)));
+      const tree = bundleWrites ? bundleWrites.captureTree() :
+        capturePrivateStagedPackageTree(destination.stagingFolder, result.files.map(file => path.relative(destination.stagingFolder, file.copied)));
       assertAccountCurrent();
       publishPrivatePackageDestination(destination, tree);
       published = true;
@@ -40294,9 +41792,11 @@ registerTrustedIpcHandler('v2:package-file', async (event, filePath) => {
         files: result.files
       };
     } catch (err) {
+      if (bundleWrites && !published && !await bundleWrites.cleanup()) return { error: 'package_cleanup_failed' };
       return { error: err.message };
     } finally {
-      if (!published) await cleanupPrivatePackageDestination(destination);
+      if (bundleWrites) bundleWrites.dispose();
+      else if (!published) await cleanupPrivatePackageDestination(destination);
     }
   } finally {
     packageInFlight = false;
@@ -40870,15 +42370,8 @@ app.on('before-quit', () => {
   try { store?.close?.(); } catch (_) {}
   try { nativeWatcherBridge?.shutdownNativeHelper?.(); } catch (_) {}
   activeNativeNotifications.clear();
-  // v2.5.0: Clean up scan-on-save timers
-  for (const [, pending] of scanOnSaveTimers) {
-    pending.cancel();
-  }
-  scanOnSaveTimers.clear();
-  for (const [, pending] of scanOnSavePresentationTimers) {
-    pending.cancel();
-  }
-  scanOnSavePresentationTimers.clear();
+  // v2.5.0: Clean up pending save scans
+  cancelPendingSaveScans();
   // Explicitly destroy tray + window so quit isn't blocked by live windows.
   if (tray && !tray.isDestroyed()) {
     tray.destroy();
