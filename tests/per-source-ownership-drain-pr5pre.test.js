@@ -1,0 +1,487 @@
+'use strict';
+
+// Synthetic project and IO boundaries around production functions. Neither
+// Electron nor native apps run here. Packaging stops at the destination check.
+const test = require('node:test');
+const assert = require('./bounded-assert');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const { runBoundedAddFilesScan } = require('../parsers/add-files-operation');
+const bridge = require('../parsers/native-watcher-bridge');
+const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+const noop = () => {};
+const yes = () => true;
+const tick = () => new Promise(resolve => setImmediate(resolve));
+
+function load(names, bindings = {}) {
+  const context = vm.createContext({
+    path, Buffer, console: { log: noop, warn: noop, error: noop }, setTimeout, clearTimeout, ...bindings,
+  });
+  include(context, names);
+  return context;
+}
+
+function include(context, names) {
+  for (const name of names.split(' ')) {
+    const start = main.search(new RegExp('^(async )?function ' + name + '\\(', 'm'));
+    const end = main.indexOf('\n}\n', start);
+    assert.ok(start >= 0 && end > start, name);
+    vm.runInContext(main.slice(start, end + 2), context, { filename: name + '.js' });
+  }
+}
+
+function drain(bindings = {}) {
+  const c = load('createWatcherCoordinator getWatcherCoordinator pauseWatcherCoordinatorForPackage resumeWatcherCoordinatorAfterPackage ' +
+    'trackPackageInputMutation runBoundedPackageInputScan hasActivePackageInputMutation hasInFlightPackageInputScan ' +
+    'waitForPackageInputScans trackRunningSaveScan flushSaveScansForPackage', {
+    watcherCoordinators: new Map(), MAX_DEFERRED_WATCHER_OPERATIONS_PER_PROJECT: 8,
+    BACKGROUND_WATCHER_DRAIN_TIMEOUT_MS: 500, PACKAGE_SCAN_WAIT_TIMEOUT_MS: 500,
+    clearDeferredWatcherOperations: noop, replayHeldSaveEvents: noop, waitForLsofIdle: noop,
+    scanOnSaveTimers: new Map(), scanOnSavePresentationTimers: new Map(), scanOnSaveIllustratorTimers: new Map(),
+    psInProgressEntries: new Map(), workingFileChoiceOperations: new Set(), activeAddFilesOperations: new Map(),
+    pendingNativeAddFilesPickers: new Map(), workingSourceScanOperations: new Set(),
+    runningSaveScans: new Map(), presentationExtractions: new Map(), scanInFlight: new Set(),
+    figmaCommitInProgress: new Set(), hasInFlightAssetBaselineScan: () => false,
+    ...bindings,
+  });
+  return c;
+}
+
+function sourceFixture() {
+  const row = { path: '/synthetic/Poster.ai' };
+  const project = { id: 'p', status: 'watching', files: [row], workingSourceVerification: {} };
+  const held = Promise.withResolvers();
+  let reads = 0, attempts = 0;
+  const c = drain({
+    project, row, held, runBoundedAddFilesScan, ADD_FILES_SCAN_TIMEOUT_MS: 3000, MANUAL_ADD_SCAN_CONCURRENCY: 4,
+    SCAN_ON_OPEN_EXTENSIONS: new Set(['.ai']), REGEX_SOURCE_EXTENSIONS: new Set(),
+    workingSourceScanLeases: new Map(), assetBaselineScans: new Map(), getProjects: () => [project],
+    mutateProject: (_id, write) => write(project), getAssetBaselineSourceRecoveryRouteKey: () => 'key',
+    isWorkingSourceReceiptWriteBlocked: () => false, getWorkingSourceSelection: () => ({ state: 'selected', revision: 2 }),
+    getWorkingSourceVerification: () => project.workingSourceVerification.key, createWorkingSourceAttemptId: () => String(++attempts),
+    hasWorkingSourceSelectionState: yes, getWorkingSourceMembership: () => ({ facts: new Map() }),
+    getTrackedFileDedupKey: file => file.path, normalizeTrackedFilePath: name => name,
+    isBoundWatchingActivationCurrent: yes, isAcceptedProjectFilePath: yes, isScanOnSaveEmbeddedPsdFile: () => false,
+    captureProjectOperation: () => ({ current: yes, close: noop }), getWorkingSourceDiskIdentity: () => ({ size: 42 }),
+    isWorkingSourceDiskIdentityCurrent: yes, assertDependableAssetBaselineSource: noop, extractLinkedAssets: () => [],
+    getAddFilesCurrentSourceDigest: async () => { if (++reads === 1) await held.promise; return 'a'.repeat(64); },
+    invalidatePackageReviewForProject: noop, sendToRenderer: noop, retainReferencedPsdOutputs: noop,
+    finishBaselinePsdOutputs: noop, retireInterruptedWorkingSourceScan: noop,
+  });
+  include(c, 'getDormantWorkingSourceReviewFacts beginWorkingSourceScan collectWorkingSourceScanEvidence publishWorkingSourceScan ' +
+    'failWorkingSourceScan beginProjectAssetBaselineScan ensureProjectAssetBaselineScanState reserveProjectAssetBaselineScanQueue settleAssetBaselineReservation ' +
+    'cancelProjectAssetBaselineScanQueue releaseProjectAssetBaselineScan completeProjectAssetBaselineScan runBoundedScanOnOpenQueue ' +
+    'runScanOnOpen verifyRestoredWorkingSource');
+  c.add = () => c.runBoundedScanOnOpenQueue('p', [row.path], null, { current: yes },
+    { addFilesScan: true, verifySelectedSource: true, establishBaseline: false });
+  return c;
+}
+
+function liveFixture() {
+  const held = Promise.withResolvers();
+  const scope = { status: 'ready', admittedDocumentPaths: new Set(), baselineDocumentPaths: new Set() };
+  const c = drain({
+    held, scope, psInProgress: new Set(), illustratorContinuationSnapshots: new Map(),
+    watchingActivationTokens: new Map([['p', 4]]), getActiveWatchingActivationToken: () => 4,
+    getIllustratorActivationScope: () => scope, getFreshActiveWatchingProject: yes, getProjectByIdFast: yes,
+    reviseIllustratorActivationScope: (_id, next, update) => { update(next); return next; },
+    normalizeTrackedFilePath: name => name, isActiveWatchingProject: yes, logLiveAppDiagnostic: noop,
+    captureAccountCurrent: () => yes, queryIllustratorActiveState: () => held.promise,
+    clearIllustratorContinuationSnapshot: noop,
+  });
+  include(c, 'admitIllustratorSourcesForProject createPsInProgressEntry clearPsInProgressEntry pollPsForProjectCore pollPsForProject');
+  return c;
+}
+
+const file = '/synthetic/Poster.ai';
+const open = 'p42\ntREG\nn' + file;
+const running = '42 DesignApp';
+function inventoryFixture() {
+  const previous = new Map([[file, new Set([42])]]);
+  const calls = [], scans = [];
+  const c = load('getRunningDesignAppPids pollLsofForProjectCore finishLsofPoll waitForLsofIdle', {
+    previous, calls, scans, ps: [null, running], files: [null, open],
+    lsofInProgress: new Set(), lsofIdleWaiters: new Map(), designAppRunningCache: new Map([['p', true]]),
+    designFilePids: new Map([['p', previous]]), scannedDesignFiles: new Map([['p', new Set([file])]]),
+    isActiveWatchingProject: yes, getWatcherCoordinator: () => ({ isCurrent: yes }),
+    os: { homedir: () => '/synthetic' }, store: {}, SCAN_ON_OPEN_EXTENSIONS: new Set(['.ai']),
+    getFreshActiveWatchingProject: () => ({}), getDesignAppProcessIdentity: () => null,
+    isIllustratorScopedFileAllowed: yes, buildAutoCaptureFileEntry: noop, isAllowedLsofPathForApp: () => false,
+    DESIGN_APP_PROCESS_KEYWORDS: ['DesignApp'], canUseHardenedProcessFallback: () => false,
+    canUseNativeProcessWatcher: () => false, getNativeOpenFileExtensions: () => ['.ai'],
+    runScanOnOpen: async (_id, name) => { scans.push(name); await c.hold; },
+    exec: (command, _options, done) => {
+      calls.push(command);
+      done(...(command.startsWith('/bin/ps ') ? c.ps : c.files));
+    },
+  });
+  c.poll = () => new Promise(resolve => c.pollLsofForProjectCore('p', 4, resolve, 1));
+  return c;
+}
+
+function presentationFixture() {
+  const deck = { name: 'Deck.pptx', path: '/synthetic/Deck.pptx' };
+  const project = { id: 'p', files: [deck] };
+  const c = drain({
+    project, deck, structuredClone, opens: 0, closes: 0,
+    getProjectByIdFast: () => project, getProjects: () => [project],
+    getTrackedFileDedupKey: row => row.path, normalizeTrackedFilePath: name => name,
+    captureProjectOperation: () => ({ current: yes, close: noop }), isBoundWatchingActivationCurrent: yes,
+    isWorkingSourceFile: yes, isAcceptedProjectFilePath: yes, isExclusionRuleActive: () => false,
+    isUnretainedExcludedScanSource: () => false, isPresentationMediaRowOf: yes, hasIndividualAssetChoice: yes,
+    hasWorkingSourceSelectionState: yes, getWorkingSourceMembership: () => ({ facts: new Map(), choiceReviewNames: [] }),
+    ensurePresentationAssetsDir: () => '/synthetic', createWorkingMediaAttribution: () => ({ next: () => false }),
+    applyPresentationMediaOwnership: () => false, EMBEDDED_MEDIA_EXTENSIONS: new Set(),
+    PRESENTATION_ZIP_OPTIONS: {}, openPresentationArchive: async () => {
+      c.opens++;
+      await c.hold;
+      return { close: () => { c.closes++; } };
+    },
+    getInProcessZipListing: () => [], removeOwnedDirectCacheFiles: noop, scheduleDeletedProjectCacheCleanup: noop,
+    redactFigmaLogText: message => { throw new Error(message); },
+  });
+  include(c, 'presentationExtractionKey acquirePresentationExtraction cancelPresentationExtractions ' +
+    'runScanOnSavePresentation captureChoiceChangedPresentations');
+  return c;
+}
+
+function baselineFixture(selected = false) {
+  const c = sourceFixture();
+  include(c, 'getAssetBaselineObserverCohort refreshAssetBaselineQueuedKeys hasRequiredAssetBaselineWork');
+  c.project.assetBaseline = { status: 'awaiting-first-scan' };
+  Object.assign(c, {
+    hasWorkingSourceSelectionState: () => selected, isUnretainedExcludedScanSource: () => false,
+    getProjectAssetBaselineSourceKeys: () => new Set([c.row.path]), isProjectAssetBaselineSource: yes,
+    finalizeProjectAssetBaselineScan: noop,
+  });
+  c.first = () => c.runBoundedScanOnOpenQueue('p', [c.row.path], null, { current: yes }, { addFilesScan: true });
+  return c;
+}
+
+function packageFixture() {
+  const c = presentationFixture();
+  Object.assign(c, {
+    crypto: require('node:crypto'), packageInFlight: false, packageInFlightProjectId: null, handlers: {},
+    registerTrustedIpcHandler: (name, handler) => { c.handlers[name] = handler; },
+    beginPackageReviewPreparing: noop, endPackageReviewPreparing: noop,
+    figmaFirstImportRuns: new Map(), figmaHydrationRuns: new Map(), figmaPackageTransferBlocks: new Map(),
+    figmaInProgress: new Set(['p']), figmaManualScanInFlight: new Set(['p']), flushFigmaFirstImportEffects: noop,
+    getFigmaFirstImportReviewRefusal: noop, getFigmaPrePackageReadProgress: () => null,
+    retryPendingFigmaCommits: noop, capturePackageReviewAuthorization: yes, isPackageReviewAuthorizationCurrent: yes,
+    incompletePackageScans: new Set(), consumeVerifiedPsdProofActionHandoff: noop,
+    getPackageLimitResult: noop, consumePackageReviewSnapshot: () => ({ snapshot: {} }),
+    refreshWorkingSourceLocators: async () => { c.manifestCalls++; }, manifestCalls: 0,
+    projectHasUnresolvedLocalAssetBaseline: () => false, getPackageSelectionInputSignature: () => 'unchanged',
+    getRelevantPackageReviewSettings: () => ({}), selectProjectFilesForPackaging: p => p.files,
+    isDeferredFigmaAssetFile: () => false, getWorkingFileChoicePresentation: noop,
+    getWorkingFileChoiceObligations: () => ({}), getWorkingSourceContinuationPresentation: () => ({ candidates: [] }),
+    getPackageReviewManifestEntry: row => ({ name: row.name }), captureProofDependentLegacyPsdSources: () => [],
+    bindEmbeddedPsdPackageReviewResources: noop, getPackageReviewEntryStatus: () => 'ready',
+    isIllustratorPackageVerificationIncomplete: () => false, getUnsatisfiedWorkingPsdOutputEntries: () => new Set(),
+    getMismatchedPsdOutputEntries: () => [], inferProjectFileRole: () => 'source', evaluateFontHandoff: noop,
+    buildAuthoritativePackagePlan: () => ({}), getReviewedPackageFolderName: noop, getSkippedExistingPresentationMediaSuppression: noop,
+    getUnchosenChangedPresentationOutputs: () => ({ names: [] }), packageReviewFingerprintsMatch: yes,
+    areProofDependentLegacyPsdsConsistentForReview: yes, createPackageReviewResponse: (_id, manifest) => manifest,
+    createPackageReviewErrorResult: (_id, error) => ({ error }),
+  });
+  include(c, 'buildCanonicalPackageReviewManifest');
+  for (const name of ['projects:prepare-package-review', 'projects:package']) {
+    const start = main.indexOf("registerTrustedIpcHandler('" + name + "',");
+    const end = main.indexOf('\n});\n', start);
+    assert.ok(start > 0 && end > start);
+    vm.runInContext(main.slice(start, end + 4), c, { filename: name });
+  }
+  return c;
+}
+
+test('G/I: Add Files owns the receipt through both ordinary and strict live observations', async () => {
+  const c = sourceFixture();
+  const job = c.add();
+  try {
+    await tick();
+    const owner = c.workingSourceScanLeases.get('p:key');
+    const pending = c.project.workingSourceVerification.key;
+    assert.equal(c.hasInFlightPackageInputScan('p'), true);
+    assert.equal(c.hasInFlightPackageInputScan('other'), false);
+    for (const options of [{}, { verifySelectedSource: true, establishBaseline: false }]) {
+      const observed = await c.runScanOnOpen('p', c.row.path, null, null, options);
+      assert.equal(observed.skipped, 'manual-verification-active');
+      assert.equal(c.project.workingSourceVerification.key, pending);
+      assert.equal(c.workingSourceScanLeases.get('p:key'), owner);
+      assert.equal(owner.state, 'active');
+    }
+  } finally { c.held.resolve(); }
+  assert.equal((await job).outcomes[0].success, true);
+  assert.equal(c.project.workingSourceVerification.key.status, 'scanned');
+  assert.equal(c.workingSourceScanLeases.size, 0);
+  assert.equal(c.workingSourceScanOperations.size, 0);
+  assert.equal(c.hasInFlightPackageInputScan('p'), false);
+});
+
+test('G: first-baseline duplicates preserve reservations and dormant cohort evidence', async () => {
+  for (const selected of [false, true]) {
+    const c = baselineFixture(selected);
+    const job = c.first();
+    await tick();
+    const state = c.assetBaselineScans.get('p');
+    const owner = c.workingSourceScanLeases.get('p:key');
+    try {
+      const observer = await c.runScanOnOpen('p', c.row.path);
+      assert.equal(observer.success, true);
+      assert.equal(state.completedSourceKeys.has(c.row.path), !selected);
+      assert.equal(state.requiredReservations.size, 1);
+      assert.equal(c.workingSourceScanLeases.get('p:key'), owner);
+      assert.equal(c.project.workingSourceVerification.key.attempt, owner.workingSourceScan.attempt);
+    } finally { c.held.resolve(); }
+    assert.equal((await job).outcomes[0].success, true);
+    assert.equal(state.requiredReservations.size, 0);
+    assert.equal(state.inFlightBySource.size, 0);
+    assert.equal(state.completedSourceKeys.has(c.row.path), true);
+  }
+});
+
+test('G/I: Restore and Retry keep their attempts and drain, including a digest-only Restore', async () => {
+  for (const mode of ['restore', 'retry', 'digest']) {
+    const c = sourceFixture();
+    if (mode === 'digest') c.row.path = '/synthetic/Document.raw';
+    c.project.workingSourceVerification.key = { attempt: mode, selectionRevision: 2 };
+    const job = c.verifyRestoredWorkingSource('p', c.row, mode, { current: yes, adoptScope: yes }, null, mode === 'retry');
+    try {
+      await tick();
+      const owner = c.workingSourceScanLeases.get('p:key');
+      assert.equal(owner.manual, true);
+      assert.equal(await c.waitForPackageInputScans('p', 0), false);
+      if (mode !== 'digest') await c.runScanOnOpen('p', c.row.path);
+      assert.equal(owner.state, 'active');
+      assert.equal(c.project.workingSourceVerification.key.attempt, mode);
+    } finally { c.held.resolve(); }
+    await job;
+    assert.equal(c.project.workingSourceVerification.key.status, mode === 'digest' ? 'no-extractor' : 'scanned');
+    assert.equal(c.workingSourceScanOperations.size, 0);
+    assert.equal(c.workingSourceScanLeases.size, 0);
+  }
+});
+
+test('G/I: superseded cleanup cannot delete the newer lease or clear its project drain', async () => {
+  const c = sourceFixture();
+  const first = c.add();
+  await tick();
+  const old = c.workingSourceScanLeases.get('p:key');
+  const next = Promise.withResolvers();
+  c.getAddFilesCurrentSourceDigest = async () => { await next.promise; return 'b'.repeat(64); };
+  const second = c.add();
+  try {
+    await tick();
+    const replacement = c.workingSourceScanLeases.get('p:key');
+    assert.notEqual(replacement, old);
+    assert.equal(old.reason, 'newer-source-scan');
+    assert.equal((await first).outcomes[0].success, false);
+    c.held.resolve();
+    await tick();
+    assert.equal(c.workingSourceScanLeases.get('p:key'), replacement);
+    assert.equal(c.hasInFlightPackageInputScan('p'), true);
+  } finally { c.held.resolve(); next.resolve(); }
+  assert.equal((await second).outcomes[0].success, true);
+  assert.equal(c.workingSourceScanOperations.size, 0);
+  assert.equal(c.workingSourceScanLeases.size, 0);
+});
+
+test('I: timed-out or cancelled Add Files work holds both drains through physical settlement', async () => {
+  for (const reason of ['timeout', 'operation-cancelled']) {
+    const c = sourceFixture();
+    const job = c.add();
+    try {
+      await tick();
+      c.workingSourceScanLeases.get('p:key').cancel(reason);
+      const result = await job;
+      assert.equal(result.outcomes[0].error, reason === 'timeout' ? 'add_files_scan_timeout' : 'stale_project_operation');
+      assert.equal(await c.waitForPackageInputScans('p', 0), false);
+      c.BACKGROUND_WATCHER_DRAIN_TIMEOUT_MS = 0;
+      assert.equal(await c.pauseWatcherCoordinatorForPackage('p'), false);
+      c.resumeWatcherCoordinatorAfterPackage('p');
+    } finally { c.held.resolve(); }
+    await tick();
+    assert.equal(await c.waitForPackageInputScans('p', 0), true);
+    assert.notEqual(c.project.workingSourceVerification.key.status, 'scanned');
+    assert.equal(c.workingSourceScanLeases.size, 0);
+    assert.equal(c.workingSourceScanOperations.size, 0);
+  }
+});
+
+test('E: explicit admission inside a ticket starts a tracked refresh, and package pause prevents another', async () => {
+  const c = liveFixture();
+  const coordinator = c.getWatcherCoordinator('p');
+  const ticket = coordinator.tryStart('p', 'admission');
+  const revised = c.admitIllustratorSourcesForProject('p', ['/synthetic/Poster.ai']);
+  assert.equal(revised, c.scope);
+  assert.equal(revised.admittedDocumentPaths.has('/synthetic/Poster.ai'), true);
+  coordinator.finish('p', ticket);
+  const entry = c.psInProgressEntries.get('p');
+  assert.equal(entry.activationToken, 4);
+  assert.equal(await c.waitForPackageInputScans('p', 0), false);
+  assert.equal(await c.waitForPackageInputScans('other', 0), true);
+  c.BACKGROUND_WATCHER_DRAIN_TIMEOUT_MS = 0;
+  assert.equal(await c.pauseWatcherCoordinatorForPackage('p'), false);
+  c.held.resolve({ stale: true });
+  await entry.wait();
+  c.admitIllustratorSourcesForProject('p', []);
+  assert.equal(c.psInProgressEntries.size, 0);
+  c.resumeWatcherCoordinatorAfterPackage('p');
+  assert.equal(await c.waitForPackageInputScans('p', 0), true);
+});
+
+test('E: a deferred live poll retains requesting account authority and completion semantics', async () => {
+  const c = liveFixture();
+  const ticket = Promise.withResolvers();
+  let active = true;
+  c.captureAccountCurrent = () => () => active;
+  c.runBackgroundWatcherOperation = async (_id, kind, work, options) => {
+    assert.equal(kind, 'live-app');
+    assert.equal(options.awaitDeferred, true);
+    await ticket.promise;
+    return work(0);
+  };
+  let queries = 0;
+  c.queryIllustratorActiveState = async () => { queries++; return { stale: true }; };
+  const poll = c.pollPsForProject('p', 4);
+  active = false;
+  ticket.resolve();
+  await poll;
+  assert.equal(queries, 0);
+  assert.equal(c.psInProgressEntries.size, 0);
+});
+
+test('I: direct presentation reads block Package, while a choice review can only return a hold', async () => {
+  const c = packageFixture();
+  const gate = Promise.withResolvers();
+  c.hold = gate.promise;
+  c.PACKAGE_SCAN_WAIT_TIMEOUT_MS = 0;
+  const reading = c.runScanOnSavePresentation('p', c.deck.path);
+  try {
+    await tick();
+    assert.equal(c.opens, 1);
+    assert.equal(c.hasInFlightPackageInputScan('p'), true);
+    assert.equal(c.hasInFlightPackageInputScan('other'), false);
+    assert.equal((await c.handlers['projects:package'](null, 'p')).error, 'package_scan_in_flight');
+    assert.equal(c.packageInFlight, false);
+    assert.equal(c.manifestCalls, 0);
+    const review = await c.handlers['projects:prepare-package-review'](null, 'p');
+    assert.equal(review.materializable, false);
+    assert.equal(review.token, undefined);
+    assert.match(review.packageMessage, /cannot carry your earlier Include or Exclude/);
+    assert.equal(c.opens, 1);
+    c.hasIndividualAssetChoice = () => false;
+    assert.equal((await c.handlers['projects:prepare-package-review'](null, 'p')).error, 'package_scan_in_flight');
+  } finally { gate.resolve(); await reading; }
+  assert.equal(c.closes, 1);
+  assert.equal(c.hasInFlightPackageInputScan('p'), false);
+});
+
+test('I: pre-scan, review and package do not drain themselves or the independent Figma read lane', async () => {
+  const c = packageFixture();
+  c.PACKAGE_SCAN_WAIT_TIMEOUT_MS = 0;
+  c.scanInFlight.add('p');
+  assert.equal(await c.pauseWatcherCoordinatorForPackage('p'), true);
+  assert.equal(await c.captureChoiceChangedPresentations('p', c.captureProjectOperation()), true);
+  c.resumeWatcherCoordinatorAfterPackage('p');
+  assert.equal(await c.waitForPackageInputScans('p', 0), false);
+  c.scanInFlight.delete('p');
+  c.figmaCommitInProgress.add('p');
+  assert.equal(await c.waitForPackageInputScans('p', 0), false);
+  c.figmaCommitInProgress.delete('p');
+  const manifest = await c.handlers['projects:prepare-package-review'](null, 'p');
+  assert.equal(manifest.materializable, true);
+  assert.equal(c.closes, 2);
+  assert.equal(c.runningSaveScans.size, 0);
+  c.consumePackageReviewSnapshot = () => ({ snapshot: { manifestKey: manifest.manifestKey } });
+  c.inspectPrivatePackageDestination = () => ({ folderName: 'synthetic' });
+  c.createPackageDestinationReviewChangedResult = () => ({ reached: 'destination-check' });
+  assert.equal((await c.handlers['projects:package'](null, 'p')).reached, 'destination-check');
+  assert.equal(c.manifestCalls, 2);
+  assert.equal(c.packageInFlight, false);
+});
+
+test('J: successful empty inventories close once, hold lsof through the parser, and allow reopening', async () => {
+  for (const kind of ['quit', 'empty', 'native-exit', 'native-empty']) {
+    const c = inventoryFixture();
+    if (kind === 'quit') c.ps = [null, '10 Other'];
+    if (kind === 'empty') c.files = [null, ''];
+    if (kind.startsWith('native')) {
+      const client = {
+        runningApps: async () => ({ apps: [{ pid: 42, command: 'DesignApp' }] }),
+        openFiles: async () => kind === 'native-exit'
+          ? { complete: false, files: [], failedPids: [42], pidErrors: { 42: 'esrch' } }
+          : { complete: true, files: [] },
+      };
+      c.canUseNativeProcessWatcher = yes;
+      c.nativeWatcherBridge = {
+        getNativeRunningDesignApps: (keywords, ms) => bridge.getNativeRunningDesignApps(keywords, ms, { client }),
+        pollNativeOpenFilesPartial: (pids, ms) => bridge.pollNativeOpenFilesPartial(pids, ms, { client }),
+      };
+    }
+    const gate = Promise.withResolvers();
+    c.hold = gate.promise;
+    const poll = c.poll();
+    const idle = c.waitForLsofIdle('p');
+    try {
+      await tick();
+      assert.deepEqual(c.scans, [file], kind);
+      assert.equal(c.previous.get(file).size, 0);
+      assert.equal(c.lsofInProgress.has('p'), true);
+      if (kind === 'quit') assert.deepEqual(c.calls, ['/bin/ps ax -o pid= -o command= 2>/dev/null']);
+      if (kind === 'empty') assert.equal(c.calls[1], '/usr/sbin/lsof -F ptn -p 42 2>/dev/null');
+    } finally { gate.resolve(); await Promise.all([poll, idle]); }
+    assert.equal(c.lsofInProgress.size, 0);
+    await c.poll();
+    assert.deepEqual(c.scans, [file]);
+    c.canUseNativeProcessWatcher = () => false;
+    c.ps = [null, running];
+    c.files = [null, open];
+    await c.poll();
+    assert.deepEqual(c.scans, [file, file]);
+    assert.equal(c.previous.get(file).has(42), true);
+  }
+});
+
+test('J: failed, partial, missing and stale inventories cannot retire prior PIDs', async () => {
+  for (const [source, error, stdout] of [
+    ['ps', { killed: true }, ''], ['ps', { code: 'ETIMEDOUT' }, running], ['ps', null, null],
+    ['files', { code: 1 }, ''], ['files', { code: 'EPERM' }, 'p42'], ['files', { killed: true }, 'p42'],
+    ['files', { code: 'ENOENT' }, ''], ['files', null, null], ['stale', null, ''],
+  ]) {
+    const c = inventoryFixture();
+    const before = c.previous.get(file);
+    c.files = [null, 'p42'];
+    c[source] = [error, stdout];
+    if (source === 'stale') c.getWatcherCoordinator = () => ({ isCurrent: () => false });
+    await c.poll();
+    assert.equal(c.previous.get(file), before);
+    assert.equal(c.designAppRunningCache.get('p'), true);
+    assert.equal(c.lsofInProgress.size, 0);
+    assert.deepEqual(c.scans, []);
+  }
+});
+
+test('J: native partial retry failure protects only unreadable owners, including shared files', async () => {
+  const c = inventoryFixture();
+  const other = '/synthetic/Other.ai';
+  c.previous.set(other, new Set([43]));
+  c.canUseNativeProcessWatcher = yes;
+  let healthyText = open.replace('p42', 'p43');
+  c.nativeWatcherBridge = {
+    getNativeRunningDesignApps: async () => ({ pids: [42, 43], pidToCmd: new Map() }),
+    pollNativeOpenFilesPartial: async () => ({ lsofText: healthyText, retryPids: [42] }),
+    getLsofReportedPids: bridge.getLsofReportedPids,
+  };
+  c.files = [{ code: 'EPERM' }, 'p42'];
+  await c.poll();
+  assert.deepEqual(c.scans, [other]);
+  assert.equal(c.previous.get(file).has(42), true);
+  healthyText = 'p43';
+  await c.poll();
+  assert.deepEqual(c.scans, [other]);
+  c.files = [null, 'p42'];
+  await c.poll();
+  assert.deepEqual(c.scans, [other, file]);
+});

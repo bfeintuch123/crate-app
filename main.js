@@ -6800,6 +6800,22 @@ const workingSourceScanLeases = new Map();
 // its awaited IO/transaction retirement settles, including on paused projects.
 const workingSourceScanOperations = new Set();
 
+function trackPackageInputMutation(projectId, promise) {
+  const operation = { projectId };
+  workingSourceScanOperations.add(operation);
+  const release = () => workingSourceScanOperations.delete(operation);
+  promise.then(release, release);
+  return promise;
+}
+
+// The bounded result can precede the end of the worker's cleanup. Transfer
+// that remainder to the project before the caller releases its own claim.
+async function runBoundedPackageInputScan(projectId, work, options) {
+  const outcome = await runBoundedAddFilesScan(work, options);
+  if (outcome.timedOut || outcome.cancelled) trackPackageInputMutation(projectId, outcome.settled);
+  return outcome;
+}
+
 function getDormantWorkingSourceReviewFacts(record) {
   if (record?.status === 'pending' && record.pendingReviewFacts) return record.pendingReviewFacts;
   const status = record?.status;
@@ -7714,7 +7730,7 @@ async function refreshWorkingSourceVerification(projectId, { statOnly = false } 
 }
 
 async function verifyRestoredWorkingSource(projectId, file, attempt, operation, excludedPreparation = null, selectedInDesignRetry = false) {
-  const lifecycle = {};
+  const lifecycle = { projectId };
   workingSourceScanOperations.add(lifecycle);
   try {
     const key = getAssetBaselineSourceRecoveryRouteKey({ id: projectId }, file);
@@ -7733,9 +7749,10 @@ async function verifyRestoredWorkingSource(projectId, file, attempt, operation, 
         return;
       }
       const outcome = await runBoundedAddFilesScan(async lease => {
-        const scanLifecycle = {};
+        const scanLifecycle = { projectId };
         workingSourceScanOperations.add(scanLifecycle);
         const leaseKey = projectId + ':' + key;
+        lease.manual = true;
         workingSourceScanLeases.set(leaseKey, lease);
         try {
           const identity = getWorkingSourceDiskIdentity(file);
@@ -8143,7 +8160,8 @@ async function collectInDesignRecoveryReceipt(projectId, source, operation, iden
   const { verifyInDesignRecovery } = require('./parsers/working-source-recovery-core');
   const outcome = await verifyInDesignRecovery({ filePath: source.path, capability: operation, timeoutMs: 30000 }, {
     getWorkingSourceDiskIdentity, getAddFilesCurrentSourceDigest, assertDependableAssetBaselineSource,
-    extractLinkedAssets, collectWorkingSourceScanEvidence, runBoundedAddFilesScan,
+    extractLinkedAssets, collectWorkingSourceScanEvidence,
+    runBoundedAddFilesScan: (work, options) => runBoundedPackageInputScan(projectId, work, options),
   });
   if (outcome.dirtyObservation && operation.current()) {
     const dirty = outcome.dirtyObservation;
@@ -10917,7 +10935,7 @@ async function runBoundedScanOnOpenQueue(projectId, sourcePaths, activationToken
           }
           continue;
         }
-        const scanOutcome = await runBoundedAddFilesScan(
+        const scanOutcome = await runBoundedPackageInputScan(projectId,
           async scanLease => {
             const releaseScanLease = options.onScanLease?.(scanLease);
             const releaseOnCancel = scanLease.onCancel(() => releaseScanLease?.());
@@ -14637,6 +14655,7 @@ async function pauseWatcherCoordinatorForPackage(projectId) {
   const coordinator = getWatcherCoordinator(projectId);
   clearDeferredWatcherOperations(projectId, 'package-scan');
   coordinator.beginPackageScan(projectId);
+  const deadline = Date.now() + BACKGROUND_WATCHER_DRAIN_TIMEOUT_MS;
   let timeoutId = null;
   const drained = await Promise.race([
     Promise.all([
@@ -14649,7 +14668,16 @@ async function pauseWatcherCoordinatorForPackage(projectId) {
     }),
   ]);
   if (timeoutId) clearTimeout(timeoutId);
-  return drained;
+  // Recheck after the initial snapshot: a verification can hand off to a
+  // presentation reader, or time out with its physical work still retiring.
+  // The pre-package scan already owns scanInFlight here.
+  if (!drained) return false;
+  while (typeof hasActivePackageInputMutation === 'function' && hasActivePackageInputMutation(projectId)) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return false;
+    await new Promise(resolve => setTimeout(resolve, Math.min(200, remaining)));
+  }
+  return true;
 }
 
 function resumeWatcherCoordinatorAfterPackage(projectId) {
@@ -16253,7 +16281,8 @@ const LAST_USED_POLL_MS = 10000;      // 10 seconds
 function getRunningDesignAppPids(callback) {
   const runLegacyPs = () => {
     const onPsOutput = (err, stdout) => {
-      if (err && !stdout) { callback([], new Map()); return; }
+      // Only a complete process list can establish that every app quit.
+      if (err || typeof stdout !== 'string') { callback(null, new Map()); return; }
       const pids = [];
       const pidToCmd = new Map(); // v2.5.3: PID → command string for lsof image filtering
       for (const line of stdout.trim().split('\n')) {
@@ -16308,17 +16337,17 @@ function pollLsofForProjectCore(projectId, activationToken = null, onComplete = 
       finishLsofPoll(projectId, onComplete);
       return;
     }
-    designAppRunningCache.set(projectId, pids.length > 0); // v2.4.2: per-project
-    if (pids.length === 0) {
+    if (!Array.isArray(pids)) {
       finishLsofPoll(projectId, onComplete);
       return;
     }
+    designAppRunningCache.set(projectId, pids.length > 0); // v2.4.2: per-project
 
     const home = os.homedir();
 
     // Filter to valid numeric PIDs only, then join
     const validPids = pids.filter(p => Number.isInteger(p) && p > 0);
-    if (validPids.length === 0) { finishLsofPoll(projectId, onComplete); return; }
+    if (validPids.length !== pids.length) { finishLsofPoll(projectId, onComplete); return; }
     const pidArg = validPids.join(',');
     // v1.3.20: Use lsof -F (machine-readable) output instead of columnar format.
     // The old columnar parser split lines on whitespace, which broke for any app
@@ -16336,8 +16365,10 @@ function pollLsofForProjectCore(projectId, activationToken = null, onComplete = 
     const handleLsofOutput = async (err, stdout, unreadablePids = null) => {
       const parserScans = [];
       try {
+      // macOS lsof also uses exit 1 for errors. Neither an empty result on
+      // failure nor partial output from a killed child proves a close.
       if (
-        !stdout ||
+        err || typeof stdout !== 'string' ||
         !isActiveWatchingProject(projectId, activationToken) ||
         (watcherGeneration !== null && !getWatcherCoordinator(projectId).isCurrent(projectId, watcherGeneration))
       ) return;
@@ -16430,6 +16461,11 @@ function pollLsofForProjectCore(projectId, activationToken = null, onComplete = 
         }
       }
       for (const [filePath, pids] of currentPollFiles) {
+        // A second app may still have the same file open. Don't lose its
+        // unknown PID just because another owner was readable this tick.
+        if (unreadablePids?.size) {
+          for (const pid of prevPids.get(filePath) || []) if (unreadablePids.has(pid)) pids.add(pid);
+        }
         prevPids.set(filePath, pids);
       }
 
@@ -16441,7 +16477,7 @@ function pollLsofForProjectCore(projectId, activationToken = null, onComplete = 
         parserScans.push(runScanOnOpen(projectId, filePath, activationToken).catch(() => null));
       }
 
-      if (watcherGeneration !== null && !getWatcherCoordinator(projectId).isCurrent(projectId, watcherGeneration)) {
+      if (!stdout.trim() || (watcherGeneration !== null && !getWatcherCoordinator(projectId).isCurrent(projectId, watcherGeneration))) {
         return;
       }
 
@@ -16664,6 +16700,9 @@ function pollLsofForProjectCore(projectId, activationToken = null, onComplete = 
       lsofOutputHandled = true;
       return handleLsofOutput(err, stdout, unreadablePids);
     };
+    // A successful process query with no design apps is an empty inventory.
+    // Use the same close detection and child-parser drain without spawning lsof.
+    if (validPids.length === 0) return handleLsofOutputOnce(null, '');
     // Production (real child_process builtins): hardened execFile lsof, no shell,
     // no DNS / port lookups, no blocking stat calls, 16 MiB output ceiling.
     // Mock-double test suites keep the exact legacy exec string.
@@ -16690,11 +16729,11 @@ function pollLsofForProjectCore(projectId, activationToken = null, onComplete = 
           if (partial.retryPids.length === 0) return handleLsofOutputOnce(null, partial.lsofText);
           // Re-read only the PIDs libproc could not inventory; healthy PIDs keep
           // their native result. A PID lsof also cannot read stays unreadable.
-          runShellLsof(partial.retryPids, (_retryErr, retryOut) => {
+          runShellLsof(partial.retryPids, (retryErr, retryOut) => {
             let combined = partial.lsofText;
             let unreadable = new Set(partial.retryPids);
             try {
-              const retryText = typeof retryOut === 'string' ? retryOut : '';
+              const retryText = !retryErr && typeof retryOut === 'string' ? retryOut : '';
               const readable = nativeWatcherBridge.getLsofReportedPids(retryText);
               unreadable = new Set(partial.retryPids.filter(pid => !readable.has(pid)));
               combined = [partial.lsofText, retryText.trim()].filter(Boolean).join('\n');
@@ -26151,7 +26190,13 @@ function admitIllustratorSourcesForProject(projectId, filePaths) {
   const revised = reviseIllustratorActivationScope(projectId, scope, next => {
     if (next.status === 'failed-closed') next.status = 'recovering-explicit'; for (const documentPath of (filePaths || []).map(normalizeTrackedFilePath).filter(Boolean)) { next.admittedDocumentPaths.add(documentPath); next.baselineDocumentPaths.delete(documentPath); }
   });
-  if (revised && revised.status === 'ready') pollPsForProjectCore(projectId, activationToken, null);
+  // Admission is synchronous and may already own a watcher ticket. The core
+  // registers its own psInProgressEntries lease before yielding. Both package
+  // drains count it, without queueing behind (or awaiting) the caller.
+  if (revised?.status === 'ready') {
+    const state = getWatcherCoordinator(projectId).snapshot(projectId);
+    if (!state.cancelled && !state.packageScanActive) pollPsForProjectCore(projectId, activationToken, null);
+  }
   return revised;
 }
 function admitIllustratorRelationshipPathsForProject(projectId, sourcePath, linkedPaths) {
@@ -30698,6 +30743,7 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
   const scanLease = options.addFilesAttempt || options.workingSourceLease;
   let baselineScan = null;
   let workingScan = null;
+  let baselineObserverOnly = false;
   // An optional per-check project read (openProjectCheckRead) is passed through
   // explicitly; every caller without one reads the store as before.
   const parentCurrent = (read = null) => isBoundWatchingActivationCurrent(projectId, activationToken, read) &&
@@ -30709,10 +30755,10 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
     const checkRead = read ? projectCheckReadFor(read, projectId) : null;
     return checkRead ? checkRead.project : getProjects().find(project => project.id === projectId);
   };
-  const isCurrent = (read = null) => parentCurrent(read) && (!workingScan ||
-    (!options.workingSourceAttempt && options.verifySelectedSource !== true &&
-      !hasWorkingSourceSelectionState(checkedProject(read))) ||
-    workingScan.current(read)) &&
+  const isCurrent = (read = null) => parentCurrent(read) &&
+    (!baselineObserverOnly || !hasWorkingSourceSelectionState(checkedProject(read))) &&
+    (!workingScan || (!options.workingSourceAttempt && options.verifySelectedSource !== true &&
+      !hasWorkingSourceSelectionState(checkedProject(read))) || workingScan.current(read)) &&
     (!baselineScan || (!baselineScan.cancelled && assetBaselineScans.get(projectId) === baselineScan.state));
   const ext = path.extname(filePath).toLowerCase();
   if (!SCAN_ON_OPEN_EXTENSIONS.has(ext)) { if (ownsOperation) operation?.close(); return; }
@@ -30740,15 +30786,38 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
     if (ownsOperation) operation?.close();
     return { success: true, skipped: 'source-excluded' };
   }
-  workingScan = beginWorkingSourceScan(projectId, filePath, parentCurrent, options.workingSourceAttempt, excludedPreparation);
+  // Reserve only after checking ownership: beginWorkingSourceScan itself
+  // replaces the receipt attempt. Live-app discovery can also request strict
+  // verification, so verifySelectedSource alone does not imply user intent.
+  const manual = options.addFilesScan === true || !!options.workingSourceAttempt || options.manualSourcePath === filePath;
+  if (!manual && sourceRow && workingSourceScanLeases.size) {
+    const key = getAssetBaselineSourceRecoveryRouteKey(currentProject, sourceRow);
+    const owner = key && workingSourceScanLeases.get(projectId + ':' + key);
+    if (owner?.manual && owner.state === 'active' && owner.current()) {
+      // A dormant first-baseline cohort still accepts independent observers.
+      // They may contribute baseline evidence, never replace the manual
+      // receipt, and lose authority if selection engages during the read.
+      baselineObserverOnly = !verificationScan && !owner.verificationScan && !!owner.baselineScan &&
+        options.establishBaseline !== false && currentProject.assetBaseline?.status === 'awaiting-first-scan';
+      if (!baselineObserverOnly) {
+        if (ownsOperation) operation?.close();
+        return { success: true, skipped: 'manual-verification-active' };
+      }
+    }
+  }
+  if (!baselineObserverOnly) {
+    workingScan = beginWorkingSourceScan(projectId, filePath, parentCurrent, options.workingSourceAttempt, excludedPreparation);
+  }
   scanLease.workingSourceScan = workingScan;
   if ((options.workingSourceAttempt || options.verifySelectedSource === true) && !workingScan) return { success: false, error: 'stale_project_operation' };
-  const scanLifecycle = {};
+  const scanLifecycle = { projectId };
   workingSourceScanOperations.add(scanLifecycle);
   const leaseKey = workingScan && projectId + ':' + workingScan.key;
   if (leaseKey) {
     const previousLease = workingSourceScanLeases.get(leaseKey);
     if (verificationScan && previousLease !== scanLease) previousLease?.cancel('newer-source-scan');
+    scanLease.manual = manual;
+    scanLease.verificationScan = verificationScan;
     workingSourceScanLeases.set(leaseKey, scanLease);
   }
   baselineScan = options.establishBaseline === false
@@ -30757,7 +30826,7 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
       allowPaused: options.allowPausedBaseline === true,
       baselineReservation: options.baselineReservation,
     });
-  if (options.baselineReservation && !baselineScan) {
+  if ((options.baselineReservation || baselineObserverOnly) && !baselineScan) {
     workingSourceScanOperations.delete(scanLifecycle);
     if (leaseKey && workingSourceScanLeases.get(leaseKey) === scanLease) workingSourceScanLeases.delete(leaseKey);
     publishWorkingSourceScan(workingScan, { status: 'failed', reason: 'stale-baseline-reservation', unresolved: [{ reason: 'stale-baseline-reservation' }] });
@@ -30796,7 +30865,7 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
   const parserHashesSource = strictScan && (ext === '.psd' ||
     (options.addFilesAttempt && REGEX_SOURCE_EXTENSIONS.has(ext)));
   try {
-    if (workingScan && !parserHashesSource) sourceFingerprint = await getAddFilesCurrentSourceDigest(filePath, scanLease, sourceIdentity);
+    if ((workingScan || baselineObserverOnly) && !parserHashesSource) sourceFingerprint = await getAddFilesCurrentSourceDigest(filePath, scanLease, sourceIdentity);
   } catch (error) {
     if (baselineScan || verificationScan || !isCurrent()) throw error;
     // A side-ledger refusal must not tighten legacy capture admission.
@@ -32033,7 +32102,7 @@ function acquirePresentationExtraction(projectId, presentationPath) {
     });
   }
   const turn = {
-    projectId, waiters: new Set(), cancelled: false, stop: null,
+    projectId, presentationPath, waiters: new Set(), cancelled: false, stop: null,
     release() {
       if (presentationExtractions.get(key) !== turn) return;
       turn.stop = null;
@@ -32861,7 +32930,7 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
   const activation = activateSingleWatchingProject(projectId, settings, { preserveWatchStartedAt });
   if (!activation) return null;
   const { activationToken, projectSnapshot } = activation;
-  await initializeIllustratorActivationScope(projectId, activationToken);
+  await trackPackageInputMutation(projectId, initializeIllustratorActivationScope(projectId, activationToken));
   if (!getFreshActiveWatchingProject(projectId, activationToken)) return null;
 
   // Replace any prior watcher before the initial lsof snapshot, then account
@@ -34262,7 +34331,7 @@ registerTrustedIpcHandler('projects:accept-pending', async (event, projectId, fi
         baselineSources,
         operation.activationToken,
         operation,
-        { allowPausedBaseline: true }
+        { allowPausedBaseline: true, manualSourcePath: acceptedSourceForScan.path }
       );
       if (scanReport.cancelled) return null;
       if (!operation.current()) return null;
@@ -36628,20 +36697,50 @@ function findEmbeddedPsdLinkedFileMatch(file, linkedFiles) {
   return matches.length === 1 ? matches[0] : null;
 }
 
-// A Figma read on the read lane is never counted: only a commit, which is
-// short, holds the package drain.
-function hasInFlightPackageInputScan(projectId) {
-  return scanInFlight.has(projectId) ||
-    hasInFlightAssetBaselineScan(projectId) ||
-    figmaCommitInProgress.has(projectId);
+// Use the owners' lifetimes, not the replaceable source lease or a snapshot
+// of its promise. In particular the inner workingSourceScanOperations entry
+// survives a bounded scan's timeout/cancellation until its work settles.
+function hasActivePackageInputMutation(projectId, pendingReviewDeckKeys = null) {
+  if (psInProgressEntries.has(projectId) || workingFileChoiceOperations.has(projectId) ||
+      (activeAddFilesOperations.has(projectId) && !pendingNativeAddFilesPickers.has(projectId))) return true;
+  for (const operation of workingSourceScanOperations) {
+    if (operation.projectId === projectId) return true;
+  }
+  for (const turn of presentationExtractions.values()) {
+    if (turn.projectId !== projectId) continue;
+    if (pendingReviewDeckKeys) {
+      // Report the existing choice hold without ever declaring this reader
+      // drained. Pin it even if the reader releases before the planner runs.
+      const project = getProjectByIdFast(projectId);
+      const excluded = new Set(project?.excludedAssetKeys || []);
+      if (project?.files?.some(row => row.presentationChoiceSuperseded === undefined &&
+          isPresentationMediaRowOf(project, row, turn.presentationPath) && hasIndividualAssetChoice(project, row, excluded))) {
+        pendingReviewDeckKeys.add(normalizeTrackedFilePath(turn.presentationPath));
+      }
+    }
+    return true;
+  }
+  return runningSaveScans.has(projectId);
 }
 
-async function waitForPackageInputScans(projectId, timeoutMs = PACKAGE_SCAN_WAIT_TIMEOUT_MS) {
+// A Figma read on the read lane is never counted: only a commit, which is
+// short, holds the package drain.
+function hasInFlightPackageInputScan(projectId, pendingReviewDeckKeys = null) {
+  return scanInFlight.has(projectId) ||
+    hasInFlightAssetBaselineScan(projectId) ||
+    figmaCommitInProgress.has(projectId) ||
+    (typeof hasActivePackageInputMutation === 'function' && hasActivePackageInputMutation(projectId, pendingReviewDeckKeys));
+}
+
+async function waitForPackageInputScans(projectId, timeoutMs = PACKAGE_SCAN_WAIT_TIMEOUT_MS, pendingReviewDeckKeys = null) {
   const scanWaitStart = Date.now();
-  while (hasInFlightPackageInputScan(projectId) && Date.now() - scanWaitStart < timeoutMs) {
-    await new Promise(resolve => setTimeout(resolve, 200));
+  while (hasInFlightPackageInputScan(projectId, pendingReviewDeckKeys)) {
+    if (pendingReviewDeckKeys?.size) return false;
+    const remaining = timeoutMs - (Date.now() - scanWaitStart);
+    if (remaining <= 0) return false;
+    await new Promise(resolve => setTimeout(resolve, Math.min(200, remaining)));
   }
-  return !hasInFlightPackageInputScan(projectId);
+  return true;
 }
 
 function packageReviewStatValue(value) {
@@ -38983,7 +39082,10 @@ registerTrustedIpcHandler('projects:prepare-package-review', async (event, proje
     return { error: 'package_in_flight' };
   }
   const scanWaitStartedAt = Date.now();
-  if (!await waitForPackageInputScans(projectId)) {
+  const pendingReviewDeckKeys = new Set();
+  // An active reader with earlier media choices gets the existing blocked
+  // review. The pinned deck forces a non-materializable manifest, never a token.
+  if (!await waitForPackageInputScans(projectId, PACKAGE_SCAN_WAIT_TIMEOUT_MS, pendingReviewDeckKeys) && !pendingReviewDeckKeys.size) {
     if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(projectId, preScanProofToken);
     // A package scan still waiting on a long Figma read says so.
     const figmaReadBytes = getFigmaPrePackageReadProgress(projectId);
@@ -39008,7 +39110,6 @@ registerTrustedIpcHandler('projects:prepare-package-review', async (event, proje
   }
   // List changed presentation media for review. If a capture already owns
   // the deck, block this review without waiting for it or reading it twice.
-  const pendingReviewDeckKeys = new Set();
   const captureOperation = captureProjectOperation(projectId);
   if (captureOperation) {
     try {
