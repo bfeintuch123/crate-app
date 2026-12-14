@@ -9,6 +9,10 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const DEV_BINARY_PATH = path.resolve(__dirname, '..', 'native', 'bin', 'crate-helper');
+// Mirror the Swift serial queue. Only admitted work gets a transport timer.
+// A backlog must never kill the shared process just because a request waited.
+const HEAVY_OPS = new Set(['parse_psd', 'extract_psd_embedded', 'parse_pdf_ai']);
+const MAX_WAITING_HEAVY_OPS = 32;
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 const MAX_STDOUT_LINE_BYTES = 64 * 1024 * 1024;
 const MAX_STDOUT_LINE_CHARS = MAX_STDOUT_LINE_BYTES;
@@ -111,6 +115,8 @@ class NativeHelperClient {
     this.maxStdoutLineBytes = validBytes ?? validChars ?? MAX_STDOUT_LINE_BYTES;
     this.maxStdoutLineChars = this.maxStdoutLineBytes;
     this.session = null;
+    this.heavyQueue = [];
+    this.heavyRunning = false;
     this.nextId = 1;
     this.availabilityCache = null;
     this.unexpectedExitTimes = [];
@@ -311,6 +317,33 @@ class NativeHelperClient {
   _onSessionEnd() {}
 
   call(op, payload = {}, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS) {
+    if (!HEAVY_OPS.has(op)) return this._dispatch(op, payload, timeoutMs);
+    if (this.heavyQueue.length >= MAX_WAITING_HEAVY_OPS) {
+      return Promise.reject(Object.assign(new Error('native_helper_busy'), { code: 'native_helper_busy' }));
+    }
+    return new Promise((resolve, reject) => {
+      this.heavyQueue.push({ op, payload, timeoutMs, resolve, reject });
+      if (!this.heavyRunning) void this._drainHeavyQueue();
+    });
+  }
+
+  async _drainHeavyQueue() {
+    this.heavyRunning = true;
+    try {
+      while (this.heavyQueue.length) {
+        const request = this.heavyQueue.shift();
+        try {
+          request.resolve(await this._dispatch(request.op, request.payload, request.timeoutMs));
+        } catch (error) {
+          request.reject(error);
+        }
+      }
+    } finally {
+      this.heavyRunning = false;
+    }
+  }
+
+  _dispatch(op, payload, timeoutMs) {
     const session = this._ensureSession();
     const { child } = session;
     const id = this.nextId++;
@@ -350,12 +383,17 @@ class NativeHelperClient {
     return this.call('ping');
   }
 
-  parsePsd(filePath, { includeDigest = false, maxFileBytes = null, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS } = {}) {
+  parsePsd(filePath, { includeDigest = false, includeEmbeddedDigests = false, maxFileBytes = null, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS } = {}) {
     const payload = { filePath, includeDigest };
+    if (includeEmbeddedDigests) payload.includeEmbeddedDigests = true;
     if (maxFileBytes !== null && maxFileBytes !== undefined) {
       payload.maxFileBytes = maxFileBytes;
     }
     return this.call('parse_psd', payload, timeoutMs);
+  }
+
+  extractPsdEmbedded(params, timeoutMs = 30_000) {
+    return this.call('extract_psd_embedded', params, timeoutMs);
   }
 
   parsePdfAi(filePath, { includeDigest = false, decompressStreams = true, maxFileBytes = null, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS } = {}) {
@@ -397,6 +435,7 @@ class NativeHelperClient {
   }
 
   async shutdown() {
+    for (const request of this.heavyQueue.splice(0)) request.reject(new Error('native_helper_shutdown'));
     const session = this.session;
     if (!session || !session.child) return;
     const { child } = session;

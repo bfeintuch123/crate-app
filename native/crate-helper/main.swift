@@ -40,6 +40,7 @@ struct CrateHelperMain {
     ]
     static let heavyParseOps: Set<String> = [
         "parse_psd",
+        "extract_psd_embedded",
         "parse_pdf_ai",
     ]
 
@@ -142,13 +143,24 @@ struct CrateHelperMain {
                 let result = try PsdParser.parse(
                     filePath: filePath,
                     includeDigest: includeDigest,
-                    maxFileBytes: maxFileBytes
+                    maxFileBytes: maxFileBytes,
+                    includeEmbeddedDigests: (req["includeEmbeddedDigests"] as? Bool) ?? false
                 )
                 return ["id": reqId, "ok": true, "result": result]
             } catch let err as HelperError {
                 return ["id": reqId, "ok": false, "error": err.code]
             } catch {
                 return ["id": reqId, "ok": false, "error": "psd_parse_failed"]
+            }
+
+        case "extract_psd_embedded":
+            do {
+                let result = try PsdParser.extractEmbedded(req)
+                return ["id": reqId, "ok": true, "result": result]
+            } catch let err as HelperError {
+                return ["id": reqId, "ok": false, "error": err.code]
+            } catch {
+                return ["id": reqId, "ok": false, "error": "psd_extract_failed"]
             }
 
         case "parse_pdf_ai":

@@ -2,7 +2,7 @@
 'use strict';
 const path = require('node:path');
 const { BaseParser } = require('./base');
-const { sendPsdRecords, inspectPsdLinkFraming } = require('./add-files-psd-worker');
+const { sendPsdRecords, inspectPsdLinkFraming, resolveFallbackLinks, matchesPsdIdentity } = require('./add-files-psd-worker');
 const { nativeHelper } = require('./native-helper');
 const { normalizePsdExternalPath } = require('./xml-path');
 const { readPsd } = require('ag-psd');
@@ -18,7 +18,7 @@ class PSDParser extends BaseParser {
       const fs = require('node:fs');
       const { ADMISSION_LIMITS, admissionError } = require('./admission-budgets');
       let stat;
-      try { stat = fs.lstatSync(filePath); } catch (_) { stat = null; }
+      try { stat = fs.lstatSync(filePath, { bigint: true }); } catch (_) { stat = null; }
       if (stat && (stat.isSymbolicLink() || !stat.isFile() || stat.size > ADMISSION_LIMITS.localParserFileBytes)) {
         throw admissionError('This design file is too large for Crate to inspect safely.');
       }
@@ -40,6 +40,14 @@ class PSDParser extends BaseParser {
         ) {
           throw admissionError('This design file is too large for Crate to inspect safely.');
         }
+        if (parsed.sourceIdentity.ino !== undefined) {
+          let after;
+          try { after = fs.lstatSync(filePath, { bigint: true }); } catch (_) { after = null; }
+          if (!stat || !after || !matchesPsdIdentity(stat, parsed.sourceIdentity) ||
+              !matchesPsdIdentity(after, parsed.sourceIdentity)) {
+            throw Object.assign(new Error('asset_baseline_source_changed'), { code: 'asset_baseline_source_changed' });
+          }
+        }
         const assets = [];
         for (const rawCandidate of [...(parsed.linkedPaths || []), ...(parsed.mediaPaths || [])]) {
           const candidate = normalizePsdExternalPath(rawCandidate);
@@ -54,7 +62,9 @@ class PSDParser extends BaseParser {
         }
         if (err && (
           err.code === 'CRATE_PARSER_ADMISSION_LIMIT' ||
-          err.code === 'Invalid layer size' ||
+          err.code === 'native_helper_busy' || err.message === 'native_helper_timeout' ||
+          err.code?.startsWith('asset_baseline_source_') || err.code === 'psd_coverage_limit' ||
+          err.code === 'Invalid realMask size' || err.code === 'Invalid layer size' ||
           err.code === 'Invalid mask size'
         )) {
           throw err;
@@ -70,6 +80,7 @@ class PSDParser extends BaseParser {
     const bytes = this.readFileBuffer(filePath);
     // Metadata-only read: no bitmap budget (-Infinity) prevents document pattern decoding.
     const psd = readPsd(bytes, { skipLayerImageData: true, skipCompositeImageData: true, totalMemoryLimit: -Infinity });
+    resolveFallbackLinks(psd, filePath);
     await sendPsdRecords({ psd, framing: inspectPsdLinkFraming(bytes) }, async record => {
       if (record.type === 'record' && record.kind === 'linked-path') currentPath = '';
       else if (record.type === 'record') currentPath = null;
@@ -81,7 +92,7 @@ class PSDParser extends BaseParser {
         }
         currentPath = null;
       }
-    });
+    }, { linkedPathsOnly: true });
     return this.deduplicateAssets(assets);
   }
   static get extensions() { return ['.psd', '.psb']; }
