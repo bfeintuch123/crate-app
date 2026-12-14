@@ -2769,8 +2769,19 @@ async function unlinkAt10k(t, { phase, existing }) {
   };
   const before = h.sfi().counters();
   const storeReadsBefore = h.cleanupStoreReads();
+  // Queue a timer before the job schedules its yield. Each fresh read must
+  // see the previous timer run, even if every chunk is fast. A synchronous
+  // loop or a chain of microtasks cannot satisfy this by logging more chunks.
+  let readTurns = 0;
+  let timerPending = false;
+  globalThis.__crateSfiCleanupRead = (id) => {
+    if (id !== project.id || timerPending) return;
+    readTurns += 1;
+    timerPending = true;
+    setTimeout(() => { timerPending = false; }, 0);
+  };
   let hashes = null;
-  const { lines } = await h.captureFirstImportLogs(async () => {
+  const runUnlink = async () => {
     if (phase === 'S') {
       h.setDownloadBytes(() => 'x');
       const hold = holdBeforeDelta(project.id);
@@ -2802,7 +2813,13 @@ async function unlinkAt10k(t, { phase, existing }) {
     }
     await h.waitFor(() => !h.sfi().runs.has(project.id), 'the run ended', 60000);
     await waitForCleanup(project.id, 300000);
-  });
+  };
+  let lines;
+  try {
+    ({ lines } = await h.captureFirstImportLogs(runUnlink));
+  } finally {
+    globalThis.__crateSfiCleanupRead = null;
+  }
   assert.ok(handed && handed.length > 0, `${label}: the discard handed downloaded files over`);
   assert.ok(handed.length < UN_ROWS, `${label}: the unlink interrupted mid-phase (${handed.length} < ${UN_ROWS})`);
   assert.equal(checkedDiscardTurn, true, `${label}: no file was removed in the discard turn; a job was pending`);
@@ -2834,17 +2851,39 @@ async function unlinkAt10k(t, { phase, existing }) {
   // after its read here (the project and the cache directory stay).  So the
   // count equals the logged reads; any extra read in a chunk breaks it.
   assert.equal(storeReads, loggedReads, `${label}: store project reads inside cleanup chunks ${storeReads} = the chunks' logged reads ${loggedReads}`);
+  assert.equal(readTurns, loggedReads, `${label}: cleanup yielded to timers between project reads`);
   for (const entry of discard) assert.ok(entry.rowsMs <= SP_ROW_WORK_LIMIT_MS, `${label}: discard row work ${entry.rowsMs} ms <= 100 ms`);
   assert.ok(cleanup.length > 0, `${label}: the cleanup ran in timed chunks`);
   assert.equal(cleanup.length, delta.discardCleanupChunks, `${label}: one timed line per counted chunk`);
   const chunkMax = h.sfi().chunkMaxRows;
+  assert.ok(cleanup.length >= Math.ceil((existing + handed.length) / chunkMax),
+    `${label}: enough chunks to index existing rows and process every handed path`);
+  // The 50 ms budget is checked between items (UN-11 pins the slow-read
+  // case). A synchronous filesystem call or VM pause can span that check.
+  // Hosted macOS saw isolated 131–325 ms steps. Allow just one per job,
+  // capped at the next 100 ms multiple above 325, regardless of chunk count.
+  // Keep the whole read in the measurement and report every overrun above.
+  const budgetMs = 50;
+  const stallLimitMs = 4 * SP_ROW_WORK_LIMIT_MS;
+  let overruns = 0;
   for (const entry of cleanup) {
     // Correction 2: the whole step, its store read included, is gated; the
     // logged row time is that whole step.
     assert.equal(entry.rowsMs, entry.ms, `${label}: cleanup ${entry.step} logs the whole step as its row time`);
-    assert.ok(entry.ms <= SP_ROW_WORK_LIMIT_MS, `${label}: cleanup ${entry.step} step ${entry.ms} ms (read ${entry.readMs} ms included) <= 100 ms`);
-    assert.ok(entry.items <= chunkMax, `${label}: cleanup ${entry.step} touched ${entry.items} <= ${chunkMax}`);
+    assert.ok(Number.isFinite(entry.ms) && entry.ms >= 0 && entry.ms <= stallLimitMs,
+      `${label}: cleanup ${entry.step} step ${entry.ms} ms (read ${entry.readMs} ms included) within 0–${stallLimitMs} ms`);
+    if (entry.ms > SP_ROW_WORK_LIMIT_MS) overruns += 1;
+    assert.ok(Number.isInteger(entry.items) && entry.items > 0 && entry.items <= chunkMax,
+      `${label}: cleanup ${entry.step} touched ${entry.items} items, expected 1–${chunkMax}`);
+    assert.ok(Number.isFinite(entry.readMs) && entry.readMs <= entry.ms, `${label}: cleanup time includes the read`);
+    if (entry.readMs >= budgetMs) assert.equal(entry.items, 1, `${label}: only one item after a read spent the ${budgetMs} ms budget`);
   }
+  assert.ok(overruns <= 1, `${label}: ${overruns} cleanup chunks over ${SP_ROW_WORK_LIMIT_MS} ms, at most one allowed`);
+  // A sustained slowdown just under 100 ms must still fail. Require a
+  // majority within half the headroom between the budget and the limit.
+  const typicalLimitMs = (budgetMs + SP_ROW_WORK_LIMIT_MS) / 2;
+  const typical = cleanup.filter(entry => entry.ms <= typicalLimitMs).length;
+  assert.ok(typical > cleanup.length / 2, `${label}: expected a majority within ${typicalLimitMs} ms, got ${typical}/${cleanup.length}`);
   // I3: one realpath per row seen (plus the cache directory and one directory
   // per unlink chunk), and one project read per chunk.
   const after = await h.projectById(project.id);
