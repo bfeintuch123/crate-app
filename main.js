@@ -4159,10 +4159,13 @@ function normalizeFigmaScanManifest(value) {
   return { items };
 }
 
-function readFigmaScanStateRow(projectId, primaryKey, scopeKey) {
+function readFigmaScanStateRow(projectId, primaryKey, scopeKey, decision = null) {
   try {
     return normalizeFigmaScanStateRow(getFigmaScanStateStore().getFigmaScanState(projectId, primaryKey, scopeKey));
   } catch (error) {
+    // A failed lookup is not evidence that the row was absent. In
+    // particular two failed lookups must not pass a null/null comparison.
+    if (decision) decision.stateReadFailed = true;
     console.warn('[crate][figma] scan state read failed:', sanitizeFigmaRendererIssue(error));
     return null;
   }
@@ -4391,13 +4394,10 @@ function createFigmaReadDecider({
     // Route B r2 (C1, D-11): background never reads a file it does not track.
     if (!tracked) return background ? { omit: true, reason: 'background-version-only' } : null;
     const scopeKey = getFigmaScopeKey(tracked);
-    const row = readFigmaScanStateRow(projectId, primaryKey, scopeKey);
-    decisions.set(`${primaryKey}\0${fileKey}`, {
-      primaryKey,
-      scopeKey,
-      rowUpdatedAt: row ? row.updatedAt : null,
-      changeToken: normalizeFigmaChangeTokenForState(changeToken),
-    });
+    const decision = { primaryKey, scopeKey, changeToken: normalizeFigmaChangeTokenForState(changeToken) };
+    const row = readFigmaScanStateRow(projectId, primaryKey, scopeKey, decision);
+    decision.rowUpdatedAt = row ? row.updatedAt : null;
+    decisions.set(`${primaryKey}\0${fileKey}`, decision);
     // Manual Scan Now and a save's own pass always read every candidate.
     // Route B r2 (C5): a save's poll whose intent a click already took runs
     // as background and reads nothing.
@@ -4534,8 +4534,8 @@ function recordFigmaScanStateAfterRead({
     const entry = refusedEntry && chosenEntry.fileFetchStatus !== 'success' ? refusedEntry : chosenEntry;
     const decision = decisions.get(`${primaryKey}\0${entry.fileKey}`);
     if (!decision) continue;
-    const existing = readFigmaScanStateRow(projectId, primaryKey, decision.scopeKey);
-    if ((existing ? existing.updatedAt : null) !== decision.rowUpdatedAt) continue;
+    const existing = readFigmaScanStateRow(projectId, primaryKey, decision.scopeKey, decision);
+    if (decision.stateReadFailed || (existing ? existing.updatedAt : null) !== decision.rowUpdatedAt) continue;
     const documentComplete = entry.fileFetchStatus === 'success';
     const assetsComplete = documentComplete && entry.assetFetchStatus === 'success' && ingestionComplete === true;
     const durationMs = Number.isSafeInteger(entry.readDurationMs) && entry.readDurationMs >= 0 ? entry.readDurationMs : null;
@@ -4569,7 +4569,7 @@ function recordFigmaScanStateAfterRead({
     });
     if (!row) continue;
     try {
-      stateStore.putFigmaScanState(row);
+      if (stateStore.putFigmaScanState(row) === false) continue;
       written++;
       if (Number.isSafeInteger(readSequence) && typeof figmaRowReadSequences !== 'undefined') {
         figmaRowReadSequences.set(JSON.stringify([projectId, primaryKey, decision.scopeKey]), readSequence);
@@ -18799,6 +18799,107 @@ function getFigmaAssetManifests(assets) {
   return manifests;
 }
 
+// Absence proves removal only for a fresh, complete read of this exact
+// file/page. Stored answers (including a reused summary) never prove it.
+// Capture identities before the import consumes its download queue. An
+// empty set is meaningful: the designer can remove the last image.
+function getFigmaRetirementScopes(scan, trackedFiles, scopeMode, teamIds) {
+  if (!trackedFiles.length || !isCompleteFigmaAssetBaselineSnapshot(scan, trackedFiles) ||
+      !Array.isArray(scan.files) || !scan.files.length || !Array.isArray(scan.errors) ||
+      scan.partial || scan.truncated || scan.capped || scan.assets.length > FIGMA_MANIFEST_MAX_ITEMS ||
+      scan.candidateDiagnostics?.metadataStatusCounts?.failed ||
+      scan.files.some(file => !file || file.metadataFailed || file.metadataRefused) ||
+      (teamIds.length && scan.files.length >= FIGMA_FIRST_IMPORT_TEAM_LISTING_LIMIT)) return null;
+  const scopes = new Map();
+  const reused = new Set();
+  for (const entry of scan.scopeEntries) {
+    if (!entry || entry.fileFetchStatus !== 'success' || entry.assetFetchStatus !== 'success' ||
+        entry.fileFetchFailureReason || entry.assetFetchFailureReason || entry.partial || entry.truncated || entry.capped ||
+        (entry.statusReason && entry.statusReason !== 'figma-current-page-zero-image-refs')) return null;
+    if (entry.readDecision === 'reused') reused.add(entry.fileKey);
+    if (entry.readDecision !== 'read') continue;
+    const tracked = trackedFiles.find(file => file.key === entry.primaryKey);
+    if (!tracked || tracked.scopeMode !== scopeMode || !figmaTrackedFileMatchesKey(tracked, entry.fileKey) ||
+        !scan.files.some(file => file.key === entry.fileKey) || scopes.has(entry.fileKey) ||
+        entry.scopeMode !== scopeMode) return null;
+    if (scopeMode === FIGMA_SCOPE_CURRENT_PAGE) {
+      if (!isValidFigmaCurrentPagePackageScope(tracked, entry)) return null;
+    } else if (scopeMode !== FIGMA_SCOPE_ENTIRE_FILE || entry.lockStatus !== 'entire-file') return null;
+    scopes.set(entry.fileKey, {
+      pageId: scopeMode === FIGMA_SCOPE_CURRENT_PAGE ? entry.lockedPageId : null,
+      keys: new Set(),
+    });
+  }
+  if (!scopes.size || [...reused].some(key => scopes.has(key))) return null;
+  for (const asset of scan.assets) {
+    if (!asset) return null;
+    const { figmaFileKey, figmaAssetDedupKey } = getFigmaScanAssetIdentity(asset);
+    if (reused.has(figmaFileKey)) continue;
+    const scope = scopes.get(figmaFileKey);
+    if (!scope || !figmaAssetDedupKey || (scope.pageId && asset.figmaPageId !== scope.pageId)) return null;
+    scope.keys.add(figmaAssetDedupKey);
+  }
+  return scopes;
+}
+
+// Same synchronous turn as the fenced scan-state write. A lost compare and
+// swap, a storage failure, or a superseded read leaves the previous rows
+// alone. Never mutate the fallback store's live arrays before a write lands.
+function retireMissingFigmaAutoRows(projectId, scopes, written, isCurrent) {
+  if (!scopes || written !== scopes.size || !isCurrent()) return false;
+  const project = getProjectByIdFast(projectId);
+  if (!project || !hasEstablishedFigmaAssetBaseline(project) || hasProvisionalFigmaImportRows(project)) return false;
+  const missing = new Set();
+  for (const scope of scopes.values()) for (const key of scope.keys) missing.add(key);
+  const inScopeKey = file => {
+    if (file?.source !== 'figma-auto') return null;
+    const scope = scopes.get(file.figmaFileKey);
+    // PR-3.11: other pages and unlabelled Entire File rows stay as they
+    // are. Package scope, not deletion, keeps them out of this page.
+    if (!scope || (scope.pageId && file.figmaPageId !== scope.pageId)) return null;
+    const key = getFigmaAssetDedupKey(file);
+    return key && key.startsWith(file.figmaFileKey + ':') ? key : null;
+  };
+  const obsolete = new Set();
+  const paths = [];
+  for (const rows of [project.files, project.pendingFiles]) {
+    for (const file of rows || []) {
+      const key = inScopeKey(file);
+      if (!key) continue;
+      if (scopes.get(file.figmaFileKey).keys.has(key)) {
+        missing.delete(key);
+        continue;
+      }
+      obsolete.add(key);
+      // Only names generated for this identity in this project's cache.
+      // Legacy or user paths are never candidates for disk cleanup.
+      if (typeof file.path === 'string' && path.dirname(file.path) === figmaProjectCacheDirPath(projectId)) {
+        const { name, ext } = path.parse(file.path);
+        if (SAFE_FIGMA_ASSET_FORMATS.has(ext.slice(1)) && createFigmaAssetCacheFileName(name, key) === name) paths.push(file.path);
+      }
+    }
+  }
+  if (!obsolete.size || missing.size || !isCurrent()) return false;
+  try {
+    mutateFigmaReleaseProject(projectId, current => {
+      for (const name of ['files', 'pendingFiles']) {
+        if (Array.isArray(current[name])) current[name] = current[name].filter(file => !obsolete.has(inScopeKey(file)));
+      }
+      return { changed: true };
+    });
+  } catch (error) {
+    // The record landed but the project did not. A retry needs a fresh
+    // document, not the complete manifest or the summary of this attempt.
+    figmaPackageTransferBlocks.set(projectId, FIGMA_PACKAGE_TRANSFER_ERROR);
+    clearFigmaAssetsCompleteForFileKeys(projectId, [...scopes.keys()]);
+    forgetFigmaDocumentSummaries(projectId);
+    throw error;
+  }
+  clearFileVisualProjectCache(projectId);
+  if (paths.length) scheduleFigmaUnlinkCleanup(projectId, paths, { retired: true });
+  return true;
+}
+
 // Moves every figma-auto row of the scan's result onto the scan's page, in
 // one write.  Rows not in the result keep their labels, so package-time
 // scope still leaves them out.  Synchronous.
@@ -20197,6 +20298,9 @@ async function readFigmaScanOutcome({
       hadUnfinishedFigmaImport: getFigmaUnfinishedImportFileKeys(latestProject).length > 0,
       assetLabels: isRateLimited ? [] : getFigmaAssetLabels(scanResult.assets, getProjectFigmaScopeMode(latestProject)),
       assetMetadataUpdates: isRateLimited ? [] : getFigmaAssetMetadataUpdates(scanResult.assets),
+      retirementScopes: latestProject.files?.length || latestProject.pendingFiles?.length
+        ? getFigmaRetirementScopes(scanResult, rawTrackedFiles, getProjectFigmaScopeMode(latestProject), teamIds)
+        : null,
       authFailed,
       scanStartedAt,
       teamIds,
@@ -20466,7 +20570,7 @@ function commitFigmaImportJob(projectId, outcome, isCurrent) {
   const ingestionComplete = hasAssets
     ? outcome.downloadsComplete === true && outcome.insertComplete !== false
     : !isRateLimited;
-  recordFigmaScanStateAfterRead({
+  const written = recordFigmaScanStateAfterRead({
     projectId,
     scopeEntries: scanResult.scopeEntries,
     decisions: outcome.decisions,
@@ -20499,7 +20603,9 @@ function commitFigmaImportJob(projectId, outcome, isCurrent) {
   // and locally sniffed extensions on existing/legacy rows with zero network.
   const relabeled = relabelFigmaAutoRows(projectId, outcome.assetLabels, isCurrent);
   const metadataUpdated = !isRateLimited && refreshExistingFigmaAssetMetadata(projectId, outcome.assetMetadataUpdates, isCurrent);
-  if (relabeled || metadataUpdated || addedCount > 0) sendProjectFileStateToRenderer(projectId, outcome.activationToken);
+  const retired = ingestionComplete && outcome.retirementScopes &&
+    retireMissingFigmaAutoRows(projectId, outcome.retirementScopes, written, isCurrent);
+  if (relabeled || metadataUpdated || retired || addedCount > 0) sendProjectFileStateToRenderer(projectId, outcome.activationToken);
   if (addedCount > 0) console.log(`[crate][figma] Added ${addedCount} Figma assets to project ${projectId}`);
   if (outcome.scopeStateResult) {
     sendToRenderer('project:updated', { projectId });
@@ -21580,15 +21686,16 @@ function handleFigmaStageUnlinkDuringStaging(run, downloadedPaths = []) {
 // delete-all and account change.
 const figmaUnlinkCleanupJobs = new Map(); // projectId -> job
 
-function scheduleFigmaUnlinkCleanup(projectId, downloadedPaths = []) {
+function scheduleFigmaUnlinkCleanup(projectId, downloadedPaths = [], { retired = false } = {}) {
   const paths = [...new Set((downloadedPaths || []).filter(item => typeof item === 'string' && item))];
   if (paths.length === 0) return null;
   let job = figmaUnlinkCleanupJobs.get(projectId);
   if (job) {
+    if (retired) job.retired = true;
     // A later discarded run's paths join the pending job.  Claims on them
     // were that run's own (it started after the job did), so they are void.
     for (const item of paths) {
-      job.claims.delete(path.resolve(item));
+      if (!retired) job.claims.delete(path.resolve(item));
       if (!job.queued.has(item)) {
         job.queued.add(item);
         job.pending.push(item);
@@ -21598,6 +21705,7 @@ function scheduleFigmaUnlinkCleanup(projectId, downloadedPaths = []) {
   }
   job = {
     projectId,
+    retired,
     pending: paths.slice(),
     queued: new Set(paths),
     claims: new Set(),
@@ -21662,6 +21770,14 @@ function indexFigmaUnlinkCleanupRows(index, rows, startedAt, maxRows) {
 }
 
 function readFigmaUnlinkCleanupRows(projectId) {
+  if (figmaUnlinkCleanupJobs.get(projectId)?.retired) {
+    // Previously published paths can also be referenced by a manual row
+    // in a different project. Failure to read that inventory keeps bytes.
+    const projects = storedProjectsForCleanup();
+    if (!Array.isArray(projects) || !projects.some(project => project?.id === projectId)) return null;
+    return projects.flatMap(project => [...(project.files || []), ...(project.pendingFiles || [])])
+      .filter(row => row && typeof row.path === 'string' && row.path);
+  }
   const project = getProjectByIdFast(projectId);
   if (!project) return null;
   return [...(project.files || []), ...(project.pendingFiles || [])]
@@ -21737,6 +21853,14 @@ async function runFigmaUnlinkCleanupJob(job) {
         }
         let cacheDir = null;
         try {
+          // A review or transfer may have started since retirement. Keep
+          // the cache in doubt, and validate its ancestors again at unlink.
+          if (job.retired) {
+            if (packageInFlight || figmaPackageTransferBlocks.has(projectId) ||
+                packageReviewPreparing.has(projectId) || getOpenPackageReviewSnapshot(projectId) ||
+                figmaHydrationRuns.has(projectId)) return true;
+            ensureFigmaProjectAssetsDir(projectId);
+          }
           if (normalizeTrackedFilePath.realpathCounter) normalizeTrackedFilePath.realpathCounter.count += 1;
           cacheDir = fs.realpathSync.native(figmaProjectCacheDirPath(projectId));
         } catch (_) {
@@ -21760,7 +21884,7 @@ async function runFigmaUnlinkCleanupJob(job) {
             }
             if (directories.get(directory) !== cacheDir) { kept += 1; continue; }
             const stat = fs.lstatSync(resolved);
-            if (!stat.isFile() || stat.isSymbolicLink()) { kept += 1; continue; }
+            if (!stat.isFile() || stat.isSymbolicLink() || (job.retired && stat.nlink !== 1)) { kept += 1; continue; }
             // A regular file directly in the real cache directory: its real
             // path is that directory plus its name (no realpath call needed).
             const normalized = path.join(cacheDir, path.basename(resolved)).replace(/\/+$/, '').toLowerCase();
@@ -22612,15 +22736,24 @@ function applyFigmaFirstImportEffects(run, outcome, fence) {
   if (!isFigmaFirstImportEffectFenceCurrent(fence)) return;
   const watching = isActiveWatchingProject(projectId, fence.activationToken);
   effect('read-order', () => noteFigmaReadWritten(projectId, job.readKeys, job.readSequence, job.readKeySequences));
-  effect('scan-state', () => recordFigmaScanStateAfterRead({
-    projectId,
-    scopeEntries: run.scopeEntries,
-    decisions: job.decisions || new Map(),
-    ingestionComplete: outcome.kind === 'released-complete',
-    manifests: job.manifests || null,
-    readSequence: job.readSequence,
-  }));
+  // A failed retirement below must be able to invalidate this run's
+  // summary too, so the retry cannot reuse it and skip reconciliation.
   effect('summaries', () => flushFigmaFirstImportSummaries(run));
+  effect('scan-state', () => {
+    const complete = outcome.kind === 'released-complete';
+    const written = recordFigmaScanStateAfterRead({
+      projectId,
+      scopeEntries: run.scopeEntries,
+      decisions: job.decisions || new Map(),
+      ingestionComplete: complete,
+      manifests: job.manifests || null,
+      readSequence: job.readSequence,
+    });
+    if (complete && watching && job.retirementScopes && !getSupersededFigmaPrimaryKeys(projectId, job).size) {
+      retireMissingFigmaAutoRows(projectId, job.retirementScopes, written,
+        () => isFigmaFirstImportEffectFenceCurrent(fence) && isActiveWatchingProject(projectId, fence.activationToken));
+    }
+  });
   effect('rate-limit', () => {
     if (!(figmaRateLimitBackoffSetAt.get(projectId) > run.scanStartedAt) && clearFigmaRateLimitState(projectId)) {
       sendToRenderer('project:updated', { projectId });
@@ -35857,13 +35990,10 @@ end if`;
               {
                 const recordKey = primaryKey || fileKey;
                 const scopeKey = getFigmaScopeKey(scopeEntry);
-                const row = recordKey ? readFigmaScanStateRow(projectId, recordKey, scopeKey) : null;
-                prePackageDecisions.set(`${recordKey}\0${fileKey}`, {
-                  primaryKey: recordKey,
-                  scopeKey,
-                  rowUpdatedAt: row ? row.updatedAt : null,
-                  changeToken: normalizeFigmaChangeTokenForState(changeToken),
-                });
+                const decision = { primaryKey: recordKey, scopeKey, changeToken: normalizeFigmaChangeTokenForState(changeToken) };
+                const row = recordKey ? readFigmaScanStateRow(projectId, recordKey, scopeKey, decision) : null;
+                decision.rowUpdatedAt = row ? row.updatedAt : null;
+                prePackageDecisions.set(`${recordKey}\0${fileKey}`, decision);
               }
               // Everything is already imported and on disk: nothing to do.
               const complete = getCompleteFigmaImportDecision(projectId, {
@@ -36063,7 +36193,7 @@ end if`;
         // turn (the 100 ms gate is untouched), and is never an input to this
         // click's Review or publication.  Only entries whose document request
         // was sent ('read') are written; each fence is checked in that turn.
-        await recordFigmaPrePackageReadState({
+        const written = await recordFigmaPrePackageReadState({
           projectId,
           scopeEntries: figmaScanResult.scopeEntries,
           decisions: prePackageDecisions,
@@ -36085,6 +36215,10 @@ end if`;
           // snapshot established the baseline above, with the choice.
           clearFigmaFirstImportRecord(projectId, () => operationCurrent() && isFigmaScopeCurrent(),
             getFigmaCompletelyReadFileKeys(figmaScanResult.scopeEntries));
+          const scopes = getFigmaRetirementScopes(figmaScanResult, rawTrackedFiles, getProjectFigmaScopeMode(latestProject), teamIds);
+          if (retireMissingFigmaAutoRows(projectId, scopes, written, prePackageFencesCurrent)) {
+            sendProjectFileStateToRenderer(projectId, operation.activationToken);
+          }
           const clearedRateLimit = clearFigmaRateLimitState(projectId);
           if (clearedRateLimit) sendToRenderer('project:updated', { projectId });
         } else if (figmaStillReadingBytes !== null) {
