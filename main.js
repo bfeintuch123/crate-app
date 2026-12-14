@@ -16298,7 +16298,7 @@ const scanOnSaveTimers = new Map(), psdSaveScans = new Map();
 const scanOnSavePresentationTimers = new Map(); // key -> setTimeout id
 
 // Illustrator writes one save as a burst of change events; scan once it settles.
-const scanOnSaveIllustratorTimers = new Map(); // key -> pending save scan
+const scanOnSaveIllustratorTimers = new Map(), illustratorSaveScans = new Map();
 const SAVE_SCAN_DEBOUNCE_MS = 2000;
 const ILLUSTRATOR_SAVE_SCAN_DEBOUNCE_MS = 1500;
 
@@ -31265,6 +31265,8 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
     console.log(`[crate] scan-on-open: found ${validPaths.length} linked assets in ${path.basename(filePath)}`);
 
     const linkedSourceReceipt = (strictScan || psdTransaction) ? await prepareScanPublicationSource() : null;
+    // Source preparation can yield to a scope refresh. Check before revising the scope itself.
+    if (!isCurrent()) return;
     assertScanPublicationSource(linkedSourceReceipt);
     const revisedScope = admitIllustratorRelationshipPathsForProject(projectId, filePath, validPaths);
     if (operation && revisedScope && !operation.adoptScope(revisedScope)) return;
@@ -31721,7 +31723,7 @@ function cancelPendingSaveScans(projectId = null) {
 
 function scheduleScanOnSaveIllustrator(projectId, filePath, activationToken = null, operation = null) {
   return scheduleOwnedSaveScan(scanOnSaveIllustratorTimers, projectId, filePath, activationToken, operation, runScanOnOpen,
-    ILLUSTRATOR_SAVE_SCAN_DEBOUNCE_MS);
+    ILLUSTRATOR_SAVE_SCAN_DEBOUNCE_MS, illustratorSaveScans);
 }
 
 function scheduleScanOnSave(projectId, psdFilePath, activationToken = null, operation = null) {

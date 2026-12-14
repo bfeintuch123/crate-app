@@ -26,13 +26,78 @@ enum PdfAiParser {
     ]
     private static let maxPathLength = 4096
 
+    // Random access for the lexical scanner. Keep absolute offsets across page
+    // boundaries, including in comments, strings and stream dictionaries.
+    private final class Reader {
+        let fd: Int32
+        let count: Int
+        private var page = Data()
+        private var start = 0
+        private(set) var failed = false
+
+        init(_ fd: Int32, _ count: Int) {
+            self.fd = fd
+            self.count = count
+        }
+
+        func read(_ offset: Int, _ length: Int) throws -> Data {
+            guard offset >= 0, length >= 0, offset <= count, length <= count - offset else {
+                throw HelperError("pdf_ai_read_failed")
+            }
+            var data = Data(count: length)
+            try data.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
+                var done = 0
+                while done < length {
+                    let size = Darwin.pread(fd, raw.baseAddress!.advanced(by: done), length - done, off_t(offset + done))
+                    if size < 0 && errno == EINTR { continue }
+                    guard size > 0 else { throw HelperError("pdf_ai_read_failed") }
+                    done += size
+                }
+            }
+            return data
+        }
+
+        subscript(index: Int) -> UInt8 {
+            if index < start || index >= start + page.count {
+                guard !failed, index >= 0, index < count else { failed = true; return 0 }
+                start = index
+                do { page = try read(index, min(65536, count - index)) }
+                catch { failed = true; page = Data(); return 0 }
+            }
+            return page[index - start]
+        }
+    }
+
+    private static func checkSource(_ fd: Int32, _ path: String, _ opened: stat) throws {
+        func same(_ s: stat) -> Bool {
+            (s.st_mode & S_IFMT) == S_IFREG && s.st_dev == opened.st_dev &&
+            s.st_ino == opened.st_ino && s.st_size == opened.st_size &&
+            s.st_mtimespec.tv_sec == opened.st_mtimespec.tv_sec &&
+            s.st_mtimespec.tv_nsec == opened.st_mtimespec.tv_nsec &&
+            s.st_ctimespec.tv_sec == opened.st_ctimespec.tv_sec &&
+            s.st_ctimespec.tv_nsec == opened.st_ctimespec.tv_nsec
+        }
+        var pinned = stat(), live = stat()
+        guard fstat(fd, &pinned) == 0, lstat(path, &live) == 0, same(pinned), same(live) else {
+            throw HelperError("asset_baseline_source_changed")
+        }
+    }
+
+    // Match the PSD receipt and preserve nanoseconds across JSON. Size stays numeric.
+    private static func nanos(_ time: timespec) throws -> String {
+        let (seconds, overflow) = Int64(time.tv_sec).multipliedReportingOverflow(by: 1_000_000_000)
+        let (ns, carry) = seconds.addingReportingOverflow(Int64(time.tv_nsec))
+        if overflow || carry { throw HelperError("pdf_ai_stat_failed") }
+        return String(ns)
+    }
+
     static func parse(
         filePath: String,
         includeDigest: Bool,
         decompressStreams: Bool,
         maxFileBytes: Int64? = nil
     ) throws -> [String: Any] {
-        let fd = Darwin.open(filePath, O_RDONLY | O_NOFOLLOW)
+        let fd = Darwin.open(filePath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
         if fd < 0 {
             if errno == ELOOP { throw HelperError("pdf_ai_symlink") }
             throw HelperError("pdf_ai_open_failed")
@@ -46,19 +111,22 @@ enum PdfAiParser {
         let effectiveMaxFileBytes = maxFileBytes.map { min($0, Self.maxFileBytes) } ?? Self.maxFileBytes
         if fileSize > effectiveMaxFileBytes { throw HelperError("pdf_ai_too_large") }
 
-        var data = Data(count: Int(fileSize))
-        if fileSize > 0 {
-            var total = 0
-            let target = Int(fileSize)
-            try data.withUnsafeMutableBytes { raw in
-                while total < target {
-                    let r = Darwin.pread(fd, raw.baseAddress!.advanced(by: total), target - total, off_t(total))
-                    if r <= 0 { throw HelperError("pdf_ai_read_failed") }
-                    total += r
-                }
-            }
+        try checkSource(fd, filePath, st)
+        do {
+            let reader = Reader(fd, Int(fileSize))
+            let result = try scan(filePath, reader, st, includeDigest, decompressStreams)
+            try checkSource(fd, filePath, st)
+            return result
+        } catch {
+            try checkSource(fd, filePath, st)
+            throw error
         }
+    }
 
+    private static func scan(_ filePath: String, _ reader: Reader, _ st: stat,
+                             _ includeDigest: Bool, _ decompressStreams: Bool) throws -> [String: Any] {
+        let fileSize = Int64(st.st_size)
+        var rawPaths = Set<String>()
         var foundOrder: [String] = []
         var foundSet = Set<String>()
         var chargedReferenceCount = 0
@@ -73,13 +141,15 @@ enum PdfAiParser {
             let byteCount = trimmed.utf8.count
             guard byteCount <= maxPathLength else { return }
             let isNew = !foundSet.contains(trimmed)
-            if chargeRepeats || isNew {
+            // A first raw occurrence replaces any prior XMP/inflated charge.
+            if isNew || (chargeRepeats && rawPaths.contains(trimmed)) {
                 chargedReferenceCount += 1
                 chargedReferenceBytes += byteCount
                 if chargedReferenceCount > maxReferenceCount || chargedReferenceBytes > maxReferenceBytes {
                     throw HelperError("pdf_ai_reference_limit")
                 }
             }
+            if chargeRepeats { rawPaths.insert(trimmed) }
             if isNew {
                 foundSet.insert(trimmed)
                 foundOrder.append(trimmed)
@@ -87,22 +157,44 @@ enum PdfAiParser {
             }
         }
 
-        // 1. Direct raw byte scan for /Users/ and /Volumes/ asset paths + XMP tags
-        try data.withUnsafeBytes { buf in
-            let bytes = buf.bindMemory(to: UInt8.self)
-            try scanRawPaths(bytes: bytes, onMatch: { try recordPath($0, chargeRepeats: true) })
-            try scanXmpAndUris(bytes: bytes, onMatch: { try recordPath($0, chargeRepeats: false) })
-
-            // 2. Selective FlateDecode PDF stream decompression (non-image streams)
-            if decompressStreams {
-                try scanFlateDecodeStreams(bytes: bytes, streamsScanned: &compressedStreamsScanned, issues: &issues) { inflated in
-                    try inflated.withUnsafeBytes { ibuf in
-                        let ib = ibuf.bindMemory(to: UInt8.self)
-                        try scanRawPaths(bytes: ib, onMatch: { try recordPath($0, chargeRepeats: false, fromCompressed: true) })
-                        try scanXmpAndUris(bytes: ib, onMatch: { try recordPath($0, chargeRepeats: false, fromCompressed: true) })
+        // Only skip payloads whose boundaries the PDF scanner validated.
+        var images: [Range<Int>] = []
+        if decompressStreams {
+            try scanFlateDecodeStreams(bytes: reader, images: &images, streamsScanned: &compressedStreamsScanned,
+                                       issues: &issues) { inflated, objectStream in
+                try inflated.withUnsafeBytes { ibuf in
+                    let ib = ibuf.bindMemory(to: UInt8.self)
+                    func compressed(_ path: String) throws {
+                        try recordPath(path, chargeRepeats: false, fromCompressed: true)
                     }
+                    try scanRawPaths(bytes: ib, onMatch: compressed)
+                    try scanXmpAndUris(bytes: ib, onMatch: compressed)
+                    if objectStream { try scanFileSpecs(inflated, onMatch: compressed) }
                 }
             }
+            if reader.failed { throw HelperError("pdf_ai_read_failed") }
+        }
+
+        // A match belongs to the window containing its start. Look ahead for
+        // the entire path plus tag and extension terminator, without charging
+        // overlapping bytes twice. Keep nested /Users/ segments across cuts.
+        var cursor = 0
+        for image in images + [reader.count..<reader.count] {
+            var inPath = false, afterSeparator = false
+            while cursor < image.lowerBound {
+                let owned = min(2 * 1024 * 1024, image.lowerBound - cursor)
+                let window = try reader.read(cursor, min(owned + 8192, image.lowerBound - cursor))
+                try window.withUnsafeBytes { raw in
+                    let bytes = raw.bindMemory(to: UInt8.self)
+                    inPath = try scanRawPaths(bytes: bytes, owned: owned, continuing: inPath, afterSeparator: afterSeparator) {
+                        try recordPath($0, chargeRepeats: true)
+                    }
+                    afterSeparator = isSegmentBoundarySeparator(bytes[owned - 1])
+                    try scanXmpAndUris(bytes: bytes, owned: owned) { try recordPath($0, chargeRepeats: false) }
+                }
+                cursor += owned
+            }
+            cursor = image.upperBound
         }
 
         var result: [String: Any] = [
@@ -112,15 +204,15 @@ enum PdfAiParser {
             "incomplete": !issues.isEmpty,
             "issues": issues,
             "sourceIdentity": [
-                "dev": Int64(st.st_dev),
-                "ino": Int64(st.st_ino),
+                "dev": String(st.st_dev),
+                "ino": String(st.st_ino),
                 "size": fileSize,
-                "mtimeNs": Int64(st.st_mtimespec.tv_sec) * 1_000_000_000 + Int64(st.st_mtimespec.tv_nsec),
-                "ctimeNs": Int64(st.st_ctimespec.tv_sec) * 1_000_000_000 + Int64(st.st_ctimespec.tv_nsec),
+                "mtimeNs": try nanos(st.st_mtimespec),
+                "ctimeNs": try nanos(st.st_ctimespec),
             ],
         ]
         if includeDigest {
-            result["sourceDigest"] = try PackageOps.computeSha256FromFd(fd: fd, fileSize: fileSize)
+            result["sourceDigest"] = try PackageOps.computeSha256FromFd(fd: reader.fd, fileSize: fileSize)
         }
         return result
     }
@@ -174,9 +266,12 @@ enum PdfAiParser {
     // Strictly O(N) byte scanner matching parsers/ai.js's scanQuickAiRawPaths identically:
     // maximal delimiter-free runs -> streaming /Users/ & /Volumes/ segments (preserving nested
     // /Volumes/<disk>/Users/...) -> backwards scan for LAST whole supported extension.
-    private static func scanRawPaths(bytes: UnsafeBufferPointer<UInt8>, onMatch: (String) throws -> Void) throws {
+    @discardableResult
+    private static func scanRawPaths(bytes: UnsafeBufferPointer<UInt8>, owned: Int = Int.max,
+                                     continuing: Bool = false, afterSeparator: Bool = false,
+                                     onMatch: (String) throws -> Void) throws -> Bool {
         let n = bytes.count
-        guard n >= 10 else { return }
+        var carry = false
 
         func processSegment(segStart: Int, prefixLen: Int, segEnd: Int) throws {
             let cappedEnd = min(segEnd, segStart + maxPathLength)
@@ -216,46 +311,47 @@ enum PdfAiParser {
         }
 
         var i = 0
-        while i < n {
+        while i < min(n, owned) {
             while i < n && isDelimiter(bytes[i]) { i += 1 }
             let runStart = i
             while i < n && !isDelimiter(bytes[i]) { i += 1 }
             let runEnd = i
-            if runEnd - runStart < 10 { continue }
+            if runStart >= owned { break }
 
-            var hasCurrent = false
-            var curStart = 0
+            // An existing segment can span an arbitrarily long delimiter-free
+            // run. Carry only its presence, since its start was already scanned.
+            var hasCurrent = continuing && runStart == 0
+            var curStart = -1
             var curPrefixLen = 0
             var p = runStart
             while p < runEnd - 7 {
                 let prefixLen = matchUsersOrVolumesPrefix(bytes, p, runEnd)
-                if prefixLen > 0 {
-                    let precededBySep = p > runStart && isSegmentBoundarySeparator(bytes[p - 1])
-                    if !hasCurrent {
-                        hasCurrent = true
-                        curStart = p
-                        curPrefixLen = prefixLen
-                        p += prefixLen
-                        continue
-                    } else if precededBySep {
+                let separated = p == 0 ? afterSeparator : isSegmentBoundarySeparator(bytes[p - 1])
+                if prefixLen > 0 && (!hasCurrent || separated) {
+                    if curStart >= 0 {
                         try processSegment(segStart: curStart, prefixLen: curPrefixLen, segEnd: p)
-                        curStart = p
-                        curPrefixLen = prefixLen
-                        p += prefixLen
-                        continue
                     }
+                    // A separator in the lookahead ends this segment but the
+                    // next window owns the following path.
+                    if p >= owned { curStart = -1; break }
+                    hasCurrent = true
+                    curStart = p
+                    curPrefixLen = prefixLen
+                    p += prefixLen
+                } else {
+                    p += 1
                 }
-                p += 1
             }
-
-            if hasCurrent {
+            if runEnd >= owned { carry = hasCurrent }
+            if curStart >= 0 {
                 try processSegment(segStart: curStart, prefixLen: curPrefixLen, segEnd: runEnd)
             }
         }
+        return carry
     }
 
     // Extract XMP <stRef:filePath>...</stRef:filePath> and LinkResourceURI="..." values.
-    private static func scanXmpAndUris(bytes: UnsafeBufferPointer<UInt8>, onMatch: (String) throws -> Void) rethrows {
+    private static func scanXmpAndUris(bytes: UnsafeBufferPointer<UInt8>, owned: Int = Int.max, onMatch: (String) throws -> Void) rethrows {
         let markers: [[UInt8]] = [
             Array("stRef:filePath>".utf8),
             Array("stRef:filePath=\"".utf8),
@@ -266,7 +362,7 @@ enum PdfAiParser {
             let mLen = marker.count
             guard n > mLen + 4 else { continue }
             var i = 0
-            while i <= n - mLen {
+            while i < owned && i <= n - mLen {
                 if bytes[i] == marker[0] {
                     var eq = true
                     for j in 1..<mLen {
@@ -384,14 +480,340 @@ enum PdfAiParser {
         return path
     }
 
+    private static func white(_ b: UInt8) -> Bool {
+        b == 0 || b == 9 || b == 10 || b == 12 || b == 13 || b == 32
+    }
+
+    // Tokenize bounded structural reads only. Never search inside a PDF string
+    // for keys, references or an object header.
+    private struct Cursor {
+        let data: Data
+        var pos = 0
+
+        mutating func skip() {
+            while pos < data.count {
+                if white(data[pos]) { pos += 1 }
+                else if data[pos] == 37 {
+                    while pos < data.count && data[pos] != 10 && data[pos] != 13 { pos += 1 }
+                } else { break }
+            }
+        }
+
+        mutating func token() -> String? {
+            skip()
+            guard pos < data.count else { return nil }
+            let start = pos
+            let b = data[pos]
+            pos += 1
+            if b == 60 || b == 62 {
+                if pos < data.count && data[pos] == b { pos += 1 }
+                else if b == 60 {
+                    while pos < data.count && data[pos] != 62 { pos += 1 }
+                    if pos < data.count { pos += 1 }
+                    return "<>"
+                }
+            } else if b == 40 {
+                var depth = 1
+                while pos < data.count && depth > 0 {
+                    let c = data[pos]
+                    pos += 1
+                    if c == 92 && pos < data.count { pos += 1 }
+                    else if c == 40 { depth += 1 }
+                    else if c == 41 { depth -= 1 }
+                }
+                return "()"
+            } else if b != 91 && b != 93 && b != 41 {
+                while pos < data.count {
+                    let c = data[pos]
+                    if white(c) || c == 37 || c == 40 || c == 41 || c == 47 ||
+                        c == 60 || c == 62 || c == 91 || c == 93 { break }
+                    pos += 1
+                }
+            }
+            guard pos - start <= 64 else { return "" }
+            return String(decoding: data[start..<pos], as: UTF8.self)
+        }
+
+        mutating func number() -> Int? {
+            guard let t = token(), let value = Int(t), (0...Int(Int32.max)).contains(value) else { return nil }
+            return value
+        }
+
+        // Only top-level keys count. DecodeParms is the sole nested dictionary
+        // whose contents affect cross-reference row decoding.
+        mutating func dictionary() -> [String: [String]]? {
+            guard token() == "<<" else { return nil }
+            var fields: [String: [String]] = [:]
+            let start = pos
+            var depth = 1
+            var key = ""
+            var parameters = false
+            while pos - start <= 65536, let t = token() {
+                if t == "<<" {
+                    if depth == 1 { parameters = key == "/DecodeParms" }
+                    depth += 1
+                } else if t == ">>" {
+                    depth -= 1
+                    if depth == 0 { return fields }
+                    if depth == 1 { key = ""; parameters = false }
+                } else if depth == 1 || (depth == 2 && parameters) {
+                    if t == "[" || t == "]" { continue }
+                    if t.hasPrefix("/") && !(["/Type", "/Filter"].contains(key) && fields[key]?.isEmpty == true) {
+                        key = t
+                        fields[key] = []
+                    } else if !key.isEmpty {
+                        fields[key, default: []].append(t)
+                    }
+                }
+            }
+            return nil
+        }
+    }
+
+    private static func scanFileSpecs(_ data: Data, onMatch: (String) throws -> Void) throws {
+        var cursor = Cursor(data: data)
+        while let key = cursor.token() {
+            guard key == "/F" || key == "/UF" else { continue }
+            cursor.skip()
+            let start = cursor.pos
+            guard let token = cursor.token(), token == "()" || token == "<>",
+                  cursor.pos - start <= maxPathLength * 8 + 10, cursor.pos >= start + 2 else { continue }
+            let end = cursor.pos - 1
+            var decoded: [UInt8] = []
+            var i = start + 1
+            if token == "<>" {
+                guard data[end] == 62 else { continue }
+                var high: UInt8?
+                while i < end {
+                    let b = data[i]
+                    i += 1
+                    if white(b) { continue }
+                    let digit: UInt8
+                    switch b {
+                    case 48...57: digit = b - 48
+                    case 65...70: digit = b - 55
+                    case 97...102: digit = b - 87
+                    default: decoded.removeAll(); high = nil; i = end; continue
+                    }
+                    if let h = high { decoded.append(h * 16 + digit); high = nil }
+                    else { high = digit }
+                }
+                if let h = high { decoded.append(h * 16) }
+            } else {
+                guard data[end] == 41 else { continue }
+                while i < end {
+                    var b = data[i]
+                    i += 1
+                    if b == 92 && i < end {
+                        b = data[i]
+                        i += 1
+                        switch b {
+                        case 48...55:
+                            var value = Int(b - 48)
+                            for _ in 0..<2 {
+                                guard i < end && (48...55).contains(data[i]) else { break }
+                                value = value * 8 + Int(data[i] - 48)
+                                i += 1
+                            }
+                            b = UInt8(truncatingIfNeeded: value)
+                        case 10: continue
+                        case 13:
+                            if i < end && data[i] == 10 { i += 1 }
+                            continue
+                        case 110: b = 10
+                        case 114: b = 13
+                        case 116: b = 9
+                        case 98: b = 8
+                        case 102: b = 12
+                        default: break
+                        }
+                    }
+                    decoded.append(b)
+                }
+            }
+            let name = decoded.starts(with: [254, 255])
+                ? String(bytes: decoded.dropFirst(2), encoding: .utf16BigEndian)
+                : String(bytes: decoded, encoding: .utf8)
+            if let name = name, let path = normalizeLocalPathOrFileUri(name) { try onMatch(path) }
+        }
+    }
+
+    private struct XRef {
+        // Free and compressed entries also shadow older revisions.
+        var entries: [Int: (kind: Int, value: Int, generation: Int)] = [:]
+        var sections = Set<Int>()
+        var containers = Set<Int>()
+
+        func length(_ id: Int, _ gen: Int, _ reader: Reader) throws -> Int? {
+            guard let entry = entries[id], entry.kind == 1, entry.generation == gen else { return nil }
+            var c = Cursor(data: try reader.read(entry.value, min(256, reader.count - entry.value)))
+            guard c.number() == id, c.number() == gen, c.token() == "obj",
+                  let length = c.number(), c.token() == "endobj" else { return nil }
+            return length
+        }
+    }
+
+    private static func decodeRows(_ input: Data, width: Int, rows: Int, predictor: Int) -> Data? {
+        if predictor == 1 { return input.count == rows * width ? input : nil }
+        guard (10...15).contains(predictor), input.count == rows * (width + 1) else { return nil }
+        var out = Data(count: rows * width)
+        for row in 0..<rows {
+            let start = row * (width + 1)
+            let filter = input[start]
+            for column in 0..<width {
+                let at = row * width + column
+                let left = column == 0 ? 0 : Int(out[at - 1])
+                let up = row == 0 ? 0 : Int(out[at - width])
+                let corner = column == 0 || row == 0 ? 0 : Int(out[at - width - 1])
+                let delta: Int
+                switch filter {
+                case 0: delta = 0
+                case 1: delta = left
+                case 2: delta = up
+                case 3: delta = (left + up) / 2
+                case 4:
+                    let p = left + up - corner
+                    let a = abs(p - left), b = abs(p - up), c = abs(p - corner)
+                    delta = a <= b && a <= c ? left : (b <= c ? up : corner)
+                default: return nil
+                }
+                out[at] = input[start + column + 1] &+ UInt8(delta)
+            }
+        }
+        return out
+    }
+
+    private static func readXRef(_ reader: Reader, attempts: inout Int, total: inout Int,
+                                 issues: inout [String]) throws -> XRef? {
+        let tail = try reader.read(max(0, reader.count - 65536), min(reader.count, 65536))
+        guard let marker = tail.range(of: Data("startxref".utf8), options: .backwards) else { return nil }
+        var footer = Cursor(data: tail, pos: marker.upperBound)
+        guard let first = footer.number() else { return nil }
+        var index = XRef()
+        var remaining = 100_000
+        var next: Int? = first
+        while let offset = next {
+            guard offset < reader.count else { return nil }
+            guard index.sections.insert(offset).inserted else { issues.append("xref-cycle"); return nil }
+            guard index.sections.count <= 16 else { issues.append("xref-section-limit"); return nil }
+            var c = Cursor(data: try reader.read(offset, min(65536, reader.count - offset)))
+            let fields: [String: [String]]
+            if c.token() == "xref" {
+                // Classic entries are 20 bytes, plus bounded subsection headers.
+                let headerEnd = c.pos
+                c = Cursor(data: try reader.read(offset, min(4 * 1024 * 1024, reader.count - offset)), pos: headerEnd)
+                while true {
+                    guard let token = c.token() else { return nil }
+                    if token == "trailer" { break }
+                    guard let base = Int(token), (0...Int(Int32.max)).contains(base),
+                          let count = c.number(), count > 0 else { return nil }
+                    guard count <= remaining else { issues.append("xref-entry-limit"); return nil }
+                    remaining -= count
+                    for id in base..<(base + count) {
+                        guard let position = c.number(), let gen = c.number(), let flag = c.token(),
+                              flag == "f" || (flag == "n" && position < reader.count) else { return nil }
+                        if index.entries[id] == nil { index.entries[id] = (flag == "n" ? 1 : 0, position, gen) }
+                    }
+                }
+                guard let trailer = c.dictionary() else { return nil }
+                fields = trailer
+            } else {
+                c.pos = 0
+                guard c.number() != nil, c.number() != nil, c.token() == "obj",
+                      let dict = c.dictionary(), dict["/Type"] == ["/XRef"], c.token() == "stream" else { return nil }
+                fields = dict
+                func numbers(_ key: String) -> [Int]? {
+                    guard let list = dict[key] else { return nil }
+                    let values = list.compactMap { Int($0) }
+                    guard values.count == list.count, values.allSatisfy({ (0...Int(Int32.max)).contains($0) }) else { return nil }
+                    return values
+                }
+                guard let widths = numbers("/W"), widths.count == 3, widths.allSatisfy({ $0 <= 8 }),
+                      let size = numbers("/Size")?.first, let length = numbers("/Length")?.first,
+                      length <= 16 * 1024 * 1024 else { return nil }
+                let width = widths.reduce(0, +)
+                let ranges = dict["/Index"] == nil ? [0, size] : (numbers("/Index") ?? [])
+                guard width > 0, !ranges.isEmpty, ranges.count % 2 == 0 else { return nil }
+                var rows = 0
+                for i in stride(from: 0, to: ranges.count, by: 2) {
+                    rows += ranges[i + 1]
+                    guard rows <= remaining else { issues.append("xref-entry-limit"); return nil }
+                }
+                remaining -= rows
+                if c.pos < c.data.count && c.data[c.pos] == 13 { c.pos += 1 }
+                guard c.pos < c.data.count, c.data[c.pos] == 10 else { return nil }
+                let start = offset + c.pos + 1
+                guard length <= reader.count - start else { return nil }
+                var end = Cursor(data: try reader.read(start + length, min(32, reader.count - start - length)))
+                guard end.token() == "endstream" else { return nil }
+                let input: Data
+                if dict["/Filter"] == ["/FlateDecode"] {
+                    guard attempts < maxStreamsToInflate, total < maxTotalInflatedOut else { return nil }
+                    attempts += 1
+                    let result = try inflateZlibBounded(reader, start, length, min(maxSingleStreamOut, maxTotalInflatedOut - total))
+                    total += result.produced
+                    guard let decoded = result.data else { issues.append("flate-stream-budget-or-decode"); return nil }
+                    input = decoded
+                } else {
+                    guard dict["/Filter"] == nil, length <= rows * (width + 1) else { return nil }
+                    input = try reader.read(start, length)
+                }
+                let predictor = dict["/Predictor"] == nil ? 1 : (numbers("/Predictor")?.first ?? -1)
+                if predictor != 1 {
+                    guard (numbers("/Columns")?.first ?? width) == width,
+                          (numbers("/Colors")?.first ?? 1) == 1,
+                          (numbers("/BitsPerComponent")?.first ?? 8) == 8 else { return nil }
+                }
+                guard let data = decodeRows(input, width: width, rows: rows, predictor: predictor) else { return nil }
+                var pos = 0
+                func field(_ bytes: Int, _ fallback: Int = 0) -> Int? {
+                    if bytes == 0 { return fallback }
+                    var value = 0
+                    for _ in 0..<bytes {
+                        value = value * 256 + Int(data[pos])
+                        pos += 1
+                        if value > Int(Int32.max) { return nil }
+                    }
+                    return value
+                }
+                for i in stride(from: 0, to: ranges.count, by: 2) {
+                    for id in ranges[i]..<(ranges[i] + ranges[i + 1]) {
+                        guard let kind = field(widths[0], 1), kind <= 2, let value = field(widths[1]),
+                              let gen = field(widths[2]), kind != 1 || value < reader.count else { return nil }
+                        if index.entries[id] == nil { index.entries[id] = (kind, value, gen) }
+                    }
+                }
+            }
+            next = nil
+            if let prev = fields["/Prev"] {
+                guard prev.count == 1, let value = Int(prev[0]), value >= 0 else { return nil }
+                next = value
+            }
+        }
+        for (id, entry) in index.entries {
+            if entry.kind == 2 {
+                guard let container = index.entries[entry.value], container.kind == 1 else { return nil }
+                index.containers.insert(container.value)
+            } else if entry.kind == 1 {
+                var header = Cursor(data: try reader.read(entry.value, min(64, reader.count - entry.value)))
+                guard header.number() == id, header.number() == entry.generation, header.token() == "obj" else {
+                    issues.append("xref-object-mismatch")
+                    return nil
+                }
+            }
+        }
+        return index
+    }
+
     // Locate `FlateDecode` streams (skipping `/Subtype /Image`), inflate with strict
     // memory caps via native zlib, and invoke `onInflated`.
     private static func scanFlateDecodeStreams(
-        bytes: UnsafeBufferPointer<UInt8>,
+        bytes: Reader,
+        images: inout [Range<Int>],
         streamsScanned: inout Int,
         issues: inout [String],
-        onInflated: (Data) throws -> Void
-    ) rethrows {
+        onInflated: (Data, Bool) throws -> Void
+    ) throws {
         let streamToken = Array("stream".utf8)
         let endstreamToken = Array("endstream".utf8)
         let flateToken = Array("/FlateDecode".utf8)
@@ -401,10 +823,13 @@ enum PdfAiParser {
         let maxStreamDictBytes = 65536
         let maxDictNestingDepth = 32
         let maxFlateCompressedBytes = 16 * 1024 * 1024
-        let n = bytes.count
+        var n = bytes.count
         var streamAttempts = 0
         var totalInflated = 0
         var noEndstreamBefore = 0
+        let index = try readXRef(bytes, attempts: &streamAttempts, total: &totalInflated, issues: &issues)
+        let offsets = index?.entries.values.compactMap { $0.kind == 1 ? $0.value : nil }.sorted() ?? []
+        var object = 0
 
         func recordIssue(_ code: String) {
             if !issues.contains(code) { issues.append(code) }
@@ -460,15 +885,17 @@ enum PdfAiParser {
             return q
         }
 
-        func inspectStreamDictionary(_ range: Range<Int>) -> (isFlate: Bool, isImage: Bool, directLength: Int?) {
-            if range.count < 4 { return (false, false, nil) }
+        func inspectStreamDictionary(_ range: Range<Int>) throws -> (isFlate: Bool, isImage: Bool, resolvedLength: Int?, objectStream: Bool) {
+            if range.count < 4 { return (false, false, nil, false) }
             var p = range.lowerBound + 2
             let limit = range.upperBound - 2
             var dictDepth = 0
             var arrayDepth = 0
             var isFlate = false
             var isImage = false
-            var directLength: Int? = nil
+            var objectStream = false
+            var resolvedLength: Int? = nil
+            var inspectedLength = false
 
             while p < limit {
                 let b = bytes[p]
@@ -536,6 +963,11 @@ enum PdfAiParser {
                             nameEnd += 1
                         }
                         let nameLen = nameEnd - p
+                        if arrayDepth == 0 && nameLen == 5 && matchesAt(p, Array("/Type".utf8), limit: nameEnd) {
+                            let value = skipWsAndComments(nameEnd, limit: limit)
+                            objectStream = matchesAt(value, Array("/ObjStm".utf8), limit: limit) &&
+                                (value + 7 == limit || isPdfDelimiterOrWhitespace(bytes[value + 7]))
+                        }
                         if nameLen == flateToken.count && matchesAt(p, flateToken, limit: nameEnd) {
                             isFlate = true
                             p = nameEnd
@@ -554,13 +986,14 @@ enum PdfAiParser {
                             p = nameEnd
                             continue
                         }
-                        if arrayDepth == 0 && directLength == nil && nameLen == lengthToken.count && matchesAt(p, lengthToken, limit: nameEnd) {
+                        if arrayDepth == 0 && !inspectedLength && nameLen == lengthToken.count && matchesAt(p, lengthToken, limit: nameEnd) {
+                            inspectedLength = true
                             var q = skipWsAndComments(nameEnd, limit: limit)
                             var val = 0
                             var digits = 0
                             while q < limit && bytes[q] >= 0x30 && bytes[q] <= 0x39 {
                                 let d = Int(bytes[q] - 0x30)
-                                if val > (n - d) / 10 {
+                                if val > (Int(Int32.max) - d) / 10 {
                                     val = -1
                                     break
                                 }
@@ -570,10 +1003,14 @@ enum PdfAiParser {
                             }
                             if digits > 0 && val >= 0 && (q == limit || isPdfDelimiterOrWhitespace(bytes[q])) {
                                 let nextTok = skipWsAndComments(q, limit: limit)
-                                // Reject indirect references like `/Length 12 0 R`
-                                if !(nextTok < limit && bytes[nextTok] >= 0x30 && bytes[nextTok] <= 0x39) {
-                                    directLength = val
-                                }
+                                if nextTok < limit && bytes[nextTok] >= 48 && bytes[nextTok] <= 57 {
+                                    if let index = index {
+                                        var ref = Cursor(data: try bytes.read(nextTok, limit - nextTok))
+                                        if let gen = ref.number(), ref.token() == "R" {
+                                            resolvedLength = try index.length(val, gen, bytes)
+                                        }
+                                    }
+                                } else { resolvedLength = val }
                             }
                             p = nameEnd
                             continue
@@ -584,7 +1021,7 @@ enum PdfAiParser {
                 }
                 p += 1
             }
-            return (isFlate, isImage, directLength)
+            return (isFlate, isImage, resolvedLength, objectStream)
         }
 
         // Single-pass monotonic forward lexical scan over the file. Carries dictionary,
@@ -599,7 +1036,21 @@ enum PdfAiParser {
         var tokenAfterLastClosedDict = true
         var malformedDictBeforeStream = false
 
-        streamScanLoop: while p < n {
+        // With an index, start at each current object and never tokenize
+        // gaps, retired objects or the XRef streams already read above.
+        if !offsets.isEmpty { n = 0 }
+        streamScanLoop: while p < n || object < offsets.count {
+            if bytes.failed { throw HelperError("pdf_ai_read_failed") }
+            if p >= n {
+                p = offsets[object]
+                object += 1
+                n = object < offsets.count ? offsets[object] : bytes.count
+                dictDepth = 0
+                lastClosedTopDict = nil
+                tokenAfterLastClosedDict = true
+                malformedDictBeforeStream = false
+                if index?.sections.contains(p) == true { p = n; continue }
+            }
             let b = bytes[p]
             if isPdfWhitespace(b) {
                 p += 1
@@ -728,6 +1179,10 @@ enum PdfAiParser {
                 p += 1
             }
             let tokEnd = p
+            if !offsets.isEmpty && tokEnd - tokStart == 6 && matchesAt(tokStart, Array("endobj".utf8), limit: n) {
+                p = n
+                continue
+            }
             if tokEnd - tokStart == streamToken.count && matchesAt(tokStart, streamToken, limit: tokEnd) {
                 var dataStart = tokEnd
                 var validLineBreak = false
@@ -753,41 +1208,43 @@ enum PdfAiParser {
                         lastClosedTopDict = nil
                         malformedDictBeforeStream = false
                         tokenAfterLastClosedDict = true
-                        let dictInfo = inspectStreamDictionary(dictRange)
+                        let dictInfo = try inspectStreamDictionary(dictRange)
                         let isFlate = dictInfo.isFlate
                         let isImage = dictInfo.isImage
 
-                        // Prefer validated direct /Length from this stream's own dictionary so
+                        // Prefer validated /Length from this stream's own dictionary so
                         // exact compressed bytes (including any trailing CR/LF checksum bytes)
                         // are preserved without scanning inside compressed payload data.
                         var compEnd = -1
                         var endstreamEnd = -1
-                        var usedValidatedDirectLength = false
-                        if let directLen = dictInfo.directLength,
-                           directLen <= n - dataStart {
-                            let expectedEnd = dataStart + directLen
+                        var validatedLength = false
+                        if let length = dictInfo.resolvedLength,
+                           length <= n - dataStart {
+                            let expectedEnd = dataStart + length
                             var esPos = expectedEnd
                             let esWsLimit = min(n, expectedEnd + 8)
                             while esPos < esWsLimit && isPdfWhitespace(bytes[esPos]) {
                                 esPos += 1
                             }
-                            if matchesAt(esPos, endstreamToken, limit: n) {
+                            let afterEnd = esPos + endstreamToken.count
+                            if matchesAt(esPos, endstreamToken, limit: n) &&
+                                (afterEnd == n || isPdfDelimiterOrWhitespace(bytes[afterEnd])) {
                                 compEnd = expectedEnd
                                 endstreamEnd = esPos + endstreamToken.count
-                                usedValidatedDirectLength = true
+                                validatedLength = true
                             }
                         }
 
-                        if !usedValidatedDirectLength && !(isFlate && !isImage) {
+                        if !validatedLength && !(isFlate && !isImage) {
                             // Uninflated stream (e.g. /Subtype /Image or non-Flate binary stream)
-                            // without a validated direct /Length: raw endstream search is ambiguous
+                            // without a validated /Length: raw endstream search is ambiguous
                             // against binary payload bytes or a later stream's terminator. Fail closed.
                             recordIssue("flate-endstream-unbounded")
                             break streamScanLoop
                         }
 
                         if compEnd < 0 {
-                            // Flate non-image stream with indirect/missing/mismatched /Length:
+                            // Flate non-image stream with unresolved or mismatched /Length:
                             // locate matching endstream without rescanning ranges proven to contain
                             // none, and pass the unstripped range to zlib (which stops at Z_STREAM_END
                             // and lets us verify only trailing PDF whitespace precedes endstream).
@@ -813,6 +1270,20 @@ enum PdfAiParser {
                         }
 
                         if compEnd >= dataStart && endstreamEnd > compEnd {
+                            if isImage && index != nil {
+                                images.append(dataStart..<compEnd)
+                            }
+                            let objectStream = dictInfo.objectStream ||
+                                (object > 0 && index?.containers.contains(offsets[object - 1]) == true)
+                            if objectStream && !isFlate && !isImage {
+                                let length = compEnd - dataStart
+                                if length <= maxSingleStreamOut && length <= maxTotalInflatedOut - totalInflated &&
+                                    streamAttempts < maxStreamsToInflate {
+                                    totalInflated += length
+                                    streamAttempts += 1
+                                    try onInflated(bytes.read(dataStart, length), true)
+                                } else { recordIssue("flate-stream-budget-or-decode") }
+                            }
                             if isFlate && !isImage {
                                 if streamAttempts >= maxStreamsToInflate {
                                     recordIssue("flate-stream-count-limit")
@@ -823,21 +1294,17 @@ enum PdfAiParser {
                                     break streamScanLoop
                                 }
                                 let compLen = compEnd - dataStart
-                                if compLen > maxFlateCompressedBytes + (usedValidatedDirectLength ? 0 : 8) {
+                                if compLen > maxFlateCompressedBytes + (validatedLength ? 0 : 8) {
                                     streamAttempts += 1
                                     recordIssue("flate-stream-budget-or-decode")
-                                } else if compLen > 2 {
+                                } else {
                                     streamAttempts += 1
                                     let budget = min(maxSingleStreamOut, maxTotalInflatedOut - totalInflated)
-                                    let inflateResult = inflateZlibBounded(
-                                        base: bytes.baseAddress!.advanced(by: dataStart),
-                                        length: compLen,
-                                        maxOut: budget
-                                    )
+                                    let inflateResult = try inflateZlibBounded(bytes, dataStart, compLen, budget)
                                     totalInflated += inflateResult.produced
                                     if let inflated = inflateResult.data {
                                         var boundaryOk = true
-                                        if !usedValidatedDirectLength {
+                                        if !validatedLength {
                                             let tailStart = dataStart + inflateResult.consumed
                                             boundaryOk = (compEnd - tailStart) <= 8
                                             if boundaryOk {
@@ -857,7 +1324,7 @@ enum PdfAiParser {
                                             recordIssue("flate-stream-budget-or-decode")
                                         } else {
                                             streamsScanned += 1
-                                            try onInflated(inflated)
+                                            try onInflated(inflated, objectStream)
                                         }
                                     } else {
                                         recordIssue("flate-stream-budget-or-decode")
@@ -868,7 +1335,7 @@ enum PdfAiParser {
                                     }
                                 }
                             }
-                            p = endstreamEnd
+                            p = offsets.isEmpty ? endstreamEnd : n
                             continue streamScanLoop
                         } else {
                             // Unbounded stream boundary: fail closed rather than tokenizing
@@ -895,41 +1362,38 @@ enum PdfAiParser {
         }
     }
 
-    private static func inflateZlibBounded(base: UnsafePointer<UInt8>, length: Int, maxOut: Int) -> (data: Data?, produced: Int, consumed: Int) {
+    // Feed zlib a page at a time. Keep both pointers inside their buffer
+    // lifetimes and charge produced bytes even when the stream fails.
+    private static func inflateZlibBounded(_ reader: Reader, _ start: Int, _ length: Int, _ maxOut: Int)
+        throws -> (data: Data?, produced: Int, consumed: Int) {
         var stream = z_stream()
-        stream.next_in = UnsafeMutablePointer(mutating: base)
-        stream.avail_in = uInt(length)
-
-        let initStatus = inflateInit_(&stream, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size))
-        if initStatus != Z_OK { return (nil, 0, 0) }
+        guard inflateInit_(&stream, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) == Z_OK else { return (nil, 0, 0) }
         defer { inflateEnd(&stream) }
-
         var output = Data()
-        var producedTotal = 0
+        var consumed = 0
         var chunk = [UInt8](repeating: 0, count: 65536)
-        while true {
-            let chunkLen = chunk.count
-            let status: Int32 = chunk.withUnsafeMutableBytes { raw in
-                stream.next_out = raw.bindMemory(to: UInt8.self).baseAddress
-                stream.avail_out = uInt(chunkLen)
-                return zlib.inflate(&stream, Z_NO_FLUSH)
+        while consumed < length {
+            let input = try reader.read(start + consumed, min(65536, length - consumed))
+            let status = input.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Int32 in
+                stream.next_in = UnsafeMutablePointer(mutating: raw.bindMemory(to: UInt8.self).baseAddress)
+                stream.avail_in = uInt(input.count)
+                repeat {
+                    let limit = min(65536, maxOut - output.count + 1)
+                    let code = chunk.withUnsafeMutableBytes { (buf: UnsafeMutableRawBufferPointer) -> Int32 in
+                        stream.next_out = buf.bindMemory(to: UInt8.self).baseAddress
+                        stream.avail_out = uInt(limit)
+                        return zlib.inflate(&stream, Z_NO_FLUSH)
+                    }
+                    output.append(chunk, count: limit - Int(stream.avail_out))
+                    if output.count > maxOut { return Z_MEM_ERROR }
+                    if code != Z_OK { return code }
+                } while stream.avail_in > 0
+                return Z_OK
             }
-            let produced = chunkLen - Int(stream.avail_out)
-            let consumed = length - Int(stream.avail_in)
-            if produced > 0 {
-                producedTotal += produced
-                if producedTotal > maxOut { return (nil, producedTotal, consumed) }
-                output.append(chunk, count: produced)
-            }
-            if status == Z_STREAM_END {
-                return (output, producedTotal, consumed)
-            }
-            if status != Z_OK {
-                return (nil, producedTotal, consumed)
-            }
-            if stream.avail_in == 0 && produced == 0 {
-                return (nil, producedTotal, consumed)
-            }
+            consumed += input.count - Int(stream.avail_in)
+            if status == Z_STREAM_END { return (output, output.count, consumed) }
+            if status != Z_OK { break }
         }
+        return (nil, output.count, consumed)
     }
 }
