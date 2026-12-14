@@ -18828,6 +18828,7 @@ function getFigmaRetirementScopes(scan, trackedFiles, scopeMode, teamIds) {
     scopes.set(entry.fileKey, {
       pageId: scopeMode === FIGMA_SCOPE_CURRENT_PAGE ? entry.lockedPageId : null,
       keys: new Set(),
+      hasImageRefAssets: false,
     });
   }
   if (!scopes.size || [...reused].some(key => scopes.has(key))) return null;
@@ -18838,6 +18839,7 @@ function getFigmaRetirementScopes(scan, trackedFiles, scopeMode, teamIds) {
     const scope = scopes.get(figmaFileKey);
     if (!scope || !figmaAssetDedupKey || (scope.pageId && asset.figmaPageId !== scope.pageId)) return null;
     scope.keys.add(figmaAssetDedupKey);
+    if (typeof asset.imageRef === 'string' && asset.imageRef.trim()) scope.hasImageRefAssets = true;
   }
   return scopes;
 }
@@ -18858,7 +18860,18 @@ function retireMissingFigmaAutoRows(projectId, scopes, written, isCurrent) {
     // are. Package scope, not deletion, keeps them out of this page.
     if (!scope || (scope.pageId && file.figmaPageId !== scope.pageId)) return null;
     const key = getFigmaAssetDedupKey(file);
-    return key && key.startsWith(file.figmaFileKey + ':') ? key : null;
+    if (!key || !key.startsWith(file.figmaFileKey + ':')) return null;
+    if (scope.keys.has(key)) return key; // Always count persisted scan results.
+    // The parser skips rendered exports whenever it resolves a fill in this
+    // file. Only retire an absent row if a typed identity from an inventory
+    // the parser actually checked agrees with its stored key. Legacy keys
+    // alone do not distinguish fills from renders.
+    const typedKey = getFigmaAssetDedupKey({
+      figmaFileKey: file.figmaFileKey,
+      imageRef: file.figmaImageRef ?? file.imageRef,
+      nodeId: scope.hasImageRefAssets ? null : (file.figmaNodeId ?? file.nodeId),
+    });
+    return typedKey === key ? key : null;
   };
   const obsolete = new Set();
   const paths = [];
@@ -19455,6 +19468,8 @@ function insertDownloadedFigmaAssetChunk(projectId, items, contextLabel = 'scan'
         figmaFileName: asset.figmaFileName,
         figmaLayerName: cleanLayerName,
         figmaDetectedFormat: assetFormat,
+        figmaImageRef: typeof asset.imageRef === 'string' && asset.imageRef.trim() ? asset.imageRef.trim() : null,
+        figmaNodeId: typeof asset.nodeId === 'string' && asset.nodeId.trim() ? asset.nodeId.trim() : null,
         figmaPageId: asset.figmaPageId || null,
         figmaPageName: asset.figmaPageName || null,
         figmaScopeMode: asset.figmaScopeMode || null,
@@ -22051,6 +22066,8 @@ function admitFigmaAssetChunkInto(run, items, start, { budgetMs = FIGMA_COMMIT_C
         figmaFileName: asset.figmaFileName,
         figmaLayerName: cleanLayerName,
         figmaDetectedFormat: assetFormat,
+        figmaImageRef: typeof asset.imageRef === 'string' && asset.imageRef.trim() ? asset.imageRef.trim() : null,
+        figmaNodeId: typeof asset.nodeId === 'string' && asset.nodeId.trim() ? asset.nodeId.trim() : null,
         figmaPageId: asset.figmaPageId || null,
         figmaPageName: asset.figmaPageName || null,
         figmaScopeMode: asset.figmaScopeMode || null,

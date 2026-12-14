@@ -219,8 +219,11 @@ function fixture(large = false) {
       } else if (url.pathname === base + '/images') {
         request.kind = 'images';
         // Figma returns the file-wide map even for a page read.
-        payload = { meta: { images: Object.fromEntries(expected().filter(ref => ref !== api.omitted).map(ref =>
+        payload = { meta: { images: Object.fromEntries(api.expected().filter(ref => ref !== api.omitted).map(ref =>
           [ref, `https://cdn.figma.test/${ref}.png`])) } };
+      } else if (url.pathname === `/v1/images/${key}` && ids && api.render) {
+        request.kind = 'render';
+        payload = { images: api.render(ids.split(',')) };
       }
     }
     if (!payload) {
@@ -239,6 +242,23 @@ function fixture(large = false) {
     };
   }
   const api = { pages, assets, requests, unexpected, expected, fetch, add, edit, remove, clear, advance() { version++; } };
+  return api;
+}
+
+function exportFixture() {
+  const api = fixture();
+  api.clear(); // Begin with five text-only canvases.
+  const { canvas, images, refs } = api.pages[0];
+  images.length = refs.length = 0;
+  api.expected = () => refs; // Only image fills go in the file-wide image map.
+  api.render = ids => Object.fromEntries(images.filter(node => node.exportSettings && ids.includes(node.id))
+    .map(node => [node.id, `https://cdn.figma.test/${node.id}.png`]));
+  canvas.children.push({ type: 'FRAME', id: '11:3', name: 'Brand', children: images });
+  for (const [id, name] of [['41:1', 'Logo'], ['41:2', 'Icon']]) {
+    const bytes = png(name, 8);
+    api.assets.set(id, { name, bytes, hash: sha(bytes) });
+    images.push({ id, name, type: 'VECTOR', exportSettings: [{ format: 'PNG' }] });
+  }
   return api;
 }
 
@@ -407,6 +427,61 @@ async function baseline(api, n) {
 }
 
 for (const n of [0, 1]) {
+  test(`B1 ${n ? page : full} keeps exports when fills take over and retires confirmed removals`, async () => {
+    const api = exportFixture();
+    const exports = ['41:1', '41:2'];
+    const id = await create(api, n);
+    const renders = () => api.requests.filter(r => r.kind === 'render').map(r => r.ids);
+    assert.deepEqual(renders(), [exports.join(',')]);
+    inventory(id, api, exports, { deferred: true, n });
+    await include(id);
+    await hydrate(id);
+    inventory(id, api, exports, { n });
+    const paths = stored(id).files.map(row => row.path);
+    const rendered = renders();
+
+    // Scan Now sees only the new fill. Both export-marked vectors still exist.
+    const photo = api.add(1, 'Photo');
+    api.advance();
+    assert.equal((await manual(id)).success, true);
+    await idle(id);
+    inventory(id, api, [...exports, photo], { n });
+    await checkPackage(id, api, [...exports, photo]);
+    await callIpc('projects:start-watching', id);
+    await idle(id);
+
+    // Pre-package must still retire a removed fill while renders are skipped.
+    const second = api.add(1, 'Second photo');
+    api.advance();
+    await hydrate(id);
+    await idle(id);
+    inventory(id, api, [...exports, photo, second], { n });
+    assert.equal(api.remove(1), second);
+    await hydrate(id);
+    await idle(id);
+    inventory(id, api, [...exports, photo], { n });
+    exact(await reviewNames(id), names(api, [...exports, photo]), 'review after fill removal');
+    assert.deepEqual(renders(), rendered, 'fill scans skipped the render endpoint');
+    exact(downloads(api.requests), [...exports, photo, second], 'no export downloaded again');
+    for (const file of paths) assert.ok(fs.existsSync(file), 'original render cache file survived');
+
+    // Removing the last fill makes the export inventory authoritative again.
+    assert.equal(api.remove(1), photo);
+    assert.equal((await manual(id)).success, true);
+    await idle(id);
+    assert.equal(renders().at(-1), exports.join(','));
+    inventory(id, api, exports, { n });
+    for (const remaining of [['41:1'], []]) {
+      api.pages[0].images.pop();
+      api.advance();
+      await hydrate(id);
+      await idle(id);
+      inventory(id, api, remaining, { n });
+    }
+    assert.deepEqual(renders().slice(rendered.length), ['41:1,41:2', '41:1']);
+    checkScope(id, n, api);
+  });
+
   test(`${n ? page : full} retires only after a complete fresh read, including the last image`, { timeout: 30000 }, async () => {
     const api = fixture();
     const id = await baseline(api, n);
@@ -507,6 +582,87 @@ for (const n of [0, 1]) {
     'retirement did not reach the renderer');
   });
 }
+
+test('B1 a fill in one file only protects skipped exports in that file', async () => {
+  const a = exportFixture();
+  const b = exportFixture();
+  const other = 'DesignSuite33';
+  const id = await create(a, 0);
+  await include(id);
+  await hydrate(id);
+  // Same node IDs in two tracked files. Only A switches to the fill path.
+  h.sfi().mutate(id, project => {
+    project.figmaTrackedFiles.push({ key: other });
+    delete project.figmaSession; // rebuild the session from both locators
+  });
+  h.setFetchHandler((url, options) => String(url).includes(other)
+    ? b.fetch(String(url).replace(other, key), options) : a.fetch(url, options));
+  const keys = () => stored(id).files.map(row => row.figmaAssetDedupKey);
+  assert.equal((await manual(id)).success, true);
+  await idle(id);
+  const both = [`${key}:41:1`, `${key}:41:2`, `${other}:41:1`, `${other}:41:2`];
+  exact(keys(), both, 'two export inventories');
+  const photo = a.add(1, 'Only in A');
+  a.advance();
+  b.pages[0].images.pop();
+  b.advance();
+  assert.equal((await manual(id)).success, true);
+  await idle(id);
+  exact(keys(), [...both.slice(0, 3), `${key}:${photo}`], 'only B lost its icon');
+});
+
+test('B1 key-only or conflicting legacy identities cannot authorize retirement', async () => {
+  const api = fixture();
+  const id = await baseline(api, 1);
+  const legacy = api.remove(1);
+  const conflict = api.remove(1);
+  const typed = api.remove(1);
+  h.sfi().mutate(id, project => {
+    for (const row of project.files) {
+      const ref = row.figmaAssetIdentity;
+      if (![legacy, conflict, typed].includes(ref)) continue;
+      row.figmaAssetKey = row.figmaAssetDedupKey; // legacy composite key
+      delete row.figmaAssetIdentity;
+      delete row.figmaAssetDedupKey;
+      delete row.figmaImageRef;
+      delete row.figmaNodeId;
+      if (ref === conflict) row.figmaImageRef = 'different-ref';
+      if (ref === typed) row.imageRef = ref;
+    }
+  });
+  for (const empty of [false, true]) {
+    if (empty) api.clear(1);
+    assert.equal((await manual(id)).success, true);
+    await idle(id);
+    const rows = stored(id).files;
+    exact(rows.map(row => row.name), names(api, [...api.expected(1), legacy, conflict]), 'unclassified rows survive');
+    for (const ref of [legacy, conflict]) {
+      const row = rows.find(file => file.figmaAssetKey === `${key}:${ref}`);
+      assert.equal(sha(fs.readFileSync(row.path)), api.assets.get(ref).hash);
+    }
+  }
+});
+
+test('B1 a matching key outside figma-auto cannot satisfy the persisted inventory guard', async () => {
+  const api = fixture();
+  const id = await baseline(api, 1);
+  const before = api.expected(1);
+  api.remove(1);
+  // Ingestion sees the dedup key, but this scan has no Figma row for it.
+  const setSource = source => h.sfi().mutate(id, project => {
+    project.files.find(row => row.figmaAssetIdentity === before[0]).source = source;
+  });
+  setSource('manual');
+  assert.equal((await manual(id)).success, true);
+  await idle(id);
+  exact(stored(id).files.map(row => row.figmaAssetIdentity), before, 'missing Figma row blocks retirement');
+  setSource('figma-auto');
+  inventory(id, api, before, { n: 1 });
+  api.advance();
+  assert.equal((await manual(id)).success, true);
+  await idle(id);
+  inventory(id, api, api.expected(1), { n: 1 });
+});
 
 test('a truncated or contradictory scan cannot authorize a deletion', async () => {
   const api = fixture();
