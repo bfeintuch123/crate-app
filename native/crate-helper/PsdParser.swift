@@ -734,7 +734,7 @@ enum PsdParser {
                 let idLen = Int(try reader.readU8(end: recordEnd))
                 let id = try reader.readAscii(idLen, end: recordEnd)
 
-                if !(1...7).contains(recVersion) { appendIssue("unsupported-link-form") }
+                if !(1...8).contains(recVersion) { appendIssue("unsupported-link-form") }
                 if type == "liFD" || type == "liFE" || type == "liFA" {
                     let fileName = try reader.readUnicodeString(end: recordEnd)
                     try reader.skip(8, end: recordEnd) // fileType + creator
@@ -762,10 +762,10 @@ enum PsdParser {
                     }
 
                     // An optional file-open descriptor has no length prefix.
-                    // Accept a recovered boundary only when all the following
-                    // fields, including the versioned trailer, end exactly at
-                    // recordEnd. Never search embedded bytes for a signature.
+                    // Prefer exact layouts when recovering the unprefixed open
+                    // descriptor. Never search embedded bytes for a signature.
                     typealias Layout = (descriptor: [String: Any], dataOffset: Int64, fileSize: Int64)
+                    let permitsTrailer = recVersion == 8 || (type == "liFD" && recVersion == 2)
                     func readLayout(classed: Bool, missingOpen: Bool = false) throws -> Layout {
                         try reader.seek(to: descriptorStart)
                         var desc: [String: Any] = [:]
@@ -793,20 +793,29 @@ enum PsdParser {
                         if recVersion >= 6 { try reader.skip(8, end: recordEnd) }
                         if recVersion >= 7 { try reader.skip(1, end: recordEnd) }
                         if type == "liFE" && recVersion == 2 { try reader.skip(fileSize, end: recordEnd) }
-                        guard reader.offset == recordEnd else { throw HelperError("psd_link_tail") }
+                        // Photoshop v8 and older v2 embedded objects can carry
+                        // opaque bytes after the known fields. The enclosing
+                        // length bounds them and dataSize alone bounds the slice.
+                        guard reader.offset == recordEnd || permitsTrailer else { throw HelperError("psd_link_tail") }
                         return (desc, payload, fileSize)
                     }
-                    let layout: Layout
-                    if hasOpenDesc == 0 && type != "liFE" {
-                        layout = try readLayout(classed: false)
-                    } else if let standard = try? readLayout(classed: false) {
-                        layout = standard
-                    } else if let classed = try? readLayout(classed: true) {
-                        layout = classed
-                    } else if type == "liFE", hasOpenDesc == 1,
-                              let recovered = try? readLayout(classed: false, missingOpen: true) {
-                        layout = recovered
-                    } else {
+                    func findLayout() throws -> Layout? {
+                        if hasOpenDesc == 0 && type != "liFE" { return try readLayout(classed: false) }
+                        var extended: Layout?
+                        let forms: [(classed: Bool, missingOpen: Bool)] = [(false, false), (true, false), (false, true)]
+                        for form in forms {
+                            if form.missingOpen && (type != "liFE" || hasOpenDesc != 1) { continue }
+                            do {
+                                let candidate = try readLayout(classed: form.classed, missingOpen: form.missingOpen)
+                                if reader.offset == recordEnd { return candidate }
+                                if extended == nil { extended = candidate }
+                            } catch let error as HelperError where error.code != "psd_read_error" && error.code != "psd_coverage_limit" {
+                                continue
+                            }
+                        }
+                        return extended
+                    }
+                    guard let layout = try findLayout() else {
                         appendIssue(hasOpenDesc == 1 ? "open-descriptor-error" : "link-descriptor-error")
                         try reader.seek(to: recordEnd)
                         try reader.skip((4 - size % 4) % 4, end: end)

@@ -2,7 +2,8 @@
 'use strict';
 const path = require('node:path');
 const { BaseParser } = require('./base');
-const { sendPsdRecords, inspectPsdLinkFraming, resolveFallbackLinks, matchesPsdIdentity } = require('./add-files-psd-worker');
+const { sendPsdRecords, inspectPsdLinkFraming, resolveFallbackLinks, matchesPsdIdentity,
+  canFallbackNativePsd, checkPsdFallback } = require('./add-files-psd-worker');
 const { nativeHelper } = require('./native-helper');
 const { normalizePsdExternalPath } = require('./xml-path');
 const { readPsd } = require('ag-psd');
@@ -22,13 +23,11 @@ class PSDParser extends BaseParser {
       if (stat && (stat.isSymbolicLink() || !stat.isFile() || stat.size > ADMISSION_LIMITS.localParserFileBytes)) {
         throw admissionError('This design file is too large for Crate to inspect safely.');
       }
+      let parsed;
       try {
-        const parsed = await nativeHelper.parsePsd(filePath, {
+        parsed = await nativeHelper.parsePsd(filePath, {
           maxFileBytes: ADMISSION_LIMITS.localParserFileBytes,
         });
-        if (parsed && (parsed.incomplete === true || (Array.isArray(parsed.issues) && parsed.issues.length > 0))) {
-          throw new Error('psd_native_incomplete');
-        }
         const reportedSize = parsed && parsed.sourceIdentity && parsed.sourceIdentity.size;
         if (typeof reportedSize !== 'number') {
           throw new Error('psd_native_missing_source_identity');
@@ -48,6 +47,9 @@ class PSDParser extends BaseParser {
             throw Object.assign(new Error('asset_baseline_source_changed'), { code: 'asset_baseline_source_changed' });
           }
         }
+        if (parsed.incomplete === true || (Array.isArray(parsed.issues) && parsed.issues.length > 0)) {
+          throw new Error('psd_native_incomplete');
+        }
         const assets = [];
         for (const rawCandidate of [...(parsed.linkedPaths || []), ...(parsed.mediaPaths || [])]) {
           const candidate = normalizePsdExternalPath(rawCandidate);
@@ -60,16 +62,9 @@ class PSDParser extends BaseParser {
         if (err && err.code === 'psd_too_large') {
           throw admissionError('This design file is too large for Crate to inspect safely.');
         }
-        if (err && (
-          err.code === 'CRATE_PARSER_ADMISSION_LIMIT' ||
-          err.code === 'native_helper_busy' || err.message === 'native_helper_timeout' ||
-          err.code?.startsWith('asset_baseline_source_') || err.code === 'psd_coverage_limit' ||
-          err.code === 'Invalid realMask size' || err.code === 'Invalid layer size' ||
-          err.code === 'Invalid mask size'
-        )) {
-          throw err;
-        }
-        // Fall through to ag-psd metadata reader on any native parser edge case.
+        if (!canFallbackNativePsd(err) &&
+            !['psd_native_incomplete', 'psd_native_missing_source_identity'].includes(err?.message)) throw err;
+        if (stat) checkPsdFallback(filePath, stat, false, parsed?.issues || [err.code || err.message]);
       }
     }
 

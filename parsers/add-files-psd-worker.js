@@ -78,9 +78,55 @@ function nativePsdAvailable() {
   return readPsd.name === 'readPsd' && nativeHelper.isAvailable();
 }
 
+function isPsdFormatError(code) {
+  return ['psd_invalid_signature', 'psd_unsupported_version', 'psd_unsupported_channels',
+    'psd_unsupported_depth', 'psd_framing_bounds', 'psd_invalid_layer_signature', 'psd_link_tail',
+    'unsupported-link-form', 'unsupported-additional-signature', 'open-descriptor-error',
+    'link-descriptor-error'].includes(code) || (typeof code === 'string' && code.startsWith('psd_descriptor_'));
+}
+
+// Only a decoder mismatch or an unavailable operation permits a second
+// decoder. Never retry admission, source, I/O or helper failures as a full read.
+function canFallbackNativePsd(error) {
+  const code = error?.code || error?.message;
+  return ['native_helper_unavailable', 'unknown_op'].includes(code) || isPsdFormatError(code);
+}
+
+function isDeterministicPsdParseError(error) {
+  const code = error?.code || error?.message;
+  return isPsdFormatError(code) || ['Invalid realMask size', 'Invalid layer size', 'Invalid mask size',
+    'psd_coverage_limit', 'asset_baseline_psd_metadata_invalid', 'asset_baseline_psd_metadata_limit'].includes(code) ||
+    (typeof code === 'string' && code.startsWith('Invalid size: '));
+}
+
 function matchesPsdIdentity(stat, identity) {
   return stat.isFile() && Number(stat.size) === identity?.size &&
     ['dev', 'ino', 'mtimeNs', 'ctimeNs'].every(key => String(stat[key]) === identity[key]);
+}
+
+function checkPsdFallback(filePath, before, worker, issues) {
+  const check = stat => {
+    if (!stat.isFile() || ['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs'].some(key => before[key] !== stat[key])) {
+      throw new Error('asset_baseline_source_changed');
+    }
+  };
+  check(fs.lstatSync(filePath, { bigint: true }));
+  // Add Files checks the wire inventory against ag-psd's records separately.
+  // Other callers could interpret a silently dropped link block as a deletion.
+  if (worker || !issues.some(isPsdFormatError)) return;
+  const fd = fs.openSync(filePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    check(fs.fstatSync(fd, { bigint: true }));
+    const links = {};
+    inspectPsdLinkFraming(psdWindow(fd, Number(before.size)), null, null, links);
+    check(fs.fstatSync(fd, { bigint: true }));
+    check(fs.lstatSync(filePath, { bigint: true }));
+    if (links.inBlock ||
+        (issues.includes('open-descriptor-error') && !links.open) ||
+        (issues.includes('link-descriptor-error') && !links.external)) {
+      throw new Error('asset_baseline_psd_metadata_invalid');
+    }
+  } finally { fs.closeSync(fd); }
 }
 
 async function readNativePsd(filePath, {
@@ -94,20 +140,16 @@ async function readNativePsd(filePath, {
   try {
     parsed = await nativeHelper.parsePsd(filePath, { includeDigest, includeEmbeddedDigests, maxFileBytes: MAX_PARSE_FILE_SIZE });
   } catch (err) {
-    if (err.message === 'native_helper_unavailable' || err.code === 'unknown_op') return null;
-    throw err;
+    if (!canFallbackNativePsd(err)) throw err;
+    checkPsdFallback(filePath, before, worker, [err.code || err.message]);
+    return null;
   }
   const { sourceIdentity, sourceDigest, linkedRecords, embeddedRecords } = parsed;
   const after = await fs.promises.lstat(filePath, { bigint: true });
   if (!matchesPsdIdentity(before, sourceIdentity) || !matchesPsdIdentity(after, sourceIdentity) ||
       (includeDigest && !/^[a-f0-9]{64}$/.test(sourceDigest))) throw new Error('asset_baseline_source_changed');
   if (parsed.incomplete || parsed.issues?.length) {
-    // The legacy decoder can quietly omit a malformed smart object. Such
-    // an omission must never become proof of absence for reconciliation.
-    if (!worker && parsed.issues?.some(issue => ['open-descriptor-error', 'link-descriptor-error',
-      'unsupported-link-form', 'unsupported-additional-signature'].includes(issue))) {
-      throw new Error('asset_baseline_psd_metadata_invalid');
-    }
+    checkPsdFallback(filePath, before, worker, parsed.issues || []);
     return null;
   }
   if (!Array.isArray(linkedRecords) || !Array.isArray(embeddedRecords) ||
@@ -120,7 +162,7 @@ async function readNativePsd(filePath, {
   const slices = new Map();
   for (const [index, record] of records.entries()) {
     if (record.recordIndex !== index || typeof record.name !== 'string' || typeof record.id !== 'string' ||
-        !Number.isInteger(record.version) || record.version < 1 || record.version > 7 ||
+        !Number.isInteger(record.version) || record.version < 1 || record.version > 8 ||
         !(record.layerIndex === null || (Number.isInteger(record.layerIndex) && record.layerIndex >= 0))) {
       throw new Error('asset_baseline_psd_metadata_invalid');
     }
@@ -306,7 +348,7 @@ async function parseWorkerPsd(filePath) {
 const PSB_LARGE_KEYS = new Set([
   'LMsk', 'Lr16', 'Lr32', 'Layr', 'Mt16', 'Mt32', 'Mtrn', 'Alph', 'FMsk', 'lnk2', 'FEid', 'FXid', 'PxSD',
 ]);
-function inspectPsdLinkFraming(buffer, layers = null, ranges = null) {
+function inspectPsdLinkFraming(buffer, layers = null, ranges = null, linkCheck = null) {
   let psb = false;
   const facts = { domain: 'psd-v1-link-and-media-descriptors', version: 3,
     status: 'incomplete', records: [], mediaCarriers: [], keys: [], resourceIds: [], issues: [], notes: [] };
@@ -418,10 +460,15 @@ function inspectPsdLinkFraming(buffer, layers = null, ranges = null) {
       recordUnits += JSON.stringify(item).length;
       if (recordUnits > 32768) throw new Error('coverage-limit');
       facts.records.push(item);
-      if (!['liFD', 'liFE', 'liFA'].includes(type) || version < 1 || version > 7) {
-        issue('unsupported-link-form');
+      const knownLayout = ['liFD', 'liFE', 'liFA'].includes(type) && version >= 1;
+      const supported = knownLayout && version <= 8;
+      if (!supported) issue('unsupported-link-form');
+      if (!supported && !linkCheck) {
         offset = recordEnd;
       } else {
+        // A newer version can still have a valid ag-psd prefix. Check that
+        // prefix for fallback only, without claiming complete wire coverage.
+        if (!knownLayout) throw new Error('unsupported-link-form');
         unicode(recordEnd);
         skip(8, recordEnd); // file type and creator
         const dataSize = length64(recordEnd);
@@ -432,11 +479,20 @@ function inspectPsdLinkFraming(buffer, layers = null, ranges = null) {
           const reader = descriptorReader(recordEnd);
           // The pinned decoder implements variable descriptors. The bounded
           // view prevents a malformed descriptor consuming another record.
-          readVersionAndDescriptor(reader);
+          const value = readVersionAndDescriptor(reader);
           skip(reader.offset, recordEnd);
+          return value;
         }
-        if (hasDescriptor) descriptor();
-        if (type === 'liFE') descriptor();
+        if (hasDescriptor) {
+          const open = descriptor();
+          // The pinned linked-file handler dereferences compInfo unconditionally.
+          if (linkCheck && open.compInfo == null) throw new Error('invalid-open-descriptor');
+          if (linkCheck) linkCheck.open = true;
+        }
+        if (type === 'liFE') {
+          descriptor();
+          if (linkCheck) linkCheck.external = true;
+        }
         if (type === 'liFE' && version > 3) skip(16, recordEnd);
         const fileSize = type === 'liFE' ? length64(recordEnd) : 0;
         if (type === 'liFA') skip(8, recordEnd);
@@ -448,6 +504,9 @@ function inspectPsdLinkFraming(buffer, layers = null, ranges = null) {
         if (version >= 6) skip(8, recordEnd);
         if (version >= 7) skip(1, recordEnd);
         if (type === 'liFE' && version === 2) skip(fileSize, recordEnd);
+        // Like ag-psd, consume Photoshop's optional extension up to the
+        // declared end. Only dataSize belongs to the embedded payload.
+        if (version === 8 || (type === 'liFD' && version === 2)) offset = recordEnd;
         item.tailBytes = recordEnd - offset;
         if (item.tailBytes) issue('unexplained-link-tail');
         offset = recordEnd;
@@ -472,6 +531,8 @@ function inspectPsdLinkFraming(buffer, layers = null, ranges = null) {
       if (!['8BIM', '8B64'].includes(sig)) throw new Error('unsupported-additional-signature');
       const key = signature(end);
       if (facts.keys.length < 128 && !facts.keys.includes(key)) facts.keys.push(key);
+      const isLinkBlock = ['lnk2', 'lnkD', 'lnk3', 'lnkE'].includes(key);
+      if (linkCheck && isLinkBlock) linkCheck.inBlock = true;
       const blockSize = sig === '8B64' || (psb && PSB_LARGE_KEYS.has(key)) ? length64(end) : u32(end);
       need(blockSize, end);
       const blockEnd = offset + blockSize;
@@ -519,7 +580,10 @@ function inspectPsdLinkFraming(buffer, layers = null, ranges = null) {
         if (size !== 4 || layerIds.has(layerIndex)) issue('ambiguous-layer-id');
         else layerIds.set(layerIndex, u32(blockEnd));
       }
-      if (['lnk2', 'lnkD', 'lnk3', 'lnkE'].includes(key)) linkRecords(blockEnd, key, layerIndex);
+      if (isLinkBlock) {
+        linkRecords(blockEnd, key, layerIndex);
+        if (linkCheck) linkCheck.inBlock = false;
+      }
       if (key === 'PxSc') mediaDescriptor(blockEnd, key, blocks, layerIndex);
       offset = blockEnd;
     }
@@ -597,6 +661,7 @@ function inspectPsdLinkFraming(buffer, layers = null, ranges = null) {
     }
     facts.status = facts.issues.length || facts.notes.length ? 'incomplete' : 'framed';
   } catch (error) {
+    if (linkCheck && (error.syscall === 'read' || error.message === 'asset_baseline_source_changed')) throw error;
     if (facts.issues.length < 128) facts.issues.push(error.message === 'coverage-limit' ? 'coverage-limit' : 'unsupported-or-malformed-framing');
   }
   return facts;
@@ -914,6 +979,9 @@ module.exports = {
   readNativePsd,
   extractNativePsdSlice,
   nativePsdAvailable,
+  canFallbackNativePsd,
+  checkPsdFallback,
+  isDeterministicPsdParseError,
   resolvePsdLink,
   resolveFallbackLinks,
   matchesPsdIdentity,

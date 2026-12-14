@@ -7469,8 +7469,24 @@ async function refreshLegacyPsdExternalLinkProofForPath(projectId, filePath, isC
     if (proof?.status === 'current' && expectedProofAttempt && !isWorkingSourceDiskIdentityEqual(proof.sourceIdentity, beforeIdentity)) {
       invalidatePsdExternalLinkProof(projectId, filePath, expectedProofAttempt, selectionRevision, isCurrent);
     }
-    const native = beforeIdentity.size <= MAX_PARSE_FILE_SIZE && typeof availablePsdEngine === 'function'
-      ? await availablePsdEngine()?.readNativePsd(filePath, { includeEmbeddedDigests: false }) : null;
+    function parseFailure() {
+      if (isCurrent && !isCurrent()) return { outcome: 'transient' };
+      if (expectedProofAttempt) invalidatePsdExternalLinkProof(projectId, filePath, expectedProofAttempt, selectionRevision, isCurrent);
+      const afterErrIdentity = getWorkingSourceDiskIdentity({ path: filePath });
+      const afterReviewFingerprint = getPackageReviewSourceFingerprint(filePath);
+      if (beforeReviewFingerprint?.state !== 'present' ||
+          !isWorkingSourceDiskIdentityEqual(beforeIdentity, afterErrIdentity) ||
+          !packageReviewFingerprintsMatch(beforeReviewFingerprint, afterReviewFingerprint)) return { outcome: 'transient' };
+      return { outcome: 'deterministic-unavailable', identity: beforeIdentity, reviewSourceFingerprint: afterReviewFingerprint, reason: 'parse-error' };
+    }
+    let native;
+    try {
+      native = beforeIdentity.size <= MAX_PARSE_FILE_SIZE && typeof availablePsdEngine === 'function'
+        ? await availablePsdEngine()?.readNativePsd(filePath, { includeEmbeddedDigests: false }) : null;
+    } catch (error) {
+      return require('./parsers/add-files-psd-worker').isDeterministicPsdParseError(error)
+        ? parseFailure() : { outcome: 'transient' };
+    }
     const readRes = native ? { status: 'ok', identity: beforeIdentity }
       : await readFileBytesWithinBudget(filePath, MAX_PARSE_FILE_SIZE, beforeIdentity, isCurrent);
     if (readRes.status === 'missing') {
@@ -7492,12 +7508,7 @@ async function refreshLegacyPsdExternalLinkProofForPath(projectId, filePath, isC
     try {
       psd = native?.psd || readPsdMetadataOnly(buf);
     } catch (_) {
-      if (expectedProofAttempt) invalidatePsdExternalLinkProof(projectId, filePath, expectedProofAttempt, selectionRevision, isCurrent);
-      const afterErrIdentity = getWorkingSourceDiskIdentity({ path: filePath });
-      if (isWorkingSourceDiskIdentityEqual(readIdentity, afterErrIdentity)) {
-        return { outcome: 'deterministic-unavailable', identity: readIdentity, reviewSourceFingerprint: getPackageReviewSourceFingerprint(filePath), reason: 'parse-error' };
-      }
-      return { outcome: 'transient' };
+      return parseFailure();
     }
     if (isCurrent && !isCurrent()) return { outcome: 'transient' };
     const afterParseIdentity = getWorkingSourceDiskIdentity({ path: filePath });
@@ -27673,7 +27684,7 @@ function createAddFilesPsdTransaction(projectId, scanLease, isCurrent, releaseSl
             !item.facts.notes.every(reason => reason === 'alternate-layer-carrier-domain-unverified')))) invalid();
       if (item.facts.status === 'framed' && (item.facts.issues.length || item.facts.notes.length
         || item.facts.records.some(record => !['liFD', 'liFE', 'liFA'].includes(record.type)
-          || record.version < 1 || record.version > 7 || record.tailBytes !== 0)
+          || record.version < 1 || record.version > 8 || record.tailBytes !== 0)
         || item.facts.mediaCarriers.some(carrier => carrier.status !== 'decoded' || carrier.version !== 1
           || carrier.tailBytes !== 0 || carrier.references.some(ref => ref.reason !== null)))) invalid();
       framingFacts = item.facts;
@@ -27746,7 +27757,9 @@ function createAddFilesPsdTransaction(projectId, scanLease, isCurrent, releaseSl
       // Received concrete observations are obligations in their own right.
       // Partial coverage must not rely on a redundant worker issue to keep
       // an unsupported record or unexplained declared tail blocking.
-      if (!['liFD', 'liFE', 'liFA'].includes(record.type) || record.version < 1 || record.version > 7) {
+      // Admit the v8 extension only with complete framing evidence.
+      if (!['liFD', 'liFE', 'liFA'].includes(record.type) || record.version < 1 || record.version > 8 ||
+          (record.version === 8 && framingFacts.status !== 'framed')) {
         framingIssues.add('unsupported-link-form');
       }
       if (record.tailBytes === null) framingIssues.add('unresolved-link-record-framing');
@@ -29079,8 +29092,16 @@ async function extractPsdAssets(psdFilePath, projectId, isCurrent = () => true, 
       // Reuse only the validated bytes and their digest.
       const snapshot = options.validatedPsdSnapshot;
       if (snapshot && !isAddFilesSourceIdentityCurrent(stat, snapshot.sourceIdentity)) throw new Error('asset_baseline_source_changed');
-      const native = snapshot?.native || (!snapshot && !options.sourceBuffer && typeof availablePsdEngine === 'function'
-        ? await availablePsdEngine()?.readNativePsd(psdFilePath) : null);
+      let native;
+      try {
+        native = snapshot?.native || (!snapshot && !options.sourceBuffer && typeof availablePsdEngine === 'function'
+          ? await availablePsdEngine()?.readNativePsd(psdFilePath) : null);
+      } catch (parseError) {
+        if (require('./parsers/add-files-psd-worker').isDeterministicPsdParseError(parseError)) {
+          options.onPsdParseError?.(parseError);
+        }
+        throw parseError;
+      }
       if (native) {
         if (!isCurrent()) return [];
         nativeIdentity = native.sourceIdentity;
@@ -31587,6 +31608,7 @@ async function runScanOnSave(projectId, psdFilePath, activationToken = null, ope
     const psdRow = currentProject.files?.find(row => !isScanOnSaveEmbeddedPsdFile(row) &&
       normalizeTrackedFilePath(row.path) === normalizeTrackedFilePath(psdFilePath));
     if (!psdRow) return;
+    const { fileId: sourceId, addedAt: sourceAddedAt } = psdRow;
     const hasPriorProofTarget = isEligibleLegacyIncludedPsdProofTarget(currentProject, psdRow);
     const priorProof = psdRow ? getPsdExternalLinkProof(currentProject, psdRow) : null;
     priorProofAttempt = priorProof && !priorProof.invalid && !priorProof.revisionMismatch ? priorProof.attempt : null;
@@ -31598,8 +31620,6 @@ async function runScanOnSave(projectId, psdFilePath, activationToken = null, ope
     }
 
     if (!beforeIdentity || beforeIdentity.size > MAX_PARSE_FILE_SIZE) return;
-    const revision = () => store.getProjectRevisionById?.(projectId);
-    const projectRevision = revision();
     const fingerprint = getPackageReviewSourceFingerprint(psdFilePath);
     if (fingerprint.state !== 'present') return;
     const native = await availablePsdEngine()?.readNativePsd(psdFilePath, { includeDigest: hasPriorProofTarget });
@@ -31680,12 +31700,13 @@ async function runScanOnSave(projectId, psdFilePath, activationToken = null, ope
       );
       const restagedChoices = getRestagedEmbeddedPsdChoices(proj, isStaleEmbeddedEntry);
       // No await between this fence and removal from files/pendingFiles.
-      // A save that raced Restore, project replacement or another save cannot
-      // reconcile a later inventory, even when there was no prior link proof.
+      // Reconcile this parent's rows on the latest project. Another document
+      // may have committed its own scan while this source was being read.
       const row = proj.files.find(item => !isScanOnSaveEmbeddedPsdFile(item) &&
         normalizeTrackedFilePath(item.path) === normalizeTrackedFilePath(psdFilePath));
-      if (!isCurrent() || !row || row.fileId !== psdRow.fileId || hasWorkingSourceSelectionState(proj) ||
-          !isAcceptedProjectFilePath(proj, psdFilePath) || revision() !== projectRevision ||
+      if (!isCurrent() || !row || row.fileId !== sourceId || row.addedAt !== sourceAddedAt ||
+          hasWorkingSourceSelectionState(proj) || !isAcceptedProjectFilePath(proj, psdFilePath) ||
+          isEligibleLegacyIncludedPsdProofTarget(proj, row) !== hasPriorProofTarget ||
           getWorkingSourceSelection(proj, row).revision !== priorSelectionRevision ||
           readIdentity.size !== byteLength || !isWorkingSourceDiskIdentityEqual(readIdentity, getWorkingSourceDiskIdentity({ path: psdFilePath })) ||
           !packageReviewFingerprintsMatch(fingerprint, getPackageReviewSourceFingerprint(psdFilePath))) return null;

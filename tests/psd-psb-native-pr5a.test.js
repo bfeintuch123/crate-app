@@ -27,9 +27,11 @@ const padded = (data, width = 4) => join(data, Buffer.alloc((width - data.length
 const unicode = text => join(u32(text.length), Buffer.from(text, 'utf16le').swap16());
 const id = key => section(buffer(key));
 const tagged = (key, data, wide, signature = '8BIM') => padded(join(buffer(signature + key), section(data, wide)));
-const record = (type, data, open = null) => padded(section(join(buffer(type), u32(3), buffer('\x01A'),
+const record = (type, data, open = null, version = 3, tail = Buffer.alloc(0)) => padded(section(join(buffer(type), u32(version), buffer('\x01A'),
   unicode('Inside.psb'), Buffer.alloc(8), u64(type === 'liFD' ? data.length : 0),
-  Buffer.from([open ? 1 : 0]), open || Buffer.alloc(0), data), true));
+  Buffer.from([open ? 1 : 0]), open || Buffer.alloc(0), data,
+  version >= 5 ? unicode('child') : Buffer.alloc(0), version >= 6 ? u64(0) : Buffer.alloc(0),
+  version >= 7 ? Buffer.from([1]) : Buffer.alloc(0), tail), true));
 const embedded = buffer('resource bytes');
 function synthetic({ psb = true, extra = Buffer.alloc(0), width = 1, blocks, resources = Buffer.alloc(0) } = {}) {
   const layer = join(u16(1), u32(0), u32(0), u32(1), u32(width), u16(1), u16(0),
@@ -183,19 +185,19 @@ test('save debounce serializes a file, replaces one trailing save, drains and ca
 test('legacy saves normalize global CC links and fence both membership lists inside the project write', async t => {
   const dir = fixture(t), file = path.join(dir, 'source.psb'), asset = path.join(dir, 'moved.png');
   fs.writeFileSync(asset, 'asset');
-  for (const race of ['none', 'disk', 'project', 'selection', 'engaged', 'removed', 'account']) {
+  for (const race of ['none', 'disk', 'fingerprint', 'selection', 'engaged', 'removed', 'replaced', 'baseline', 'paused', 'account']) {
     fs.writeFileSync(file, 'first');
     const child = { embedded: true, source: 'scan-on-save-embedded', parentPsd: file, name: 'newer.psb' };
     const project = { id: 'p', files: [{ path: file }, child], pendingFiles: [{ ...child }] };
-    let revision = 1, selection = 4, engaged = false, active = true, reached = false;
+    let selection = 4, engaged = false, active = true, watching = true, reached = false;
     const c = {
       fs, path, crypto, require: createRequire(mainPath), MAX_PARSE_FILE_SIZE: 200, normalizePsdExternalPath,
-      store: { getProjectRevisionById: () => revision }, getProjects: () => [project], availablePsdEngine: () => null,
-      isBoundWatchingActivationCurrent: () => true, isAcceptedProjectFilePath: () => true,
+      getProjects: () => [project], availablePsdEngine: () => null,
+      isBoundWatchingActivationCurrent: () => watching, isAcceptedProjectFilePath: () => true,
       hasWorkingSourceSelectionState: () => engaged, normalizeTrackedFilePath: s => s,
-      isEligibleLegacyIncludedPsdProofTarget: () => false, getPsdExternalLinkProof: () => null,
+      isEligibleLegacyIncludedPsdProofTarget: () => reached && race === 'baseline', getPsdExternalLinkProof: () => null,
       getWorkingSourceSelection: () => ({ revision: selection }),
-      getPackageReviewSourceFingerprint: source => ({ state: 'present', ...identity(source) }),
+      getPackageReviewSourceFingerprint: source => ({ state: 'present', ...identity(source), changed: reached && race === 'fingerprint' }),
       packageReviewFingerprintsMatch: (a, b) => JSON.stringify(a) === JSON.stringify(b),
       getRestagedEmbeddedPsdChoices: () => ({ size: 0 }), getEmbeddedPsdDedupKey: item => item.name,
       readPsdMetadataOnly: () => ({ linkedFiles: [
@@ -206,10 +208,11 @@ test('legacy saves normalize global CC links and fence both membership lists ins
       mutateProject(_id, apply) {
         reached = true;
         if (race === 'disk') fs.writeFileSync(file, 'second revision');
-        if (race === 'project') revision++;
         if (race === 'selection') selection++;
         if (race === 'engaged') engaged = true;
         if (race === 'removed') project.files.shift();
+        if (race === 'replaced') project.files[0].fileId = 'replacement';
+        if (race === 'paused') watching = false;
         if (race === 'account') active = false;
         return apply(project);
       },
@@ -229,6 +232,64 @@ test('legacy saves normalize global CC links and fence both membership lists ins
   }
 });
 
+test('package drain reconciles both overlapping Photoshop saves against the latest project', async t => {
+  const dir = fixture(t), a = path.join(dir, 'a.psd'), b = path.join(dir, 'b.psb');
+  const source = file => ({ path: file, fileId: path.basename(file) });
+  const deleted = file => ({ embedded: true, source: 'scan-on-save-embedded', path: file,
+    parentPsd: file, embeddedIndex: 0, embeddedOriginalName: 'Deleted.psb', name: 'Deleted.psb' });
+  for (const file of [a, b]) fs.writeFileSync(file, 'saved');
+  let project = { id: 'p', files: [source(a), source(b), deleted(a), deleted(b)], pendingFiles: [deleted(a), deleted(b)] };
+  let revision = 1;
+  const gates = new Map(), errors = [];
+  const c = {
+    fs, path, crypto, MAX_PARSE_FILE_SIZE: 200, normalizePsdExternalPath, normalizeTrackedFilePath: s => s,
+    scanOnSaveTimers: new Map(), psdSaveScans: new Map(), scanOnSavePresentationTimers: new Map(),
+    scanOnSaveIllustratorTimers: new Map(), runningSaveScans: new Map(), SAVE_SCAN_DEBOUNCE_MS: 2000,
+    setTimeout: f => f, clearTimeout() {}, store: { getProjectRevisionById: () => revision },
+    getProjects: () => [structuredClone(project)], isBoundWatchingActivationCurrent: () => true,
+    isAcceptedProjectFilePath: (proj, file) => proj.files.some(row => row.path === file && !row.embedded),
+    hasWorkingSourceSelectionState: () => false, getWorkingSourceSelection: () => ({ revision: 0 }),
+    isEligibleLegacyIncludedPsdProofTarget: () => false, getPsdExternalLinkProof: () => null,
+    getPackageReviewSourceFingerprint: file => ({ state: 'present', ...identity(file) }),
+    packageReviewFingerprintsMatch: (x, y) => JSON.stringify(x) === JSON.stringify(y),
+    availablePsdEngine: () => ({ readNativePsd: file => new Promise(resolve => gates.set(file, resolve)) }),
+    cacheNativePsdReview() {}, getRestagedEmbeddedPsdChoices: () => new Map(),
+    sanitizeEmbeddedPsdAssetName: name => name, reserveUniqueName: name => name,
+    mutateProject(_id, apply) {
+      const latest = structuredClone(project);
+      const result = apply(latest);
+      if (result) { project = latest; revision++; }
+      return result;
+    },
+    stageLiveObservedFile(proj, row) { proj.files.push(row); return { changed: true, decision: 'direct' }; },
+    LIVE_CAPTURE_DECISIONS: { DIRECT_ADD: 'direct' }, recordPsdParserRelationship() {},
+    deduplicateFiles: files => files, lastFileActivity: new Map(), inactivityNotified: new Set(),
+    sendProjectFileStateToRenderer() {}, console: { log: (...args) => errors.push(args) },
+  };
+  vm.runInNewContext(['scheduleScanOnSave', 'scheduleOwnedSaveScan', 'trackRunningSaveScan', 'flushSaveScansForPackage',
+    'runScanOnSave', 'getWorkingSourceDiskIdentity', 'getAddFilesSourceIdentity', 'isWorkingSourceDiskIdentityEqual',
+    'isScanOnSaveEmbeddedPsdFile', 'collectLegacyPsdDeclaredLinkedPaths', 'getEmbeddedPsdDedupKey',
+    'reconcilePsdEmbeddedMembership'].map(fn).join('\n'), c);
+  const [first, second] = [a, b].map(file => c.scheduleScanOnSave('p', file, 1, { current: () => true }));
+  const drain = c.flushSaveScansForPackage('p');
+  assert.deepEqual([...gates.keys()], [a, b]);
+  const finish = file => gates.get(file)({ byteLength: fs.statSync(file).size,
+    psd: { linkedFiles: [{ name: 'Kept.psb', nativeSlice: { byteLength: embedded.length, sha256: sha(embedded) } }] } });
+  const rows = () => Array.from(project.files.filter(row => row.embedded), row => [row.parentPsd, row.name]);
+  finish(a);
+  await first;
+  assert.equal(revision, 2);
+  assert.deepEqual(rows(), [[b, 'Deleted.psb'], [a, 'Kept.psb']]);
+  assert.deepEqual(Array.from(project.pendingFiles, row => row.parentPsd), [b]);
+  finish(b);
+  await Promise.all([second, drain]);
+  assert.deepEqual(errors, []);
+  assert.equal(revision, 3);
+  assert.deepEqual(rows(), [[a, 'Kept.psb'], [b, 'Kept.psb']]);
+  assert.equal(project.pendingFiles.length, 0);
+  assert.deepEqual([c.scanOnSaveTimers.size, c.psdSaveScans.size, c.runningSaveScans.size], [0, 0, 0]);
+});
+
 function mockParser(t, bytes, file) {
   t.mock.method(nativeHelper, 'isAvailable', () => true);
   const result = {
@@ -240,6 +301,146 @@ function mockParser(t, bytes, file) {
   t.mock.method(nativeHelper, 'parsePsd', async () => result);
   return result;
 }
+
+function nativeScanContext() {
+  const c = { fs, path, crypto, Buffer, require: createRequire(mainPath), readPsd: require('ag-psd').readPsd,
+    MAX_PARSE_FILE_SIZE: 300 * 1024 * 1024, normalizeTrackedFilePath: value => value, console: { error() {} } };
+  vm.runInNewContext(['availablePsdEngine', 'assertDependableAssetBaselineSource', 'getAddFilesSourceIdentity',
+    'isAddFilesSourceIdentityCurrent', 'readPsdMetadataOnly'].map(fn).join('\n'), c);
+  return c;
+}
+
+for (const [version, psb] of [[8, false], [2, true]]) {
+  test(`Photoshop liFD v${version} isolates the embedded bytes from the record trailer on both native routes`, async t => {
+    const file = path.join(fixture(t), psb ? 'object.psb' : 'object.psd');
+    const tail = Buffer.alloc(15, 0x57);
+    const bytes = synthetic({ psb, blocks: tagged('lnk2', record('liFD', embedded, null, version, tail), psb) });
+    fs.writeFileSync(file, bytes);
+    const result = mockParser(t, bytes, file);
+    result.embeddedRecords[0].version = version;
+    const c = nativeScanContext();
+    const snapshot = await c.assertDependableAssetBaselineSource(file);
+    assert.equal(snapshot.kind, 'psd-native-result');
+    const slice = snapshot.native.psd.linkedFiles[0].nativeSlice;
+    assert.deepEqual(bytes.subarray(slice.dataOffset, slice.dataOffset + slice.byteLength), embedded);
+    const worker = await parseWorkerPsd(file);
+    try {
+      assert.equal(worker.framing.status, 'framed');
+      assert.equal(worker.framing.records[0].version, version);
+      const payload = worker.dataFor(worker.psd.linkedFiles[0]);
+      const output = Buffer.alloc(payload.byteLength);
+      payload.read(output, 0);
+      assert.deepEqual(output, embedded);
+    } finally { worker.close(); }
+    nativeHelper.parsePsd.mock.mockImplementation(async () => { throw new Error('psd_link_tail'); });
+    const fallback = await c.assertDependableAssetBaselineSource(file);
+    assert.equal(fallback.kind, 'psd-buffer-result');
+    assert.deepEqual(Buffer.from(c.readPsdMetadataOnly(fallback.buffer).linkedFiles[0].data), embedded);
+    assert.deepEqual(Buffer.from((await parseWorkerPsd(file)).psd.linkedFiles[0].data), embedded);
+  });
+}
+
+test('both native routes retry format mismatches through ag-psd and propagate operational failures', async t => {
+  const file = path.join(fixture(t), 'fallback.psd'), bytes = synthetic({ psb: false });
+  fs.writeFileSync(file, bytes);
+  const result = mockParser(t, bytes, file);
+  const c = nativeScanContext();
+  for (const issue of ['psd_framing_bounds', 'psd_invalid_layer_signature', 'psd_descriptor_type_test',
+    'unsupported-additional-signature', 'unsupported-link-form', 'non-8bim-image-resource']) {
+    nativeHelper.parsePsd.mock.mockImplementation(async () => {
+      if (issue.startsWith('psd_')) throw Object.assign(new Error('native parser'), { code: issue });
+      return { ...result, incomplete: true, issues: [issue] };
+    });
+    const fallback = await c.assertDependableAssetBaselineSource(file);
+    assert.equal(fallback.kind, 'psd-buffer-result', issue);
+    assert.deepEqual(Buffer.from(c.readPsdMetadataOnly(fallback.buffer).linkedFiles[0].data), embedded);
+    const worker = await parseWorkerPsd(file);
+    assert.equal(worker.dataFor, undefined);
+    assert.deepEqual(Buffer.from(worker.psd.linkedFiles[0].data), embedded);
+  }
+  for (const code of ['asset_baseline_source_changed', 'asset_baseline_source_too_large', 'psd_too_large',
+    'CRATE_PARSER_ADMISSION_LIMIT', 'psd_coverage_limit', 'native_helper_busy', 'native_helper_timeout',
+    'native_helper_exited', 'asset_baseline_source_not_file', 'asset_baseline_source_symlink', 'psd_read_error']) {
+    nativeHelper.parsePsd.mock.mockImplementation(async () => { throw Object.assign(new Error(code), { code }); });
+    await assert.rejects(c.assertDependableAssetBaselineSource(file), { code });
+    await assert.rejects(parseWorkerPsd(file), { code });
+    await assert.rejects(getParser(file).extractAssets(file), { code: code === 'psd_too_large' ? 'CRATE_PARSER_ADMISSION_LIMIT' : code });
+  }
+  nativeHelper.parsePsd.mock.mockImplementation(async () => {
+    fs.appendFileSync(file, 'changed');
+    throw new Error('psd_framing_bounds');
+  });
+  await assert.rejects(readNativePsd(file), /source_changed/);
+  await assert.rejects(parseWorkerPsd(file), /source_changed/);
+  await assert.rejects(getParser(file).extractAssets(file), /source_changed/);
+});
+
+test('a newer liFD prefix may fall back without granting native or worker coverage', async t => {
+  const file = path.join(fixture(t), 'unknown-version.psd');
+  const bytes = synthetic({ psb: false, blocks: tagged('lnk2', record('liFD', embedded, null, 9, buffer('opaque'))) });
+  fs.writeFileSync(file, bytes);
+  const result = mockParser(t, bytes, file);
+  result.embeddedRecords[0].version = 9;
+  await assert.rejects(readNativePsd(file), /asset_baseline_psd_metadata_invalid/);
+  result.incomplete = true;
+  result.issues = ['unsupported-link-form'];
+  const c = nativeScanContext();
+  const fallback = await c.assertDependableAssetBaselineSource(file);
+  assert.equal(fallback.kind, 'psd-buffer-result');
+  assert.deepEqual(Buffer.from(c.readPsdMetadataOnly(fallback.buffer).linkedFiles[0].data), embedded);
+  const worker = await parseWorkerPsd(file);
+  assert.deepEqual(Buffer.from(worker.psd.linkedFiles[0].data), embedded);
+  assert.equal(worker.framing.status, 'incomplete');
+  assert.ok(worker.framing.issues.includes('unsupported-link-form'));
+  // A declared payload crossing the record end must never become proof of deletion.
+  bytes.writeUInt32BE(bytes.length, bytes.indexOf(embedded) - 5);
+  fs.writeFileSync(file, bytes);
+  result.sourceIdentity = identity(file);
+  result.sourceDigest = sha(bytes);
+  await assert.rejects(readNativePsd(file), /asset_baseline_psd_metadata_invalid/);
+});
+
+test('bounded ag-psd descriptors allow fallback for v8 external and alias records', async t => {
+  const file = path.join(fixture(t), 'descriptors.psb');
+  const target = '/Users/synthetic/link.png';
+  const bytes = writePsdBuffer({ width: 1, height: 1, linkedFiles: [
+    { id: '11111111-1111-4111-8111-111111111111', name: 'link.png', assetLockedState: 1,
+      descriptor: { compInfo: { compID: 1, originalCompID: 1 } }, linkedFile: { fullPath: target, fileSize: 17 } },
+    { id: '22222222-2222-4222-8222-222222222222', name: 'alias.png', assetLockedState: 0 },
+  ] }, { psb: true });
+  for (const type of ['liFE', 'liFA']) bytes.writeUInt32BE(8, bytes.indexOf(type) + 4);
+  fs.writeFileSync(file, bytes);
+  const result = mockParser(t, bytes, file);
+  result.incomplete = true;
+  result.issues = ['open-descriptor-error', 'link-descriptor-error'];
+  const c = nativeScanContext();
+  const fallback = await c.assertDependableAssetBaselineSource(file);
+  assert.equal(fallback.kind, 'psd-buffer-result');
+  const worker = await parseWorkerPsd(file);
+  assert.equal(worker.framing.status, 'framed');
+  assert.deepEqual(worker.framing.records.map(row => [row.type, row.version]), [['liFA', 8], ['liFE', 8]]);
+  for (const psd of [c.readPsdMetadataOnly(fallback.buffer), worker.psd]) {
+    assert.equal(psd.linkedFiles.length, 2);
+    assert.equal(psd.linkedFiles[1].linkedFile.fullPath, target);
+  }
+  t.mock.method(fs, 'readSync', () => { throw Object.assign(new Error('read failed'), { syscall: 'read', code: 'EIO' }); });
+  await assert.rejects(readNativePsd(file), { code: 'EIO' });
+});
+
+test('a malformed declared smart object discarded by ag-psd cannot prove absence on a legacy save', async t => {
+  const file = path.join(fixture(t), 'broken.psd');
+  const missingCompInfo = join(u32(16), unicode(''), id('FileOpen'), u32(0));
+  const bytes = synthetic({ psb: false, blocks: tagged('lnk2', record('liFD', embedded, missingCompInfo)) });
+  fs.writeFileSync(file, bytes);
+  const result = mockParser(t, bytes, file);
+  result.incomplete = true;
+  result.issues = ['open-descriptor-error'];
+  assert.equal(nativeScanContext().readPsdMetadataOnly(bytes).linkedFiles?.length || 0, 0);
+  await assert.rejects(readNativePsd(file), /asset_baseline_psd_metadata_invalid/);
+  const worker = await parseWorkerPsd(file);
+  assert.equal(worker.framing.records.length, 1);
+  assert.equal(worker.psd.linkedFiles?.length || 0, 0);
+});
 
 test('native worker cross-checks PSB framing and emits only the bound slice, with a final identity check', async t => {
   const file = path.join(fixture(t), 'source.psb'), bytes = synthetic();
@@ -273,6 +474,72 @@ test('native worker cross-checks PSB framing and emits only the bound slice, wit
     fs.appendFileSync(file, 'change');
     assert.throws(parsed.check, /source_changed/);
   } finally { parsed.close(); }
+});
+
+test('native proof refresh and pre-package extraction distinguish stable parse failures from transient errors', async t => {
+  const dir = fixture(t);
+  const c = nativeScanContext();
+  vm.runInNewContext(['refreshLegacyPsdExternalLinkProofForPath', 'extractPsdAssets', 'readFileBytesWithinBudget',
+    'getWorkingSourceDiskIdentity', 'isWorkingSourceDiskIdentityEqual', 'isScanOnSaveEmbeddedPsdFile',
+    'packageReviewFingerprintsMatch'].map(fn).join('\n'), c);
+  let issue, drift, fingerprintRevision = 0;
+  t.mock.method(nativeHelper, 'isAvailable', () => true);
+  t.mock.method(nativeHelper, 'parsePsd', async file => {
+    if (drift === 'disk') fs.appendFileSync(file, 'new save');
+    if (drift === 'fingerprint') fingerprintRevision++;
+    throw Object.assign(new Error(issue), { code: issue });
+  });
+  for (const ext of ['.psd', '.psb']) {
+    const file = path.join(dir, 'proof' + ext);
+    fs.writeFileSync(file, synthetic({ psb: ext === '.psb' }));
+    const invalidated = [], parseErrors = [];
+    Object.assign(c, {
+      getProjects: () => [{ id: 'p', files: [{ path: file }] }],
+      isEligibleLegacyIncludedPsdProofTarget: () => true,
+      getWorkingSourceSelection: () => ({ revision: 4 }),
+      getPsdExternalLinkProof: () => ({ status: 'current', attempt: 'prior', sourceIdentity: c.getWorkingSourceDiskIdentity({ path: file }) }),
+      invalidatePsdExternalLinkProof: (...args) => invalidated.push(args.slice(0, 4)),
+      getPackageReviewSourceFingerprint: source => ({ state: 'present', ...identity(source), fingerprintRevision }),
+    });
+    const refresh = () => c.refreshLegacyPsdExternalLinkProofForPath('p', file, () => true, { verifyContent: true });
+    const extract = strict => c.extractPsdAssets(file, 'p', () => true,
+      { strict, onPsdParseError: error => parseErrors.push(error) });
+    for (issue of ['Invalid realMask size', 'Invalid layer size', 'Invalid mask size', 'Invalid size: 300001x1',
+      'psd_coverage_limit', 'asset_baseline_psd_metadata_invalid', 'asset_baseline_psd_metadata_limit']) {
+      const outcome = await refresh();
+      assert.equal(outcome.outcome, 'deterministic-unavailable', issue);
+      assert.equal(outcome.reason, 'parse-error');
+      assert.deepEqual(outcome.identity, c.getWorkingSourceDiskIdentity({ path: file }));
+      assert.deepEqual(outcome.reviewSourceFingerprint, c.getPackageReviewSourceFingerprint(file));
+      assert.deepEqual(invalidated.splice(0), [['p', file, 'prior', 4]]);
+      await assert.rejects(extract(true), { code: issue });
+      assert.deepEqual(parseErrors.splice(0).map(error => error.code), [issue]);
+    }
+    for (issue of ['native_helper_busy', 'native_helper_timeout', 'native_helper_exited', 'asset_baseline_source_changed',
+      'asset_baseline_source_open_failed', 'psd_read_error', 'ENOENT', 'EIO', 'unknown_helper_failure']) {
+      assert.equal((await refresh()).outcome, 'transient', issue);
+      await assert.rejects(extract(true), { code: issue });
+      assert.equal(parseErrors.length, 0, issue);
+      assert.equal(invalidated.length, 0, issue);
+    }
+    issue = 'Invalid mask size';
+    for (drift of ['fingerprint', 'disk']) {
+      assert.equal((await refresh()).outcome, 'transient', drift);
+      assert.deepEqual(invalidated.splice(0), [['p', file, 'prior', 4]]);
+    }
+    drift = null;
+    // The native format mismatch selects ag-psd. Its failure on these same
+    // corrupt bytes must also reach the ordinary pre-package callback.
+    fs.writeFileSync(file, 'invalid signature');
+    issue = 'psd_invalid_signature';
+    const outcome = await refresh();
+    assert.equal(outcome.outcome, 'deterministic-unavailable');
+    assert.equal(outcome.reason, 'parse-error');
+    assert.deepEqual(invalidated, [['p', file, 'prior', 4]]);
+    assert.equal((await extract(false)).length, 0);
+    assert.equal(parseErrors.length, 1);
+    assert.match(parseErrors[0].message, /Invalid signature|source_invalid_structure/);
+  }
 });
 
 test('Package Review reuses one native digest and writes through the verified spool without reading the whole PSD', async t => {
@@ -426,6 +693,23 @@ test('Swift PSD and PSB descriptor recovery, masks, aliases, XMP and exclusive e
       await assert.rejects(parse({ psb, extra: extra(join(rect(width), u32(0))) }), /Invalid mask size/);
       await assert.rejects(parse({ psb, extra: extra(join(rect(1), u32(0), rect(width))) }), /Invalid realMask size/);
     }
+    for (const version of [2, 8]) {
+      const blocks = tagged('lnk2', record('liFD', embedded, null, version, Buffer.alloc(15, 0x57)), psb);
+      const parsed = await parse({ psb, blocks });
+      assert.equal(parsed.incomplete, false);
+      const resource = parsed.embeddedRecords[0];
+      assert.equal(resource.version, version);
+      assert.equal(resource.byteLength, embedded.length);
+      assert.equal(resource.sha256, sha(embedded));
+      const parent = fs.lstatSync(dir, { bigint: true });
+      const leafName = `v${version}-${psb ? 'psb' : 'psd'}.tmp`;
+      await nativeHelper.extractPsdEmbedded({
+        filePath: file, sourceIdentity: parsed.sourceIdentity, dataOffset: resource.dataOffset, byteLength: resource.byteLength,
+        maxFileBytes: parsed.sourceIdentity.size, destDir: dir, parentDev: String(parent.dev), parentIno: String(parent.ino),
+        leafName, expectedDigest: sha(embedded),
+      });
+      assert.deepEqual(fs.readFileSync(path.join(dir, leafName)), embedded);
+    }
   }
   const field = (name, type, value) => join(id(name), buffer(type), value);
   const desc = (...fields) => join(u32(16), unicode(''), id('ExternalFileLink'), u32(fields.length), ...fields);
@@ -449,6 +733,12 @@ test('Swift PSD and PSB descriptor recovery, masks, aliases, XMP and exclusive e
   const external = (link, optional) => parse({ blocks: tagged('lnkE', record('liFE', join(link, u64(11)), optional)) });
   const moved = path.join(dir, 'moved.png');
   fs.writeFileSync(moved, 'ok');
+  const v8 = await parse({ blocks: join(
+    tagged('lnkE', record('liFE', join(desc(text('fullPath', moved)), Buffer.alloc(16), u64(11)), null, 8)),
+    tagged('lnk2', record('liFA', u64(0), null, 8), true)) });
+  assert.equal(v8.incomplete, false);
+  assert.deepEqual(v8.linkedRecords.map(item => [item.type, item.version]), [['liFE', 8], ['liFA', 8]]);
+  assert.deepEqual(v8.linkedPaths, [moved]);
   assert.deepEqual((await external(desc(text('fullPath', '/Users/gone.png'), text('relPath', 'moved.png')), open)).linkedPaths, [moved]);
   assert.deepEqual((await external(desc(text('originalPath', moved)), Buffer.alloc(0))).linkedPaths, [moved]);
   const tag = (kind, data) => join(u16(kind), u16(data.length), padded(data, 2));
