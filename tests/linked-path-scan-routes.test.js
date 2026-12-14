@@ -114,7 +114,7 @@ function cases() {
     return started;
   }
 
-  for (const ext of ['.ai', '.psd']) {
+  for (const ext of ['.ai']) {
     routeTest(`pre-package scan of a large ${ext} finds its links without decoding the file`, { timeout: 120000 }, async () => {
       const f = await fixture(ext);
       const { result, large } = await watchLargeDecodes(() => callIpcRaw('projects:pre-package-scan', f.id));
@@ -128,7 +128,7 @@ function cases() {
   // through its cache, and the lazy double-check skips it. The stat reports that
   // size for the 16 MB fixture; every read still returns the real bytes.
   const TRANSIENT_FILE_BYTES = 320 * MB;
-  for (const ext of ['.ai', '.psd']) {
+  for (const ext of ['.ai']) {
     routeTest(`pre-package scan of a ${ext} over 300 MiB finds its links without decoding the file`, { timeout: 120000 }, async () => {
       const f = await fixture(ext);
       const realStat = fs.promises.stat;
@@ -159,6 +159,82 @@ function cases() {
       assert.deepEqual(outcome.large, []);
     });
   }
+
+  async function photoshopFixture(ext) {
+    resetTestHomeWorkspace(); storeInstance.set('quickPackageOutputPaths', []); setChildProcessHandler(() => ({ stdout: '' }));
+    const project = await createProject(`Linked scan ${ext}`);
+    await callIpcRaw('projects:pause', project.id); clearTrackedTimers();
+    const sourcePath = path.join(TEST_HOME, 'Desktop', `Synthetic Layout${ext}`);
+    const [pixelOnly, ...links] = createLinks(['Pixel Only.png', 'Alpha.png', 'Bêta 😀.jpg', 'Gamma.woff2', 'Retouch.png-retouched.jpg']);
+    // Use the real writer and reader behind the provenance harness's ag-psd stub.
+    // External smart objects are liFE records in the writer's lnkE block.
+    const psd = originalLoad.call(Module, 'ag-psd/dist/index.js', module);
+    const psb = ext === '.psb', width = 2048, height = 2048;
+    const linkedFiles = links.map((fullPath, index) => ({
+      id: `00000000-0000-4000-8000-00000000000${index}`, name: path.basename(fullPath), childDocumentID: '',
+      linkedFile: { fullPath, name: path.basename(fullPath), fileSize: fs.statSync(fullPath).size },
+    }));
+    const bytes = psd.writePsdBuffer({ width, height, linkedFiles }, { psb });
+    // Replace the writer's compressed composite with three full, uncompressed
+    // RGB planes. The existing decoy is inside pixel data, not a trailing suffix.
+    let offset = 26;
+    offset += 4 + bytes.readUInt32BE(offset); // color mode
+    offset += 4 + bytes.readUInt32BE(offset); // image resources
+    offset += psb ? 8 + Number(bytes.readBigUInt64BE(offset)) : 4 + bytes.readUInt32BE(offset);
+    assert.equal(bytes.readUInt16BE(offset), 1, 'expected RLE composite');
+    const composite = Buffer.alloc(2 + 3 * width * height); // compression 0
+    composite.write(`\0${pixelOnly}\0`, MB);
+    fs.writeFileSync(sourcePath, Buffer.concat([bytes.subarray(0, offset), composite]));
+    await setProjectFiles(project.id, { files: [{ path: sourcePath, ext, name: path.basename(sourcePath), source: 'manual-browse', addedAt: Date.now() }] });
+    return { id: project.id, sourcePath, links: links.sort(), pixelOnly, readPsd: psd.readPsd };
+  }
+
+  async function scanPhotoshop(t, f) {
+    const searches = t.mock.method(sharedMatcher, 'searchText');
+    const decodes = t.mock.method(Buffer.prototype, 'toString');
+    const previousReader = currentPsdReadInterceptor;
+    currentPsdReadInterceptor = f.readPsd;
+    let result;
+    try { result = await callIpcRaw('projects:pre-package-scan', f.id); }
+    finally { currentPsdReadInterceptor = previousReader; }
+    assert.equal(result.error, undefined);
+    assert.ok(result.files.some(file => file.path === f.sourcePath));
+    const rows = linkedRows(f);
+    assert.ok(!rows.includes(f.pixelOnly), 'a pixel-only path cannot become a linked asset');
+    assert.equal(searches.mock.callCount(), 0, 'Photoshop scans must not search raw bytes');
+    assert.equal(decodes.mock.calls.filter(call => call.this.length >= LARGE_DECODE_BYTES).length, 0, 'large text decodes');
+    return { result, rows };
+  }
+
+  for (const ext of ['.psd', '.psb']) {
+    routeTest(`pre-package scan of a large ${ext} finds only structured links without decoding pixels`, { timeout: 120000 }, async t => {
+      const f = await photoshopFixture(ext);
+      const { result, rows } = await scanPhotoshop(t, f);
+      assert.deepEqual(rows, f.links);
+      assert.equal(result.newCount, f.links.length);
+    });
+  }
+
+  routeTest('pre-package scan skips a .psd over 300 MiB without a transient read or pixel search', { timeout: 120000 }, async t => {
+    const f = await photoshopFixture('.psd');
+    // Both the in-scan cache (bigint) and extractPsdAssets (number) check stat.
+    const realStat = fs.promises.stat;
+    let oversizedStats = 0;
+    t.mock.method(fs.promises, 'stat', async function (file, ...args) {
+      const stat = await realStat.call(this, file, ...args);
+      if (file === f.sourcePath) {
+        oversizedStats++;
+        stat.size = typeof stat.size === 'bigint' ? BigInt(TRANSIENT_FILE_BYTES) : TRANSIENT_FILE_BYTES;
+      }
+      return stat;
+    });
+    const reads = t.mock.method(fs.promises, 'readFile');
+    const { result, rows } = await scanPhotoshop(t, f);
+    assert.ok(oversizedStats > 0, 'the route checked the source size');
+    assert.equal(reads.mock.calls.filter(call => call.arguments[0] === f.sourcePath).length, 0, 'whole-file transient reads');
+    assert.equal(result.newCount, 0);
+    assert.deepEqual(rows, []);
+  });
 
   routeTest('scan-on-open of a large .ai finds its links without decoding the file', { timeout: 120000 }, async () => {
     // A paused project publishes scan-on-open rows only for its first scan.

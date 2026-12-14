@@ -114,6 +114,9 @@
       "scan-on-open linked accepted insertion records one deduped candidate session observation": "Its fixture requires a source folder under /Users.",
       "PSD parser provenance failure does not block scan-on-save capture": "Its fixture requires a source folder under /Users."
     },
+    "tests/psd-psb-native-pr5a.test.js": {
+      "Swift PSD and PSB descriptor recovery, masks, aliases, XMP and exclusive extraction": "Requires the macOS arm64 Swift helper, Darwin file descriptors and CryptoKit."
+    },
     "tests/release-artifact-policy.test.js": {
       "installed dependency bytes are authenticated against the lockfile tarball": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
       "signed-app verification isolates a private snapshot and rejects source or snapshot drift": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI.",
