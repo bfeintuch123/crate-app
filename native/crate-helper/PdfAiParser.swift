@@ -557,6 +557,8 @@ enum PdfAiParser {
                     if depth == 0 { return fields }
                     if depth == 1 { key = ""; parameters = false }
                 } else if depth == 1 || (depth == 2 && parameters) {
+                    // /XRefStm must be a scalar offset even for a one-element array.
+                    if depth == 1 && key == "/XRefStm" && t == "[" { return nil }
                     if t == "[" || t == "]" { continue }
                     if t.hasPrefix("/") && !(["/Type", "/Filter"].contains(key) && fields[key]?.isEmpty == true) {
                         key = t
@@ -691,13 +693,18 @@ enum PdfAiParser {
         guard let first = footer.number() else { return nil }
         var index = XRef()
         var remaining = 100_000
-        var next: Int? = first
-        while let offset = next {
-            guard offset < reader.count else { return nil }
+        func section(_ offset: Int) throws -> Cursor? {
+            guard offset >= 0, offset < reader.count else { return nil }
             guard index.sections.insert(offset).inserted else { issues.append("xref-cycle"); return nil }
             guard index.sections.count <= 16 else { issues.append("xref-section-limit"); return nil }
-            var c = Cursor(data: try reader.read(offset, min(65536, reader.count - offset)))
-            let fields: [String: [String]]
+            return Cursor(data: try reader.read(offset, min(65536, reader.count - offset)))
+        }
+        var next: Int? = first
+        while let offset = next {
+            guard var c = try section(offset) else { return nil }
+            var trailer: [String: [String]]?
+            var streamOffset: Int? = offset
+            var free: [Int: (kind: Int, value: Int, generation: Int)] = [:]
             if c.token() == "xref" {
                 // Classic entries are 20 bytes, plus bounded subsection headers.
                 let headerEnd = c.pos
@@ -712,16 +719,31 @@ enum PdfAiParser {
                     for id in base..<(base + count) {
                         guard let position = c.number(), let gen = c.number(), let flag = c.token(),
                               flag == "f" || (flag == "n" && position < reader.count) else { return nil }
-                        if index.entries[id] == nil { index.entries[id] = (flag == "n" ? 1 : 0, position, gen) }
+                        // A hybrid stream can replace this revision's free placeholders,
+                        // but never a newer entry or an in-use classic entry.
+                        if index.entries[id] == nil {
+                            if flag == "n" { index.entries[id] = (1, position, gen) }
+                            else { free[id] = (0, position, gen) }
+                        }
                     }
                 }
-                guard let trailer = c.dictionary() else { return nil }
-                fields = trailer
-            } else {
+                guard let fields = c.dictionary() else { return nil }
+                trailer = fields
+                streamOffset = nil
+                if let supplement = fields["/XRefStm"] {
+                    guard supplement.count == 1, let target = Int(supplement[0]),
+                          let header = try section(target) else { return nil }
+                    streamOffset = target
+                    c = header
+                }
+            }
+            if let streamOffset = streamOffset {
                 c.pos = 0
                 guard c.number() != nil, c.number() != nil, c.token() == "obj",
                       let dict = c.dictionary(), dict["/Type"] == ["/XRef"], c.token() == "stream" else { return nil }
-                fields = dict
+                // Only a standalone stream supplies /Prev. Hybrid revisions
+                // follow the classic trailer after merging both sections.
+                if trailer == nil { trailer = dict }
                 func numbers(_ key: String) -> [Int]? {
                     guard let list = dict[key] else { return nil }
                     let values = list.compactMap { Int($0) }
@@ -742,7 +764,7 @@ enum PdfAiParser {
                 remaining -= rows
                 if c.pos < c.data.count && c.data[c.pos] == 13 { c.pos += 1 }
                 guard c.pos < c.data.count, c.data[c.pos] == 10 else { return nil }
-                let start = offset + c.pos + 1
+                let start = streamOffset + c.pos + 1
                 guard length <= reader.count - start else { return nil }
                 var end = Cursor(data: try reader.read(start + length, min(32, reader.count - start - length)))
                 guard end.token() == "endstream" else { return nil }
@@ -784,8 +806,10 @@ enum PdfAiParser {
                     }
                 }
             }
+            // Remaining free entries must shadow objects in older revisions.
+            for (id, entry) in free where index.entries[id] == nil { index.entries[id] = entry }
             next = nil
-            if let prev = fields["/Prev"] {
+            if let prev = trailer?["/Prev"] {
                 guard prev.count == 1, let value = Int(prev[0]), value >= 0 else { return nil }
                 next = value
             }
@@ -1297,7 +1321,7 @@ enum PdfAiParser {
                                 if compLen > maxFlateCompressedBytes + (validatedLength ? 0 : 8) {
                                     streamAttempts += 1
                                     recordIssue("flate-stream-budget-or-decode")
-                                } else {
+                                } else if compLen > 2 {
                                     streamAttempts += 1
                                     let budget = min(maxSingleStreamOut, maxTotalInflatedOut - totalInflated)
                                     let inflateResult = try inflateZlibBounded(bytes, dataStart, compLen, budget)
@@ -1386,8 +1410,9 @@ enum PdfAiParser {
                     }
                     output.append(chunk, count: limit - Int(stream.avail_out))
                     if output.count > maxOut { return Z_MEM_ERROR }
+                    if code == Z_BUF_ERROR && stream.avail_in == 0 { return Z_OK }
                     if code != Z_OK { return code }
-                } while stream.avail_in > 0
+                } while stream.avail_in > 0 || stream.avail_out == 0
                 return Z_OK
             }
             consumed += input.count - Int(stream.avail_in)

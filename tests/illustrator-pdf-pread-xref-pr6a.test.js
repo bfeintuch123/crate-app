@@ -148,7 +148,7 @@ test('Swift PDF scanner uses bounded pread and preserves deterministic helper co
   assert.doesNotMatch(swift, /\.sync\s*(?:\{|\(execute:)|standardizedFileURL|Data\(count:\s*Int\(fileSize\)\)/);
 });
 
-function indexedPdf(predictor) {
+function indexedPdf(predictor, hybrid = false) {
   const parts = [];
   const offsets = [0];
   let offset = 0;
@@ -174,6 +174,27 @@ function indexedPdf(predictor) {
   append(`3 0 obj\n<< /Type /ObjStm /N 1 /First 4 /Filter /FlateDecode /Length ${payload.length} >>\nstream\n`);
   append(payload);
   append('\nendstream\nendobj\n');
+  if (hybrid) {
+    // Only the supplement indexes ObjStm 3 and its compressed FileSpec 4.
+    const supplement = offset;
+    const rows = Buffer.alloc(14);
+    rows[0] = 1;
+    rows.writeUInt32BE(offsets[3], 1);
+    rows[7] = 2;
+    rows.writeUInt32BE(3, 8);
+    const data = zlib.deflateSync(rows);
+    append(`5 0 obj\n<< /Type /XRef /Size 6 /W [1 4 2] /Index [3 2] /Filter /FlateDecode /Length ${data.length} >>\nstream\n`);
+    append(data);
+    append('\nendstream\nendobj\n');
+    const table = offset;
+    append('xref\n0 6\n0000000000 65535 f \n');
+    append(String(offsets[1]).padStart(10, '0') + ' 00000 n \n');
+    append(String(offsets[2]).padStart(10, '0') + ' 00001 n \n');
+    append('0000000000 00000 f \n'.repeat(2));
+    append(String(supplement).padStart(10, '0') + ' 00000 n \n');
+    append(`trailer\n<< /Size 6 /XRefStm ${supplement} >>\nstartxref\n${table}\n%%EOF\n`);
+    return Buffer.concat(parts);
+  }
   const classic = offset;
   append('xref\n0 4\n0000000000 65535 f \n');
   for (const id of [1, 2, 3]) append(String(offsets[id]).padStart(10, '0') + (id === 2 ? ' 00001 n \n' : ' 00000 n \n'));
@@ -207,11 +228,40 @@ function indexedPdf(predictor) {
   return Buffer.concat(parts);
 }
 
+function flatePdf(streams, indexed) {
+  const parts = [Buffer.from('%PDF-1.6\n')];
+  let offset = parts[0].length;
+  const rows = ['0000000000 65535 f \n'];
+  for (const data of streams) {
+    const open = Buffer.from(`${rows.length} 0 obj\n<< /Filter /FlateDecode /Length ${data.length} >>\nstream\n`);
+    const close = Buffer.from('\nendstream\nendobj\n');
+    rows.push(String(offset).padStart(10, '0') + ' 00000 n \n');
+    parts.push(open, data, close);
+    offset += open.length + data.length + close.length;
+  }
+  if (indexed) {
+    parts.push(Buffer.from(`xref\n0 ${rows.length}\n${rows.join('')}trailer\n<< /Size ${rows.length} >>\nstartxref\n${offset}\n`));
+  }
+  return Buffer.concat([...parts, Buffer.from('%%EOF\n')]);
+}
+
 test('Swift PDF rolling windows and classic and PNG Up XRef streams resolve indirect image length and ObjStm links',
   { skip: process.platform !== 'darwin' || process.arch !== 'arm64' }, async t => {
     const client = new NativeHelperClient(DEFAULT_BINARY_PATH);
     t.after(() => client.shutdown());
     const file = fixture(t, 'synthetic.ai');
+    const afterEmpty = '/Users/synthetic/after-empty.png';
+    for (const indexed of [false, true]) {
+      fs.writeFileSync(file, flatePdf([
+        Buffer.alloc(0), Buffer.alloc(1), Buffer.alloc(2), zlib.deflateSync(Buffer.from(afterEmpty)),
+      ], indexed));
+      const result = await client.parsePdfAi(file, { decompressStreams: true });
+      assert.equal(result.incomplete, false);
+      assert.deepEqual(result.issues, []);
+      assert.equal(result.compressedStreamsScanned, 1);
+      assert.ok(result.paths.includes(afterEmpty));
+    }
+
     const chunk = 2 * 1024 * 1024;
     const raw = Buffer.alloc(3 * chunk + 256);
     raw.write('/Users/synthetic/boundary.png', chunk - 4);
@@ -229,6 +279,17 @@ test('Swift PDF rolling windows and classic and PNG Up XRef streams resolve indi
     fs.writeFileSync(file, nested);
     assert.deepEqual((await client.parsePdfAi(file, { decompressStreams: false })).paths,
       [disk + '/Users/synthetic/inner.png']);
+
+    const tailLink = '/Users/synthetic/output-tail.png';
+    const expanded = Buffer.from(' '.repeat(160 * 1024) + '\n' + tailLink);
+    const compressed = zlib.deflateSync(expanded);
+    assert.ok(compressed.length < 65536 && expanded.length > 65536);
+    fs.writeFileSync(file, flatePdf([compressed], true));
+    const drained = await client.parsePdfAi(file, { decompressStreams: true });
+    assert.equal(drained.incomplete, false);
+    assert.deepEqual(drained.issues, []);
+    assert.ok(drained.paths.includes(tailLink));
+
     const header = '%PDF-1.6\n';
     const start = header.length;
     for (const [table, issue] of [
@@ -241,6 +302,14 @@ test('Swift PDF rolling windows and classic and PNG Up XRef streams resolve indi
       assert.equal(invalid.incomplete, true);
       assert.ok(invalid.issues.includes(issue));
     }
+    fs.writeFileSync(file, indexedPdf(null, true));
+    const hybrid = await client.parsePdfAi(file, { decompressStreams: true });
+    assert.equal(hybrid.incomplete, false);
+    assert.deepEqual(hybrid.issues, []);
+    assert.equal(hybrid.compressedStreamsScanned, 1);
+    assert.ok(hybrid.paths.includes('/Users/synthetic/a(1).png'));
+    assert.equal(hybrid.paths.includes('/Users/synthetic/pixel-only.png'), false);
+
     for (const predictor of [null, 10, 11, 12, 13, 14, 15]) {
       fs.writeFileSync(file, indexedPdf(predictor));
       const result = await client.parsePdfAi(file, { decompressStreams: true });
