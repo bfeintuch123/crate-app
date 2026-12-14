@@ -686,7 +686,7 @@ enum PsdParser {
                !raw.hasPrefix("/"), !raw.contains(":"), !raw.contains("\\"),
                !raw.unicodeScalars.contains(where: { $0.value < 32 }) {
                 let parent = URL(fileURLWithPath: filePath).deletingLastPathComponent()
-                candidates.append(normalizeLocalPath(parent.appendingPathComponent(raw).standardizedFileURL.path))
+                candidates.append(normalizeLocalPath(parent.appendingPathComponent(raw).standardized.path))
             }
             candidates.append(normalizeLocalPath(desc["originalPath"] as? String))
             candidates.append(normalizeLocalPath(desc["alis"] as? String))
