@@ -274,19 +274,28 @@ class AIParser extends BaseParser {
     // when Illustrator is closed).
     if (nativeHelper.isAvailable()) {
       const fs = require('node:fs');
-      let stat;
-      try { stat = fs.lstatSync(filePath); } catch (_) { stat = null; }
-      if (stat && (stat.isSymbolicLink() || !stat.isFile() || stat.size > ADMISSION_LIMITS.localParserFileBytes)) {
+      const stat = fs.lstatSync(filePath, { bigint: true });
+      if (stat.isSymbolicLink() || !stat.isFile() || stat.size > ADMISSION_LIMITS.localParserFileBytes) {
         throw admissionError('This design file is too large for Crate to inspect safely.');
       }
+      const verifySource = identity => {
+        let after;
+        try { after = fs.lstatSync(filePath, { bigint: true }); } catch (_) { after = null; }
+        // Older helpers may only report size. Always compare both local snapshots
+        // exactly, and bind full helper receipts to the same descriptor identity.
+        const keys = ['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs'];
+        if (!after?.isFile() || keys.some(key => stat[key] !== after[key]) ||
+            (identity && Object.keys(identity).some(key => key !== 'size') &&
+              keys.some(key => typeof identity[key] === 'number'
+                ? Number(stat[key]) !== identity[key] : String(stat[key]) !== identity[key]))) {
+          throw Object.assign(new Error('asset_baseline_source_changed'), { code: 'asset_baseline_source_changed' });
+        }
+      };
       try {
         const parsed = await nativeHelper.parsePdfAi(filePath, {
           decompressStreams: true,
           maxFileBytes: ADMISSION_LIMITS.localParserFileBytes,
         });
-        if (parsed && (parsed.incomplete === true || (Array.isArray(parsed.issues) && parsed.issues.length > 0))) {
-          throw new Error('pdf_ai_native_incomplete');
-        }
         const reportedSize = parsed && parsed.sourceIdentity && parsed.sourceIdentity.size;
         if (typeof reportedSize !== 'number') {
           throw new Error('pdf_ai_native_missing_source_identity');
@@ -297,6 +306,10 @@ class AIParser extends BaseParser {
           || reportedSize > ADMISSION_LIMITS.localParserFileBytes
         ) {
           throw admissionError('This design file is too large for Crate to inspect safely.');
+        }
+        verifySource(parsed.sourceIdentity);
+        if (parsed && (parsed.incomplete === true || (Array.isArray(parsed.issues) && parsed.issues.length > 0))) {
+          throw new Error('pdf_ai_native_incomplete');
         }
         for (const linkedPath of (parsed && parsed.paths) || []) {
           if (!this.isUserPath(linkedPath) || !isSupportedQuickAiLinkedPath(linkedPath)) continue;
@@ -309,14 +322,17 @@ class AIParser extends BaseParser {
         }
         return this.deduplicateAssets(assets);
       } catch (err) {
-        if (err && err.code === 'pdf_ai_too_large') {
+        const code = err?.code || err?.message;
+        if (code === 'pdf_ai_too_large') {
           throw admissionError('This design file is too large for Crate to inspect safely.');
         }
-        if (err && err.code === 'pdf_ai_reference_limit') {
+        if (code === 'pdf_ai_reference_limit') {
           throw admissionError(AI_REFERENCE_LIMIT_MESSAGE);
         }
-        if (err && err.code === 'CRATE_PARSER_ADMISSION_LIMIT') throw err;
-        // Fall through to bounded JS regex scan on any native edge case or incomplete coverage.
+        if (['CRATE_PARSER_ADMISSION_LIMIT', 'asset_baseline_source_changed', 'pdf_ai_source_changed',
+          'native_helper_busy', 'native_helper_timeout'].includes(code)) throw err;
+        verifySource();
+        // Incomplete native coverage can still use the descriptor-bound JS reader.
       }
     }
 
