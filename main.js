@@ -12413,11 +12413,14 @@ function launchFigmaStreamReaderProcess() {
   };
 }
 
+let warmFigmaReaderLauncher = null;
+
 function configureFigmaStreamReader() {
   if (!utilityProcess || typeof utilityProcess.fork !== 'function') return false;
   try {
-    const { configureFigmaStreamReaderLauncher } = require('./parsers/figma');
-    configureFigmaStreamReaderLauncher(launchFigmaStreamReaderProcess);
+    const { configureFigmaStreamReaderLauncher, createWarmFigmaReaderLauncher } = require('./parsers/figma');
+    warmFigmaReaderLauncher ??= createWarmFigmaReaderLauncher(launchFigmaStreamReaderProcess);
+    configureFigmaStreamReaderLauncher(warmFigmaReaderLauncher);
     return true;
   } catch (_) {
     console.warn('[crate][figma] streaming reader could not be configured');
@@ -43092,6 +43095,7 @@ app.on('before-quit', () => {
   clearAllFigmaScanProgress();
   // Every Figma read stops (socket and reader); nothing waits to commit.
   closeFigmaReadOwners(null);
+  warmFigmaReaderLauncher?.close();
   clearPendingFigmaCommits(null);
   for (const projectId of watcherCoordinators.keys()) cancelWatcherCoordinator(projectId);
   // Clean up all watchers

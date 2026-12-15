@@ -18,6 +18,7 @@
 
 'use strict';
 
+const tree = require('./figma-tree-walk');
 const { BaseParser } = require('./base');
 const { normalizeToken } = require('./figma-credential-store');
 const { redactUrlAndCredentialText, redactPrivatePathText } = require('./figma-redaction');
@@ -322,6 +323,8 @@ function forkFigmaReaderProcess() {
   });
   return {
     postMessage(message) { child.send(message); },
+    ref() { child.ref(); child.channel?.ref(); },
+    unref() { child.channel?.unref(); child.unref(); },
     onMessage(handler) { child.on('message', handler); },
     onExit(handler) {
       child.on('exit', code => handler(code));
@@ -329,6 +332,123 @@ function forkFigmaReaderProcess() {
     },
     kill() { try { child.kill(); } catch (_) {} },
   };
+}
+
+function isFigmaReaderSummary(result, job) {
+  const record = value => !!value && typeof value === 'object' && !Array.isArray(value);
+  if (!record(result) || !Array.isArray(result.imageRefs) || !record(result.refNames) ||
+      !Array.isArray(result.missingNodeIds) || !Array.isArray(result.remoteIds)) return false;
+  if (job.nodes) {
+    return result.envelope === 'nodes' && Array.isArray(result.foundIds) && Array.isArray(result.absentIds);
+  }
+  if (!Array.isArray(result.imageNodeIds) || !record(result.nodeNames) || !record(result.scope)) return false;
+  const { scopeMode, lockStatus } = result.scope;
+  return job.currentPage
+    ? scopeMode === 'current-page' && (lockStatus === 'locked' || lockStatus === 'unresolved')
+    : scopeMode === 'entire-file' && lockStatus === 'entire-file';
+}
+
+// Only explicitly opted-in launchers use the tagged protocol. Overlapping
+// reads keep their own processes and never displace an active job. At most
+// one successful process stays idle. Permanent listeners capture the slot,
+// never a job or its scope, bytes, callbacks or summary.
+function createWarmFigmaReaderLauncher(spawn = forkFigmaReaderProcess, idleMs = 30_000) {
+  const slots = new Set();
+  let idle = null;
+  let closed = false;
+  let sequence = 0;
+
+  function discard(slot) {
+    if (!slots.delete(slot)) return;
+    if (idle === slot) idle = null;
+    clearTimeout(slot.timer);
+    const job = slot.job;
+    slot.job = null;
+    try { slot.child.kill(); } catch (_) {}
+    job?.exit?.(-1);
+  }
+
+  function createSlot() {
+    const slot = { child: spawn(), job: null, timer: null };
+    slots.add(slot);
+    try {
+      slot.child.onExit(() => discard(slot));
+      slot.child.onMessage(message => {
+        const job = slot.job;
+        if (!job || message?.jobId !== job.id) return discard(slot);
+        switch (message.type) {
+          case 'ack':
+            if (!Number.isSafeInteger(message.bytes) || message.bytes <= 0 || message.bytes > job.bytes) {
+              return discard(slot);
+            }
+            job.bytes -= message.bytes;
+            break;
+          case 'located':
+            if (!job.locating || typeof message.pageId !== 'string' || !message.pageId || message.pageId.length > 256) {
+              return discard(slot);
+            }
+            job.locating = false;
+            break;
+          case 'done':
+            if (!job.ending || job.bytes || !isFigmaReaderSummary(message.summary, job)) return discard(slot);
+            break;
+          case 'error': break;
+          default: return discard(slot);
+        }
+        job.message(message);
+      });
+    } catch (error) {
+      discard(slot);
+      throw error;
+    }
+    return slot;
+  }
+
+  function launch() {
+    if (closed) throw figmaReaderFailure('reader-failed');
+    const slot = idle || createSlot();
+    idle = null;
+    clearTimeout(slot.timer);
+    slot.timer = null;
+    try {
+      slot.child.ref?.();
+    } catch (error) {
+      discard(slot);
+      throw error;
+    }
+    const job = { id: ++sequence, bytes: 0, ending: false };
+    slot.job = job;
+    return {
+      onMessage(handler) { job.message = handler; },
+      onExit(handler) { job.exit = handler; },
+      postMessage(message) {
+        if (slot.job !== job || job.ending) throw figmaReaderFailure('reader-failed');
+        if (message.type === 'start') {
+          job.locating = !!message.locateNodeId;
+          job.nodes = message.scopeEntry?.envelope === 'nodes';
+          job.currentPage = message.scopeEntry?.scopeMode === 'current-page';
+        }
+        if (message.type === 'chunk') job.bytes += message.data.byteLength;
+        if (message.type === 'end') job.ending = true;
+        slot.child.postMessage({ ...message, jobId: job.id });
+      },
+      kill() { if (slot.job === job) discard(slot); },
+      release() {
+        if (slot.job !== job) return;
+        slot.job = null;
+        if (idle || closed) return discard(slot);
+        idle = slot;
+        try { slot.child.unref?.(); } catch (_) { return discard(slot); }
+        slot.timer = setTimeout(discard, idleMs, slot);
+        slot.timer.unref();
+      },
+    };
+  }
+  launch.close = () => {
+    closed = true;
+    for (const slot of slots) discard(slot);
+  };
+  return launch;
 }
 
 function readerScopeEntry(scopeEntry) {
@@ -489,7 +609,8 @@ function startFigmaReader(scopeEntry, { deadlineAt = null, signal = null, locate
         settled = true;
         resolveResult(message.summary);
         wake();
-        proc.kill();
+        if (typeof proc.release === 'function') proc.release();
+        else proc.kill();
       } else if (message.type === 'error') {
         fail(figmaReaderFailure(message.reason));
       } else if (message.type === 'located') {
@@ -1407,62 +1528,12 @@ class FigmaParser extends BaseParser {
     }
   }
 
-  /**
-   * Recursively find nodes with image fills or export settings.
-   * @private
-   */
   _findImageNodes(node, nodeIds, nodeNames) {
-    if (!node) return;
-
-    // Check if node has export settings or image fills
-    const hasExport = node.exportSettings && node.exportSettings.length > 0;
-    const hasImageFill = [node.fills, node.strokes, node.background].some(paints =>
-      Array.isArray(paints) && paints.some(paint => paint && paint.type === 'IMAGE'));
-    if (hasExport || hasImageFill) {
-      nodeIds.push(node.id);
-      nodeNames[node.id] = node.name || node.id;
-    }
-
-    // Recurse into children
-    if (node.children) {
-      for (const child of node.children) {
-        this._findImageNodes(child, nodeIds, nodeNames);
-      }
-    }
+    tree.collect(node, { nodeIds, nodeNames });
   }
 
-  /**
-   * Recursively collect IMAGE fill refs from the file tree.
-   * @private
-   */
   _findImageFillRefs(node, imageRefs, refNames) {
-    if (!node) return;
-
-    for (const paints of [node.fills, node.strokes, node.background]) {
-      if (!Array.isArray(paints)) continue;
-      for (const paint of paints) {
-        if (!paint || paint.type !== 'IMAGE') continue;
-        for (const ref of [paint.imageRef, paint.gifRef]) {
-          if (typeof ref !== 'string' || !ref) continue;
-          const name = node.name || node.id || ref;
-          // Keep the optional flag in the existing bounded summary. Any
-          // ordinary placement of this same ref makes it required.
-          if (!imageRefs.has(ref) || (ref === paint.imageRef && refNames[ref]?.gifOnly)) {
-            Object.defineProperty(refNames, ref, {
-              value: ref === paint.imageRef ? name : { gifOnly: true, name },
-              enumerable: true, writable: true, configurable: true,
-            });
-          }
-          imageRefs.add(ref);
-        }
-      }
-    }
-
-    if (node.children) {
-      for (const child of node.children) {
-        this._findImageFillRefs(child, imageRefs, refNames);
-      }
-    }
+    tree.collect(node, { imageRefs, refNames });
   }
 
   _isLikelyNodeReference(value) {
@@ -1477,102 +1548,19 @@ class FigmaParser extends BaseParser {
   }
 
   _findReferencedNodeIds(node, nodeIds) {
-    if (!node) return;
-
-    this._addNodeReference(node.componentId, nodeIds);
-
-    if (node.componentProperties && typeof node.componentProperties === 'object') {
-      for (const property of Object.values(node.componentProperties)) {
-        if (!property || typeof property !== 'object') continue;
-        this._addNodeReference(property.value, nodeIds);
-        this._addNodeReference(property.defaultValue, nodeIds);
-      }
-    }
-
-    if (node.componentPropertyDefinitions && typeof node.componentPropertyDefinitions === 'object') {
-      for (const definition of Object.values(node.componentPropertyDefinitions)) {
-        if (!definition || typeof definition !== 'object') continue;
-        this._addNodeReference(definition.defaultValue, nodeIds);
-      }
-    }
-
-    if (node.children) {
-      for (const child of node.children) {
-        this._findReferencedNodeIds(child, nodeIds);
-      }
-    }
+    tree.collect(node, { parser: this, references: nodeIds });
   }
 
-  /**
-   * Collect image fills from a scoped page plus local component nodes reachable from it.
-   * Preserves Current Page Only while keeping instance/component dependencies intact.
-   * @private
-   */
   _findScopedImageFillRefs(scopedRoot, document, imageRefs, refNames) {
-    this._findImageFillRefs(scopedRoot, imageRefs, refNames);
-
-    const pendingNodeIds = new Set();
-    const visitedNodeIds = new Set();
-    this._findReferencedNodeIds(scopedRoot, pendingNodeIds);
-
-    while (pendingNodeIds.size > 0) {
-      const nodeId = pendingNodeIds.values().next().value;
-      pendingNodeIds.delete(nodeId);
-
-      if (visitedNodeIds.has(nodeId)) continue;
-      visitedNodeIds.add(nodeId);
-
-      const referencedNode = this._findNodeById(document, nodeId);
-      if (!referencedNode) continue;
-
-      this._findImageFillRefs(referencedNode, imageRefs, refNames);
-
-      const nestedNodeIds = new Set();
-      this._findReferencedNodeIds(referencedNode, nestedNodeIds);
-      for (const nestedNodeId of nestedNodeIds) {
-        if (!visitedNodeIds.has(nestedNodeId)) {
-          pendingNodeIds.add(nestedNodeId);
-        }
-      }
-    }
+    tree.indexDocument(document).collectScope(scopedRoot, { parser: this, imageRefs, refNames });
   }
 
-  /**
-   * Recursively find a node by id.
-   * @private
-   */
   _findNodeById(node, targetId) {
-    if (!node || !targetId) return null;
-    if (node.id === targetId) return node;
-    if (!Array.isArray(node.children)) return null;
-
-    for (const child of node.children) {
-      const match = this._findNodeById(child, targetId);
-      if (match) return match;
-    }
-
-    return null;
+    return tree.find(node, targetId);
   }
 
-  /**
-   * Recursively find the top-level CANVAS page containing the target node.
-   * @private
-   */
   _findEnclosingPage(node, targetId, currentPage = null) {
-    if (!node || !targetId) return null;
-
-    const nextPage = node.type === 'CANVAS' ? node : currentPage;
-    if (node.id === targetId) {
-      return node.type === 'CANVAS' ? node : nextPage;
-    }
-    if (!Array.isArray(node.children)) return null;
-
-    for (const child of node.children) {
-      const match = this._findEnclosingPage(child, targetId, nextPage);
-      if (match) return match;
-    }
-
-    return null;
+    return tree.find(node, targetId, true, currentPage);
   }
 
   _imageBatches(ids) {
@@ -1883,7 +1871,7 @@ class FigmaParser extends BaseParser {
     return result;
   }
 
-  _resolveScopeRoot(document, scopeEntry = null) {
+  _resolveScopeRoot(document, scopeEntry = null, index = null) {
     const scopeMode = scopeEntry && scopeEntry.scopeMode === 'current-page'
       ? 'current-page'
       : 'entire-file';
@@ -1914,14 +1902,14 @@ class FigmaParser extends BaseParser {
 
     let pageNode = null;
     if (requestedPageId) {
-      const matchedNode = this._findNodeById(document, requestedPageId);
+      const matchedNode = index ? index.byId(requestedPageId) : this._findNodeById(document, requestedPageId);
       if (matchedNode && matchedNode.type === 'CANVAS') {
         pageNode = matchedNode;
       }
     }
 
     if (!pageNode && requestedNodeId) {
-      pageNode = this._findEnclosingPage(document, requestedNodeId);
+      pageNode = index ? index.page : this._findEnclosingPage(document, requestedNodeId);
     }
 
     if (!pageNode) {
@@ -2893,7 +2881,7 @@ class FigmaParser extends BaseParser {
           }
           seenRefs.add(ref);
           imageRefs.push(ref);
-          if (!refNames[ref] && answer.refNames && answer.refNames[ref]) refNames[ref] = answer.refNames[ref];
+          if (answer.refNames && Object.hasOwn(answer.refNames, ref)) tree.setOwn(refNames, ref, answer.refNames[ref]);
         }
         for (const id of answer.remoteIds) remote.add(id);
         for (const id of answer.missingNodeIds) {
@@ -3999,4 +3987,4 @@ class FigmaParser extends BaseParser {
   }
 }
 
-module.exports = { FigmaParser, parseFigmaRetryAfterMs, configureFigmaStreamReaderLauncher, FIGMA_LINK_CHECK_LIMITS, classifyFigmaApiRequest };
+module.exports = { FigmaParser, parseFigmaRetryAfterMs, configureFigmaStreamReaderLauncher, createWarmFigmaReaderLauncher, FIGMA_LINK_CHECK_LIMITS, classifyFigmaApiRequest };
