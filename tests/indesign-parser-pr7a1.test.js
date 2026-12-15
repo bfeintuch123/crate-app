@@ -181,6 +181,19 @@ test('INDD trims indented XMP element text before recognizing paths and file URI
   assert.deepEqual(result.map(asset => asset.path), ['/Users/studio/R&D print.ai', '/Users/studio/space here.jpg']);
 });
 
+test('INDD extracts active links after more than 50 MiB of base64 page previews', async t => {
+  const file = fixture(t, 'previews.indd', document(0, [
+    '<xmp:PageInfo><xmpGImg:image>/9j/',
+    'A'.repeat(51 * 1024 * 1024),
+    '/9k=</xmpGImg:image></xmp:PageInfo>',
+    '<xmpMM:Ingredients><rdf:Bag><rdf:li stRef:filePath="file:///Users/studio/cover%20art.psd"/>',
+    '</rdf:Bag></xmpMM:Ingredients>',
+  ].join('')));
+  assert.deepEqual(await parserForFixture().extractAssets(file), [
+    { path: '/Users/studio/cover art.psd', source: 'indd-regex', exists: false }
+  ]);
+});
+
 test('INDD empty active dependencies suppress stale raw references', async t => {
   const file = fixture(t, 'empty.indd', document(0, '<xmpMM:Ingredients/>'));
   assert.deepEqual(await parserForFixture().extractAssets(file), []);

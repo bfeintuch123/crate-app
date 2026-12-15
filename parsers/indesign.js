@@ -124,7 +124,7 @@ function activeXmp(bytes) {
     else if (packet[1] === 0 || (packet[0] === 0xff && packet[1] === 0xfe)) encoding = 'utf-16le';
     const decoder = new TextDecoder(encoding);
     if (!/^<(?:\?xpacket|\?xml|x:xmpmeta|rdf:RDF)\b/.test(decoder.decode(packet.subarray(0, 64)).trimStart())) continue;
-    if (size > ADMISSION_LIMITS.idmlXmlEntryBytes) throw admissionError(IDML_ADMISSION_MESSAGE);
+    // INDD previews can exceed the IDML entry cap. The packet is bounded by the admitted file above.
     const xml = decoder.decode(packet);
     if (xml.includes('</x:xmpmeta>') || xml.includes('</rdf:RDF>')) return xml;
   }
