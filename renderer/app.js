@@ -25,6 +25,7 @@ const PACKAGE_OUTPUT_LAYOUT_MODES = Object.freeze({
   FLAT: 'flat',
   BY_EXTENSION: 'by-extension-v1',
 });
+const ASSET_WINDOW_THRESHOLD = 100;
 const ASSET_REVIEW_ROW_HEIGHT = 58;
 const ASSET_REVIEW_OVERSCAN = 6;
 const ASSET_REVIEW_MOUNTED_ROW_LIMIT = 36;
@@ -485,6 +486,13 @@ function isTabActive(tabName) {
   return $(`#tab-${normalizedTab}`)?.classList.contains('active') === true;
 }
 
+const mountedRows = new WeakMap();
+
+function mountedRow(list, key) {
+  const row = mountedRows.get(list)?.get(key);
+  return row?.parentElement === list ? row : null;
+}
+
 function getRendererViewState() {
   const scroller = $('.app-content');
   const activeElement = document.activeElement;
@@ -504,19 +512,20 @@ function getRendererViewState() {
     activeElement,
     activeId: activeElement?.id || null,
     activeRenderKey: activeRow?.dataset?.renderKey || null,
+    activeSurface: activeRow?.parentElement,
     activeClassName: activeElement?.className || null,
     focusContext,
     workingChoiceFocus: activeChoice?.dataset.choiceId && activeRow?.dataset.workingSourceIdentity ? {
       surface: activeRow.parentElement,
       source: activeRow.dataset.workingSourceIdentity,
       choiceId: activeChoice.dataset.choiceId,
-      unique: Array.from(activeRow.parentElement?.children || []).filter(row => row.dataset?.workingSourceIdentity === activeRow.dataset.workingSourceIdentity).length === 1,
+      unique: mountedRow(activeRow.parentElement, activeRow.dataset.renderKey) === activeRow,
       context: focusContext,
     } : null,
     watchFocus: activeElement?.matches?.('.working-source-watch-summary') && activeRow ? {
       surface: activeRow.parentElement,
       key: activeRow.dataset.renderKey,
-      unique: Array.from(activeRow.parentElement?.children || []).filter(row => row.dataset?.renderKey === activeRow.dataset.renderKey).length === 1,
+      unique: mountedRow(activeRow.parentElement, activeRow.dataset.renderKey) === activeRow,
       context: focusContext,
     } : null,
   };
@@ -531,12 +540,12 @@ function findRendererFocusTarget(viewState) {
       assetWorkspaceRequestId, assetWorkspaceRequestGeneration, modalLeaseSequence, packageReviewRequestId];
     if (!unique || !surface?.isConnected || context.some((value, index) => value !== currentContext[index]) ||
         (document.activeElement !== activeElement && document.activeElement !== document.body)) return null;
-    const rows = Array.from(surface.children).filter(row => row.dataset?.workingSourceIdentity === source);
-    if (rows.length !== 1 || rows[0].closest('.hidden') || rows[0].closest('.filtered-out')) return null;
-    const card = rows[0].querySelector('.working-file-choice');
+    const row = mountedRow(surface, `visual:${source}`);
+    if (!row || row.closest('.hidden') || row.closest('.filtered-out')) return null;
+    const card = row.querySelector('.working-file-choice');
     // A removed decision may return to its source row. A different decision
     // must not inherit the old choice's focus, even for the same source.
-    if (!card) return rows[0];
+    if (!card) return row;
     if (card.dataset.choiceId !== choiceId) return null;
     return card.querySelector('.working-file-choice-question');
   }
@@ -548,9 +557,7 @@ function findRendererFocusTarget(viewState) {
         (document.activeElement !== activeElement && document.activeElement !== document.body)) return null;
     // The same source appears on both surfaces. Never cross surfaces or guess
     // between duplicate identities when a refresh replaces the focused row.
-    const rows = Array.from(surface.children).filter(row => row.dataset?.renderKey === key);
-    if (rows.length !== 1) return null;
-    const summary = rows[0].querySelector('.working-source-watch-summary');
+    const summary = mountedRow(surface, key)?.querySelector('.working-source-watch-summary');
     return summary?.isConnected && !summary.closest('.hidden') && !summary.closest('.filtered-out') ? summary : null;
   }
   if (activeElement?.isConnected) return activeElement;
@@ -559,21 +566,20 @@ function findRendererFocusTarget(viewState) {
     if (element) return element;
   }
   if (!viewState.activeRenderKey) return null;
-  const rows = $$('[data-render-key]');
-  for (const row of rows) {
-    if (row.dataset?.renderKey !== viewState.activeRenderKey) continue;
-    if (viewState.activeClassName && typeof row.querySelector === 'function') {
-      const matchingChild = row.querySelector(`.${String(viewState.activeClassName).split(/\s+/u)[0]}`);
-      if (matchingChild) return matchingChild;
-    }
-    return row;
+  const row = mountedRow(viewState.activeSurface, viewState.activeRenderKey);
+  if (!row?.isConnected || row.closest('.hidden') || row.closest('.filtered-out')) return null;
+  if (viewState.activeClassName) {
+    const matchingChild = row.querySelector(`.${String(viewState.activeClassName).split(/\s+/u)[0]}`);
+    if (matchingChild) return matchingChild;
   }
-  return null;
+  return row;
 }
 
 function restoreRendererViewState(viewState) {
   if (!viewState) return;
-  if (viewState.assetReviewProjectId !== state.assetReviewProjectId) return;
+  if (viewState.assetReviewProjectId !== state.assetReviewProjectId ||
+      viewState.focusContext[0] !== accountWorkspaceEpoch || viewState.focusContext[1] !== projectSelectionEpoch ||
+      viewState.focusContext[2] !== tabNavigationEpoch) return;
   const scroller = $('.app-content');
   if (scroller && viewState.scrollTop !== null) scroller.scrollTop = viewState.scrollTop;
   for (const [id, scrollTop] of Object.entries(viewState.assetScrollTops || {})) {
@@ -605,7 +611,8 @@ function getRendererItemKey(item, index = 0) {
   return rendererFallbackItemKeys.get(item);
 }
 
-function getRendererItemSignature(item) {
+function getRendererItemSignature(item, lookup = {}) {
+  const project = 'project' in lookup ? lookup.project : state.projects.find(item => item.id === state.selectedProjectId);
   if (!item || typeof item !== 'object') return '';
   if (item.id) {
     return JSON.stringify({
@@ -633,7 +640,7 @@ function getRendererItemSignature(item) {
     excludedPending: item.excludedPending === true,
     currentWorkingSources: item.currentWorkingSources,
     sourceSelection: item.sourceSelection,
-    workingFileChoice: getWorkingFileChoiceForSource(state.projects.find(project => project.id === state.selectedProjectId), item),
+    workingFileChoice: getWorkingFileChoiceForSource(project, item, lookup),
     choiceBusy: !!workingFileChoiceOwner,
     selectionRevision: item.selectionRevision,
     selectionReason: item.selectionReason,
@@ -646,7 +653,7 @@ function getRendererItemSignature(item) {
     effectiveRole: item.effectiveRole,
     verificationStatus: item.verificationStatus,
     verificationRequired: item.verificationRequired,
-    watchCoverage: getWorkingSourceWatchPresentation(state.projects.find(project => project.id === state.selectedProjectId), item),
+    watchCoverage: getWorkingSourceWatchPresentation(project, item, lookup),
     requiredBy: item.requiredBy,
     selectionBusy: isWorkingSourceActionPending(getFileVisualIdentity(item)),
     recoveryBusy: item.sourceSelection === 'invalid' && !!workingSourceRecoveryOwner,
@@ -660,41 +667,41 @@ function getRendererItemSignature(item) {
     // whether its project is watching, so a pause or Start Watching rebuilds
     // the row.
     figmaProjectNotWatching: item.virtualFigmaSource === true
-      ? isFigmaProjectNotWatching(state.projects.find(project => project.id === state.selectedProjectId))
+      ? isFigmaProjectNotWatching(project)
       : null,
     figmaScanActionable: item.virtualFigmaSource === true
-      ? isFigmaSourceBadgeActionable(item, state.projects.find(project => project.id === state.selectedProjectId))
+      ? isFigmaSourceBadgeActionable(item, project)
       : null,
   });
 }
 
 function reconcileKeyedList(list, items, build, keyForItem = getRendererItemKey) {
   if (!list) return;
-  const existing = new Map();
-  const existingCounts = new Map();
-  for (const child of Array.from(list.children || [])) {
-    if (child.dataset?.renderKey) {
-      existing.set(child.dataset.renderKey, child);
-      existingCounts.set(child.dataset.renderKey, (existingCounts.get(child.dataset.renderKey) || 0) + 1);
-    }
-  }
+  const existing = mountedRows.get(list) || uniqueIndex(Array.from(list.children || []), row => row.dataset?.renderKey);
+  const project = state.projects.find(item => item.id === state.selectedProjectId);
+  const lookup = { project };
   const retained = new Set();
+  const byKey = new Map();
+  const windowState = list.__workingWindow || list.__assetReviewVirtualState;
   const nextItems = Array.isArray(items) ? items : [];
   const nextKeys = nextItems.map(keyForItem);
   const keyCounts = new Map();
   for (const key of nextKeys) keyCounts.set(key, (keyCounts.get(key) || 0) + 1);
   nextItems.forEach((item, index) => {
     const key = nextKeys[index];
-    let child = keyCounts.get(key) === 1 && existingCounts.get(key) === 1 ? existing.get(key) : null;
-    const signature = getRendererItemSignature(item);
+    const unique = keyCounts.get(key) === 1 && windowState?.positions?.get(key) !== null;
+    let child = unique ? existing.get(key) : null;
+    if (child?.parentElement !== list) child = null;
+    const signature = getRendererItemSignature(item, lookup);
     if (!child || child.dataset.renderSignature !== signature) {
       const previousDisclosure = child?.querySelector('.working-source-watch');
-      child = build(item, index);
+      child = build(item, index, lookup);
       const nextDisclosure = child.querySelector('.working-source-watch');
       if (previousDisclosure && nextDisclosure) nextDisclosure.open = previousDisclosure.open;
       child.dataset.renderKey = key;
       child.dataset.renderSignature = signature;
     }
+    if (unique) byKey.set(key, child);
     retained.add(child);
     const current = list.children[index];
     if (current !== child) {
@@ -702,8 +709,11 @@ function reconcileKeyedList(list, items, build, keyForItem = getRendererItemKey)
       else list.appendChild(child);
     }
   });
+  mountedRows.set(list, byKey);
   for (const child of Array.from(list.children || [])) {
     if (retained.has(child)) continue;
+    const nested = child.querySelector?.('.working-source-assets');
+    if (nested) resetVirtualAssetList(nested);
     if (typeof list.removeChild === 'function') list.removeChild(child);
     else {
       const index = Array.from(list.children || []).indexOf(child);
@@ -717,90 +727,253 @@ function getAssetReviewSearchText(file) {
   return `${file?.name || ''} ${file?.ext || ''} ${file?.appFamily || ''} ${sourceName}`.toLowerCase();
 }
 
-function getAssetReviewVirtualRange(list, itemCount) {
-  if (itemCount === 0) return { start: 0, end: 0 };
-  const scrollTop = Number.isFinite(list.scrollTop) ? Math.max(0, list.scrollTop) : 0;
-  const viewportHeight = Number.isFinite(list.clientHeight) && list.clientHeight > 0
-    ? list.clientHeight
-    : ASSET_REVIEW_ROW_HEIGHT * 6;
-  const firstVisible = Math.max(0, Math.floor(scrollTop / ASSET_REVIEW_ROW_HEIGHT) - ASSET_REVIEW_OVERSCAN);
-  const requestedCount = Math.ceil(viewportHeight / ASSET_REVIEW_ROW_HEIGHT) + (ASSET_REVIEW_OVERSCAN * 2);
-  const count = Math.min(ASSET_REVIEW_MOUNTED_ROW_LIMIT, Math.max(1, requestedCount));
-  return {
-    start: firstVisible,
-    end: Math.min(itemCount, firstVisible + count),
+// A list owns its listener, observer and pending frame. Guard callbacks even
+// after cancellation: the same DOM surface is reused across accounts.
+function observeAssetWindow(list, scroller, paint) {
+  let frame = null;
+  let disposed = false;
+  const schedule = () => {
+    if (disposed || frame !== null || owner.tab !== tabNavigationEpoch) return;
+    if (!window.requestAnimationFrame) return paint();
+    const epoch = tabNavigationEpoch;
+    frame = window.requestAnimationFrame(() => {
+      frame = null;
+      if (!disposed && epoch === tabNavigationEpoch && list.isConnected !== false) paint();
+    });
   };
+  const observer = window.ResizeObserver && new window.ResizeObserver(schedule);
+  const owner = {
+    tab: tabNavigationEpoch,
+    observer,
+    dispose() {
+      disposed = true;
+      if (frame !== null) window.cancelAnimationFrame?.(frame);
+      observer?.disconnect();
+      scroller.removeEventListener('scroll', schedule);
+    },
+  };
+  scroller.addEventListener('scroll', schedule, { passive: true });
+  observer?.observe(scroller);
+  return owner;
 }
 
-function ensureVirtualAssetState(list, items, build) {
+function indexWindowItems(virtual, items) {
+  virtual.tab = tabNavigationEpoch;
+  if (virtual.items === items) return;
+  virtual.items = items;
+  virtual.positions = new Map();
+  items.forEach((item, index) => {
+    const key = getRendererItemKey(item, index);
+    virtual.positions.set(key, virtual.positions.has(key) ? null : index);
+  });
+}
+
+function mountedIndices(list, virtual, start, end) {
+  const indices = new Set();
+  if (virtual.requestedIndex != null) indices.add(virtual.requestedIndex);
+  for (let index = start; index < end; index++) indices.add(index);
+  for (const row of list.children) {
+    const index = virtual.positions.get(row.dataset.renderKey);
+    if (index == null) continue;
+    // A focused island still needs both tab neighbors, even after a large
+    // wheel scroll. Native Tab/Shift+Tab then scrolls the next control into view.
+    if (row.contains(document.activeElement)) {
+      if (index > 0) indices.add(index - 1);
+      indices.add(index);
+      if (index + 1 < virtual.items.length) indices.add(index + 1);
+      continue;
+    }
+    if (indices.has(index)) continue;
+    if (row.dataset.renderKey === virtual.focusKey ||
+        row.querySelector('.working-source-watch')?.open || row.querySelector('details[open]') ||
+        (workingFileChoiceOwner?.choiceId && row.querySelector('.working-file-choice')?.dataset.choiceId === workingFileChoiceOwner.choiceId)) {
+      indices.add(index);
+    }
+  }
+  return [...indices].sort((a, b) => a - b);
+}
+
+function reconcileWindow(list, virtual, indices) {
+  const focused = list.contains(document.activeElement) ? document.activeElement : null;
+  reconcileKeyedList(list, indices.map(index => virtual.items[index]),
+    (item, position, lookup) => virtual.build(item, indices[position], lookup),
+    (item, position) => getRendererItemKey(item, indices[position]));
+  Array.from(list.children).forEach((row, position) => {
+    const index = indices[position];
+    row.dataset.assetIndex = String(index);
+    row.setAttribute('aria-posinset', String(index + 1));
+    row.setAttribute('aria-setsize', String(virtual.items.length));
+  });
+  if (focused?.isConnected && document.activeElement !== focused && list.contains(focused)) {
+    focused.focus?.({ preventScroll: true });
+  }
+}
+
+function ensureVirtualAssetState(list, build) {
   let virtual = list.__assetReviewVirtualState;
   if (!virtual) {
-    virtual = {
-      items: [],
-      build,
-      onScroll: () => renderVirtualAssetList(list, virtual.items, virtual.build),
-    };
+    virtual = observeAssetWindow(list, list, () => paintAssetWindow(list, virtual));
     list.__assetReviewVirtualState = virtual;
     list.classList.add('asset-virtual-list');
-    list.addEventListener('scroll', virtual.onScroll, { passive: true });
   }
-  virtual.items = Array.isArray(items) ? items : [];
   virtual.build = build;
   return virtual;
 }
 
 function renderVirtualAssetList(list, items, build) {
   if (!list) return;
-  const virtual = ensureVirtualAssetState(list, items, build);
+  const virtual = ensureVirtualAssetState(list, build);
+  indexWindowItems(virtual, items);
+  const logicalHeight = `${items.length * ASSET_REVIEW_ROW_HEIGHT}px`;
   list.style.position = 'relative';
-  list.style.height = `${virtual.items.length * ASSET_REVIEW_ROW_HEIGHT}px`;
-  const logicalHeight = `${virtual.items.length * ASSET_REVIEW_ROW_HEIGHT}px`;
+  list.style.height = logicalHeight;
   if (typeof list.style.setProperty === 'function') {
     list.style.setProperty('--asset-review-logical-height', logicalHeight);
   } else {
     list.style['--asset-review-logical-height'] = logicalHeight;
   }
-  const viewportHeight = Number.isFinite(list.clientHeight) && list.clientHeight > 0
-    ? list.clientHeight
-    : ASSET_REVIEW_ROW_HEIGHT * 6;
-  const maxScrollTop = Math.max(0, (virtual.items.length * ASSET_REVIEW_ROW_HEIGHT) - viewportHeight);
-  if (Number.isFinite(list.scrollTop) && list.scrollTop > maxScrollTop) list.scrollTop = maxScrollTop;
-  const { start, end } = getAssetReviewVirtualRange(list, virtual.items.length);
-  // Shifting the mounted window re-inserts retained rows, and moving a focused
-  // node blurs it. Keep keyboard focus on the same control when it stays mounted.
-  const focused = typeof list.contains === 'function' && list.contains(document.activeElement) &&
-    document.activeElement !== list ? document.activeElement : null;
-  reconcileKeyedList(
-    list,
-    virtual.items.slice(start, end),
-    (item, visibleIndex) => virtual.build(item, start + visibleIndex),
-    (item, visibleIndex) => getRendererItemKey(item, start + visibleIndex),
-  );
-  Array.from(list.children || []).forEach((row, visibleIndex) => {
-    // Position belongs to this filtered list, not to the row's content
-    // signature. Retained rows need the same updates as newly built rows.
-    const index = start + visibleIndex;
+  paintAssetWindow(list, virtual);
+}
+
+function paintAssetWindow(list, virtual) {
+  const count = virtual.items.length;
+  const height = ASSET_REVIEW_ROW_HEIGHT;
+  const viewport = list.clientHeight || height * 6;
+  const max = Math.max(0, count * height - viewport);
+  if (list.scrollTop > max) list.scrollTop = max;
+  // Retain the positioned 58px layout (including the ::after scroll extent)
+  // for small lists too. Unbound compatibility renders have no project model
+  // and keep their original bounded preview window.
+  const full = count <= ASSET_WINDOW_THRESHOLD && state.selectedProjectId === state.assetReviewProjectId;
+  const start = full ? 0 : Math.max(0, Math.floor((list.scrollTop || 0) / height) - ASSET_REVIEW_OVERSCAN);
+  const size = Math.min(ASSET_REVIEW_MOUNTED_ROW_LIMIT, Math.ceil(viewport / height) + ASSET_REVIEW_OVERSCAN * 2);
+  const indices = mountedIndices(list, virtual, start, full ? count : Math.min(count, start + size));
+  reconcileWindow(list, virtual, indices);
+  Array.from(list.children).forEach((row, position) => {
     row.style.position = 'absolute';
-    row.style.top = `${index * ASSET_REVIEW_ROW_HEIGHT}px`;
+    row.style.top = `${indices[position] * height}px`;
     row.style.left = '0';
     row.style.right = '0';
-    row.style.minHeight = `${ASSET_REVIEW_ROW_HEIGHT}px`;
-    row.dataset.assetIndex = String(index);
-    row.setAttribute('aria-posinset', String(index + 1));
-    row.setAttribute('aria-setsize', String(virtual.items.length));
-    const selected = row.dataset?.renderKey === state.assetReviewSelectedKey;
+    row.style.minHeight = `${height}px`;
+    const selected = row.dataset.renderKey === state.assetReviewSelectedKey;
     row.setAttribute('aria-selected', String(selected));
     row.classList.toggle('is-selected', selected);
   });
-  if (focused && focused.isConnected && document.activeElement !== focused && list.contains(focused)) {
-    focused.focus?.({ preventScroll: true });
+}
+
+// Working files share the page scroller. Keep their natural grid tracks:
+// skipped tracks become margins, including the normal 8px inter-row gap.
+// Measured heights include choices and nested lists, never the spacer margin.
+const WORKING_TRACK_GAP = 8;
+const WORKING_TRACK_ESTIMATE = 84;
+
+function workingOffsets(virtual) {
+  const offsets = [0];
+  for (const key of virtual.keys) {
+    offsets.push(offsets[offsets.length - 1] + (virtual.heights.get(key) || WORKING_TRACK_ESTIMATE));
+  }
+  return offsets;
+}
+
+function workingIndexAt(offsets, y) {
+  let low = 0, high = offsets.length - 1;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    if (offsets[mid + 1] <= y) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+}
+
+function paintWorkingWindow(list, virtual) {
+  const { scroller, items, offsets } = virtual;
+  const top = list.getBoundingClientRect && scroller.getBoundingClientRect
+    ? scroller.getBoundingClientRect().top - list.getBoundingClientRect().top
+    : scroller.scrollTop || 0;
+  const viewport = scroller.clientHeight || WORKING_TRACK_ESTIMATE * 6;
+  const full = items.length <= ASSET_WINDOW_THRESHOLD;
+  const start = full ? 0 : Math.max(0, workingIndexAt(offsets, top) - ASSET_REVIEW_OVERSCAN);
+  const end = full ? items.length : Math.min(items.length, workingIndexAt(offsets, top + viewport) + ASSET_REVIEW_OVERSCAN + 1);
+  const indices = mountedIndices(list, virtual, start, end);
+  // ResizeObserver reports the first measurement of each newly mounted row.
+  // A measurement alone must not rebuild ambiguous rows and trigger another
+  // observation indefinitely. Every data refresh invalidates this range.
+  if (!virtual.indices || virtual.indices.length !== indices.length ||
+      indices.some((value, position) => virtual.indices[position] !== value)) {
+    const previous = virtual.observedRows;
+    reconcileWindow(list, virtual, indices);
+    for (const row of previous) {
+      if (row.parentElement !== list) virtual.observer?.unobserve(row);
+    }
+    virtual.indices = indices;
+    virtual.observedRows = new Set(list.children);
+    for (const row of virtual.observedRows) {
+      if (!previous.has(row)) virtual.observer?.observe(row);
+    }
+  }
+  const rows = Array.from(list.children);
+  let changed = false;
+  rows.forEach((row, position) => {
+    const index = indices[position];
+    virtual.decorate(row, items[index]);
+  });
+  for (const row of rows) {
+    const height = row.getBoundingClientRect?.().height;
+    if (height && virtual.heights.get(row.dataset.renderKey) !== height + WORKING_TRACK_GAP) {
+      virtual.heights.set(row.dataset.renderKey, height + WORKING_TRACK_GAP);
+      changed = true;
+    }
+  }
+  if (changed) virtual.offsets = workingOffsets(virtual);
+  const next = virtual.offsets;
+  rows.forEach((row, position) => {
+    const index = indices[position];
+    const from = position ? indices[position - 1] + 1 : 0;
+    row.style.marginTop = `${next[index] - next[from]}px`;
+    row.style.marginBottom = position === rows.length - 1 ? `${next[items.length] - next[index + 1]}px` : '';
+  });
+}
+
+function renderWorkingWindow(list, items, build, decorate) {
+  let virtual = list.__workingWindow;
+  if (!virtual) {
+    const scroller = $('.app-content') || list;
+    virtual = observeAssetWindow(list, scroller, () => paintWorkingWindow(list, virtual));
+    list.__workingWindow = virtual;
+    virtual.scroller = scroller;
+    virtual.heights = new Map();
+    virtual.observedRows = new Set();
+  }
+  indexWindowItems(virtual, items);
+  virtual.indices = null;
+  virtual.keys = items.map(getRendererItemKey);
+  for (const key of virtual.heights.keys()) {
+    if (!virtual.positions.has(key)) virtual.heights.delete(key);
+  }
+  virtual.offsets = workingOffsets(virtual);
+  virtual.build = build;
+  virtual.decorate = decorate;
+  paintWorkingWindow(list, virtual);
+}
+
+function resetWorkingWindow(list) {
+  if (!list?.__workingWindow) return;
+  list.__workingWindow.dispose();
+  delete list.__workingWindow;
+  for (const row of list.children) {
+    row.style.marginTop = row.style.marginBottom = '';
+    delete row.dataset.assetIndex;
+    row.removeAttribute('aria-posinset');
+    row.removeAttribute('aria-setsize');
   }
 }
 
 function resetVirtualAssetList(list) {
   if (!list) return;
   const virtual = list.__assetReviewVirtualState;
-  if (virtual) list.removeEventListener('scroll', virtual.onScroll);
+  virtual?.dispose();
+  resetWorkingWindow(list);
+  delete list.__workingBuild;
   delete list.__assetReviewVirtualState;
   list.__assetReviewAllItems = [];
   list.classList.remove('asset-virtual-list');
@@ -826,6 +999,14 @@ function resetProjectReviewBanner() {
 
 function setAssetReviewProject(projectId) {
   if (state.assetReviewProjectId === projectId) return;
+  const page = $('.app-content');
+  if (state.assetReviewProjectId && page) page.scrollTop = 0;
+  const choices = $('#working-file-choices');
+  if (choices) {
+    choices.replaceChildren();
+    delete choices.dataset.choiceSignature;
+    choices.classList.add('hidden');
+  }
   state.assetReviewProjectId = projectId;
   assetWorkspaceRequestGeneration += 1;
   reconcileCurrentAssetReviewBatchControls();
@@ -2149,6 +2330,9 @@ async function renderFiles(renderOptions = {}) {
     // retire the old intent instead of guessing a replacement control.
   }
 
+  // Replacing a busy card can blur it before hierarchy reconciliation.
+  const focusedWindow = viewState.workingChoiceFocus?.surface?.__workingWindow;
+  if (focusedWindow) focusedWindow.focusKey = `visual:${viewState.workingChoiceFocus.source}`;
   renderWorkingFileChoices(project, authoritative ? assetWorkspace : null, { restoreFocus: false });
   assetWorkspaceLoadedRequestId = authoritative ? workspaceRequestId : 0;
   assetWorkspaceProjectSnapshot = project;
@@ -2173,6 +2357,7 @@ async function renderFiles(renderOptions = {}) {
       ? assetWorkspace.trackedFigmaFiles
       : null,
   }, assetWorkspace.files);
+  if (focusedWindow) delete focusedWindow.focusKey;
 
   // Package button — always enabled; click handler shows toast if no files
   const packageBtn = $('#btn-package');
@@ -2242,26 +2427,43 @@ function getVisiblePendingAssetEntries(project) {
     ));
 }
 
-function getPendingWorkspacePresentation(rawFile, sourceIndex, presentations) {
-  if (!Array.isArray(presentations)) return null;
-  const stableKey = getPendingDecisionStableKey(rawFile);
-  if (stableKey) {
-    const identityMatches = presentations.filter(file => (
-      getPendingDecisionStableKey(file) === stableKey
-    ));
-    if (identityMatches.length === 1) return identityMatches[0];
+// Null marks an ambiguous identity. Never choose a row by DOM order.
+function uniqueIndex(items, keyOf) {
+  const index = new Map();
+  items.forEach((item, position) => {
+    const key = keyOf(item, position);
+    if (key != null) index.set(key, index.has(key) ? null : item);
+  });
+  return index;
+}
+
+function firstIndex(items, keyOf) {
+  const index = new Map();
+  for (const item of items) {
+    const key = keyOf(item);
+    if (!index.has(key)) index.set(key, item);
   }
-  return presentations.find(file => file && file.sourceIndex === sourceIndex) || null;
+  return index;
+}
+
+function pendingPresentationLookup(presentations) {
+  const identities = uniqueIndex(presentations, getPendingDecisionStableKey);
+  const positions = firstIndex(presentations, file => file.sourceIndex);
+  return (rawFile, sourceIndex) => {
+    const key = getPendingDecisionStableKey(rawFile);
+    return (key && identities.get(key)) || positions.get(sourceIndex) || null;
+  };
 }
 
 function composePendingReviewFiles(project, presentedPendingFiles) {
   const presentations = Array.isArray(presentedPendingFiles)
     ? presentedPendingFiles.filter(file => file.excluded !== true)
     : [];
+  const presentationFor = pendingPresentationLookup(presentations);
   // Compose once against authoritative raw entries; filtering must reuse these
   // objects rather than attempt to rebind a cloned presentation by its name.
   return getVisiblePendingAssetEntries(project).map(({ rawFile, sourceIndex }) => {
-    const presentation = getPendingWorkspacePresentation(rawFile, sourceIndex, presentations);
+    const presentation = presentationFor(rawFile, sourceIndex);
     const file = presentation
       ? { ...rawFile, ...presentation }
       : { ...rawFile, protectedSource: true, visualIdentity: null, sourceName: null };
@@ -2280,8 +2482,9 @@ function getPendingAssetsForBatchDecision(project) {
     ? workspace.pendingFiles.filter(file => file.excluded !== true)
     : [];
 
+  const presentationFor = pendingPresentationLookup(presentations);
   return pending.map(({ rawFile, sourceIndex }) => {
-    const presentation = getPendingWorkspacePresentation(rawFile, sourceIndex, presentations);
+    const presentation = presentationFor(rawFile, sourceIndex);
     const file = presentation
       ? { ...rawFile, ...presentation }
       : rawFile;
@@ -3325,13 +3528,12 @@ function captureRowActionFocus(button, kind) {
   const row = button?.closest?.('[data-render-key]') || null;
   const list = row?.parentElement || null;
   const owner = list && !list.id ? list.closest?.('[data-render-key]') : null;
-  const siblings = Array.from(list?.children || []);
   const virtualIndex = Number.parseInt(row?.dataset?.assetIndex, 10);
   return {
     kind,
     button: button || null,
     key: row?.dataset?.renderKey || null,
-    index: Number.isFinite(virtualIndex) ? virtualIndex : siblings.indexOf(row),
+    index: Number.isFinite(virtualIndex) ? virtualIndex : Array.from(list?.children || []).indexOf(row),
     listId: list?.id || null,
     ownerKey: owner?.dataset?.renderKey || null,
     ownerListId: owner?.parentElement?.id || null,
@@ -3343,8 +3545,7 @@ function captureRowActionFocus(button, kind) {
 function resolveRowActionFocusList(snapshot) {
   if (snapshot.listId) return $(`#${snapshot.listId}`);
   if (!snapshot.ownerKey || !snapshot.ownerListId) return null;
-  const owner = Array.from($(`#${snapshot.ownerListId}`)?.children || [])
-    .find(row => row.dataset?.renderKey === snapshot.ownerKey);
+  const owner = mountedRow($(`#${snapshot.ownerListId}`), snapshot.ownerKey);
   return owner?.querySelector('.working-source-assets') || null;
 }
 
@@ -3357,20 +3558,17 @@ function restoreRowActionFocus(snapshot) {
   const usable = element => !!element && element.isConnected && !element.disabled &&
     !element.closest?.('.hidden, .filtered-out');
   const list = resolveRowActionFocusList(snapshot);
-  const rows = Array.from(list?.children || []).filter(row => row.dataset?.renderKey);
-  const order = row => {
-    const value = Number.parseInt(row.dataset.assetIndex, 10);
-    return Number.isFinite(value) ? value : rows.indexOf(row);
-  };
-  const same = rows.find(row => row.dataset.renderKey === snapshot.key) || null;
+  const same = mountedRow(list, snapshot.key);
   let target = same
     ? [same.querySelector(`.row-action-${snapshot.kind}`), same.querySelector('.row-icon-button')].find(usable) || null
     : null;
   if (!target) {
-    target = rows.filter(row => row !== same && order(row) >= snapshot.index)
-      .sort((left, right) => order(left) - order(right))
-      .map(row => row.querySelector(`.row-action-${snapshot.kind}`))
-      .find(usable) || null;
+    // Reconciliation already emits logical order, including pinned rows.
+    for (const [index, row] of Array.from(list?.children || []).entries()) {
+      if (row === same || Number(row.dataset.assetIndex ?? index) < snapshot.index) continue;
+      const action = row.querySelector(`.row-action-${snapshot.kind}`);
+      if (usable(action)) { target = action; break; }
+    }
   }
   if (!target) {
     target = [snapshot.headingId, 'asset-review-heading', 'project-file-heading']
@@ -3527,7 +3725,7 @@ function appendExcludedPendingInclusionAction(row, project, file) {
   row.appendChild(button);
 }
 
-function getWorkingSourceRecoveryActions(project, file) {
+function getWorkingSourceRecoveryActions(project, file, lookup = {}) {
   const recovery = file?.selectionRecovery;
   const identity = getFileVisualIdentity(file);
   const workspace = state.assetWorkspace;
@@ -3542,13 +3740,13 @@ function getWorkingSourceRecoveryActions(project, file) {
       recovery.actions.some(action => !['exclude', 'restore'].includes(action)) ||
       new Set(recovery.actions).size !== recovery.actions.length ||
       typeof window.crate?.setWorkingSourceSelection !== 'function') return [];
-  const matches = [...(workspace.files || []), ...(workspace.pendingFiles || [])]
-    .filter(row => getFileVisualIdentity(row) === identity);
-  return matches.length === 1 && matches[0] === file && workspace.files.includes(file) ? recovery.actions : [];
+  lookup.watchRows ??= uniqueIndex([...(workspace.files || []), ...(workspace.pendingFiles || [])], getFileVisualIdentity);
+  lookup.files ??= new Set(workspace.files);
+  return lookup.watchRows.get(identity) === file && lookup.files.has(file) ? recovery.actions : [];
 }
 
-function appendWorkingSourceRecovery(row, copy, project, file) {
-  const actions = getWorkingSourceRecoveryActions(project, file);
+function appendWorkingSourceRecovery(row, copy, project, file, lookup) {
+  const actions = getWorkingSourceRecoveryActions(project, file, lookup);
   appendFileStatusBadge(row, 'Needs attention', 'recovery', 'Packaging is blocked until this selection is resolved.');
   const detail = document.createElement('div');
   detail.className = 'working-source-recovery-detail';
@@ -3662,27 +3860,32 @@ function captureWatchCoveragePresentation(project, workspace) {
       .filter(row => row && typeof row === 'object').map(row => [row, watchCoverageRowBinding(row)])) };
 }
 
-function getWorkingSourceWatchPresentation(project, file) {
+function getWorkingSourceWatchPresentation(project, file, lookup = {}) {
   // Virtual Figma cards and ordinary assets do not use physical-source Watch.
   if (!file || file.virtualFigmaSource === true || !getFileExtension(file) || !(isWorkingSourcePresentation(file) || file.projectRole === 'source')) return null;
   const unknown = { status: 'unknown', label: 'Watch coverage unknown',
     detail: 'Watch coverage unavailable.' };
   const receipt = watchCoveragePresentation, workspace = state.assetWorkspace, envelope = workspace?.watchCoverage;
+  const selected = 'project' in lookup ? lookup.project : state.projects.find(item => item.id === state.selectedProjectId);
   if (!project || !receipt || receipt.workspace !== workspace || receipt.project !== project ||
       receipt.status !== project.status || receipt.account !== accountWorkspaceEpoch ||
       receipt.selection !== projectSelectionEpoch || receipt.generation !== assetWorkspaceRequestGeneration ||
       receipt.request !== assetWorkspaceRequestId || assetWorkspaceLoadedRequestId !== receipt.request ||
       state.selectedProjectId !== project.id || workspace?.projectId !== project.id ||
-      assetWorkspaceProjectSnapshot !== project || state.projects.find(item => item.id === project.id) !== project ||
+      assetWorkspaceProjectSnapshot !== project || selected !== project ||
       accountStatus.canUseWorkspace !== true || displayOnlyAssetWorkspaces.has(workspace) ||
       !envelope || receipt.envelope !== JSON.stringify(envelope) || envelope.exactPathLimit !== 256 || envelope.nativeDelivery !== 'unverified' ||
       !Number.isSafeInteger(envelope.accountGeneration) || envelope.accountGeneration < 0 ||
       !(envelope.activationToken === null || Number.isSafeInteger(envelope.activationToken) && envelope.activationToken > 0)) return unknown;
   const identity = getFileVisualIdentity(file), revision = getFileVisualRevision(file);
   if (!identity || !revision || file.selectionUnavailable) return unknown;
-  const matches = [...(workspace.files || []), ...(workspace.pendingFiles || [])].filter(row => getFileVisualIdentity(row) === identity);
-  if (matches.length !== 1) return unknown;
-  const current = matches[0], pending = (workspace.pendingFiles || []).includes(current);
+  // Only share these indexes within a synchronous reconciliation. A later
+  // render must recheck identity collisions and live receipt bindings.
+  lookup.watchRows ??= uniqueIndex([...(workspace.files || []), ...(workspace.pendingFiles || [])], getFileVisualIdentity);
+  lookup.pending ??= new Set(workspace.pendingFiles || []);
+  const current = lookup.watchRows.get(identity);
+  if (!current) return unknown;
+  const pending = lookup.pending.has(current);
   if (receipt.rows.get(current) !== watchCoverageRowBinding(current) ||
       receipt.rows.get(current) !== watchCoverageRowBinding(file) || getFileVisualRevision(current) !== revision || current.selectionRevision !== file.selectionRevision ||
       current.sourceSelection !== file.sourceSelection || current.included !== file.included ||
@@ -3721,8 +3924,8 @@ function getWorkingSourceWatchPresentation(project, file) {
   return { status: coverage.status, label, detail };
 }
 
-function appendWorkingSourceWatchCoverage(copy, project, file) {
-  const coverage = getWorkingSourceWatchPresentation(project, file);
+function appendWorkingSourceWatchCoverage(copy, project, file, lookup) {
+  const coverage = getWorkingSourceWatchPresentation(project, file, lookup);
   if (!coverage) return;
   const disclosure = document.createElement('div');
   disclosure.className = 'working-source-watch';
@@ -3750,8 +3953,29 @@ function isWorkingSourceActionPending(identity) {
   return !!owner && owner.account === accountWorkspaceEpoch && owner.selection === projectSelectionEpoch && owner.tab === tabNavigationEpoch;
 }
 
+function mountedSourceButton(list, identity) {
+  const row = mountedRow(list, `visual:${identity}`);
+  return row && Array.from(row.children).find(child => child.dataset.sourceIdentity === identity);
+}
+
 function focusWorkingSourceControl(identity) {
   const visible = element => element && !element.disabled && !element.closest?.('.hidden') && !element.closest?.('.filtered-out');
+  const list = $(state.assetReviewOpen ? '#working-assets-list' : '#project-file-list');
+  const virtual = list?.__workingWindow;
+  const key = `visual:${identity}`;
+  // Excluding or restoring a source can move it to the other end of the
+  // sorted list. Materialize that one track before returning keyboard focus.
+  if (virtual?.positions.get(key) != null && !mountedRow(list, key)) {
+    virtual.requestedIndex = virtual.positions.get(key);
+    paintWorkingWindow(list, virtual);
+    delete virtual.requestedIndex;
+  }
+  const action = mountedSourceButton(list, identity);
+  if (visible(action)) {
+    if (virtual) action.scrollIntoView?.({ block: 'nearest' });
+    action.focus?.({ preventScroll: true });
+    return;
+  }
   const actions = Array.from(document.querySelectorAll('.working-source-action')).filter(visible);
   const target = actions.find(button => button.dataset.sourceIdentity === identity) || actions.find(button => button.dataset.sourceIdentity) ||
     Array.from(document.querySelectorAll('.asset-filter')).find(button => button.getAttribute('aria-pressed') === 'true' && visible(button)) ||
@@ -3812,8 +4036,9 @@ async function changeWorkingSourceSelection(project, file, action, presentation 
   packageReviewRequestId += 1;
   const confirm = $('#btn-confirm-package');
   if (confirm) confirm.disabled = true;
-  for (const button of document.querySelectorAll('.working-source-action')) {
-    if (button.dataset.sourceIdentity === identity) {
+  for (const id of ['project-file-list', 'working-assets-list']) {
+    const button = mountedSourceButton($(`#${id}`), identity);
+    if (button) {
       button.disabled = true;
       button.textContent = action === 'restore' ? 'Verifying…' : 'Excluding…';
       // This direct pending-state mutation must not survive an unchanged-row refresh.
@@ -3847,9 +4072,9 @@ async function changeWorkingSourceSelection(project, file, action, presentation 
   }
 }
 
-function appendWorkingSourceControls(row, copy, project, file) {
-  if (file.sourceSelection === 'invalid') return appendWorkingSourceRecovery(row, copy, project, file);
-  const choice = getWorkingFileChoiceForSource(project, file);
+function appendWorkingSourceControls(row, copy, project, file, lookup) {
+  if (file.sourceSelection === 'invalid') return appendWorkingSourceRecovery(row, copy, project, file, lookup);
+  const choice = getWorkingFileChoiceForSource(project, file, lookup);
   if (choice) {
     appendFileStatusBadge(row, choice.ready ? 'New' : 'Needs verification', 'choice', 'Choose whether to replace a working file or keep it.');
     if (choice.ready) return;
@@ -3891,6 +4116,8 @@ function createAssetFileRow(
     loadVisual = true,
     selectable = false,
     showAssetOrigin = false,
+    lookup,
+    figmaContext,
   } = {}
 ) {
   // Ordinary assets use effective membership: a required dependency can
@@ -3900,7 +4127,7 @@ function createAssetFileRow(
   const row = document.createElement('div');
   row.className = `app-file asset-file-row${excluded ? ' is-excluded' : ''}${protectedSource ? ' is-protected' : ''}${sourceRecoveryAllowed ? ' is-recoverable' : ''}`;
   row.setAttribute('role', 'listitem');
-  const workingChoice = getWorkingFileChoiceForSource(project, file);
+  const workingChoice = getWorkingFileChoiceForSource(project, file, lookup);
   if (isWorkingSourcePresentation(file)) {
     row.dataset.workingSourceIdentity = getFileVisualIdentity(file) || '';
     row.tabIndex = -1;
@@ -3946,9 +4173,8 @@ function createAssetFileRow(
   name.textContent = file && file.name ? file.name : 'Untitled file';
   name.title = name.textContent;
   copy.appendChild(name);
-  appendAppOriginLabel(copy, file, project, { includeSource: !protectedSource });
+  let origin = appendAppOriginLabel(copy, file, project, { includeSource: !protectedSource, figmaContext });
   if (showAssetOrigin && ['existing', 'added'].includes(file.assetOrigin)) {
-    let origin = copy.querySelector('.file-origin');
     if (!origin) {
       origin = document.createElement('div');
       origin.className = 'file-origin';
@@ -3982,7 +4208,7 @@ function createAssetFileRow(
     hasStatusBadge = true;
   }
   if (isWorkingSourcePresentation(file)) {
-    appendWorkingSourceControls(row, copy, project, file);
+    appendWorkingSourceControls(row, copy, project, file, lookup);
   } else if (protectedSource && sourceRecoveryAllowed) {
     appendFileStatusBadge(row, 'Scan failed', 'recovery', 'Remove this source to recover the project, then add a valid project file');
     appendAssetFileRemovalAction(row, project, file, { recovery: true });
@@ -4021,7 +4247,7 @@ function createAssetFileRow(
     appendAssetFileRemovalAction(row, project, file);
   }
   if (workingChoice) row.appendChild(createWorkingFileChoiceCard(project, workingChoice));
-  appendWorkingSourceWatchCoverage(protectedSource ? row : copy, project, file);
+  appendWorkingSourceWatchCoverage(protectedSource ? row : copy, project, file, lookup);
   return row;
 }
 
@@ -4037,7 +4263,9 @@ function renderAssetPanelList(list, project, files, options = {}) {
   setAssetReviewProject(project.id);
   const allFiles = Array.isArray(files) ? files : [];
   allFiles.forEach(getRendererItemKey);
-  const buildRow = file => createAssetFileRow(project, file, {
+  const figmaContext = options.figmaContext ?? projectHasFigmaContext(project);
+  const buildRow = (file, index, lookup) => createAssetFileRow(project, file, {
+    lookup, figmaContext,
     excluded: file.excluded === true,
     protectedSource: file.protectedSource === true || options.protectedSource === true,
     sourceRecoveryAllowed: file.sourceRecoveryAllowed === true,
@@ -4065,14 +4293,21 @@ function renderAssetPanelList(list, project, files, options = {}) {
   }
   list.__assetReviewAllItems = allFiles;
   if (options.virtualized === true) {
-    if (options.deferRender === true) ensureVirtualAssetState(list, allFiles, buildRow);
+    if (options.deferRender === true) ensureVirtualAssetState(list, buildRow);
     else renderVirtualAssetList(list, allFiles, buildRow);
+  } else if (allFiles.length > ASSET_WINDOW_THRESHOLD && options.protectedSource) {
+    // Hierarchy filtering determines which sources need a track, including
+    // sources that only match through a dependency.
+    list.__workingBuild = buildRow;
+    if (!options.deferRender) renderWorkingWindow(list, allFiles, buildRow, () => {});
   } else {
+    delete list.__workingBuild;
+    resetWorkingWindow(list);
     reconcileKeyedList(list, allFiles, buildRow);
   }
 }
 
-function createRecentAssetCard(project, file, { previewPriority = 0, loadVisual = true } = {}) {
+function createRecentAssetCard(project, file, { previewPriority = 0, loadVisual = true, figmaContext } = {}) {
   const card = document.createElement('div');
   card.className = 'recent-asset-card';
   card.setAttribute('role', 'listitem');
@@ -4081,7 +4316,7 @@ function createRecentAssetCard(project, file, { previewPriority = 0, loadVisual 
   name.textContent = file?.name || 'Untitled asset';
   name.title = name.textContent;
   card.appendChild(name);
-  appendAppOriginLabel(card, file, project);
+  appendAppOriginLabel(card, file, project, { figmaContext });
   return card;
 }
 
@@ -4105,16 +4340,21 @@ function setCountText(id, value) {
 
 // Nest only an unambiguous dependency under a currently presented source.
 // Names, extensions, and observation order never establish a relationship.
+function indexAssetParents(sources) {
+  return {
+    included: uniqueIndex(sources.filter(source => source.included === true), getFileVisualIdentity),
+    figma: uniqueIndex(sources.filter(source => source.virtualFigmaSource), getFileVisualIdentity),
+  };
+}
+
 function getAssetReviewParent(file, sources) {
   if (!isPresentedAssetIncluded(file)) return null;
   const relationships = Array.isArray(file.currentWorkingSources) ? file.currentWorkingSources.map(source => source.identity) : file.requiredSourceIdentities;
   const identities = Array.isArray(relationships) ? [...new Set(relationships)] : [];
-  const matches = identities.length === 1
-    ? sources.filter(source => getFileVisualIdentity(source) === identities[0] && source.included === true)
-    : identities.length === 0 && file.figmaSourceIdentity
-      ? sources.filter(source => source.virtualFigmaSource && getFileVisualIdentity(source) === `figma-source:${file.figmaSourceIdentity}`)
-      : [];
-  return matches.length === 1 ? matches[0] : null;
+  const parents = Array.isArray(sources) ? indexAssetParents(sources) : sources;
+  if (identities.length === 1) return parents.included.get(identities[0]) || null;
+  if (!identities.length && file.figmaSourceIdentity) return parents.figma.get(`figma-source:${file.figmaSourceIdentity}`) || null;
+  return null;
 }
 
 function renderAssetReviewHierarchy(filterItems, matchesItem = null) {
@@ -4125,11 +4365,13 @@ function renderAssetReviewHierarchy(filterItems, matchesItem = null) {
     ? matchesItem
     : (file, category) => filterItems([file], category).length > 0;
   const sources = logical.working || [];
+  const figmaContext = projectHasFigmaContext(project);
+  const parents = indexAssetParents(sources);
   const groups = new Map(sources.map(source => [source, []]));
   const standalone = { existing: [], added: [] };
   for (const category of ['existing', 'added']) {
     for (const file of logical[category] || []) {
-      const parent = getAssetReviewParent(file, sources);
+      const parent = getAssetReviewParent(file, parents);
       if (parent) groups.get(parent).push({ file, category });
       else standalone[category].push(file);
     }
@@ -4138,11 +4380,21 @@ function renderAssetReviewHierarchy(filterItems, matchesItem = null) {
   for (const listId of ['working-assets-list', 'project-file-list']) {
     const reviewing = listId === 'working-assets-list';
     const workingList = $(`#${listId}`);
-    for (const source of sources) {
-      const row = Array.from(workingList?.children || []).find(node => node.dataset?.renderKey === getRendererItemKey(source));
-      if (!row) continue;
+    if (!workingList) continue;
+    const visibleGroups = new Map();
+    const shown = sources.filter(source => {
       const entries = groups.get(source);
       const visible = reviewing ? entries.filter(entry => itemMatches(entry.file, entry.category)) : entries;
+      visibleGroups.set(source, visible);
+      return !reviewing || visible.length > 0 || itemMatches(source, 'working');
+    });
+    if (reviewing) visibleSources = shown.length;
+    const decorated = new WeakSet();
+    const decorate = (row, source) => {
+      if (decorated.has(row)) return;
+      decorated.add(row);
+      const entries = groups.get(source);
+      const visible = visibleGroups.get(source);
       let children = row.querySelector('.working-source-assets');
       if (entries.length && !children) {
         children = document.createElement('div');
@@ -4155,13 +4407,22 @@ function renderAssetReviewHierarchy(filterItems, matchesItem = null) {
       }
       if (children) {
         renderAssetPanelList(children, project, visible.map(entry => entry.file), {
-          virtualized: true, loadVisual: false, selectable: true, showAssetOrigin: true,
+          virtualized: true, loadVisual: false, selectable: true, showAssetOrigin: true, figmaContext,
         });
         children.classList.toggle('hidden', visible.length === 0);
       }
-      const show = !reviewing || itemMatches(source, 'working') || visible.length > 0;
-      row.classList.toggle('filtered-out', !show);
-      if (reviewing && show) visibleSources++;
+      row.classList.remove('filtered-out');
+    };
+    if (workingList.__workingBuild) {
+      renderWorkingWindow(workingList, shown, workingList.__workingBuild, decorate);
+    } else {
+      const visible = new Set(shown);
+      sources.forEach((source, index) => {
+        const row = workingList.children[index];
+        if (!row || row.dataset.renderKey !== getRendererItemKey(source)) return;
+        decorate(row, source);
+        row.classList.toggle('filtered-out', !visible.has(source));
+      });
     }
   }
   $('#working-assets-section')?.classList.toggle('filtered-out', visibleSources === 0);
@@ -4182,6 +4443,16 @@ function applyAssetReviewFilter() {
   const filter = state.assetReviewFilter || 'all';
   const query = String(state.assetReviewQuery || '').trim().toLowerCase();
   const logicalItems = state.assetReviewLogicalItems || {};
+  const filterKey = JSON.stringify([filter, query]);
+  if (state.lastAssetFilter !== filterKey) {
+    state.lastAssetFilter = filterKey;
+    for (const id of ['existing-assets-list', 'added-assets-list', 'pending-file-list']) {
+      const list = $(`#${id}`);
+      if (list) list.scrollTop = 0;
+    }
+    const page = $('.app-content');
+    if ($('#working-assets-list')?.__workingWindow && page) page.scrollTop = 0;
+  }
   const matchesAssetItem = (file, category) => {
     const excluded = category === 'missing' ? file.excluded === true : isWorkingSourcePresentation(file)
       ? file.sourceSelection === 'excluded'
@@ -4204,7 +4475,7 @@ function applyAssetReviewFilter() {
   ];
   for (const { listId, category, items } of listDefinitions) {
     const list = $(`#${listId}`);
-    if (!list) continue;
+    if (!list || (category === 'working' && hierarchyOwnsStandaloneLists)) continue;
     const filtered = filterItems(items, category);
     if (list.__assetReviewVirtualState) {
       if (!hierarchyOwnsStandaloneLists || (category !== 'existing' && category !== 'added')) {
@@ -4255,9 +4526,8 @@ function applyAssetReviewFilter() {
   }
   // The alert describes the Needs Save rows that the search leaves visible.
   // Filters other than All and Needs Review hide it with its section, without
-  // changing its text, so switching filters is not announced. It waits for the
-  // selected project's workspace: after an account change the retained rows
-  // belong to the previous account until the workspace reloads.
+  // changing its text, so switching filters is not announced. Wait for the
+  // selected project's current workspace after an account change.
   const workspaceCurrent = !!state.selectedProjectId && state.assetWorkspace?.projectId === state.selectedProjectId;
   renderNeedsSaveAlert(workspaceCurrent ? (Array.isArray(logicalItems.missing) ? logicalItems.missing : []).filter(file => (
     file.excluded !== true && (!query || getAssetReviewSearchText(file).includes(query))
@@ -4345,17 +4615,17 @@ function renderAssetDashboard(project, sourceFiles, existingAssets, addedAssets,
     packageWarning.classList.toggle('hidden', !blocked);
   }
 
+  const figmaContext = projectHasFigmaContext(project);
   const recentList = $('#recent-assets-list');
   if (recentList) {
     const recent = [...includedExisting, ...includedAdded].slice(-5).reverse();
     reconcileKeyedList(recentList, recent, file => createRecentAssetCard(project, file, {
+      figmaContext,
       previewPriority: state.assetReviewOpen ? 10 : 0,
       loadVisual: state.assetReviewOpen !== true,
     }));
     const remaining = Math.max(0, includedExisting.length + includedAdded.length - recent.length);
     const moreKey = 'recent-more';
-    const existingMore = Array.from(recentList.children || []).find(child => child.dataset?.renderKey === moreKey);
-    if (existingMore) recentList.removeChild(existingMore);
     if (remaining > 0) {
       const more = document.createElement('button');
       more.type = 'button';
@@ -4374,7 +4644,7 @@ function renderAssetDashboard(project, sourceFiles, existingAssets, addedAssets,
     originList.innerHTML = '';
     const originCounts = new Map();
     for (const file of [...includedExisting, ...includedAdded]) {
-      const label = getFileAppPresentation(file, project).label;
+      const label = getFileAppPresentation(file, project, figmaContext).label;
       if (label) originCounts.set(label, (originCounts.get(label) || 0) + 1);
     }
     for (const [label, count] of [...originCounts.entries()].sort((a, b) => b[1] - a[1])) {
@@ -4411,6 +4681,7 @@ function renderAssetWorkspace(project, options = {}, presentedFiles = null) {
   if (!project) return;
   setAssetReviewProject(project.id);
   const files = Array.isArray(presentedFiles) ? presentedFiles : (Array.isArray(project.files) ? project.files : []);
+  const figmaContext = projectHasFigmaContext(project);
   const physicalSourceFiles = files.filter(file => file && (file.protectedSource === true || file.projectRole === 'source'));
   const figmaSourceIdentities = new Set();
   const keylessFigmaSourceNames = [];
@@ -4518,6 +4789,8 @@ function renderAssetWorkspace(project, options = {}, presentedFiles = null) {
   )), ...excludedPendingAssets];
 
   renderAssetPanelList($('#working-assets-list'), project, sourceFiles, {
+    figmaContext,
+    deferRender: state.selectedProjectId === project.id,
     protectedSource: true,
     emptyMessage: 'No working files tracked yet.',
     previewPriority: state.assetReviewOpen ? 10 : 0,
@@ -4529,12 +4802,15 @@ function renderAssetWorkspace(project, options = {}, presentedFiles = null) {
   setAssetPanelCount($('#working-assets-count'), Number.isSafeInteger(workingCount) ? workingCount : sourceFiles.length, workingTotal);
 
   renderAssetPanelList($('#project-file-list'), project, sourceFiles, {
+    figmaContext,
+    deferRender: state.selectedProjectId === project.id,
     protectedSource: true,
     emptyMessage: 'Add a project file to begin.',
     previewPriority: state.assetReviewOpen ? 10 : 0,
     loadVisual: false,
   });
   renderAssetPanelList($('#existing-assets-list'), project, existingAssets, {
+    figmaContext,
     virtualized: true,
     deferRender: true,
     emptyMessage: 'No existing assets found.',
@@ -4543,6 +4819,7 @@ function renderAssetWorkspace(project, options = {}, presentedFiles = null) {
     selectable: true,
   });
   renderAssetPanelList($('#added-assets-list'), project, addedAssets, {
+    figmaContext,
     virtualized: true,
     deferRender: true,
     emptyMessage: options.hasActiveCandidates
@@ -4594,7 +4871,9 @@ function renderFileList(files, options = {}) {
     files,
     excludedAssetKeys: [],
   };
+  const figmaContext = projectHasFigmaContext(project);
   for (const file of files) container.appendChild(createAssetFileRow(project, file, {
+    figmaContext,
     protectedSource: file?.protectedSource === true || file?.projectRole === 'source',
   }));
 }
@@ -4640,7 +4919,7 @@ function getAppFamilyFromExtension(file) {
   return null;
 }
 
-function getFileAppPresentation(file, project = null) {
+function getFileAppPresentation(file, project = null, figmaContext) {
   let family = file && typeof file.appFamily === 'string' ? file.appFamily : null;
   if (family === 'presentation') {
     const sourceFamily = getAppFamilyFromExtension({
@@ -4651,15 +4930,15 @@ function getFileAppPresentation(file, project = null) {
       ? sourceFamily
       : (['keynote', 'powerpoint'].includes(fileFamily) ? fileFamily : 'presentation');
   }
-  if (!family && projectHasFigmaContext(project) && file?.projectRole === 'asset' && file?.assetOrigin) {
+  if (!family && (figmaContext ?? projectHasFigmaContext(project)) && file?.projectRole === 'asset' && file?.assetOrigin) {
     family = file.sourceName ? null : getAppFamilyFromExtension(file);
   }
   family = family || getAppFamilyFromExtension(file) || 'generic';
   return { family, ...(FILE_APP_PRESENTATION[family] || FILE_APP_PRESENTATION.generic) };
 }
 
-function createAppOriginLabel(file, project, { includeSource = true } = {}) {
-  const app = getFileAppPresentation(file, project);
+function createAppOriginLabel(file, project, { includeSource = true, figmaContext } = {}) {
+  const app = getFileAppPresentation(file, project, figmaContext);
   const currentParents = Array.isArray(file?.currentWorkingSources) ? file.currentWorkingSources.map(source => sanitizeRendererSourceName(source.name)).filter(Boolean) : null;
   const safeSourceName = currentParents ? currentParents.join(', ') : sanitizeRendererSourceName(file?.sourceName);
   if (app.family === 'generic' && !safeSourceName) return null;
@@ -4677,7 +4956,7 @@ function createAppOriginLabel(file, project, { includeSource = true } = {}) {
   const sourceName = includeSource && app.family !== 'figma' && safeSourceName
     ? ` · ${currentParents?.length > 1 ? 'Shared by ' : currentParents?.length ? 'Used by ' : ''}${safeSourceName}`
     : '';
-  const figmaScope = app.family === 'figma' && projectHasFigmaContext(project)
+  const figmaScope = app.family === 'figma' && (figmaContext ?? projectHasFigmaContext(project))
     ? ` · ${getProjectFigmaScopeMode(project) === 'entire-file' ? 'Entire File' : 'Current Page'}`
     : '';
   label.textContent = app.family === 'generic'
@@ -4691,6 +4970,7 @@ function createAppOriginLabel(file, project, { includeSource = true } = {}) {
 function appendAppOriginLabel(parent, file, project, options = {}) {
   const originLabel = createAppOriginLabel(file, project, options);
   if (originLabel) parent.appendChild(originLabel);
+  return originLabel;
 }
 
 function getPendingCaptureState(file) {
@@ -4831,7 +5111,7 @@ function renderPendingFiles(project, presentedPendingFiles = null) {
   // [+] and [x] appear exactly on the rows Include All / Exclude All count.
   const decisionTargets = new Set(getPendingAssetsForBatchDecision(project)
     .map(candidate => candidate.target).filter(Boolean));
-  const buildPendingRow = file => {
+  const buildPendingRow = (file, index, lookup) => {
     const row = document.createElement('div');
     row.className = 'pending-file';
     row.setAttribute('role', 'listitem');
@@ -4872,7 +5152,7 @@ function renderPendingFiles(project, presentedPendingFiles = null) {
     name.title = name.textContent;
     const reasonElement = document.createElement('span');
     reasonElement.className = 'pending-file-reason';
-    const coverage = getWorkingSourceWatchPresentation(project, file);
+    const coverage = getWorkingSourceWatchPresentation(project, file, lookup);
     reasonElement.textContent = coverage ? `${coverage.label} · ${reason}` : reason;
     if (coverage) {
       reasonElement.title = `${coverage.label}. ${coverage.detail} ${reason}`;
@@ -4891,12 +5171,12 @@ function renderPendingFiles(project, presentedPendingFiles = null) {
       const displayName = file.name || 'Untitled file';
       const actions = document.createElement('div');
       actions.className = 'pending-row-actions';
-      const blocked = accountStatus.canUseWorkspace === false ||
+      lookup.pendingBlocked ??= accountStatus.canUseWorkspace === false ||
         rendererActionsInFlight.has(`asset-review-batch:${project.id}`) ||
-        !getCurrentAssetReviewBatchWorkspace(state.projects.find(item => item.id === project.id));
+        lookup.project?.id !== project.id || !getCurrentAssetReviewBatchWorkspace(lookup.project);
       for (const [kind, decision] of [['include', 'include'], ['exclude', 'skip']]) {
         const button = createRowIconButton(kind, `${kind === 'include' ? 'Include' : 'Exclude'} ${displayName}`, 'pending-row-action');
-        button.disabled = blocked;
+        button.disabled = lookup.pendingBlocked;
         button.addEventListener('click', event => {
           event.stopPropagation();
           void submitPendingAssetDecision(decision, project.id, decisionTarget, button);
@@ -4997,6 +5277,11 @@ function acceptAccountSnapshot(snapshot) {
     assetWorkspaceRequestGeneration += 1;
     assetWorkspaceRequestId += 1;
     state.assetWorkspace = null;
+    setAssetReviewProject(null);
+    state.assetReviewQuery = '';
+    state.assetReviewFilter = 'all';
+    const search = $('#asset-review-search');
+    if (search) search.value = '';
     // The previous account's save instruction and banner name its files:
     // retire them too.
     renderNeedsSaveAlert([]);
@@ -5688,6 +5973,7 @@ function renderPackageReviewContents() {
   if (!contents || !fileList) return;
   fileList.innerHTML = '';
   fileList.classList.toggle('is-expanded', contents.expanded);
+  const figmaContext = projectHasFigmaContext(contents.project);
   const visibleFiles = contents.expanded ? contents.files : contents.files.slice(0, 8);
   visibleFiles.forEach((file, index) => {
     const item = document.createElement('div');
@@ -5699,7 +5985,7 @@ function renderPackageReviewContents() {
     name.textContent = file.name || 'Unavailable file';
     name.title = name.textContent;
     item.appendChild(name);
-    appendAppOriginLabel(item, file, contents.project);
+    appendAppOriginLabel(item, file, contents.project, { figmaContext });
     if (typeof file.packageFolder === 'string' && file.packageFolder) {
       const destination = document.createElement('div');
       destination.className = 'package-review-file-destination';
@@ -5781,13 +6067,14 @@ function getWorkingFileVerificationGuidance(reason, project) {
   }
 }
 
-function getWorkingFileChoiceForSource(project, file) {
+function getWorkingFileChoiceForSource(project, file, lookup = {}) {
   const workspace = state.assetWorkspace;
   const identity = getFileVisualIdentity(file);
   if (!project || workspace?.projectId !== project.id || !identity ||
       (!isWorkingSourcePresentation(file) && file.protectedSource !== true && file.projectRole !== 'source') ||
       workspace.workingFileChoices?.version !== 1 || !Array.isArray(workspace.workingFileChoices.choices)) return null;
-  return workspace.workingFileChoices.choices.find(entry => entry.source?.visualIdentity === identity) || null;
+  lookup.choices ??= firstIndex(workspace.workingFileChoices.choices, entry => entry.source?.visualIdentity);
+  return lookup.choices.get(identity) || null;
 }
 
 function orderWorkingSourcePresentation(project, files) {
@@ -5815,6 +6102,7 @@ function createWorkingFileChoiceCard(project, entry) {
   card.dataset.choiceId = entry.id; card.setAttribute('aria-busy', String(!!workingFileChoiceOwner));
   const sourceName = sanitizeWorkingFileChoiceName(entry.source?.name) || 'New working file';
   const predecessors = Array.isArray(entry.predecessors) ? entry.predecessors : [];
+  const uniqueNames = uniqueIndex(predecessors, prior => prior.name);
   const sameName = prior => sanitizeWorkingFileChoiceName(prior.name) === sourceName;
   const name = sourceName + (predecessors.some(sameName) && entry.source?.folder ? ` · ${sanitizeRendererSourceName(entry.source.folder)}` : '');
   const nameForPrior = prior => (sanitizeWorkingFileChoiceName(prior.name) || 'Working file') +
@@ -5838,7 +6126,7 @@ function createWorkingFileChoiceCard(project, entry) {
     const button = document.createElement('button'); button.type = 'button'; button.className = 'working-source-action working-file-choice-action';
     button.dataset.choice = choice; if (prior) button.dataset.predecessorIdentity = prior.visualIdentity;
     button.textContent = label; button.disabled = disabled || (choice === 'replace' && entry.replaceBlocked === true); if (!entry.ready || entry.replaceBlocked) button.setAttribute('aria-describedby', help.id);
-    const duplicateName = prior && predecessors.filter(item => item.name === prior.name).length > 1;
+    const duplicateName = prior && uniqueNames.get(prior.name) === null;
     const folder = duplicateName && prior.folder ? sanitizeRendererSourceName(prior.folder) : '';
     button.setAttribute('aria-label', label + (folder ? ` · ${folder}` : ''));
     if (folder) {
@@ -5903,10 +6191,11 @@ function renderWorkingFileChoices(project, workspace, { restoreFocus = true } = 
     const status = document.createElement('p'); status.className = 'working-choice-status'; status.setAttribute('role','status'); status.textContent = workingFileChoiceOwner ? 'Verifying your choice…' : ''; region.appendChild(status);
     for (const entry of unplaced) region.appendChild(createWorkingFileChoiceCard(project, entry));
   }
+  const bySource = firstIndex(choices, item => item.source?.visualIdentity);
   for (const id of ['project-file-list', 'working-assets-list']) for (const row of $(`#${id}`)?.children || []) {
     const identity = row.dataset.workingSourceIdentity;
     if (!identity) continue;
-    const entry = choices.find(item => item.source?.visualIdentity === identity);
+    const entry = bySource.get(identity);
     const old = row.querySelector('.working-file-choice');
     if (entry) {
       const card = createWorkingFileChoiceCard(project, entry);
@@ -5933,7 +6222,7 @@ async function submitWorkingFileChoice(projectId, entry, choice, predecessorIden
         : !currentEntry || (choice !== 'retry' && !currentEntry.ready)) || typeof window.crate?.resolveWorkingFileChoice !== 'function' ||
       (choice === 'replace' && (currentEntry.replaceBlocked === true || !currentEntry.predecessors.some(item => item.visualIdentity === predecessorIdentity))) ||
       !['keep-both', 'replace', 'retry', 'recover'].includes(choice)) return false;
-  const owner = { account: accountWorkspaceEpoch, selection: projectSelectionEpoch, tab: tabNavigationEpoch };
+  const owner = { choiceId: entry.id, account: accountWorkspaceEpoch, selection: projectSelectionEpoch, tab: tabNavigationEpoch };
   const current = () => owner.account === accountWorkspaceEpoch && owner.selection === projectSelectionEpoch &&
     owner.tab === tabNavigationEpoch && state.selectedProjectId === projectId && accountStatus.canUseWorkspace;
   workingFileChoiceOwner = owner;
@@ -6604,7 +6893,7 @@ function renderPackageReview(project, review, message = '', suppliedLease = null
     appChips.innerHTML = '';
     const seenApps = new Set();
     for (const file of presentedReviewFiles) {
-      const app = getFileAppPresentation(file, project);
+      const app = getFileAppPresentation(file, project, hasFigmaContext);
       if (app.family === 'generic' || seenApps.has(app.family)) continue;
       seenApps.add(app.family);
       const chip = document.createElement('span');
