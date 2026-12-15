@@ -729,7 +729,7 @@ function getAssetReviewSearchText(file) {
 
 // A list owns its listener, observer and pending frame. Guard callbacks even
 // after cancellation: the same DOM surface is reused across accounts.
-function observeAssetWindow(list, scroller, paint) {
+function observeAssetWindow(list, scroller, paint, { synchronousScroll = false } = {}) {
   let frame = null;
   let disposed = false;
   const schedule = () => {
@@ -741,6 +741,11 @@ function observeAssetWindow(list, scroller, paint) {
       if (!disposed && epoch === tabNavigationEpoch && list.isConnected !== false) paint();
     });
   };
+  // Fixed-height Review, pending and nested lists must expose their new
+  // range before scroll dispatch returns, even with a resize frame pending.
+  const onScroll = synchronousScroll ? () => {
+    if (!disposed && owner.tab === tabNavigationEpoch) paint();
+  } : schedule;
   const observer = window.ResizeObserver && new window.ResizeObserver(schedule);
   const owner = {
     tab: tabNavigationEpoch,
@@ -749,10 +754,10 @@ function observeAssetWindow(list, scroller, paint) {
       disposed = true;
       if (frame !== null) window.cancelAnimationFrame?.(frame);
       observer?.disconnect();
-      scroller.removeEventListener('scroll', schedule);
+      scroller.removeEventListener('scroll', onScroll);
     },
   };
-  scroller.addEventListener('scroll', schedule, { passive: true });
+  scroller.addEventListener('scroll', onScroll, { passive: true });
   observer?.observe(scroller);
   return owner;
 }
@@ -812,7 +817,7 @@ function reconcileWindow(list, virtual, indices) {
 function ensureVirtualAssetState(list, build) {
   let virtual = list.__assetReviewVirtualState;
   if (!virtual) {
-    virtual = observeAssetWindow(list, list, () => paintAssetWindow(list, virtual));
+    virtual = observeAssetWindow(list, list, () => paintAssetWindow(list, virtual), { synchronousScroll: true });
     list.__assetReviewVirtualState = virtual;
     list.classList.add('asset-virtual-list');
   }
@@ -835,26 +840,36 @@ function renderVirtualAssetList(list, items, build) {
   paintAssetWindow(list, virtual);
 }
 
+function getAssetReviewVirtualRange(list, itemCount) {
+  if (itemCount === 0) return { start: 0, end: 0 };
+  const scrollTop = Number.isFinite(list.scrollTop) ? Math.max(0, list.scrollTop) : 0;
+  const viewportHeight = Number.isFinite(list.clientHeight) && list.clientHeight > 0
+    ? list.clientHeight
+    : ASSET_REVIEW_ROW_HEIGHT * 6;
+  const firstVisible = Math.max(0, Math.floor(scrollTop / ASSET_REVIEW_ROW_HEIGHT) - ASSET_REVIEW_OVERSCAN);
+  const requestedCount = Math.ceil(viewportHeight / ASSET_REVIEW_ROW_HEIGHT) + (ASSET_REVIEW_OVERSCAN * 2);
+  const count = Math.min(ASSET_REVIEW_MOUNTED_ROW_LIMIT, Math.max(1, requestedCount));
+  return {
+    start: firstVisible,
+    end: Math.min(itemCount, firstVisible + count),
+  };
+}
+
 function paintAssetWindow(list, virtual) {
-  const count = virtual.items.length;
-  const height = ASSET_REVIEW_ROW_HEIGHT;
-  const viewport = list.clientHeight || height * 6;
-  const max = Math.max(0, count * height - viewport);
-  if (list.scrollTop > max) list.scrollTop = max;
-  // Retain the positioned 58px layout (including the ::after scroll extent)
-  // for small lists too. Unbound compatibility renders have no project model
-  // and keep their original bounded preview window.
-  const full = count <= ASSET_WINDOW_THRESHOLD && state.selectedProjectId === state.assetReviewProjectId;
-  const start = full ? 0 : Math.max(0, Math.floor((list.scrollTop || 0) / height) - ASSET_REVIEW_OVERSCAN);
-  const size = Math.min(ASSET_REVIEW_MOUNTED_ROW_LIMIT, Math.ceil(viewport / height) + ASSET_REVIEW_OVERSCAN * 2);
-  const indices = mountedIndices(list, virtual, start, full ? count : Math.min(count, start + size));
+  const viewportHeight = Number.isFinite(list.clientHeight) && list.clientHeight > 0
+    ? list.clientHeight
+    : ASSET_REVIEW_ROW_HEIGHT * 6;
+  const maxScrollTop = Math.max(0, (virtual.items.length * ASSET_REVIEW_ROW_HEIGHT) - viewportHeight);
+  if (Number.isFinite(list.scrollTop) && list.scrollTop > maxScrollTop) list.scrollTop = maxScrollTop;
+  const { start, end } = getAssetReviewVirtualRange(list, virtual.items.length);
+  const indices = mountedIndices(list, virtual, start, end);
   reconcileWindow(list, virtual, indices);
   Array.from(list.children).forEach((row, position) => {
     row.style.position = 'absolute';
-    row.style.top = `${indices[position] * height}px`;
+    row.style.top = `${indices[position] * ASSET_REVIEW_ROW_HEIGHT}px`;
     row.style.left = '0';
     row.style.right = '0';
-    row.style.minHeight = `${height}px`;
+    row.style.minHeight = `${ASSET_REVIEW_ROW_HEIGHT}px`;
     const selected = row.dataset.renderKey === state.assetReviewSelectedKey;
     row.setAttribute('aria-selected', String(selected));
     row.classList.toggle('is-selected', selected);
@@ -5277,10 +5292,10 @@ function acceptAccountSnapshot(snapshot) {
     assetWorkspaceRequestGeneration += 1;
     assetWorkspaceRequestId += 1;
     state.assetWorkspace = null;
-    setAssetReviewProject(null);
+    if (typeof setAssetReviewProject === 'function') setAssetReviewProject(null);
     state.assetReviewQuery = '';
     state.assetReviewFilter = 'all';
-    const search = $('#asset-review-search');
+    const search = typeof $ === 'function' ? $('#asset-review-search') : null;
     if (search) search.value = '';
     // The previous account's save instruction and banner name its files:
     // retire them too.

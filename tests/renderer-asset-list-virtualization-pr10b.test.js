@@ -73,13 +73,13 @@ function verifyRows(list, total, prefix = 'asset') {
   assert.equal(list.style['--asset-review-logical-height'], `${total * 58}px`);
 }
 
-test('100 rows mount completely, 101 window, and shrinking restores normal working tracks', async () => {
+test('Working Files mounts 100 tracks, windows 101 and restores normal flow while Review stays bounded', async () => {
   const f = fixture([...sources(100), ...assets(100)]);
   await f.renderer.renderFiles();
   const working = f.elements['working-assets-list'];
   assert.equal(working.children.length, 100);
   assert.equal(working.children[0].dataset.assetIndex, undefined);
-  assert.equal(f.list.children.length, 100);
+  assert.equal(f.list.children.length, 20);
   verifyRows(f.list, 100);
   f.workspace.files = [...sources(101), ...assets(101)];
   await f.renderer.renderFiles();
@@ -91,11 +91,11 @@ test('100 rows mount completely, 101 window, and shrinking restores normal worki
   assert.equal(working.__workingWindow, undefined);
   assert.equal(working.children[0].style.marginBottom || '', '');
   assert.equal(working.children[0].getAttribute('aria-setsize'), undefined);
-  assert.equal(f.list.children.length, 100);
+  assert.equal(f.list.children.length, 20);
   assert.equal(f.list.listeners.scroll.length, 1);
 });
 
-test('500 rows coalesce scroll frames, retain keyboard focus and selection, and reset on filtering', async () => {
+test('500 review rows scroll synchronously, retain keyboard focus and selection, and reset on filtering', async () => {
   const files = assets(500);
   for (let i = 0; i < 160; i++) files[i].included = false;
   const f = fixture(files);
@@ -107,8 +107,7 @@ test('500 rows coalesce scroll frames, retain keyboard focus and selection, and 
   f.list.scrollTop = 300 * 58;
   f.list.dispatchEvent('scroll');
   f.list.dispatchEvent('scroll');
-  assert.equal(f.frames.length, 1);
-  f.flush();
+  assert.equal(f.frames.length, 0);
   verifyRows(f.list, 500);
   assert.equal(f.document.activeElement, row);
   assert.equal(row.isConnected, true);
@@ -129,6 +128,68 @@ test('500 rows coalesce scroll frames, retain keyboard focus and selection, and 
     verifyRows(f.list, 500);
   }
 });
+
+test('40 pending decisions plus one other row stay windowed', async () => {
+  const pending = assets(41, 'pending').map((file, index) => ({
+    ...file, captureState: index === 40 ? 'observed' : 'pending',
+  }));
+  const f = fixture([], pending);
+  const list = f.document.querySelector('#pending-file-list');
+  list.clientHeight = 460;
+  await f.renderer.renderFiles();
+  assert.equal(list.children.length, 20);
+  verifyRows(list, 41, 'pending');
+});
+
+test('Review reaches index 262 on scroll dispatch after reopening', async () => {
+  const f = fixture(assets(263));
+  await f.renderer.renderFiles();
+  f.renderer.closeAssetReviewWorkspace();
+  f.renderer.openAssetReviewWorkspace();
+  f.list.scrollTop = 263 * 58;
+  f.list.dispatchEvent({ type: 'scroll' });
+  assert.equal(f.list.children.at(-1).dataset.assetIndex, '262');
+  assert.equal(f.list.scrollTop, 263 * 58 - 460);
+  verifyRows(f.list, 263);
+});
+
+for (const review of [false, true]) for (const required of [false, true]) {
+  test(`nested 500-row end scroll before any animation frame, review=${review}, required=${required}`, async () => {
+    const working = sources(2);
+    working[1].sourceSelection = 'excluded';
+    working[1].included = false;
+    const dependencies = assets(500).map(file => ({
+      ...file, assetOrigin: 'existing', currentWorkingSources: [{ identity: 'source-0', name: working[0].name }],
+      includedAsDependency: required, linked: required, requiredBy: required ? [working[0].name] : [],
+    }));
+    const f = fixture([...working, ...dependencies]);
+    f.renderer.window.crate.setWorkingSourceSelection = async () => ({ success: false });
+    await f.renderer.renderFiles();
+    if (review) f.renderer.openAssetReviewWorkspace();
+    else f.renderer.closeAssetReviewWorkspace();
+    const [selected, excluded] = f.elements[review ? 'working-assets-list' : 'project-file-list'].children;
+    const nested = selected.querySelector('.working-source-assets');
+    const restore = excluded.querySelector('.working-source-action');
+    restore.focus();
+    nested.clientHeight = 460;
+    f.scroll(nested, 0);
+    assert.equal(nested.children.length, 20);
+    nested.scrollHeight = parseInt(nested.style['--asset-review-logical-height'], 10);
+    assert.equal(nested.scrollHeight, 29000);
+    assert.equal(nested.children[0].dataset.assetIndex, '0');
+    nested.scrollTop = nested.scrollHeight;
+    nested.dispatchEvent({ type: 'scroll' });
+    // The browser probe waits for a timer. No animation frame is guaranteed.
+    const last = nested.children.at(-1);
+    assert.equal(last.dataset.assetIndex, '499');
+    assert.equal(parseInt(last.style.top, 10) + 58, nested.scrollTop + nested.clientHeight);
+    assert.ok(nested.children.length <= 36);
+    assert.equal(f.document.activeElement, restore);
+    verifyRows(nested, 500);
+    f.flush();
+    assert.equal(nested.children.at(-1), last);
+  });
+}
 
 test('working windows preserve expanded watch, focused choice, nested ownership and full logical order', async () => {
   const dependencies = assets(500);
@@ -254,7 +315,11 @@ test('measured tracks account for tall rows, resize, sorting and stale tab frame
   first.getBoundingClientRect = () => ({ height: 412 });
   observer.callback();
   f.flush();
-  f.scroll(page, 200 + 84 * 200 + 336);
+  page.scrollTop = 200 + 84 * 200 + 336;
+  page.dispatchEvent('scroll');
+  page.dispatchEvent('scroll');
+  assert.equal(f.frames.length, 2, 'one frame per working surface');
+  f.flush();
   assert.equal(list.children[0].dataset.assetIndex, '194');
   assert.equal(list.children[0].style.marginTop, `${84 * 194 + 336}px`);
   assert.equal(observer.targets.has(first), false);
