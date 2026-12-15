@@ -9436,6 +9436,7 @@ const FILE_VISUAL_SNAPSHOT_COPY_CHUNK_BYTES = 64 * 1024;
 const FILE_VISUAL_ID_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 const FILE_VISUAL_REVISION_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 const FILE_VISUAL_TYPE_ICON_CACHE_CAPACITY = 64;
+const WORKSPACE_REVISION_CACHE_CAPACITY = 4096;
 const FILE_VISUAL_SAFE_RASTER_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.bmp']);
 const fileVisualIdentitySecret = crypto.randomBytes(32);
 const fileVisualTypeIconCache = new Map();
@@ -9520,7 +9521,7 @@ function createFigmaSourceIdentity(projectId, figmaFileKey) {
     .digest('base64url');
 }
 
-function createProjectFileVisualRevisionFromStat(projectId, file, stat = null) {
+function createProjectFileVisualRevisionFromStat(projectId, file, stat = null, memo = null) {
   const authoritativeKey = getAssetReviewExclusionKey(file);
   if (typeof projectId !== 'string' || !projectId || typeof authoritativeKey !== 'string' || !authoritativeKey) {
     return null;
@@ -9547,24 +9548,32 @@ function createProjectFileVisualRevisionFromStat(projectId, file, stat = null) {
       String(stat.ctimeNs)
     );
   }
-  return crypto.createHmac('sha256', fileVisualIdentitySecret)
-    .update(revisionParts.join('\0'))
-    .digest('base64url');
+  // Compare the exact HMAC input, including row metadata. A cached digest
+  // never replaces a fresh lstat or grants authority to read a file.
+  const input = revisionParts.join('\0');
+  const cached = memo?.previous?.get(authoritativeKey);
+  const revision = cached && cached.path === file.path && cached.input === input
+    ? cached.revision
+    : crypto.createHmac('sha256', fileVisualIdentitySecret).update(input).digest('base64url');
+  if (memo && memo.next.size < WORKSPACE_REVISION_CACHE_CAPACITY) {
+    memo.next.set(authoritativeKey, { path: file.path, input, revision });
+  }
+  return revision;
 }
 
-async function createProjectFileVisualRevision(projectId, file) {
-  if (isDeferredFigmaAssetFile(file)) return createProjectFileVisualRevisionFromStat(projectId, file);
+async function createProjectFileVisualRevision(projectId, file, memo = null) {
+  if (isDeferredFigmaAssetFile(file)) return createProjectFileVisualRevisionFromStat(projectId, file, null, memo);
   const ext = (file?.ext || path.extname(file?.path || file?.name || '') || '').toLowerCase();
   if (
     !FILE_VISUAL_SAFE_RASTER_EXTENSIONS.has(ext) ||
     typeof file?.path !== 'string' ||
     !path.isAbsolute(file.path)
-  ) return createProjectFileVisualRevisionFromStat(projectId, file);
+  ) return createProjectFileVisualRevisionFromStat(projectId, file, null, memo);
   try {
     const stat = await fs.promises.lstat(file.path, { bigint: true });
-    return createProjectFileVisualRevisionFromStat(projectId, file, stat);
+    return createProjectFileVisualRevisionFromStat(projectId, file, stat, memo);
   } catch (_) {
-    return createProjectFileVisualRevisionFromStat(projectId, file);
+    return createProjectFileVisualRevisionFromStat(projectId, file, null, memo);
   }
 }
 
@@ -9647,7 +9656,7 @@ async function createRendererFilePresentation(project, file, membership = getWor
     sourceRecoveryAllowed: await isFailedRequiredAssetBaselineSource(project, file),
     excluded: isAssetReviewFileExcluded(project, file, exclusionContext),
     visualIdentity: createProjectFileVisualIdentity(project.id, file),
-    visualRevision: await createProjectFileVisualRevision(project.id, file),
+    visualRevision: await createProjectFileVisualRevision(project.id, file, options?.revisionMemo),
   };
 }
 
@@ -9760,23 +9769,31 @@ async function getProjectAssetWorkspace(projectId, retryCount = 0) {
   const presentedFiles = [...(scopedProject.files || []), ...(scopedProject.pendingFiles || [])];
   const diskInput = captureWorkingSourcePresentationDiskInput(presentedFiles, membership, postSelectionPathOf);
   const figmaSourceIdentityCache = new Map();
+  const previousCache = fileVisualProjectCache.get(projectId);
+  const revisionMemo = {
+    previous: previousCache?.epoch === cacheEpoch && previousCache.generation === cacheGeneration &&
+      previousCache.accountGeneration === workspaceAccountGeneration && previousCache.illustratorScope === illustratorScope
+      ? previousCache.revisions : null,
+    next: new Map(),
+  };
   const presentationOptions = {
+    revisionMemo,
     pathOf: postSelectionPathOf,
     exclusionContext: postSelectionExclusionContext,
     figmaSourceIdentityCache,
   };
-  const files = await Promise.all((scopedProject.files || []).map(async (file, sourceIndex) => ({
+  const files = await mapWorkspaceRows(scopedProject.files || [], async (file, sourceIndex) => ({
     ...(await createRendererFilePresentation(project, file, membership, attribution, presentationOptions)),
     sourceIndex,
-  })));
-  const pendingFiles = await Promise.all((scopedProject.pendingFiles || []).map(async (file, sourceIndex) => ({
+  }));
+  const pendingFiles = await mapWorkspaceRows(scopedProject.pendingFiles || [], async (file, sourceIndex) => ({
     ...(await createRendererFilePresentation(project, file, membership, attribution, presentationOptions)),
     sourceIndex,
-  })));
+  }));
   // Excluded Needs Review records: Excluded rows of Added origin with one [+].
   // They are never working files or package members until Include accepts them.
   const excludedPendingEntries = getProjectedExcludedPendingEntries(project, scopedProject);
-  const excludedPendingFiles = await Promise.all(excludedPendingEntries.map(async (entry, sourceIndex) => ({
+  const excludedPendingFiles = await mapWorkspaceRows(excludedPendingEntries, async (entry, sourceIndex) => ({
     ...(await createRendererFilePresentation(project, entry, membership, null, presentationOptions)),
     assetOrigin: 'added',
     projectRole: 'asset',
@@ -9789,7 +9806,7 @@ async function getProjectAssetWorkspace(projectId, retryCount = 0) {
     // shows its type badge instead of a thumbnail.
     visualRevision: null,
     sourceIndex,
-  })));
+  }));
   const visualRecords = new Map();
   for (const [index, file] of (scopedProject.files || []).entries()) {
     const presentation = files[index];
@@ -9865,6 +9882,8 @@ async function getProjectAssetWorkspace(projectId, retryCount = 0) {
       files: projectFiles,
       pendingFiles: projectPendingFiles,
       illustratorScope,
+      accountGeneration: workspaceAccountGeneration,
+      revisions: revisionMemo.next,
       visualRecords,
     });
   }
@@ -9927,6 +9946,35 @@ async function getProjectAssetWorkspace(projectId, retryCount = 0) {
       getExistingAssetsDecisionPresentation(currentProject, watchMembership, postPresentationExclusionContext, postPresentationPathOf)
     )),
   };
+}
+
+// Share the limit across overlapping workspace requests. Queue at most
+// 32 workers per request, regardless of the number of rows.
+const WORKSPACE_ROW_CONCURRENCY = 32;
+const workspaceRowWaiters = [];
+let activeWorkspaceRows = 0;
+
+async function mapWorkspaceRows(source, present) {
+  // Snapshot the same rows Array.map would have scheduled before the first await.
+  const rows = source.slice();
+  const output = new Array(rows.length);
+  let next = 0;
+  async function worker() {
+    while (next < rows.length) {
+      const index = next++;
+      if (activeWorkspaceRows < WORKSPACE_ROW_CONCURRENCY) activeWorkspaceRows++;
+      else await new Promise(resolve => workspaceRowWaiters.push(resolve));
+      try {
+        output[index] = await present(rows[index], index);
+      } finally {
+        const resume = workspaceRowWaiters.shift();
+        if (resume) resume();
+        else activeWorkspaceRows--;
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(rows.length, WORKSPACE_ROW_CONCURRENCY) }, worker));
+  return output;
 }
 
 function encodeBoundedFileVisual(image) {
@@ -34149,7 +34197,7 @@ function startInactivityChecker() {
 
 // --- IPC Handlers ---
 
-registerTrustedIpcHandler('projects:get-all', () => {
+function readScopedProjectsForRenderer() {
   const projects = getProjects();
   const outputPaths = getKnownPackageOutputPaths(projects);
   const resolvedPathsByProject = new Map();
@@ -34177,6 +34225,32 @@ registerTrustedIpcHandler('projects:get-all', () => {
       : null;
     return getIllustratorScopedProjectView(project, pathOf);
   });
+}
+
+function projectSummaryForRenderer(project) {
+  if (!project) return null;
+  const { provenance, ...summary } = project;
+  return summary;
+}
+
+registerTrustedIpcHandler('projects:get-all', readScopedProjectsForRenderer);
+registerTrustedIpcHandler('projects:get-all-summary', () =>
+  readScopedProjectsForRenderer().map(projectSummaryForRenderer));
+
+registerTrustedIpcHandler('projects:get-one', (event, projectId) => {
+  if (typeof projectId !== 'string' || !projectId.trim() || projectId.length > 128) return null;
+  if (typeof store?.getProjectById !== 'function' || typeof store?.upsertProject !== 'function') {
+    return projectSummaryForRenderer(readScopedProjectsForRenderer().find(item => item?.id === projectId));
+  }
+  const project = getProjectByIdFast(projectId);
+  if (!project || project.id !== projectId) return null;
+  if (normalizeAutoCaptureProjectState(project, null, getKnownPackageOutputPaths())) {
+    clearFileVisualProjectCache(projectId);
+    store.upsertProject(project);
+    bumpAllFigmaContainerRevisions(projectId);
+    scheduleNeedsSaveNotificationSync(projectId);
+  }
+  return projectSummaryForRenderer(getIllustratorScopedProjectView(project));
 });
 
 registerTrustedIpcHandler('projects:create', async (event, name, projectType = 'automatic', figmaScopeMode = FIGMA_SCOPE_CURRENT_PAGE, figmaUrl = null) => {
