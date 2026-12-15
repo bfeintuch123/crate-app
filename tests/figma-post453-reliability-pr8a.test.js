@@ -149,6 +149,7 @@ test('account switch and sign-out discard pending IDs and obsolete follow-up rea
         resetProjectReviewBanner = () => {}, setSelectedProject = () => {}, renderAccount = () => {},
         reconcileCurrentAssetReviewBatchControls = () => {}, projectListReadIsCurrent = e => e === projectListReadEpoch;
       ${section(renderer, 'function acceptAccountSnapshot', 'async function initializeAccountUI')}
+      ${section(renderer, 'function readProjectSummaries', 'async function getAccountCurrentProjects')}
       ${section(renderer, 'function applyProjectRefresh', '// ===== Main Process Listeners')}
       return { refreshProjectState, acceptAccountSnapshot, pending: () => pendingProjectRefreshIds.size, state };
     `)({ crate: { getProjects: () => { reads++; return read; } } });
