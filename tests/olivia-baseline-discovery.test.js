@@ -5871,6 +5871,10 @@ function excludedSourceMembershipCases() {
       manualDialogFor([filePath]);
       const result = await callIpcRaw('projects:add-files', id);
       assert.notEqual(result?.success, false, JSON.stringify(result));
+      // Admission starts a live poll outside the watcher coordinator. Let it
+      // finish publishing evidence before reading baseline or choice revisions.
+      await waitForCondition(() => !metadataTestHooks.getIllustratorPollState(id).inProgress,
+        'Add Files live poll did not finish');
       if (current().assetBaseline?.status === 'decision-required') {
         assert.equal((await callIpcRaw('projects:set-existing-assets-decision', id, 'include', (await callIpcRaw('projects:get-asset-workspace', id))?.existingAssetsDecision?.key)).success, true);
       }
