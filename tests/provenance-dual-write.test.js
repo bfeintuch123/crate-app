@@ -11776,7 +11776,11 @@ test('Added While Working exclusions stay reviewable and restore through the sam
   }
 });
 
-test('project file visuals resolve only owned identities, bound output size, and keep source files protected', async () => {
+test('project file visuals resolve only owned identities, bound output size, and keep source files protected', async t => {
+  // FakeStore invalidates in-flight visuals on every project mutation, including
+  // live-app status updates. Finish the startup poll before requesting visuals.
+  const startup = metadataTestHooks.controlLiveAppStartupPoll();
+  t.after(() => startup.restore());
   const fixtureRoot = fs.mkdtempSync(path.join(originalHomedir(), 'crate-file-visual-test-'));
   try {
     const sourcePath = path.join(fixtureRoot, 'Visual Project.ai');
@@ -11786,6 +11790,7 @@ test('project file visuals resolve only owned identities, bound output size, and
     fs.writeFileSync(assetPath, rasterBytes);
 
     const project = await createProject('Project-owned file visuals');
+    await startup.release();
     manualDialogFor([sourcePath, assetPath]);
     await callIpcRaw('projects:add-files', project.id);
     let fresh = await waitForProject(
