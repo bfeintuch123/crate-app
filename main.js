@@ -26217,7 +26217,7 @@ function illustratorViewSnapshot(project, scope, view) {
 
 function memoizeIllustratorViews(build, runWithRealpaths) {
   const views = new WeakMap();
-  return function read(project, scope) {
+  function readDefault(project, scope) {
     const previous = views.get(project);
     if (previous) {
       const state = illustratorViewSnapshot(project, scope, previous.view);
@@ -26233,17 +26233,19 @@ function memoizeIllustratorViews(build, runWithRealpaths) {
       }
       views.delete(project);
     }
-    let paths;
-    const view = runWithRealpaths(() => {
-      const result = build(project, normalizeTrackedFilePath, scope);
-      // Retain only a comparison snapshot. Never install it as a resolver.
-      paths = Array.from(normalizeTrackedFilePath.turnMemo);
-      return result;
-    });
+    const view = build(project, normalizeTrackedFilePath, scope);
+    // Retain only a comparison snapshot. Never install it as a resolver.
+    const paths = Array.from(normalizeTrackedFilePath.turnMemo);
     const state = illustratorViewSnapshot(project, scope, view);
     if (state) views.set(project, { state, paths, view });
     return view;
-  };
+  }
+  // Share fresh alias checks with a rebuild in this synchronous call. Membership's
+  // resolver also needs this memo for helpers that normalize paths directly,
+  // but its closure must never share a projected view across calls.
+  return (project, scope, pathOf) => runWithRealpaths(() => pathOf === normalizeTrackedFilePath
+    ? readDefault(project, scope)
+    : build(project, pathOf, scope));
 }
 
 const readIllustratorScopedView = memoizeIllustratorViews(buildIllustratorScopedProjectView, withRealpathTurnMemo);
@@ -26252,12 +26254,11 @@ function getIllustratorScopedProjectView(project, pathOfOverride = null) {
   if (!project) return project;
   const scope = getIllustratorActivationScope(project.id);
   const pathOf = typeof pathOfOverride === 'function' ? pathOfOverride : normalizeTrackedFilePath;
-  // Override closures can change their answers. Never capture a caller's
-  // existing realpath memo or share it with another operation.
-  if (pathOf !== normalizeTrackedFilePath || normalizeTrackedFilePath.turnMemo) {
+  // Never capture a caller's existing realpath memo.
+  if (normalizeTrackedFilePath.turnMemo) {
     return buildIllustratorScopedProjectView(project, pathOf, scope);
   }
-  return readIllustratorScopedView(project, scope);
+  return readIllustratorScopedView(project, scope, pathOf);
 }
 
 function buildIllustratorScopedProjectView(project, pathOf, scope) {
@@ -26479,7 +26480,12 @@ async function queryIllustratorActiveState(projectId, activationToken, accountCu
   const running = await isIllustratorRunningForLiveEvidence(projectId, activationToken, accountCurrent); if (running === null || !stillCurrent()) return { stale: true };
   if (running === 'failed') return { running: true, errorCategory: 'illustrator-query-failed', activeState: parseIllustratorActiveSessionOutput('') };
   if (!running) return { running: false, activeState: parseIllustratorActiveSessionOutput('STATUS\tno-documents\nCOMPLETE\t0\t0') };
-  try { const { stdout } = await runOsascriptInPrivateTemp(options => buildIllustratorActiveSessionScripts(options), 'crate-ai-active-session.applescript', { timeout: 10000, encoding: 'utf8', isCurrent: stillCurrent });
+  try {
+    const { stdout } = await runOsascriptInPrivateTemp(options =>
+      typeof buildIllustratorActiveSessionScripts === 'function'
+        ? buildIllustratorActiveSessionScripts(options)
+        : { 'crate-ai-active-session.applescript': AI_ACTIVE_SESSION_APPLESCRIPT },
+    'crate-ai-active-session.applescript', { timeout: 10000, encoding: 'utf8', isCurrent: stillCurrent });
     if (!stillCurrent()) return { stale: true }; return { running: true, outputEmpty: !String(stdout || '').trim(), activeState: parseIllustratorActiveSessionOutput(stdout) }; }
   catch (error) { if (!stillCurrent()) return { stale: true }; logLiveAppEvidenceUnavailable('Illustrator', error); return { running: true, errorCategory: getSafeLiveAppUnavailableReason(error), activeState: parseIllustratorActiveSessionOutput('') }; }
 }
