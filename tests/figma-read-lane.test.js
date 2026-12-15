@@ -1415,10 +1415,11 @@ test('the realpath memo lasts one turn: inside it a path is canonicalized once, 
 
 test('a write chunk takes rows only for its row budget, counted from its first row, and always at least one', () => {
   const world = { spinPerRow: 0, setupSpin: 0, writes: 0 };
-  const spin = ms => { const until = Date.now() + ms; while (Date.now() < until) { /* work */ } };
+  let fakeNow = 0;
+  const spin = ms => { fakeNow += ms; };
   const project = { id: 'P1', files: [], pendingFiles: [] };
   const context = {
-    path, Map, Set, Date, console: { log() {} },
+    path, Map, Set, Date: { now: () => fakeNow }, console: { log() {} },
     LIVE_CAPTURE_DECISIONS: { DIRECT_ADD: 'direct-add' },
     withRealpathTurnMemo: fn => fn(),
     normalizeTrackedFilePath: value => value,
@@ -1437,18 +1438,18 @@ test('a write chunk takes rows only for its row budget, counted from its first r
   vm.createContext(context);
   vm.runInContext(`${extractConstant('FIGMA_COMMIT_CHUNK_BUDGET_MS')}\n${extractTopLevelFunction('insertDownloadedFigmaAssetChunk')}\nglobalThis.insert = insertDownloadedFigmaAssetChunk;`, context);
   const items = count => Array.from({ length: count }, (_, index) => ({
-    asset: { figmaFileName: 'F' }, figmaFileKey: 'K', figmaAssetIdentity: `r${index}-${Math.random()}`,
-    figmaAssetDedupKey: `K:r${index}-${Math.random()}`, assetFormat: 'png', localPath: `/cache/${index}-${Math.random()}.png`,
+    asset: { figmaFileName: 'F' }, figmaFileKey: 'K', figmaAssetIdentity: `r${index}-${world.writes}`,
+    figmaAssetDedupKey: `K:r${index}-${world.writes}`, assetFormat: 'png', localPath: `/cache/${index}-${world.writes}.png`,
   }));
-  // 5 ms a row on a 50 ms budget: about ten rows, in ONE write.
+  // 5 ms a row on a 50 ms budget gives exactly ten rows in one write.
   world.spinPerRow = 5;
   let chunk = context.insert('P1', items(100), 'poll');
   assert.equal(world.writes, 1);
-  assert.ok(chunk.consumed >= 5 && chunk.consumed <= 12, `${chunk.consumed} rows in a 50 ms budget`);
+  assert.equal(chunk.consumed, 10);
   // A slow setup (the project's own read) does not use up the row budget.
   world.setupSpin = 80;
   chunk = context.insert('P1', items(100), 'poll');
-  assert.ok(chunk.consumed >= 5, `${chunk.consumed} rows after a slow setup`);
+  assert.equal(chunk.consumed, 10);
   // One very slow row still goes in: a chunk always makes progress.
   world.setupSpin = 0;
   world.spinPerRow = 70;
