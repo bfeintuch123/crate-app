@@ -19971,6 +19971,7 @@ test('Illustrator activation scope refuses review when startup changes admitted 
 });
 
 test('unrelated app and generic assets survive ready and failed Illustrator scopes', async () => {
+  storeInstance.set('settings.packageOutputLayoutMode', PACKAGE_OUTPUT_LAYOUT_MODES.FLAT);
   for (const scopeState of ['ready', 'failed']) {
     resetTestHomeWorkspace();
     const prefix = `unrelated-${scopeState}`;
@@ -20026,7 +20027,16 @@ test('unrelated app and generic assets survive ready and failed Illustrator scop
       return { stdout: '' };
     });
 
-    const project = await createProject(`Unrelated ${scopeState} scope`);
+    // Drive the watcher polls once, without startup or recurring ticks racing
+    // the choices. Restore real timers before the watcher add handlers run.
+    const timers = controlSpontaneousWatcherTimersForTest();
+    let project, polls;
+    try {
+      project = await createProject(`Unrelated ${scopeState} scope`);
+      polls = [...activeIntervalCallbacks.values()];
+    } finally {
+      timers.restore();
+    }
     manualDialogFor([trustedAiAnchor]);
     await callIpc('projects:add-files', project.id);
     assert.equal((await getProject(project.id)).assetBaseline.status, 'empty');
@@ -20037,8 +20047,15 @@ test('unrelated app and generic assets survive ready and failed Illustrator scop
     for (const filePath of appPaths) {
       await emitWatcherWithStats('add', filePath, currentSessionStats);
     }
-    await runTrackedIntervalCallbacks();
-    await new Promise(resolve => originalSetTimeout(resolve, 100));
+    for (const poll of polls) await poll();
+    await metadataTestHooks.waitForWatcherIdle(project.id);
+    // Watcher idle excludes the debounced presentation save. Flush it before
+    // accepting other sources changes the scope and the choice revisions.
+    try {
+      assert.equal(await metadataTestHooks.pauseWatcherCoordinatorForPackage(project.id), true);
+    } finally {
+      metadataTestHooks.resumeWatcherCoordinatorAfterPackage(project.id);
+    }
 
     let fresh = await getProject(project.id);
     for (const filePath of appPaths) {
