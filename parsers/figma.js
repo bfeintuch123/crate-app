@@ -355,13 +355,13 @@ const FIGMA_LOOKUP_FULL_READ_THRESHOLD = 100;
 
 // Batches of ids for /files/{key}/nodes?ids=: at most 200 ids and 4,000
 // characters of encoded ids each.
-function figmaLookupBatches(ids) {
+function figmaLookupBatches(ids, maxIds = FIGMA_LOOKUP_BATCH_IDS, maxChars = FIGMA_LOOKUP_BATCH_CHARS) {
   const batches = [];
   let batch = [];
   let length = 0;
   for (const id of ids) {
     const encodedLength = encodeURIComponent(id).length + 1;
-    if (batch.length > 0 && (batch.length >= FIGMA_LOOKUP_BATCH_IDS || length + encodedLength > FIGMA_LOOKUP_BATCH_CHARS)) {
+    if (batch.length > 0 && (batch.length >= maxIds || length + encodedLength > maxChars)) {
       batches.push(batch);
       batch = [];
       length = 0;
@@ -1251,13 +1251,12 @@ class FigmaParser extends BaseParser {
     }
 
     // Request image exports for all nodes (batch request)
-    // Figma API limits to 500 IDs per request
-    const batches = this._chunkArray(imageNodeIds, 500);
+    const batches = this._imageBatches(imageNodeIds);
 
     for (const batch of batches) {
       try {
         const imagesData = await this._fetchAPI(
-          `/images/${fileKey}?ids=${batch.join(',')}&format=png&scale=2`,
+          this._imageEndpoint(fileKey, batch),
           token,
           apiBudget
         );
@@ -1417,7 +1416,8 @@ class FigmaParser extends BaseParser {
 
     // Check if node has export settings or image fills
     const hasExport = node.exportSettings && node.exportSettings.length > 0;
-    const hasImageFill = node.fills && node.fills.some(f => f.type === 'IMAGE');
+    const hasImageFill = [node.fills, node.strokes, node.background].some(paints =>
+      Array.isArray(paints) && paints.some(paint => paint && paint.type === 'IMAGE'));
     if (hasExport || hasImageFill) {
       nodeIds.push(node.id);
       nodeNames[node.id] = node.name || node.id;
@@ -1438,12 +1438,22 @@ class FigmaParser extends BaseParser {
   _findImageFillRefs(node, imageRefs, refNames) {
     if (!node) return;
 
-    if (Array.isArray(node.fills)) {
-      for (const fill of node.fills) {
-        if (!fill || fill.type !== 'IMAGE' || !fill.imageRef) continue;
-        imageRefs.add(fill.imageRef);
-        if (!refNames[fill.imageRef]) {
-          refNames[fill.imageRef] = node.name || node.id || fill.imageRef;
+    for (const paints of [node.fills, node.strokes, node.background]) {
+      if (!Array.isArray(paints)) continue;
+      for (const paint of paints) {
+        if (!paint || paint.type !== 'IMAGE') continue;
+        for (const ref of [paint.imageRef, paint.gifRef]) {
+          if (typeof ref !== 'string' || !ref) continue;
+          const name = node.name || node.id || ref;
+          // Keep the optional flag in the existing bounded summary. Any
+          // ordinary placement of this same ref makes it required.
+          if (!imageRefs.has(ref) || (ref === paint.imageRef && refNames[ref]?.gifOnly)) {
+            Object.defineProperty(refNames, ref, {
+              value: ref === paint.imageRef ? name : { gifOnly: true, name },
+              enumerable: true, writable: true, configurable: true,
+            });
+          }
+          imageRefs.add(ref);
         }
       }
     }
@@ -1565,16 +1575,16 @@ class FigmaParser extends BaseParser {
     return null;
   }
 
-  /**
-   * Split array into chunks.
-   * @private
-   */
-  _chunkArray(array, size) {
-    const chunks = [];
-    for (let i = 0; i < array.length; i += size) {
-      chunks.push(array.slice(i, i + size));
-    }
-    return chunks;
+  _imageBatches(ids) {
+    return figmaLookupBatches(ids, 100, 4000);
+  }
+
+  _imageEndpoint(fileKey, batch) {
+    // Keep simple numeric pairs in their existing wire form. Instance IDs
+    // and any query delimiters are encoded individually, never as a list.
+    const ids = batch.map(id => /^\d+:\d+$/.test(id) ? id : encodeURIComponent(id)).join(',');
+    if (ids.length > 4000) throw new Error('Figma render ID too long');
+    return '/images/' + fileKey + '?ids=' + ids + '&format=png&scale=2';
   }
 
   _figmaExtractionResult({ assets = [], errors = [], warnings = [], scope }) {
@@ -1658,8 +1668,8 @@ class FigmaParser extends BaseParser {
     };
 
     const directRoutePatterns = [
-      /(?:https?:\/\/)?(?:www\.|embed\.)?figma\.com\/(?:file|design|board|slides|deck)\/([a-zA-Z0-9_-]+)/i,
-      /^figma:\/\/(?:file|design|board|slides|deck)\/([a-zA-Z0-9_-]+)/i
+      /(?:https?:\/\/)?(?:www\.|embed\.)?figma\.com\/(?:file|design|board|slides|deck|site|buzz|make)\/([a-zA-Z0-9_-]+)(?:\/branch\/([a-zA-Z0-9_-]+))?/i,
+      /^figma:\/\/(?:file|design|board|slides|deck|site|buzz|make)\/([a-zA-Z0-9_-]+)(?:\/branch\/([a-zA-Z0-9_-]+))?/i
     ];
     const protoRoutePatterns = [
       /(?:https?:\/\/)?(?:www\.|embed\.)?figma\.com\/proto\/([a-zA-Z0-9_-]+)/i,
@@ -1678,7 +1688,7 @@ class FigmaParser extends BaseParser {
     for (const candidate of FigmaParser._figmaUrlCandidates(url)) {
       for (const pattern of directRoutePatterns) {
         const match = candidate.match(pattern);
-        if (match) addMatch(match[1], 0, 'direct-route');
+        if (match) addMatch(match[2] || match[1], 0, 'direct-route');
       }
 
       try {
@@ -1799,7 +1809,7 @@ class FigmaParser extends BaseParser {
       // Keep the raw value when decoding fails.
     }
 
-    if (!normalized.includes(':') && /^[0-9]+(?:-[0-9]+)+$/.test(normalized)) {
+    if (/^I?\d+(?:[:-]\d+)+(?:;I?\d+(?:[:-]\d+)+)*$/.test(normalized)) {
       normalized = normalized.replace(/-/g, ':');
     }
 
@@ -2877,7 +2887,10 @@ class FigmaParser extends BaseParser {
           break;
         }
         for (const ref of answer.imageRefs) {
-          if (seenRefs.has(ref)) continue;
+          if (seenRefs.has(ref)) {
+            if (refNames[ref]?.gifOnly && !answer.refNames[ref]?.gifOnly) refNames[ref] = answer.refNames[ref];
+            continue;
+          }
           seenRefs.add(ref);
           imageRefs.push(ref);
           if (!refNames[ref] && answer.refNames && answer.refNames[ref]) refNames[ref] = answer.refNames[ref];
@@ -2924,6 +2937,9 @@ class FigmaParser extends BaseParser {
         const second = await this._lookupFigmaNodes(fileKey, token, ids.slice(middle), apiBudget, options);
         if (second.failure) return second;
         const refNames = { ...second.refNames, ...first.refNames };
+        for (const ref of second.imageRefs) {
+          if (refNames[ref]?.gifOnly && !second.refNames[ref]?.gifOnly) refNames[ref] = second.refNames[ref];
+        }
         return {
           imageRefs: [...first.imageRefs, ...second.imageRefs.filter(ref => !first.imageRefs.includes(ref))],
           refNames,
@@ -3198,9 +3214,14 @@ class FigmaParser extends BaseParser {
           || {};
 
         const resolvedImageRefs = [];
+        let missingRequired = false;
         for (const imageRef of imageRefs) {
           const url = imageMap[imageRef];
-          if (!url) continue;
+          const label = refNames[imageRef];
+          if (typeof url !== 'string' || !url) {
+            if (!label?.gifOnly) missingRequired = true;
+            continue;
+          }
           let inferredFormat = null;
           try {
             const pathname = new URL(url).pathname || '';
@@ -3212,8 +3233,9 @@ class FigmaParser extends BaseParser {
             if (match) inferredFormat = match[1];
           }
           resolvedImageRefs.push(imageRef);
-          const rawLayerName = typeof refNames[imageRef] === 'string' && refNames[imageRef].trim()
-            ? refNames[imageRef].trim()
+          const name = label?.gifOnly ? label.name : label;
+          const rawLayerName = typeof name === 'string' && name.trim()
+            ? name.trim()
             : imageRef;
           assets.push({
             url,
@@ -3233,7 +3255,7 @@ class FigmaParser extends BaseParser {
         console.log(
           `[crate][figma] extractAssetsFromFileKey identifierPresent=${!!fileKey}: image URLs resolved (${resolvedImageRefs.length})`
         );
-        if (resolvedImageRefs.length < imageRefs.size) {
+        if (missingRequired) {
           assetFetchFailed = true;
           assetFetchFailureReason = assetFetchFailureReason || 'incomplete';
           errors.push('Image-fill recovery did not return every tracked Figma asset.');
@@ -3343,13 +3365,13 @@ class FigmaParser extends BaseParser {
 
     console.log(`[crate][figma] extractAssetsFromFileKey identifierPresent=${!!fileKey}: fallback rendered-node path used=yes`);
 
-    // Request image exports (batch, max 500 per request)
-    const batches = this._chunkArray(imageNodeIds, 500);
+    // Request image exports (bounded by count and encoded length)
+    const batches = this._imageBatches(imageNodeIds);
 
     for (const batch of batches) {
       try {
         const imagesData = await this._fetchAPI(
-          `/images/${fileKey}?ids=${batch.join(',')}&format=png&scale=2`,
+          this._imageEndpoint(fileKey, batch),
           token,
           followUpBudget,
           requestOptions
@@ -3479,7 +3501,7 @@ class FigmaParser extends BaseParser {
   /**
    * PR-4: fresh signed URLs for assets whose CDN URL expired (403 or 410).
    * Image refs come from the image map (one request per file); render
-   * fallback nodes from /images/{key} (batches of 500).  Returns
+   * fallback nodes from /images/{key}.  Returns
    * { [fileKey]: { refs: { ref: url }, nodes: { id: url } } }; a request that
    * fails leaves its assets out.  URLs stay in memory.
    */
@@ -3512,11 +3534,11 @@ class FigmaParser extends BaseParser {
           if (typeof onError === 'function') onError({ fileKey, kind: 'refs', error });
         }
       }
-      const nodeBatches = this._chunkArray([...wanted.nodes], 500);
+      const nodeBatches = this._imageBatches([...wanted.nodes]);
       for (let batchIndex = 0; batchIndex < nodeBatches.length; batchIndex++) {
         const batch = nodeBatches[batchIndex];
         try {
-          const data = await this._fetchAPI(`/images/${fileKey}?ids=${batch.join(',')}&format=png&scale=2`, token, budget, requestOptions);
+          const data = await this._fetchAPI(this._imageEndpoint(fileKey, batch), token, budget, requestOptions);
           const images = (data && data.images) || {};
           for (const id of batch) if (typeof images[id] === 'string' && images[id]) fresh.nodes[id] = images[id];
         } catch (error) {
