@@ -1,6 +1,7 @@
 'use strict';
 const ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
 function decodeXMLPath(value) {
+  if (!value.includes('&')) return value;
   return value.replace(/&(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-f]+);/gi, entity => {
     const name = entity.slice(1, -1);
     if (Object.prototype.hasOwnProperty.call(ENTITIES, name)) return ENTITIES[name];
@@ -31,8 +32,12 @@ function fileUriToPath(value) {
   // Decoding never turns a relative form into an absolute one (file:%2FUsers).
   if (rest[0] !== '/') return null;
   let decoded = rest;
-  try { decoded = decodeURIComponent(rest); } catch (_) {}
+  try { decoded = decodeURIComponent(rest); } catch (_) {
+    // A literal stray percent must not mask a forbidden escape elsewhere.
+    if (/^\/%2f|%(?:[01][\da-f]|7f)/i.test(rest)) return null;
+  }
   if (decoded.length < 2 || decoded[0] !== '/' || decoded[1] === '/') return null;
+  if (/[\x00-\x1f\x7f]/.test(decoded)) return null;
   return decoded;
 }
 
