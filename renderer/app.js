@@ -96,6 +96,7 @@ let projectSelectionIntentEpoch = 0;
 let tabNavigationEpoch = 0;
 let projectRefreshInFlight = null;
 let projectRefreshGeneration = 0;
+const fileRefreshRevisions = new Map();
 let pendingProjectRefreshIds = new Set();
 let projectRefreshFollowUp = null;
 const rendererActionsInFlight = new Set();
@@ -866,6 +867,7 @@ function setSelectedProject(projectId, { invalidate = false, restoreFocus = true
   const abandonedReviewToken = state.packageReviewToken;
   state.selectedProjectId = nextProjectId;
   projectSelectionEpoch += 1;
+  fileRefreshRevisions.clear();
   assetReviewBatchProjection = null;
   reconcileCurrentAssetReviewBatchControls();
   workingSourceActions.clear();
@@ -1006,9 +1008,15 @@ async function init() {
   renderAccount();
 }
 
+function readProjectSummaries() {
+  return typeof window.crate.getProjectsSummary === 'function'
+    ? window.crate.getProjectsSummary()
+    : window.crate.getProjects();
+}
+
 async function getAccountCurrentProjects() {
   const epoch = accountWorkspaceEpoch;
-  const projects = await window.crate.getProjects();
+  const projects = await readProjectSummaries();
   if (epoch !== accountWorkspaceEpoch) throw new Error('account_workspace_changed');
   return projects;
 }
@@ -1020,7 +1028,7 @@ async function loadAccountWorkspace() {
 
   try {
     const [projects, settings, usage] = await Promise.all([
-      window.crate.getProjects(),
+      readProjectSummaries(),
       window.crate.getSettings(),
       window.crate.getUsage(),
     ]);
@@ -1421,7 +1429,7 @@ function requestProjectCreationRecovery() {
     owner.timer = setTimeout(owner.detach, PROJECT_RECOVERY_READ_TIMEOUT_MS);
   });
   let read;
-  try { read = window.crate.getProjects(); }
+  try { read = readProjectSummaries(); }
   catch (error) { read = Promise.reject(error); }
   owner.promise = (async () => {
     try {
@@ -7812,21 +7820,28 @@ function applyProjectRefresh(projects, refreshGeneration, projectIds, projectLis
   return true;
 }
 
-function refreshProjectState(projectId) {
+function refreshProjectState(projectId, { fileEvent = false, revisioned = false } = {}) {
   if (projectRefreshInFlight) {
-    if (projectId) projectRefreshInFlight.projectIds.add(projectId);
-    // An update delivered in the same turn as the read started was sent
-    // before that read was asked for, so the read includes it.
-    if (projectRefreshInFlight.sameTurn) return projectRefreshInFlight;
+    // A targeted read cannot cover another project. A distinct revision
+    // requires a follow-up even if it arrived in the same turn.
+    const coversProject = !projectRefreshInFlight.singleId || (fileEvent && projectRefreshInFlight.singleId === projectId);
+    if (coversProject && !revisioned && projectRefreshInFlight.sameTurn) {
+      if (projectId) projectRefreshInFlight.projectIds.add(projectId);
+      return projectRefreshInFlight;
+    }
     // A later update may postdate the read in flight: one more read follows
     // it, and every caller that joins meanwhile gets that read's result, so
     // a newer state (a Figma "Changed") is never left behind.
     if (projectId) pendingProjectRefreshIds.add(projectId);
     if (!projectRefreshFollowUp) {
       projectRefreshFollowUp = projectRefreshInFlight.then(() => {
+        const filesOnly = projectRefreshFollowUp.filesOnly;
         projectRefreshFollowUp = null;
-        return refreshProjectState();
+        return refreshProjectState(undefined, { fileEvent: filesOnly });
       });
+      projectRefreshFollowUp.filesOnly = fileEvent;
+    } else if (!fileEvent) {
+      projectRefreshFollowUp.filesOnly = false;
     }
     return projectRefreshFollowUp;
   }
@@ -7836,18 +7851,32 @@ function refreshProjectState(projectId) {
   const projectIds = new Set(pendingProjectRefreshIds);
   pendingProjectRefreshIds = new Set();
   if (projectId) projectIds.add(projectId);
+  const [targetId] = projectIds;
+  const singleId = fileEvent && projectIds.size === 1 && typeof window.crate.getProject === 'function' &&
+    state.projects.some(project => project?.id === targetId) ? targetId : null;
   let readResult;
   try {
-    readResult = window.crate.getProjects();
+    readResult = singleId ? window.crate.getProject(singleId) : readProjectSummaries();
   } catch (error) {
     readResult = Promise.reject(error);
   }
   projectRefreshInFlight = Promise.resolve(readResult)
-    .then(projects => applyProjectRefresh(projects, refreshGeneration, projectIds, projectListRead))
+    .then(result => {
+      let projects = result;
+      if (singleId) {
+        // Merge at publication time without resurrecting a removed project.
+        if (result && result.id !== singleId) throw new Error('project_id_mismatch');
+        projects = result
+          ? state.projects.map(item => item?.id === singleId ? result : item)
+          : state.projects.filter(item => item?.id !== singleId);
+      }
+      return applyProjectRefresh(projects, refreshGeneration, projectIds, projectListRead);
+    })
     .catch(error => logRendererError('project state refresh failed', error))
     .finally(() => {
       projectRefreshInFlight = null;
     });
+  projectRefreshInFlight.singleId = singleId;
   projectRefreshInFlight.projectIds = projectIds;
   const inFlight = projectRefreshInFlight;
   inFlight.sameTurn = true;
@@ -7926,18 +7955,28 @@ function setupMainProcessListeners() {
 
   const captureProjectListRead = () => projectListReadEpoch;
 
-  // File updates from watcher
-  window.crate.onFilesUpdated((data) => {
-    refreshProjectState(data.projectId);
-  });
+  // Electron sends the two halves in separate turns, sometimes even
+  // after the first read resolves. Legacy events carry no revision.
+  function onFileState({ projectId, revision }) {
+    const revisioned = Number.isSafeInteger(revision) && revision > 0;
+    if (!revisioned) {
+      refreshProjectState(projectId, { fileEvent: true });
+      return;
+    }
+    // Main may restart its revision sequence on an account transition.
+    const last = fileRefreshRevisions.get(projectId);
+    if (last && last.accountRevision === accountStatus.revision && last.revision >= revision) return;
+    const entry = { accountRevision: accountStatus.revision, revision };
+    fileRefreshRevisions.set(projectId, entry);
+    refreshProjectState(projectId, { fileEvent: true, revisioned }).then(applied => {
+      if (!applied && fileRefreshRevisions.get(projectId) === entry) fileRefreshRevisions.delete(projectId);
+    });
+  }
+  window.crate.onFilesUpdated(onFileState);
+  window.crate.onPendingFilesUpdated(onFileState);
 
   // Project updated (e.g. from notification action)
   window.crate.onProjectUpdated((data) => {
-    refreshProjectState(data.projectId);
-  });
-
-  // Tier 2 pending files updated from main process
-  window.crate.onPendingFilesUpdated((data) => {
     refreshProjectState(data.projectId);
   });
 

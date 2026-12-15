@@ -34,6 +34,8 @@ contextBridge.exposeInMainWorld('crate', {
 
   // Projects
   getProjects: () => ipcRenderer.invoke('projects:get-all'),
+  getProjectsSummary: () => ipcRenderer.invoke('projects:get-all-summary'),
+  getProject: projectId => ipcRenderer.invoke('projects:get-one', projectId),
   createProject: (name, type, figmaScopeMode, figmaUrl) => ipcRenderer.invoke('projects:create', name, type, figmaScopeMode, figmaUrl),
   setProjectFigmaLink: (projectId, payload) => ipcRenderer.invoke('projects:set-figma-link', projectId, payload),
   startWatching: (id) => ipcRenderer.invoke('projects:start-watching', id),
