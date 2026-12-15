@@ -3726,6 +3726,7 @@ let figmaConnectionGeneration = 0;
 
 function advanceFigmaConnectionGeneration() {
   figmaConnectionGeneration += 1;
+  figmaQuotaRecordsCache = null;
   // Link checks started for the previous connection stop and write nothing,
   // and no progress row of the old connection stays on screen.
   cancelFigmaConnectPreflights();
@@ -3893,7 +3894,7 @@ function buildFigmaSessionSnapshotKeepingVersionNotes(project, settings = {}) {
 // A watching project whose link check passed (or that waits for Figma)
 // polls.
 function startFigmaPollingAfterLinkCheck(projectId) {
-  const current = getProjects().find(item => item.id === projectId);
+  const current = getProjectByIdFast(projectId);
   if (current && current.status === 'watching' && projectHasFigmaTrackedFiles(current) && !figmaPollers.has(projectId)) {
     const activationToken = getActiveWatchingActivationToken(projectId);
     if (activationToken !== null) startFigmaPolling(projectId, activationToken);
@@ -3930,7 +3931,7 @@ function startFigmaConnectPreflights() {
   const checkProject = async (projectId) => {
     try {
       if (!isCurrent()) return;
-      const project = getProjects().find(item => item.id === projectId);
+      const project = getProjectByIdFast(projectId);
       if (!project || !projectHasFigmaTrackedFiles(project)) return;
       // No link check is sent while Figma asked Crate to wait (Neon B2,
       // Fable F5).
@@ -3947,9 +3948,9 @@ function startFigmaConnectPreflights() {
       if (!isCurrent()) return;
       await waitForFigmaScopeUpdatesIdle(projectId, controller.signal);
       if (!isCurrent()) return;
-      const committed = getProjects().find(item => item.id === projectId);
+      const committed = getProjectByIdFast(projectId);
       if (!committed || getFigmaLinkSignature(committed) !== linkSignature) return;
-      const latest = getProjects().find(item => item.id === projectId);
+      const latest = getProjectByIdFast(projectId);
       if (!latest || !projectHasFigmaTrackedFiles(latest)) return;
       if (!preflight.success) {
         if (preflight.error === 'figma_check_cancelled') return;
@@ -5659,7 +5660,7 @@ function figmaScopeRank(scope) {
 }
 
 function ensureProjectFigmaSession(projectId) {
-  const project = getProjects().find(p => p.id === projectId);
+  const project = getProjectByIdFast(projectId);
   if (!project) return null;
 
   const existingSession = project.figmaSession;
@@ -18658,7 +18659,7 @@ function completeFigmaAssetBaselineScan(projectId, scanStartedAt = Date.now(), i
 
 function reconcileFigmaExistingAssetsDecision(projectId, isCurrent) {
   if (!isCurrent()) return;
-  const project = getProjects().find(item => item.id === projectId);
+  const project = getProjectByIdFast(projectId);
   if (!project || !hasEstablishedFigmaAssetBaseline(project)) return;
   if (project.assetBaseline?.status === 'awaiting-first-scan') {
     const state = assetBaselineScans.get(projectId);
@@ -18826,7 +18827,9 @@ function getCompleteFigmaImportDecision(projectId, { primaryKey, scopeKey, fileK
   if (!row || row.documentComplete !== true || row.assetsComplete !== true || !row.manifest) return null;
   if ((row.resolvedKey || primaryKey) !== fileKey) return null;
   if (!figmaChangeTokensMatch(row.changeToken, changeToken)) return null;
-  const project = getProjects().find(item => item.id === projectId);
+  const project = typeof getProjectByIdFast === 'function'
+    ? getProjectByIdFast(projectId)
+    : getProjects().find(item => item.id === projectId);
   if (!project) return null;
   const rowsByKey = new Map();
   for (const file of project.files || []) {
@@ -19654,7 +19657,7 @@ async function ingestFigmaAssetsIntoProject(
     },
   });
   if (addedCount > 0) {
-    const fresh = getProjects().find(item => item.id === projectId);
+    const fresh = getProjectByIdFast(projectId);
     if (fresh && Array.isArray(project.files)) project.files = fresh.files.slice();
   }
   return { addedCount, complete: complete && downloaded.complete && !downloaded.aborted };
@@ -19704,8 +19707,7 @@ async function pollFigmaForProjectCoreInner(projectId, isInitialScan, activation
     return { skipped: true, reason: 'in-progress' }; // Prevent overlapping polls
   }
 
-  const currentProjects = getProjects();
-  const project = currentProjects.find(p => p.id === projectId);
+  const project = getProjectByIdFast(projectId);
   if (!project || !isActiveWatchingProject(projectId, activationToken)) {
     return { skipped: true, reason: 'not-watching' };
   }
@@ -19801,7 +19803,7 @@ async function pollFigmaForProjectCoreInner(projectId, isInitialScan, activation
   // 429 on that /me is a wait too (fix round 4): nothing more is sent.
   await ensureFigmaQuotaIdentity(token);
   {
-    const latest = getProjects().find(p => p.id === projectId) || project;
+    const latest = getProjectByIdFast(projectId) || project;
     const waitUntil = getFigmaRateLimitRetryAt(projectId, latest);
     if (waitUntil > Date.now()) {
       return { skipped: true, rateLimited: true, reason: 'rate-limited-backoff', retryAt: waitUntil, retryAfterMs: waitUntil - Date.now() };
@@ -20021,7 +20023,7 @@ async function readFigmaScanOutcome({
     !readOwner.closed
   );
   try {
-    const latestProject = getProjects().find(p => p.id === projectId) || project;
+    const latestProject = getProjectByIdFast(projectId) || project;
     const figmaSession = getFigmaSessionForRead(latestProject);
     const rawTrackedFiles = (figmaSession && Array.isArray(figmaSession.trackedFiles)) ? figmaSession.trackedFiles : [];
     const scanTrackedFiles = withFigmaKnownPages(projectId, expandFigmaTrackedFilesForScan(rawTrackedFiles));
@@ -20287,6 +20289,7 @@ async function readFigmaScanOutcome({
     if (!isFigmaScopeCurrent()) {
       return { result: { skipped: true, reason: 'figma-scope-superseded' } };
     }
+    if (!background) figmaRequestScheduler.noteExternalCheck(projectId, Date.now());
     // PR-7: Crate's monthly estimate stays internal for Beta 5.1 (Bryant,
     // fix round 4): a successful read shows as a success, with no estimate
     // note.  A file a scan read is noted for the first-scan rule (C8).
@@ -20703,7 +20706,9 @@ function commitFigmaImportJob(projectId, outcome, isCurrent) {
   if (outcome.scopeStateResult) {
     sendToRenderer('project:updated', { projectId });
   }
-  const activeProject = getProjects().find(p => p.id === projectId);
+  const activeProject = typeof getProjectByIdFast === 'function'
+    ? getProjectByIdFast(projectId)
+    : getProjects().find(item => item.id === projectId);
   const activeWarnings = (((activeProject || {}).figmaSession || {}).warnings) || [];
 
   if (!hasAssets) {
@@ -24094,6 +24099,7 @@ function isFigmaPolicyRecord(value) {
 let figmaQuotaSecretStore = null;
 let figmaQuotaKeyerCache = null;
 function configureFigmaQuotaSecretStore(secretStore) {
+  figmaQuotaRecordsCache = null;
   figmaQuotaSecretStore = secretStore || null;
   figmaQuotaKeyerCache = null;
 }
@@ -24156,21 +24162,50 @@ function normalizeFigmaQuotaMonthly(raw, month) {
   return monthly;
 }
 
-function readFigmaQuotaRecords(now = Date.now()) {
+// SQLite already maintains a serialized value on every write, delete and
+// rollback. Use it only as an invalidation token. Other stores must read
+// the value to detect replacements made outside the policy writer.
+let figmaQuotaRecordsCache = null;
+function readFigmaQuotaRecords(now = Date.now(), { readOnly = false } = {}) {
+  const month = getFigmaCalendarMonth(now);
+  let revision;
   let raw = null;
   try {
-    raw = store.get(FIGMA_QUOTA_RECORDS_KEY, null);
     if (store.get(FIGMA_LEGACY_RATE_LIMIT_POLICY_KEY, null) !== null && typeof store.delete === 'function') {
       store.delete(FIGMA_LEGACY_RATE_LIMIT_POLICY_KEY);
     }
+    const serialized = store.kvCache instanceof Map && store.kvCache.has(FIGMA_QUOTA_RECORDS_KEY);
+    if (serialized) revision = store.kvCache.get(FIGMA_QUOTA_RECORDS_KEY) ?? null;
+    else {
+      raw = store.get(FIGMA_QUOTA_RECORDS_KEY, null);
+      revision = JSON.stringify(raw);
+    }
+    const cached = figmaQuotaRecordsCache;
+    if (cached && cached.store === store && cached.revision === revision &&
+        cached.month === month && now >= cached.now && now < cached.expiresAt) {
+      return readOnly ? cached.records : structuredClone(cached.records);
+    }
+    if (serialized) raw = store.get(FIGMA_QUOTA_RECORDS_KEY, null);
   } catch (_) {
+    figmaQuotaRecordsCache = null;
     raw = null;
+    revision = undefined;
   }
   // Another format version, older or newer, is not read (Y2).
   const source = isFigmaPolicyRecord(raw) && raw.version === FIGMA_QUOTA_RECORDS_VERSION ? raw : {};
-  const month = getFigmaCalendarMonth(now);
-  // A learned time in the future is not fresh (Y9).
-  const fresh = (at) => Number.isSafeInteger(at) && at <= now && now - at < FIGMA_RATE_LIMITS.learnedStateMaxAgeMs;
+  // Never cache past a clock-dependent normalization decision, including
+  // a future timestamp becoming valid (Y9) or a plan losing its last wait.
+  let expiresAt = Infinity;
+  const occurred = at => {
+    if (!Number.isSafeInteger(at)) return false;
+    if (at > now) expiresAt = Math.min(expiresAt, at);
+    return at <= now;
+  };
+  const fresh = at => {
+    if (!occurred(at) || now - at >= FIGMA_RATE_LIMITS.learnedStateMaxAgeMs) return false;
+    expiresAt = Math.min(expiresAt, at + FIGMA_RATE_LIMITS.learnedStateMaxAgeMs);
+    return true;
+  };
   const records = {
     version: FIGMA_QUOTA_RECORDS_VERSION,
     current: typeof source.current === 'string' && FIGMA_QUOTA_HASH_PATTERN.test(source.current) ? source.current : null,
@@ -24184,7 +24219,7 @@ function readFigmaQuotaRecords(now = Date.now()) {
   const firstScans = Object.entries(isFigmaPolicyRecord(source.firstScans) ? source.firstScans : {})
     .slice(-FIGMA_QUOTA_LIMITS.files * FIGMA_QUOTA_READ_SLACK);
   for (const [hash, at] of firstScans) {
-    if (FIGMA_QUOTA_HASH_PATTERN.test(hash) && Number.isSafeInteger(at) && at <= now) records.firstScans[hash] = at;
+    if (FIGMA_QUOTA_HASH_PATTERN.test(hash) && occurred(at)) records.firstScans[hash] = at;
   }
   const rawUnkeyed = isFigmaPolicyRecord(source.unkeyed) ? source.unkeyed : {};
   records.unkeyed.cooldowns = normalizeFigmaQuotaCooldowns(rawUnkeyed.cooldowns, now);
@@ -24193,7 +24228,7 @@ function readFigmaQuotaRecords(now = Date.now()) {
   for (const [idKey, rawIdentity] of Object.entries(isFigmaPolicyRecord(source.identities) ? source.identities : {})) {
     if (!FIGMA_QUOTA_HASH_PATTERN.test(idKey) || !isFigmaPolicyRecord(rawIdentity)) continue;
     const identity = emptyFigmaQuotaIdentity(now);
-    identity.usedAt = Number.isSafeInteger(rawIdentity.usedAt) && rawIdentity.usedAt <= now ? rawIdentity.usedAt : 0;
+    identity.usedAt = occurred(rawIdentity.usedAt) ? rawIdentity.usedAt : 0;
     identity.cooldowns = normalizeFigmaQuotaCooldowns(rawIdentity.cooldowns, now);
     identity.monthly = normalizeFigmaQuotaMonthly(rawIdentity.monthly, month);
     const files = Object.entries(isFigmaPolicyRecord(rawIdentity.files) ? rawIdentity.files : {})
@@ -24201,7 +24236,7 @@ function readFigmaQuotaRecords(now = Date.now()) {
     for (const [fileHash, entry] of files) {
       if (!FIGMA_QUOTA_HASH_PATTERN.test(fileHash) || !isFigmaPolicyRecord(entry)) continue;
       const seat = (entry.seat === 'low' || entry.seat === 'high') && fresh(entry.seatAt) ? entry.seat : null;
-      const readAt = Number.isSafeInteger(entry.readAt) && entry.readAt <= now ? entry.readAt : null;
+      const readAt = occurred(entry.readAt) ? entry.readAt : null;
       if (seat || readAt) identity.files[fileHash] = { seat, seatAt: seat ? entry.seatAt : null, readAt };
     }
     records.identities[idKey] = identity;
@@ -24209,7 +24244,10 @@ function readFigmaQuotaRecords(now = Date.now()) {
   // A plan is kept while any record has a live wait for it (C3).
   const liveLabels = new Set();
   for (const record of [records.unkeyed, ...Object.values(records.identities)]) {
-    for (const label of Object.keys(record.cooldowns)) liveLabels.add(label);
+    for (const [label, until] of Object.entries(record.cooldowns)) {
+      liveLabels.add(label);
+      expiresAt = Math.min(expiresAt, until);
+    }
   }
   const plans = Object.entries(isFigmaPolicyRecord(source.files) ? source.files : {})
     .slice(-FIGMA_QUOTA_LIMITS.files * FIGMA_QUOTA_READ_SLACK);
@@ -24218,7 +24256,9 @@ function readFigmaQuotaRecords(now = Date.now()) {
     if (!FIGMA_PLAN_TIER_VALUES.has(learned.plan) || !Number.isSafeInteger(learned.at)) continue;
     if (fresh(learned.at) || liveLabels.has(learned.plan)) records.files[fileHash] = { plan: learned.plan, at: learned.at };
   }
-  return records;
+  if (revision === undefined) return records;
+  figmaQuotaRecordsCache = { store, revision, now, expiresAt, month, records };
+  return readOnly ? records : structuredClone(records);
 }
 
 function figmaQuotaRecordHasLiveCooldown(record, now) {
@@ -24228,6 +24268,7 @@ function figmaQuotaRecordHasLiveCooldown(record, now) {
 // Writes the records within their bounds (C10).  An eviction never drops
 // a live wait, and a dropped file's count stays in its plan's total.
 function writeFigmaQuotaRecords(records, now = Date.now()) {
+  figmaQuotaRecordsCache = null;
   const identities = Object.entries(records.identities).sort((left, right) => left[1].usedAt - right[1].usedAt);
   let excess = identities.length - FIGMA_QUOTA_LIMITS.identities;
   for (const [idKey, identity] of identities) {
@@ -24281,8 +24322,8 @@ function writeFigmaQuotaRecords(records, now = Date.now()) {
 }
 
 // What applies now: the records, the keyer and the current identity.
-function getFigmaRateLimitPolicy(now = Date.now()) {
-  const records = readFigmaQuotaRecords(now);
+function getFigmaRateLimitPolicy(now = Date.now(), options) {
+  const records = readFigmaQuotaRecords(now, options);
   const keyer = getFigmaQuotaKeyer(now);
   const identity = keyer && records.current ? records.current : null;
   return { now, records, keyer, identity, record: identity ? (records.identities[identity] || null) : null };
@@ -24881,6 +24922,7 @@ function createFigmaRequestScheduler({
   const entries = new Map();
   const buckets = new Map();
   let timer = null;
+  let armGeneration = 0;
   let armedDueAt = 0;
   let armedChunk = false;
   let stopped = false;
@@ -25025,6 +25067,9 @@ function createFigmaRequestScheduler({
   };
 
   const arm = () => {
+    // Invalidate queued callbacks even when clear() or stop() leaves
+    // nothing to schedule. A late callback must not clear the new timer.
+    const generation = ++armGeneration;
     if (timer !== null) clearTimer(timer);
     timer = null;
     armedChunk = false;
@@ -25037,7 +25082,11 @@ function createFigmaRequestScheduler({
     const delay = Math.max(1, earliest - now());
     armedDueAt = earliest;
     armedChunk = delay > FIGMA_SCHEDULER_MAX_TIMER_MS;
-    timer = setTimer(figmaRequestSchedulerFire, Math.min(delay, FIGMA_SCHEDULER_MAX_TIMER_MS));
+    const callback = function figmaRequestSchedulerFire() {
+      if (generation !== armGeneration) return;
+      runFire();
+    };
+    timer = setTimer(callback, Math.min(delay, FIGMA_SCHEDULER_MAX_TIMER_MS));
     if (timer && typeof timer.unref === 'function') timer.unref();
   };
 
@@ -25071,9 +25120,10 @@ function createFigmaRequestScheduler({
     arm();
   };
 
-  // The timer callback: every due project, and always the earliest one (the
-  // timer was armed for it).  A chunk of a long wait only re-arms.
-  function figmaRequestSchedulerFire() {
+  // Run every due project and the earliest one the timer was armed for.
+  // A chunk of a long wait only re-arms.
+  function runFire() {
+    armGeneration += 1;
     const wokeForChunk = armedChunk && timer !== null;
     // Called early (not by its own timer): the armed timer is replaced.
     if (timer !== null) clearTimer(timer);
@@ -25102,24 +25152,30 @@ function createFigmaRequestScheduler({
         return;
       }
       const cost = getVersionCost(projectId) || { tier: 3, count: 1, plan: null };
-      const plan = cost.plan || null;
-      // A version check costs no more than a full bucket (Fable L1).  It may
-      // cost more than one tier (/meta is charged to tiers 3 and 2).
-      // B2: reserved now, in the same turn as the check, leaving the reserve
-      // for user reads where a bucket is big enough to hold both (Neon M4).
-      const headroom = {};
-      const costs = (Array.isArray(cost.costs) ? cost.costs : [{ tier: cost.tier, count: cost.count }])
-        .filter(item => item && (item.tier === 1 || item.tier === 2 || item.tier === 3))
-        .map(item => {
-          const size = capacity(item.tier, plan);
-          const wanted = Math.max(1, Number.isSafeInteger(item.count) ? item.count : 1);
-          const reserved = FIGMA_RATE_LIMITS.backgroundReserve[item.tier] || 0;
-          headroom[item.tier] = size - reserved >= 1 ? reserved : 0;
-          return { tier: item.tier, count: Math.min(size - headroom[item.tier], wanted) };
-        });
-      if (!reserve(projectId, costs, plan, { headroom })) {
-        const due = Math.max(...costs.map(item => nextRefillAt(item.tier, item.count + headroom[item.tier], plan)));
-        entry.nextDueAt = due + figmaSchedulerJitter(1000, random);
+      // Hold all plans in this turn or none. Each plan keeps its own
+      // user headroom, and a large project never asks beyond capacity.
+      let retryDue = 0;
+      for (const group of cost.groups || [cost]) {
+        const plan = group.plan || null;
+        const headroom = {};
+        const costs = (Array.isArray(group.costs) ? group.costs : [group])
+          .filter(item => item && (item.tier === 1 || item.tier === 2 || item.tier === 3))
+          .map(item => {
+            const size = capacity(item.tier, plan);
+            const wanted = Math.max(1, Number.isSafeInteger(item.count) ? item.count : 1);
+            const reserved = FIGMA_RATE_LIMITS.backgroundReserve[item.tier] || 0;
+            headroom[item.tier] = size - reserved >= 1 ? reserved : 0;
+            return { tier: item.tier, count: Math.min(size - headroom[item.tier], wanted) };
+          });
+        if (!reserve(projectId, costs, plan, { headroom })) {
+          for (const item of costs) {
+            retryDue = Math.max(retryDue, nextRefillAt(item.tier, item.count + headroom[item.tier], plan));
+          }
+        }
+      }
+      if (retryDue) {
+        refund(entry);
+        entry.nextDueAt = retryDue + figmaSchedulerJitter(1000, random);
         return;
       }
       entry.running = true;
@@ -25152,6 +25208,11 @@ function createFigmaRequestScheduler({
       arm();
       return true;
     },
+    noteExternalCheck(projectId, at = now()) {
+      const entry = entries.get(projectId);
+      if (!entry || !Number.isSafeInteger(at)) return;
+      entry.lastExternalAt = Math.max(entry.lastExternalAt ?? at, at);
+    },
     // A Crate window focus: when the project's last check started at least
     // `minSpacingMs` ago (stale), its next version check is due now; a
     // newer check, a running one or a sooner tick leaves it alone.  The
@@ -25164,7 +25225,8 @@ function createFigmaRequestScheduler({
       if (entry.running) return 'running';
       const at = now();
       const spacing = Number.isSafeInteger(minSpacingMs) && minSpacingMs > 0 ? minSpacingMs : FIGMA_SCHEDULER_BASE_INTERVAL_MS;
-      if (Number.isSafeInteger(entry.lastStartedAt) && at - entry.lastStartedAt < spacing) return 'recent';
+      if (entry.trigger === 'resume' && entry.nextDueAt > at) return 'resume-settling';
+      if (at - Math.max(entry.lastStartedAt, entry.lastExternalAt ?? entry.lastStartedAt) < spacing) return 'recent';
       if (entry.nextDueAt <= at) return 'already-due';
       entry.nextDueAt = at;
       entry.intervalMs = FIGMA_SCHEDULER_BASE_INTERVAL_MS;
@@ -25200,6 +25262,7 @@ function createFigmaRequestScheduler({
     // Nothing polls any more (disconnect, delete all).  The request budget
     // is kept: it belongs to the Figma identity (P4).
     clear() {
+      figmaQuotaRecordsCache = null;
       for (const entry of entries.values()) refund(entry);
       entries.clear();
       arm();
@@ -25227,6 +25290,7 @@ function createFigmaRequestScheduler({
       arm();
     },
     resetBudget() {
+      figmaQuotaRecordsCache = null;
       buckets.clear();
     },
     has: (projectId) => entries.has(projectId),
@@ -25245,24 +25309,29 @@ function createFigmaRequestScheduler({
     tryTake,
     takeForDispatch,
     nextRefillAt,
-    fire: figmaRequestSchedulerFire,
+    fire: runFire,
   };
 }
 
 // How many version checks a project's poll makes, from which tier, and for
 // which plan.
 function getFigmaPollVersionCost(projectId) {
-  const project = getProjects().find(item => item.id === projectId);
+  const project = getProjectByIdFast(projectId);
   const files = project ? normalizeTrackedFigmaFiles(project.figmaTrackedFiles || []) : [];
   const noMeta = getFigmaRequestState().noMetaAt !== null;
-  const count = Math.max(1, files.length);
-  return {
-    // /meta is charged to tiers 3 and 2.  Route B r2 (S-2): a tick never
-    // costs tier 1; a token known to lack /meta sends nothing in the
-    // background, so its tick costs nothing.
-    costs: noMeta ? [] : [{ tier: 3, count }, { tier: 2, count }],
-    plan: files.length > 0 ? getFigmaFilePlan(files[0].key) : null,
-  };
+  if (noMeta) return { costs: [], plan: null };
+  const policy = getFigmaRateLimitPolicy(Date.now(), { readOnly: true });
+  const counts = new Map();
+  for (const file of files) {
+    // Without an identity all plans share one fallback bucket per tier.
+    const plan = policy.identity ? getFigmaFilePlan(file.key, policy) : null;
+    counts.set(plan, (counts.get(plan) || 0) + 1);
+  }
+  if (!counts.size) counts.set(null, 1);
+  const groups = Array.from(counts, ([plan, count]) => ({
+    costs: [{ tier: 3, count }, { tier: 2, count }], plan,
+  }));
+  return groups.length === 1 ? groups[0] : { groups };
 }
 
 // The wait a timer poll's files reported (pacing or budget), per project,
@@ -25283,10 +25352,10 @@ const figmaRequestScheduler = createFigmaRequestScheduler({
     return waitUntil && result && typeof result === 'object' ? { ...result, waitUntil } : result;
   },
   // Route B r2 (U-8): the seat of the bucket's own identity.
-  getSeat: (identity, plan) => getFigmaSeatForIdentity(identity, plan),
-  getIdentity: () => getFigmaRateLimitPolicy().identity,
+  getSeat: (identity, plan) => getFigmaSeatForIdentity(identity, plan, getFigmaRateLimitPolicy(Date.now(), { readOnly: true })),
+  getIdentity: () => getFigmaRateLimitPolicy(Date.now(), { readOnly: true }).identity,
   getRetryAt: (projectId) => {
-    const project = getProjects().find(item => item.id === projectId);
+    const project = getProjectByIdFast(projectId);
     return project ? getFigmaRateLimitRetryAt(projectId, project) : 0;
   },
   getVersionCost: getFigmaPollVersionCost,
@@ -25427,7 +25496,7 @@ function getFigmaIntentPollOptions(intent) {
  */
 async function startFigmaPolling(projectId, activationToken = null, { intent = null } = {}) {
   if (intent) figmaIntentsHandedToPoll.add(intent);
-  const project = getProjects().find(p => p.id === projectId);
+  const project = getProjectByIdFast(projectId);
   if (!project || !isActiveWatchingProject(projectId, activationToken) || !projectHasFigmaTrackedFiles(project)) {
     // Route B r2 (Neon r2 item 6): no poll will carry this intent.
     retireFigmaFirstImportIntent(projectId, intent);
@@ -25460,7 +25529,7 @@ async function startFigmaPolling(projectId, activationToken = null, { intent = n
   // Guard again after async: another caller may have set up a poller while we awaited
   if (figmaPollers.has(projectId)) return;
 
-  const latestProject = getProjects().find(p => p.id === projectId);
+  const latestProject = getProjectByIdFast(projectId);
   if (
     !latestProject ||
     !isActiveWatchingProject(projectId, activationToken) ||
@@ -29118,7 +29187,11 @@ async function extractLinkedAssetsRegex(filePath, options = {}) {
         return results;
       }
     }
+    // A ZIP signature only skips decoding after the ordinary read succeeds.
+    // A failed read must still reach the scan failure handler below.
     const buf = suppliedBuffer || await fs.promises.readFile(filePath);
+    if (path.extname(filePath).toLowerCase() === '.fig' && buf.length >= 4 &&
+        [0x04034b50, 0x06054b50, 0x08074b50].includes(buf.readUInt32LE(0))) return results;
     const content = extractLinkedAssetPaths.searchText(buf);
     return extractLinkedAssetPaths(content, filePath);
   } catch (e) {
@@ -35161,12 +35234,16 @@ registerTrustedIpcHandler('projects:pre-package-scan', async (event, projectId) 
   // v1.3.33: Entire scan block wrapped in 8-second timeout guard so the
   // backend never blocks the renderer for longer than that.
   const homedir = os.homedir();
+  const figmaSupportDir = path.join(homedir, 'Library', 'Application Support', 'Figma');
+  const chromiumCaches = new Set(['Cache', 'Code Cache', 'GPUCache', 'DawnCache', 'DawnGraphiteCache',
+    'DawnWebGPUCache', 'GrShaderCache', 'ShaderCache', 'CacheStorage', 'ScriptCache']);
+  const skipFigmaCache = (root, name) => root === figmaSupportDir && chromiumCaches.has(name);
   const scanDirs = appendICloudWorkspaceScanDirs([
     path.join(homedir, 'Desktop'),
     path.join(homedir, 'Documents'),
     path.join(homedir, 'Downloads'),
     // v1.3.27: Figma Desktop stores local files in ~/Library/Application Support/Figma/
-    path.join(homedir, 'Library', 'Application Support', 'Figma'),
+    figmaSupportDir,
   ], homedir);
   const watchStart = project.watchStartedAt || project.createdAt;
   const preScanExistingKeys = getTrackedFileKeySet(project.files);
@@ -35260,7 +35337,7 @@ registerTrustedIpcHandler('projects:pre-package-scan', async (event, projectId) 
           if (entry.name.startsWith('.')) continue; // skip dotfiles/folders
 
           if (entry.isDirectory() && depth < 3) {
-            scanFolder(fullPath, depth + 1);
+            if (!skipFigmaCache(dir, entry.name)) scanFolder(fullPath, depth + 1);
             continue;
           }
 
@@ -35339,6 +35416,7 @@ registerTrustedIpcHandler('projects:pre-package-scan', async (event, projectId) 
           node.entries.sort((left, right) => left.name.localeCompare(right.name));
           for (const entry of node.entries) {
             if (entry.name.startsWith('.') || !entry.isDirectory() || node.depth >= 3) continue;
+            if (skipFigmaCache(rootFolder, entry.name)) continue;
             const child = { folder: path.join(node.folder, entry.name), depth: node.depth + 1, entries: null, children: new Map() };
             node.children.set(entry.name, child);
             nextLevel.push(child);
@@ -36065,7 +36143,7 @@ end if`;
   try {
     if (!operationCurrent()) return null;
     const ensuredSession = ensureProjectFigmaSession(projectId);
-    const latestProject = getProjects().find(p => p.id === projectId) || project;
+    const latestProject = getProjectByIdFast(projectId) || project;
     const figmaSession = latestProject.figmaSession || ensuredSession || null;
     const rawTrackedFiles = (figmaSession && Array.isArray(figmaSession.trackedFiles)) ? figmaSession.trackedFiles : [];
     const scanTrackedFiles = withFigmaKnownPages(projectId, expandFigmaTrackedFilesForScan(rawTrackedFiles));
@@ -36083,7 +36161,7 @@ end if`;
         figmaPackageTransferBlocks.set(projectId, figmaPackageError);
         project.files = deduplicateFiles(project.files);
         clearFileVisualProjectCache(projectId);
-        const currentProject = getProjects().find(item => item.id === projectId) || project;
+        const currentProject = getProjectByIdFast(projectId) || project;
         return {
           files: getIllustratorScopedProjectView(currentProject).files,
           newCount,
@@ -36100,7 +36178,7 @@ end if`;
         figmaPackageTransferBlocks.set(projectId, figmaPackageError);
         project.files = deduplicateFiles(project.files);
         clearFileVisualProjectCache(projectId);
-        const currentProject = getProjects().find(item => item.id === projectId) || project;
+        const currentProject = getProjectByIdFast(projectId) || project;
         return {
           files: getIllustratorScopedProjectView(currentProject).files,
           newCount,
@@ -36241,7 +36319,7 @@ end if`;
         if (!isFigmaScopeCurrent()) {
           figmaPackageError = FIGMA_PACKAGE_TRANSFER_ERROR;
           figmaPackageTransferBlocks.set(projectId, figmaPackageError);
-          const currentProject = getProjects().find(item => item.id === projectId);
+          const currentProject = getProjectByIdFast(projectId);
           return {
             files: getIllustratorScopedProjectView(currentProject).files,
             newCount,
@@ -36249,6 +36327,7 @@ end if`;
           };
         }
 
+        figmaRequestScheduler.noteExternalCheck(projectId, Date.now());
         // Route B r2 (§4 rule 2): Package, a user action, may prove the token
         // lacks /meta (a 403, then a readable depth=1), under its fences.
         if (figmaScanResult.metaUnavailable === true && prePackageFencesCurrent() &&
@@ -36358,7 +36437,7 @@ end if`;
           if (!isFigmaScopeCurrent()) {
             figmaPackageError = FIGMA_PACKAGE_TRANSFER_ERROR;
             figmaPackageTransferBlocks.set(projectId, figmaPackageError);
-            const currentProject = getProjects().find(item => item.id === projectId);
+            const currentProject = getProjectByIdFast(projectId);
             return {
               files: getIllustratorScopedProjectView(currentProject).files,
               newCount,
@@ -42589,7 +42668,7 @@ registerTrustedIpcHandler('figma:connect', async (event, token) => {
   }
   figmaRequestScheduler.onConnectionChange({
     dueAtFor: (projectId) => {
-      const project = getProjects().find(item => item.id === projectId);
+      const project = getProjectByIdFast(projectId);
       return project ? getFigmaRateLimitRetryAt(projectId, project) : 0;
     },
   });
@@ -42665,7 +42744,7 @@ registerTrustedIpcHandler('figma:scan-project', async (event, projectId) => {
     return { success: false, error: 'Figma not connected' };
   }
 
-  const project = getProjects().find(p => p.id === projectId);
+  const project = getProjectByIdFast(projectId);
   if (!project) {
     return { success: false, error: 'Project not found' };
   }
@@ -42676,7 +42755,7 @@ registerTrustedIpcHandler('figma:scan-project', async (event, projectId) => {
   // SFI (#385): while a project owes its first import or has a first-import run,
   // startOrJoinFigmaFirstImport owns joining current runs (preserving truthful
   // failure/outcome propagation) and discarding stale runs for fresh starts.
-  const importState = classifyFigmaImportState(getProjectByIdFast(projectId));
+  const importState = classifyFigmaImportState(project);
   const isFirstImportScope = isFigmaFirstImportOwed(importState) || importState === 'importing';
   const existingFirstImportRun = isFirstImportScope ? figmaFirstImportRuns.get(projectId) : null;
   const existingRunIsStale = !!existingFirstImportRun && !isFigmaFirstImportRunCurrent(existingFirstImportRun);

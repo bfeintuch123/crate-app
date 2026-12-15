@@ -72,12 +72,14 @@ const NODE_KEYS = new Map([
   ['name', ROLE.SCALAR],
   ['children', ROLE.NODES],
   ['fills', ROLE.PAINTS],
+  ['strokes', ROLE.PAINTS],
+  ['background', ROLE.PAINTS],
   ['exportSettings', ROLE.COUNT],
   ['componentId', ROLE.SCALAR],
   ['componentProperties', ROLE.PROP_MAP],
   ['componentPropertyDefinitions', ROLE.PROP_DEF_MAP],
 ]);
-const PAINT_KEYS = new Map([['type', ROLE.SCALAR], ['imageRef', ROLE.SCALAR]]);
+const PAINT_KEYS = new Map([['type', ROLE.SCALAR], ['imageRef', ROLE.SCALAR], ['gifRef', ROLE.SCALAR]]);
 const PROP_KEYS = new Map([['value', ROLE.SCALAR], ['defaultValue', ROLE.SCALAR]]);
 const PROP_DEF_KEYS = new Map([['defaultValue', ROLE.SCALAR]]);
 const COMPONENT_KEYS = new Map([['remote', ROLE.SCALAR]]);

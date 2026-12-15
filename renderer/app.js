@@ -4982,6 +4982,7 @@ function acceptAccountSnapshot(snapshot) {
   accountStatus = snapshot;
   if (!snapshot.canUseWorkspace || previousId !== snapshot.identity?.id) {
     accountWorkspaceEpoch++;
+    pendingProjectRefreshIds.clear();
     // No Figma progress line outlives the account it belonged to.
     for (const projectId of Object.keys(state.figmaScanProgress)) clearFigmaScanProgressRow(projectId);
     for (const projectId of Object.keys(state.figmaProjectScansInFlight || {})) setFigmaProjectScanInFlight(projectId, false);
@@ -7834,9 +7835,11 @@ function refreshProjectState(projectId, { fileEvent = false, revisioned = false 
     // a newer state (a Figma "Changed") is never left behind.
     if (projectId) pendingProjectRefreshIds.add(projectId);
     if (!projectRefreshFollowUp) {
+      const followUpEpoch = projectListReadEpoch;
       projectRefreshFollowUp = projectRefreshInFlight.then(() => {
         const filesOnly = projectRefreshFollowUp.filesOnly;
         projectRefreshFollowUp = null;
+        if (followUpEpoch !== projectListReadEpoch || accountStatus.canUseWorkspace === false) return false;
         return refreshProjectState(undefined, { fileEvent: filesOnly });
       });
       projectRefreshFollowUp.filesOnly = fileEvent;
