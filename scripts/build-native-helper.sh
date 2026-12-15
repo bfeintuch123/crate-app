@@ -16,6 +16,7 @@ mkdir -p "$OUT_DIR"
   -lz \
   -framework Foundation \
   -framework CryptoKit \
+  -framework CoreText \
   -framework CoreServices \
   "$SRC_DIR/main.swift" \
   "$SRC_DIR/PsdParser.swift" \
@@ -23,6 +24,7 @@ mkdir -p "$OUT_DIR"
   "$SRC_DIR/PackageOps.swift" \
   "$SRC_DIR/WatchOps.swift" \
   "$SRC_DIR/FsEventsOps.swift" \
+  "$SRC_DIR/FontOps.swift" \
   -o "$OUT_BIN"
 
 chmod 755 "$OUT_BIN"

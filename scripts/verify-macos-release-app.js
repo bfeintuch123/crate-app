@@ -199,6 +199,7 @@ const NATIVE_HELPER_SOURCE_FILES = Object.freeze([
   'PackageOps.swift',
   'WatchOps.swift',
   'FsEventsOps.swift',
+  'FontOps.swift',
 ]);
 // Must stay token-for-token identical to scripts/build-native-helper.sh.
 const NATIVE_HELPER_SWIFTC_ARGS = Object.freeze([
@@ -212,6 +213,8 @@ const NATIVE_HELPER_SWIFTC_ARGS = Object.freeze([
   'Foundation',
   '-framework',
   'CryptoKit',
+  '-framework',
+  'CoreText',
   '-framework',
   'CoreServices',
 ]);

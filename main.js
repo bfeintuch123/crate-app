@@ -37685,7 +37685,7 @@ function getFontFactsFromBuffer(buffer) {
 // Reads only a regular, non-symlinked file through the reviewed-source
 // fingerprint. Facts are cached by the full fingerprint (device, inode, size,
 // times), so a changed file is always read again.
-function inspectFontFile(sourcePath) {
+function inspectFontFile(sourcePath, fence = null) {
   const fingerprint = getPackageReviewSourceFingerprint(sourcePath);
   let realPath = null;
   try { realPath = realpathSync(sourcePath); } catch (_) {}
@@ -37701,16 +37701,50 @@ function inspectFontFile(sourcePath) {
     rememberFontFacts(cacheKey, persistedCached);
     return { ...result, ...persistedCached };
   }
-  let buffer;
-  try {
-    buffer = readStablePackageReviewBuffer(sourcePath, fingerprint);
-  } catch (_) {
-    return { ...result, fingerprint: { ...fingerprint, state: 'unavailable' } };
+  const unavailable = () => ({ ...result, fingerprint: { ...fingerprint, state: 'unavailable' } });
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0);
+  function matchesSource(stat) {
+    return stat?.isFile() && packageReviewFingerprintsMatch(fingerprint.source, serializePackageReviewStat(stat)) &&
+      packageReviewFingerprintsMatch(fingerprint, getPackageReviewSourceFingerprint(sourcePath));
   }
-  const facts = getFontFactsFromBuffer(buffer);
-  rememberFontFacts(cacheKey, facts);
-  store?.setStatCache?.('font-inspect', persistedKey, fingerprint.source, facts);
-  return { ...result, ...facts };
+  function finish(facts) {
+    rememberFontFacts(cacheKey, facts);
+    store?.setStatCache?.('font-inspect', persistedKey, fingerprint.source, facts);
+    return { ...result, ...facts };
+  }
+  async function inspectInstalled() {
+    fence.assert();
+    const handle = await fs.promises.open(sourcePath, flags).catch(() => null);
+    if (!handle) return unavailable();
+    let facts;
+    try {
+      const before = await handle.stat({ bigint: true }).catch(() => null);
+      fence.assert();
+      if (!matchesSource(before)) return unavailable();
+      facts = await fontHandoff.readFontFactsAsync(handle).catch(() => null);
+      fence.assert();
+      const after = await handle.stat({ bigint: true }).catch(() => null);
+      if (!facts || !matchesSource(after)) return unavailable();
+    } finally {
+      await handle.close();
+      fence.assert();
+    }
+    // Closing also yields. Recheck the path before publishing these facts.
+    if (!packageReviewFingerprintsMatch(fingerprint, getPackageReviewSourceFingerprint(sourcePath))) return unavailable();
+    return finish(facts);
+  }
+  if (fence) return inspectInstalled();
+  let fd;
+  try {
+    fd = fs.openSync(sourcePath, flags);
+    if (!matchesSource(fs.fstatSync(fd, { bigint: true }))) return unavailable();
+    const facts = fontHandoff.readFontFacts(fd);
+    return matchesSource(fs.fstatSync(fd, { bigint: true })) ? finish(facts) : unavailable();
+  } catch (_) {
+    return unavailable();
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
 }
 
 function getFontFacePostscriptNames(faces) {
@@ -38148,8 +38182,32 @@ function parseFontRegistryRow(value) {
   };
 }
 
+const cachedNativeFontList = fontHandoff.createFontListCache([
+  path.join(os.homedir(), 'Library', 'Fonts'), '/Library/Fonts', '/System/Library/Fonts',
+]);
+
 async function runFontRegistry(request) {
   if (process.platform !== 'darwin') throw new Error('font_registry_unavailable');
+  if (canUseNativeProcessWatcher()) {
+    try {
+      const { nativeHelper } = require('./parsers/native-helper');
+      if (request.mode === 'list') {
+        return await cachedNativeFontList(async () => {
+          const result = await nativeHelper.listFonts(FONT_REGISTRY_TIMEOUT_MS);
+          if (result?.mode !== 'list' || !Array.isArray(result.rows) || result.rows.length > MAX_FONT_REGISTRY_RECORDS ||
+              !result.rows.every(parseFontRegistryRow)) throw new Error('font_registry_invalid');
+          return result;
+        });
+      }
+      const result = await nativeHelper.resolveFonts(request.names, FONT_REGISTRY_TIMEOUT_MS);
+      if (result?.mode === 'resolve' && isRecord(result.results) && request.names.every(name => {
+        const rows = result.results[name];
+        return Array.isArray(rows) && rows.length <= 64 && rows.every(row => parseFontRegistryRow(row)?.postscriptName === name);
+      })) return result;
+    } catch (_) {
+      // Older helpers, busy sessions and invalid replies use the private JXA request.
+    }
+  }
   const { stdout } = await runOsascriptInPrivateTemp(({ resolveScriptPath }) => ({
     'crate-font-registry-request.json': JSON.stringify(request),
     'crate-font-registry.js': buildFontRegistryScript(resolveScriptPath('crate-font-registry-request.json')),
@@ -38189,10 +38247,10 @@ async function resolveInstalledPostScriptNames(names) {
   return resolved;
 }
 
-function getFontLocationExclusion(filePath, postscriptName) {
+function getFontLocationExclusion(filePath, postscriptName, resolve = realpathSync) {
   if (typeof postscriptName === 'string' && postscriptName.startsWith('.')) return 'system';
   let realPath = filePath;
-  try { realPath = realpathSync(filePath); } catch (_) {}
+  try { realPath = resolve(filePath); } catch (_) {}
   return fontHandoff.classifyFontLocation(realPath, os.homedir()).excludedReason;
 }
 
@@ -38269,12 +38327,14 @@ function storeInstalledFontSelections(projectId, selections, fence) {
   });
 }
 
-function confirmInstalledFontCandidate(postscriptName, candidate) {
+async function confirmInstalledFontCandidate(postscriptName, candidate, fence) {
   if (getFontLocationExclusion(candidate.path, postscriptName)) return null;
-  const inspected = inspectFontFile(candidate.path);
-  if (inspected.fingerprint.state !== 'present' || !inspected.parsed || !fontHandoff.findFace(inspected.parsed, postscriptName)) return null;
+  const inspected = await inspectFontFile(candidate.path, fence);
+  fence.assert();
+  const match = fontHandoff.findFace(inspected.parsed, postscriptName);
+  if (inspected.fingerprint.state !== 'present' || !match) return null;
   if (getFontLocationExclusion(inspected.realPath || candidate.path, postscriptName)) return null;
-  const face = inspected.parsed.faces.find(item => item.postscriptName === postscriptName) || inspected.parsed.faces[0];
+  const face = inspected.parsed.faces[match.faceIndex];
   return {
     ...candidate,
     sha256: inspected.sha256,
@@ -38313,7 +38373,8 @@ async function addInstalledFontFamilies(projectId, request, fence) {
   for (const [postscriptName, face] of faces) {
     const confirmed = [];
     for (const candidate of resolved.get(postscriptName) || []) {
-      const verified = confirmInstalledFontCandidate(postscriptName, candidate);
+      const verified = await confirmInstalledFontCandidate(postscriptName, candidate, fence);
+      fence.assert();
       if (verified && !confirmed.some(item => item.sha256 === verified.sha256)) confirmed.push(verified);
     }
     if (confirmed.length === 0) {
@@ -38348,10 +38409,12 @@ async function addInstalledFontFamilies(projectId, request, fence) {
   return { success: true, added, notStored: stored.notStored || 0, refused, unconfirmed, choices };
 }
 
-function chooseInstalledFontCopy(projectId, offerId, fence) {
+async function chooseInstalledFontCopy(projectId, offerId, fence) {
   const offer = typeof offerId === 'string' ? installedFontCopyOffers.get(offerId) : null;
   if (!offer || offer.projectId !== projectId || offer.expiresAt <= Date.now()) return { error: 'font_choice_expired' };
-  const verified = confirmInstalledFontCandidate(offer.postscriptName, { path: offer.path });
+  const verified = await confirmInstalledFontCandidate(offer.postscriptName, { path: offer.path }, fence);
+  fence.assert();
+  if (installedFontCopyOffers.get(offerId) !== offer || offer.expiresAt <= Date.now()) return { error: 'font_choice_expired' };
   if (!verified || verified.sha256 !== offer.sha256) return { error: 'font_changed' };
   for (const [id, item] of installedFontCopyOffers) {
     if (item.projectId === projectId && item.postscriptName === offer.postscriptName) installedFontCopyOffers.delete(id);
@@ -39574,10 +39637,11 @@ registerTrustedIpcHandler('projects:package-review-closed', (_event, projectId, 
 // Font handoff IPC. Every handler re-derives eligibility here; the renderer
 // only names a project, a row key, families or an offer it was given.
 function getInstalledFontFamilyListing(registered) {
+  const resolve = fontHandoff.createFontPathResolver(realpathSync);
   const families = new Map();
   for (const row of registered) {
     if (!row.family || row.postscriptName.startsWith('.')) continue;
-    const exclusion = getFontLocationExclusion(row.path, row.postscriptName);
+    const exclusion = getFontLocationExclusion(row.path, row.postscriptName, resolve);
     let entry = families.get(row.family);
     if (!entry) {
       entry = { family: row.family, styles: new Set(), eligibleCount: 0, reasons: new Set() };
