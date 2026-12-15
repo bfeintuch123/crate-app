@@ -7827,7 +7827,7 @@ function refreshProjectState(projectId) {
       const followUpEpoch = projectListReadEpoch;
       projectRefreshFollowUp = projectRefreshInFlight.then(() => {
         projectRefreshFollowUp = null;
-        if (followUpEpoch !== projectListReadEpoch || !accountStatus.canUseWorkspace) return false;
+        if (followUpEpoch !== projectListReadEpoch || accountStatus.canUseWorkspace === false) return false;
         return refreshProjectState();
       });
     }

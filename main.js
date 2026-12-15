@@ -18779,7 +18779,9 @@ function getCompleteFigmaImportDecision(projectId, { primaryKey, scopeKey, fileK
   if (!row || row.documentComplete !== true || row.assetsComplete !== true || !row.manifest) return null;
   if ((row.resolvedKey || primaryKey) !== fileKey) return null;
   if (!figmaChangeTokensMatch(row.changeToken, changeToken)) return null;
-  const project = getProjectByIdFast(projectId);
+  const project = typeof getProjectByIdFast === 'function'
+    ? getProjectByIdFast(projectId)
+    : getProjects().find(item => item.id === projectId);
   if (!project) return null;
   const rowsByKey = new Map();
   for (const file of project.files || []) {
@@ -20656,7 +20658,9 @@ function commitFigmaImportJob(projectId, outcome, isCurrent) {
   if (outcome.scopeStateResult) {
     sendToRenderer('project:updated', { projectId });
   }
-  const activeProject = getProjectByIdFast(projectId);
+  const activeProject = typeof getProjectByIdFast === 'function'
+    ? getProjectByIdFast(projectId)
+    : getProjects().find(item => item.id === projectId);
   const activeWarnings = (((activeProject || {}).figmaSession || {}).warnings) || [];
 
   if (!hasAssets) {
@@ -29135,27 +29139,11 @@ async function extractLinkedAssetsRegex(filePath, options = {}) {
         return results;
       }
     }
-    let buf = suppliedBuffer;
-    if (path.extname(filePath).toLowerCase() === '.fig') {
-      // Check the same descriptor we will read, after size and admission
-      // checks. A positional read leaves the raw fallback at byte zero.
-      const isZip = bytes => bytes.length >= 4 &&
-        [0x04034b50, 0x06054b50, 0x08074b50].includes(bytes.readUInt32LE(0));
-      if (buf) {
-        if (isZip(buf)) return results;
-      } else {
-        const file = await fs.promises.open(filePath, 'r');
-        try {
-          const header = Buffer.alloc(4);
-          const { bytesRead } = await file.read(header, 0, 4, 0);
-          if (bytesRead === 4 && isZip(header)) return results;
-          buf = await file.readFile();
-        } finally {
-          await file.close();
-        }
-      }
-    }
-    buf ||= await fs.promises.readFile(filePath);
+    // A ZIP signature only skips decoding after the ordinary read succeeds.
+    // A failed read must still reach the scan failure handler below.
+    const buf = suppliedBuffer || await fs.promises.readFile(filePath);
+    if (path.extname(filePath).toLowerCase() === '.fig' && buf.length >= 4 &&
+        [0x04034b50, 0x06054b50, 0x08074b50].includes(buf.readUInt32LE(0))) return results;
     const content = extractLinkedAssetPaths.searchText(buf);
     return extractLinkedAssetPaths(content, filePath);
   } catch (e) {

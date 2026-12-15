@@ -1576,7 +1576,7 @@ class FigmaParser extends BaseParser {
   }
 
   _imageBatches(ids) {
-    return figmaLookupBatches(ids, 100, 4000);
+    return figmaLookupBatches(ids, 500, 4000);
   }
 
   _imageEndpoint(fileKey, batch) {

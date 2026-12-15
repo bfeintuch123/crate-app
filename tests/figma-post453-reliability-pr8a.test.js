@@ -200,17 +200,23 @@ test('streamed scoped paints resolve GIFs opportunistically while ordinary refs 
 
 test('render refresh bounds count and encoded characters and matches raw IDs', async () => {
   const parser = new FigmaParser();
-  const ids = Array.from({ length: 155 }, (_, i) => 'I1:' + i + ';2:3'.repeat(i < 110 ? 1 : 45));
+  const shortIds = Array.from({ length: 1200 }, (_, i) => i + ':1');
+  const longIds = Array.from({ length: 45 }, (_, i) => 'I1:' + i + ';2:3'.repeat(45));
   const calls = [];
   parser._fetchAPI = async endpoint => {
     const encoded = endpoint.split('ids=')[1].split('&')[0];
     calls.push(encoded);
     return { images: Object.fromEntries(encoded.split(',').map(id => [decodeURIComponent(id), 'fresh'])) };
   };
-  const result = await parser.refreshFigmaAssetUrls(ids.map(nodeId => ({ fileKey: 'KEY', nodeId })), 'token');
-  assert.equal(calls[0].split(',').length, 100);
-  assert.ok(calls.length > 2 && calls.every(ids => ids.length <= 4000 && ids.includes('%3B')));
-  assert.deepEqual(Object.keys(result.KEY.nodes), ids);
+  const refresh = ids => parser.refreshFigmaAssetUrls(ids.map(nodeId => ({ fileKey: 'KEY', nodeId })), 'token');
+  const short = await refresh(shortIds);
+  assert.deepEqual(calls.map(ids => ids.split(',').length), [500, 500, 200]);
+  assert.deepEqual(Object.keys(short.KEY.nodes), shortIds);
+  calls.length = 0;
+  const long = await refresh(longIds);
+  assert.ok(calls.length > 1);
+  assert.ok(calls.every(ids => ids.length <= 4000 && ids.includes('%3B') && ids.includes('%3A')));
+  assert.deepEqual(Object.keys(long.KEY.nodes), longIds);
   assert.throws(() => parser._imageEndpoint('KEY', ['I' + '1:2;'.repeat(1000)]), /too long/);
 });
 
@@ -222,9 +228,10 @@ test('only Figma support caches are pruned, only ZIP-backed .fig bypasses raw ma
   assert.equal(skip(root, 'Code Cache'), true);
   assert.equal(skip(root, 'Drafts'), false);
   assert.equal(skip('/synthetic/Documents', 'Cache'), false);
+  const io = { promises: Object.create(fs.promises) };
   const extract = new Function('path', 'extractLinkedAssetPaths', 'fs', 'MAX_PARSE_FILE_SIZE',
     section(main, 'async function extractLinkedAssetsRegex(', '/**\n * Legacy PowerPoint') +
-    'return extractLinkedAssetsRegex;')(path, extractLinkedAssetPaths, fs, 100);
+    'return extractLinkedAssetsRegex;')(path, extractLinkedAssetPaths, io, 100);
   const raw = Buffer.from('/Users/synthetic/placed.png');
   const zip = Buffer.concat([Buffer.from([80, 75, 3, 4]), raw]);
   assert.deepEqual(await extract('file.fig', { sourceBuffer: raw, strict: true }), [raw.toString()]);
@@ -237,6 +244,13 @@ test('only Figma support caches are pruned, only ZIP-backed .fig bypasses raw ma
     assert.deepEqual(await extract(file, { strict: true }), [raw.toString()]);
     fs.writeFileSync(file, zip);
     assert.deepEqual(await extract(file, { strict: true }), []);
+    // A readable ZIP header cannot establish success if the ordinary
+    // extractor read fails. Keep the failure visible to the receipt writer.
+    io.promises.readFile = async () => { throw new Error('synthetic read refusal'); };
+    let failures = 0;
+    assert.deepEqual(await extract(file, { onOrdinaryScanFailure: () => { failures++; } }), []);
+    assert.equal(failures, 1);
+    await assert.rejects(extract(file, { strict: true }), /synthetic read refusal/);
     fs.appendFileSync(file, Buffer.alloc(100));
     await assert.rejects(extract(file, { strict: true }), /source_too_large/);
   } finally {
