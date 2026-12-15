@@ -5,13 +5,14 @@
  *
  * Replaces repeated full-array (`files[]`, `pendingFiles[]`) IPC broadcasts
  * with revisioned per-item deltas (`added`, `updated`, `removed`) keyed by
- * stable file identity, plus payload-signature deduplication so unchanged
+ * stable file identity, plus structural comparison so unchanged
  * snapshots emit zero redundant IPC messages.
  *
  * Pure, dependency-free, deterministic module usable in both main and renderer.
  */
 
 const crypto = require('node:crypto');
+const { isDeepStrictEqual } = require('node:util');
 
 function getStableItemKey(item) {
   if (!item || typeof item !== 'object') return null;
@@ -33,21 +34,76 @@ function fingerprintItem(item) {
   }
 }
 
-function buildIndexedSnapshot(items) {
+// Keep comparison values private and tied to the snapshot's lifetime. A live
+// item (even one with a revision field) can change between notifications.
+const snapshotValues = new WeakMap();
+
+function readFingerprint() {
+  const data = snapshotValues.get(this);
+  return data.fp ??= fingerprintItem(data.value);
+}
+
+function captureValue(item) {
+  if (item === null || typeof item !== 'object') return item;
+  // Only frozen data properties with primitive values make identity sufficient.
+  // A frozen container can still expose mutable children or getters.
+  if (Object.isFrozen(item) && Object.getPrototypeOf(item) === Object.prototype &&
+      Object.keys(item).every(key => {
+        const field = Object.getOwnPropertyDescriptor(item, key);
+        return 'value' in field && (field.value === null || typeof field.value !== 'object');
+      })) return item;
+  return structuredClone(item);
+}
+
+function snapshotEntry(key, item, previous) {
+  const prior = snapshotValues.get(previous);
+  let data;
+  try {
+    // SQLite may return fresh, equal rows. Reuse the detached comparison
+    // value in that case, but always deliver the current caller's item.
+    if (prior && isDeepStrictEqual(prior.value, item)) {
+      if (previous.item === item) return previous;
+      data = prior;
+    } else {
+      data = { value: captureValue(item) };
+    }
+  } catch (_) {
+    // Preserve the legacy fallback for values outside the IPC clone domain.
+    return { key, fp: fingerprintItem(item), item };
+  }
+  const entry = { key, item };
+  snapshotValues.set(entry, data);
+  // Keep the public snapshot shape and SHA fingerprint for explicit readers.
+  return Object.defineProperty(entry, 'fp', { enumerable: true, get: readFingerprint });
+}
+
+function sameValue(a, b) {
+  const left = snapshotValues.get(a);
+  const right = snapshotValues.get(b);
+  if (!left || !right) return a.fp === b.fp;
+  return left === right || isDeepStrictEqual(left.value, right.value);
+}
+
+// Both sides must disambiguate against all assigned keys, including literal
+// IDs that happen to end in "#2". Resume each suffix search where it stopped.
+function assignKey(item, index, entries, suffixes) {
+  const base = getStableItemKey(item) || `idx:${index}`;
+  if (!entries.has(base)) return base;
+  let n = suffixes.get(base) || 2;
+  while (entries.has(`${base}#${n}`)) n++;
+  suffixes.set(base, n + 1);
+  return `${base}#${n}`;
+}
+
+function buildIndexedSnapshot(items, previous = null) {
   const list = Array.isArray(items) ? items : [];
   const entries = new Map();
+  const suffixes = new Map();
   const order = [];
   for (let i = 0; i < list.length; i++) {
     const item = list[i];
-    const baseKey = getStableItemKey(item) || `idx:${i}`;
-    let key = baseKey;
-    if (entries.has(key)) {
-      let n = 2;
-      while (entries.has(`${baseKey}#${n}`)) n++;
-      key = `${baseKey}#${n}`;
-    }
-    const fp = fingerprintItem(item);
-    entries.set(key, { key, fp, item });
+    const key = assignKey(item, i, entries, suffixes);
+    entries.set(key, snapshotEntry(key, item, previous?.entries.get(key)));
     order.push(key);
   }
   return { entries, order };
@@ -66,7 +122,7 @@ function diffSnapshots(prevSnapshot, nextSnapshot) {
     const prevEntry = prevEntries.get(key);
     if (!prevEntry) {
       added.push({ key, item: nextEntry.item });
-    } else if (prevEntry.fp !== nextEntry.fp) {
+    } else if (!sameValue(prevEntry, nextEntry)) {
       updated.push({ key, item: nextEntry.item });
     }
   }
@@ -82,7 +138,7 @@ function diffSnapshots(prevSnapshot, nextSnapshot) {
   let orderChanged = false;
   if (!prevSnapshot || prevSnapshot.order.length !== nextSnapshot.order.length) {
     orderChanged = true;
-  } else if (added.length === 0 && removed.length === 0) {
+  } else {
     for (let i = 0; i < nextSnapshot.order.length; i++) {
       if (prevSnapshot.order[i] !== nextSnapshot.order[i]) {
         orderChanged = true;
@@ -98,6 +154,7 @@ function diffSnapshots(prevSnapshot, nextSnapshot) {
     updated,
     removed,
     orderChanged,
+    ...(orderChanged ? { order: nextSnapshot.order.slice() } : {}),
     totalCount: nextSnapshot.order.length,
   };
 }
@@ -111,27 +168,26 @@ function applyProjectFileDelta(currentItems, delta) {
   const base = Array.isArray(currentItems) ? currentItems : [];
   if (!delta.changed) return base;
 
-  const removedSet = new Set(Array.isArray(delta.removed) ? delta.removed : []);
-  const updatedMap = new Map();
-  for (const entry of delta.updated || []) {
-    if (entry && typeof entry.key === 'string') updatedMap.set(entry.key, entry.item);
-  }
-
-  const seenCounts = new Map();
-  const next = [];
+  const entries = new Map();
+  const suffixes = new Map();
   for (let i = 0; i < base.length; i++) {
-    const item = base[i];
-    const baseKey = getStableItemKey(item) || `idx:${i}`;
-    const count = (seenCounts.get(baseKey) || 0) + 1;
-    seenCounts.set(baseKey, count);
-    const key = count === 1 ? baseKey : `${baseKey}#${count}`;
-    if (removedSet.has(key)) continue;
-    if (updatedMap.has(key)) {
-      next.push(updatedMap.get(key));
-    } else {
-      next.push(item);
-    }
+    entries.set(assignKey(base[i], i, entries, suffixes), base[i]);
   }
+  for (const key of Array.isArray(delta.removed) ? delta.removed : []) entries.delete(key);
+  for (const entry of delta.updated || []) {
+    if (entry && entries.has(entry.key)) entries.set(entry.key, entry.item);
+  }
+  if (Array.isArray(delta.order)) {
+    for (const entry of delta.added || []) {
+      if (entry && typeof entry.key === 'string') entries.set(entry.key, entry.item);
+    }
+    const ordered = [];
+    for (const key of delta.order) {
+      if (entries.has(key)) ordered.push(entries.get(key));
+    }
+    return ordered;
+  }
+  const next = Array.from(entries.values());
   for (const entry of delta.added || []) {
     if (entry && entry.item !== undefined) next.push(entry.item);
   }
@@ -155,8 +211,8 @@ class ProjectIpcDeltaBridge {
       pendingSnap: null,
     };
 
-    const nextFilesSnap = buildIndexedSnapshot(files);
-    const nextPendingSnap = buildIndexedSnapshot(pendingFiles);
+    const nextFilesSnap = buildIndexedSnapshot(files, existing.filesSnap);
+    const nextPendingSnap = buildIndexedSnapshot(pendingFiles, existing.pendingSnap);
 
     const filesDelta = diffSnapshots(existing.filesSnap, nextFilesSnap);
     const pendingDelta = diffSnapshots(existing.pendingSnap, nextPendingSnap);
@@ -338,5 +394,6 @@ module.exports = {
   applyProjectFileDelta,
   buildIndexedSnapshot,
   diffSnapshots,
+  fingerprintItem,
   getStableItemKey,
 };
