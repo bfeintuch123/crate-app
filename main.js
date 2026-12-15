@@ -25497,7 +25497,17 @@ const AI_ACTIVE_SESSION_JAVASCRIPT = String.raw`(function() {
     var active = count ? app.activeDocument : null;
     for (var d = 0; d < count; d++) {
       var doc = documents[d], docName = clean(doc.name), docPath = '';
-      try { docPath = posixPath(doc.fullName.fsName); } catch (unsaved) {}
+      try {
+        // Illustrator can supply a plausible fullName for a never-saved document.
+        var parent = doc.path;
+        var parentPath = parent && String(parent) !== '' ? posixPath(parent.fsName) : '';
+        var fullName = parentPath && doc.fullName;
+        if (fullName && fullName.exists === true) {
+          var candidate = posixPath(fullName.fsName);
+          if (candidate.indexOf(parentPath === '/' ? '/' : parentPath + '/') === 0 &&
+              candidate.length > parentPath.length) docPath = candidate;
+        }
+      } catch (unsaved) {}
       // Illustrator's saved flag is false for both new and dirty documents.
       var saved = doc.saved;
       if (typeof saved !== 'boolean') return '';

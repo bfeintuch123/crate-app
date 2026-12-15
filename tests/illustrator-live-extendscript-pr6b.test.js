@@ -33,8 +33,9 @@ const scripts = api.buildIllustratorActiveSessionScripts({ resolveScriptPath: sc
 const entry = scripts['crate-ai-active-session.applescript'];
 const jsx = scripts['crate-ai-fsName.jsx'];
 const failure = activeState => api.getIllustratorSnapshotFailureReason({ running: true, activeState });
-const document = (name, links = []) => ({
-  name, fullName: { fsName: '/Synthetic/' + name }, saved: false,
+const folder = fsName => ({ fsName, toString: () => fsName });
+const document = (name, links = [], parent = '/Synthetic') => ({
+  name, path: folder(parent), fullName: { fsName: parent + '/' + name, exists: true }, saved: false,
   placedItems: links.map(fsName => ({ file: { fsName } })),
 });
 
@@ -60,8 +61,7 @@ test('one bounded do javascript returns before the independent AppleScript docum
 test('JSX preserves consecutive spaces and owner paths across same-name documents without mixing rows', () => {
   const name = 'A  "quote"  \\ copy.ai';
   const first = document(name, ['/Synthetic/a  b.png']);
-  const second = document(name, ['/Synthetic/c   d.png']);
-  second.fullName.fsName = '/Other/' + name;
+  const second = document(name, ['/Synthetic/c   d.png'], '/Other');
   first.placedItems.push({ embedded: true, get file() { throw Error('no linked file'); } });
   second.saved = true;
   const state = poll([first, second], () => assert.fail('unexpected fallback'));
@@ -85,6 +85,17 @@ test('control characters in names cannot insert rows and unsafe links force a fr
   assert.equal(failure(failed), 'illustrator-query-failed');
 });
 
+test('a previously saved document with unsaved edits keeps its local path and links', () => {
+  const dirty = document('dirty.ai', ['/Synthetic/placed.png']);
+  const state = poll([dirty], () => assert.fail('unexpected fallback'));
+  assert.equal(failure(state), null);
+  assert.equal(state.documents[0].documentPath, '/Synthetic/dirty.ai');
+  assert.equal(state.documents[0].modified, true);
+  assert.deepEqual(state.links.map(row => [row.documentPath, row.linkedPath]), [
+    ['/Synthetic/dirty.ai', '/Synthetic/placed.png'],
+  ]);
+});
+
 test('unsaved document stays pathless and cannot publish links or recover by name', () => {
   const unsaved = document('Untitled-1', ['/Synthetic/ignore.png']);
   Object.defineProperty(unsaved, 'fullName', { get() { throw Error('unsaved'); } });
@@ -92,6 +103,25 @@ test('unsaved document stays pathless and cannot publish links or recover by nam
   assert.equal(state.documents[0].documentPath, null);
   assert.equal(state.links.length, 0);
   assert.equal(failure(state), 'pathless-document');
+});
+
+test('non-throwing Illustrator placeholders and mismatched parents fail closed without links', () => {
+  for (const [parent, fsName, exists] of [
+    [folder(''), '/Untitled-1', false],
+    [folder(''), '/Untitled-1', true],
+    [{ fsName: '/Synthetic', toString: () => '' }, '/Synthetic/Untitled-1', true],
+    [folder('/Synthetic'), '/Synthetic/Untitled-1', false],
+    [folder('/Synthetic'), '/Synthetic-other/Untitled-1', true],
+    [folder('/'), '/', true],
+  ]) {
+    const doc = document('Untitled-1', ['/Synthetic/ignore.png']);
+    doc.path = parent;
+    doc.fullName = { fsName, exists };
+    const state = poll([doc], () => assert.fail('cannot replace a pathless snapshot'));
+    assert.equal(state.documents[0].documentPath, null, fsName);
+    assert.equal(state.links.length, 0, fsName);
+    assert.equal(failure(state), 'pathless-document', fsName);
+  }
 });
 
 test('missing, throwing or unlinked items discard the entire partial primary result', () => {
