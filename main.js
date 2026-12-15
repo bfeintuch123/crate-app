@@ -5886,7 +5886,7 @@ const DESIGN_FILE_EXTENSIONS = new Set([
   // Presentation design formats — Keynote, PowerPoint
   '.key', '.pptx', '.ppt',
   // Font files
-  '.ttf', '.otf', '.ttc', '.otc', '.woff', '.woff2',
+  '.ttf', '.otf', '.woff', '.woff2',
   // Documents
   '.pdf',
 ]);
