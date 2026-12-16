@@ -30491,8 +30491,11 @@ async function extractLinkedAssetsIdml(filePath, options = {}) {
     const isXmlEntry = name => name.toLowerCase().endsWith('.xml');
     const xmlEntries = archive ? selectInProcessZipTextEntries(archive, isXmlEntry) : [];
     const xmlSizes = xmlEntries.map(entry => entry.size);
-    for (const line of listing.split('\n')) {
-      const m = line.match(/^\s+(\d+)\s+\d{2}-\d{2}-\d{4}\s+\d{2}:\d{2}\s+(.+)$/);
+    // Same row grammar as parsers/admission-budgets.js: a size can fill its
+    // column, and the year can have two digits.
+    const listingText = Buffer.isBuffer(listing) ? listing.toString('utf8') : String(listing || '');
+    for (const line of listingText.split('\n')) {
+      const m = line.match(/^\s*(\d+)\s+\d{2}-\d{2}-\d{2,4}\s+\d{2}:\d{2}\s+(.+)$/);
       if (!m) continue;
       const entry = m[2].trim();
       // Grab all XML files — links can be in Spreads, Stories, or designmap
@@ -30506,8 +30509,10 @@ async function extractLinkedAssetsIdml(filePath, options = {}) {
     // function on its own, without the admission limits.
     if (typeof ADMISSION_LIMITS !== 'undefined') {
       const totalBytes = xmlSizes.reduce((total, size) => total + size, 0);
-      if (xmlSizes.length > ADMISSION_LIMITS.idmlXmlEntries || totalBytes > ADMISSION_LIMITS.idmlXmlBytes ||
-          xmlSizes.some(size => !(size <= ADMISSION_LIMITS.idmlXmlEntryBytes))) {
+      // An unknown, non-finite or negative size fails closed.
+      if (xmlSizes.length > ADMISSION_LIMITS.idmlXmlEntries ||
+          !(Number.isFinite(totalBytes) && totalBytes <= ADMISSION_LIMITS.idmlXmlBytes) ||
+          xmlSizes.some(size => !(Number.isFinite(size) && size >= 0 && size <= ADMISSION_LIMITS.idmlXmlEntryBytes))) {
         const message = typeof ZIP_INSPECTION_MESSAGE === 'string' ? ZIP_INSPECTION_MESSAGE : 'zip_admission_limit';
         throw typeof admissionError === 'function' ? admissionError(message) : new Error(message);
       }
@@ -30544,7 +30549,9 @@ async function extractLinkedAssetsIdml(filePath, options = {}) {
         // An embedded link has no external dependency. Its whole <Link> tag is
         // recorded as an admitted span, so the raw pass cannot read it either.
         const embeddedTags = [];
-        for (const tag of data.matchAll(/<Link(?=\s)[^<>]*>/g)) {
+        // A quoted attribute value can hold < or >; the alternatives start with
+        // different characters, so the match cannot backtrack between them.
+        for (const tag of data.matchAll(/<Link(?=\s)(?:"[^"]*"|'[^']*'|[^<>'"])*>/g)) {
           if ([...tag[0].matchAll(xmlAttribute)].some(([, name, double, single]) =>
             name === 'StoredState' && (double ?? single) === 'Embedded')) {
             embeddedTags.push(tag.index, tag.index + tag[0].length);

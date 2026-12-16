@@ -399,7 +399,11 @@ function unzipIdml(listing, contents = {}) {
     openInProcessZipArchive: async () => null,
     execFileAsync: async (_command, args) => {
       unzip.push(args.join(' '));
-      if (args[0] === '-l') return { stdout: listing.map(([size, name]) => `  ${size}  01-02-2026 10:00   ${name}`).join('\n') + '\n' };
+      if (args[0] === '-l') {
+        // Raw listing text or a Buffer is returned as given.
+        if (!Array.isArray(listing)) return { stdout: listing };
+        return { stdout: listing.map(([size, name]) => `  ${size}  01-02-2026 10:00   ${name}`).join('\n') + '\n' };
+      }
       return { stdout: contents[args.at(-1)] || '' };
     },
     extractLinkedAssetsRegex: async () => { throw new Error('unexpected raw-zip fallback'); },
@@ -444,6 +448,44 @@ test('uppercase .XML entries count against every budget, and link-free spellings
     { 'Spreads/Spread_1.XML': link('file:///Users/synthetic/Links/upper.png') });
   assert.deepEqual(Array.from(await listed.run()), ['/Users/synthetic/Links/upper.png']);
   assert.deepEqual(listed.unzip, ['-l /synthetic/Layout.idml', '-p /synthetic/Layout.idml Spreads/Spread_1.XML']);
+});
+
+test('unzip -l rows without leading spaces or with two-digit years still count before any entry is read', async () => {
+  const over = ADMISSION_LIMITS.idmlXmlEntryBytes + 1;
+  const declared = link('file:///Users/synthetic/Links/listed.png');
+  for (const listing of [
+    `${over}  01-02-2026 10:00   Resources/Styles.xml\n      120  01-02-2026 10:00   Spreads/Spread_1.xml\n`,
+    `  ${over}  01-02-26 10:00   Resources/Styles.xml\n      120  01-02-26 10:00   Spreads/Spread_1.xml\n`,
+    `${'9'.repeat(400)}  01-02-26 10:00   Resources/Styles.xml\n`,
+    Buffer.from(`${over}  01-02-26 10:00   Resources/Styles.xml\n`),
+  ]) {
+    const listed = unzipIdml(listing, { 'Spreads/Spread_1.xml': declared });
+    await assert.rejects(listed.run(), error => isParserAdmissionError(error), String(listing).slice(0, 40));
+    assert.deepEqual(listed.unzip, ['-l /synthetic/Layout.idml'], 'nothing is read after the listing');
+  }
+  // Within budget, the same row forms parse and are read normally.
+  for (const listing of [
+    `120  01-02-26 10:00   Spreads/Spread_1.xml\n  9  01-02-26 10:00   Resources/Styles.xml\n`,
+    Buffer.from(`      120  01-02-26 10:00   Spreads/Spread_1.xml\n`),
+  ]) {
+    const listed = unzipIdml(listing, { 'Spreads/Spread_1.xml': declared });
+    assert.deepEqual(Array.from(await listed.run()), ['/Users/synthetic/Links/listed.png']);
+    assert.deepEqual(listed.unzip, ['-l /synthetic/Layout.idml', '-p /synthetic/Layout.idml Spreads/Spread_1.xml']);
+  }
+});
+
+test('a quoted > before StoredState="Embedded" cannot hide an embedded tag', async () => {
+  const xml = [
+    `<Link Self="e1" Name="A > B /Users/synthetic/Links/quoted-double.png" StoredState="Embedded" LinkResourceURI="file:///Users/synthetic/Links/quoted-double.png"/>`,
+    link('file:///Users/synthetic/Links/normal-1.png'),
+    `<Link Self="e2" Name='A > B /Users/synthetic/Links/quoted-single.png' LinkResourceURI="file:///Users/synthetic/Links/quoted-single.png" StoredState="Embedded"/>`,
+    link('file:///Users/synthetic/Links/normal-2.png'),
+  ].join('');
+  for (const options of [{}, { strict: true }, { strict: true, ordinaryVerification: true }]) {
+    const result = await readIdml([xmlEntry('Spreads/Spread_1.xml', xml)], options);
+    assert.deepEqual(result.paths, ['/Users/synthetic/Links/normal-1.png', '/Users/synthetic/Links/normal-2.png']);
+    assert.deepEqual(result.notes, []);
+  }
 });
 
 // --- 5. Redundant scans and one InDesign query per pre-package scan ----------
