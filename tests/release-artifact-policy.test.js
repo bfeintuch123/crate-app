@@ -174,6 +174,7 @@ const REVIEWED_SOURCE_BOUND_ENTRIES = Object.freeze([
   'parsers/figma-network.js',
   'parsers/figma-redaction.js',
   'parsers/figma-stream-worker.js',
+  'parsers/figma-tree-walk.js',
   'parsers/figma.js',
   'parsers/font-handoff.js',
   'parsers/font-release-catalog.js',
