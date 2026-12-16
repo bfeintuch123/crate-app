@@ -25673,36 +25673,125 @@ function stopFigmaPolling(projectId) {
 
 // --- Photoshop + InDesign Polling (v2.3.0) ---
 
-// v2.3.4: Photoshop JS DOM script — 'do javascript' exposes embedded smart object
-// source paths via layer.smartObject.fileReference, which AppleScript cannot reach.
+// Photoshop runs this file in ExtendScript (ES3). Address documents by index
+// so the live observer never has to select a document or expand layer groups.
 const PS_DOJAVASCRIPT = `(function() {
-  var paths = [];
+  var MAX_DOCS = 64, MAX_LAYERS_PER_DOC = 20000;
+  var paths = [], seen = {};
+  var property, documentClass, layerClass, smartObject, more, link, fileReference;
+
+  function emit(value) {
+    if (!value) return false;
+    var p = String(value).replace(/\\x00+$/, '');
+    // Embedded objects often have only a basename. Never guess a sibling.
+    if (!/^(\\/[^\\/]|file:\\/{1,4}[^\\/])/i.test(p) || /[\\x00-\\x1f\\x7f-\\x9f]/.test(p)) return false;
+    if (!seen[p]) {
+      seen[p] = true;
+      paths.push(p);
+    }
+    return true;
+  }
+
+  function collectLayers(layers, budget) {
+    for (var i = 0; budget.left > 0 && i < layers.length; i++) {
+      budget.left--;
+      try {
+        var layer = layers[i];
+        if (layer.kind === LayerKind.SMARTOBJECT) emit(layer.smartObject.fileReference);
+      } catch (e) {}
+      try {
+        if (layer.layers && layer.layers.length) collectLayers(layer.layers, budget);
+      } catch (e) {}
+    }
+  }
+
+  function fallback(d) {
+    try { collectLayers(app.documents[d - 1].layers, { left: MAX_LAYERS_PER_DOC }); } catch (e) {}
+  }
+
+  function documentProperty(d, key) {
+    var ref = new ActionReference();
+    ref.putProperty(property, key);
+    ref.putIndex(documentClass, d);
+    return executeActionGet(ref);
+  }
+
+  function layerProperty(d, i, key) {
+    var ref = new ActionReference();
+    ref.putProperty(property, key);
+    ref.putIndex(layerClass, i);
+    ref.putIndex(documentClass, d);
+    return executeActionGet(ref);
+  }
+
+  function readPath(desc, key) {
+    // A missing alias can throw even when its descriptor key exists.
+    try {
+      if (!desc.hasKey(key)) return false;
+      var type = desc.getType(key);
+      if (type === DescValueType.ALIASTYPE) return emit(desc.getPath(key).fsName);
+      if (type === DescValueType.STRINGTYPE) return emit(desc.getString(key));
+    } catch (e) { return false; }
+    return false;
+  }
+
+  function readObject(desc) {
+    return readPath(desc, link) || readPath(desc, fileReference);
+  }
+
+  function scanDocument(d) {
+    var countKey = charIDToTypeID('NmbL');
+    var bgKey = stringIDToTypeID('hasBackgroundLayer');
+    var count = documentProperty(d, countKey).getInteger(countKey);
+    var hasBg = documentProperty(d, bgKey).getBoolean(bgKey);
+    var end = Math.min(count, MAX_LAYERS_PER_DOC);
+    for (var i = hasBg ? 0 : 1; i <= end; i++) {
+      var layer = layerProperty(d, i, smartObject);
+      if (!layer.hasKey(smartObject)) continue;
+      if (readObject(layer.getObjectValue(smartObject))) continue;
+      try {
+        var extra = layerProperty(d, i, more);
+        if (extra.hasKey(more)) readObject(extra.getObjectValue(more));
+      } catch (e) { continue; }
+    }
+  }
+
+  var docCount, d;
   try {
-    for (var d = 0; d < app.documents.length; d++) {
-      var doc = app.documents[d];
-      collectLayers(doc.layers, paths);
-    }
-  } catch(e) {}
-  function collectLayers(layers, paths) {
-    for (var i = 0; i < layers.length; i++) {
-      var layer = layers[i];
-      try {
-        if (layer.kind === LayerKind.SMARTOBJECT) {
-          try {
-            var ref = layer.smartObject.fileReference;
-            if (ref && ref !== '') paths.push(ref);
-          } catch(e) {}
-        }
-      } catch(e) {}
-      try {
-        if (layer.layers && layer.layers.length > 0) {
-          collectLayers(layer.layers, paths);
-        }
-      } catch(e) {}
-    }
+    property = charIDToTypeID('Prpr');
+    documentClass = charIDToTypeID('Dcmn');
+    layerClass = charIDToTypeID('Lyr ');
+    smartObject = stringIDToTypeID('smartObject');
+    more = stringIDToTypeID('smartObjectMore');
+    link = stringIDToTypeID('link');
+    fileReference = stringIDToTypeID('fileReference');
+    var docsKey = stringIDToTypeID('numberOfDocuments');
+    var ref = new ActionReference();
+    ref.putProperty(property, docsKey);
+    ref.putEnumerated(charIDToTypeID('capp'), charIDToTypeID('Ordn'), charIDToTypeID('Trgt'));
+    docCount = executeActionGet(ref).getInteger(docsKey);
+  } catch (e) {
+    try {
+      docCount = Math.min(app.documents.length, MAX_DOCS);
+      for (d = 1; d <= docCount; d++) fallback(d);
+    } catch (ignored) {}
+    return paths.join('\\n');
+  }
+  for (d = 1; d <= Math.min(docCount, MAX_DOCS); d++) {
+    try { scanDocument(d); } catch (e) { fallback(d); }
   }
   return paths.join('\\n');
 })();`;
+
+function parsePhotoshopLiveScriptPaths(stdout) {
+  if (typeof stdout !== 'string' || !stdout) return [];
+  const paths = new Set();
+  for (const line of stdout.split(/\r?\n/)) {
+    const p = normalizePsdExternalPath(line);
+    if (p && !/[\x7f-\x9f]/u.test(p)) paths.add(p);
+  }
+  return [...paths];
+}
 
 // Static ES3 source. Only the private script's path enters AppleScript, never
 // document data. An empty result discards the entire attempt before fallback.
@@ -27655,7 +27744,9 @@ async function pollPsForProjectCore(projectId, activationToken = null, watcherGe
             { timeout: 10000, encoding: 'utf8', isCurrent: pollCurrent }
           );
           if (!pollCurrent()) return { stale: true };
-          const psLines = psOut.split('\n').filter(Boolean);
+          const psLines = typeof parsePhotoshopLiveScriptPaths === 'function'
+            ? parsePhotoshopLiveScriptPaths(psOut)
+            : psOut.split(/\r?\n/).filter(p => /^\/[^/]/.test(p) && !/[\x00-\x1f\x7f-\x9f]/u.test(p));
           recordLiveAppStatusBreadcrumb(projectId, 'photoshop', {
             pollFired: true,
             projectWatching: true,
@@ -29514,6 +29605,7 @@ async function extractLinkedAssets(filePath, options = {}) {
       case '.psd':
       case '.psb':
         return await extractLinkedAssetsPhotoshop(filePath, { strict,
+          isCurrent: options.isCurrent,
           onOrdinaryScanFailure: options.onOrdinaryScanFailure,
           onOrdinaryScanLimit: options.onOrdinaryScanLimit,
           sourceBuffer: options.sourceBuffer,
@@ -29695,39 +29787,35 @@ async function extractLinkedAssetsPhotoshop(filePath, options = {}) {
   // extractPsdAssets pass. Never search pixel data for path-like strings.
   if (options.strict === true || options.documentScopedOnly === true) return [];
 
+  const current = options.isCurrent || (() => true);
+  if (!current()) return [];
   try {
-    // Check if Photoshop is running
-    const { stdout: psCheck } = await execAsync(
-      "/bin/ps ax -o command= 2>/dev/null | grep -i 'Adobe Photoshop' | grep -v grep",
-      { timeout: 3000, encoding: 'utf8' }
-    ).catch(() => ({ stdout: '' }));
-
-    if (psCheck.trim()) {
-      // v2.3.4: do javascript — exposes embedded smart object paths
-      const { stdout: psPaths } = await runOsascriptInPrivateTemp(
-        ({ resolveScriptPath }) => ({
-          'crate-ps-scan.js': PS_DOJAVASCRIPT,
-          'crate-ps-scan.applescript': psDoJavascriptAS(resolveScriptPath('crate-ps-scan.js')),
-        }),
-        'crate-ps-scan.applescript',
-        { timeout: 10000, encoding: 'utf8' }
-      ).catch(() => { options.onOrdinaryScanFailure?.(); return { stdout: '' }; });
-
-      if (psPaths.trim()) {
-        const results = [];
-        for (const p of psPaths.split('\n').filter(Boolean)) {
-          if (p === filePath) continue;
-          if (fs.existsSync(p)) results.push(p);
-        }
-        if (results.length > 0) {
-          return results;
-        }
-      }
+    const commands = await getNativeProcessCommands();
+    if (!current()) return [];
+    if (commands) {
+      if (!commands.some(command => /adobe photoshop/i.test(command))) return [];
+    } else {
+      const { stdout } = await execAsync(
+        "/bin/ps ax -o command= 2>/dev/null | grep -i 'Adobe Photoshop' | grep -v grep",
+        { timeout: 3000, encoding: 'utf8' }
+      ).catch(() => ({ stdout: '' }));
+      if (!current() || !stdout.trim()) return [];
     }
+
+    const { stdout } = await runOsascriptInPrivateTemp(
+      ({ resolveScriptPath }) => ({
+        'crate-ps-scan.js': PS_DOJAVASCRIPT,
+        'crate-ps-scan.applescript': psDoJavascriptAS(resolveScriptPath('crate-ps-scan.js')),
+      }),
+      'crate-ps-scan.applescript',
+      { timeout: 10000, encoding: 'utf8', isCurrent: options.isCurrent }
+    );
+    if (!current()) return [];
+    return parsePhotoshopLiveScriptPaths(stdout).filter(p => p !== filePath && fs.existsSync(p));
   } catch (e) {
-    options.onOrdinaryScanFailure?.();
+    if (current()) options.onOrdinaryScanFailure?.();
+    return [];
   }
-  return [];
 }
 
 /**
@@ -31761,6 +31849,7 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
   const onOrdinaryScanFailure = () => { sideLedgerFailure = true; };
   const onOrdinaryScanLimit = () => { sideLedgerLimit = true; };
   const linkedPaths = await extractLinkedAssets(filePath, {
+    isCurrent,
     strict: strictScan,
     documentScopedOnly: true,
     ordinaryVerification: !!workingScan && !baselineScan,
@@ -36107,11 +36196,11 @@ registerTrustedIpcHandler('projects:pre-package-scan', async (event, projectId) 
           'crate-ps-scan.applescript': psDoJavascriptAS(resolveScriptPath('crate-ps-scan.js')),
         }),
         'crate-ps-scan.applescript',
-        { timeout: 10000, encoding: 'utf8' }
+        { timeout: 10000, encoding: 'utf8', isCurrent: operationCurrent }
       ).catch(() => ({ stdout: '' }));
       if (!operationCurrent()) return;
 
-      const psPathList = psPaths.trim() ? psPaths.split('\n').filter(Boolean) : [];
+      const psPathList = parsePhotoshopLiveScriptPaths(psPaths);
       if (psPathList.length > 0) {
         for (const trimmed of psPathList) {
           if (isAutoCaptureExcludedPath(trimmed)) continue;
@@ -36520,6 +36609,7 @@ end if`;
           : null;
         if (!operationCurrent()) return null;
         const linkedPaths = await extractLinkedAssets(file.path, {
+          isCurrent: operationCurrent,
           ...(cachedFile && !cachedFile.tooLarge && cachedFile.buf ? { sourceBuffer: cachedFile.buf } : {}),
           documentScopedOnly: true,
           loadInDesignLiveSnapshot,
