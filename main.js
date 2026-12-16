@@ -18175,6 +18175,58 @@ function createFigmaAssetCacheFileName(fileName, identityKey) {
   return safeName.substring(0, 100);
 }
 
+// Package hydration only: a CDN answer of 5xx, or a connection the peer
+// reset, is tried again at most twice, after a short jittered wait.  Never a
+// timeout, an abort, a stale run, a spent batch budget or any 4xx.  The wait
+// must end well before the batch deadline (otherwise no retry), so a retry
+// never stretches the batch.
+const FIGMA_CDN_TRANSIENT_RETRY_DELAYS_MS = Object.freeze([250, 750]);
+const FIGMA_CDN_TRANSIENT_RETRY_MIN_REMAINING_MS = 1000;
+
+function isFigmaCdnTransientStatus(status) {
+  return Number.isInteger(status) && status >= 500 && status <= 599;
+}
+
+function isFigmaCdnConnectionReset(error) {
+  return !!(error && error._crateFigmaNetworkSafe && error.reason === 'request-failed' && error.connectionReset === true);
+}
+
+// The wait before retry number attempt + 1 (attempt counts the retries
+// already made), or null when no retry is allowed.
+function getFigmaCdnTransientRetryDelayMs(attempt, budget, random = Math.random, nowMs = Date.now()) {
+  if (!Number.isSafeInteger(attempt) || attempt < 0 || attempt >= FIGMA_CDN_TRANSIENT_RETRY_DELAYS_MS.length) return null;
+  if (budget && Number.isSafeInteger(budget.maxBytes) && budget.usedBytes >= budget.maxBytes) return null;
+  const base = FIGMA_CDN_TRANSIENT_RETRY_DELAYS_MS[attempt];
+  const sample = Number(random());
+  const fraction = Number.isFinite(sample) ? Math.min(1, Math.max(0, sample)) : 0;
+  const delayMs = base + Math.floor(fraction * (base / 2));
+  if (budget && Number.isSafeInteger(budget.deadlineAt) &&
+    nowMs + delayMs + FIGMA_CDN_TRANSIENT_RETRY_MIN_REMAINING_MS > budget.deadlineAt) {
+    return null;
+  }
+  return delayMs;
+}
+
+// Resolves true after ms, or false at once when the signal aborts.
+function waitForFigmaCdnRetry(ms, signal) {
+  return new Promise(resolve => {
+    if (signal && signal.aborted) {
+      resolve(false);
+      return;
+    }
+    let timer = null;
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    timer = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve(true);
+    }, ms);
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 /**
  * Download a Figma asset from CDN URL to local disk.
  * @returns {Promise<string|null>} Local file path or null on failure
@@ -18195,7 +18247,13 @@ async function downloadFigmaAssetResult(
   operationGuard = null,
   identityKey = null,
   signal = null,
-  { reuseCached = false, existingCacheNames = null, cacheOnly = false, isCurrent: isCurrentOverride = null } = {}
+  {
+    reuseCached = false,
+    existingCacheNames = null,
+    cacheOnly = false,
+    isCurrent: isCurrentOverride = null,
+    cdnTransientRetry = false,
+  } = {}
 ) {
   const isCurrent = typeof isCurrentOverride === 'function'
     ? isCurrentOverride
@@ -18270,7 +18328,7 @@ async function downloadFigmaAssetResult(
     if (cacheOnly) return { deferred: true };
     // No request once the import was stopped.
     if (!isCurrent()) return { failure: 'failed' };
-    const { response, buffer } = await fetchBufferWithLimits({
+    const fetchAsset = () => fetchBufferWithLimits({
       fetchImpl: fetch,
       url,
       ...(signal ? { signal } : {}),
@@ -18279,6 +18337,31 @@ async function downloadFigmaAssetResult(
       budget,
       maxRedirects: FIGMA_NETWORK_LIMITS.assetRedirects,
     });
+    // Package hydration opts in to a bounded retry of a CDN 5xx or a reset
+    // connection; every other caller (the scans) sends exactly one request.
+    let cdnRetries = 0;
+    const mayRetryCdn = async () => {
+      if (cdnTransientRetry !== true) return false;
+      const delayMs = getFigmaCdnTransientRetryDelayMs(cdnRetries, budget);
+      if (delayMs == null) return false;
+      if (!isCurrent() || (signal && signal.aborted)) return false;
+      if (!(await waitForFigmaCdnRetry(delayMs, signal))) return false;
+      if (!isCurrent() || (signal && signal.aborted)) return false;
+      cdnRetries += 1;
+      return true;
+    };
+    let fetched;
+    for (;;) {
+      try {
+        fetched = await fetchAsset();
+      } catch (error) {
+        if (cdnTransientRetry === true && isFigmaCdnConnectionReset(error) && await mayRetryCdn()) continue;
+        throw error;
+      }
+      if (cdnTransientRetry === true && isFigmaCdnTransientStatus(fetched.response.status) && await mayRetryCdn()) continue;
+      break;
+    }
+    const { response, buffer } = fetched;
     if (!response.ok) {
       // A signed CDN URL that expired answers 403 or 410.
       return { failure: response.status === 403 || response.status === 410 ? 'expired' : 'failed', status: response.status };
@@ -23168,6 +23251,9 @@ function buildFigmaHydrationAssetDescriptor(projectId, file) {
       figmaAssetKey: figmaAssetIdentity,
     },
     carried: false,
+    // prefetched: this run's first URL came from a fresh lookup (no URL was
+    // remembered).  refreshed: the one lookup after an expired URL was used.
+    prefetched: false,
     refreshed: false,
   };
 }
@@ -23302,6 +23388,19 @@ function getRejoinableFigmaHydrationRun(projectId, project) {
   if (!run || run.ended || !run.isCurrent()) return null;
   if (!hasPotentialIncludedDeferredFigmaRows(project)) return null;
   return run;
+}
+
+// Whether a hydration download's URL gets its one refresh.  A remembered URL
+// that answers 403, 410 or 404 may be stale.  A URL this run looked up
+// itself is refreshed only for an image ref and only on 403 or 410: an image
+// ref is content-addressed, so the image map gives a new URL for the same
+// bytes; a 404 from a fresh URL is the asset gone.  A render node is never
+// looked up a second time: /images renders the node as it is now, with no
+// version pin, so a second render may not be the reviewed asset.
+function isFigmaHydrationUrlExpired(item, res) {
+  if (!item || !res || item.refreshed) return false;
+  if (!item.prefetched) return res.failure === 'expired' || res.status === 404;
+  return !!item.imageRef && res.failure === 'expired';
 }
 
 function startOrJoinFigmaHydration(projectId, rowsNeeded) {
@@ -23470,9 +23569,13 @@ function startOrJoinFigmaHydration(projectId, rowsNeeded) {
         if (!token) {
           transientFailure = true;
         } else {
+          // A token Figma rejected (401) during a refresh is never sent
+          // again by this run: later refreshes fail at once, as transient.
+          let authRejected = false;
           const refreshBatchUrls = async (itemsToRefresh) => {
             const failedRefFiles = new Set();
             const failedNodeKeys = new Set();
+            if (authRejected) return { ok: false, error: null, failedRefFiles, failedNodeKeys };
             try {
               const raw = await parser.refreshFigmaAssetUrls(
                 itemsToRefresh.map(item => item.asset),
@@ -23497,6 +23600,7 @@ function startOrJoinFigmaHydration(projectId, rowsNeeded) {
                 failedNodeKeys,
               };
             } catch (error) {
+              if (error && error._crateFigmaParserSafe && error._crateFigmaApiStatus === 401) authRejected = true;
               if (run.isCurrent()) {
                 noteFigmaRefreshRejection(projectId, error, { activationToken: run.activationToken, packageScan: true });
               }
@@ -23522,7 +23626,7 @@ function startOrJoinFigmaHydration(projectId, rowsNeeded) {
                 const url = refreshed.urls instanceof Map ? refreshed.urls.get(item.figmaAssetDedupKey) : null;
                 if (typeof url === 'string' && url) {
                   item.asset = { ...item.asset, url };
-                  item.refreshed = true;
+                  item.prefetched = true;
                   rememberFigmaDeferredImageUrl(projectId, item.asset, item.figmaAssetDedupKey);
                   readyToDownload.push(item);
                 } else if (wasItemRefreshFailed(refreshed, item)) {
@@ -23557,7 +23661,7 @@ function startOrJoinFigmaHydration(projectId, rowsNeeded) {
               isItemCurrent,
               item.figmaAssetDedupKey,
               run.readOwner.signal,
-              { reuseCached: !!item.imageRef, existingCacheNames, isCurrent: isItemCurrent }
+              { reuseCached: !!item.imageRef, existingCacheNames, isCurrent: isItemCurrent, cdnTransientRetry: true }
             );
             const results = await runFigmaDownloadsConcurrently(batch, item => downloadOne(item, budget));
             if (!run.isCurrent()) { outcome = { kind: 'cancelled', reason: 'not-current' }; return; }
@@ -23571,9 +23675,9 @@ function startOrJoinFigmaHydration(projectId, rowsNeeded) {
                   assetFormat: sanitizeFigmaAssetFormat(res.detectedFormat || item.assetFormat),
                 });
                 run.progressDone += 1;
-              } else if ((res.failure === 'expired' || res.status === 404) && !item.refreshed) {
+              } else if (isFigmaHydrationUrlExpired(item, res)) {
                 expired.push(item);
-              } else if ((res.status === 404 || res.status === 410) && item.refreshed) {
+              } else if ((res.status === 404 || res.status === 410) && (item.prefetched || item.refreshed)) {
                 unavailableMap.set(item.figmaAssetDedupKey, item.cleanLayerName || item.figmaAssetIdentity);
               } else if (res.failure === 'budget' && !item.carried) {
                 item.carried = true;
