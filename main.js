@@ -23569,9 +23569,13 @@ function startOrJoinFigmaHydration(projectId, rowsNeeded) {
         if (!token) {
           transientFailure = true;
         } else {
+          // A token Figma rejected (401) during a refresh is never sent
+          // again by this run: later refreshes fail at once, as transient.
+          let authRejected = false;
           const refreshBatchUrls = async (itemsToRefresh) => {
             const failedRefFiles = new Set();
             const failedNodeKeys = new Set();
+            if (authRejected) return { ok: false, error: null, failedRefFiles, failedNodeKeys };
             try {
               const raw = await parser.refreshFigmaAssetUrls(
                 itemsToRefresh.map(item => item.asset),
@@ -23596,6 +23600,7 @@ function startOrJoinFigmaHydration(projectId, rowsNeeded) {
                 failedNodeKeys,
               };
             } catch (error) {
+              if (error && error._crateFigmaParserSafe && error._crateFigmaApiStatus === 401) authRejected = true;
               if (run.isCurrent()) {
                 noteFigmaRefreshRejection(projectId, error, { activationToken: run.activationToken, packageScan: true });
               }

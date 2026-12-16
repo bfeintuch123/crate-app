@@ -128,18 +128,31 @@ class FigmaNetworkError extends Error {
 // timeout (ETIMEDOUT, an abort), a DNS or TLS failure or any other error is
 // not one of them.
 const CONNECTION_RESET_CODES = new Set(['ECONNRESET', 'EPIPE', 'ECONNABORTED', 'ERR_SOCKET_CLOSED']);
+const NON_RESET_ERROR_NAMES = new Set(['AbortError', 'TimeoutError']);
+const NON_RESET_MESSAGE = /\b(?:abort(?:ed)?|time(?:d)?[ -]?out|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|getaddrinfo|dns|tls|ssl|certificate|cert)\b/i;
 
+function hasErrorCode(candidate) {
+  return candidate.code !== undefined && candidate.code !== null && candidate.code !== '';
+}
+
+// An explicit classification that is not a reset (an abort or timeout name,
+// or any error code other than a reset code) wins over everything else, on
+// the error and on its cause.  The "socket hang up" text counts only when
+// neither carries a code or such a name, and the text names no timeout,
+// abort, DNS or TLS failure.
 function isConnectionResetError(error) {
   if (!error || typeof error !== 'object') return false;
-  for (const candidate of [error, error.cause]) {
-    if (
-      candidate && typeof candidate === 'object' &&
-      typeof candidate.code === 'string' && CONNECTION_RESET_CODES.has(candidate.code)
-    ) {
-      return true;
+  const candidates = [error, error.cause].filter(candidate => candidate && typeof candidate === 'object');
+  for (const candidate of candidates) {
+    if (NON_RESET_ERROR_NAMES.has(candidate.name)) return false;
+    if (hasErrorCode(candidate) && !(typeof candidate.code === 'string' && CONNECTION_RESET_CODES.has(candidate.code))) {
+      return false;
     }
   }
-  return typeof error.message === 'string' && /\bsocket hang up\b/i.test(error.message);
+  if (candidates.some(hasErrorCode)) return true;
+  return typeof error.message === 'string' &&
+    /\bsocket hang up\b/i.test(error.message) &&
+    !NON_RESET_MESSAGE.test(error.message);
 }
 
 function createByteBudget(maxBytes, timeoutMs = null) {

@@ -543,6 +543,105 @@ test('hydration keeps at most four downloads in flight while retrying', async ()
   assert.equal(count(fake.requests, 'images'), 1);
 });
 
+// ---------------------------------------------------------------------------
+// Follow-up round 1.  These run before the 429 test below: its rate-limit
+// cooldown makes a later Figma link preflight refuse to create a project.
+
+// B1: an explicit timeout, abort, DNS, TLS or other non-reset code wins
+// over a reset code or "socket hang up" text anywhere in the error.
+test('B1: an explicit non-reset classification is never a reset, and is never retried', async () => {
+  const withCause = (outer, cause) => Object.assign(outer, { cause });
+  const named = (name, message = 'synthetic') => Object.assign(new Error(message), { name });
+  const cases = [
+    ['ETIMEDOUT outer, ECONNRESET cause', withCause(thrown('ETIMEDOUT'), { code: 'ECONNRESET' })],
+    ['ECONNRESET outer, ETIMEDOUT cause', withCause(thrown('ECONNRESET'), { code: 'ETIMEDOUT' })],
+    ['nested AbortError', withCause(thrown('ECONNRESET'), named('AbortError'))],
+    ['nested TimeoutError', withCause(new Error('request failed, reason: socket hang up'), named('TimeoutError'))],
+    ['nested AbortError, codeless hang up', withCause(new Error('socket hang up'), named('AbortError'))],
+    ['TLS code with hang up text', Object.assign(new Error('Client network socket disconnected before secure TLS connection was established: socket hang up'), { code: 'ERR_TLS_CERT_ALTNAME_INVALID' })],
+    ['TLS cause with hang up text', withCause(new Error('request failed, reason: socket hang up'), { code: 'CERT_HAS_EXPIRED' })],
+    ['DNS code with hang up text', Object.assign(new Error('getaddrinfo ENOTFOUND cdn.figma.test: socket hang up'), { code: 'ENOTFOUND' })],
+    ['DNS cause with hang up text', withCause(new Error('socket hang up'), { code: 'EAI_AGAIN' })],
+    ['codeless TLS text', new Error('socket hang up during TLS handshake')],
+    ['codeless timeout text', new Error('socket hang up after request timed out')],
+    ['codeless DNS text', new Error('getaddrinfo failed: socket hang up')],
+    ['numeric errno-style code', Object.assign(new Error('socket hang up'), { code: -110 })],
+  ];
+  for (const [label, error] of cases) {
+    await assert.rejects(
+      fetchBufferWithLimits({ fetchImpl: async () => { throw error; }, url: 'https://cdn.figma.test/a.png', maxBytes: 1024 }),
+      (rejected) => {
+        assert.ok(rejected instanceof FigmaNetworkError, label);
+        assert.notEqual(rejected.connectionReset, true, label);
+        assert.equal(rejected.message === 'Figma transfer failed.' || rejected.message === 'Figma transfer timed out.', true, label);
+        return true;
+      }
+    );
+  }
+  // A bare reset is still a reset, alone or with a reset cause.
+  for (const error of [withCause(thrown('ECONNRESET'), { code: 'EPIPE' }), new Error('request failed, reason: socket hang up')]) {
+    await assert.rejects(
+      fetchBufferWithLimits({ fetchImpl: async () => { throw error; }, url: 'https://cdn.figma.test/a.png', maxBytes: 1024 }),
+      (rejected) => rejected.connectionReset === true
+    );
+  }
+  // Zero retries for every conflicting case in a Package hydration download.
+  const { id } = await projectWithDeferredRows([]);
+  for (const [label, error] of cases) {
+    const fake = server({ refs: { refA: pngBytes('refA') }, script: () => error });
+    const result = await downloadOnce(id, fake, { cdnTransientRetry: true });
+    assert.equal(result.failure, 'failed', label);
+    assert.equal(count(fake.requests, 'cdn'), 1, label);
+  }
+});
+
+// B2: a 401 on a refresh in one batch is never followed by another
+// authenticated request in a later batch, and finished work is kept.
+test('B2: a rejected token is not sent again by a later hydration batch', async () => {
+  const rows = Array.from({ length: 27 }, (_, i) => ({ ref: `refB${String(i).padStart(2, '0')}`, name: `Batch ${i}` }));
+  const refs = Object.fromEntries(rows.map(row => [row.ref, pngBytes(row.ref)]));
+  // Batch 1 (25 items): 24 download, refB24 expires.  Batch 2: refB25 and
+  // refB26 expire too, so batch 2 would refresh if it were allowed.
+  const expiring = new Set(['refB24', 'refB25', 'refB26']);
+  const fake = server({
+    refs,
+    script: (kind, key, attempt) => {
+      if (kind === 'cdn') return expiring.has(key) ? 403 : undefined;
+      if (kind === 'images' && attempt >= 2) return 401;
+      return undefined;
+    },
+  });
+  h.setFetchHandler(fake.fetch);
+  const { id, records } = await projectWithDeferredRows(rows);
+  const outcome = await runHydration(id, records);
+  assert.equal(outcome.kind, 'failed', JSON.stringify(outcome));
+  assert.equal(outcome.reason, 'transfer-failed');
+  assert.deepEqual(outcome.unavailableAssets, []);
+  const api401 = fake.requests.filter(r => r.kind === 'images' && r.attempt >= 2);
+  assert.equal(api401.length, 1, 'exactly one rejected refresh request');
+  assert.equal(count(fake.requests, 'images'), 2, 'the prefetch and the one rejected refresh');
+  assert.equal(count(fake.requests, 'render'), 0);
+  // Nothing authenticated after the 401.
+  const rejectedAt = fake.requests.indexOf(api401[0]);
+  assert.deepEqual(fake.requests.slice(rejectedAt + 1).filter(r => r.kind !== 'cdn'), []);
+  // Batch 2's CDN downloads (no token) still ran.
+  assert.equal(count(fake.requests, 'cdn', 'refB25'), 1);
+  assert.equal(count(fake.requests, 'cdn', 'refB26'), 1);
+  // The 24 completed downloads are committed; the three expired rows stay
+  // deferred and are not marked unavailable.
+  for (const row of rows) {
+    const stored = storedRow(id, row.ref);
+    if (expiring.has(row.ref)) {
+      assert.equal(stored.figmaBytesDeferred, true, row.ref);
+      assert.equal(stored.figmaAssetUnavailable, undefined, row.ref);
+    } else {
+      assert.equal(stored.figmaBytesDeferred, undefined, row.ref);
+      assert.equal(sha(fs.readFileSync(stored.path)), sha(refs[row.ref]), row.ref);
+    }
+  }
+  assert.deepEqual(fake.unexpected, []);
+});
+
 test('a rate-limited refresh is not retried and leaves the asset for a later Package', async () => {
   const fake = server({
     refs: { refR1: pngBytes('refR1') },
