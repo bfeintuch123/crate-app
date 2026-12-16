@@ -331,14 +331,40 @@ test('unsupported or malformed link URIs are unresolved notes, while valid file 
   }
 });
 
+test('without the in-process reader, unzip output given as a Buffer is decoded before both passes', async () => {
+  const xml = [
+    link('file:///Users/synthetic/Links/unzip-embedded.png', ' StoredState="Embedded"'),
+    link('file:///Users/synthetic/Links/unzip-ok.png'),
+  ].join('');
+  for (const stdout of [Buffer.from(xml), xml]) {
+    const unzip = [], notes = [];
+    const context = load({
+      decodeXMLPath, fileUriToPath,
+      openInProcessZipArchive: async () => null,
+      execFileAsync: async (command, args) => {
+        unzip.push([command, ...args]);
+        if (args[0] === '-l') return { stdout: '     1234  01-02-2026 10:00   Spreads/Spread_1.xml\n' };
+        return { stdout };
+      },
+      extractLinkedAssetsRegex: async () => { throw new Error('unexpected raw-zip fallback'); },
+    }, [], ['extractLinkedAssetsIdml']);
+    const paths = Array.from(await context.extractLinkedAssetsIdml('/synthetic/Layout.idml',
+      { strict: true, onUnresolvedDependency: note => notes.push(note) }));
+    assert.deepEqual(paths, ['/Users/synthetic/Links/unzip-ok.png'], Buffer.isBuffer(stdout) ? 'Buffer' : 'string');
+    assert.deepEqual(notes, []);
+    assert.deepEqual(unzip, [['/usr/bin/unzip', '-l', '/synthetic/Layout.idml'],
+      ['/usr/bin/unzip', '-p', '/synthetic/Layout.idml', 'Spreads/Spread_1.xml']]);
+  }
+});
+
 // --- 5. Redundant scans and one InDesign query per pre-package scan ----------
 
-test('saved-byte scans no longer read .idml or .indd twice', () => {
+test('saved-byte scans no longer read .indd twice; .idml keeps its raw ZIP byte scan', () => {
   const snapshot = /const LINKABLE_EXTS_SNAPSHOT = new Set\((\[[^\]]*\])\);/.exec(main);
   assert.deepEqual(JSON.parse(snapshot[1].replace(/'/g, '"')), ['.ai', '.indd', '.pdf', '.afdesign', '.afpub', '.afphoto']);
   const prePackage = /const LINKED_ASSET_REGEX = \/.+\/gi;\n {2}const LINKABLE_EXTENSIONS = new Set\((\[[^\]]*\])\);/.exec(main);
   assert.ok(prePackage, 'the regex and extension set stay adjacent');
-  assert.deepEqual(JSON.parse(prePackage[1].replace(/'/g, '"')), ['.ai', '.pdf', '.afdesign', '.afpub', '.afphoto']);
+  assert.deepEqual(JSON.parse(prePackage[1].replace(/'/g, '"')), ['.ai', '.idml', '.pdf', '.afdesign', '.afpub', '.afphoto']);
   // The double-check still reads both through extractLinkedAssets, sharing one snapshot.
   assert.match(main, /let inDesignLiveSnapshot = null;\n\s+const loadInDesignLiveSnapshot = query => \(inDesignLiveSnapshot \|\|= query\(\)\);/);
   assert.match(main, /documentScopedOnly: true,\n\s+loadInDesignLiveSnapshot,\n\s+\}\);/);

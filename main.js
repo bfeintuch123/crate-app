@@ -30509,17 +30509,20 @@ async function extractLinkedAssetsIdml(filePath, options = {}) {
       const entryName = typeof entry === 'string' ? entry : entry.path;
       if (linkFreeXml.has(path.posix.normalize(String(entryName).replace(/\\/g, '/')).toLowerCase())) continue;
       try {
+        const raw = archive
+          ? await readInProcessZipTextEntry(archive, filePath, entry)
+          : (await execFileAsync('/usr/bin/unzip', ['-p', filePath, entry], {
+            timeout: 8000, encoding: 'utf8'
+          })).stdout;
+        // Either reader can return a Buffer. Both passes below need a string.
         let data;
-        if (archive) {
-          const raw = await readInProcessZipTextEntry(archive, filePath, entry);
+        if (Buffer.isBuffer(raw)) {
           // latin1 maps each byte to one character, so ASCII markers match
           // exactly where they would after UTF-8 decoding.
           if (!linkMarker.test(raw.toString('latin1'))) continue;
           data = raw.toString('utf8');
         } else {
-          data = (await execFileAsync('/usr/bin/unzip', ['-p', filePath, entry], {
-            timeout: 8000, encoding: 'utf8'
-          })).stdout;
+          data = String(raw ?? '');
           if (!linkMarker.test(data)) continue;
         }
         // An embedded link has no external dependency. Its whole <Link> tag is
@@ -36396,11 +36399,12 @@ end if`;
   // v1.3.36: Extended from .ai-only to full Adobe suite + Affinity.
   // Pattern: if we parse the file format to extract links, those links are
   // always relevant — never filter by date.
-  // .indd and .idml are not scanned here: the double-check below reads them
-  // (live InDesign, else the same saved-byte scan for .indd; XML for .idml).
+  // .indd is not scanned here: the double-check below reads it (live InDesign,
+  // else the same saved-byte scan). .idml stays: its raw ZIP bytes can name a
+  // link outside any XML entry, which the double-check's XML reading cannot see.
   const regexScanStartedAt = Date.now();
   const LINKED_ASSET_REGEX = /(?:\/Users\/|\/Volumes\/)[^\x00-\x1f\x22\x27]+\.(jpg|jpeg|png|gif|webp|svg|pdf|eps|ai|psd|tiff|tif|afdesign|afphoto|afpub|indd|idml|sketch|fig|heic|ttf|otf|woff2|woff|mp4|mov|avi|webm)/gi;
-  const LINKABLE_EXTENSIONS = new Set(['.ai', '.pdf', '.afdesign', '.afpub', '.afphoto']);
+  const LINKABLE_EXTENSIONS = new Set(['.ai', '.idml', '.pdf', '.afdesign', '.afpub', '.afphoto']);
   const linkableFiles = project.files.filter(f => LINKABLE_EXTENSIONS.has(f.ext));
   if (linkableFiles.length > 0) {
     const linkExisting = getNormalizedPathSet(project.files);
