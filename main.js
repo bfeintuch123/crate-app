@@ -25597,68 +25597,66 @@ const PS_DOJAVASCRIPT = `(function() {
   return paths.join('\\n');
 })();`;
 
-const AI_PLACED_ITEM_FALLBACK_JAVASCRIPT = `(function() {
-  var rows = [];
+// Static ES3 source. Only the private script's path enters AppleScript, never
+// document data. An empty result discards the entire attempt before fallback.
+const AI_ACTIVE_SESSION_JAVASCRIPT = String.raw`(function() {
   function clean(value) {
-    if (value === null || value === undefined) return '';
-    return String(value).replace(/[\\r\\n\\t]/g, ' ').replace(/\\s+/g, ' ').trim();
+    return value == null ? '' : String(value).replace(/[\r\n\t]/g, '');
   }
-  function filePath(fileRef) {
-    try {
-      if (!fileRef) return '';
-      if (fileRef.fsName) return clean(fileRef.fsName);
-      if (fileRef.absoluteURI) return clean(fileRef.absoluteURI);
-      return clean(fileRef);
-    } catch (e) {
-      return '';
-    }
-  }
-  function pushStatus(code) {
-    rows.push(['STATUS', code].join('\\t'));
-  }
-  function pushLink(docName, linkedPath, modified, current) {
-    if (!linkedPath) return;
-    rows.push(['LINK', '', clean(docName), linkedPath, modified ? 'true' : 'false', current ? 'true' : 'false'].join('\\t'));
+  function posixPath(value) {
+    if (typeof value !== 'string' || value.charAt(0) !== '/' || clean(value) !== value) return '';
+    return value;
   }
   try {
-    var activeDoc = null;
-    try { activeDoc = app.activeDocument; } catch (e) {}
-    for (var d = 0; d < app.documents.length; d++) {
-      var doc = app.documents[d];
-      var docName = '';
-      var docModified = false;
-      var docCurrent = false;
-      try { docName = clean(doc.name); } catch (e) {}
-      try { docModified = !!doc.modified; } catch (e) {}
-      try { docCurrent = activeDoc && doc === activeDoc; } catch (e) {}
+    var rows = [], placedCount = 0;
+    var documents = app.documents, count = documents.length;
+    if (!count) rows.push('STATUS\tno-documents');
+    var active = count ? app.activeDocument : null;
+    for (var d = 0; d < count; d++) {
+      var doc = documents[d], docName = clean(doc.name), docPath = '';
       try {
-        var placedItems = doc.placedItems;
-        for (var i = 0; i < placedItems.length; i++) {
-          try {
-            var placedFile = placedItems[i].file;
-            var linkedPath = filePath(placedFile);
-            if (linkedPath) {
-              pushLink(docName, linkedPath, docModified, docCurrent);
-            } else {
-              pushStatus('illustrator-placed-item-file-query-failed');
-            }
-          } catch (e) {
-            pushStatus('illustrator-placed-item-file-query-failed');
-          }
+        // Illustrator can supply a plausible fullName for a never-saved document.
+        var parent = doc.path;
+        var parentPath = parent && String(parent) !== '' ? posixPath(parent.fsName) : '';
+        var fullName = parentPath && doc.fullName;
+        if (fullName && fullName.exists === true) {
+          var candidate = posixPath(fullName.fsName);
+          if (candidate.indexOf(parentPath === '/' ? '/' : parentPath + '/') === 0 &&
+              candidate.length > parentPath.length) docPath = candidate;
         }
-      } catch (e) {
-        pushStatus('illustrator-placed-items-query-failed');
+      } catch (unsaved) {}
+      // Illustrator's saved flag is false for both new and dirty documents.
+      var saved = doc.saved;
+      if (typeof saved !== 'boolean') return '';
+      var flags = [!saved, doc === active].join('\t');
+      rows.push(['DOC', docPath, docName, flags].join('\t'));
+      // Keep the pathless DOC so the host closes the scope. Never associate
+      // links by document name, even if it appears to be unique.
+      if (!docPath) continue;
+      var placedItems = doc.placedItems, itemCount = placedItems.length;
+      for (var i = 0; i < itemCount; i++) {
+        var item = placedItems[i];
+        if (item.embedded === true) continue;
+        var linkedPath = posixPath(item.file.fsName);
+        if (!linkedPath) return '';
+        rows.push(['LINK', docPath, docName, linkedPath, flags].join('\t'));
+        placedCount++;
       }
+      if (placedItems.length !== itemCount) return '';
     }
-  } catch (e) {
-    pushStatus('illustrator-placed-items-query-failed');
+    if (documents.length !== count) return '';
+    rows.push(['COMPLETE', count, placedCount].join('\t'));
+    return rows.join('\n');
+  } catch (unavailable) {
+    return '';
   }
-  return rows.join('\\n');
 })();`;
 
-const AI_PLACED_ITEM_FALLBACK_APPLESCRIPT_LITERAL = JSON.stringify(AI_PLACED_ITEM_FALLBACK_JAVASCRIPT);
-
-const AI_ACTIVE_SESSION_APPLESCRIPT = `on crateLiveEvidencePath(candidateValue)
+function buildIllustratorActiveSessionScripts({ resolveScriptPath }) {
+  const scriptName = 'crate-ai-fsName.jsx';
+  return {
+    [scriptName]: AI_ACTIVE_SESSION_JAVASCRIPT,
+    'crate-ai-active-session.applescript': `on crateLiveEvidencePath(candidateValue)
   try
     if candidateValue is missing value then return ""
   end try
@@ -25688,15 +25686,9 @@ const AI_ACTIVE_SESSION_APPLESCRIPT = `on crateLiveEvidencePath(candidateValue)
   return ""
 end crateLiveEvidencePath
 
-on crateIllustratorPlacedItemFallbackRows()
-  try
-    tell application "Adobe Illustrator"
-      return do javascript ${AI_PLACED_ITEM_FALLBACK_APPLESCRIPT_LITERAL}
-    end tell
-  on error
-    return ""
-  end try
-end crateIllustratorPlacedItemFallbackRows
+on crateSafeIllustratorField(fieldText)
+  return not (fieldText contains tab or fieldText contains (ASCII character 13) or fieldText contains linefeed)
+end crateSafeIllustratorField
 
 on crateLiveEvidencePlacedItemPath(pItem)
   set linkedPath to ""
@@ -25738,14 +25730,28 @@ on crateLiveEvidencePlacedItemPath(pItem)
       end try
     end if
   end tell
+  if not my crateSafeIllustratorField(linkedPath) then error "Invalid placed item"
   return linkedPath & tab & usedPathFallback & tab & usedPathTextFallback & tab & usedPathAliasFallback & tab & fileQueryFailed & tab & pathQueryFailed & tab & pathTextQueryFailed & tab & pathAliasQueryFailed
 end crateLiveEvidencePlacedItemPath
 
+try
+  set sessionScript to read (POSIX file ${JSON.stringify(resolveScriptPath(scriptName))}) as «class utf8»
+  with timeout of 5 seconds
+    tell application "Adobe Illustrator"
+      set sessionRows to do javascript sessionScript
+    end tell
+  end timeout
+  if sessionRows is not missing value and sessionRows contains ("COMPLETE" & tab) then return sessionRows
+end try
+
+-- A failed primary read starts a new snapshot. Never append one reader's
+-- links to the other's partially collected rows.
 tell application "Adobe Illustrator"
   try
     set outputLines to {}
     set placedItemCount to 0
     set placedItemFileFailures to 0
+    set usedDirectFileFallback to false
     try
       set documentCount to count of documents
     on error errMsg number errNum
@@ -25785,6 +25791,8 @@ tell application "Adobe Illustrator"
               if aDoc is current document then set docCurrent to "true"
             end try
             if docCurrent is "false" and docPath is not "" and currentDocPath is not "" and docPath is currentDocPath then set docCurrent to "true"
+            if not my crateSafeIllustratorField(docName) then error "Invalid document name"
+            if not my crateSafeIllustratorField(docPath) then error "Invalid document path"
             set end of outputLines to "DOC" & tab & docPath & tab & docName & tab & docModified & tab & docCurrent
             try
               repeat with pItem in every placed item of aDoc
@@ -25814,6 +25822,7 @@ tell application "Adobe Illustrator"
                   set end of outputLines to "STATUS" & tab & "illustrator-placed-item-file-query-failed"
                 end try
                 if fileQueryFailed is "true" then
+                  set usedDirectFileFallback to true
                   set end of outputLines to "STATUS" & tab & "illustrator-placed-item-file-query-failed"
                   set end of outputLines to "STATUS" & tab & "illustrator-placed-item-file-of-query-failed"
                 end if
@@ -25849,18 +25858,9 @@ tell application "Adobe Illustrator"
         set end of outputLines to "ERROR" & tab & "illustrator-document-query-failed"
       end try
       if placedItemFileFailures > 0 then
-        set fallbackRows to my crateIllustratorPlacedItemFallbackRows()
-        if fallbackRows is not "" then
-          set end of outputLines to "STATUS" & tab & "illustrator-placed-item-file-fallback-used"
-          set AppleScript's text item delimiters to linefeed
-          set fallbackLines to text items of fallbackRows
-          repeat with fallbackLine in fallbackLines
-            set fallbackText to fallbackLine as text
-            if fallbackText is not "" then set end of outputLines to fallbackText
-          end repeat
-        else
-          set end of outputLines to "STATUS" & tab & "illustrator-placed-item-file-fallback-failed"
-        end if
+        set end of outputLines to "STATUS" & tab & "illustrator-placed-item-file-fallback-failed"
+      else if placedItemCount > 0 and usedDirectFileFallback is false then
+        set end of outputLines to "STATUS" & tab & "illustrator-placed-item-file-fallback-used"
       end if
     end if
     set end of outputLines to "COMPLETE" & tab & documentCount & tab & placedItemCount
@@ -25872,7 +25872,9 @@ tell application "Adobe Illustrator"
     if errNum is -1712 then set safeReason to "illustrator-query-timeout"
     return "ERROR" & tab & safeReason
   end try
-end tell`;
+end tell`,
+  };
+}
 
 function psDoJavascriptAS(jsFilePath) {
   return `if application "Adobe Photoshop" is running then
@@ -25927,7 +25929,28 @@ function normalizeLiveAppStatusCode(value, fallback = 'illustrator-query-failed'
   return SAFE_LIVE_APP_STATUS_CODES.has(code) ? code : fallback;
 }
 
-function normalizeIllustratorHfsPath(rawPath) {
+function normalizeIllustratorHfsPath(rawPath, liveIllustrator = true) {
+  if (liveIllustrator) {
+    if (typeof rawPath !== 'string' || !rawPath.includes(':')) return { path: null, reason: 'not-hfs-path' };
+    const invalid = { path: null, reason: 'ambiguous-hfs-path' };
+    if (rawPath.length > 4096 || /[\x00-\x1f\x7f-\x9f]/.test(rawPath) ||
+        /^(?:\/|file:|[a-z][\w+.-]*:\/\/)/i.test(rawPath) || /(?:^|[:/])\.\.(?:[:/]|$)/.test(rawPath)) return invalid;
+    // In an HFS component "/" is a literal POSIX colon, never a separator.
+    const parts = rawPath.replace(/:$/, '').split(':').map(part => part.replace(/\//g, ':'));
+    if (parts.length < 2 || parts.some(part => !part.trim() || part === '.' || part === '..')) return invalid;
+    const volume = parts.shift();
+    const mount = '/Volumes/' + volume;
+    const suffix = '/' + parts.join('/');
+    // Only the startup volume aliases /. A same-named file under / must
+    // never take precedence over an offline external volume.
+    let startup = false;
+    try { startup = fs.readlinkSync(mount) === '/'; } catch (_) {}
+    if (!startup && volume === 'Macintosh HD' && !fs.existsSync(mount)) startup = fs.existsSync(suffix);
+    const candidate = startup ? suffix : mount + suffix;
+    return candidate.length <= 4096 ? { path: candidate, reason: null } : invalid;
+  }
+
+  // Preserve the shared parser's original existence checks for InDesign.
   const trimmed = typeof rawPath === 'string' ? rawPath.trim().replace(/:+$/, '') : '';
   if (!trimmed || !trimmed.includes(':')) {
     return { path: null, reason: 'not-hfs-path' };
@@ -25956,7 +25979,11 @@ function normalizeIllustratorHfsPath(rawPath) {
   return { path: null, reason: 'unresolved-hfs-path' };
 }
 
-function normalizeIllustratorEvidencePath(rawPath) {
+function normalizeIllustratorEvidencePath(rawPath, liveIllustrator = false) {
+  const unsafe = value => value.length > 4096 || /[\x00-\x1f\x7f-\x9f]/.test(value) || value.split('/').includes('..');
+  if (liveIllustrator && typeof rawPath === 'string' && (unsafe(rawPath) || unsafe(rawPath.trim()))) {
+    return { path: null, reason: 'invalid-path' };
+  }
   const value = typeof rawPath === 'string' ? rawPath.trim() : '';
   if (!value) return { path: null, reason: 'empty-path' };
   if (value.includes('\0') || value.length > 4096) return { path: null, reason: 'invalid-path' };
@@ -25967,6 +25994,8 @@ function normalizeIllustratorEvidencePath(rawPath) {
 
   if (/^file:/i.test(value)) {
     try {
+      // URL parsing removes dot segments, so validate before conversion too.
+      if (liveIllustrator && unsafe(decodeURIComponent(value))) return { path: null, reason: 'invalid-file-url' };
       const filePath = fileURLToPath(value);
       if (filePath && path.isAbsolute(filePath) && !filePath.includes('\0')) {
         return { path: path.normalize(filePath).replace(/\/+$/, '') || '/', reason: null };
@@ -25976,7 +26005,7 @@ function normalizeIllustratorEvidencePath(rawPath) {
   }
 
   if (value.includes(':')) {
-    return normalizeIllustratorHfsPath(value);
+    return normalizeIllustratorHfsPath(value, liveIllustrator);
   }
 
   return { path: null, reason: 'relative-path' };
@@ -26026,7 +26055,7 @@ function parseIllustratorActiveSessionOutput(output) {
     }
     if (kind === 'DOC' && parts.length === 5 && (parts[3] === 'true' || parts[3] === 'false') && (parts[4] === 'true' || parts[4] === 'false')) {
       const hasDocumentName = parts.length >= 4;
-      const documentPath = normalizeIllustratorEvidencePath(parts[1]);
+      const documentPath = normalizeIllustratorEvidencePath(parts[1], true);
       recordIllustratorPathNormalization(diagnostics, 'doc', documentPath);
       const documentName = hasDocumentName ? sanitizeLiveEvidenceText(parts[2]) : null;
       const modifiedValue = hasDocumentName ? parts[3] : parts[2];
@@ -26041,9 +26070,9 @@ function parseIllustratorActiveSessionOutput(output) {
     }
     if (kind === 'LINK' && parts.length === 6 && (parts[4] === 'true' || parts[4] === 'false') && (parts[5] === 'true' || parts[5] === 'false')) {
       const hasDocumentName = parts.length >= 5;
-      const documentPath = normalizeIllustratorEvidencePath(parts[1]);
+      const documentPath = normalizeIllustratorEvidencePath(parts[1], true);
       const documentName = hasDocumentName ? sanitizeLiveEvidenceText(parts[2]) : null;
-      const linkedPath = normalizeIllustratorEvidencePath(hasDocumentName ? parts[3] : parts[2]);
+      const linkedPath = normalizeIllustratorEvidencePath(hasDocumentName ? parts[3] : parts[2], true);
       recordIllustratorPathNormalization(diagnostics, 'link', linkedPath);
       const modifiedValue = hasDocumentName ? parts[4] : parts[3];
       const currentValue = hasDocumentName && parts.length >= 6 ? parts[5] : null;
@@ -26271,9 +26300,116 @@ function keepEligibleOwnerSourceNames(record, allowed) {
     if (!name || !allowed.has(name.toLowerCase())) delete record[field];
   }
 }
-// One project-file path snapshot per call: the scope check reuses it for every file instead of resolving every
-// project file again, and the loop reuses a project file's own entry. It is not kept after the call returns.
-function getIllustratorScopedProjectView(project, pathOfOverride = null) { if (!project) return project; const pathOf = typeof pathOfOverride === 'function' ? pathOfOverride : normalizeTrackedFilePath; const scope = getIllustratorActivationScope(project.id), hiddenPaths = new Set(scope ? [...scope.baselineDocumentPaths, ...scope.excludedLinkedPaths] : []), hiddenPendingPaths = new Set(), stalePendingFiles = new Set(), scopeAllowedPaths = new Set(); const failedReadingView = createFailedReadingView(project, scope); const projectFilePaths = createIllustratorProjectFilePathSnapshot(Array.isArray(project.files) ? [...project.files] : [], pathOf), scopeObservation = { projectFilePaths }; let fileIndex = 0; for (const file of [...(project.files || []), ...(project.pendingFiles || [])]) { const known = projectFilePaths.entries[fileIndex], knownPath = projectFilePaths.paths[fileIndex++], filePath = known && known.file === file && known.rawPath === file?.path ? knownPath : pathOf(file?.path); if ((project.pendingFiles || []).includes(file) && !isCurrentWatchSessionPendingFile(project, file)) { hiddenPaths.add(filePath); hiddenPendingPaths.add(filePath); stalePendingFiles.add(file); } else if (!isIllustratorScopedFileAllowed(project, file, scopeObservation) && !isShownWhileReadingsFail(failedReadingView, scope, file)) hiddenPaths.add(filePath); else if (hiddenPaths.has(filePath) && !hiddenPendingPaths.has(filePath) && getScopedFileAppFamily(project, file) === 'illustrator') scopeAllowedPaths.add(filePath); } hiddenPaths.delete(null); if (!hiddenPaths.size) return project;
+// There is no project-wide revision. Both the store and callers may edit
+// nested rows in place, and the filter follows references anywhere in the
+// graph. Compare ordered keys, identities (including aliases) and values.
+// Bypass unusual or oversized graphs instead of trusting a partial snapshot.
+function illustratorViewSnapshot(project, scope, view) {
+  const state = [scope, scope?.revision, scope?.activationToken, scope?.status, scope?.baselineFlag];
+  if (scope) {
+    for (const key of ILLUSTRATOR_SCOPE_SET_KEYS) {
+      state.push(scope[key], scope[key].size);
+      for (const value of scope[key]) state.push(value);
+    }
+  }
+  // Trust checks also consult session evidence and other projects' outputs.
+  const evidence = currentSessionFilesystemEvidenceByProject.get(project.id);
+  state.push(watchingActivationTokens.get(project.id), evidence, evidence?.size);
+  if (evidence) for (const [key, token] of evidence) state.push(key, token);
+  if (!store || typeof store.get !== 'function') return null;
+  const outputs = getKnownPackageOutputPaths(typeof store.getProjectOutputPaths === 'function'
+    ? undefined : store.get('projects', []));
+  state.push(outputs.length);
+  for (const output of outputs) state.push(output);
+
+  const seen = new Set();
+  function record(value, depth) {
+    if (depth > 128 || state.length > 250000 || typeof value === 'function') return false;
+    state.push(value);
+    if (!value || typeof value !== 'object' || seen.has(value)) return true;
+    seen.add(value);
+    const prototype = Object.getPrototypeOf(value);
+    if (prototype !== (Array.isArray(value) ? Array.prototype : Object.prototype) || Object.getOwnPropertySymbols(value).length) return false;
+    const keys = Object.getOwnPropertyNames(value);
+    state.push(keys.length);
+    for (const key of keys) {
+      const field = Object.getOwnPropertyDescriptor(value, key);
+      state.push(key, field.enumerable);
+      if (!('value' in field) || !record(field.value, depth + 1)) return false;
+    }
+    return true;
+  }
+  return record(project, 0) && record(view, 0) ? state : null;
+}
+
+function memoizeIllustratorViews(build, runWithRealpaths) {
+  const views = new WeakMap();
+  function readDefault(project, scope) {
+    const previous = views.get(project);
+    if (previous) {
+      const state = illustratorViewSnapshot(project, scope, previous.view);
+      if (state && state.length === previous.state.length &&
+          state.every((value, i) => Object.is(value, previous.state[i]))) {
+        // Aliases can change even when no project or scope field has changed.
+        // Re-resolve every input used by the earlier synchronous projection.
+        let current = true;
+        for (const [raw, normalized] of previous.paths) {
+          if (normalizeTrackedFilePath(raw) !== normalized) { current = false; break; }
+        }
+        if (current) return previous.view;
+      }
+      views.delete(project);
+    }
+    const view = build(project, normalizeTrackedFilePath, scope);
+    // Retain only a comparison snapshot. Never install it as a resolver.
+    const paths = Array.from(normalizeTrackedFilePath.turnMemo);
+    const state = illustratorViewSnapshot(project, scope, view);
+    if (state) views.set(project, { state, paths, view });
+    return view;
+  }
+  // Share fresh alias checks with a rebuild in this synchronous call. Membership's
+  // resolver also needs this memo for helpers that normalize paths directly,
+  // but its closure must never share a projected view across calls.
+  return (project, scope, pathOf) => runWithRealpaths(() => pathOf === normalizeTrackedFilePath
+    ? readDefault(project, scope)
+    : build(project, pathOf, scope));
+}
+
+const readIllustratorScopedView = memoizeIllustratorViews(buildIllustratorScopedProjectView, withRealpathTurnMemo);
+
+function getIllustratorScopedProjectView(project, pathOfOverride = null) {
+  if (!project) return project;
+  const scope = getIllustratorActivationScope(project.id);
+  const pathOf = typeof pathOfOverride === 'function' ? pathOfOverride : normalizeTrackedFilePath;
+  // Never capture a caller's existing realpath memo.
+  if (normalizeTrackedFilePath.turnMemo) {
+    return buildIllustratorScopedProjectView(project, pathOf, scope);
+  }
+  return readIllustratorScopedView(project, scope, pathOf);
+}
+
+function buildIllustratorScopedProjectView(project, pathOf, scope) {
+  const hiddenPaths = new Set(scope ? [...scope.baselineDocumentPaths, ...scope.excludedLinkedPaths] : []);
+  const hiddenPendingPaths = new Set(), stalePendingFiles = new Set(), scopeAllowedPaths = new Set();
+  const failedReadingView = createFailedReadingView(project, scope);
+  const projectFilePaths = createIllustratorProjectFilePathSnapshot(Array.isArray(project.files) ? [...project.files] : [], pathOf);
+  const scopeObservation = { projectFilePaths };
+  let fileIndex = 0;
+  for (const file of [...(project.files || []), ...(project.pendingFiles || [])]) {
+    const known = projectFilePaths.entries[fileIndex], knownPath = projectFilePaths.paths[fileIndex++];
+    const filePath = known && known.file === file && known.rawPath === file?.path ? knownPath : pathOf(file?.path);
+    if ((project.pendingFiles || []).includes(file) && !isCurrentWatchSessionPendingFile(project, file)) {
+      hiddenPaths.add(filePath);
+      hiddenPendingPaths.add(filePath);
+      stalePendingFiles.add(file);
+    } else if (!isIllustratorScopedFileAllowed(project, file, scopeObservation) && !isShownWhileReadingsFail(failedReadingView, scope, file)) {
+      hiddenPaths.add(filePath);
+    } else if (hiddenPaths.has(filePath) && !hiddenPendingPaths.has(filePath) && getScopedFileAppFamily(project, file) === 'illustrator') {
+      scopeAllowedPaths.add(filePath);
+    }
+  }
+  hiddenPaths.delete(null);
+  if (!hiddenPaths.size) return project;
   const nodePaths = new Map(), ledgerPaths = new Map(); for (const hiddenPath of hiddenPaths) { nodePaths.set(createNodeId(NODE_TYPES.FILE, { normalizedPath: hiddenPath }), hiddenPath); const ledgerId = getLiveEvidenceKeyHash(hiddenPath); if (ledgerId) ledgerPaths.set(ledgerId, hiddenPath); } for (const [id, node] of Object.entries(project.provenance?.nodes || {})) { const nodePath = normalizeTrackedFilePath(node?.path || node?.normalizedPath); if (hiddenPaths.has(nodePath)) { nodePaths.set(id, nodePath); if (typeof node?.id === 'string') nodePaths.set(node.id, nodePath); } }
   const hiddenEntries = new WeakMap(), records = [], infos = [], infoByObject = new WeakMap(), markHidden = (parent, key) => { if (!parent) return false; let keys = hiddenEntries.get(parent); if (!keys) hiddenEntries.set(parent, keys = new Set()); const fresh = !keys.has(key); keys.add(key); return fresh; }, isHidden = (parent, key) => !!hiddenEntries.get(parent)?.has(key); let collected = 0; const collect = (value, parent, key, ancestors) => { if (!Array.isArray(value) && !isRecord(value)) return; if (++collected > 50000 || ancestors.has(value)) { markHidden(parent, key); return; } if (isScopedRecord(value)) records.push({ item: value, parent, key }); ancestors.add(value); try { for (const [childKey, child] of Object.entries(value)) { if (path.isAbsolute(childKey) && hiddenPaths.has(normalizeTrackedFilePath(childKey))) markHidden(value, childKey); else collect(child, value, childKey, ancestors); } } catch (_) { markHidden(parent, key); } finally { ancestors.delete(value); } }; for (const [key, value] of Object.entries(project)) collect(value, project, key, new Set());
   for (const entry of records) { const families = getScopedRecordFamilies(entry.item); if ((project.files || []).includes(entry.item) || (project.pendingFiles || []).includes(entry.item)) { const family = getScopedFileAppFamily(project, entry.item); if (family) families.add(family); } const info = { families, primaryPath: scopedRecordPrimaryPath(entry.item, entry.key, nodePaths, ledgerPaths), authorized: false, entry }; infos.push(info); infoByObject.set(entry.item, info); } const allowedPaths = new Set(scopeAllowedPaths); for (const info of infos) if (!stalePendingFiles.has(info.entry.item) && hiddenPaths.has(info.primaryPath) && !info.families.has('illustrator') && (info.families.size || isExplicitUserCapturedFile(info.entry.item))) allowedPaths.add(info.primaryPath); for (const info of infos) info.authorized = !stalePendingFiles.has(info.entry.item) && allowedPaths.has(info.primaryPath) && ((scopeAllowedPaths.has(info.primaryPath) && info.families.size === 1 && info.families.has('illustrator')) || (!info.families.has('illustrator') && info.families.size > 0) || isExplicitUserCapturedFile(info.entry.item) || (info.entry.item.type === NODE_TYPES.FILE && info.families.size === 0)); const retainingOwnersFor = createRetainedSharedIllustratorOwnerLookup(project, scope, hiddenPaths); for (const info of infos) info.retainingOwners = retainingOwnersFor(info.entry.item).map(file => infoByObject.get(file)).filter(Boolean); const hasVisibleRetainingOwner = info => info.retainingOwners.some(owner => !isHidden(owner.entry.parent, owner.entry.key));
@@ -26471,7 +26607,12 @@ async function queryIllustratorActiveState(projectId, activationToken, accountCu
   const running = await isIllustratorRunningForLiveEvidence(projectId, activationToken, accountCurrent); if (running === null || !stillCurrent()) return { stale: true };
   if (running === 'failed') return { running: true, errorCategory: 'illustrator-query-failed', activeState: parseIllustratorActiveSessionOutput('') };
   if (!running) return { running: false, activeState: parseIllustratorActiveSessionOutput('STATUS\tno-documents\nCOMPLETE\t0\t0') };
-  try { const { stdout } = await runOsascriptInPrivateTemp(() => ({ 'crate-ai-active-session.applescript': AI_ACTIVE_SESSION_APPLESCRIPT }), 'crate-ai-active-session.applescript', { timeout: 10000, encoding: 'utf8', isCurrent: stillCurrent });
+  try {
+    const { stdout } = await runOsascriptInPrivateTemp(options =>
+      typeof buildIllustratorActiveSessionScripts === 'function'
+        ? buildIllustratorActiveSessionScripts(options)
+        : { 'crate-ai-active-session.applescript': AI_ACTIVE_SESSION_APPLESCRIPT },
+    'crate-ai-active-session.applescript', { timeout: 10000, encoding: 'utf8', isCurrent: stillCurrent });
     if (!stillCurrent()) return { stale: true }; return { running: true, outputEmpty: !String(stdout || '').trim(), activeState: parseIllustratorActiveSessionOutput(stdout) }; }
   catch (error) { if (!stillCurrent()) return { stale: true }; logLiveAppEvidenceUnavailable('Illustrator', error); return { running: true, errorCategory: getSafeLiveAppUnavailableReason(error), activeState: parseIllustratorActiveSessionOutput('') }; }
 }
