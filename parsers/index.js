@@ -132,7 +132,7 @@ function getParserInfo(extOrPath) {
     // If extractAssets throws an Error that says "not yet implemented" or "requires:",
     // it's a stub
     // We can't actually call it here, so check for known stub classes
-    if (ParserClass === AfterEffectsParser || ParserClass === FigmaParser) {
+    if (ParserClass === FigmaParser) {
       implemented = false;
     }
   } catch (e) {
