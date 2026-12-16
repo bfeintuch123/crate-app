@@ -148,6 +148,68 @@ test('Egg! checks fullpath and skips self references before checking existence',
   assert.equal(checks.mock.callCount(), 0);
 });
 
+test('Egg! rejects ambiguous roots, parent segments and self links before checking existence', async t => {
+  const file = project(t, '');
+  const rejected = [
+    '//System/Synthetic/a.png', '//Library/Synthetic/b.png', '/',
+    '/Users/designer/../System/Synthetic/a.png', '/Users/designer/footage/..',
+    '/./System/Synthetic/c.png', path.dirname(file) + '/./project.aep',
+  ];
+  fs.writeFileSync(file, egg(
+    ...rejected.flatMap(p => [alas(p), alias(p, '/'), alias(p, '')]),
+    alias('../Library/Synthetic/b.png', '/Users/designer'),
+    alias('clip.mov', '//Volumes/Synthetic'),
+    alias('clip.mov', '/Volumes/Edit/../Synthetic'),
+  ));
+  const parser = new AfterEffectsParser();
+  const checks = t.mock.method(parser, 'fileExists', () => false);
+  assert.deepEqual(await parser.extractAssets(file), []);
+  assert.equal(checks.mock.callCount(), 0);
+});
+
+test('Als2 keeps a valid binary fallback when JSON path validation fails', async t => {
+  const file = project(t, egg(
+    list('Als2', alas('//System/Synthetic/a.png'), alias('clips/shot.mov', '/Volumes/Edit')),
+    list('Als2', alias('nested.aep', '/Volumes/Edit'), alas('/Users/designer/../clip.mov')),
+  ));
+  const parser = new AfterEffectsParser();
+  parser.fileExists = () => false;
+  assert.deepEqual(await parser.extractAssets(file), [
+    { path: '/Volumes/Edit/clips/shot.mov', source: 'aep-alis', exists: false },
+    { path: '/Volumes/Edit/nested.aep', source: 'aep-project-ref', exists: false },
+  ]);
+});
+
+test('root aliases accept both relative and absolute user paths', async t => {
+  const clip = '/Users/designer/footage/clip.mov';
+  const parser = new AfterEffectsParser();
+  parser.fileExists = () => false;
+  for (const target of [clip.slice(1), clip]) {
+    const file = project(t, egg(alias(target, '/')));
+    assert.deepEqual(await parser.extractAssets(file), [
+      { path: clip, source: 'aep-alis', exists: false },
+    ]);
+  }
+});
+
+test('Egg! uses the normalized path for filtering, existence caching and output', async t => {
+  const file = project(t, '');
+  const dir = path.dirname(file);
+  const media = path.join(dir, 'footage', 'clip.mov');
+  fs.mkdirSync(path.dirname(media));
+  fs.writeFileSync(media, 'synthetic media');
+  fs.writeFileSync(file, egg(alas(dir + '/footage/./clip.mov'), alias('clip.mov', dir + '/./footage')));
+  const parser = new AfterEffectsParser();
+  // Admit only the synthetic file, including on Macs with a private temp directory.
+  const filter = t.mock.method(parser, 'isUserPath', p => p === media);
+  const checks = t.mock.method(parser, 'fileExists');
+  assert.deepEqual(await parser.extractAssets(file), [
+    { path: media, source: 'aep-alas', exists: true },
+  ]);
+  assert.deepEqual(filter.mock.calls.map(call => call.arguments[0]), [media, media]);
+  assert.equal(checks.mock.callCount(), 1);
+});
+
 test('Egg! respects parent boundaries, truncated records and odd padding', async t => {
   const clip = alas('/Users/Test/clip.mov');
   const odd = chunk('Data', Buffer.from('abc'));

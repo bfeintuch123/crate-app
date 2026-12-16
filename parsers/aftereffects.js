@@ -44,6 +44,18 @@ function jsonPath(data) {
   }
 }
 
+// Check raw components before join or normalize can erase ambiguous roots or parent segments.
+function invalidPath(value) {
+  return typeof value !== 'string' || /[\x00-\x1f\x7f]/.test(value) ||
+    value.startsWith('//') || /(?:^|\/)\.\.(?:\/|$)/.test(value);
+}
+
+function normalizeLinkedPath(value) {
+  if (invalidPath(value) || !path.posix.isAbsolute(value)) return null;
+  const normalized = path.posix.normalize(value);
+  return normalized === '/' || invalidPath(normalized) ? null : normalized;
+}
+
 function aliasPath(data) {
   if (data.length < 8) return null;
   const end = data.readUInt16BE(4);
@@ -63,9 +75,18 @@ function aliasPath(data) {
     if (tag === 18) target = data.toString('utf8', start, start + length);
     if (tag === 19) mount = data.toString('utf8', start, start + length);
   }
-  if (!target || /[\x00-\x1f\x7f]/.test(target + mount)) return null;
-  if (!mount || target === mount || target.startsWith(mount + '/')) return target;
-  return path.posix.join(mount, target);
+  if (!target || invalidPath(target) || invalidPath(mount)) return null;
+  target = path.posix.normalize(target);
+  if (target === '/') return null;
+  if (mount) {
+    if (!path.posix.isAbsolute(mount)) return null;
+    mount = path.posix.normalize(mount);
+    if (mount !== '/') mount = mount.replace(/\/$/, '');
+    if (mount === '/' || (target !== mount && !target.startsWith(mount + '/'))) {
+      target = path.posix.join(mount, target);
+    }
+  }
+  return normalizeLinkedPath(target);
 }
 
 function walkProject(fd, end, emit) {
@@ -125,6 +146,7 @@ function scanLegacy(content, emit) {
 
 class AfterEffectsParser extends BaseParser {
   async extractAssets(filePath) {
+    const resolvedFilePath = path.resolve(filePath);
     let fd;
     try {
       fd = fs.openSync(filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
@@ -137,12 +159,11 @@ class AfterEffectsParser extends BaseParser {
     let legacy = false;
     const existence = new Map();
     const emit = (linkedPath, source) => {
-      if (typeof linkedPath !== 'string' || !path.posix.isAbsolute(linkedPath) ||
-          /[\x00-\x1f\x7f]/.test(linkedPath) || linkedPath === filePath ||
-          !this.isUserPath(linkedPath)) return false;
-      if (/\.(?:aep|aet|aepx)$/i.test(linkedPath)) source = 'aep-project-ref';
-      if (!existence.has(linkedPath)) existence.set(linkedPath, this.fileExists(linkedPath));
-      this.appendAsset(assets, { path: linkedPath, source, exists: existence.get(linkedPath) });
+      const normalized = normalizeLinkedPath(linkedPath);
+      if (!normalized || normalized === resolvedFilePath || !this.isUserPath(normalized)) return false;
+      if (/\.(?:aep|aet|aepx)$/i.test(normalized)) source = 'aep-project-ref';
+      if (!existence.has(normalized)) existence.set(normalized, this.fileExists(normalized));
+      this.appendAsset(assets, { path: normalized, source, exists: existence.get(normalized) });
       return true;
     };
 
