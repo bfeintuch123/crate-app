@@ -118,7 +118,40 @@ class FigmaNetworkError extends Error {
     this.reason = reason || 'request-failed';
     this._crateFigmaNetworkSafe = true;
     if (details && details.sizeFacts) this.sizeFacts = details.sizeFacts;
+    // A boolean only: the connection was reset or closed by the peer.  The
+    // raw error, its code and its message are never kept.
+    if (details && details.connectionReset === true) this.connectionReset = true;
   }
+}
+
+// Errors that mean the peer reset or closed the connection mid-request.  A
+// timeout (ETIMEDOUT, an abort), a DNS or TLS failure or any other error is
+// not one of them.
+const CONNECTION_RESET_CODES = new Set(['ECONNRESET', 'EPIPE', 'ECONNABORTED', 'ERR_SOCKET_CLOSED']);
+const NON_RESET_ERROR_NAMES = new Set(['AbortError', 'TimeoutError']);
+const NON_RESET_MESSAGE = /\b(?:abort(?:ed)?|time(?:d)?[ -]?out|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|getaddrinfo|dns|tls|ssl|certificate|cert)\b/i;
+
+function hasErrorCode(candidate) {
+  return candidate.code !== undefined && candidate.code !== null && candidate.code !== '';
+}
+
+// An explicit classification that is not a reset (an abort or timeout name,
+// any error code other than a reset code, or a message that names a timeout,
+// abort, DNS or TLS failure) wins over everything else, on the error and on
+// its cause.  The "socket hang up" text counts only when neither carries a
+// code.
+function isConnectionResetError(error) {
+  if (!error || typeof error !== 'object') return false;
+  const candidates = [error, error.cause].filter(candidate => candidate && typeof candidate === 'object');
+  for (const candidate of candidates) {
+    if (NON_RESET_ERROR_NAMES.has(candidate.name)) return false;
+    if (hasErrorCode(candidate) && !(typeof candidate.code === 'string' && CONNECTION_RESET_CODES.has(candidate.code))) {
+      return false;
+    }
+    if (typeof candidate.message === 'string' && NON_RESET_MESSAGE.test(candidate.message)) return false;
+  }
+  if (candidates.some(hasErrorCode)) return true;
+  return typeof error.message === 'string' && /\bsocket hang up\b/i.test(error.message);
 }
 
 function createByteBudget(maxBytes, timeoutMs = null) {
@@ -411,6 +444,7 @@ async function fetchBufferWithLimits({
   } catch (error) {
     if (error && error._crateFigmaNetworkSafe) throw error;
     if (error && error.name === 'AbortError') throw new FigmaNetworkError('timeout');
+    if (isConnectionResetError(error)) throw new FigmaNetworkError('request-failed', { connectionReset: true });
     throw new FigmaNetworkError('request-failed');
   } finally {
     clearTimeout(timeoutId);

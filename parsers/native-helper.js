@@ -412,6 +412,18 @@ class NativeHelperClient {
     return this.call('clone_verified_file', params, timeoutMs);
   }
 
+  listFonts(timeoutMs = 10_000) {
+    return this.call('list_fonts', {}, timeoutMs);
+  }
+
+  resolveFonts(names, timeoutMs = 10_000) {
+    if (!Array.isArray(names) || names.length > 2000 ||
+        names.some(name => typeof name !== 'string' || !name || name.length > 255 || name.includes('\0'))) {
+      return Promise.reject(new Error('invalid_font_request'));
+    }
+    return this.call('resolve_fonts', { names }, timeoutMs);
+  }
+
   runningApps(keywords = [], timeoutMs = 3000, { caseSensitive = false } = {}) {
     return this.call('running_apps', { keywords, caseSensitive: Boolean(caseSensitive) }, timeoutMs);
   }

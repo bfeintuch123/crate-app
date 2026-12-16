@@ -3726,6 +3726,7 @@ let figmaConnectionGeneration = 0;
 
 function advanceFigmaConnectionGeneration() {
   figmaConnectionGeneration += 1;
+  figmaQuotaRecordsCache = null;
   // Link checks started for the previous connection stop and write nothing,
   // and no progress row of the old connection stays on screen.
   cancelFigmaConnectPreflights();
@@ -3893,7 +3894,7 @@ function buildFigmaSessionSnapshotKeepingVersionNotes(project, settings = {}) {
 // A watching project whose link check passed (or that waits for Figma)
 // polls.
 function startFigmaPollingAfterLinkCheck(projectId) {
-  const current = getProjects().find(item => item.id === projectId);
+  const current = getProjectByIdFast(projectId);
   if (current && current.status === 'watching' && projectHasFigmaTrackedFiles(current) && !figmaPollers.has(projectId)) {
     const activationToken = getActiveWatchingActivationToken(projectId);
     if (activationToken !== null) startFigmaPolling(projectId, activationToken);
@@ -3930,7 +3931,7 @@ function startFigmaConnectPreflights() {
   const checkProject = async (projectId) => {
     try {
       if (!isCurrent()) return;
-      const project = getProjects().find(item => item.id === projectId);
+      const project = getProjectByIdFast(projectId);
       if (!project || !projectHasFigmaTrackedFiles(project)) return;
       // No link check is sent while Figma asked Crate to wait (Neon B2,
       // Fable F5).
@@ -3947,9 +3948,9 @@ function startFigmaConnectPreflights() {
       if (!isCurrent()) return;
       await waitForFigmaScopeUpdatesIdle(projectId, controller.signal);
       if (!isCurrent()) return;
-      const committed = getProjects().find(item => item.id === projectId);
+      const committed = getProjectByIdFast(projectId);
       if (!committed || getFigmaLinkSignature(committed) !== linkSignature) return;
-      const latest = getProjects().find(item => item.id === projectId);
+      const latest = getProjectByIdFast(projectId);
       if (!latest || !projectHasFigmaTrackedFiles(latest)) return;
       if (!preflight.success) {
         if (preflight.error === 'figma_check_cancelled') return;
@@ -5659,7 +5660,7 @@ function figmaScopeRank(scope) {
 }
 
 function ensureProjectFigmaSession(projectId) {
-  const project = getProjects().find(p => p.id === projectId);
+  const project = getProjectByIdFast(projectId);
   if (!project) return null;
 
   const existingSession = project.figmaSession;
@@ -9436,6 +9437,7 @@ const FILE_VISUAL_SNAPSHOT_COPY_CHUNK_BYTES = 64 * 1024;
 const FILE_VISUAL_ID_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 const FILE_VISUAL_REVISION_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 const FILE_VISUAL_TYPE_ICON_CACHE_CAPACITY = 64;
+const WORKSPACE_REVISION_CACHE_CAPACITY = 4096;
 const FILE_VISUAL_SAFE_RASTER_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.bmp']);
 const fileVisualIdentitySecret = crypto.randomBytes(32);
 const fileVisualTypeIconCache = new Map();
@@ -9520,7 +9522,7 @@ function createFigmaSourceIdentity(projectId, figmaFileKey) {
     .digest('base64url');
 }
 
-function createProjectFileVisualRevisionFromStat(projectId, file, stat = null) {
+function createProjectFileVisualRevisionFromStat(projectId, file, stat = null, memo = null) {
   const authoritativeKey = getAssetReviewExclusionKey(file);
   if (typeof projectId !== 'string' || !projectId || typeof authoritativeKey !== 'string' || !authoritativeKey) {
     return null;
@@ -9547,24 +9549,32 @@ function createProjectFileVisualRevisionFromStat(projectId, file, stat = null) {
       String(stat.ctimeNs)
     );
   }
-  return crypto.createHmac('sha256', fileVisualIdentitySecret)
-    .update(revisionParts.join('\0'))
-    .digest('base64url');
+  // Compare the exact HMAC input, including row metadata. A cached digest
+  // never replaces a fresh lstat or grants authority to read a file.
+  const input = revisionParts.join('\0');
+  const cached = memo?.previous?.get(authoritativeKey);
+  const revision = cached && cached.path === file.path && cached.input === input
+    ? cached.revision
+    : crypto.createHmac('sha256', fileVisualIdentitySecret).update(input).digest('base64url');
+  if (memo && memo.next.size < WORKSPACE_REVISION_CACHE_CAPACITY) {
+    memo.next.set(authoritativeKey, { path: file.path, input, revision });
+  }
+  return revision;
 }
 
-async function createProjectFileVisualRevision(projectId, file) {
-  if (isDeferredFigmaAssetFile(file)) return createProjectFileVisualRevisionFromStat(projectId, file);
+async function createProjectFileVisualRevision(projectId, file, memo = null) {
+  if (isDeferredFigmaAssetFile(file)) return createProjectFileVisualRevisionFromStat(projectId, file, null, memo);
   const ext = (file?.ext || path.extname(file?.path || file?.name || '') || '').toLowerCase();
   if (
     !FILE_VISUAL_SAFE_RASTER_EXTENSIONS.has(ext) ||
     typeof file?.path !== 'string' ||
     !path.isAbsolute(file.path)
-  ) return createProjectFileVisualRevisionFromStat(projectId, file);
+  ) return createProjectFileVisualRevisionFromStat(projectId, file, null, memo);
   try {
     const stat = await fs.promises.lstat(file.path, { bigint: true });
-    return createProjectFileVisualRevisionFromStat(projectId, file, stat);
+    return createProjectFileVisualRevisionFromStat(projectId, file, stat, memo);
   } catch (_) {
-    return createProjectFileVisualRevisionFromStat(projectId, file);
+    return createProjectFileVisualRevisionFromStat(projectId, file, null, memo);
   }
 }
 
@@ -9647,7 +9657,7 @@ async function createRendererFilePresentation(project, file, membership = getWor
     sourceRecoveryAllowed: await isFailedRequiredAssetBaselineSource(project, file),
     excluded: isAssetReviewFileExcluded(project, file, exclusionContext),
     visualIdentity: createProjectFileVisualIdentity(project.id, file),
-    visualRevision: await createProjectFileVisualRevision(project.id, file),
+    visualRevision: await createProjectFileVisualRevision(project.id, file, options?.revisionMemo),
   };
 }
 
@@ -9760,23 +9770,31 @@ async function getProjectAssetWorkspace(projectId, retryCount = 0) {
   const presentedFiles = [...(scopedProject.files || []), ...(scopedProject.pendingFiles || [])];
   const diskInput = captureWorkingSourcePresentationDiskInput(presentedFiles, membership, postSelectionPathOf);
   const figmaSourceIdentityCache = new Map();
+  const previousCache = fileVisualProjectCache.get(projectId);
+  const revisionMemo = {
+    previous: previousCache?.epoch === cacheEpoch && previousCache.generation === cacheGeneration &&
+      previousCache.accountGeneration === workspaceAccountGeneration && previousCache.illustratorScope === illustratorScope
+      ? previousCache.revisions : null,
+    next: new Map(),
+  };
   const presentationOptions = {
+    revisionMemo,
     pathOf: postSelectionPathOf,
     exclusionContext: postSelectionExclusionContext,
     figmaSourceIdentityCache,
   };
-  const files = await Promise.all((scopedProject.files || []).map(async (file, sourceIndex) => ({
+  const files = await mapWorkspaceRows(scopedProject.files || [], async (file, sourceIndex) => ({
     ...(await createRendererFilePresentation(project, file, membership, attribution, presentationOptions)),
     sourceIndex,
-  })));
-  const pendingFiles = await Promise.all((scopedProject.pendingFiles || []).map(async (file, sourceIndex) => ({
+  }));
+  const pendingFiles = await mapWorkspaceRows(scopedProject.pendingFiles || [], async (file, sourceIndex) => ({
     ...(await createRendererFilePresentation(project, file, membership, attribution, presentationOptions)),
     sourceIndex,
-  })));
+  }));
   // Excluded Needs Review records: Excluded rows of Added origin with one [+].
   // They are never working files or package members until Include accepts them.
   const excludedPendingEntries = getProjectedExcludedPendingEntries(project, scopedProject);
-  const excludedPendingFiles = await Promise.all(excludedPendingEntries.map(async (entry, sourceIndex) => ({
+  const excludedPendingFiles = await mapWorkspaceRows(excludedPendingEntries, async (entry, sourceIndex) => ({
     ...(await createRendererFilePresentation(project, entry, membership, null, presentationOptions)),
     assetOrigin: 'added',
     projectRole: 'asset',
@@ -9789,7 +9807,7 @@ async function getProjectAssetWorkspace(projectId, retryCount = 0) {
     // shows its type badge instead of a thumbnail.
     visualRevision: null,
     sourceIndex,
-  })));
+  }));
   const visualRecords = new Map();
   for (const [index, file] of (scopedProject.files || []).entries()) {
     const presentation = files[index];
@@ -9865,6 +9883,8 @@ async function getProjectAssetWorkspace(projectId, retryCount = 0) {
       files: projectFiles,
       pendingFiles: projectPendingFiles,
       illustratorScope,
+      accountGeneration: workspaceAccountGeneration,
+      revisions: revisionMemo.next,
       visualRecords,
     });
   }
@@ -9927,6 +9947,35 @@ async function getProjectAssetWorkspace(projectId, retryCount = 0) {
       getExistingAssetsDecisionPresentation(currentProject, watchMembership, postPresentationExclusionContext, postPresentationPathOf)
     )),
   };
+}
+
+// Share the limit across overlapping workspace requests. Queue at most
+// 32 workers per request, regardless of the number of rows.
+const WORKSPACE_ROW_CONCURRENCY = 32;
+const workspaceRowWaiters = [];
+let activeWorkspaceRows = 0;
+
+async function mapWorkspaceRows(source, present) {
+  // Snapshot the same rows Array.map would have scheduled before the first await.
+  const rows = source.slice();
+  const output = new Array(rows.length);
+  let next = 0;
+  async function worker() {
+    while (next < rows.length) {
+      const index = next++;
+      if (activeWorkspaceRows < WORKSPACE_ROW_CONCURRENCY) activeWorkspaceRows++;
+      else await new Promise(resolve => workspaceRowWaiters.push(resolve));
+      try {
+        output[index] = await present(rows[index], index);
+      } finally {
+        const resume = workspaceRowWaiters.shift();
+        if (resume) resume();
+        else activeWorkspaceRows--;
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(rows.length, WORKSPACE_ROW_CONCURRENCY) }, worker));
+  return output;
 }
 
 function encodeBoundedFileVisual(image) {
@@ -12364,11 +12413,14 @@ function launchFigmaStreamReaderProcess() {
   };
 }
 
+let warmFigmaReaderLauncher = null;
+
 function configureFigmaStreamReader() {
   if (!utilityProcess || typeof utilityProcess.fork !== 'function') return false;
   try {
-    const { configureFigmaStreamReaderLauncher } = require('./parsers/figma');
-    configureFigmaStreamReaderLauncher(launchFigmaStreamReaderProcess);
+    const { configureFigmaStreamReaderLauncher, createWarmFigmaReaderLauncher } = require('./parsers/figma');
+    warmFigmaReaderLauncher ??= createWarmFigmaReaderLauncher(launchFigmaStreamReaderProcess);
+    configureFigmaStreamReaderLauncher(warmFigmaReaderLauncher);
     return true;
   } catch (_) {
     console.warn('[crate][figma] streaming reader could not be configured');
@@ -16298,7 +16350,7 @@ const scanOnSaveTimers = new Map(), psdSaveScans = new Map();
 const scanOnSavePresentationTimers = new Map(); // key -> setTimeout id
 
 // Illustrator writes one save as a burst of change events; scan once it settles.
-const scanOnSaveIllustratorTimers = new Map(); // key -> pending save scan
+const scanOnSaveIllustratorTimers = new Map(), illustratorSaveScans = new Map();
 const SAVE_SCAN_DEBOUNCE_MS = 2000;
 const ILLUSTRATOR_SAVE_SCAN_DEBOUNCE_MS = 1500;
 
@@ -18123,6 +18175,58 @@ function createFigmaAssetCacheFileName(fileName, identityKey) {
   return safeName.substring(0, 100);
 }
 
+// Package hydration only: a CDN answer of 5xx, or a connection the peer
+// reset, is tried again at most twice, after a short jittered wait.  Never a
+// timeout, an abort, a stale run, a spent batch budget or any 4xx.  The wait
+// must end well before the batch deadline (otherwise no retry), so a retry
+// never stretches the batch.
+const FIGMA_CDN_TRANSIENT_RETRY_DELAYS_MS = Object.freeze([250, 750]);
+const FIGMA_CDN_TRANSIENT_RETRY_MIN_REMAINING_MS = 1000;
+
+function isFigmaCdnTransientStatus(status) {
+  return Number.isInteger(status) && status >= 500 && status <= 599;
+}
+
+function isFigmaCdnConnectionReset(error) {
+  return !!(error && error._crateFigmaNetworkSafe && error.reason === 'request-failed' && error.connectionReset === true);
+}
+
+// The wait before retry number attempt + 1 (attempt counts the retries
+// already made), or null when no retry is allowed.
+function getFigmaCdnTransientRetryDelayMs(attempt, budget, random = Math.random, nowMs = Date.now()) {
+  if (!Number.isSafeInteger(attempt) || attempt < 0 || attempt >= FIGMA_CDN_TRANSIENT_RETRY_DELAYS_MS.length) return null;
+  if (budget && Number.isSafeInteger(budget.maxBytes) && budget.usedBytes >= budget.maxBytes) return null;
+  const base = FIGMA_CDN_TRANSIENT_RETRY_DELAYS_MS[attempt];
+  const sample = Number(random());
+  const fraction = Number.isFinite(sample) ? Math.min(1, Math.max(0, sample)) : 0;
+  const delayMs = base + Math.floor(fraction * (base / 2));
+  if (budget && Number.isSafeInteger(budget.deadlineAt) &&
+    nowMs + delayMs + FIGMA_CDN_TRANSIENT_RETRY_MIN_REMAINING_MS > budget.deadlineAt) {
+    return null;
+  }
+  return delayMs;
+}
+
+// Resolves true after ms, or false at once when the signal aborts.
+function waitForFigmaCdnRetry(ms, signal) {
+  return new Promise(resolve => {
+    if (signal && signal.aborted) {
+      resolve(false);
+      return;
+    }
+    let timer = null;
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    timer = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve(true);
+    }, ms);
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 /**
  * Download a Figma asset from CDN URL to local disk.
  * @returns {Promise<string|null>} Local file path or null on failure
@@ -18143,7 +18247,13 @@ async function downloadFigmaAssetResult(
   operationGuard = null,
   identityKey = null,
   signal = null,
-  { reuseCached = false, existingCacheNames = null, cacheOnly = false, isCurrent: isCurrentOverride = null } = {}
+  {
+    reuseCached = false,
+    existingCacheNames = null,
+    cacheOnly = false,
+    isCurrent: isCurrentOverride = null,
+    cdnTransientRetry = false,
+  } = {}
 ) {
   const isCurrent = typeof isCurrentOverride === 'function'
     ? isCurrentOverride
@@ -18218,7 +18328,7 @@ async function downloadFigmaAssetResult(
     if (cacheOnly) return { deferred: true };
     // No request once the import was stopped.
     if (!isCurrent()) return { failure: 'failed' };
-    const { response, buffer } = await fetchBufferWithLimits({
+    const fetchAsset = () => fetchBufferWithLimits({
       fetchImpl: fetch,
       url,
       ...(signal ? { signal } : {}),
@@ -18227,6 +18337,31 @@ async function downloadFigmaAssetResult(
       budget,
       maxRedirects: FIGMA_NETWORK_LIMITS.assetRedirects,
     });
+    // Package hydration opts in to a bounded retry of a CDN 5xx or a reset
+    // connection; every other caller (the scans) sends exactly one request.
+    let cdnRetries = 0;
+    const mayRetryCdn = async () => {
+      if (cdnTransientRetry !== true) return false;
+      const delayMs = getFigmaCdnTransientRetryDelayMs(cdnRetries, budget);
+      if (delayMs == null) return false;
+      if (!isCurrent() || (signal && signal.aborted)) return false;
+      if (!(await waitForFigmaCdnRetry(delayMs, signal))) return false;
+      if (!isCurrent() || (signal && signal.aborted)) return false;
+      cdnRetries += 1;
+      return true;
+    };
+    let fetched;
+    for (;;) {
+      try {
+        fetched = await fetchAsset();
+      } catch (error) {
+        if (cdnTransientRetry === true && isFigmaCdnConnectionReset(error) && await mayRetryCdn()) continue;
+        throw error;
+      }
+      if (cdnTransientRetry === true && isFigmaCdnTransientStatus(fetched.response.status) && await mayRetryCdn()) continue;
+      break;
+    }
+    const { response, buffer } = fetched;
     if (!response.ok) {
       // A signed CDN URL that expired answers 403 or 410.
       return { failure: response.status === 403 || response.status === 410 ? 'expired' : 'failed', status: response.status };
@@ -18610,7 +18745,7 @@ function completeFigmaAssetBaselineScan(projectId, scanStartedAt = Date.now(), i
 
 function reconcileFigmaExistingAssetsDecision(projectId, isCurrent) {
   if (!isCurrent()) return;
-  const project = getProjects().find(item => item.id === projectId);
+  const project = getProjectByIdFast(projectId);
   if (!project || !hasEstablishedFigmaAssetBaseline(project)) return;
   if (project.assetBaseline?.status === 'awaiting-first-scan') {
     const state = assetBaselineScans.get(projectId);
@@ -18778,7 +18913,9 @@ function getCompleteFigmaImportDecision(projectId, { primaryKey, scopeKey, fileK
   if (!row || row.documentComplete !== true || row.assetsComplete !== true || !row.manifest) return null;
   if ((row.resolvedKey || primaryKey) !== fileKey) return null;
   if (!figmaChangeTokensMatch(row.changeToken, changeToken)) return null;
-  const project = getProjects().find(item => item.id === projectId);
+  const project = typeof getProjectByIdFast === 'function'
+    ? getProjectByIdFast(projectId)
+    : getProjects().find(item => item.id === projectId);
   if (!project) return null;
   const rowsByKey = new Map();
   for (const file of project.files || []) {
@@ -19606,7 +19743,7 @@ async function ingestFigmaAssetsIntoProject(
     },
   });
   if (addedCount > 0) {
-    const fresh = getProjects().find(item => item.id === projectId);
+    const fresh = getProjectByIdFast(projectId);
     if (fresh && Array.isArray(project.files)) project.files = fresh.files.slice();
   }
   return { addedCount, complete: complete && downloaded.complete && !downloaded.aborted };
@@ -19656,8 +19793,7 @@ async function pollFigmaForProjectCoreInner(projectId, isInitialScan, activation
     return { skipped: true, reason: 'in-progress' }; // Prevent overlapping polls
   }
 
-  const currentProjects = getProjects();
-  const project = currentProjects.find(p => p.id === projectId);
+  const project = getProjectByIdFast(projectId);
   if (!project || !isActiveWatchingProject(projectId, activationToken)) {
     return { skipped: true, reason: 'not-watching' };
   }
@@ -19753,7 +19889,7 @@ async function pollFigmaForProjectCoreInner(projectId, isInitialScan, activation
   // 429 on that /me is a wait too (fix round 4): nothing more is sent.
   await ensureFigmaQuotaIdentity(token);
   {
-    const latest = getProjects().find(p => p.id === projectId) || project;
+    const latest = getProjectByIdFast(projectId) || project;
     const waitUntil = getFigmaRateLimitRetryAt(projectId, latest);
     if (waitUntil > Date.now()) {
       return { skipped: true, rateLimited: true, reason: 'rate-limited-backoff', retryAt: waitUntil, retryAfterMs: waitUntil - Date.now() };
@@ -19973,7 +20109,7 @@ async function readFigmaScanOutcome({
     !readOwner.closed
   );
   try {
-    const latestProject = getProjects().find(p => p.id === projectId) || project;
+    const latestProject = getProjectByIdFast(projectId) || project;
     const figmaSession = getFigmaSessionForRead(latestProject);
     const rawTrackedFiles = (figmaSession && Array.isArray(figmaSession.trackedFiles)) ? figmaSession.trackedFiles : [];
     const scanTrackedFiles = withFigmaKnownPages(projectId, expandFigmaTrackedFilesForScan(rawTrackedFiles));
@@ -20239,6 +20375,7 @@ async function readFigmaScanOutcome({
     if (!isFigmaScopeCurrent()) {
       return { result: { skipped: true, reason: 'figma-scope-superseded' } };
     }
+    if (!background) figmaRequestScheduler.noteExternalCheck(projectId, Date.now());
     // PR-7: Crate's monthly estimate stays internal for Beta 5.1 (Bryant,
     // fix round 4): a successful read shows as a success, with no estimate
     // note.  A file a scan read is noted for the first-scan rule (C8).
@@ -20655,7 +20792,9 @@ function commitFigmaImportJob(projectId, outcome, isCurrent) {
   if (outcome.scopeStateResult) {
     sendToRenderer('project:updated', { projectId });
   }
-  const activeProject = getProjects().find(p => p.id === projectId);
+  const activeProject = typeof getProjectByIdFast === 'function'
+    ? getProjectByIdFast(projectId)
+    : getProjects().find(item => item.id === projectId);
   const activeWarnings = (((activeProject || {}).figmaSession || {}).warnings) || [];
 
   if (!hasAssets) {
@@ -23112,6 +23251,9 @@ function buildFigmaHydrationAssetDescriptor(projectId, file) {
       figmaAssetKey: figmaAssetIdentity,
     },
     carried: false,
+    // prefetched: this run's first URL came from a fresh lookup (no URL was
+    // remembered).  refreshed: the one lookup after an expired URL was used.
+    prefetched: false,
     refreshed: false,
   };
 }
@@ -23246,6 +23388,19 @@ function getRejoinableFigmaHydrationRun(projectId, project) {
   if (!run || run.ended || !run.isCurrent()) return null;
   if (!hasPotentialIncludedDeferredFigmaRows(project)) return null;
   return run;
+}
+
+// Whether a hydration download's URL gets its one refresh.  A remembered URL
+// that answers 403, 410 or 404 may be stale.  A URL this run looked up
+// itself is refreshed only for an image ref and only on 403 or 410: an image
+// ref is content-addressed, so the image map gives a new URL for the same
+// bytes; a 404 from a fresh URL is the asset gone.  A render node is never
+// looked up a second time: /images renders the node as it is now, with no
+// version pin, so a second render may not be the reviewed asset.
+function isFigmaHydrationUrlExpired(item, res) {
+  if (!item || !res || item.refreshed) return false;
+  if (!item.prefetched) return res.failure === 'expired' || res.status === 404;
+  return !!item.imageRef && res.failure === 'expired';
 }
 
 function startOrJoinFigmaHydration(projectId, rowsNeeded) {
@@ -23414,9 +23569,13 @@ function startOrJoinFigmaHydration(projectId, rowsNeeded) {
         if (!token) {
           transientFailure = true;
         } else {
+          // A token Figma rejected (401) during a refresh is never sent
+          // again by this run: later refreshes fail at once, as transient.
+          let authRejected = false;
           const refreshBatchUrls = async (itemsToRefresh) => {
             const failedRefFiles = new Set();
             const failedNodeKeys = new Set();
+            if (authRejected) return { ok: false, error: null, failedRefFiles, failedNodeKeys };
             try {
               const raw = await parser.refreshFigmaAssetUrls(
                 itemsToRefresh.map(item => item.asset),
@@ -23441,6 +23600,7 @@ function startOrJoinFigmaHydration(projectId, rowsNeeded) {
                 failedNodeKeys,
               };
             } catch (error) {
+              if (error && error._crateFigmaParserSafe && error._crateFigmaApiStatus === 401) authRejected = true;
               if (run.isCurrent()) {
                 noteFigmaRefreshRejection(projectId, error, { activationToken: run.activationToken, packageScan: true });
               }
@@ -23466,7 +23626,7 @@ function startOrJoinFigmaHydration(projectId, rowsNeeded) {
                 const url = refreshed.urls instanceof Map ? refreshed.urls.get(item.figmaAssetDedupKey) : null;
                 if (typeof url === 'string' && url) {
                   item.asset = { ...item.asset, url };
-                  item.refreshed = true;
+                  item.prefetched = true;
                   rememberFigmaDeferredImageUrl(projectId, item.asset, item.figmaAssetDedupKey);
                   readyToDownload.push(item);
                 } else if (wasItemRefreshFailed(refreshed, item)) {
@@ -23501,7 +23661,7 @@ function startOrJoinFigmaHydration(projectId, rowsNeeded) {
               isItemCurrent,
               item.figmaAssetDedupKey,
               run.readOwner.signal,
-              { reuseCached: !!item.imageRef, existingCacheNames, isCurrent: isItemCurrent }
+              { reuseCached: !!item.imageRef, existingCacheNames, isCurrent: isItemCurrent, cdnTransientRetry: true }
             );
             const results = await runFigmaDownloadsConcurrently(batch, item => downloadOne(item, budget));
             if (!run.isCurrent()) { outcome = { kind: 'cancelled', reason: 'not-current' }; return; }
@@ -23515,9 +23675,9 @@ function startOrJoinFigmaHydration(projectId, rowsNeeded) {
                   assetFormat: sanitizeFigmaAssetFormat(res.detectedFormat || item.assetFormat),
                 });
                 run.progressDone += 1;
-              } else if ((res.failure === 'expired' || res.status === 404) && !item.refreshed) {
+              } else if (isFigmaHydrationUrlExpired(item, res)) {
                 expired.push(item);
-              } else if ((res.status === 404 || res.status === 410) && item.refreshed) {
+              } else if ((res.status === 404 || res.status === 410) && (item.prefetched || item.refreshed)) {
                 unavailableMap.set(item.figmaAssetDedupKey, item.cleanLayerName || item.figmaAssetIdentity);
               } else if (res.failure === 'budget' && !item.carried) {
                 item.carried = true;
@@ -24046,6 +24206,7 @@ function isFigmaPolicyRecord(value) {
 let figmaQuotaSecretStore = null;
 let figmaQuotaKeyerCache = null;
 function configureFigmaQuotaSecretStore(secretStore) {
+  figmaQuotaRecordsCache = null;
   figmaQuotaSecretStore = secretStore || null;
   figmaQuotaKeyerCache = null;
 }
@@ -24108,21 +24269,50 @@ function normalizeFigmaQuotaMonthly(raw, month) {
   return monthly;
 }
 
-function readFigmaQuotaRecords(now = Date.now()) {
+// SQLite already maintains a serialized value on every write, delete and
+// rollback. Use it only as an invalidation token. Other stores must read
+// the value to detect replacements made outside the policy writer.
+let figmaQuotaRecordsCache = null;
+function readFigmaQuotaRecords(now = Date.now(), { readOnly = false } = {}) {
+  const month = getFigmaCalendarMonth(now);
+  let revision;
   let raw = null;
   try {
-    raw = store.get(FIGMA_QUOTA_RECORDS_KEY, null);
     if (store.get(FIGMA_LEGACY_RATE_LIMIT_POLICY_KEY, null) !== null && typeof store.delete === 'function') {
       store.delete(FIGMA_LEGACY_RATE_LIMIT_POLICY_KEY);
     }
+    const serialized = store.kvCache instanceof Map && store.kvCache.has(FIGMA_QUOTA_RECORDS_KEY);
+    if (serialized) revision = store.kvCache.get(FIGMA_QUOTA_RECORDS_KEY) ?? null;
+    else {
+      raw = store.get(FIGMA_QUOTA_RECORDS_KEY, null);
+      revision = JSON.stringify(raw);
+    }
+    const cached = figmaQuotaRecordsCache;
+    if (cached && cached.store === store && cached.revision === revision &&
+        cached.month === month && now >= cached.now && now < cached.expiresAt) {
+      return readOnly ? cached.records : structuredClone(cached.records);
+    }
+    if (serialized) raw = store.get(FIGMA_QUOTA_RECORDS_KEY, null);
   } catch (_) {
+    figmaQuotaRecordsCache = null;
     raw = null;
+    revision = undefined;
   }
   // Another format version, older or newer, is not read (Y2).
   const source = isFigmaPolicyRecord(raw) && raw.version === FIGMA_QUOTA_RECORDS_VERSION ? raw : {};
-  const month = getFigmaCalendarMonth(now);
-  // A learned time in the future is not fresh (Y9).
-  const fresh = (at) => Number.isSafeInteger(at) && at <= now && now - at < FIGMA_RATE_LIMITS.learnedStateMaxAgeMs;
+  // Never cache past a clock-dependent normalization decision, including
+  // a future timestamp becoming valid (Y9) or a plan losing its last wait.
+  let expiresAt = Infinity;
+  const occurred = at => {
+    if (!Number.isSafeInteger(at)) return false;
+    if (at > now) expiresAt = Math.min(expiresAt, at);
+    return at <= now;
+  };
+  const fresh = at => {
+    if (!occurred(at) || now - at >= FIGMA_RATE_LIMITS.learnedStateMaxAgeMs) return false;
+    expiresAt = Math.min(expiresAt, at + FIGMA_RATE_LIMITS.learnedStateMaxAgeMs);
+    return true;
+  };
   const records = {
     version: FIGMA_QUOTA_RECORDS_VERSION,
     current: typeof source.current === 'string' && FIGMA_QUOTA_HASH_PATTERN.test(source.current) ? source.current : null,
@@ -24136,7 +24326,7 @@ function readFigmaQuotaRecords(now = Date.now()) {
   const firstScans = Object.entries(isFigmaPolicyRecord(source.firstScans) ? source.firstScans : {})
     .slice(-FIGMA_QUOTA_LIMITS.files * FIGMA_QUOTA_READ_SLACK);
   for (const [hash, at] of firstScans) {
-    if (FIGMA_QUOTA_HASH_PATTERN.test(hash) && Number.isSafeInteger(at) && at <= now) records.firstScans[hash] = at;
+    if (FIGMA_QUOTA_HASH_PATTERN.test(hash) && occurred(at)) records.firstScans[hash] = at;
   }
   const rawUnkeyed = isFigmaPolicyRecord(source.unkeyed) ? source.unkeyed : {};
   records.unkeyed.cooldowns = normalizeFigmaQuotaCooldowns(rawUnkeyed.cooldowns, now);
@@ -24145,7 +24335,7 @@ function readFigmaQuotaRecords(now = Date.now()) {
   for (const [idKey, rawIdentity] of Object.entries(isFigmaPolicyRecord(source.identities) ? source.identities : {})) {
     if (!FIGMA_QUOTA_HASH_PATTERN.test(idKey) || !isFigmaPolicyRecord(rawIdentity)) continue;
     const identity = emptyFigmaQuotaIdentity(now);
-    identity.usedAt = Number.isSafeInteger(rawIdentity.usedAt) && rawIdentity.usedAt <= now ? rawIdentity.usedAt : 0;
+    identity.usedAt = occurred(rawIdentity.usedAt) ? rawIdentity.usedAt : 0;
     identity.cooldowns = normalizeFigmaQuotaCooldowns(rawIdentity.cooldowns, now);
     identity.monthly = normalizeFigmaQuotaMonthly(rawIdentity.monthly, month);
     const files = Object.entries(isFigmaPolicyRecord(rawIdentity.files) ? rawIdentity.files : {})
@@ -24153,7 +24343,7 @@ function readFigmaQuotaRecords(now = Date.now()) {
     for (const [fileHash, entry] of files) {
       if (!FIGMA_QUOTA_HASH_PATTERN.test(fileHash) || !isFigmaPolicyRecord(entry)) continue;
       const seat = (entry.seat === 'low' || entry.seat === 'high') && fresh(entry.seatAt) ? entry.seat : null;
-      const readAt = Number.isSafeInteger(entry.readAt) && entry.readAt <= now ? entry.readAt : null;
+      const readAt = occurred(entry.readAt) ? entry.readAt : null;
       if (seat || readAt) identity.files[fileHash] = { seat, seatAt: seat ? entry.seatAt : null, readAt };
     }
     records.identities[idKey] = identity;
@@ -24161,7 +24351,10 @@ function readFigmaQuotaRecords(now = Date.now()) {
   // A plan is kept while any record has a live wait for it (C3).
   const liveLabels = new Set();
   for (const record of [records.unkeyed, ...Object.values(records.identities)]) {
-    for (const label of Object.keys(record.cooldowns)) liveLabels.add(label);
+    for (const [label, until] of Object.entries(record.cooldowns)) {
+      liveLabels.add(label);
+      expiresAt = Math.min(expiresAt, until);
+    }
   }
   const plans = Object.entries(isFigmaPolicyRecord(source.files) ? source.files : {})
     .slice(-FIGMA_QUOTA_LIMITS.files * FIGMA_QUOTA_READ_SLACK);
@@ -24170,7 +24363,9 @@ function readFigmaQuotaRecords(now = Date.now()) {
     if (!FIGMA_PLAN_TIER_VALUES.has(learned.plan) || !Number.isSafeInteger(learned.at)) continue;
     if (fresh(learned.at) || liveLabels.has(learned.plan)) records.files[fileHash] = { plan: learned.plan, at: learned.at };
   }
-  return records;
+  if (revision === undefined) return records;
+  figmaQuotaRecordsCache = { store, revision, now, expiresAt, month, records };
+  return readOnly ? records : structuredClone(records);
 }
 
 function figmaQuotaRecordHasLiveCooldown(record, now) {
@@ -24180,6 +24375,7 @@ function figmaQuotaRecordHasLiveCooldown(record, now) {
 // Writes the records within their bounds (C10).  An eviction never drops
 // a live wait, and a dropped file's count stays in its plan's total.
 function writeFigmaQuotaRecords(records, now = Date.now()) {
+  figmaQuotaRecordsCache = null;
   const identities = Object.entries(records.identities).sort((left, right) => left[1].usedAt - right[1].usedAt);
   let excess = identities.length - FIGMA_QUOTA_LIMITS.identities;
   for (const [idKey, identity] of identities) {
@@ -24233,8 +24429,8 @@ function writeFigmaQuotaRecords(records, now = Date.now()) {
 }
 
 // What applies now: the records, the keyer and the current identity.
-function getFigmaRateLimitPolicy(now = Date.now()) {
-  const records = readFigmaQuotaRecords(now);
+function getFigmaRateLimitPolicy(now = Date.now(), options) {
+  const records = readFigmaQuotaRecords(now, options);
   const keyer = getFigmaQuotaKeyer(now);
   const identity = keyer && records.current ? records.current : null;
   return { now, records, keyer, identity, record: identity ? (records.identities[identity] || null) : null };
@@ -24833,6 +25029,7 @@ function createFigmaRequestScheduler({
   const entries = new Map();
   const buckets = new Map();
   let timer = null;
+  let armGeneration = 0;
   let armedDueAt = 0;
   let armedChunk = false;
   let stopped = false;
@@ -24977,6 +25174,9 @@ function createFigmaRequestScheduler({
   };
 
   const arm = () => {
+    // Invalidate queued callbacks even when clear() or stop() leaves
+    // nothing to schedule. A late callback must not clear the new timer.
+    const generation = ++armGeneration;
     if (timer !== null) clearTimer(timer);
     timer = null;
     armedChunk = false;
@@ -24989,7 +25189,11 @@ function createFigmaRequestScheduler({
     const delay = Math.max(1, earliest - now());
     armedDueAt = earliest;
     armedChunk = delay > FIGMA_SCHEDULER_MAX_TIMER_MS;
-    timer = setTimer(figmaRequestSchedulerFire, Math.min(delay, FIGMA_SCHEDULER_MAX_TIMER_MS));
+    const callback = function figmaRequestSchedulerFire() {
+      if (generation !== armGeneration) return;
+      runFire();
+    };
+    timer = setTimer(callback, Math.min(delay, FIGMA_SCHEDULER_MAX_TIMER_MS));
     if (timer && typeof timer.unref === 'function') timer.unref();
   };
 
@@ -25023,9 +25227,10 @@ function createFigmaRequestScheduler({
     arm();
   };
 
-  // The timer callback: every due project, and always the earliest one (the
-  // timer was armed for it).  A chunk of a long wait only re-arms.
-  function figmaRequestSchedulerFire() {
+  // Run every due project and the earliest one the timer was armed for.
+  // A chunk of a long wait only re-arms.
+  function runFire() {
+    armGeneration += 1;
     const wokeForChunk = armedChunk && timer !== null;
     // Called early (not by its own timer): the armed timer is replaced.
     if (timer !== null) clearTimer(timer);
@@ -25054,24 +25259,30 @@ function createFigmaRequestScheduler({
         return;
       }
       const cost = getVersionCost(projectId) || { tier: 3, count: 1, plan: null };
-      const plan = cost.plan || null;
-      // A version check costs no more than a full bucket (Fable L1).  It may
-      // cost more than one tier (/meta is charged to tiers 3 and 2).
-      // B2: reserved now, in the same turn as the check, leaving the reserve
-      // for user reads where a bucket is big enough to hold both (Neon M4).
-      const headroom = {};
-      const costs = (Array.isArray(cost.costs) ? cost.costs : [{ tier: cost.tier, count: cost.count }])
-        .filter(item => item && (item.tier === 1 || item.tier === 2 || item.tier === 3))
-        .map(item => {
-          const size = capacity(item.tier, plan);
-          const wanted = Math.max(1, Number.isSafeInteger(item.count) ? item.count : 1);
-          const reserved = FIGMA_RATE_LIMITS.backgroundReserve[item.tier] || 0;
-          headroom[item.tier] = size - reserved >= 1 ? reserved : 0;
-          return { tier: item.tier, count: Math.min(size - headroom[item.tier], wanted) };
-        });
-      if (!reserve(projectId, costs, plan, { headroom })) {
-        const due = Math.max(...costs.map(item => nextRefillAt(item.tier, item.count + headroom[item.tier], plan)));
-        entry.nextDueAt = due + figmaSchedulerJitter(1000, random);
+      // Hold all plans in this turn or none. Each plan keeps its own
+      // user headroom, and a large project never asks beyond capacity.
+      let retryDue = 0;
+      for (const group of cost.groups || [cost]) {
+        const plan = group.plan || null;
+        const headroom = {};
+        const costs = (Array.isArray(group.costs) ? group.costs : [group])
+          .filter(item => item && (item.tier === 1 || item.tier === 2 || item.tier === 3))
+          .map(item => {
+            const size = capacity(item.tier, plan);
+            const wanted = Math.max(1, Number.isSafeInteger(item.count) ? item.count : 1);
+            const reserved = FIGMA_RATE_LIMITS.backgroundReserve[item.tier] || 0;
+            headroom[item.tier] = size - reserved >= 1 ? reserved : 0;
+            return { tier: item.tier, count: Math.min(size - headroom[item.tier], wanted) };
+          });
+        if (!reserve(projectId, costs, plan, { headroom })) {
+          for (const item of costs) {
+            retryDue = Math.max(retryDue, nextRefillAt(item.tier, item.count + headroom[item.tier], plan));
+          }
+        }
+      }
+      if (retryDue) {
+        refund(entry);
+        entry.nextDueAt = retryDue + figmaSchedulerJitter(1000, random);
         return;
       }
       entry.running = true;
@@ -25104,6 +25315,11 @@ function createFigmaRequestScheduler({
       arm();
       return true;
     },
+    noteExternalCheck(projectId, at = now()) {
+      const entry = entries.get(projectId);
+      if (!entry || !Number.isSafeInteger(at)) return;
+      entry.lastExternalAt = Math.max(entry.lastExternalAt ?? at, at);
+    },
     // A Crate window focus: when the project's last check started at least
     // `minSpacingMs` ago (stale), its next version check is due now; a
     // newer check, a running one or a sooner tick leaves it alone.  The
@@ -25116,7 +25332,8 @@ function createFigmaRequestScheduler({
       if (entry.running) return 'running';
       const at = now();
       const spacing = Number.isSafeInteger(minSpacingMs) && minSpacingMs > 0 ? minSpacingMs : FIGMA_SCHEDULER_BASE_INTERVAL_MS;
-      if (Number.isSafeInteger(entry.lastStartedAt) && at - entry.lastStartedAt < spacing) return 'recent';
+      if (entry.trigger === 'resume' && entry.nextDueAt > at) return 'resume-settling';
+      if (at - Math.max(entry.lastStartedAt, entry.lastExternalAt ?? entry.lastStartedAt) < spacing) return 'recent';
       if (entry.nextDueAt <= at) return 'already-due';
       entry.nextDueAt = at;
       entry.intervalMs = FIGMA_SCHEDULER_BASE_INTERVAL_MS;
@@ -25152,6 +25369,7 @@ function createFigmaRequestScheduler({
     // Nothing polls any more (disconnect, delete all).  The request budget
     // is kept: it belongs to the Figma identity (P4).
     clear() {
+      figmaQuotaRecordsCache = null;
       for (const entry of entries.values()) refund(entry);
       entries.clear();
       arm();
@@ -25179,6 +25397,7 @@ function createFigmaRequestScheduler({
       arm();
     },
     resetBudget() {
+      figmaQuotaRecordsCache = null;
       buckets.clear();
     },
     has: (projectId) => entries.has(projectId),
@@ -25197,24 +25416,29 @@ function createFigmaRequestScheduler({
     tryTake,
     takeForDispatch,
     nextRefillAt,
-    fire: figmaRequestSchedulerFire,
+    fire: runFire,
   };
 }
 
 // How many version checks a project's poll makes, from which tier, and for
 // which plan.
 function getFigmaPollVersionCost(projectId) {
-  const project = getProjects().find(item => item.id === projectId);
+  const project = getProjectByIdFast(projectId);
   const files = project ? normalizeTrackedFigmaFiles(project.figmaTrackedFiles || []) : [];
   const noMeta = getFigmaRequestState().noMetaAt !== null;
-  const count = Math.max(1, files.length);
-  return {
-    // /meta is charged to tiers 3 and 2.  Route B r2 (S-2): a tick never
-    // costs tier 1; a token known to lack /meta sends nothing in the
-    // background, so its tick costs nothing.
-    costs: noMeta ? [] : [{ tier: 3, count }, { tier: 2, count }],
-    plan: files.length > 0 ? getFigmaFilePlan(files[0].key) : null,
-  };
+  if (noMeta) return { costs: [], plan: null };
+  const policy = getFigmaRateLimitPolicy(Date.now(), { readOnly: true });
+  const counts = new Map();
+  for (const file of files) {
+    // Without an identity all plans share one fallback bucket per tier.
+    const plan = policy.identity ? getFigmaFilePlan(file.key, policy) : null;
+    counts.set(plan, (counts.get(plan) || 0) + 1);
+  }
+  if (!counts.size) counts.set(null, 1);
+  const groups = Array.from(counts, ([plan, count]) => ({
+    costs: [{ tier: 3, count }, { tier: 2, count }], plan,
+  }));
+  return groups.length === 1 ? groups[0] : { groups };
 }
 
 // The wait a timer poll's files reported (pacing or budget), per project,
@@ -25235,10 +25459,10 @@ const figmaRequestScheduler = createFigmaRequestScheduler({
     return waitUntil && result && typeof result === 'object' ? { ...result, waitUntil } : result;
   },
   // Route B r2 (U-8): the seat of the bucket's own identity.
-  getSeat: (identity, plan) => getFigmaSeatForIdentity(identity, plan),
-  getIdentity: () => getFigmaRateLimitPolicy().identity,
+  getSeat: (identity, plan) => getFigmaSeatForIdentity(identity, plan, getFigmaRateLimitPolicy(Date.now(), { readOnly: true })),
+  getIdentity: () => getFigmaRateLimitPolicy(Date.now(), { readOnly: true }).identity,
   getRetryAt: (projectId) => {
-    const project = getProjects().find(item => item.id === projectId);
+    const project = getProjectByIdFast(projectId);
     return project ? getFigmaRateLimitRetryAt(projectId, project) : 0;
   },
   getVersionCost: getFigmaPollVersionCost,
@@ -25379,7 +25603,7 @@ function getFigmaIntentPollOptions(intent) {
  */
 async function startFigmaPolling(projectId, activationToken = null, { intent = null } = {}) {
   if (intent) figmaIntentsHandedToPoll.add(intent);
-  const project = getProjects().find(p => p.id === projectId);
+  const project = getProjectByIdFast(projectId);
   if (!project || !isActiveWatchingProject(projectId, activationToken) || !projectHasFigmaTrackedFiles(project)) {
     // Route B r2 (Neon r2 item 6): no poll will carry this intent.
     retireFigmaFirstImportIntent(projectId, intent);
@@ -25412,7 +25636,7 @@ async function startFigmaPolling(projectId, activationToken = null, { intent = n
   // Guard again after async: another caller may have set up a poller while we awaited
   if (figmaPollers.has(projectId)) return;
 
-  const latestProject = getProjects().find(p => p.id === projectId);
+  const latestProject = getProjectByIdFast(projectId);
   if (
     !latestProject ||
     !isActiveWatchingProject(projectId, activationToken) ||
@@ -25569,68 +25793,66 @@ function parsePhotoshopLiveScriptPaths(stdout) {
   return [...paths];
 }
 
-const AI_PLACED_ITEM_FALLBACK_JAVASCRIPT = `(function() {
-  var rows = [];
+// Static ES3 source. Only the private script's path enters AppleScript, never
+// document data. An empty result discards the entire attempt before fallback.
+const AI_ACTIVE_SESSION_JAVASCRIPT = String.raw`(function() {
   function clean(value) {
-    if (value === null || value === undefined) return '';
-    return String(value).replace(/[\\r\\n\\t]/g, ' ').replace(/\\s+/g, ' ').trim();
+    return value == null ? '' : String(value).replace(/[\r\n\t]/g, '');
   }
-  function filePath(fileRef) {
-    try {
-      if (!fileRef) return '';
-      if (fileRef.fsName) return clean(fileRef.fsName);
-      if (fileRef.absoluteURI) return clean(fileRef.absoluteURI);
-      return clean(fileRef);
-    } catch (e) {
-      return '';
-    }
-  }
-  function pushStatus(code) {
-    rows.push(['STATUS', code].join('\\t'));
-  }
-  function pushLink(docName, linkedPath, modified, current) {
-    if (!linkedPath) return;
-    rows.push(['LINK', '', clean(docName), linkedPath, modified ? 'true' : 'false', current ? 'true' : 'false'].join('\\t'));
+  function posixPath(value) {
+    if (typeof value !== 'string' || value.charAt(0) !== '/' || clean(value) !== value) return '';
+    return value;
   }
   try {
-    var activeDoc = null;
-    try { activeDoc = app.activeDocument; } catch (e) {}
-    for (var d = 0; d < app.documents.length; d++) {
-      var doc = app.documents[d];
-      var docName = '';
-      var docModified = false;
-      var docCurrent = false;
-      try { docName = clean(doc.name); } catch (e) {}
-      try { docModified = !!doc.modified; } catch (e) {}
-      try { docCurrent = activeDoc && doc === activeDoc; } catch (e) {}
+    var rows = [], placedCount = 0;
+    var documents = app.documents, count = documents.length;
+    if (!count) rows.push('STATUS\tno-documents');
+    var active = count ? app.activeDocument : null;
+    for (var d = 0; d < count; d++) {
+      var doc = documents[d], docName = clean(doc.name), docPath = '';
       try {
-        var placedItems = doc.placedItems;
-        for (var i = 0; i < placedItems.length; i++) {
-          try {
-            var placedFile = placedItems[i].file;
-            var linkedPath = filePath(placedFile);
-            if (linkedPath) {
-              pushLink(docName, linkedPath, docModified, docCurrent);
-            } else {
-              pushStatus('illustrator-placed-item-file-query-failed');
-            }
-          } catch (e) {
-            pushStatus('illustrator-placed-item-file-query-failed');
-          }
+        // Illustrator can supply a plausible fullName for a never-saved document.
+        var parent = doc.path;
+        var parentPath = parent && String(parent) !== '' ? posixPath(parent.fsName) : '';
+        var fullName = parentPath && doc.fullName;
+        if (fullName && fullName.exists === true) {
+          var candidate = posixPath(fullName.fsName);
+          if (candidate.indexOf(parentPath === '/' ? '/' : parentPath + '/') === 0 &&
+              candidate.length > parentPath.length) docPath = candidate;
         }
-      } catch (e) {
-        pushStatus('illustrator-placed-items-query-failed');
+      } catch (unsaved) {}
+      // Illustrator's saved flag is false for both new and dirty documents.
+      var saved = doc.saved;
+      if (typeof saved !== 'boolean') return '';
+      var flags = [!saved, doc === active].join('\t');
+      rows.push(['DOC', docPath, docName, flags].join('\t'));
+      // Keep the pathless DOC so the host closes the scope. Never associate
+      // links by document name, even if it appears to be unique.
+      if (!docPath) continue;
+      var placedItems = doc.placedItems, itemCount = placedItems.length;
+      for (var i = 0; i < itemCount; i++) {
+        var item = placedItems[i];
+        if (item.embedded === true) continue;
+        var linkedPath = posixPath(item.file.fsName);
+        if (!linkedPath) return '';
+        rows.push(['LINK', docPath, docName, linkedPath, flags].join('\t'));
+        placedCount++;
       }
+      if (placedItems.length !== itemCount) return '';
     }
-  } catch (e) {
-    pushStatus('illustrator-placed-items-query-failed');
+    if (documents.length !== count) return '';
+    rows.push(['COMPLETE', count, placedCount].join('\t'));
+    return rows.join('\n');
+  } catch (unavailable) {
+    return '';
   }
-  return rows.join('\\n');
 })();`;
 
-const AI_PLACED_ITEM_FALLBACK_APPLESCRIPT_LITERAL = JSON.stringify(AI_PLACED_ITEM_FALLBACK_JAVASCRIPT);
-
-const AI_ACTIVE_SESSION_APPLESCRIPT = `on crateLiveEvidencePath(candidateValue)
+function buildIllustratorActiveSessionScripts({ resolveScriptPath }) {
+  const scriptName = 'crate-ai-fsName.jsx';
+  return {
+    [scriptName]: AI_ACTIVE_SESSION_JAVASCRIPT,
+    'crate-ai-active-session.applescript': `on crateLiveEvidencePath(candidateValue)
   try
     if candidateValue is missing value then return ""
   end try
@@ -25660,15 +25882,9 @@ const AI_ACTIVE_SESSION_APPLESCRIPT = `on crateLiveEvidencePath(candidateValue)
   return ""
 end crateLiveEvidencePath
 
-on crateIllustratorPlacedItemFallbackRows()
-  try
-    tell application "Adobe Illustrator"
-      return do javascript ${AI_PLACED_ITEM_FALLBACK_APPLESCRIPT_LITERAL}
-    end tell
-  on error
-    return ""
-  end try
-end crateIllustratorPlacedItemFallbackRows
+on crateSafeIllustratorField(fieldText)
+  return not (fieldText contains tab or fieldText contains (ASCII character 13) or fieldText contains linefeed)
+end crateSafeIllustratorField
 
 on crateLiveEvidencePlacedItemPath(pItem)
   set linkedPath to ""
@@ -25710,14 +25926,28 @@ on crateLiveEvidencePlacedItemPath(pItem)
       end try
     end if
   end tell
+  if not my crateSafeIllustratorField(linkedPath) then error "Invalid placed item"
   return linkedPath & tab & usedPathFallback & tab & usedPathTextFallback & tab & usedPathAliasFallback & tab & fileQueryFailed & tab & pathQueryFailed & tab & pathTextQueryFailed & tab & pathAliasQueryFailed
 end crateLiveEvidencePlacedItemPath
 
+try
+  set sessionScript to read (POSIX file ${JSON.stringify(resolveScriptPath(scriptName))}) as «class utf8»
+  with timeout of 5 seconds
+    tell application "Adobe Illustrator"
+      set sessionRows to do javascript sessionScript
+    end tell
+  end timeout
+  if sessionRows is not missing value and sessionRows contains ("COMPLETE" & tab) then return sessionRows
+end try
+
+-- A failed primary read starts a new snapshot. Never append one reader's
+-- links to the other's partially collected rows.
 tell application "Adobe Illustrator"
   try
     set outputLines to {}
     set placedItemCount to 0
     set placedItemFileFailures to 0
+    set usedDirectFileFallback to false
     try
       set documentCount to count of documents
     on error errMsg number errNum
@@ -25757,6 +25987,8 @@ tell application "Adobe Illustrator"
               if aDoc is current document then set docCurrent to "true"
             end try
             if docCurrent is "false" and docPath is not "" and currentDocPath is not "" and docPath is currentDocPath then set docCurrent to "true"
+            if not my crateSafeIllustratorField(docName) then error "Invalid document name"
+            if not my crateSafeIllustratorField(docPath) then error "Invalid document path"
             set end of outputLines to "DOC" & tab & docPath & tab & docName & tab & docModified & tab & docCurrent
             try
               repeat with pItem in every placed item of aDoc
@@ -25786,6 +26018,7 @@ tell application "Adobe Illustrator"
                   set end of outputLines to "STATUS" & tab & "illustrator-placed-item-file-query-failed"
                 end try
                 if fileQueryFailed is "true" then
+                  set usedDirectFileFallback to true
                   set end of outputLines to "STATUS" & tab & "illustrator-placed-item-file-query-failed"
                   set end of outputLines to "STATUS" & tab & "illustrator-placed-item-file-of-query-failed"
                 end if
@@ -25821,18 +26054,9 @@ tell application "Adobe Illustrator"
         set end of outputLines to "ERROR" & tab & "illustrator-document-query-failed"
       end try
       if placedItemFileFailures > 0 then
-        set fallbackRows to my crateIllustratorPlacedItemFallbackRows()
-        if fallbackRows is not "" then
-          set end of outputLines to "STATUS" & tab & "illustrator-placed-item-file-fallback-used"
-          set AppleScript's text item delimiters to linefeed
-          set fallbackLines to text items of fallbackRows
-          repeat with fallbackLine in fallbackLines
-            set fallbackText to fallbackLine as text
-            if fallbackText is not "" then set end of outputLines to fallbackText
-          end repeat
-        else
-          set end of outputLines to "STATUS" & tab & "illustrator-placed-item-file-fallback-failed"
-        end if
+        set end of outputLines to "STATUS" & tab & "illustrator-placed-item-file-fallback-failed"
+      else if placedItemCount > 0 and usedDirectFileFallback is false then
+        set end of outputLines to "STATUS" & tab & "illustrator-placed-item-file-fallback-used"
       end if
     end if
     set end of outputLines to "COMPLETE" & tab & documentCount & tab & placedItemCount
@@ -25844,7 +26068,9 @@ tell application "Adobe Illustrator"
     if errNum is -1712 then set safeReason to "illustrator-query-timeout"
     return "ERROR" & tab & safeReason
   end try
-end tell`;
+end tell`,
+  };
+}
 
 function psDoJavascriptAS(jsFilePath) {
   return `if application "Adobe Photoshop" is running then
@@ -25899,7 +26125,28 @@ function normalizeLiveAppStatusCode(value, fallback = 'illustrator-query-failed'
   return SAFE_LIVE_APP_STATUS_CODES.has(code) ? code : fallback;
 }
 
-function normalizeIllustratorHfsPath(rawPath) {
+function normalizeIllustratorHfsPath(rawPath, liveIllustrator = true) {
+  if (liveIllustrator) {
+    if (typeof rawPath !== 'string' || !rawPath.includes(':')) return { path: null, reason: 'not-hfs-path' };
+    const invalid = { path: null, reason: 'ambiguous-hfs-path' };
+    if (rawPath.length > 4096 || /[\x00-\x1f\x7f-\x9f]/.test(rawPath) ||
+        /^(?:\/|file:|[a-z][\w+.-]*:\/\/)/i.test(rawPath) || /(?:^|[:/])\.\.(?:[:/]|$)/.test(rawPath)) return invalid;
+    // In an HFS component "/" is a literal POSIX colon, never a separator.
+    const parts = rawPath.replace(/:$/, '').split(':').map(part => part.replace(/\//g, ':'));
+    if (parts.length < 2 || parts.some(part => !part.trim() || part === '.' || part === '..')) return invalid;
+    const volume = parts.shift();
+    const mount = '/Volumes/' + volume;
+    const suffix = '/' + parts.join('/');
+    // Only the startup volume aliases /. A same-named file under / must
+    // never take precedence over an offline external volume.
+    let startup = false;
+    try { startup = fs.readlinkSync(mount) === '/'; } catch (_) {}
+    if (!startup && volume === 'Macintosh HD' && !fs.existsSync(mount)) startup = fs.existsSync(suffix);
+    const candidate = startup ? suffix : mount + suffix;
+    return candidate.length <= 4096 ? { path: candidate, reason: null } : invalid;
+  }
+
+  // Preserve the shared parser's original existence checks for InDesign.
   const trimmed = typeof rawPath === 'string' ? rawPath.trim().replace(/:+$/, '') : '';
   if (!trimmed || !trimmed.includes(':')) {
     return { path: null, reason: 'not-hfs-path' };
@@ -25928,7 +26175,11 @@ function normalizeIllustratorHfsPath(rawPath) {
   return { path: null, reason: 'unresolved-hfs-path' };
 }
 
-function normalizeIllustratorEvidencePath(rawPath) {
+function normalizeIllustratorEvidencePath(rawPath, liveIllustrator = false) {
+  const unsafe = value => value.length > 4096 || /[\x00-\x1f\x7f-\x9f]/.test(value) || value.split('/').includes('..');
+  if (liveIllustrator && typeof rawPath === 'string' && (unsafe(rawPath) || unsafe(rawPath.trim()))) {
+    return { path: null, reason: 'invalid-path' };
+  }
   const value = typeof rawPath === 'string' ? rawPath.trim() : '';
   if (!value) return { path: null, reason: 'empty-path' };
   if (value.includes('\0') || value.length > 4096) return { path: null, reason: 'invalid-path' };
@@ -25939,6 +26190,8 @@ function normalizeIllustratorEvidencePath(rawPath) {
 
   if (/^file:/i.test(value)) {
     try {
+      // URL parsing removes dot segments, so validate before conversion too.
+      if (liveIllustrator && unsafe(decodeURIComponent(value))) return { path: null, reason: 'invalid-file-url' };
       const filePath = fileURLToPath(value);
       if (filePath && path.isAbsolute(filePath) && !filePath.includes('\0')) {
         return { path: path.normalize(filePath).replace(/\/+$/, '') || '/', reason: null };
@@ -25948,7 +26201,7 @@ function normalizeIllustratorEvidencePath(rawPath) {
   }
 
   if (value.includes(':')) {
-    return normalizeIllustratorHfsPath(value);
+    return normalizeIllustratorHfsPath(value, liveIllustrator);
   }
 
   return { path: null, reason: 'relative-path' };
@@ -25998,7 +26251,7 @@ function parseIllustratorActiveSessionOutput(output) {
     }
     if (kind === 'DOC' && parts.length === 5 && (parts[3] === 'true' || parts[3] === 'false') && (parts[4] === 'true' || parts[4] === 'false')) {
       const hasDocumentName = parts.length >= 4;
-      const documentPath = normalizeIllustratorEvidencePath(parts[1]);
+      const documentPath = normalizeIllustratorEvidencePath(parts[1], true);
       recordIllustratorPathNormalization(diagnostics, 'doc', documentPath);
       const documentName = hasDocumentName ? sanitizeLiveEvidenceText(parts[2]) : null;
       const modifiedValue = hasDocumentName ? parts[3] : parts[2];
@@ -26013,9 +26266,9 @@ function parseIllustratorActiveSessionOutput(output) {
     }
     if (kind === 'LINK' && parts.length === 6 && (parts[4] === 'true' || parts[4] === 'false') && (parts[5] === 'true' || parts[5] === 'false')) {
       const hasDocumentName = parts.length >= 5;
-      const documentPath = normalizeIllustratorEvidencePath(parts[1]);
+      const documentPath = normalizeIllustratorEvidencePath(parts[1], true);
       const documentName = hasDocumentName ? sanitizeLiveEvidenceText(parts[2]) : null;
-      const linkedPath = normalizeIllustratorEvidencePath(hasDocumentName ? parts[3] : parts[2]);
+      const linkedPath = normalizeIllustratorEvidencePath(hasDocumentName ? parts[3] : parts[2], true);
       recordIllustratorPathNormalization(diagnostics, 'link', linkedPath);
       const modifiedValue = hasDocumentName ? parts[4] : parts[3];
       const currentValue = hasDocumentName && parts.length >= 6 ? parts[5] : null;
@@ -26243,9 +26496,116 @@ function keepEligibleOwnerSourceNames(record, allowed) {
     if (!name || !allowed.has(name.toLowerCase())) delete record[field];
   }
 }
-// One project-file path snapshot per call: the scope check reuses it for every file instead of resolving every
-// project file again, and the loop reuses a project file's own entry. It is not kept after the call returns.
-function getIllustratorScopedProjectView(project, pathOfOverride = null) { if (!project) return project; const pathOf = typeof pathOfOverride === 'function' ? pathOfOverride : normalizeTrackedFilePath; const scope = getIllustratorActivationScope(project.id), hiddenPaths = new Set(scope ? [...scope.baselineDocumentPaths, ...scope.excludedLinkedPaths] : []), hiddenPendingPaths = new Set(), stalePendingFiles = new Set(), scopeAllowedPaths = new Set(); const failedReadingView = createFailedReadingView(project, scope); const projectFilePaths = createIllustratorProjectFilePathSnapshot(Array.isArray(project.files) ? [...project.files] : [], pathOf), scopeObservation = { projectFilePaths }; let fileIndex = 0; for (const file of [...(project.files || []), ...(project.pendingFiles || [])]) { const known = projectFilePaths.entries[fileIndex], knownPath = projectFilePaths.paths[fileIndex++], filePath = known && known.file === file && known.rawPath === file?.path ? knownPath : pathOf(file?.path); if ((project.pendingFiles || []).includes(file) && !isCurrentWatchSessionPendingFile(project, file)) { hiddenPaths.add(filePath); hiddenPendingPaths.add(filePath); stalePendingFiles.add(file); } else if (!isIllustratorScopedFileAllowed(project, file, scopeObservation) && !isShownWhileReadingsFail(failedReadingView, scope, file)) hiddenPaths.add(filePath); else if (hiddenPaths.has(filePath) && !hiddenPendingPaths.has(filePath) && getScopedFileAppFamily(project, file) === 'illustrator') scopeAllowedPaths.add(filePath); } hiddenPaths.delete(null); if (!hiddenPaths.size) return project;
+// There is no project-wide revision. Both the store and callers may edit
+// nested rows in place, and the filter follows references anywhere in the
+// graph. Compare ordered keys, identities (including aliases) and values.
+// Bypass unusual or oversized graphs instead of trusting a partial snapshot.
+function illustratorViewSnapshot(project, scope, view) {
+  const state = [scope, scope?.revision, scope?.activationToken, scope?.status, scope?.baselineFlag];
+  if (scope) {
+    for (const key of ILLUSTRATOR_SCOPE_SET_KEYS) {
+      state.push(scope[key], scope[key].size);
+      for (const value of scope[key]) state.push(value);
+    }
+  }
+  // Trust checks also consult session evidence and other projects' outputs.
+  const evidence = currentSessionFilesystemEvidenceByProject.get(project.id);
+  state.push(watchingActivationTokens.get(project.id), evidence, evidence?.size);
+  if (evidence) for (const [key, token] of evidence) state.push(key, token);
+  if (!store || typeof store.get !== 'function') return null;
+  const outputs = getKnownPackageOutputPaths(typeof store.getProjectOutputPaths === 'function'
+    ? undefined : store.get('projects', []));
+  state.push(outputs.length);
+  for (const output of outputs) state.push(output);
+
+  const seen = new Set();
+  function record(value, depth) {
+    if (depth > 128 || state.length > 250000 || typeof value === 'function') return false;
+    state.push(value);
+    if (!value || typeof value !== 'object' || seen.has(value)) return true;
+    seen.add(value);
+    const prototype = Object.getPrototypeOf(value);
+    if (prototype !== (Array.isArray(value) ? Array.prototype : Object.prototype) || Object.getOwnPropertySymbols(value).length) return false;
+    const keys = Object.getOwnPropertyNames(value);
+    state.push(keys.length);
+    for (const key of keys) {
+      const field = Object.getOwnPropertyDescriptor(value, key);
+      state.push(key, field.enumerable);
+      if (!('value' in field) || !record(field.value, depth + 1)) return false;
+    }
+    return true;
+  }
+  return record(project, 0) && record(view, 0) ? state : null;
+}
+
+function memoizeIllustratorViews(build, runWithRealpaths) {
+  const views = new WeakMap();
+  function readDefault(project, scope) {
+    const previous = views.get(project);
+    if (previous) {
+      const state = illustratorViewSnapshot(project, scope, previous.view);
+      if (state && state.length === previous.state.length &&
+          state.every((value, i) => Object.is(value, previous.state[i]))) {
+        // Aliases can change even when no project or scope field has changed.
+        // Re-resolve every input used by the earlier synchronous projection.
+        let current = true;
+        for (const [raw, normalized] of previous.paths) {
+          if (normalizeTrackedFilePath(raw) !== normalized) { current = false; break; }
+        }
+        if (current) return previous.view;
+      }
+      views.delete(project);
+    }
+    const view = build(project, normalizeTrackedFilePath, scope);
+    // Retain only a comparison snapshot. Never install it as a resolver.
+    const paths = Array.from(normalizeTrackedFilePath.turnMemo);
+    const state = illustratorViewSnapshot(project, scope, view);
+    if (state) views.set(project, { state, paths, view });
+    return view;
+  }
+  // Share fresh alias checks with a rebuild in this synchronous call. Membership's
+  // resolver also needs this memo for helpers that normalize paths directly,
+  // but its closure must never share a projected view across calls.
+  return (project, scope, pathOf) => runWithRealpaths(() => pathOf === normalizeTrackedFilePath
+    ? readDefault(project, scope)
+    : build(project, pathOf, scope));
+}
+
+const readIllustratorScopedView = memoizeIllustratorViews(buildIllustratorScopedProjectView, withRealpathTurnMemo);
+
+function getIllustratorScopedProjectView(project, pathOfOverride = null) {
+  if (!project) return project;
+  const scope = getIllustratorActivationScope(project.id);
+  const pathOf = typeof pathOfOverride === 'function' ? pathOfOverride : normalizeTrackedFilePath;
+  // Never capture a caller's existing realpath memo.
+  if (normalizeTrackedFilePath.turnMemo) {
+    return buildIllustratorScopedProjectView(project, pathOf, scope);
+  }
+  return readIllustratorScopedView(project, scope, pathOf);
+}
+
+function buildIllustratorScopedProjectView(project, pathOf, scope) {
+  const hiddenPaths = new Set(scope ? [...scope.baselineDocumentPaths, ...scope.excludedLinkedPaths] : []);
+  const hiddenPendingPaths = new Set(), stalePendingFiles = new Set(), scopeAllowedPaths = new Set();
+  const failedReadingView = createFailedReadingView(project, scope);
+  const projectFilePaths = createIllustratorProjectFilePathSnapshot(Array.isArray(project.files) ? [...project.files] : [], pathOf);
+  const scopeObservation = { projectFilePaths };
+  let fileIndex = 0;
+  for (const file of [...(project.files || []), ...(project.pendingFiles || [])]) {
+    const known = projectFilePaths.entries[fileIndex], knownPath = projectFilePaths.paths[fileIndex++];
+    const filePath = known && known.file === file && known.rawPath === file?.path ? knownPath : pathOf(file?.path);
+    if ((project.pendingFiles || []).includes(file) && !isCurrentWatchSessionPendingFile(project, file)) {
+      hiddenPaths.add(filePath);
+      hiddenPendingPaths.add(filePath);
+      stalePendingFiles.add(file);
+    } else if (!isIllustratorScopedFileAllowed(project, file, scopeObservation) && !isShownWhileReadingsFail(failedReadingView, scope, file)) {
+      hiddenPaths.add(filePath);
+    } else if (hiddenPaths.has(filePath) && !hiddenPendingPaths.has(filePath) && getScopedFileAppFamily(project, file) === 'illustrator') {
+      scopeAllowedPaths.add(filePath);
+    }
+  }
+  hiddenPaths.delete(null);
+  if (!hiddenPaths.size) return project;
   const nodePaths = new Map(), ledgerPaths = new Map(); for (const hiddenPath of hiddenPaths) { nodePaths.set(createNodeId(NODE_TYPES.FILE, { normalizedPath: hiddenPath }), hiddenPath); const ledgerId = getLiveEvidenceKeyHash(hiddenPath); if (ledgerId) ledgerPaths.set(ledgerId, hiddenPath); } for (const [id, node] of Object.entries(project.provenance?.nodes || {})) { const nodePath = normalizeTrackedFilePath(node?.path || node?.normalizedPath); if (hiddenPaths.has(nodePath)) { nodePaths.set(id, nodePath); if (typeof node?.id === 'string') nodePaths.set(node.id, nodePath); } }
   const hiddenEntries = new WeakMap(), records = [], infos = [], infoByObject = new WeakMap(), markHidden = (parent, key) => { if (!parent) return false; let keys = hiddenEntries.get(parent); if (!keys) hiddenEntries.set(parent, keys = new Set()); const fresh = !keys.has(key); keys.add(key); return fresh; }, isHidden = (parent, key) => !!hiddenEntries.get(parent)?.has(key); let collected = 0; const collect = (value, parent, key, ancestors) => { if (!Array.isArray(value) && !isRecord(value)) return; if (++collected > 50000 || ancestors.has(value)) { markHidden(parent, key); return; } if (isScopedRecord(value)) records.push({ item: value, parent, key }); ancestors.add(value); try { for (const [childKey, child] of Object.entries(value)) { if (path.isAbsolute(childKey) && hiddenPaths.has(normalizeTrackedFilePath(childKey))) markHidden(value, childKey); else collect(child, value, childKey, ancestors); } } catch (_) { markHidden(parent, key); } finally { ancestors.delete(value); } }; for (const [key, value] of Object.entries(project)) collect(value, project, key, new Set());
   for (const entry of records) { const families = getScopedRecordFamilies(entry.item); if ((project.files || []).includes(entry.item) || (project.pendingFiles || []).includes(entry.item)) { const family = getScopedFileAppFamily(project, entry.item); if (family) families.add(family); } const info = { families, primaryPath: scopedRecordPrimaryPath(entry.item, entry.key, nodePaths, ledgerPaths), authorized: false, entry }; infos.push(info); infoByObject.set(entry.item, info); } const allowedPaths = new Set(scopeAllowedPaths); for (const info of infos) if (!stalePendingFiles.has(info.entry.item) && hiddenPaths.has(info.primaryPath) && !info.families.has('illustrator') && (info.families.size || isExplicitUserCapturedFile(info.entry.item))) allowedPaths.add(info.primaryPath); for (const info of infos) info.authorized = !stalePendingFiles.has(info.entry.item) && allowedPaths.has(info.primaryPath) && ((scopeAllowedPaths.has(info.primaryPath) && info.families.size === 1 && info.families.has('illustrator')) || (!info.families.has('illustrator') && info.families.size > 0) || isExplicitUserCapturedFile(info.entry.item) || (info.entry.item.type === NODE_TYPES.FILE && info.families.size === 0)); const retainingOwnersFor = createRetainedSharedIllustratorOwnerLookup(project, scope, hiddenPaths); for (const info of infos) info.retainingOwners = retainingOwnersFor(info.entry.item).map(file => infoByObject.get(file)).filter(Boolean); const hasVisibleRetainingOwner = info => info.retainingOwners.some(owner => !isHidden(owner.entry.parent, owner.entry.key));
@@ -26443,7 +26803,12 @@ async function queryIllustratorActiveState(projectId, activationToken, accountCu
   const running = await isIllustratorRunningForLiveEvidence(projectId, activationToken, accountCurrent); if (running === null || !stillCurrent()) return { stale: true };
   if (running === 'failed') return { running: true, errorCategory: 'illustrator-query-failed', activeState: parseIllustratorActiveSessionOutput('') };
   if (!running) return { running: false, activeState: parseIllustratorActiveSessionOutput('STATUS\tno-documents\nCOMPLETE\t0\t0') };
-  try { const { stdout } = await runOsascriptInPrivateTemp(() => ({ 'crate-ai-active-session.applescript': AI_ACTIVE_SESSION_APPLESCRIPT }), 'crate-ai-active-session.applescript', { timeout: 10000, encoding: 'utf8', isCurrent: stillCurrent });
+  try {
+    const { stdout } = await runOsascriptInPrivateTemp(options =>
+      typeof buildIllustratorActiveSessionScripts === 'function'
+        ? buildIllustratorActiveSessionScripts(options)
+        : { 'crate-ai-active-session.applescript': AI_ACTIVE_SESSION_APPLESCRIPT },
+    'crate-ai-active-session.applescript', { timeout: 10000, encoding: 'utf8', isCurrent: stillCurrent });
     if (!stillCurrent()) return { stale: true }; return { running: true, outputEmpty: !String(stdout || '').trim(), activeState: parseIllustratorActiveSessionOutput(stdout) }; }
   catch (error) { if (!stillCurrent()) return { stale: true }; logLiveAppEvidenceUnavailable('Illustrator', error); return { running: true, errorCategory: getSafeLiveAppUnavailableReason(error), activeState: parseIllustratorActiveSessionOutput('') }; }
 }
@@ -26776,6 +27141,119 @@ else
   return ""
 end if`;
 
+// Static ES3 source for one AppleEvent. Only the private script's path enters
+// AppleScript, never document data. It returns the INDD_APPLESCRIPT row format
+// (DOC/LINK/END) or an empty string, which discards the whole attempt.
+const INDD_ACTIVE_SESSION_JAVASCRIPT = String.raw`(function () {
+  function clean(value) {
+    return value == null ? '' : String(value).replace(/[\r\n\t]/g, '');
+  }
+  function posixPath(value) {
+    if (typeof value !== 'string' || value.charAt(0) !== '/' || /[\x00-\x1f\x7f]/.test(value) ||
+        /(^|\/)\.\.(\/|$)/.test(value)) return '';
+    return value;
+  }
+  // A never-saved document throws or answers with a placeholder. Only an
+  // existing file directly inside its parent folder is a saved path.
+  function savedPath(doc) {
+    try {
+      var parent = doc.filePath;
+      var parentPath = parent ? posixPath(String(parent.fsName)) : '';
+      if (!parentPath) return '';
+      var fullName = doc.fullName;
+      if (!fullName || fullName.exists !== true) return '';
+      var candidate = posixPath(String(fullName.fsName));
+      var prefix = parentPath === '/' ? '/' : parentPath + '/';
+      var leaf = candidate.indexOf(prefix) === 0 ? candidate.substring(prefix.length) : '';
+      return leaf && leaf.indexOf('/') === -1 ? candidate : '';
+    } catch (unsaved) {
+      return '';
+    }
+  }
+  // Link.filePath is colon-delimited on macOS. File() converts it without
+  // reading the disk, so a missing file still converts. A doubtful
+  // conversion returns '' and the caller discards the attempt.
+  function linkPath(raw) {
+    if (raw.charAt(0) === '/') return posixPath(raw);
+    // Text without a volume would resolve against the application folder.
+    if (raw.indexOf(':') <= 0) return '';
+    var converted = posixPath(String(File(raw).fsName));
+    if (!converted || converted.indexOf(':') !== -1) return '';
+    var leaf = raw.substring(raw.lastIndexOf(':') + 1);
+    return leaf && converted.substring(converted.lastIndexOf('/') + 1) === leaf ? converted : '';
+  }
+  try {
+    var documents = app.documents, count = documents.length;
+    var rows = [], expectedLinks = 0, emittedLinks = 0, queryErrors = 0;
+    var activeId = count ? app.activeDocument.id : null;
+    if (count && typeof activeId !== 'number') return '';
+    for (var d = 0; d < count; d++) {
+      var doc = documents[d], docId = doc.id, modified = doc.modified;
+      // An unknown state must never read as clean; the saved flag is not used.
+      if (typeof modified !== 'boolean' || typeof docId !== 'number') return '';
+      var docName = clean(doc.name), current = docId === activeId;
+      var docPath = savedPath(doc);
+      // Keep a pathless document in the rows and the counts, as the AppleScript
+      // reader does, so a dependable baseline still fails closed.
+      if (!docPath) queryErrors++;
+      var links = doc.links, linkCount = links.length, linkRows = [], counted = 0;
+      if (linkCount > 0) {
+        // everyItem() throws on an empty collection.
+        var filePaths = links.everyItem().filePath, statuses = links.everyItem().status;
+        if (!(filePaths instanceof Array) || !(statuses instanceof Array) ||
+            filePaths.length !== linkCount || statuses.length !== linkCount) return '';
+        for (var i = 0; i < linkCount; i++) {
+          var embedded = statuses[i] == LinkStatus.LINK_EMBEDDED;
+          var raw = filePaths[i] == null ? '' : String(filePaths[i]);
+          var linkedPath = raw ? linkPath(raw) : '';
+          if (!linkedPath) {
+            // A path that cannot be converted discards the attempt, embedded or not.
+            if (raw) return '';
+            // An embedded link without an external file is not a dependency.
+            if (embedded) continue;
+            counted++;
+            queryErrors++;
+            continue;
+          }
+          counted++;
+          linkRows.push(['LINK', docPath, docName, linkedPath, modified, current].join('\t'));
+        }
+        if (links.length !== linkCount) return '';
+      }
+      rows.push(['DOC', docPath, docName, modified, current, counted].join('\t'));
+      for (var r = 0; r < linkRows.length; r++) rows.push(linkRows[r]);
+      expectedLinks += counted;
+      emittedLinks += linkRows.length;
+    }
+    if (documents.length !== count) return '';
+    rows.push(['END', count, expectedLinks, emittedLinks, queryErrors].join('\t'));
+    return rows.join('\n');
+  } catch (unavailable) {
+    return '';
+  }
+})();`;
+
+// One bounded do script, then the unchanged INDD_APPLESCRIPT reader when the
+// primary read is empty, fails or has no END row. The fallback starts afresh.
+function buildInDesignActiveSessionScripts({ resolveScriptPath }, entryName) {
+  const scriptName = 'crate-indd-active-session.jsx';
+  return {
+    [scriptName]: INDD_ACTIVE_SESSION_JAVASCRIPT,
+    [entryName]: `if application "Adobe InDesign" is running then
+  try
+    set sessionScript to read (POSIX file ${JSON.stringify(resolveScriptPath(scriptName))}) as «class utf8»
+    with timeout of 5 seconds
+      tell application "Adobe InDesign"
+        set sessionRows to (do script sessionScript language javascript) as text
+      end tell
+    end timeout
+    if sessionRows starts with ("END" & tab) or sessionRows contains (linefeed & "END" & tab) then return sessionRows
+  end try
+end if
+${INDD_APPLESCRIPT}`,
+  };
+}
+
 function parseInDesignActiveSessionOutput(output) {
   const documents = [];
   const links = [];
@@ -27105,288 +27583,340 @@ async function pollPsForProjectCore(projectId, activationToken = null, watcherGe
   let continuationObserved = false;
 
   try {
-    const liveEvidenceRecords = [];
-    const polledApps = [];
+    // Illustrator, Photoshop and InDesign are read concurrently. Each task
+    // records only its own app's breadcrumbs and returns its own records; the
+    // results are assembled below in a fixed order once every task settles.
 
     // --- Illustrator ---
     // A standalone recovery reading can race the package scan's own reading.
     // Admissions start in ready scope and coordinated polls own a ticket.
     inProgressEntry.awaitingRecoveryRead = watcherGeneration === null &&
       getIllustratorActivationScope(projectId, activationToken)?.status === 'recovering-explicit';
-    const illustratorQuery = await queryIllustratorActiveState(projectId, activationToken, accountCurrent);
-    inProgressEntry.awaitingRecoveryRead = false;
-    if (illustratorQuery.stale || !pollCurrent()) return;
-    if (!getIllustratorSnapshotFailureReason(illustratorQuery)) {
-      await refreshWorkingSourceLocators(projectId, (illustratorQuery.activeState?.documents || []).map(doc => doc.documentPath),
-        () => accountCurrent() && (watcherGeneration === null || getWatcherCoordinator(projectId).isCurrent(projectId, watcherGeneration)));
-      if (!pollCurrent()) return;
-    }
-    const illustratorRunning = illustratorQuery.running;
-    logLiveAppDiagnostic(projectId, 'illustrator-running', `Illustrator running=${illustratorRunning ? 'true' : 'false'} for project ${projectId}`);
-    recordLiveAppStatusBreadcrumb(projectId, 'illustrator', {
-      pollFired: true,
-      projectWatching: true,
-      appRunning: illustratorRunning,
-      scriptAttempted: false,
-      scriptSuccess: false,
-      stagedCount: 0,
-      errorCategory: illustratorRunning ? 'script-not-attempted' : 'app-not-running',
-    });
-    if (illustratorRunning) {
-      polledApps.push('illustrator');
-      try {
-        recordLiveAppStatusBreadcrumb(projectId, 'illustrator', {
-          pollFired: true,
-          projectWatching: true,
-          appRunning: true,
-          scriptAttempted: true,
-        });
-        const aiOutputEmpty = illustratorQuery.outputEmpty === true;
-        if (aiOutputEmpty) {
-          logLiveAppDiagnostic(projectId, 'illustrator-empty-output', `Illustrator returned no structured live evidence for project ${projectId}; check Automation permissions if this persists`);
-        }
-        const activeState = illustratorQuery.activeState;
-        for (const safeReason of activeState.errors || []) {
-          logLiveAppEvidenceUnavailable('Illustrator', new Error(safeReason));
-        }
-        const illustratorDiagnostics = { skipped: {} };
-        const scopeResult = updateIllustratorActivationScope(projectId, activationToken, illustratorQuery, false);
-        const illustratorRecords = scopeResult && scopeResult.ready
-          ? createIllustratorLiveEvidenceRecords(projectId, activeState, scopeResult.project, illustratorDiagnostics)
-          : [];
-        const illustratorSkipSummary = formatLiveAppSkipCounts(illustratorDiagnostics.skipped);
-        const statusSummary = [...(activeState.statuses || []), ...(activeState.errors || [])]
-          .filter(Boolean)
-          .join(',');
-        const pathSkipSummary = formatLiveAppSkipCounts(activeState.diagnostics && activeState.diagnostics.pathSkipped);
-        const pathSummary = activeState.diagnostics
-          ? ` linkRows=${activeState.diagnostics.linkRowsSeen || 0} normalizedPaths=${activeState.diagnostics.normalizedPaths || 0}${pathSkipSummary ? ` pathSkipped=${pathSkipSummary}` : ''}`
-          : '';
-        const safeStatusReasons = [...(activeState.statuses || []), ...(activeState.errors || [])]
-          .filter(Boolean);
-        const scriptSuccess = !!(scopeResult && scopeResult.ready);
-        const scriptStatusCategory = illustratorQuery.errorCategory || (aiOutputEmpty
-          ? 'empty-output'
-          : normalizeLiveAppStatusErrorCategory(safeStatusReasons[0], null));
-        const scriptErrorCategory = scriptSuccess && isIllustratorDirectPathFallbackRecovery(safeStatusReasons)
-          ? null
-          : scriptStatusCategory;
-        recordLiveAppStatusBreadcrumb(projectId, 'illustrator', {
-          pollFired: true,
-          projectWatching: true,
-          appRunning: true,
-          scriptAttempted: true,
-          scriptSuccess,
-          docsCount: activeState.documents.length,
-          linksCount: activeState.links.length,
-          placedItemsCount: activeState.diagnostics && activeState.diagnostics.placedItemsCount,
-          normalizedCount: activeState.diagnostics && activeState.diagnostics.normalizedPaths,
-          stagedCount: 0,
-          skipReasonCounts: mergeLiveAppStatusCounts(
-            activeState.diagnostics && activeState.diagnostics.pathSkipped,
-            illustratorDiagnostics.skipped
-          ),
-          statusReasonCounts: countLiveAppStatusReasons(safeStatusReasons),
-          errorCategory: scriptErrorCategory || (scriptSuccess ? 'script-success' : 'unknown-script-error'),
-        });
-        logLiveAppDiagnostic(
-          projectId,
-          'illustrator-summary',
-          `Illustrator live evidence summary for project ${projectId}: script-success=${scriptSuccess ? 'true' : 'false'} docs=${activeState.documents.length} links=${activeState.links.length} records=${illustratorRecords.length}${pathSummary}${statusSummary ? ` status=${statusSummary}` : ''}${illustratorSkipSummary ? ` skipped=${illustratorSkipSummary}` : ''}`
-        );
-        liveEvidenceRecords.push(...illustratorRecords);
-      } catch (e) {
-        logLiveAppEvidenceUnavailable('Illustrator', e);
-        recordLiveAppStatusBreadcrumb(projectId, 'illustrator', {
-          pollFired: true,
-          projectWatching: true,
-          appRunning: true,
-          scriptAttempted: true,
-          scriptSuccess: false,
-          stagedCount: 0,
-          errorCategory: getSafeLiveAppUnavailableReason(e),
-        });
+    // The package pre-scan lets only that recovery reading through, so it
+    // finishes before the Photoshop and InDesign readings start.
+    const recoveryRead = inProgressEntry.awaitingRecoveryRead;
+    const illustratorTask = async () => {
+      const illustratorQuery = await queryIllustratorActiveState(projectId, activationToken, accountCurrent);
+      inProgressEntry.awaitingRecoveryRead = false;
+      if (illustratorQuery.stale || !pollCurrent()) return { stale: true };
+      if (!getIllustratorSnapshotFailureReason(illustratorQuery)) {
+        await refreshWorkingSourceLocators(projectId, (illustratorQuery.activeState?.documents || []).map(doc => doc.documentPath),
+          () => accountCurrent() && (watcherGeneration === null || getWatcherCoordinator(projectId).isCurrent(projectId, watcherGeneration)));
+        if (!pollCurrent()) return { stale: true };
       }
-    }
+      const records = [];
+      const illustratorRunning = illustratorQuery.running;
+      logLiveAppDiagnostic(projectId, 'illustrator-running', `Illustrator running=${illustratorRunning ? 'true' : 'false'} for project ${projectId}`);
+      recordLiveAppStatusBreadcrumb(projectId, 'illustrator', {
+        pollFired: true,
+        projectWatching: true,
+        appRunning: illustratorRunning,
+        scriptAttempted: false,
+        scriptSuccess: false,
+        stagedCount: 0,
+        errorCategory: illustratorRunning ? 'script-not-attempted' : 'app-not-running',
+      });
+      if (illustratorRunning) {
+        try {
+          recordLiveAppStatusBreadcrumb(projectId, 'illustrator', {
+            pollFired: true,
+            projectWatching: true,
+            appRunning: true,
+            scriptAttempted: true,
+          });
+          const aiOutputEmpty = illustratorQuery.outputEmpty === true;
+          if (aiOutputEmpty) {
+            logLiveAppDiagnostic(projectId, 'illustrator-empty-output', `Illustrator returned no structured live evidence for project ${projectId}; check Automation permissions if this persists`);
+          }
+          const activeState = illustratorQuery.activeState;
+          for (const safeReason of activeState.errors || []) {
+            logLiveAppEvidenceUnavailable('Illustrator', new Error(safeReason));
+          }
+          const illustratorDiagnostics = { skipped: {} };
+          const scopeResult = updateIllustratorActivationScope(projectId, activationToken, illustratorQuery, false);
+          const illustratorRecords = scopeResult && scopeResult.ready
+            ? createIllustratorLiveEvidenceRecords(projectId, activeState, scopeResult.project, illustratorDiagnostics)
+            : [];
+          const illustratorSkipSummary = formatLiveAppSkipCounts(illustratorDiagnostics.skipped);
+          const statusSummary = [...(activeState.statuses || []), ...(activeState.errors || [])]
+            .filter(Boolean)
+            .join(',');
+          const pathSkipSummary = formatLiveAppSkipCounts(activeState.diagnostics && activeState.diagnostics.pathSkipped);
+          const pathSummary = activeState.diagnostics
+            ? ` linkRows=${activeState.diagnostics.linkRowsSeen || 0} normalizedPaths=${activeState.diagnostics.normalizedPaths || 0}${pathSkipSummary ? ` pathSkipped=${pathSkipSummary}` : ''}`
+            : '';
+          const safeStatusReasons = [...(activeState.statuses || []), ...(activeState.errors || [])]
+            .filter(Boolean);
+          const scriptSuccess = !!(scopeResult && scopeResult.ready);
+          const scriptStatusCategory = illustratorQuery.errorCategory || (aiOutputEmpty
+            ? 'empty-output'
+            : normalizeLiveAppStatusErrorCategory(safeStatusReasons[0], null));
+          const scriptErrorCategory = scriptSuccess && isIllustratorDirectPathFallbackRecovery(safeStatusReasons)
+            ? null
+            : scriptStatusCategory;
+          recordLiveAppStatusBreadcrumb(projectId, 'illustrator', {
+            pollFired: true,
+            projectWatching: true,
+            appRunning: true,
+            scriptAttempted: true,
+            scriptSuccess,
+            docsCount: activeState.documents.length,
+            linksCount: activeState.links.length,
+            placedItemsCount: activeState.diagnostics && activeState.diagnostics.placedItemsCount,
+            normalizedCount: activeState.diagnostics && activeState.diagnostics.normalizedPaths,
+            stagedCount: 0,
+            skipReasonCounts: mergeLiveAppStatusCounts(
+              activeState.diagnostics && activeState.diagnostics.pathSkipped,
+              illustratorDiagnostics.skipped
+            ),
+            statusReasonCounts: countLiveAppStatusReasons(safeStatusReasons),
+            errorCategory: scriptErrorCategory || (scriptSuccess ? 'script-success' : 'unknown-script-error'),
+          });
+          logLiveAppDiagnostic(
+            projectId,
+            'illustrator-summary',
+            `Illustrator live evidence summary for project ${projectId}: script-success=${scriptSuccess ? 'true' : 'false'} docs=${activeState.documents.length} links=${activeState.links.length} records=${illustratorRecords.length}${pathSummary}${statusSummary ? ` status=${statusSummary}` : ''}${illustratorSkipSummary ? ` skipped=${illustratorSkipSummary}` : ''}`
+          );
+          records.push(...illustratorRecords);
+        } catch (e) {
+          logLiveAppEvidenceUnavailable('Illustrator', e);
+          recordLiveAppStatusBreadcrumb(projectId, 'illustrator', {
+            pollFired: true,
+            projectWatching: true,
+            appRunning: true,
+            scriptAttempted: true,
+            scriptSuccess: false,
+            stagedCount: 0,
+            errorCategory: getSafeLiveAppUnavailableReason(e),
+          });
+        }
+      }
+      return { query: illustratorQuery, polled: illustratorRunning, records };
+    };
 
     // --- Photoshop ---
     // Native snapshot (shared with the Illustrator and InDesign checks in this
     // tick) replaces the ps | grep shell; same case-insensitive match.
-    const photoshopNativeCommands = await getNativeProcessCommands();
-    if (!pollCurrent()) return;
-    const { stdout: psCheck } = photoshopNativeCommands
-      ? { stdout: photoshopNativeCommands.filter(command => /adobe photoshop/i.test(command)).join('\n') }
-      : await execAsync(
-        "/bin/ps ax -o command= 2>/dev/null | grep -i 'Adobe Photoshop' | grep -v grep",
-        { timeout: 3000, encoding: 'utf8' }
-      ).catch(() => ({ stdout: '' }));
-    if (!pollCurrent()) return;
-
-    const photoshopRunning = Boolean(psCheck.trim());
-    recordLiveAppStatusBreadcrumb(projectId, 'photoshop', {
-      pollFired: true,
-      projectWatching: true,
-      appRunning: photoshopRunning,
-      scriptAttempted: false,
-      scriptSuccess: false,
-      stagedCount: 0,
-      errorCategory: photoshopRunning ? 'script-not-attempted' : 'app-not-running',
-    });
-
-    if (photoshopRunning) {
-      polledApps.push('photoshop');
-      try {
-        recordLiveAppStatusBreadcrumb(projectId, 'photoshop', {
-          pollFired: true,
-          projectWatching: true,
-          appRunning: true,
-          scriptAttempted: true,
-        });
-        const { stdout: psOut } = await runOsascriptInPrivateTemp(
-          ({ resolveScriptPath }) => ({
-            'crate-ps-poll.js': PS_DOJAVASCRIPT,
-            'crate-ps-poll.applescript': psDoJavascriptAS(resolveScriptPath('crate-ps-poll.js')),
-          }),
-          'crate-ps-poll.applescript',
-          { timeout: 10000, encoding: 'utf8', isCurrent: pollCurrent }
-        );
-        if (!pollCurrent()) return;
-        const psLines = typeof parsePhotoshopLiveScriptPaths === 'function'
-          ? parsePhotoshopLiveScriptPaths(psOut)
-          : psOut.split(/\r?\n/).filter(p => /^\/[^/]/.test(p) && !/[\x00-\x1f\x7f-\x9f]/u.test(p));
-        recordLiveAppStatusBreadcrumb(projectId, 'photoshop', {
-          pollFired: true,
-          projectWatching: true,
-          appRunning: true,
-          scriptAttempted: true,
-          scriptSuccess: true,
-          linksCount: psLines.length,
-          normalizedCount: psLines.length,
-          stagedCount: 0,
-          errorCategory: psLines.length > 0 ? 'script-success' : 'parse-empty',
-        });
-        for (const p of psLines) {
-          const evidence = createLinkedAssetLiveEvidenceRecord({
-            projectId,
-            filePath: p,
-            source: 'ps-poll',
-            appFamily: 'photoshop',
-            observerMethod: LIVE_APP_OBSERVER_METHODS.PHOTOSHOP_LIVE_SCRIPT,
-          });
-          if (evidence) liveEvidenceRecords.push(evidence);
-        }
-      } catch (e) {
-        if (!pollCurrent()) return;
-        logLiveAppEvidenceUnavailable('Photoshop', e);
-        recordLiveAppStatusBreadcrumb(projectId, 'photoshop', {
-          pollFired: true,
-          projectWatching: true,
-          appRunning: true,
-          scriptAttempted: true,
-          scriptSuccess: false,
-          stagedCount: 0,
-          errorCategory: getSafeLiveAppUnavailableReason(e),
-        });
+    // Without it, the legacy spawns keep their one-app-at-a-time order.
+    let illustratorRun = null;
+    let photoshopRun = null;
+    const photoshopTask = async () => {
+      const photoshopNativeCommands = await getNativeProcessCommands();
+      if (!pollCurrent()) return { stale: true };
+      if (!photoshopNativeCommands) {
+        await Promise.allSettled([illustratorRun]);
+        if (!pollCurrent()) return { stale: true };
       }
-    }
+      const { stdout: psCheck } = photoshopNativeCommands
+        ? { stdout: photoshopNativeCommands.filter(command => /adobe photoshop/i.test(command)).join('\n') }
+        : await execAsync(
+          "/bin/ps ax -o command= 2>/dev/null | grep -i 'Adobe Photoshop' | grep -v grep",
+          { timeout: 3000, encoding: 'utf8' }
+        ).catch(() => ({ stdout: '' }));
+      if (!pollCurrent()) return { stale: true };
+
+      const records = [];
+      const photoshopRunning = Boolean(psCheck.trim());
+      recordLiveAppStatusBreadcrumb(projectId, 'photoshop', {
+        pollFired: true,
+        projectWatching: true,
+        appRunning: photoshopRunning,
+        scriptAttempted: false,
+        scriptSuccess: false,
+        stagedCount: 0,
+        errorCategory: photoshopRunning ? 'script-not-attempted' : 'app-not-running',
+      });
+
+      if (photoshopRunning) {
+        try {
+          recordLiveAppStatusBreadcrumb(projectId, 'photoshop', {
+            pollFired: true,
+            projectWatching: true,
+            appRunning: true,
+            scriptAttempted: true,
+          });
+          const { stdout: psOut } = await runOsascriptInPrivateTemp(
+            ({ resolveScriptPath }) => ({
+              'crate-ps-poll.js': PS_DOJAVASCRIPT,
+              'crate-ps-poll.applescript': psDoJavascriptAS(resolveScriptPath('crate-ps-poll.js')),
+            }),
+            'crate-ps-poll.applescript',
+            { timeout: 10000, encoding: 'utf8', isCurrent: pollCurrent }
+          );
+          if (!pollCurrent()) return { stale: true };
+          const psLines = typeof parsePhotoshopLiveScriptPaths === 'function'
+            ? parsePhotoshopLiveScriptPaths(psOut)
+            : psOut.split(/\r?\n/).filter(p => /^\/[^/]/.test(p) && !/[\x00-\x1f\x7f-\x9f]/u.test(p));
+          recordLiveAppStatusBreadcrumb(projectId, 'photoshop', {
+            pollFired: true,
+            projectWatching: true,
+            appRunning: true,
+            scriptAttempted: true,
+            scriptSuccess: true,
+            linksCount: psLines.length,
+            normalizedCount: psLines.length,
+            stagedCount: 0,
+            errorCategory: psLines.length > 0 ? 'script-success' : 'parse-empty',
+          });
+          for (const p of psLines) {
+            const evidence = createLinkedAssetLiveEvidenceRecord({
+              projectId,
+              filePath: p,
+              source: 'ps-poll',
+              appFamily: 'photoshop',
+              observerMethod: LIVE_APP_OBSERVER_METHODS.PHOTOSHOP_LIVE_SCRIPT,
+            });
+            if (evidence) records.push(evidence);
+          }
+        } catch (e) {
+          if (!pollCurrent()) return { stale: true };
+          logLiveAppEvidenceUnavailable('Photoshop', e);
+          recordLiveAppStatusBreadcrumb(projectId, 'photoshop', {
+            pollFired: true,
+            projectWatching: true,
+            appRunning: true,
+            scriptAttempted: true,
+            scriptSuccess: false,
+            stagedCount: 0,
+            errorCategory: getSafeLiveAppUnavailableReason(e),
+          });
+        }
+      }
+      return { polled: photoshopRunning, records };
+    };
 
     // --- InDesign ---
-    const indesignNativeCommands = await getNativeProcessCommands();
-    if (!pollCurrent()) return;
-    const { stdout: inddCheck } = indesignNativeCommands
-      ? { stdout: indesignNativeCommands.filter(command => /adobe indesign/i.test(command)).join('\n') }
-      : await execAsync(
-        "/bin/ps ax -o command= 2>/dev/null | grep -i 'Adobe InDesign' | grep -v grep",
-        { timeout: 3000, encoding: 'utf8' }
-      ).catch(() => ({ stdout: '' }));
-    if (!pollCurrent()) return;
-
-    const indesignRunning = Boolean(inddCheck.trim());
-    recordLiveAppStatusBreadcrumb(projectId, 'indesign', {
-      pollFired: true,
-      projectWatching: true,
-      appRunning: indesignRunning,
-      scriptAttempted: false,
-      scriptSuccess: false,
-      stagedCount: 0,
-      errorCategory: indesignRunning ? 'script-not-attempted' : 'app-not-running',
-    });
-
-    if (indesignRunning) {
-      polledApps.push('indesign');
-      const inDesignObservation = { order: beginInDesignObservation(), identities: new Map(
-        [...(project.files || []), ...(project.pendingFiles || [])]
-          .filter(file => path.extname(file.path || '').toLowerCase() === '.indd')
-          .map(file => [normalizeTrackedFilePath(file.path), getExplicitWorkingFileIdentity(project, file)])
-      ), complete: false };
-      try {
-        recordLiveAppStatusBreadcrumb(projectId, 'indesign', {
-          pollFired: true,
-          projectWatching: true,
-          appRunning: true,
-          scriptAttempted: true,
-        });
-        const { stdout: inddOut } = await runOsascriptInPrivateTemp(
-          () => ({ 'crate-indd-poll.applescript': INDD_APPLESCRIPT }),
-          'crate-indd-poll.applescript',
-          { timeout: 10000, encoding: 'utf8', isCurrent: pollCurrent }
-        );
-        if (!pollCurrent()) return;
-        const inddActiveState = parseInDesignActiveSessionOutput(inddOut);
-        try {
-          parseDependableInDesignBaselineSnapshot(inddOut, null, { allowMissingSelectedSource: true });
-          inDesignObservation.complete = true;
-        } catch (_) { /* Partial observations may retain obligations, never clear them. */ }
-        const inddDiagnostics = { skipped: {} };
-        let inddRecords = createInDesignLiveEvidenceRecords(projectId, inddActiveState, project, inddDiagnostics, inDesignObservation);
-        if (!inDesignObservation.complete) {
-          // A conflicting clean row must not win path deduplication over a
-          // dirty/unknown document. Keep unrelated discovery records and the
-          // incomplete observation's existing identity/order safeguards.
-          const dirtyDocumentPaths = new Set(inddRecords
-            .filter(record => record.source === 'app-opened' && record.documentModified !== false)
-            .map(record => normalizeTrackedFilePath(record.filePath)));
-          inddRecords = inddRecords.filter(record => record.source !== 'app-opened' ||
-            record.documentModified !== false || !dirtyDocumentPaths.has(normalizeTrackedFilePath(record.filePath)));
-        }
-        recordLiveAppStatusBreadcrumb(projectId, 'indesign', {
-          pollFired: true,
-          projectWatching: true,
-          appRunning: true,
-          scriptAttempted: true,
-          scriptSuccess: true,
-          docsCount: inddActiveState.documents.length,
-          linksCount: inddActiveState.links.length,
-          normalizedCount: inddActiveState.diagnostics && inddActiveState.diagnostics.normalizedPaths,
-          stagedCount: 0,
-          skipReasonCounts: mergeLiveAppStatusCounts(
-            inddActiveState.diagnostics && inddActiveState.diagnostics.pathSkipped,
-            inddDiagnostics.skipped
-          ),
-          errorCategory: inddRecords.length > 0 ? 'script-success' : 'parse-empty',
-        });
-        liveEvidenceRecords.push(...inddRecords);
-      } catch (e) {
-        if (!pollCurrent()) return;
-        // Failed native collection can still reveal unsaved buffers. Retain only
-        // recognizable dirty/unknown document obligations with the original
-        // pre-collection order/identities; no links or clean/absence proof.
-        const partialState = parseInDesignActiveSessionOutput(e?.stdout);
-        partialState.links = [];
-        liveEvidenceRecords.push(...createInDesignLiveEvidenceRecords(
-          projectId, partialState, project, null, { ...inDesignObservation, complete: false })
-          .filter(record => record.documentModified !== false));
-        logLiveAppEvidenceUnavailable('InDesign', e);
-        recordLiveAppStatusBreadcrumb(projectId, 'indesign', {
-          pollFired: true,
-          projectWatching: true,
-          appRunning: true,
-          scriptAttempted: true,
-          scriptSuccess: false,
-          stagedCount: 0,
-          errorCategory: getSafeLiveAppUnavailableReason(e),
-        });
+    const indesignTask = async () => {
+      const indesignNativeCommands = await getNativeProcessCommands();
+      if (!pollCurrent()) return { stale: true };
+      if (!indesignNativeCommands) {
+        await Promise.allSettled([photoshopRun]);
+        if (!pollCurrent()) return { stale: true };
       }
+      const { stdout: inddCheck } = indesignNativeCommands
+        ? { stdout: indesignNativeCommands.filter(command => /adobe indesign/i.test(command)).join('\n') }
+        : await execAsync(
+          "/bin/ps ax -o command= 2>/dev/null | grep -i 'Adobe InDesign' | grep -v grep",
+          { timeout: 3000, encoding: 'utf8' }
+        ).catch(() => ({ stdout: '' }));
+      if (!pollCurrent()) return { stale: true };
+
+      const records = [];
+      const indesignRunning = Boolean(inddCheck.trim());
+      recordLiveAppStatusBreadcrumb(projectId, 'indesign', {
+        pollFired: true,
+        projectWatching: true,
+        appRunning: indesignRunning,
+        scriptAttempted: false,
+        scriptSuccess: false,
+        stagedCount: 0,
+        errorCategory: indesignRunning ? 'script-not-attempted' : 'app-not-running',
+      });
+
+      if (indesignRunning) {
+        const inDesignObservation = { order: beginInDesignObservation(), identities: new Map(
+          [...(project.files || []), ...(project.pendingFiles || [])]
+            .filter(file => path.extname(file.path || '').toLowerCase() === '.indd')
+            .map(file => [normalizeTrackedFilePath(file.path), getExplicitWorkingFileIdentity(project, file)])
+        ), complete: false };
+        try {
+          recordLiveAppStatusBreadcrumb(projectId, 'indesign', {
+            pollFired: true,
+            projectWatching: true,
+            appRunning: true,
+            scriptAttempted: true,
+          });
+          const { stdout: inddOut } = await runOsascriptInPrivateTemp(
+            options => typeof buildInDesignActiveSessionScripts === 'function'
+              ? buildInDesignActiveSessionScripts(options, 'crate-indd-poll.applescript')
+              : { 'crate-indd-poll.applescript': INDD_APPLESCRIPT },
+            'crate-indd-poll.applescript',
+            { timeout: 10000, encoding: 'utf8', isCurrent: pollCurrent }
+          );
+          if (!pollCurrent()) return { stale: true };
+          const inddActiveState = parseInDesignActiveSessionOutput(inddOut);
+          try {
+            parseDependableInDesignBaselineSnapshot(inddOut, null, { allowMissingSelectedSource: true });
+            inDesignObservation.complete = true;
+          } catch (_) { /* Partial observations may retain obligations, never clear them. */ }
+          const inddDiagnostics = { skipped: {} };
+          let inddRecords = createInDesignLiveEvidenceRecords(projectId, inddActiveState, project, inddDiagnostics, inDesignObservation);
+          if (!inDesignObservation.complete) {
+            // A conflicting clean row must not win path deduplication over a
+            // dirty/unknown document. Keep unrelated discovery records and the
+            // incomplete observation's existing identity/order safeguards.
+            const dirtyDocumentPaths = new Set(inddRecords
+              .filter(record => record.source === 'app-opened' && record.documentModified !== false)
+              .map(record => normalizeTrackedFilePath(record.filePath)));
+            inddRecords = inddRecords.filter(record => record.source !== 'app-opened' ||
+              record.documentModified !== false || !dirtyDocumentPaths.has(normalizeTrackedFilePath(record.filePath)));
+          }
+          recordLiveAppStatusBreadcrumb(projectId, 'indesign', {
+            pollFired: true,
+            projectWatching: true,
+            appRunning: true,
+            scriptAttempted: true,
+            scriptSuccess: true,
+            docsCount: inddActiveState.documents.length,
+            linksCount: inddActiveState.links.length,
+            normalizedCount: inddActiveState.diagnostics && inddActiveState.diagnostics.normalizedPaths,
+            stagedCount: 0,
+            skipReasonCounts: mergeLiveAppStatusCounts(
+              inddActiveState.diagnostics && inddActiveState.diagnostics.pathSkipped,
+              inddDiagnostics.skipped
+            ),
+            errorCategory: inddRecords.length > 0 ? 'script-success' : 'parse-empty',
+          });
+          records.push(...inddRecords);
+        } catch (e) {
+          if (!pollCurrent()) return { stale: true };
+          // Failed native collection can still reveal unsaved buffers. Retain only
+          // recognizable dirty/unknown document obligations with the original
+          // pre-collection order/identities; no links or clean/absence proof.
+          const partialState = parseInDesignActiveSessionOutput(e?.stdout);
+          partialState.links = [];
+          records.push(...createInDesignLiveEvidenceRecords(
+            projectId, partialState, project, null, { ...inDesignObservation, complete: false })
+            .filter(record => record.documentModified !== false));
+          logLiveAppEvidenceUnavailable('InDesign', e);
+          recordLiveAppStatusBreadcrumb(projectId, 'indesign', {
+            pollFired: true,
+            projectWatching: true,
+            appRunning: true,
+            scriptAttempted: true,
+            scriptSuccess: false,
+            stagedCount: 0,
+            errorCategory: getSafeLiveAppUnavailableReason(e),
+          });
+        }
+      }
+      return { polled: indesignRunning, records };
+    };
+
+    // Photoshop starts before InDesign, so it takes the first shared process
+    // snapshot. A rejected task cannot end the poll before the others settle.
+    illustratorRun = illustratorTask();
+    const settled = await Promise.allSettled(recoveryRead
+      ? [illustratorRun]
+      : [illustratorRun, photoshopRun = photoshopTask(), indesignTask()]);
+    if (recoveryRead && settled[0].status === 'fulfilled' && !settled[0].value.stale && pollCurrent()) {
+      settled.push(...await Promise.allSettled([photoshopRun = photoshopTask(), indesignTask()]));
+    }
+    // Illustrator's failure or staleness ends the poll before any evidence is
+    // published or its continuation observed, as the sequential poll did.
+    const [illustratorResult, ...otherResults] = settled;
+    if (illustratorResult.status === 'rejected') throw illustratorResult.reason;
+    if (illustratorResult.value.stale || !pollCurrent() || otherResults.length !== 2) return;
+    for (const result of otherResults) {
+      if (result.status === 'rejected') throw result.reason;
+      if (result.value.stale) return;
+    }
+    const illustratorQuery = illustratorResult.value.query;
+    const liveEvidenceRecords = [];
+    const polledApps = [];
+    for (const [appFamily, { value }] of [['illustrator', illustratorResult], ['photoshop', otherResults[0]], ['indesign', otherResults[1]]]) {
+      if (value.polled) polledApps.push(appFamily);
+      liveEvidenceRecords.push(...value.records);
     }
 
     if (polledApps.length > 0 && liveEvidenceRecords.length > 0) {
@@ -29162,7 +29692,11 @@ async function extractLinkedAssetsRegex(filePath, options = {}) {
         return results;
       }
     }
+    // A ZIP signature only skips decoding after the ordinary read succeeds.
+    // A failed read must still reach the scan failure handler below.
     const buf = suppliedBuffer || await fs.promises.readFile(filePath);
+    if (path.extname(filePath).toLowerCase() === '.fig' && buf.length >= 4 &&
+        [0x04034b50, 0x06054b50, 0x08074b50].includes(buf.readUInt32LE(0))) return results;
     const content = extractLinkedAssetPaths.searchText(buf);
     return extractLinkedAssetPaths(content, filePath);
   } catch (e) {
@@ -29974,17 +30508,28 @@ async function extractLinkedAssetsInDesign(filePath, options = {}) {
     }
 
     const selectedSourcePath = normalizeTrackedFilePath(filePath);
-    const observationOrder = beginInDesignObservation();
+    // One scan can share a single snapshot across its InDesign files through
+    // options.loadInDesignLiveSnapshot. The order is taken before that query.
+    const querySnapshot = () => ({
+      order: beginInDesignObservation(),
+      output: runOsascriptInPrivateTemp(
+        scriptOptions => typeof buildInDesignActiveSessionScripts === 'function'
+          ? buildInDesignActiveSessionScripts(scriptOptions, 'crate-indd-query.applescript')
+          : { 'crate-indd-query.applescript': INDD_APPLESCRIPT },
+        'crate-indd-query.applescript',
+        { timeout: 10000, encoding: 'utf8' }
+      ),
+    });
+    const snapshot = typeof options.loadInDesignLiveSnapshot === 'function'
+      ? options.loadInDesignLiveSnapshot(querySnapshot)
+      : querySnapshot();
+    const observationOrder = snapshot.order;
     const retainSelectedObligation = output => {
       const document = parseInDesignActiveSessionOutput(output).documents.find(doc =>
         normalizeTrackedFilePath(doc.documentPath) === selectedSourcePath && doc.modified !== false);
       if (document) options.onInDesignDirtyDocument?.(document, observationOrder);
     };
-    const { stdout: inddPaths } = await runOsascriptInPrivateTemp(
-      () => ({ 'crate-indd-query.applescript': INDD_APPLESCRIPT }),
-      'crate-indd-query.applescript',
-      { timeout: 10000, encoding: 'utf8' }
-    ).catch(error => {
+    const { stdout: inddPaths } = await snapshot.output.catch(error => {
       retainSelectedObligation(error?.stdout);
       const denied = error?.code === -1743 || /(?:^|[^0-9])-1743(?:[^0-9]|$)/.test(String(error?.stderr || '') + ' ' + String(error?.message || ''));
       throw new Error(denied ? 'indesign-access-denied' : 'indesign-query-failed');
@@ -30031,29 +30576,99 @@ async function extractLinkedAssetsIdml(filePath, options = {}) {
     const { stdout: listing } = archive ? { stdout: '' } : await execFileAsync('/usr/bin/unzip', ['-l', filePath], {
       timeout: 10000, encoding: 'utf8'
     });
-    const xmlEntries = archive ? selectInProcessZipTextEntries(archive, name => name.endsWith('.xml')) : [];
-    for (const line of listing.split('\n')) {
-      const m = line.match(/^\s+\d+\s+\d{2}-\d{2}-\d{4}\s+\d{2}:\d{2}\s+(.+)$/);
+    const isXmlEntry = name => name.toLowerCase().endsWith('.xml');
+    const xmlEntries = archive ? selectInProcessZipTextEntries(archive, isXmlEntry) : [];
+    const xmlSizes = xmlEntries.map(entry => entry.size);
+    // Same row grammar as parsers/admission-budgets.js: a size can fill its
+    // column, and the year can have two digits.
+    const listingText = Buffer.isBuffer(listing) ? listing.toString('utf8') : String(listing || '');
+    for (const line of listingText.split('\n')) {
+      const m = line.match(/^\s*(\d+)\s+\d{2}-\d{2}-\d{2,4}\s+\d{2}:\d{2}\s+(.+)$/);
       if (!m) continue;
-      const entry = m[1].trim();
+      const entry = m[2].trim();
       // Grab all XML files — links can be in Spreads, Stories, or designmap
-      if (entry.endsWith('.xml')) xmlEntries.push(entry);
+      if (isXmlEntry(entry)) {
+        xmlEntries.push(entry);
+        xmlSizes.push(Number(m[1]));
+      }
+    }
+    // Every XML entry counts against all three budgets before any is skipped,
+    // as in parsers/indesign.js. typeof: link-extraction tests evaluate this
+    // function on its own, without the admission limits.
+    if (typeof ADMISSION_LIMITS !== 'undefined') {
+      const totalBytes = xmlSizes.reduce((total, size) => total + size, 0);
+      // An unknown, non-finite or negative size fails closed.
+      if (xmlSizes.length > ADMISSION_LIMITS.idmlXmlEntries ||
+          !(Number.isFinite(totalBytes) && totalBytes <= ADMISSION_LIMITS.idmlXmlBytes) ||
+          xmlSizes.some(size => !(Number.isFinite(size) && size >= 0 && size <= ADMISSION_LIMITS.idmlXmlEntryBytes))) {
+        const message = typeof ZIP_INSPECTION_MESSAGE === 'string' ? ZIP_INSPECTION_MESSAGE : 'zip_admission_limit';
+        throw typeof admissionError === 'function' ? admissionError(message) : new Error(message);
+      }
     }
 
+    // These hold no links (as in parsers/indesign.js), so they are not read.
+    const linkFreeXml = new Set([
+      'resources/styles.xml', 'resources/graphic.xml', 'resources/preferences.xml',
+      'resources/fonts.xml', 'xml/tags.xml', 'xml/mapping.xml',
+    ]);
+    // Both passes below need one of these (case-insensitive, as they are).
+    const linkMarker = /LinkResourceURI|\/Users\/|\/Volumes\//i;
+    const xmlAttribute = /\s([^\s=]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
     for (const entry of xmlEntries) {
+      const entryName = typeof entry === 'string' ? entry : entry.path;
+      if (linkFreeXml.has(path.posix.normalize(String(entryName).replace(/\\/g, '/')).toLowerCase())) continue;
       try {
-        const data = archive
-          ? (await readInProcessZipTextEntry(archive, filePath, entry)).toString('utf8')
+        const raw = archive
+          ? await readInProcessZipTextEntry(archive, filePath, entry)
           : (await execFileAsync('/usr/bin/unzip', ['-p', filePath, entry], {
             timeout: 8000, encoding: 'utf8'
           })).stdout;
+        // Either reader can return a Buffer. Both passes below need a string.
+        let data;
+        if (Buffer.isBuffer(raw)) {
+          // latin1 maps each byte to one character, so ASCII markers match
+          // exactly where they would after UTF-8 decoding.
+          if (!linkMarker.test(raw.toString('latin1'))) continue;
+          data = raw.toString('utf8');
+        } else {
+          data = String(raw ?? '');
+          if (!linkMarker.test(data)) continue;
+        }
+        // An embedded link has no external dependency. Its whole <Link> tag is
+        // recorded as an admitted span, so the raw pass cannot read it either.
+        const embeddedTags = [];
+        // A quoted attribute value can hold < or >; the alternatives start with
+        // different characters, so the match cannot backtrack between them.
+        for (const tag of data.matchAll(/<Link(?=\s)(?:"[^"]*"|'[^']*'|[^<>'"])*>/g)) {
+          if ([...tag[0].matchAll(xmlAttribute)].some(([, name, double, single]) =>
+            name === 'StoredState' && (double ?? single) === 'Embedded')) {
+            embeddedTags.push(tag.index, tag.index + tag[0].length);
+          }
+        }
+        let embeddedTag = 0;
         // Look for LinkResourceURI attributes
         const uriRegex = /LinkResourceURI="([^"]*)"/gi;
         // [start, end, admitted] for each attribute value, in text order.
         const declaredSpans = [];
+        // Every embedded tag is recorded once, in text order, whether or not
+        // this reader matched an attribute inside it (single quotes, spaces
+        // around =, or no LinkResourceURI at all).
+        const recordEmbeddedTag = () => {
+          if (declaredSpans[declaredSpans.length - 3] !== embeddedTags[embeddedTag]) {
+            declaredSpans.push(embeddedTags[embeddedTag], embeddedTags[embeddedTag + 1], true);
+          }
+        };
         let match;
         while ((match = uriRegex.exec(data)) !== null) {
           const valueStart = match.index + match[0].length - 1 - match[1].length;
+          while (embeddedTag < embeddedTags.length && embeddedTags[embeddedTag + 1] <= match.index) {
+            recordEmbeddedTag();
+            embeddedTag += 2;
+          }
+          if (embeddedTag < embeddedTags.length && embeddedTags[embeddedTag] <= match.index) {
+            recordEmbeddedTag();
+            continue;
+          }
           const declaredPath = fileUriToPath(match[1].includes('&') ? decodeXMLPath(match[1]) : match[1]);
           if (declaredPath !== null) {
             const admitted = declaredPath.startsWith('/Users/') || declaredPath.startsWith('/Volumes/');
@@ -30066,24 +30681,13 @@ async function extractLinkedAssetsIdml(filePath, options = {}) {
             }
             continue;
           }
-          // Values the shared reader does not accept keep their prior handling.
+          // A value the shared reader does not accept (another scheme, a remote
+          // host, extra slashes, a forbidden escape) is never read as a declared
+          // path. Only the raw pass below may still read text inside it.
           declaredSpans.push(valueStart, valueStart + match[1].length, false);
-          if (match[1].slice(0, 5).toLowerCase() !== 'file:') {
-            options.onUnresolvedDependency?.('unsupported-declared-link-uri');
-            continue;
-          }
-          let uri = match[1].slice(5);
-          // Decode URI-encoded paths
-          try { uri = decodeURIComponent(uri); } catch (e) {}
-          // Normalize: remove leading slashes from file: scheme
-          if (uri.startsWith('//')) uri = uri.slice(1);
-          if (uri.startsWith('/Users/') || uri.startsWith('/Volumes/')) {
-            results.push(uri);
-          } else {
-            options.onUnresolvedDependency?.('unsupported-declared-link-uri');
-            if (options.ordinaryVerification && path.isAbsolute(uri)) results.push(uri);
-          }
+          options.onUnresolvedDependency?.('unsupported-declared-link-uri');
         }
+        for (; embeddedTag < embeddedTags.length; embeddedTag += 2) recordEmbeddedTag();
         // Also try the regex approach for any raw absolute paths
         // The last alternative consumes a run that holds no asset path, so a later
         // prefix in it is not scanned again. Such a match has no extension group.
@@ -31354,6 +31958,8 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
     console.log(`[crate] scan-on-open: found ${validPaths.length} linked assets in ${path.basename(filePath)}`);
 
     const linkedSourceReceipt = (strictScan || psdTransaction) ? await prepareScanPublicationSource() : null;
+    // Source preparation can yield to a scope refresh. Check before revising the scope itself.
+    if (!isCurrent()) return;
     assertScanPublicationSource(linkedSourceReceipt);
     const revisedScope = admitIllustratorRelationshipPathsForProject(projectId, filePath, validPaths);
     if (operation && revisedScope && !operation.adoptScope(revisedScope)) return;
@@ -31810,7 +32416,7 @@ function cancelPendingSaveScans(projectId = null) {
 
 function scheduleScanOnSaveIllustrator(projectId, filePath, activationToken = null, operation = null) {
   return scheduleOwnedSaveScan(scanOnSaveIllustratorTimers, projectId, filePath, activationToken, operation, runScanOnOpen,
-    ILLUSTRATOR_SAVE_SCAN_DEBOUNCE_MS);
+    ILLUSTRATOR_SAVE_SCAN_DEBOUNCE_MS, illustratorSaveScans);
 }
 
 function scheduleScanOnSave(projectId, psdFilePath, activationToken = null, operation = null) {
@@ -33412,7 +34018,8 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
           let snapshotChanged = false;
           let currentPid = null;
           let currentType = null;
-          const LINKABLE_EXTS_SNAPSHOT = new Set(['.ai', '.indd', '.idml', '.pdf', '.afdesign', '.afpub', '.afphoto']);
+          // .idml is a ZIP: its links are read by extractLinkedAssetsIdml, not this byte scan.
+          const LINKABLE_EXTS_SNAPSHOT = new Set(['.ai', '.indd', '.pdf', '.afdesign', '.afpub', '.afphoto']);
           const linkableForParse = [];
           const snapshotMembership = isExclusionRuleActive(project) ? getWorkingSourceMembership(project) : null;
           // Figma rows a concurrent first poll imported do not count toward
@@ -34236,7 +34843,7 @@ function startInactivityChecker() {
 
 // --- IPC Handlers ---
 
-registerTrustedIpcHandler('projects:get-all', () => {
+function readScopedProjectsForRenderer() {
   const projects = getProjects();
   const outputPaths = getKnownPackageOutputPaths(projects);
   const resolvedPathsByProject = new Map();
@@ -34264,6 +34871,32 @@ registerTrustedIpcHandler('projects:get-all', () => {
       : null;
     return getIllustratorScopedProjectView(project, pathOf);
   });
+}
+
+function projectSummaryForRenderer(project) {
+  if (!project) return null;
+  const { provenance, ...summary } = project;
+  return summary;
+}
+
+registerTrustedIpcHandler('projects:get-all', readScopedProjectsForRenderer);
+registerTrustedIpcHandler('projects:get-all-summary', () =>
+  readScopedProjectsForRenderer().map(projectSummaryForRenderer));
+
+registerTrustedIpcHandler('projects:get-one', (event, projectId) => {
+  if (typeof projectId !== 'string' || !projectId.trim() || projectId.length > 128) return null;
+  if (typeof store?.getProjectById !== 'function' || typeof store?.upsertProject !== 'function') {
+    return projectSummaryForRenderer(readScopedProjectsForRenderer().find(item => item?.id === projectId));
+  }
+  const project = getProjectByIdFast(projectId);
+  if (!project || project.id !== projectId) return null;
+  if (normalizeAutoCaptureProjectState(project, null, getKnownPackageOutputPaths())) {
+    clearFileVisualProjectCache(projectId);
+    store.upsertProject(project);
+    bumpAllFigmaContainerRevisions(projectId);
+    scheduleNeedsSaveNotificationSync(projectId);
+  }
+  return projectSummaryForRenderer(getIllustratorScopedProjectView(project));
 });
 
 registerTrustedIpcHandler('projects:create', async (event, name, projectType = 'automatic', figmaScopeMode = FIGMA_SCOPE_CURRENT_PAGE, figmaUrl = null) => {
@@ -35174,12 +35807,16 @@ registerTrustedIpcHandler('projects:pre-package-scan', async (event, projectId) 
   // v1.3.33: Entire scan block wrapped in 8-second timeout guard so the
   // backend never blocks the renderer for longer than that.
   const homedir = os.homedir();
+  const figmaSupportDir = path.join(homedir, 'Library', 'Application Support', 'Figma');
+  const chromiumCaches = new Set(['Cache', 'Code Cache', 'GPUCache', 'DawnCache', 'DawnGraphiteCache',
+    'DawnWebGPUCache', 'GrShaderCache', 'ShaderCache', 'CacheStorage', 'ScriptCache']);
+  const skipFigmaCache = (root, name) => root === figmaSupportDir && chromiumCaches.has(name);
   const scanDirs = appendICloudWorkspaceScanDirs([
     path.join(homedir, 'Desktop'),
     path.join(homedir, 'Documents'),
     path.join(homedir, 'Downloads'),
     // v1.3.27: Figma Desktop stores local files in ~/Library/Application Support/Figma/
-    path.join(homedir, 'Library', 'Application Support', 'Figma'),
+    figmaSupportDir,
   ], homedir);
   const watchStart = project.watchStartedAt || project.createdAt;
   const preScanExistingKeys = getTrackedFileKeySet(project.files);
@@ -35273,7 +35910,7 @@ registerTrustedIpcHandler('projects:pre-package-scan', async (event, projectId) 
           if (entry.name.startsWith('.')) continue; // skip dotfiles/folders
 
           if (entry.isDirectory() && depth < 3) {
-            scanFolder(fullPath, depth + 1);
+            if (!skipFigmaCache(dir, entry.name)) scanFolder(fullPath, depth + 1);
             continue;
           }
 
@@ -35352,6 +35989,7 @@ registerTrustedIpcHandler('projects:pre-package-scan', async (event, projectId) 
           node.entries.sort((left, right) => left.name.localeCompare(right.name));
           for (const entry of node.entries) {
             if (entry.name.startsWith('.') || !entry.isDirectory() || node.depth >= 3) continue;
+            if (skipFigmaCache(rootFolder, entry.name)) continue;
             const child = { folder: path.join(node.folder, entry.name), depth: node.depth + 1, entries: null, children: new Map() };
             node.children.set(entry.name, child);
             nextLevel.push(child);
@@ -35820,7 +36458,9 @@ else
 end if`;
 
       const { stdout: inddPaths } = await runOsascriptInPrivateTemp(
-        () => ({ 'crate-indd-scan.applescript': inddAppleScript }),
+        options => typeof buildInDesignActiveSessionScripts === 'function'
+          ? buildInDesignActiveSessionScripts(options, 'crate-indd-scan.applescript')
+          : { 'crate-indd-scan.applescript': inddAppleScript },
         'crate-indd-scan.applescript',
         { timeout: 10000, encoding: 'utf8' }
       ).catch(() => ({ stdout: '' }));
@@ -35828,7 +36468,11 @@ end if`;
 
       if (inddPaths.trim()) {
         for (const linkedPath of inddPaths.trim().split('\n')) {
-          const trimmed = linkedPath.trim();
+          // The session reader returns DOC/LINK/END rows; only a LINK row's
+          // linked path is used. Any other line is a plain path, as before.
+          const fields = linkedPath.split('\t');
+          if (/^(?:DOC|END|ERROR)$/.test(fields[0]) && fields.length > 1) continue;
+          const trimmed = (fields[0] === 'LINK' && fields.length > 1 ? fields[3] || '' : linkedPath).trim();
           if (!trimmed) continue;
           if (isAutoCaptureExcludedPath(trimmed)) continue;
           const normalizedTrimmed = normalizeTrackedFilePath(trimmed);
@@ -35876,6 +36520,10 @@ end if`;
   // v1.3.36: Extended from .ai-only to full Adobe suite + Affinity.
   // Pattern: if we parse the file format to extract links, those links are
   // always relevant — never filter by date.
+  // .indd and .idml stay in this saved-byte scan. The double-check below cannot
+  // replace it: a live InDesign answer short-circuits the .indd byte scan, its
+  // extension check and size limits differ, and .idml's raw ZIP bytes can name
+  // a link outside any XML entry, which the double-check's XML reading cannot see.
   const regexScanStartedAt = Date.now();
   const LINKED_ASSET_REGEX = /(?:\/Users\/|\/Volumes\/)[^\x00-\x1f\x22\x27]+\.(jpg|jpeg|png|gif|webp|svg|pdf|eps|ai|psd|tiff|tif|afdesign|afphoto|afpub|indd|idml|sketch|fig|heic|ttf|otf|woff2|woff|mp4|mov|avi|webm)/gi;
   const LINKABLE_EXTENSIONS = new Set(['.ai', '.indd', '.idml', '.pdf', '.afdesign', '.afpub', '.afphoto']);
@@ -35947,6 +36595,9 @@ end if`;
     const existingPathsCheck = getNormalizedPathSet(project.files);
     let doubleCheckCount = 0;
     const skipDoubleCheck = scanSkipper(project);
+    // Every .indd file in this scan reads one live InDesign snapshot.
+    let inDesignLiveSnapshot = null;
+    const loadInDesignLiveSnapshot = query => (inDesignLiveSnapshot ||= query());
     for (const file of project.files.slice()) {
       if (!SCAN_ON_OPEN_EXTENSIONS.has(file.ext)) continue;
       // Static Photoshop capture and proof already ran together above.
@@ -35961,6 +36612,7 @@ end if`;
           isCurrent: operationCurrent,
           ...(cachedFile && !cachedFile.tooLarge && cachedFile.buf ? { sourceBuffer: cachedFile.buf } : {}),
           documentScopedOnly: true,
+          loadInDesignLiveSnapshot,
         });
         if (!operationCurrent()) return null;
         for (const lp of linkedPaths) {
@@ -36079,7 +36731,7 @@ end if`;
   try {
     if (!operationCurrent()) return null;
     const ensuredSession = ensureProjectFigmaSession(projectId);
-    const latestProject = getProjects().find(p => p.id === projectId) || project;
+    const latestProject = getProjectByIdFast(projectId) || project;
     const figmaSession = latestProject.figmaSession || ensuredSession || null;
     const rawTrackedFiles = (figmaSession && Array.isArray(figmaSession.trackedFiles)) ? figmaSession.trackedFiles : [];
     const scanTrackedFiles = withFigmaKnownPages(projectId, expandFigmaTrackedFilesForScan(rawTrackedFiles));
@@ -36097,7 +36749,7 @@ end if`;
         figmaPackageTransferBlocks.set(projectId, figmaPackageError);
         project.files = deduplicateFiles(project.files);
         clearFileVisualProjectCache(projectId);
-        const currentProject = getProjects().find(item => item.id === projectId) || project;
+        const currentProject = getProjectByIdFast(projectId) || project;
         return {
           files: getIllustratorScopedProjectView(currentProject).files,
           newCount,
@@ -36114,7 +36766,7 @@ end if`;
         figmaPackageTransferBlocks.set(projectId, figmaPackageError);
         project.files = deduplicateFiles(project.files);
         clearFileVisualProjectCache(projectId);
-        const currentProject = getProjects().find(item => item.id === projectId) || project;
+        const currentProject = getProjectByIdFast(projectId) || project;
         return {
           files: getIllustratorScopedProjectView(currentProject).files,
           newCount,
@@ -36255,7 +36907,7 @@ end if`;
         if (!isFigmaScopeCurrent()) {
           figmaPackageError = FIGMA_PACKAGE_TRANSFER_ERROR;
           figmaPackageTransferBlocks.set(projectId, figmaPackageError);
-          const currentProject = getProjects().find(item => item.id === projectId);
+          const currentProject = getProjectByIdFast(projectId);
           return {
             files: getIllustratorScopedProjectView(currentProject).files,
             newCount,
@@ -36263,6 +36915,7 @@ end if`;
           };
         }
 
+        figmaRequestScheduler.noteExternalCheck(projectId, Date.now());
         // Route B r2 (§4 rule 2): Package, a user action, may prove the token
         // lacks /meta (a 403, then a readable depth=1), under its fences.
         if (figmaScanResult.metaUnavailable === true && prePackageFencesCurrent() &&
@@ -36372,7 +37025,7 @@ end if`;
           if (!isFigmaScopeCurrent()) {
             figmaPackageError = FIGMA_PACKAGE_TRANSFER_ERROR;
             figmaPackageTransferBlocks.set(projectId, figmaPackageError);
-            const currentProject = getProjects().find(item => item.id === projectId);
+            const currentProject = getProjectByIdFast(projectId);
             return {
               files: getIllustratorScopedProjectView(currentProject).files,
               newCount,
@@ -37773,7 +38426,7 @@ function getFontFactsFromBuffer(buffer) {
 // Reads only a regular, non-symlinked file through the reviewed-source
 // fingerprint. Facts are cached by the full fingerprint (device, inode, size,
 // times), so a changed file is always read again.
-function inspectFontFile(sourcePath) {
+function inspectFontFile(sourcePath, fence = null) {
   const fingerprint = getPackageReviewSourceFingerprint(sourcePath);
   let realPath = null;
   try { realPath = realpathSync(sourcePath); } catch (_) {}
@@ -37789,16 +38442,50 @@ function inspectFontFile(sourcePath) {
     rememberFontFacts(cacheKey, persistedCached);
     return { ...result, ...persistedCached };
   }
-  let buffer;
-  try {
-    buffer = readStablePackageReviewBuffer(sourcePath, fingerprint);
-  } catch (_) {
-    return { ...result, fingerprint: { ...fingerprint, state: 'unavailable' } };
+  const unavailable = () => ({ ...result, fingerprint: { ...fingerprint, state: 'unavailable' } });
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0);
+  function matchesSource(stat) {
+    return stat?.isFile() && packageReviewFingerprintsMatch(fingerprint.source, serializePackageReviewStat(stat)) &&
+      packageReviewFingerprintsMatch(fingerprint, getPackageReviewSourceFingerprint(sourcePath));
   }
-  const facts = getFontFactsFromBuffer(buffer);
-  rememberFontFacts(cacheKey, facts);
-  store?.setStatCache?.('font-inspect', persistedKey, fingerprint.source, facts);
-  return { ...result, ...facts };
+  function finish(facts) {
+    rememberFontFacts(cacheKey, facts);
+    store?.setStatCache?.('font-inspect', persistedKey, fingerprint.source, facts);
+    return { ...result, ...facts };
+  }
+  async function inspectInstalled() {
+    fence.assert();
+    const handle = await fs.promises.open(sourcePath, flags).catch(() => null);
+    if (!handle) return unavailable();
+    let facts;
+    try {
+      const before = await handle.stat({ bigint: true }).catch(() => null);
+      fence.assert();
+      if (!matchesSource(before)) return unavailable();
+      facts = await fontHandoff.readFontFactsAsync(handle).catch(() => null);
+      fence.assert();
+      const after = await handle.stat({ bigint: true }).catch(() => null);
+      if (!facts || !matchesSource(after)) return unavailable();
+    } finally {
+      await handle.close();
+      fence.assert();
+    }
+    // Closing also yields. Recheck the path before publishing these facts.
+    if (!packageReviewFingerprintsMatch(fingerprint, getPackageReviewSourceFingerprint(sourcePath))) return unavailable();
+    return finish(facts);
+  }
+  if (fence) return inspectInstalled();
+  let fd;
+  try {
+    fd = fs.openSync(sourcePath, flags);
+    if (!matchesSource(fs.fstatSync(fd, { bigint: true }))) return unavailable();
+    const facts = fontHandoff.readFontFacts(fd);
+    return matchesSource(fs.fstatSync(fd, { bigint: true })) ? finish(facts) : unavailable();
+  } catch (_) {
+    return unavailable();
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
 }
 
 function getFontFacePostscriptNames(faces) {
@@ -38236,8 +38923,32 @@ function parseFontRegistryRow(value) {
   };
 }
 
+const cachedNativeFontList = fontHandoff.createFontListCache([
+  path.join(os.homedir(), 'Library', 'Fonts'), '/Library/Fonts', '/System/Library/Fonts',
+]);
+
 async function runFontRegistry(request) {
   if (process.platform !== 'darwin') throw new Error('font_registry_unavailable');
+  if (canUseNativeProcessWatcher()) {
+    try {
+      const { nativeHelper } = require('./parsers/native-helper');
+      if (request.mode === 'list') {
+        return await cachedNativeFontList(async () => {
+          const result = await nativeHelper.listFonts(FONT_REGISTRY_TIMEOUT_MS);
+          if (result?.mode !== 'list' || !Array.isArray(result.rows) || result.rows.length > MAX_FONT_REGISTRY_RECORDS ||
+              !result.rows.every(parseFontRegistryRow)) throw new Error('font_registry_invalid');
+          return result;
+        });
+      }
+      const result = await nativeHelper.resolveFonts(request.names, FONT_REGISTRY_TIMEOUT_MS);
+      if (result?.mode === 'resolve' && isRecord(result.results) && request.names.every(name => {
+        const rows = result.results[name];
+        return Array.isArray(rows) && rows.length <= 64 && rows.every(row => parseFontRegistryRow(row)?.postscriptName === name);
+      })) return result;
+    } catch (_) {
+      // Older helpers, busy sessions and invalid replies use the private JXA request.
+    }
+  }
   const { stdout } = await runOsascriptInPrivateTemp(({ resolveScriptPath }) => ({
     'crate-font-registry-request.json': JSON.stringify(request),
     'crate-font-registry.js': buildFontRegistryScript(resolveScriptPath('crate-font-registry-request.json')),
@@ -38277,10 +38988,10 @@ async function resolveInstalledPostScriptNames(names) {
   return resolved;
 }
 
-function getFontLocationExclusion(filePath, postscriptName) {
+function getFontLocationExclusion(filePath, postscriptName, resolve = realpathSync) {
   if (typeof postscriptName === 'string' && postscriptName.startsWith('.')) return 'system';
   let realPath = filePath;
-  try { realPath = realpathSync(filePath); } catch (_) {}
+  try { realPath = resolve(filePath); } catch (_) {}
   return fontHandoff.classifyFontLocation(realPath, os.homedir()).excludedReason;
 }
 
@@ -38357,12 +39068,14 @@ function storeInstalledFontSelections(projectId, selections, fence) {
   });
 }
 
-function confirmInstalledFontCandidate(postscriptName, candidate) {
+async function confirmInstalledFontCandidate(postscriptName, candidate, fence) {
   if (getFontLocationExclusion(candidate.path, postscriptName)) return null;
-  const inspected = inspectFontFile(candidate.path);
-  if (inspected.fingerprint.state !== 'present' || !inspected.parsed || !fontHandoff.findFace(inspected.parsed, postscriptName)) return null;
+  const inspected = await inspectFontFile(candidate.path, fence);
+  fence.assert();
+  const match = fontHandoff.findFace(inspected.parsed, postscriptName);
+  if (inspected.fingerprint.state !== 'present' || !match) return null;
   if (getFontLocationExclusion(inspected.realPath || candidate.path, postscriptName)) return null;
-  const face = inspected.parsed.faces.find(item => item.postscriptName === postscriptName) || inspected.parsed.faces[0];
+  const face = inspected.parsed.faces[match.faceIndex];
   return {
     ...candidate,
     sha256: inspected.sha256,
@@ -38401,7 +39114,8 @@ async function addInstalledFontFamilies(projectId, request, fence) {
   for (const [postscriptName, face] of faces) {
     const confirmed = [];
     for (const candidate of resolved.get(postscriptName) || []) {
-      const verified = confirmInstalledFontCandidate(postscriptName, candidate);
+      const verified = await confirmInstalledFontCandidate(postscriptName, candidate, fence);
+      fence.assert();
       if (verified && !confirmed.some(item => item.sha256 === verified.sha256)) confirmed.push(verified);
     }
     if (confirmed.length === 0) {
@@ -38436,10 +39150,12 @@ async function addInstalledFontFamilies(projectId, request, fence) {
   return { success: true, added, notStored: stored.notStored || 0, refused, unconfirmed, choices };
 }
 
-function chooseInstalledFontCopy(projectId, offerId, fence) {
+async function chooseInstalledFontCopy(projectId, offerId, fence) {
   const offer = typeof offerId === 'string' ? installedFontCopyOffers.get(offerId) : null;
   if (!offer || offer.projectId !== projectId || offer.expiresAt <= Date.now()) return { error: 'font_choice_expired' };
-  const verified = confirmInstalledFontCandidate(offer.postscriptName, { path: offer.path });
+  const verified = await confirmInstalledFontCandidate(offer.postscriptName, { path: offer.path }, fence);
+  fence.assert();
+  if (installedFontCopyOffers.get(offerId) !== offer || offer.expiresAt <= Date.now()) return { error: 'font_choice_expired' };
   if (!verified || verified.sha256 !== offer.sha256) return { error: 'font_changed' };
   for (const [id, item] of installedFontCopyOffers) {
     if (item.projectId === projectId && item.postscriptName === offer.postscriptName) installedFontCopyOffers.delete(id);
@@ -39662,10 +40378,11 @@ registerTrustedIpcHandler('projects:package-review-closed', (_event, projectId, 
 // Font handoff IPC. Every handler re-derives eligibility here; the renderer
 // only names a project, a row key, families or an offer it was given.
 function getInstalledFontFamilyListing(registered) {
+  const resolve = fontHandoff.createFontPathResolver(realpathSync);
   const families = new Map();
   for (const row of registered) {
     if (!row.family || row.postscriptName.startsWith('.')) continue;
-    const exclusion = getFontLocationExclusion(row.path, row.postscriptName);
+    const exclusion = getFontLocationExclusion(row.path, row.postscriptName, resolve);
     let entry = families.get(row.family);
     if (!entry) {
       entry = { family: row.family, styles: new Set(), eligibleCount: 0, reasons: new Set() };
@@ -42539,7 +43256,7 @@ registerTrustedIpcHandler('figma:connect', async (event, token) => {
   }
   figmaRequestScheduler.onConnectionChange({
     dueAtFor: (projectId) => {
-      const project = getProjects().find(item => item.id === projectId);
+      const project = getProjectByIdFast(projectId);
       return project ? getFigmaRateLimitRetryAt(projectId, project) : 0;
     },
   });
@@ -42615,7 +43332,7 @@ registerTrustedIpcHandler('figma:scan-project', async (event, projectId) => {
     return { success: false, error: 'Figma not connected' };
   }
 
-  const project = getProjects().find(p => p.id === projectId);
+  const project = getProjectByIdFast(projectId);
   if (!project) {
     return { success: false, error: 'Project not found' };
   }
@@ -42626,7 +43343,7 @@ registerTrustedIpcHandler('figma:scan-project', async (event, projectId) => {
   // SFI (#385): while a project owes its first import or has a first-import run,
   // startOrJoinFigmaFirstImport owns joining current runs (preserving truthful
   // failure/outcome propagation) and discarding stale runs for fresh starts.
-  const importState = classifyFigmaImportState(getProjectByIdFast(projectId));
+  const importState = classifyFigmaImportState(project);
   const isFirstImportScope = isFigmaFirstImportOwed(importState) || importState === 'importing';
   const existingFirstImportRun = isFirstImportScope ? figmaFirstImportRuns.get(projectId) : null;
   const existingRunIsStale = !!existingFirstImportRun && !isFigmaFirstImportRunCurrent(existingFirstImportRun);
@@ -42963,6 +43680,7 @@ app.on('before-quit', () => {
   clearAllFigmaScanProgress();
   // Every Figma read stops (socket and reader); nothing waits to commit.
   closeFigmaReadOwners(null);
+  warmFigmaReaderLauncher?.close();
   clearPendingFigmaCommits(null);
   for (const projectId of watcherCoordinators.keys()) cancelWatcherCoordinator(projectId);
   // Clean up all watchers

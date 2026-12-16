@@ -1,7 +1,7 @@
 'use strict';
 
 // Font handoff: a bounded font-file reader, location classes, the inclusion
-// gate and the fonts note. Pure functions only; main.js owns I/O and IPC.
+// gate and the fonts note. main.js owns the reviewed-source checks and IPC.
 //
 // Four checks stay separate and none can stand in for another:
 //   name match   - the registry returned exactly the requested PostScript name
@@ -12,6 +12,7 @@
 
 const crypto = require('crypto');
 const path = require('path');
+const fs = require('fs');
 
 const GATED_FONT_EXTENSIONS = new Set(['.otf', '.ttf', '.ttc', '.otc']);
 const MAX_FONT_FILE_BYTES = 100 * 1024 * 1024;
@@ -151,10 +152,19 @@ function readNameTable(buffer, table) {
     const score = nameRecordScore(platform, encoding, language);
     needIn(buffer, table, offset, length);
     if (!score || (best.get(nameId)?.score || 0) >= score) continue;
-    const raw = buffer.subarray(offset, offset + length);
-    best.set(nameId, { score, text: platform === 1 ? decodeMacRoman(raw) : decodeUtf16be(raw) });
+    best.set(nameId, { score, platform, offset, length });
   }
-  return new Map([...best].map(([nameId, record]) => [nameId, record.text]));
+  // Many IDs can overlap one span. Bound expanded text as well as disk reads,
+  // and decode only the winning record for each ID.
+  let remaining = 1024 * 1024;
+  const names = new Map();
+  for (const [nameId, { platform, offset, length }] of best) {
+    remaining -= length;
+    if (remaining < 0) throw new FontReadError('malformed');
+    const raw = buffer.subarray(offset, offset + length);
+    names.set(nameId, platform === 1 ? decodeMacRoman(raw) : decodeUtf16be(raw));
+  }
+  return names;
 }
 
 function readFvar(buffer, table, names) {
@@ -182,37 +192,48 @@ function readFvar(buffer, table, names) {
   return instances;
 }
 
-function readFaceAt(buffer, offset, index) {
-  need(buffer, offset, 12);
-  const signature = buffer.readUInt32BE(offset);
+// Yield each read to the sync or async driver. Both paths validate the same
+// spans and spend the same metadata budget before allocating any table.
+function* readFaceAt(source, offset, index, header) {
+  if (!header) header = yield source.read(offset, 12);
+  const signature = header.readUInt32BE(0);
   if (signature !== 0x00010000 && signature !== 0x4f54544f && signature !== 0x74727565) {
     throw new FontReadError('unsupported');
   }
-  const tableCount = buffer.readUInt16BE(offset + 4);
+  const tableCount = header.readUInt16BE(4);
   if (tableCount === 0 || tableCount > MAX_FONT_TABLES) throw new FontReadError('malformed');
-  need(buffer, offset + 12, tableCount * 16);
+  const buffer = yield source.read(offset + 12, tableCount * 16);
   const tables = new Map();
   for (let table = 0; table < tableCount; table++) {
-    const base = offset + 12 + table * 16;
+    const base = table * 16;
     const tag = buffer.toString('latin1', base, base + 4);
     const tableOffset = buffer.readUInt32BE(base + 8);
     const length = buffer.readUInt32BE(base + 12);
-    need(buffer, tableOffset, length);
+    need(source, tableOffset, length);
     // Table tags are unique in a valid font; a second copy of a table could
     // say something different from the one another reader picks.
     if (tables.has(tag)) throw new FontReadError('malformed');
     tables.set(tag, { offset: tableOffset, length });
   }
-  const names = readNameTable(buffer, tables.get('name'));
+  // Directory offsets are absolute even in a collection. Rebase only
+  // after checking every declared span, including the tables we skip.
+  function metadata(tag, limit) {
+    const table = tables.get(tag);
+    if (!table) return null;
+    if (table.length > limit) throw new FontReadError('malformed');
+    return source.read(table.offset, table.length);
+  }
+  // Storage, string offset and string length are all UInt16.
+  const name = yield metadata('name', 3 * 65535);
+  const names = name ? readNameTable(name, { offset: 0, length: name.length }) : new Map();
   const os2 = tables.get('OS/2');
-  // A table too short to hold the embedding field cannot vouch for it.
   if (os2 && os2.length < 10) throw new FontReadError('malformed');
-  let fsType = null;
-  if (os2 && os2.length >= 10) fsType = buffer.readUInt16BE(os2.offset + 8);
+  const fsType = os2 ? (yield source.read(os2.offset + 8, 2)).readUInt16BE(0) : null;
   // The restricted bit (0x0002) excludes the font in any combination (0x3,
   // 0x6, 0xA ...), stricter than the spec's "least restrictive bit wins".
   const restricted = fsType !== null && (fsType & 0x0002) !== 0;
-  const namedInstances = readFvar(buffer, tables.get('fvar'), names);
+  const fvar = yield metadata('fvar', 1024 * 1024);
+  const namedInstances = fvar ? readFvar(fvar, { offset: 0, length: fvar.length }, names) : null;
   return {
     index,
     postscriptName: cleanIdentityText(names.get(6)),
@@ -234,22 +255,113 @@ function readFaceAt(buffer, offset, index) {
   };
 }
 
+function* fontReads(length, read) {
+  if (!Number.isSafeInteger(length) || length < 12) throw new FontReadError('malformed');
+  if (length > MAX_FONT_FILE_BYTES) throw new FontReadError('too-large');
+  let remaining = 16 * 1024 * 1024;
+  const source = {
+    length,
+    read(offset, size) {
+      need(source, offset, size);
+      remaining -= size;
+      if (remaining < 0) throw new FontReadError('malformed');
+      return read(offset, size);
+    },
+  };
+  const header = yield source.read(0, 12);
+  if (header.toString('latin1', 0, 4) !== 'ttcf') {
+    return { collection: false, faces: [yield* readFaceAt(source, 0, 0, header)] };
+  }
+  const count = header.readUInt32BE(8);
+  if (count === 0 || count > MAX_COLLECTION_FACES) throw new FontReadError('malformed');
+  const offsets = yield source.read(12, count * 4);
+  const faces = [];
+  for (let index = 0; index < count; index++) faces.push(yield* readFaceAt(source, offsets.readUInt32BE(index * 4), index));
+  return { collection: true, faces };
+}
+
+function parseFont(length, read) {
+  const reads = fontReads(length, read);
+  let step = reads.next();
+  while (!step.done) step = reads.next(step.value);
+  return step.value;
+}
+
+async function parseFontAsync(length, read) {
+  const reads = fontReads(length, read);
+  let step = reads.next();
+  while (!step.done) step = reads.next(await step.value);
+  return step.value;
+}
+
 function readFontFaces(buffer) {
-  if (!Buffer.isBuffer(buffer) || buffer.length < 12) throw new FontReadError('malformed');
-  if (buffer.length > MAX_FONT_FILE_BYTES) throw new FontReadError('too-large');
+  if (!Buffer.isBuffer(buffer)) throw new FontReadError('malformed');
+  return parseFont(buffer.length, (offset, size) => buffer.subarray(offset, offset + size));
+}
+
+function readExactly(fd, buffer, offset, size) {
+  let done = 0;
+  while (done < size) {
+    const count = fs.readSync(fd, buffer, done, size - done, offset + done);
+    if (!count) throw new Error('font_file_changed');
+    done += count;
+  }
+  return buffer;
+}
+
+function readFontFacesFromFd(fd, length) {
+  return parseFont(length, (offset, size) => readExactly(fd, Buffer.allocUnsafe(size), offset, size));
+}
+
+// The caller owns the descriptor and checks its identity before and after.
+// Hash every byte, even tables that the parser never needs to fetch.
+function readFontFacts(fd) {
+  const stat = fs.fstatSync(fd);
+  if (!stat.isFile() || stat.size > MAX_FONT_FILE_BYTES) throw new Error('invalid_font_file');
+  const hash = crypto.createHash('sha256');
+  const chunk = Buffer.allocUnsafe(Math.min(stat.size, 256 * 1024));
+  for (let offset = 0; offset < stat.size; offset += chunk.length) {
+    const size = Math.min(chunk.length, stat.size - offset);
+    readExactly(fd, chunk, offset, size);
+    hash.update(chunk.subarray(0, size));
+  }
+  const sha256 = hash.digest('hex');
   try {
-    if (buffer.toString('latin1', 0, 4) === 'ttcf') {
-      const count = buffer.readUInt32BE(8);
-      if (count === 0 || count > MAX_COLLECTION_FACES) throw new FontReadError('malformed');
-      need(buffer, 12, count * 4);
-      const faces = [];
-      for (let index = 0; index < count; index++) faces.push(readFaceAt(buffer, buffer.readUInt32BE(12 + index * 4), index));
-      return { collection: true, faces };
-    }
-    return { collection: false, faces: [readFaceAt(buffer, 0, 0)] };
+    return { sha256, parsed: readFontFacesFromFd(fd, stat.size), readError: null };
   } catch (error) {
-    if (error instanceof FontReadError) throw error;
-    throw new FontReadError('malformed');
+    if (!(error instanceof FontReadError)) throw error;
+    return { sha256, parsed: null, readError: error.code };
+  }
+}
+
+async function readExactlyAsync(handle, buffer, offset, size) {
+  let done = 0;
+  while (done < size) {
+    const { bytesRead } = await handle.read(buffer, done, size - done, offset + done);
+    if (!bytesRead) throw new Error('font_file_changed');
+    done += bytesRead;
+  }
+  return buffer;
+}
+
+async function readFontFactsAsync(handle) {
+  const stat = await handle.stat();
+  if (!stat.isFile() || stat.size > MAX_FONT_FILE_BYTES) throw new Error('invalid_font_file');
+  const hash = crypto.createHash('sha256');
+  const chunk = Buffer.allocUnsafe(Math.min(stat.size, 256 * 1024));
+  for (let offset = 0; offset < stat.size; offset += chunk.length) {
+    const size = Math.min(chunk.length, stat.size - offset);
+    await readExactlyAsync(handle, chunk, offset, size);
+    hash.update(chunk.subarray(0, size));
+  }
+  const sha256 = hash.digest('hex');
+  try {
+    const parsed = await parseFontAsync(stat.size, (offset, size) =>
+      readExactlyAsync(handle, Buffer.allocUnsafe(size), offset, size));
+    return { sha256, parsed, readError: null };
+  } catch (error) {
+    if (!(error instanceof FontReadError)) throw error;
+    return { sha256, parsed: null, readError: error.code };
   }
 }
 
@@ -264,6 +376,67 @@ function findFace(parsed, postscriptName) {
     }
   }
   return null;
+}
+
+// Only discovery is cached. Never use this snapshot to authorize a file.
+// On a hit, stat the previous directory set without enumerating its entries.
+// A new subfolder changes its parent's stamp. Missing roots are tracked too.
+async function fontDirectorySnapshot(roots, previous) {
+  const directories = [...(previous || roots)];
+  const hash = crypto.createHash('sha256');
+  let entries = 0;
+  for (const directory of directories) {
+    let stat;
+    try { stat = await fs.promises.lstat(directory, { bigint: true }); }
+    catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+    hash.update(JSON.stringify([directory, stat ? [stat.dev, stat.ino, stat.mtimeNs, stat.ctimeNs].map(String) : null]));
+    if (previous || !stat || !stat.isDirectory()) continue;
+    const stream = await fs.promises.opendir(directory);
+    for await (const entry of stream) {
+      if (++entries > 50000) throw new Error('font_directory_limit');
+      if (!entry.isDirectory()) continue;
+      if (directories.length >= 1024) throw new Error('font_directory_limit');
+      directories.push(path.join(directory, entry.name));
+    }
+  }
+  return { directories, digest: hash.digest('hex') };
+}
+
+function createFontListCache(roots, now = Date.now) {
+  let cached;
+  return async function list(load) {
+    const started = now();
+    const prior = cached;
+    let snapshot;
+    try {
+      if (prior && started >= prior.started && started - prior.started < 30000) {
+        const current = await fontDirectorySnapshot(roots, prior.directories);
+        if (current.digest === prior.digest) return prior.value;
+      }
+      snapshot = await fontDirectorySnapshot(roots);
+    } catch (_) {
+      // Unreadable or oversized trees disable caching, never the registry.
+      cached = null;
+      return load();
+    }
+    const value = await load();
+    if (cached === prior) cached = { ...snapshot, started, value };
+    return value;
+  };
+}
+
+// Display classification only. Resolve linked leaves individually and never
+// share a path memo with a later listing or the inclusion gate.
+function createFontPathResolver(realpathSync) {
+  const parents = new Map();
+  return file => {
+    if (!fs.lstatSync(file).isFile()) return realpathSync(file);
+    const parent = path.dirname(file);
+    if (!parents.has(parent)) parents.set(parent, realpathSync(parent));
+    return path.join(parents.get(parent), path.basename(file));
+  };
 }
 
 function foldPath(value) {
@@ -686,4 +859,9 @@ module.exports = {
   isGatedFontName,
   loadFontReleaseCatalog,
   readFontFaces,
+  readFontFacesFromFd,
+  readFontFacts,
+  readFontFactsAsync,
+  createFontListCache,
+  createFontPathResolver,
 };

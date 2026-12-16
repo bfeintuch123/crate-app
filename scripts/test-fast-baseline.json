@@ -25,6 +25,9 @@
     "tests/working-source-scope-retirement.test.js": "Every test needs /Users paths: the linked-asset matcher recognizes only /Users and /Volumes paths."
   },
   "notOnLinuxTests": {
+    "tests/illustrator-pdf-pread-xref-pr6a.test.js": {
+      "Swift PDF rolling windows and classic and PNG Up XRef streams resolve indirect image length and ObjStm links": "Requires the macOS arm64 Swift helper compiled with Darwin and zlib."
+    },
     "tests/add-files-psd-worker.integration.test.js": {
       "Add Files worker: objects named with a font extension and an iota form keep font names; ordinary names are unchanged": "Unexplained on Linux: failed on this advisory lane at v2.4.x 7e756dcf; cause not investigated. Not proven macOS-only, not fixed, not passed here, and not waived from hosted macOS CI."
     },

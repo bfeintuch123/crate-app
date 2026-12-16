@@ -32,6 +32,8 @@ struct CrateHelperMain {
 
     static let concurrentReadOnlyOps: Set<String> = [
         "ping",
+        "list_fonts",
+        "resolve_fonts",
         "running_apps",
         "open_files",
         "read_last_used_xattr",
@@ -211,6 +213,21 @@ struct CrateHelperMain {
                 return ["id": reqId, "ok": false, "error": err.code]
             } catch {
                 return ["id": reqId, "ok": false, "error": "clone_failed"]
+            }
+
+        case "list_fonts", "resolve_fonts":
+            do {
+                let result: [String: Any]
+                if op == "list_fonts" {
+                    result = try FontOps.listFonts()
+                } else if let names = req["names"] as? [String] {
+                    result = try FontOps.resolveFonts(names)
+                } else {
+                    return ["id": reqId, "ok": false, "error": "invalid_font_request"]
+                }
+                return ["id": reqId, "ok": true, "result": result]
+            } catch {
+                return ["id": reqId, "ok": false, "error": "font_registry_failed"]
             }
 
         case "running_apps":
