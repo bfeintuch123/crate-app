@@ -16,6 +16,7 @@ const RUNTIME_PARSER_FILES = Object.freeze([
   'figma-network.js',
   'figma-redaction.js',
   'figma-stream-worker.js',
+  'figma-tree-walk.js',
   'figma.js',
   'font-handoff.js',
   'font-release-catalog.js',
