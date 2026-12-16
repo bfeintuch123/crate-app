@@ -136,10 +136,10 @@ function hasErrorCode(candidate) {
 }
 
 // An explicit classification that is not a reset (an abort or timeout name,
-// or any error code other than a reset code) wins over everything else, on
-// the error and on its cause.  The "socket hang up" text counts only when
-// neither carries a code or such a name, and the text names no timeout,
-// abort, DNS or TLS failure.
+// any error code other than a reset code, or a message that names a timeout,
+// abort, DNS or TLS failure) wins over everything else, on the error and on
+// its cause.  The "socket hang up" text counts only when neither carries a
+// code.
 function isConnectionResetError(error) {
   if (!error || typeof error !== 'object') return false;
   const candidates = [error, error.cause].filter(candidate => candidate && typeof candidate === 'object');
@@ -148,11 +148,10 @@ function isConnectionResetError(error) {
     if (hasErrorCode(candidate) && !(typeof candidate.code === 'string' && CONNECTION_RESET_CODES.has(candidate.code))) {
       return false;
     }
+    if (typeof candidate.message === 'string' && NON_RESET_MESSAGE.test(candidate.message)) return false;
   }
   if (candidates.some(hasErrorCode)) return true;
-  return typeof error.message === 'string' &&
-    /\bsocket hang up\b/i.test(error.message) &&
-    !NON_RESET_MESSAGE.test(error.message);
+  return typeof error.message === 'string' && /\bsocket hang up\b/i.test(error.message);
 }
 
 function createByteBudget(maxBytes, timeoutMs = null) {

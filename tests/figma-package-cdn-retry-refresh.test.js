@@ -566,6 +566,10 @@ test('B1: an explicit non-reset classification is never a reset, and is never re
     ['codeless timeout text', new Error('socket hang up after request timed out')],
     ['codeless DNS text', new Error('getaddrinfo failed: socket hang up')],
     ['numeric errno-style code', Object.assign(new Error('socket hang up'), { code: -110 })],
+    // Delta review 2: a reset code whose message names a TLS failure, and a
+    // codeless hang up whose cause names a timeout.
+    ['reset code with TLS message', Object.assign(new Error('Client network socket disconnected before secure TLS connection was established'), { code: 'ECONNRESET' })],
+    ['codeless hang up with timeout cause', Object.assign(new Error('socket hang up'), { cause: new Error('request timed out') })],
   ];
   for (const [label, error] of cases) {
     await assert.rejects(
