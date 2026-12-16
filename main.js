@@ -27118,9 +27118,10 @@ const INDD_ACTIVE_SESSION_JAVASCRIPT = String.raw`(function () {
           var raw = filePaths[i] == null ? '' : String(filePaths[i]);
           var linkedPath = raw ? linkPath(raw) : '';
           if (!linkedPath) {
+            // A path that cannot be converted discards the attempt, embedded or not.
+            if (raw) return '';
             // An embedded link without an external file is not a dependency.
             if (embedded) continue;
-            if (raw) return '';
             counted++;
             queryErrors++;
             continue;
@@ -30487,17 +30488,32 @@ async function extractLinkedAssetsIdml(filePath, options = {}) {
     const { stdout: listing } = archive ? { stdout: '' } : await execFileAsync('/usr/bin/unzip', ['-l', filePath], {
       timeout: 10000, encoding: 'utf8'
     });
-    const xmlEntries = archive ? selectInProcessZipTextEntries(archive, name => name.endsWith('.xml')) : [];
+    const isXmlEntry = name => name.toLowerCase().endsWith('.xml');
+    const xmlEntries = archive ? selectInProcessZipTextEntries(archive, isXmlEntry) : [];
+    const xmlSizes = xmlEntries.map(entry => entry.size);
     for (const line of listing.split('\n')) {
-      const m = line.match(/^\s+\d+\s+\d{2}-\d{2}-\d{4}\s+\d{2}:\d{2}\s+(.+)$/);
+      const m = line.match(/^\s+(\d+)\s+\d{2}-\d{2}-\d{4}\s+\d{2}:\d{2}\s+(.+)$/);
       if (!m) continue;
-      const entry = m[1].trim();
+      const entry = m[2].trim();
       // Grab all XML files — links can be in Spreads, Stories, or designmap
-      if (entry.endsWith('.xml')) xmlEntries.push(entry);
+      if (isXmlEntry(entry)) {
+        xmlEntries.push(entry);
+        xmlSizes.push(Number(m[1]));
+      }
+    }
+    // Every XML entry counts against all three budgets before any is skipped,
+    // as in parsers/indesign.js. typeof: link-extraction tests evaluate this
+    // function on its own, without the admission limits.
+    if (typeof ADMISSION_LIMITS !== 'undefined') {
+      const totalBytes = xmlSizes.reduce((total, size) => total + size, 0);
+      if (xmlSizes.length > ADMISSION_LIMITS.idmlXmlEntries || totalBytes > ADMISSION_LIMITS.idmlXmlBytes ||
+          xmlSizes.some(size => !(size <= ADMISSION_LIMITS.idmlXmlEntryBytes))) {
+        const message = typeof ZIP_INSPECTION_MESSAGE === 'string' ? ZIP_INSPECTION_MESSAGE : 'zip_admission_limit';
+        throw typeof admissionError === 'function' ? admissionError(message) : new Error(message);
+      }
     }
 
-    // Every XML entry above already counts against the admission budget. These
-    // hold no links (as in parsers/indesign.js), so they are not read.
+    // These hold no links (as in parsers/indesign.js), so they are not read.
     const linkFreeXml = new Set([
       'resources/styles.xml', 'resources/graphic.xml', 'resources/preferences.xml',
       'resources/fonts.xml', 'xml/tags.xml', 'xml/mapping.xml',
@@ -30539,15 +30555,23 @@ async function extractLinkedAssetsIdml(filePath, options = {}) {
         const uriRegex = /LinkResourceURI="([^"]*)"/gi;
         // [start, end, admitted] for each attribute value, in text order.
         const declaredSpans = [];
+        // Every embedded tag is recorded once, in text order, whether or not
+        // this reader matched an attribute inside it (single quotes, spaces
+        // around =, or no LinkResourceURI at all).
+        const recordEmbeddedTag = () => {
+          if (declaredSpans[declaredSpans.length - 3] !== embeddedTags[embeddedTag]) {
+            declaredSpans.push(embeddedTags[embeddedTag], embeddedTags[embeddedTag + 1], true);
+          }
+        };
         let match;
         while ((match = uriRegex.exec(data)) !== null) {
           const valueStart = match.index + match[0].length - 1 - match[1].length;
-          while (embeddedTag < embeddedTags.length && embeddedTags[embeddedTag + 1] <= match.index) embeddedTag += 2;
+          while (embeddedTag < embeddedTags.length && embeddedTags[embeddedTag + 1] <= match.index) {
+            recordEmbeddedTag();
+            embeddedTag += 2;
+          }
           if (embeddedTag < embeddedTags.length && embeddedTags[embeddedTag] <= match.index) {
-            // Record each embedded tag once, even with a repeated attribute.
-            if (declaredSpans[declaredSpans.length - 3] !== embeddedTags[embeddedTag]) {
-              declaredSpans.push(embeddedTags[embeddedTag], embeddedTags[embeddedTag + 1], true);
-            }
+            recordEmbeddedTag();
             continue;
           }
           const declaredPath = fileUriToPath(match[1].includes('&') ? decodeXMLPath(match[1]) : match[1]);
@@ -30568,6 +30592,7 @@ async function extractLinkedAssetsIdml(filePath, options = {}) {
           declaredSpans.push(valueStart, valueStart + match[1].length, false);
           options.onUnresolvedDependency?.('unsupported-declared-link-uri');
         }
+        for (; embeddedTag < embeddedTags.length; embeddedTag += 2) recordEmbeddedTag();
         // Also try the regex approach for any raw absolute paths
         // The last alternative consumes a run that holds no asset path, so a later
         // prefix in it is not scanned again. Such a match has no extension group.
@@ -36399,12 +36424,13 @@ end if`;
   // v1.3.36: Extended from .ai-only to full Adobe suite + Affinity.
   // Pattern: if we parse the file format to extract links, those links are
   // always relevant — never filter by date.
-  // .indd is not scanned here: the double-check below reads it (live InDesign,
-  // else the same saved-byte scan). .idml stays: its raw ZIP bytes can name a
-  // link outside any XML entry, which the double-check's XML reading cannot see.
+  // .indd and .idml stay in this saved-byte scan. The double-check below cannot
+  // replace it: a live InDesign answer short-circuits the .indd byte scan, its
+  // extension check and size limits differ, and .idml's raw ZIP bytes can name
+  // a link outside any XML entry, which the double-check's XML reading cannot see.
   const regexScanStartedAt = Date.now();
   const LINKED_ASSET_REGEX = /(?:\/Users\/|\/Volumes\/)[^\x00-\x1f\x22\x27]+\.(jpg|jpeg|png|gif|webp|svg|pdf|eps|ai|psd|tiff|tif|afdesign|afphoto|afpub|indd|idml|sketch|fig|heic|ttf|otf|woff2|woff|mp4|mov|avi|webm)/gi;
-  const LINKABLE_EXTENSIONS = new Set(['.ai', '.idml', '.pdf', '.afdesign', '.afpub', '.afphoto']);
+  const LINKABLE_EXTENSIONS = new Set(['.ai', '.indd', '.idml', '.pdf', '.afdesign', '.afpub', '.afphoto']);
   const linkableFiles = project.files.filter(f => LINKABLE_EXTENSIONS.has(f.ext));
   if (linkableFiles.length > 0) {
     const linkExisting = getNormalizedPathSet(project.files);

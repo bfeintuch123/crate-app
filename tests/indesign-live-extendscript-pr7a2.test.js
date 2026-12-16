@@ -217,6 +217,17 @@ test('embedded links without an external file leave every count consistent', () 
     ['/Users/synthetic/Links/kept.png', '/Users/synthetic/Links/placed.png']);
 });
 
+test('an embedded link with a path that cannot be converted discards the attempt for the AppleScript reader', () => {
+  for (const filePath of ['relative-embedded.png', 'Macintosh HD:Users:synthetic:..:embedded.png']) {
+    const doc = savedDocument('Embedded.indd', { id: 3, links: [
+      { filePath: '', status: LinkStatus.LINK_EMBEDDED },
+      { filePath, status: LinkStatus.LINK_EMBEDDED },
+      { filePath: 'Macintosh HD:Users:synthetic:Links:placed.png' },
+    ] });
+    assert.equal(runSession([doc]), '', filePath);
+  }
+});
+
 test('an unresolvable linked link is counted as a query error, so Retry never accepts a short list', () => {
   const doc = savedDocument('Broken.indd', { id: 3, links: [
     { filePath: '', status: LinkStatus.LINK_MISSING },
@@ -357,18 +368,109 @@ test('without the in-process reader, unzip output given as a Buffer is decoded b
   }
 });
 
+test('every embedded <Link> tag is suppressed, whatever form its attributes take', async () => {
+  const xml = [
+    `<Link Self="e1" StoredState="Embedded" LinkResourceURI='file:///Users/synthetic/Links/single-quoted.png'/>`,
+    link('file:///Users/synthetic/Links/before.png'),
+    `<Link Self="e2" StoredState="Embedded" LinkResourceURI = "file:///Users/synthetic/Links/spaced.png"/>`,
+    `<Link Self="e3" Name="/Users/synthetic/Links/name-only.png" StoredState="Embedded"/>`,
+    link('file:///Users/synthetic/Links/after.png'),
+    `<Link Self="e4" StoredState="Embedded" Name="/Users/synthetic/Links/trailing.png"/>`,
+  ].join('');
+  const onlyEmbedded = `<Link Self="e5" StoredState='Embedded' Name="/Users/synthetic/Links/alone.png"/>`;
+  for (const options of [{}, { strict: true }, { strict: true, ordinaryVerification: true }]) {
+    const result = await readIdml([xmlEntry('Spreads/Spread_1.xml', xml), xmlEntry('Spreads/Spread_2.xml', onlyEmbedded)], options);
+    assert.deepEqual(result.paths, ['/Users/synthetic/Links/before.png', '/Users/synthetic/Links/after.png']);
+    assert.deepEqual(result.notes, []);
+  }
+});
+
+async function rejectedIdmlReads(entries) {
+  const reads = [];
+  const context = idmlContext(entries, reads);
+  await assert.rejects(context.extractLinkedAssetsIdml('/synthetic/Layout.idml', { strict: true }),
+    error => isParserAdmissionError(error));
+  return reads;
+}
+function unzipIdml(listing, contents = {}) {
+  const unzip = [];
+  const context = load({
+    decodeXMLPath, fileUriToPath, ADMISSION_LIMITS, admissionError, ZIP_INSPECTION_MESSAGE: 'synthetic admission',
+    openInProcessZipArchive: async () => null,
+    execFileAsync: async (_command, args) => {
+      unzip.push(args.join(' '));
+      if (args[0] === '-l') return { stdout: listing.map(([size, name]) => `  ${size}  01-02-2026 10:00   ${name}`).join('\n') + '\n' };
+      return { stdout: contents[args.at(-1)] || '' };
+    },
+    extractLinkedAssetsRegex: async () => { throw new Error('unexpected raw-zip fallback'); },
+  }, [], ['extractLinkedAssetsIdml']);
+  return { unzip, run: () => context.extractLinkedAssetsIdml('/synthetic/Layout.idml', { strict: true }) };
+}
+
+test('a link-free entry over the per-entry limit is refused without being read, in both readers', async () => {
+  const over = ADMISSION_LIMITS.idmlXmlEntryBytes + 1;
+  assert.ok(over < ADMISSION_LIMITS.idmlXmlBytes);
+  const declared = link('file:///Users/synthetic/Links/a.png');
+  assert.deepEqual(await rejectedIdmlReads([xmlEntry('Resources/Styles.xml', '<Styles/>', over),
+    xmlEntry('Spreads/Spread_1.xml', declared)]), []);
+  const listed = unzipIdml([[over, 'Resources/Styles.xml'], [declared.length, 'Spreads/Spread_1.xml']],
+    { 'Spreads/Spread_1.xml': declared });
+  await assert.rejects(listed.run(), error => isParserAdmissionError(error));
+  assert.deepEqual(listed.unzip, ['-l /synthetic/Layout.idml'], 'nothing is read after the listing');
+});
+
+test('uppercase .XML entries count against every budget, and link-free spellings are skipped but counted', async () => {
+  const declared = link('file:///Users/synthetic/Links/a.png');
+  const full = ADMISSION_LIMITS.idmlXmlEntryBytes;
+  const tooMuch = Math.floor(ADMISSION_LIMITS.idmlXmlBytes / full) + 1;
+  const uppercase = Array.from({ length: tooMuch }, (_, index) => `Stories/Story_${index}.XML`);
+  // In-process reader: the aggregate budget includes uppercase and link-free spellings.
+  assert.deepEqual(await rejectedIdmlReads([xmlEntry('./resources\\fonts.XML', declared, full),
+    xmlEntry('./resources\\fonts.xml', declared, full), ...uppercase.slice(2).map(name => xmlEntry(name, declared, full))]), []);
+  // unzip -l: the aggregate and the entry-count budgets.
+  for (const listing of [uppercase.map(name => [full, name]),
+    Array.from({ length: ADMISSION_LIMITS.idmlXmlEntries + 1 }, (_, index) => [1, `Stories/Story_${index}.XML`])]) {
+    const listed = unzipIdml(listing);
+    await assert.rejects(listed.run(), error => isParserAdmissionError(error));
+    assert.deepEqual(listed.unzip, ['-l /synthetic/Layout.idml']);
+  }
+  // Within budget: uppercase entries are read, both link-free spellings are not.
+  const entries = [xmlEntry('./resources\\fonts.XML', declared), xmlEntry('./resources\\fonts.xml', declared),
+    xmlEntry('Spreads/Spread_1.XML', link('file:///Users/synthetic/Links/upper.png'))];
+  const result = await readIdml(entries);
+  assert.deepEqual(result.paths, ['/Users/synthetic/Links/upper.png']);
+  assert.deepEqual(result.reads, ['Spreads/Spread_1.XML']);
+  const listed = unzipIdml([[declared.length, './resources\\fonts.XML'], [10, 'Spreads/Spread_1.XML']],
+    { 'Spreads/Spread_1.XML': link('file:///Users/synthetic/Links/upper.png') });
+  assert.deepEqual(Array.from(await listed.run()), ['/Users/synthetic/Links/upper.png']);
+  assert.deepEqual(listed.unzip, ['-l /synthetic/Layout.idml', '-p /synthetic/Layout.idml Spreads/Spread_1.XML']);
+});
+
 // --- 5. Redundant scans and one InDesign query per pre-package scan ----------
 
-test('saved-byte scans no longer read .indd twice; .idml keeps its raw ZIP byte scan', () => {
+test('the pre-package saved-byte scan keeps .indd and .idml; the lsof snapshot drops .idml', () => {
   const snapshot = /const LINKABLE_EXTS_SNAPSHOT = new Set\((\[[^\]]*\])\);/.exec(main);
   assert.deepEqual(JSON.parse(snapshot[1].replace(/'/g, '"')), ['.ai', '.indd', '.pdf', '.afdesign', '.afpub', '.afphoto']);
   const prePackage = /const LINKED_ASSET_REGEX = \/.+\/gi;\n {2}const LINKABLE_EXTENSIONS = new Set\((\[[^\]]*\])\);/.exec(main);
   assert.ok(prePackage, 'the regex and extension set stay adjacent');
-  assert.deepEqual(JSON.parse(prePackage[1].replace(/'/g, '"')), ['.ai', '.idml', '.pdf', '.afdesign', '.afpub', '.afphoto']);
+  assert.deepEqual(JSON.parse(prePackage[1].replace(/'/g, '"')), ['.ai', '.indd', '.idml', '.pdf', '.afdesign', '.afpub', '.afphoto']);
   // The double-check still reads both through extractLinkedAssets, sharing one snapshot.
   assert.match(main, /let inDesignLiveSnapshot = null;\n\s+const loadInDesignLiveSnapshot = query => \(inDesignLiveSnapshot \|\|= query\(\)\);/);
   assert.match(main, /documentScopedOnly: true,\n\s+loadInDesignLiveSnapshot,\n\s+\}\);/);
   assert.match(topLevelFunction('extractLinkedAssets'), /case '\.indd':\n\s+case '\.idml':\n\s+return await extractLinkedAssetsInDesign\(filePath, \{ \.\.\.options, strict \}\);/);
+});
+
+test('the pre-package saved-byte scan still reads .indd media, multi-extension and closed-file links', () => {
+  const literal = /const LINKED_ASSET_REGEX = \/(.+)\/gi;\n {2}const LINKABLE_EXTENSIONS = /.exec(main)[1];
+  // Synthetic saved .indd bytes: no InDesign is queried, as for a closed file.
+  const savedBytes = ['SYNTHETIC-INDD', '/Users/synthetic/Media/clip.mp4', '/Volumes/Studio/Media/take.mov',
+    '/Users/synthetic/Links/cover.ai.png', '/Users/synthetic/Links/closed-placed.tif', ''].join('\0');
+  assert.deepEqual(savedBytes.match(new RegExp(literal, 'gi')), ['/Users/synthetic/Media/clip.mp4',
+    '/Volumes/Studio/Media/take.mov', '/Users/synthetic/Links/cover.ai.png', '/Users/synthetic/Links/closed-placed.tif']);
+  // It runs before the double-check, which still shares one InDesign snapshot.
+  const pass2 = main.indexOf('const LINKABLE_EXTENSIONS = new Set(');
+  const pass3 = main.indexOf('let inDesignLiveSnapshot = null;');
+  assert.ok(pass2 > 0 && pass3 > pass2);
 });
 
 function inDesignExtractor(output) {
