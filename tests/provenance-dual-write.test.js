@@ -1096,6 +1096,11 @@ Module._extensions['.js'] = function loadMainWithMetadataTestHooks(module, filen
     workspaceEvidenceGateAnchor);
   return module._compile(`${source}
 module.exports.__crateMetadataTestHooks = {
+  useTemporaryProjectStore(db) {
+    const previous = store;
+    store = db;
+    return () => { store = previous; };
+  },
   // The "Assets need save" notice body, for wording cases no live observer produces.
   needsSaveNotificationBody(rows) { return getNeedsSaveNotificationBody(rows); },
   normalizeFailedRequiredAssetBaselineSources(project, baseline) {
@@ -1326,6 +1331,9 @@ module.exports.__crateMetadataTestHooks = {
   },
   pollLsofForProject(projectId, activationToken) {
     return pollLsofForProject(projectId, activationToken);
+  },
+  pollLastUsedForProject(projectId, activationToken) {
+    return pollLastUsedForProject(projectId, activationToken);
   },
   isLsofPollInProgress(projectId) {
     return lsofInProgress.has(projectId);
@@ -29970,3 +29978,393 @@ test('legacy PSD freshness: destination-only replacement during Package confirm 
     f.restore();
   }
 });
+
+test('active watch batches preserve pending images and quarantine unrelated handles with bounded path work', async t => {
+  resetTestHomeWorkspace();
+  const dir = path.join(TEST_HOME, 'Desktop', 'active-batch');
+  fs.mkdirSync(dir, { recursive: true });
+  setChildProcessHandler(() => ({ stdout: '' }));
+  const project = await createProject('Synthetic active batch');
+  await metadataTestHooks.waitForWatcherIdle(project.id);
+  clearTrackedTimers();
+  const rows = Array.from({ length: 128 }, (_, i) => {
+    const filePath = path.join(dir, 'stored-' + i + '.png');
+    fs.writeFileSync(filePath, 'stored ' + i);
+    return makePendingFile(filePath, 'manual-browse');
+  });
+  await setProjectFiles(project.id, { files: rows, pendingFiles: [] });
+  const added = Array.from({ length: 64 }, (_, i) => path.join(dir, 'new-' + i + '.png'));
+  const outside = path.join(TEST_HOME, 'Downloads', 'unrelated.png');
+  fs.mkdirSync(path.dirname(outside), { recursive: true });
+  for (const filePath of [...added, outside]) fs.writeFileSync(filePath, path.basename(filePath));
+  const output = [rows[0].path, ...added, outside, added[0]].map((p, i) => 'f' + i + '\ntREG\nn' + p + '\n').join('');
+  setChildProcessHandler(({ kind, command }) => {
+    if (kind === 'exec' && command.startsWith('/bin/ps ax')) return { stdout: '222 /Applications/Figma.app/Contents/MacOS/Figma\n' };
+    if (kind === 'exec' && command.startsWith('/usr/sbin/lsof')) return { stdout: 'p222\n' + output };
+    return { stdout: '' };
+  });
+  try {
+    const start = process.cpuUsage();
+    const costs = await measureProjectFileVisualRequests(() =>
+      metadataTestHooks.pollLsofForProject(project.id, metadataTestHooks.getActiveWatchingActivationToken(project.id)));
+    const cpu = process.cpuUsage(start);
+    t.diagnostic(JSON.stringify({ realpaths: costs.realpathSync, cpuUs: cpu.user + cpu.system }));
+    const fresh = await getProject(project.id);
+    assert.deepEqual(fresh.files.map(f => f.path), rows.map(f => f.path));
+    assert.deepEqual(fresh.pendingFiles.map(f => f.path), added);
+    const ledger = Object.values(fresh.liveEvidenceLedger.candidates);
+    assert.ok(ledger.some(entry => entry.latest.reason === 'broad-observer-outside-session'));
+    assert.ok(costs.realpathSync < 30 * (rows.length + added.length), String(costs.realpathSync));
+  } finally {
+    setChildProcessHandler(null);
+  }
+});
+
+test('active watch rechecks a repeated unrelated image when policy, aliases, apps or anchors change', async t => {
+  resetTestHomeWorkspace();
+  setChildProcessHandler(() => ({ stdout: '' }));
+  const project = await createProject('Synthetic unrelated image');
+  await metadataTestHooks.waitForWatcherIdle(project.id);
+  clearTrackedTimers();
+  const dir = path.join(TEST_HOME, 'Desktop', 'related');
+  const other = path.join(TEST_HOME, 'Downloads', 'other');
+  const write = (folder, name) => {
+    fs.mkdirSync(folder, { recursive: true });
+    const file = path.join(folder, name);
+    fs.writeFileSync(file, name);
+    return file;
+  };
+  const rows = Array.from({ length: 128 }, (_, i) => makePendingFile(write(dir, i + '.png'), 'manual-browse'));
+  const outside = write(other, 'unrelated.png');
+  const original = await setProjectFiles(project.id, { files: rows, pendingFiles: [] });
+  const { CrateSqliteStore } = require(path.join(MAIN_UNDER_TEST_ROOT, 'parsers/sqlite-store'));
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(TEST_HOME, 'watch-store-')));
+  const db = new CrateSqliteStore({ userDataRealPath: root });
+  db.upsertProject(original);
+  const restore = metadataTestHooks.useTemporaryProjectStore(db);
+  let app = 'Figma', inventories = 0, spotlight = 0;
+  const handles = [rows[0].path, outside];
+  setChildProcessHandler(({ kind, command }) => {
+    if (kind === 'exec' && command.startsWith('/bin/ps ax')) return { stdout: '222 /Applications/' + app + '.app\n' };
+    if (kind === 'execFile' && command === '/usr/bin/mdfind') {
+      spotlight++;
+      return { stdout: formatBulkSpotlightOutput(handles) };
+    }
+    if (kind === 'exec' && command.startsWith('/usr/sbin/lsof')) {
+      inventories++;
+      return { stdout: 'p222\n' + handles.map(p => 'tREG\nn' + p + '\n').join('') };
+    }
+    return { stdout: '' };
+  });
+  try {
+    const token = metadataTestHooks.getActiveWatchingActivationToken(project.id);
+    assert.ok(token);
+    const poll = () => metadataTestHooks.pollLsofForProject(project.id, token);
+    const pollSpotlight = () => metadataTestHooks.pollLastUsedForProject(project.id, token);
+    const read = () => db.getProjectById(project.id);
+    const latest = () => Object.values(read().liveEvidenceLedger.candidates).map(entry => entry.latest);
+    const revision = () => db.getProjectRevisionById(project.id);
+    await poll();
+    assert.equal(latest()[0].reason, 'broad-observer-outside-session');
+    const first = revision();
+    const samples = [];
+    for (let i = 0; i < 5; i++) {
+      const start = process.cpuUsage();
+      const costs = await measureProjectFileVisualRequests(async () => {
+        await poll();
+        await pollSpotlight();
+      });
+      const elapsed = process.cpuUsage(start);
+      samples.push({ realpaths: costs.realpathSync, cpuUs: elapsed.user + elapsed.system });
+      assert.equal(revision(), first);
+    }
+    assert.equal(inventories, 6);
+    assert.equal(spotlight, 5);
+    assert.deepEqual(read().pendingFiles, []);
+    assert.deepEqual(read().files.map(f => f.path), rows.map(f => f.path));
+    t.diagnostic('repeated-image ' + JSON.stringify(samples));
+
+    app = 'Adobe Photoshop';
+    await poll();
+    assert.equal(latest()[0].appFamily, 'photoshop');
+    db.set('quickPackageOutputPaths', [other]);
+    await poll();
+    assert.equal(latest()[0].reason, 'crate-output-path');
+    db.set('quickPackageOutputPaths', []);
+    await poll();
+    assert.equal(latest()[0].reason, 'broad-observer-outside-session');
+
+    // The filesystem can change without a project write.
+    const beforeAlias = revision();
+    fs.unlinkSync(outside);
+    fs.symlinkSync(rows[0].path, outside);
+    await poll();
+    assert.equal(revision(), beforeAlias);
+    fs.unlinkSync(outside);
+    fs.symlinkSync(write(other, 'replacement.png'), outside);
+    await poll();
+    assert.equal(latest().length, 2);
+    assert.deepEqual(read().pendingFiles, []);
+    db.upsertProject({ ...read(), excludedAssetKeys: [outside] });
+    await poll();
+    assert.ok(latest().some(item => item.reason === 'user-excluded-asset'));
+    db.upsertProject({ ...read(), excludedAssetKeys: [] });
+    await poll();
+
+    const related = write(dir, 'another.png');
+    handles.push(related);
+    await pollSpotlight();
+    assert.deepEqual(read().pendingFiles.map(f => f.path), [related]);
+    const updated = read();
+    updated.files.push(makePendingFile(write(other, 'new-anchor.png'), 'manual-browse'));
+    db.upsertProject(updated);
+    await pollSpotlight();
+    assert.deepEqual(read().pendingFiles.map(f => f.path), [related, outside]);
+    assert.ok(samples.every(s => s.realpaths < 16), 'repeated image resolved the whole project');
+  } finally {
+    restore();
+    clearTrackedTimers();
+    db.close();
+    setChildProcessHandler(null);
+  }
+});
+
+test('active watch verifies unchanged app status once per store and project revision', async t => {
+  resetTestHomeWorkspace();
+  setChildProcessHandler(() => ({ stdout: '' }));
+  const project = await createProject('Synthetic app status');
+  await metadataTestHooks.waitForWatcherIdle(project.id);
+  clearTrackedTimers();
+  const original = await setProjectFiles(project.id, { files: [], pendingFiles: [] });
+  const { CrateSqliteStore } = require(path.join(MAIN_UNDER_TEST_ROOT, 'parsers/sqlite-store'));
+  const open = () => {
+    const root = fs.realpathSync.native(fs.mkdtempSync(path.join(TEST_HOME, 'status-store-')));
+    const db = new CrateSqliteStore({ userDataRealPath: root });
+    t.after(() => db.close());
+    db.upsertProject(original);
+    return db;
+  };
+  const first = open(), second = open();
+  const poll = (running, family = 'photoshop') => metadataTestHooks.recordLiveAppStatusBreadcrumb(
+    project.id, family, { appRunning: running, pollFired: true });
+  const restore = metadataTestHooks.useTemporaryProjectStore(first);
+  try {
+    poll(false);
+    let reads = 0;
+    const read = first.getProjectById.bind(first);
+    first.getProjectById = id => { reads++; return read(id); };
+    const entry = poll(false);
+    assert.equal(reads, 1);
+    entry.appRunning = true;
+    const rev = first.getProjectRevisionById(project.id);
+    for (let n = 0; n < 10; n++) assert.equal(poll(false).appRunning, false);
+    assert.equal(reads, 1);
+    assert.equal(first.getProjectRevisionById(project.id), rev);
+
+    const restoreFirst = metadataTestHooks.useTemporaryProjectStore(second);
+    try {
+      poll(true);
+      assert.equal(second.getProjectRevisionById(project.id), rev);
+      poll(false);
+      assert.equal(second.getProjectById(project.id).liveAppEvidenceStatus.apps.photoshop.latest.appRunning, false);
+    } finally { restoreFirst(); }
+
+    assert.throws(() => first.transaction(() => {
+      poll(true);
+      poll(true);
+      throw new Error('rollback-status');
+    }), /rollback-status/);
+    assert.equal(read(project.id).liveAppEvidenceStatus.apps.photoshop.latest.appRunning, false);
+    poll(true);
+    poll(true, 'illustrator');
+    const apps = read(project.id).liveAppEvidenceStatus.apps;
+    assert.equal(apps.photoshop.latest.appRunning, true);
+    assert.equal(apps.illustrator.latest.appRunning, true);
+    assert.equal(apps.photoshop.entries.filter(e => e.appRunning === true).length, 1);
+  } finally {
+    restore();
+    clearTrackedTimers();
+    setChildProcessHandler(null);
+  }
+});
+
+async function withActiveWatchTestStore(name, files, run) {
+  resetTestHomeWorkspace();
+  setChildProcessHandler(() => ({ stdout: '' }));
+  const { id } = await createProject(name);
+  await metadataTestHooks.waitForWatcherIdle(id);
+  clearTrackedTimers();
+  const write = (folder, basename) => {
+    const parent = path.join(TEST_HOME, folder);
+    fs.mkdirSync(parent, { recursive: true });
+    const filePath = path.join(parent, basename);
+    fs.writeFileSync(filePath, basename);
+    return filePath;
+  };
+  const rows = files.map(file => makePendingFile(write('Desktop/known', file), 'manual-browse'));
+  const original = await setProjectFiles(id, { files: rows, pendingFiles: [] });
+  const { CrateSqliteStore } = require(path.join(MAIN_UNDER_TEST_ROOT, 'parsers/sqlite-store'));
+  const userDataRealPath = fs.realpathSync.native(fs.mkdtempSync(path.join(TEST_HOME, 'watch-test-')));
+  const db = new CrateSqliteStore({ userDataRealPath });
+  const restore = metadataTestHooks.useTemporaryProjectStore(db);
+  try {
+    db.upsertProject(original);
+    const token = metadataTestHooks.getActiveWatchingActivationToken(id);
+    assert.ok(token);
+    await run({ db, id, token, rows, write });
+  } finally {
+    restore();
+    clearTrackedTimers();
+    db.close();
+    setChildProcessHandler(null);
+  }
+}
+
+for (const [position, index] of [['first', 0], ['middle', 1], ['last', 2]]) {
+  test('active watch with two unrelated images and a new path ' + position, () =>
+    withActiveWatchTestStore('Watch mixed batch', Array.from({ length: 128 }, (_, i) => i + '.png'),
+      async ({ db, id, token, rows, write }) => {
+        const a = write('Documents/other', 'a.png');
+        const b = write('Downloads/second', 'b.jpg');
+        const spotlightFile = write('Desktop/known', 'spotlight.png');
+        const openFile = write('Desktop/known', 'open.jpg');
+        const state = () => db.getProjectById(id);
+        const latest = () => Object.values(state().liveEvidenceLedger.candidates).map(entry => entry.latest);
+        const pending = () => state().pendingFiles.map(file => file.path);
+        let handles = [rows[0].path, a, b];
+        let app = 'Figma', inventories = 0, queries = 0;
+        setChildProcessHandler(({ kind, command }) => {
+          if (kind === 'exec' && command.startsWith('/bin/ps ax -o pid=')) {
+            return { stdout: '222 /Applications/' + app + '.app\n' };
+          }
+          if (kind === 'exec' && command.startsWith('/usr/sbin/lsof')) {
+            inventories++;
+            return { stdout: 'p222\n' + handles.map(p => 'tREG\nn' + p + '\n').join('') };
+          }
+          if (kind === 'execFile' && command === '/usr/bin/mdfind') {
+            queries++;
+            return { stdout: formatBulkSpotlightOutput(handles) };
+          }
+          return { stdout: '' };
+        });
+        const poll = () => metadataTestHooks.pollLsofForProject(id, token);
+        const lastUsed = () => metadataTestHooks.pollLastUsedForProject(id, token);
+
+        await poll();
+        assert.deepEqual(pending(), []);
+        assert.equal(latest().length, 2);
+        assert.ok(latest().every(e => e.reason === 'broad-observer-outside-session'));
+        const revision = db.getProjectRevisionById(id);
+        const costs = await measureProjectFileVisualRequests(async () => {
+          await poll();
+          await lastUsed();
+        });
+        assert.equal(db.getProjectRevisionById(id), revision);
+        assert.deepEqual([inventories, queries], [2, 1]);
+
+        app = 'Adobe Photoshop';
+        await poll();
+        assert.ok(latest().every(e => e.appFamily === 'photoshop'));
+        db.set('quickPackageOutputPaths', [path.dirname(b)]);
+        await poll();
+        assert.ok(latest().some(e => e.reason === 'crate-output-path'));
+        db.set('quickPackageOutputPaths', []);
+        await poll();
+        assert.ok(latest().every(e => e.reason === 'broad-observer-outside-session'));
+
+        // A genuine addition persists the earlier observations as well.
+        handles = [a, b];
+        handles.splice(index, 0, spotlightFile);
+        await lastUsed();
+        assert.deepEqual(pending(), [spotlightFile]);
+        assert.equal(latest().length, 3);
+        assert.ok(latest().every(e => e.source === 'lastused-poll'));
+        handles = [a, b];
+        await poll();
+        handles.splice(index, 0, openFile);
+        await poll();
+        assert.deepEqual(pending(), [spotlightFile, openFile]);
+        assert.equal(latest().length, 4);
+
+        const updated = state();
+        updated.files.push(makePendingFile(write('Documents/other', 'trusted.png'), 'manual-browse'));
+        db.upsertProject(updated);
+        handles = [a, b];
+        await poll();
+        assert.deepEqual(pending(), [spotlightFile, openFile, a]);
+        assert.equal(latest().length, 4);
+        assert.ok(costs.realpathSync < 24, 'multiple unrelated images resolved the whole project');
+      }));
+}
+
+test('active watch defers project reads without losing the entry snapshot or rollback', () =>
+  withActiveWatchTestStore('Original name', ['synthetic.indd'], async ({ db, id, token }) => {
+    const poll = () => metadataTestHooks.pollPsForProject(id, token);
+    const read = db.getProjectById.bind(db);
+    const capture = db.captureProjectReader.bind(db);
+    const revision = () => db.getProjectRevisionById(id);
+    let running = false, reads = 0, captures = 0, queries = 0;
+    const snapshots = [];
+    db.getProjectById = key => { reads++; return read(key); };
+    db.captureProjectReader = (key, rev) => {
+      const fn = capture(key, rev);
+      if (!fn) return null;
+      captures++;
+      return () => {
+        const data = fn();
+        snapshots.push(data.name);
+        return data;
+      };
+    };
+    setChildProcessHandler(({ kind, command }) => {
+      if (kind === 'exec' && command.startsWith('/bin/ps ax') && command.includes('Adobe InDesign')) {
+        queries++;
+        if (running) {
+          db.upsertProject({ ...read(id), name: 'Edit during detection' });
+          return { stdout: 'Adobe InDesign\n' };
+        }
+      }
+      return { stdout: '' };
+    });
+
+    for (let i = 0; i < 3; i++) await poll();
+    assert.equal(read(id).liveAppEvidenceStatus.apps.indesign.latest.appRunning, false);
+    reads = captures = 0;
+    const rev = revision();
+    for (let i = 0; i < 5; i++) await poll();
+    assert.equal(reads, 0);
+    assert.equal(captures, 5);
+    assert.deepEqual(snapshots, []);
+    assert.equal(revision(), rev);
+
+    const snapshot = capture(id, rev);
+    assert.ok(snapshot);
+    snapshot().files.length = 0;
+    assert.equal(snapshot().files.length, 1);
+    assert.equal(capture('missing', rev), null);
+    assert.equal(capture(id, rev + 1), null);
+    running = true;
+    await poll();
+    assert.equal(captures, 6);
+    assert.deepEqual(snapshots, ['Original name']);
+    assert.equal(read(id).name, 'Edit during detection');
+    assert.equal(capture(id, rev), null);
+    assert.equal(snapshot().name, 'Original name');
+
+    running = false;
+    await poll();
+    await poll();
+    const priorRevision = revision();
+    assert.throws(() => db.transaction(() => {
+      db.upsertProject({ ...read(id), name: 'During rollback' });
+      assert.equal(capture(id, priorRevision), null);
+      assert.equal(capture(id, revision())().name, 'During rollback');
+      throw new Error('rollback');
+    }), /rollback/);
+    assert.equal(capture(id, priorRevision), null);
+    const priorReads = reads;
+    await poll();
+    assert.ok(reads > priorReads);
+    assert.equal(read(id).name, 'Edit during detection');
+    assert.equal(queries, 12);
+  }));

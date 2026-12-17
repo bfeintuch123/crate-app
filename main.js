@@ -1432,33 +1432,43 @@ function getTrackedFileKeySet(files, dedupKeyOf = getTrackedFileDedupKey) {
     .filter(Boolean));
 }
 
-// Request-local indexes for the synchronous recent-file staging batches in
-// pre-package discovery. Their lifetime ends with this synchronous batch;
-// they never authorize a later package operation.
-function createLiveObservedFileStageContext(project) {
-  // This context is private to one synchronous packaging batch. Defaults at
+// Request-local indexes for synchronous file staging. Never carry one
+// across an await, a watcher tick or a project mutation boundary.
+function createLiveObservedFileStageContext(project, outputPaths = getKnownPackageOutputPaths()) {
+  // This context is private to one synchronous staging batch. Defaults at
   // every other call site retain their fresh-read behavior.
-  const outputPaths = getKnownPackageOutputPaths();
   const isExcluded = filePath => isAutoCaptureExcludedPath(filePath, [], outputPaths);
   let scope;
   return { project, isExcluded, scope: () => scope || (scope = buildProjectSessionScope(project, isExcluded)) };
 }
 
-function createLiveObservedFileStageIndex(project) {
+function createLiveObservedFileStageIndex(project, outputPaths) {
   const files = Array.isArray(project?.files) ? project.files : [];
   const pendingFiles = Array.isArray(project?.pendingFiles) ? project.pendingFiles : [];
   const firstFileByPath = new Map();
-  for (const file of [...files, ...pendingFiles]) {
-    const normalizedPath = normalizeTrackedFilePath(file && file.path);
-    if (normalizedPath && !firstFileByPath.has(normalizedPath)) firstFileByPath.set(normalizedPath, file);
+  const protectedKeys = new Set();
+  const acceptedKeys = new Set();
+  const pendingKeys = new Set();
+  // One lookup per row for all three indexes. Logical Figma and embedded
+  // rows still get their own dedup keys, even when they share a path.
+  for (const [rows, keys] of [[files, acceptedKeys], [pendingFiles, pendingKeys]]) {
+    for (const file of rows) {
+      const normalizedPath = normalizeTrackedFilePath(file && file.path);
+      const key = getTrackedFileDedupKey(file, () => normalizedPath);
+      if (key) keys.add(key);
+      if (!normalizedPath || firstFileByPath.has(normalizedPath)) continue;
+      firstFileByPath.set(normalizedPath, file);
+      const evidenceKey = getLiveEvidenceKeyHash(normalizedPath);
+      if (evidenceKey) protectedKeys.add(evidenceKey);
+    }
   }
   return {
     project,
-    context: createLiveObservedFileStageContext(project),
-    acceptedKeys: getTrackedFileKeySet(files),
-    pendingKeys: getTrackedFileKeySet(pendingFiles),
+    context: createLiveObservedFileStageContext(project, outputPaths),
+    acceptedKeys,
+    pendingKeys,
     firstFileByPath,
-    protectedKeys: getLiveEvidenceProtectedKeys(project),
+    protectedKeys,
   };
 }
 
@@ -1472,9 +1482,9 @@ function updateLiveObservedFileStageIndex(index, project, fileEntry, staged) {
   const stagedFile = staged.file || fileEntry;
   if (!staged.evidence?.weakBroadObserver ||
       isTrustedSessionProjectFile(project, stagedFile, index.context.isExcluded)) return null;
-  const key = getTrackedFileDedupKey(stagedFile);
-  if (key) index.pendingKeys.add(key);
   const normalizedPath = normalizeTrackedFilePath(stagedFile && stagedFile.path);
+  const key = getTrackedFileDedupKey(stagedFile, () => normalizedPath);
+  if (key) index.pendingKeys.add(key);
   if (normalizedPath && !index.firstFileByPath.has(normalizedPath)) {
     index.firstFileByPath.set(normalizedPath, stagedFile);
     const evidenceKey = getLiveEvidenceKeyHash(normalizedPath);
@@ -1634,10 +1644,12 @@ function isWeakBroadObserverFile(file) {
 }
 
 function hasAcceptedPendingProvenance(project, filePath) {
+  const observations = project?.provenance?.observations;
+  if (!Array.isArray(observations) || !observations.length) return false;
   const normalizedPath = normalizeTrackedFilePath(filePath);
-  if (!project || !normalizedPath || !project.provenance || !Array.isArray(project.provenance.observations)) return false;
+  if (!normalizedPath) return false;
   const fileNodeId = createNodeId(NODE_TYPES.FILE, { normalizedPath });
-  return project.provenance.observations.some(observation => (
+  return observations.some(observation => (
     observation &&
     observation.objectNodeId === fileNodeId &&
     observation.observer &&
@@ -1749,9 +1761,10 @@ function hasPersistedWatcherObservation(project, filePath) {
 
 function isPersistedAcceptedWatcherSource(project, file) {
   if (!project || !file || !Array.isArray(project.files)) return false;
-  const normalizedPath = normalizeTrackedFilePath(file.path);
   const ext = (file.ext || path.extname(file.path || '') || '').toLowerCase();
-  if (!normalizedPath || !PRIMARY_DESIGN_EXTENSIONS.has(ext) || !ILLUSTRATOR_SOURCE_EXTENSIONS.has(ext)) return false;
+  if (!PRIMARY_DESIGN_EXTENSIONS.has(ext) || !ILLUSTRATOR_SOURCE_EXTENSIONS.has(ext)) return false;
+  const normalizedPath = normalizeTrackedFilePath(file.path);
+  if (!normalizedPath) return false;
   if (!project.files.some(acceptedFile => normalizeTrackedFilePath(acceptedFile && acceptedFile.path) === normalizedPath)) return false;
   return hasPersistedWatcherObservation(project, normalizedPath) || (Array.isArray(project.provenance?.observations) && project.provenance.observations.some(observation => (
     observation &&
@@ -1836,6 +1849,7 @@ function getPrimaryDesignAppFamilyForExt(ext) {
 }
 
 function buildProjectSessionScope(project, isExcluded = isAutoCaptureExcludedPath) {
+  const checkedDirs = new Set();
   const scope = {
     anchorPaths: new Set(),
     anchorDirs: [],
@@ -1863,6 +1877,8 @@ function buildProjectSessionScope(project, isExcluded = isAutoCaptureExcludedPat
     }
     if (isSourceLike) {
       const dir = path.dirname(file.path);
+      if (checkedDirs.has(dir)) continue;
+      checkedDirs.add(dir);
       if (!isBroadRootSessionDir(dir)) scope.anchorDirs.push(dir);
     }
   }
@@ -2042,10 +2058,14 @@ function normalizeAutoCaptureProjectState(project, stageContext = null, outputPa
     if (pruneShadowedExcludedPendingRecords(project, acceptedKeys)) changed = true;
     const seenPendingKeys = new Set();
     const seenWeakBroadPendingNames = new Set();
+    // The filter reads the same accepted and pending rows until it returns.
+    // Build its session scope once, after any pruning and demotions above.
+    const pendingContext = context || (project.pendingFiles.length > 1
+      ? createLiveObservedFileStageContext(project, outputPaths || undefined) : null);
     project.pendingFiles = project.pendingFiles.filter(file => {
       const key = getTrackedFileDedupKey(file);
       if (!key || acceptedKeys.has(key) || seenPendingKeys.has(key)) return false;
-      if (!shouldKeepPendingFileForSession(project, file, context)) return false;
+      if (!shouldKeepPendingFileForSession(project, file, pendingContext)) return false;
       if (isWeakBroadObserverFile(file)) {
         const nameKey = `${getFileCaptureSource(file) || 'broad'}:${path.basename(file.path || file.name || '').toLowerCase()}`;
         if (seenWeakBroadPendingNames.has(nameKey)) return false;
@@ -2393,9 +2413,22 @@ function areLiveAppStatusBreadcrumbsEquivalent(previous, next) {
   return JSON.stringify(previousSemantic) === JSON.stringify(nextSemantic);
 }
 
+// Remember only comparisons already proved to be no-ops by mutateProject.
+// A write (including read normalization) or rollback changes the revision.
+const verifiedLiveAppStatuses = new WeakMap();
 function recordLiveAppStatusBreadcrumb(projectId, appFamily, input = {}) {
   const safeAppFamily = normalizeLiveCaptureReason(appFamily, 'live-app');
   const entry = buildLiveAppStatusBreadcrumb(safeAppFamily, input);
+  const revision = store?.getProjectRevisionById?.(projectId);
+  let verified;
+  if (Number.isSafeInteger(revision)) {
+    verified = verifiedLiveAppStatuses.get(store);
+    if (!verified || verified.projectId !== projectId || verified.revision !== revision) {
+      verified = { projectId, revision, byFamily: new Map() };
+      verifiedLiveAppStatuses.set(store, verified);
+    }
+    if (areLiveAppStatusBreadcrumbsEquivalent(verified.byFamily.get(safeAppFamily), entry)) return entry;
+  }
   mutateProject(projectId, (project) => {
     if (!project || typeof project !== 'object') return null;
     const currentStatus = project.liveAppEvidenceStatus;
@@ -2411,6 +2444,7 @@ function recordLiveAppStatusBreadcrumb(projectId, appFamily, input = {}) {
       ? currentAppStatus.latest
       : currentEntries[currentEntries.length - 1];
     if (areLiveAppStatusBreadcrumbsEquivalent(currentLatest, entry)) {
+      verified?.byFamily.set(safeAppFamily, currentLatest);
       return { changed: false };
     }
 
@@ -3002,6 +3036,15 @@ function getLiveEvidenceLedger(project) {
   return project.liveEvidenceLedger;
 }
 
+function sameLiveEvidenceSummary(a, b) {
+  const comparable = value => {
+    const copy = { ...value };
+    delete copy.observedAt;
+    return JSON.stringify(copy);
+  };
+  return comparable(a) === comparable(b);
+}
+
 function recordLiveEvidence(project, fileEntry, classification, stageIndex = null) {
   if (!classification || !classification.evidence || !classification.evidenceSummary) return false;
   const previousLedger = project && project.liveEvidenceLedger;
@@ -3104,13 +3147,8 @@ function recordLiveEvidence(project, fileEntry, classification, stageIndex = nul
   // Repeated lsof/live-app observations carry a fresh timestamp but no new
   // evidence. Avoid rewriting the ledger for that semantic no-op; a changed
   // capture state, source, or relationship still falls through and persists.
-  if (existing.latest) {
-    const comparable = (value) => {
-      const copy = { ...value };
-      delete copy.observedAt;
-      return JSON.stringify(copy);
-    };
-    if (comparable(existing.latest) === comparable(summary)) return ledgerShapeChanged || dirtyChanged;
+  if (existing.latest && sameLiveEvidenceSummary(existing.latest, summary)) {
+    return ledgerShapeChanged || dirtyChanged;
   }
   const currentRank = getLiveCaptureStateRank(existing.strongestState);
   const nextRank = getLiveCaptureStateRank(summary.captureRecommendation);
@@ -3485,6 +3523,9 @@ function stageLiveObservedFile(project, fileEntry, observation = {}, stageIndex 
     captureSessionId: observation.captureSessionId || project?.watchSessionId || null,
   };
   if (!isIllustratorScopedFileAllowed(project, fileEntry, observation)) return { decision: LIVE_CAPTURE_DECISIONS.IGNORE_EXCLUDED, changed: false, file: fileEntry, reason: 'illustrator-activation-scope', captureReason: 'illustrator-activation-scope', captureState: LIVE_CAPTURE_STATES.IGNORED, normalizedPath: normalizeTrackedFilePath(fileEntry && fileEntry.path) };
+  // Watcher batches defer the index until a handle passes Illustrator scope.
+  // A rejected inventory must not resolve every project path just to discard it.
+  if (typeof stageIndex === 'function') stageIndex = stageIndex();
   const index = stageIndex?.project === project ? stageIndex : null;
   const classification = classifyLiveObservedFile(project, fileEntry, observation, index);
   const normalizedPath = classification.normalizedPath;
@@ -16401,6 +16442,41 @@ function getRunningDesignAppPids(callback) {
   runLegacyPs();
 }
 
+// A plain image outside every possible anchor directory is either a duplicate
+// (including a newly retargeted alias), or unrelated. Neither case can change
+// the project if it has already recorded this observation. Every candidate
+// must pass before skipping a batch. Never skip a locator update.
+function repeatsUnrelatedImage(tracked, source, { filePath, ext, pid, processCommand }) {
+  const observations = tracked.observations;
+  if (!LSOF_IMAGE_EXTENSIONS.has(ext) || SCAN_ON_OPEN_EXTENSIONS.has(ext) ||
+      PRIMARY_DESIGN_EXTENSIONS.has(ext) || observations.candidateLimit !== MAX_LIVE_EVIDENCE_CANDIDATES) return false;
+  const lastUsed = source === 'lastused-poll';
+  const appFamily = lastUsed ? 'generic' : pid && getDesignAppProcessIdentity(processCommand)?.appFamily;
+  const family = getExactAppFamilyMarker(appFamily);
+  if (!family || family === 'illustrator') return false;
+  // A directory can become trusted without a project write. Check against
+  // every stored parent, following buildProjectSessionScope's literal paths.
+  for (let dir = path.resolve(filePath); ; dir = path.dirname(dir)) {
+    if (observations.hasDirectory(dir) && !isBroadRootSessionDir(dir)) return false;
+    if (dir === path.dirname(dir)) break;
+  }
+  // The duplicate case already does nothing. For the non-duplicate case
+  // there are no possible anchors, relationships or asset exclusions. Use
+  // the regular classifier to check current outputs and the evidence fields.
+  const entry = buildAutoCaptureFileEntry(filePath, source, { ext });
+  const header = { id: tracked.projectId, watchStartedAt: tracked.watchStartedAt };
+  const result = classifyLiveObservedFile(header, entry, lastUsed ? {
+    forcePending: true, reason: 'lastused-broad-observer', appFamily,
+  } : {
+    forcePending: true, reason: 'app-file-observed', captureState: LIVE_CAPTURE_STATES.PENDING, appFamily,
+  });
+  if (result.reason !== 'broad-observer-outside-session') return false;
+  const latest = observations.latest(result.evidenceSummary.evidenceKey);
+  // A last-used poll with no additions never commits its detached copy.
+  // The open-file poll also persists evidence changes, including app changes.
+  return latest?.reason === result.reason && (lastUsed || sameLiveEvidenceSummary(latest, result.evidenceSummary));
+}
+
 // Poll lsof for a single watching project. Runs every LSOF_POLL_MS.
 // Finds files that design apps have open (reads + writes) in watched dirs → Tier 1 auto-capture.
 function pollLsofForProjectCore(projectId, activationToken = null, onComplete = () => {}, watcherGeneration = null) {
@@ -16495,15 +16571,21 @@ function pollLsofForProjectCore(projectId, activationToken = null, onComplete = 
 
         const ext = path.extname(filePath).toLowerCase();
         if (!SCAN_ON_OPEN_EXTENSIONS.has(ext)) continue;
-        const scopedProjectForFirstPass = ensureLatestProject();
-        if (!scopedProjectForFirstPass) return;
         const processIdentity = currentPid ? getDesignAppProcessIdentity(pidToCmd.get(currentPid) || '') : null;
-        if (processIdentity && processIdentity.appFamily === 'illustrator' && !illustratorScopeProjectFilePaths) {
-          illustratorScopeProjectFilePaths = createIllustratorProjectFilePathSnapshot(scopedProjectForFirstPass.files || []);
+        // For these plain lsof entries an explicit app marker takes precedence
+        // over the project ledger in getScopedFileAppFamily. Only Illustrator
+        // and unrecognized processes need the project to resolve that gate.
+        const family = processIdentity && getExactAppFamilyMarker(processIdentity.appFamily);
+        if (!family || family === 'illustrator') {
+          const scopedProjectForFirstPass = ensureLatestProject();
+          if (!scopedProjectForFirstPass) return;
+          if (family === 'illustrator' && !illustratorScopeProjectFilePaths) {
+            illustratorScopeProjectFilePaths = createIllustratorProjectFilePathSnapshot(scopedProjectForFirstPass.files || []);
+          }
+          if (!isIllustratorScopedFileAllowed(scopedProjectForFirstPass, buildAutoCaptureFileEntry(filePath, 'lsof', { ext }),
+            { appFamily: processIdentity && processIdentity.appFamily, projectFilePaths: illustratorScopeProjectFilePaths })) continue;
         }
-        if (!isIllustratorScopedFileAllowed(scopedProjectForFirstPass, buildAutoCaptureFileEntry(filePath, 'lsof', { ext }),
-          { appFamily: processIdentity && processIdentity.appFamily, projectFilePaths: illustratorScopeProjectFilePaths })) continue;
-        if (SCAN_ON_OPEN_EXTENSIONS.has(ext) && currentPid) {
+        if (currentPid) {
           if (!currentPollFiles.has(filePath)) currentPollFiles.set(filePath, new Set());
           currentPollFiles.get(filePath).add(currentPid);
         }
@@ -16579,6 +16661,7 @@ function pollLsofForProjectCore(projectId, activationToken = null, onComplete = 
       // empty-candidate ticks (e.g. browser/cache handles from Figma Desktop)
       // avoid parsing project JSON or resolving every tracked project path.
       const secondPassCandidates = [];
+      let tracked;
       for (const line of parsedLines) {
         if (line.length === 0) continue;
         const tag = line[0];
@@ -16605,6 +16688,11 @@ function pollLsofForProjectCore(projectId, activationToken = null, onComplete = 
 
         const filePath = value;
         currentType = null;
+
+        // Open/close scans and locator refresh have already run. Once the
+        // first eligible handle loads this revision, skip exact duplicates
+        // before repeating the path and process filters on the remaining rows.
+        if (tracked?.has(filePath)) continue;
 
         // iCloud Drive "Desktop & Documents" keeps ~/Desktop and ~/Documents under
         // ~/Library; those two folders are the user's workspace, not app support data.
@@ -16650,6 +16738,10 @@ function pollLsofForProjectCore(projectId, activationToken = null, onComplete = 
           if (LSOF_SKIP_APPS.some(app => processCommand.includes(app))) continue;
         }
 
+        if (tracked === undefined) {
+          tracked = store?.getWatcherPathIndex?.(projectId) || null;
+          if (tracked?.has(filePath)) continue;
+        }
         secondPassCandidates.push({
           filePath,
           ext,
@@ -16660,6 +16752,8 @@ function pollLsofForProjectCore(projectId, activationToken = null, onComplete = 
       }
 
       if (secondPassCandidates.length === 0) return;
+      if (tracked?.observations && secondPassCandidates.length <= tracked.observations.candidateLimit &&
+          secondPassCandidates.every(candidate => repeatsUnrelatedImage(tracked, 'lsof', candidate))) return;
 
       const result = mutateProject(projectId, (proj) => {
         if (!isActiveWatchingProject(projectId, activationToken)) return { changed: false };
@@ -16703,6 +16797,10 @@ function pollLsofForProjectCore(projectId, activationToken = null, onComplete = 
 
         let changed = false;
         let freshOutputPaths = null;
+        let stageIndex = null;
+        const getStageIndex = secondPassCandidates.length > 1
+          ? () => (stageIndex ||= createLiveObservedFileStageIndex(proj, freshOutputPaths))
+          : null;
 
         for (const candidate of secondPassCandidates) {
           const { filePath, ext, pid, processCommand, isInAllowedDir } = candidate;
@@ -16742,7 +16840,8 @@ function pollLsofForProjectCore(projectId, activationToken = null, onComplete = 
             appFamily: processIdentity ? processIdentity.appFamily : 'generic',
             projectFilePaths: phaseProjectFilePaths,
             outputPaths: freshOutputPaths,
-          });
+          }, getStageIndex);
+          if (stageIndex) stageIndex = updateLiveObservedFileStageIndex(stageIndex, proj, fileEntry, staged);
           if (staged.evidenceChanged) changed = true;
           if (!staged.changed) continue;
           if (staged.decision === LIVE_CAPTURE_DECISIONS.DIRECT_ADD) {
@@ -26749,7 +26848,7 @@ function isIllustratorProcessCommand(commandText) {
 
 async function isIllustratorRunningForLiveEvidence(projectId = null, activationToken = null, accountCurrent = null) {
   const stillCurrent = () => (!accountCurrent || accountCurrent()) &&
-    (projectId === null || !!getFreshActiveWatchingProject(projectId, activationToken));
+    (projectId === null || isActiveWatchingProject(projectId, activationToken));
   // One native process snapshot (< 1 ms, shared by every check in this tick)
   // replaces pgrep + two ps spawns. Any native failure uses the spawns below.
   const nativeCommands = await getNativeProcessCommands();
@@ -26799,7 +26898,7 @@ async function isIllustratorRunningForLiveEvidence(projectId = null, activationT
 }
 
 async function queryIllustratorActiveState(projectId, activationToken, accountCurrent = null) {
-  const stillCurrent = () => (!accountCurrent || accountCurrent()) && !!getFreshActiveWatchingProject(projectId, activationToken);
+  const stillCurrent = () => (!accountCurrent || accountCurrent()) && isActiveWatchingProject(projectId, activationToken);
   const running = await isIllustratorRunningForLiveEvidence(projectId, activationToken, accountCurrent); if (running === null || !stillCurrent()) return { stale: true };
   if (running === 'failed') return { running: true, errorCategory: 'illustrator-query-failed', activeState: parseIllustratorActiveSessionOutput('') };
   if (!running) return { running: false, activeState: parseIllustratorActiveSessionOutput('STATUS\tno-documents\nCOMPLETE\t0\t0') };
@@ -27555,10 +27654,18 @@ async function pollPsForProjectCore(projectId, activationToken = null, watcherGe
   if (psInProgress.has(projectId)) return;
   if (!accountCurrent()) { clearIllustratorContinuationSnapshot(projectId, activationToken); return; }
   // Checked after every wait below, before anything is recorded or published.
-  const pollCurrent = () => accountCurrent() && !!getFreshActiveWatchingProject(projectId, activationToken);
+  // The SQLite status mirror and activation token answer this liveness
+  // question without decoding the entire project after each app query.
+  const pollCurrent = () => accountCurrent() && isActiveWatchingProject(projectId, activationToken);
 
-  const project = getProjectByIdFast(projectId);
-  if (!project) { clearIllustratorContinuationSnapshot(projectId, activationToken); return; }
+  // mutateProject already normalized this exact revision before confirming
+  // a no-op. Only InDesign uses the entry snapshot, after its process query.
+  const verified = typeof store !== 'undefined' && store?.captureProjectReader && verifiedLiveAppStatuses.get(store);
+  const readSnapshot = verified && verified.projectId === projectId && verified.byFamily.size
+    ? store.captureProjectReader(projectId, verified.revision)
+    : null;
+  let project = readSnapshot ? null : getProjectByIdFast(projectId);
+  if (!readSnapshot && !project) { clearIllustratorContinuationSnapshot(projectId, activationToken); return; }
   if (!isActiveWatchingProject(projectId, activationToken)) {
     clearIllustratorContinuationSnapshot(projectId, activationToken);
     if (activationToken !== null) return;
@@ -27814,6 +27921,7 @@ async function pollPsForProjectCore(projectId, activationToken = null, watcherGe
       });
 
       if (indesignRunning) {
+        if (readSnapshot) project = readSnapshot();
         const inDesignObservation = { order: beginInDesignObservation(), identities: new Map(
           [...(project.files || []), ...(project.pendingFiles || [])]
             .filter(file => path.extname(file.path || '').toLowerCase() === '.indd')
@@ -28064,8 +28172,9 @@ async function pollLastUsedForProjectCore(projectId, activationToken = null, wat
   try {
   if (!accountCurrent() || !isActiveWatchingProject(projectId, activationToken)) return;
   if (!designAppRunningCache.get(projectId)) return; // only run when a design app is open
-  const project = getProjectByIdFast(projectId);
-  if (!project) return;
+  let tracked = typeof store === 'undefined' ? null : store?.getWatcherPathIndex?.(projectId);
+  let project = tracked ? null : getProjectByIdFast(projectId);
+  if (!tracked && !project) return;
 
   const homedir = os.homedir();
   const scanDirs = appendICloudWorkspaceScanDirs([
@@ -28074,7 +28183,7 @@ async function pollLastUsedForProjectCore(projectId, activationToken = null, wat
     path.join(homedir, 'Downloads'),
   ], homedir);
   // v2.4.8: never fall back to createdAt (days old) — if watchStartedAt missing, skip cycle
-  const watchStart = project.watchStartedAt;
+  const watchStart = tracked ? tracked.watchStartedAt : project.watchStartedAt;
   if (!watchStart) return;
   let existingPaths = null;
   let pendingPaths = null;
@@ -28102,11 +28211,25 @@ async function pollLastUsedForProjectCore(projectId, activationToken = null, wat
         `kMDItemLastUsedDate >= ${mdfindTimestamp}`
       ], { timeout: 15000, encoding: 'buffer', maxBuffer: 16 * 1024 * 1024 });
       if (!accountCurrent() || !isActiveWatchingProject(projectId, activationToken)) return;
+      // An edit or removal during Spotlight must invalidate duplicate hits.
+      if (tracked) {
+        tracked = store.getWatcherPathIndex(projectId);
+        if (!tracked || tracked.watchStartedAt !== watchStart) return;
+      }
       usedPaths = mdfindOut.toString('utf8').split('\0');
     }
 
+    // A new path can make the whole batch persist, including evidence for
+    // earlier images. Keep those rows until every observation is accounted for.
+    const deferred = [];
+    const collect = (filePath, name, ext) => {
+      const normalized = normalizeTrackedFilePath(filePath);
+      if (existingPaths.has(normalized) || pendingPaths.has(normalized)) return;
+      newFiles.push({ path: filePath, name, ext, addedAt: Date.now(), source: 'lastused-poll' });
+      pendingPaths.add(normalized);
+    };
     for (const fullPath of usedPaths) {
-      if (!fullPath) continue;
+      if (!fullPath || tracked?.has(fullPath)) continue;
       const name = path.basename(fullPath);
       if (name.startsWith('.') || name.startsWith('~') || name.startsWith('._')) continue;
       // v2.5.5: Skip macOS screenshots — they appear in kMDItemLastUsedDate because WhatsApp,
@@ -28128,13 +28251,19 @@ async function pollLastUsedForProjectCore(projectId, activationToken = null, wat
       if (outputPaths === null) outputPaths = getKnownPackageOutputPaths();
       if (isAutoCaptureExcludedPath(fullPath, undefined, outputPaths)) continue;
       if (existingPaths === null) {
+        if (!observed && tracked?.observations && deferred.length < tracked.observations.candidateLimit &&
+            LSOF_IMAGE_EXTENSIONS.has(ext) && store.hasWorkingSourceLocators(projectId) === false &&
+            repeatsUnrelatedImage(tracked, 'lastused-poll', { filePath: fullPath, ext })) {
+          deferred.push({ fullPath, name, ext });
+          continue;
+        }
+        if (!project) project = getProjectByIdFast(projectId);
+        if (!project) return;
         existingPaths = getNormalizedPathSet(project.files);
         pendingPaths = getNormalizedPathSet(project.pendingFiles);
+        for (const row of deferred) collect(row.fullPath, row.name, row.ext);
       }
-      const normalizedFullPath = normalizeTrackedFilePath(fullPath);
-      if (existingPaths.has(normalizedFullPath) || pendingPaths.has(normalizedFullPath)) continue;
-      newFiles.push({ path: fullPath, name, ext, addedAt: Date.now(), source: 'lastused-poll' });
-      pendingPaths.add(normalizedFullPath);
+      collect(fullPath, name, ext);
     }
   } catch (e) {
     // mdfind failed — skip this poll cycle
@@ -28158,12 +28287,17 @@ async function pollLastUsedForProjectCore(projectId, activationToken = null, wat
     if (!accountCurrent() || !isActiveWatchingProject(projectId, activationToken)) return null;
     const acceptedFiles = [];
     let added = 0;
+    let stageIndex = null;
+    const getStageIndex = newFiles.length > 1
+      ? () => (stageIndex ||= createLiveObservedFileStageIndex(proj))
+      : null;
     for (const f of newFiles) {
       const staged = stageLiveObservedFile(proj, f, {
         forcePending: true,
         appFamily: 'generic',
         reason: 'lastused-broad-observer',
-      });
+      }, getStageIndex);
+      if (stageIndex) stageIndex = updateLiveObservedFileStageIndex(stageIndex, proj, f, staged);
       if (!staged.changed) continue;
       if (staged.decision === LIVE_CAPTURE_DECISIONS.DIRECT_ADD) {
         acceptedFiles.push(f);

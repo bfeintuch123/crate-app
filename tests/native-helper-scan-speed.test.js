@@ -121,6 +121,7 @@ function createLsofPollHarness({
     getWatcherCoordinator: () => ({ isCurrent: () => true }),
     getFreshActiveWatchingProject: () => project,
     getRunningDesignAppPids: cb => cb(pids, pidToCmd),
+    getExactAppFamilyMarker: family => family,
     isIllustratorScopedFileAllowed: () => true,
     runScanOnOpen: async (_projectId, filePath) => { calls.scanOnOpen.push(filePath); return null; },
     refreshWorkingSourceLocators: async (_projectId, observed) => { calls.locatorRefresh.push([...observed]); },
@@ -645,7 +646,7 @@ test('Step 5: Illustrator detection uses the native snapshot, with the same reco
     const spawns = [];
     const context = {
       path, String, RegExp,
-      getFreshActiveWatchingProject: () => ({ id: 'p' }),
+      isActiveWatchingProject: id => id === 'p',
       getNativeProcessCommands: async () => nativeCommands,
       execFileAsync: async (file, args) => { spawns.push([file, ...args]); return { stdout: '' }; },
     };
@@ -791,4 +792,38 @@ test('Step 6: iCloud scan dirs are added once and never duplicate an existing Sp
 
 test('Guard: main.js keeps exactly 19 crypto.randomUUID() calls', () => {
   assert.equal((MAIN_SOURCE.match(/\bcrypto\.randomUUID\(\)/gu) || []).length, 19);
+});
+
+test('known documents still scan on open, close and reopen, with fresh locator and scope checks', async () => {
+  const doc = HOME + '/Desktop/Open.psd';
+  const project = { id: 'watch', status: 'watching', files: [{ path: doc }], pendingFiles: [] };
+  const pidToCmd = new Map([[123, PS_CMD]]);
+  const h = createLsofPollHarness({ project, pids: [123], pidToCmd, hasLocators: true });
+  const scopes = [];
+  let reads = 0, open = true;
+  h.context.getFreshActiveWatchingProject = () => { reads++; return project; };
+  h.context.store.getWatcherPathIndex = () => new Set([doc]);
+  h.context.mutateProject = () => assert.fail('known raw path entered mutation');
+  h.context.getExactAppFamilyMarker = family => ['illustrator', 'photoshop'].includes(family) ? family : null;
+  h.context.isIllustratorScopedFileAllowed = (_project, _entry, observation) => {
+    scopes.push(observation.appFamily);
+    return false;
+  };
+  h.shell.exec = () => ({ stdout: lsofBlock(123, open ? [doc] : []) });
+  await h.poll(project.id);
+  await h.poll(project.id);
+  open = false;
+  await h.poll(project.id);
+  open = true;
+  await h.poll(project.id);
+  assert.equal(reads, 0);
+  assert.deepEqual(h.calls.scanOnOpen, [doc, doc, doc]);
+  assert.deepEqual(h.calls.locatorRefresh, [[doc], [doc], [], [doc]]);
+  pidToCmd.set(123, AI_CMD);
+  await h.poll(project.id);
+  pidToCmd.set(123, '/Applications/Sketch.app/Contents/MacOS/Sketch');
+  await h.poll(project.id);
+  assert.deepEqual(scopes, ['illustrator', 'sketch']);
+  assert.equal(reads, 2);
+  assert.deepEqual(h.calls.errors, []);
 });
