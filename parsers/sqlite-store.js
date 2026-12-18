@@ -365,6 +365,7 @@ class CrateSqliteStore {
     this.projectJsonById.clear();
     this.projectStatusById.clear();
     this.projectRevisionById.clear();
+    this.watcherPathIndex = null;
     this.projectOutputPathById.clear();
     this.projectHasWorkingSourceLocatorsById.clear();
     this.projectOrder = [];
@@ -572,6 +573,7 @@ class CrateSqliteStore {
         this.projectJsonById.delete(existingId);
         this.projectStatusById.delete(existingId);
         this.projectRevisionById.delete(existingId);
+        if (this.watcherPathIndex?.projectId === existingId) this.watcherPathIndex = null;
         this.projectOutputPathById.delete(existingId);
         this.projectHasWorkingSourceLocatorsById.delete(existingId);
       }
@@ -585,6 +587,14 @@ class CrateSqliteStore {
     const json = this.projectJsonById.get(projectId);
     if (json === undefined) return null;
     return JSON.parse(json);
+  }
+
+  // Keep the immutable JSON that was current at the start of this poll.
+  // A competing write during the process query must not change that view.
+  captureProjectReader(projectId, revision) {
+    if (!Number.isSafeInteger(revision) || revision !== this.getProjectRevisionById(projectId)) return null;
+    const snapshot = this.projectJsonById.get(projectId);
+    return snapshot === undefined ? null : () => JSON.parse(snapshot);
   }
 
   // The stored `status` column of one project, without parsing its JSON:
@@ -616,6 +626,57 @@ class CrateSqliteStore {
     if (typeof projectId !== 'string' || !projectId) return null;
     const rev = this.projectRevisionById.get(projectId);
     return rev === undefined ? null : rev;
+  }
+
+  // Keep a single revision's stored facts. Only an exact spelling can prove
+  // a duplicate without a filesystem read. Never retain resolved aliases.
+  getWatcherPathIndex(projectId) {
+    const revision = this.getProjectRevisionById(projectId);
+    if (!Number.isSafeInteger(revision)) return null;
+    const cached = this.watcherPathIndex;
+    if (cached?.projectId === projectId && cached.revision === revision) return cached;
+
+    const project = this.getProjectById(projectId);
+    if (!project || !Array.isArray(project.files)) return null;
+    const paths = new Set();
+    for (const rows of [project.files, project.pendingFiles]) {
+      if (!Array.isArray(rows)) continue;
+      for (const file of rows) {
+        if (typeof file?.path === 'string' && file.path) paths.add(file.path);
+      }
+    }
+    // Include every possible session anchor directory, even those belonging
+    // to currently untrusted rows. Content-based user exclusions need fresh
+    // inspection, so omit this shortcut if any exclusion exists.
+    const ledger = project.liveEvidenceLedger;
+    let observations = null;
+    if (ledger?.candidates && !Array.isArray(ledger.candidates) &&
+        Array.isArray(project.excludedAssetKeys) && project.excludedAssetKeys.length === 0) {
+      const summaries = new Map();
+      for (const [key, entry] of Object.entries(ledger.candidates)) {
+        if (entry?.latest?.quarantined === true) summaries.set(key, JSON.stringify(entry.latest));
+      }
+      if (summaries.size) {
+        const directories = new Set();
+        for (const stored of paths) {
+          if (!path.isAbsolute(stored)) {
+            directories.clear();
+            break;
+          }
+          directories.add(path.resolve(path.dirname(stored)));
+        }
+        if (directories.size) observations = Object.freeze({
+          candidateLimit: ledger.candidateLimit,
+          hasDirectory: dir => directories.has(dir),
+          latest: key => summaries.has(key) ? JSON.parse(summaries.get(key)) : null,
+        });
+      }
+    }
+    this.watcherPathIndex = Object.freeze({
+      projectId, revision, watchStartedAt: project.watchStartedAt, observations,
+      has: filePath => paths.has(filePath),
+    });
+    return this.watcherPathIndex;
   }
 
   // Known non-empty project outputPath values without parsing all project JSON.
@@ -732,6 +793,7 @@ class CrateSqliteStore {
         this.projectJsonById.clear();
         this.projectStatusById.clear();
         this.projectRevisionById.clear();
+        this.watcherPathIndex = null;
         this.projectOutputPathById.clear();
         this.projectHasWorkingSourceLocatorsById.clear();
         this.projectOrder = [];
@@ -1029,6 +1091,7 @@ class CrateSqliteStore {
   close() {
     if (this.closed) return;
     this.closed = true;
+    this.watcherPathIndex = null;
     try { this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch (_) {}
     try { this.db.close(); } catch (_) {}
   }

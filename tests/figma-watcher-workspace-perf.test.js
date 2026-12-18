@@ -572,6 +572,7 @@ test('Phase 2C Blocker 1: lsof second pass tolerates deferred Figma rows and pre
     canUseNativeProcessWatcher: () => false,
     exec: (_cmd, _opts, cb) => cb(null, lsofLines),
     isAllowedLsofPathForApp: () => true,
+    getExactAppFamilyMarker: family => family,
     isIllustratorScopedFileAllowed: () => true,
     runScanOnOpen: async () => null,
     refreshWorkingSourceLocators: async () => {},
@@ -865,4 +866,93 @@ test('Phase 2C Round 2: hydration lookup short-circuits with zero selection/stat
   assert.equal(selectionCalls, 1);
   assert.equal(statCalls, 0);
   assert.deepEqual(needed.map(f => f.fileId), [incDeferred.fileId]);
+});
+
+test('active watcher duplicate checks use exact paths and never survive replacement, rollback or deletion', t => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'crate-watch-index-')));
+  const store = new CrateSqliteStore({ userDataRealPath: root });
+  t.after(() => { store.close(); fs.rmSync(root, { recursive: true, force: true }); });
+  const project = { id: 'a', status: 'watching', watchStartedAt: 10,
+    files: [{ path: '/Desktop/Logo.png' }, { path: null }], pendingFiles: [{ path: '/other/B.png' }],
+    excludedAssetKeys: [], liveEvidenceLedger: { candidates: { prior: { latest: { quarantined: true } } } } };
+  store.upsertProject(project);
+  const index = store.getWatcherPathIndex('a');
+  assert.equal(index.has('/Desktop/Logo.png'), true);
+  assert.equal(index.has('/Desktop/logo.png'), false);
+  assert.equal(index.has('/other/B.png'), true);
+  assert.equal(index.has(null), false);
+  assert.equal(index.watchStartedAt, 10);
+  assert.equal(index.observations.hasDirectory('/Desktop'), true);
+  assert.equal(index.observations.hasDirectory('/other'), true);
+  index.observations.latest('prior').quarantined = false;
+  assert.equal(index.observations.latest('prior').quarantined, true);
+  project.files[0].path = '/Desktop/Replaced.png';
+  assert.equal(store.getWatcherPathIndex('a'), index);
+  assert.equal(index.has(project.files[0].path), false);
+  store.upsertProject(project);
+  assert.equal(store.getWatcherPathIndex('a').has('/Desktop/Logo.png'), false);
+  assert.throws(() => store.transaction(() => {
+    store.upsertProject({ ...project, pendingFiles: [], excludedAssetKeys: ['excluded'] });
+    assert.equal(store.getWatcherPathIndex('a').has('/other/B.png'), false);
+    assert.equal(store.getWatcherPathIndex('a').observations, null);
+    throw new Error('rollback');
+  }), /rollback/);
+  assert.equal(store.getWatcherPathIndex('a').has('/other/B.png'), true);
+  assert.equal(store.getWatcherPathIndex('a').observations.hasDirectory('/other'), true);
+  store.upsertProject({ ...project, files: [{ path: 'relative.png' }] });
+  assert.equal(store.getWatcherPathIndex('a').observations, null);
+  store.set('projects', [{ id: 'b', status: 'watching', files: [] }]);
+  assert.equal(store.getWatcherPathIndex('a'), null);
+  assert.equal(store.getWatcherPathIndex('b').has('/other/B.png'), false);
+  store.delete('projects');
+  store.upsertProject({ id: 'a', status: 'watching', files: [] });
+  assert.equal(store.getWatcherPathIndex('a').has('/other/B.png'), false);
+});
+
+test('unchanged open and last-used paths skip full reads while a removal during Spotlight still stages', async t => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'crate-watch-poll-')));
+  const store = new CrateSqliteStore({ userDataRealPath: root });
+  t.after(() => { store.close(); fs.rmSync(root, { recursive: true, force: true }); });
+  const id = 'synthetic';
+  const file = path.join(root, 'Desktop', 'known.png');
+  const pending = path.join(root, 'Desktop', 'pending.png');
+  const project = { id, status: 'watching', watchStartedAt: 1000,
+    files: [{ path: file }], pendingFiles: [{ path: pending }] };
+  store.upsertProject(project);
+  const read = store.getProjectById.bind(store);
+  let reads = 0, mutations = 0, queries = 0, inventories = 0, duringQuery = () => {};
+  const staged = [], errors = [];
+  store.getProjectById = key => { reads++; return read(key); };
+  const context = vm.createContext({
+    store, path, os: { homedir: () => root }, fs: { existsSync: () => true },
+    console: { error: (...args) => errors.push(args) },
+    captureAccountCurrent: () => () => true, isActiveWatchingProject: key => store.getSoleWatchingProjectId() === key,
+    getProjectByIdFast: key => store.getProjectById(key), designAppRunningCache: new Map(),
+    lsofInProgress: new Set(), lsofIdleWaiters: new Map(), scannedDesignFiles: new Map(), designFilePids: new Map(),
+    getRunningDesignAppPids: cb => cb([123], new Map([[123, 'Figma']])),
+    canUseNativeProcessWatcher: () => false, isAllowedLsofPathForApp: () => true,
+    exec: (_cmd, _options, done) => { inventories++; done(null, 'p123\ntREG\nn' + file + '\ntREG\nn' + pending + '\n'); },
+    execFileAsync: async () => { queries++; duringQuery(); return { stdout: Buffer.from(file + '\0' + pending + '\0') }; },
+    DESIGN_FILE_EXTENSIONS: new Set(['.png']), LSOF_IMAGE_EXTENSIONS: new Set(['.png']), LSOF_SKIP_APPS: [],
+    PRIMARY_DESIGN_EXTENSIONS: new Set(), SCAN_ON_OPEN_EXTENSIONS: new Set(),
+    appendICloudWorkspaceScanDirs: dirs => dirs, getKnownPackageOutputPaths: () => [],
+    isAutoCaptureExcludedPath: () => false, normalizeTrackedFilePath: p => p,
+    mutateProject: (key, mutate) => { mutations++; return mutate(store.getProjectById(key)); },
+    stageLiveObservedFile: (_proj, entry) => { staged.push(entry.path); return { changed: false }; },
+  });
+  vm.runInContext(['getNormalizedPathSet', 'finishLsofPoll', 'pollLsofForProjectCore', 'pollLastUsedForProjectCore']
+    .map(extractTopLevelFunction).join('\n'), context);
+  for (let i = 0; i < 10; i++) {
+    await new Promise(resolve => context.pollLsofForProjectCore(id, 1, resolve));
+    await context.pollLastUsedForProjectCore(id, 1);
+  }
+  assert.deepEqual(errors, []);
+  assert.deepEqual([inventories, queries, reads, mutations], [10, 10, 1, 0]);
+  duringQuery = () => store.upsertProject({ ...project, pendingFiles: [] });
+  await context.pollLastUsedForProjectCore(id, 1);
+  assert.deepEqual(staged, [pending]);
+  duringQuery = () => store.upsertProject({ ...project, watchStartedAt: 2000, files: [] });
+  await context.pollLastUsedForProjectCore(id, 1);
+  assert.deepEqual(staged, [pending]);
+  assert.deepEqual(errors, []);
 });
