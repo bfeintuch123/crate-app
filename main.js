@@ -27725,7 +27725,17 @@ async function pollPsForProjectCore(projectId, activationToken = null, watcherGe
     ? store.captureProjectReader(projectId, verified.revision)
     : null;
   let project = readSnapshot ? null : getProjectByIdFast(projectId);
-  if (!readSnapshot && !project) { clearIllustratorContinuationSnapshot(projectId, activationToken); return; }
+  if (!readSnapshot && !project) {
+    if (
+      (typeof isBackgroundPollingSuspended !== 'function' || !isBackgroundPollingSuspended()) &&
+      typeof consumePendingWakeCatchUp === 'function' &&
+      typeof getBackgroundPollingWakeEpoch === 'function'
+    ) {
+      consumePendingWakeCatchUp(projectId, 'ps', activationToken, getBackgroundPollingWakeEpoch());
+    }
+    clearIllustratorContinuationSnapshot(projectId, activationToken);
+    return;
+  }
   if (!isActiveWatchingProject(projectId, activationToken)) {
     clearIllustratorContinuationSnapshot(projectId, activationToken);
     if (activationToken !== null) return;
@@ -28174,6 +28184,9 @@ async function pollPsForProject(projectId, activationToken = null) {
       }
     }
     if (!accountCurrent()) { clearIllustratorContinuationSnapshot(projectId, activationToken); return; }
+    if (typeof isBackgroundPollingSuspended === 'function' && isBackgroundPollingSuspended()) {
+      return { skipped: true, reason: 'background-polling-suspended' };
+    }
     return pollPsForProjectCore(projectId, activationToken, watcherGeneration, accountCurrent);
   }, { awaitDeferred: true });
 }
@@ -28257,10 +28270,20 @@ function stopPsPolling(projectId) {
 async function pollLastUsedForProjectCore(projectId, activationToken = null, watcherGeneration = null, accountCurrent = captureAccountCurrent(), observed = null) {
   try {
   if (!accountCurrent() || !isActiveWatchingProject(projectId, activationToken)) return;
-  if (
+  const wakeEpochAtStart = typeof getBackgroundPollingWakeEpoch === 'function' ? getBackgroundPollingWakeEpoch() : 0;
+  const isWakeBlocked = () => (
     (typeof isBackgroundPollingSuspended === 'function' && isBackgroundPollingSuspended()) ||
     (typeof isDesignAppEligibilityPendingWake === 'function' && isDesignAppEligibilityPendingWake(projectId))
-  ) {
+  );
+  const wakeEligibilityCurrent = () => {
+    if (isWakeBlocked()) return false;
+    if (!observed && typeof getBackgroundPollingWakeEpoch === 'function' && getBackgroundPollingWakeEpoch() !== wakeEpochAtStart) {
+      return false;
+    }
+    if (typeof designAppRunningCache !== 'undefined' && !designAppRunningCache.get(projectId)) return false;
+    return true;
+  };
+  if (isWakeBlocked()) {
     return observed ? { interrupted: true } : undefined;
   }
   if (!designAppRunningCache.get(projectId)) return; // only run when a design app is open
@@ -28269,7 +28292,7 @@ async function pollLastUsedForProjectCore(projectId, activationToken = null, wat
     typeof consumePendingWakeCatchUp === 'function' &&
     typeof getBackgroundPollingWakeEpoch === 'function'
   ) {
-    consumePendingWakeCatchUp(projectId, 'lastUsed', activationToken, getBackgroundPollingWakeEpoch());
+    consumePendingWakeCatchUp(projectId, 'lastUsed', activationToken, wakeEpochAtStart);
   }
   let tracked = typeof store === 'undefined' ? null : store?.getWatcherPathIndex?.(projectId);
   let project = tracked ? null : getProjectByIdFast(projectId);
@@ -28309,7 +28332,7 @@ async function pollLastUsedForProjectCore(projectId, activationToken = null, wat
         ...onlyinArgs,
         `kMDItemLastUsedDate >= ${mdfindTimestamp}`
       ], { timeout: 15000, encoding: 'buffer', maxBuffer: 16 * 1024 * 1024 });
-      if (!accountCurrent() || !isActiveWatchingProject(projectId, activationToken)) return;
+      if (!accountCurrent() || !isActiveWatchingProject(projectId, activationToken) || !wakeEligibilityCurrent()) return;
       // An edit or removal during Spotlight must invalidate duplicate hits.
       if (tracked) {
         tracked = store.getWatcherPathIndex(projectId);
@@ -28372,24 +28395,24 @@ async function pollLastUsedForProjectCore(projectId, activationToken = null, wat
   const coordinated = () => watcherGeneration === null || getWatcherCoordinator(projectId).isCurrent(projectId, watcherGeneration);
   if (newFiles.length === 0 || !current()) return;
   if (!coordinated()) return { interrupted: true };
+  if (isWakeBlocked()) return observed ? { interrupted: true } : undefined;
+  if (!wakeEligibilityCurrent()) return;
   if (project.workingSourceLocators) {
     try {
-      await refreshWorkingSourceLocators(projectId, newFiles.map(file => file.path), () => current() && coordinated());
+      await refreshWorkingSourceLocators(projectId, newFiles.map(file => file.path), () => current() && coordinated() && wakeEligibilityCurrent());
     } catch (error) {
-      if (observed && current() && !coordinated()) return { interrupted: true };
+      if (observed && current() && (!coordinated() || isWakeBlocked())) return { interrupted: true };
       throw error;
     }
   }
   if (!current()) return;
   if (!coordinated()) return { interrupted: true };
-  if (
-    (typeof isBackgroundPollingSuspended === 'function' && isBackgroundPollingSuspended()) ||
-    (typeof isDesignAppEligibilityPendingWake === 'function' && isDesignAppEligibilityPendingWake(projectId))
-  ) {
+  if (isWakeBlocked()) {
     return observed ? { interrupted: true } : undefined;
   }
+  if (!wakeEligibilityCurrent()) return;
   const result = mutateProject(projectId, (proj) => {
-    if (!accountCurrent() || !isActiveWatchingProject(projectId, activationToken)) return null;
+    if (!accountCurrent() || !isActiveWatchingProject(projectId, activationToken) || !wakeEligibilityCurrent()) return null;
     const acceptedFiles = [];
     let added = 0;
     let stageIndex = null;
@@ -28584,6 +28607,7 @@ const backgroundPollingSuspendReasons = new Set();
 const activeBackgroundPollers = new Map(); // projectId -> { lsof?, ps?, lastUsed? }
 const pendingWakeCatchUps = new Map(); // projectId -> { lsof?, ps?, lastUsed? }
 const pendingWakeCatchUpScheduled = new Set(); // projectIds with microtask dispatch queued
+const pendingWakeCatchUpBackoffTimers = new Map(); // projectId -> timeoutId waiting for coordinator backoff expiry
 const designAppEligibilityPendingWake = new Map(); // projectId -> required minimum wakeEpoch
 const nativeLastUsedIntakes = new Map(); // projectId -> { activationToken, clear, onSuspend, onEligibilityResolved }
 let backgroundPollingWakeEpoch = 0;
@@ -28626,10 +28650,39 @@ function clearNativeLastUsedIntake(projectId) {
   try { intake.clear(); } catch (_) {}
 }
 
+function clearPendingWakeCatchUpBackoffTimer(projectId = null) {
+  if (projectId === null) {
+    for (const timerId of pendingWakeCatchUpBackoffTimers.values()) {
+      clearTimeout(timerId);
+    }
+    pendingWakeCatchUpBackoffTimers.clear();
+    return;
+  }
+  const timerId = pendingWakeCatchUpBackoffTimers.get(projectId);
+  if (timerId !== undefined) {
+    clearTimeout(timerId);
+    pendingWakeCatchUpBackoffTimers.delete(projectId);
+  }
+}
+
+function schedulePendingWakeCatchUpAfterBackoff(projectId, delayMs) {
+  if (isBackgroundPollingSuspended()) return;
+  if (!pendingWakeCatchUps.has(projectId)) return;
+  if (pendingWakeCatchUpBackoffTimers.has(projectId)) return;
+  const boundedDelayMs = Math.max(1, Math.ceil(Number(delayMs) || 0));
+  const timerId = setTimeout(() => {
+    pendingWakeCatchUpBackoffTimers.delete(projectId);
+    tryDispatchPendingWakeCatchUps(projectId);
+  }, boundedDelayMs);
+  if (typeof timerId.unref === 'function') timerId.unref();
+  pendingWakeCatchUpBackoffTimers.set(projectId, timerId);
+}
+
 function deletePendingWakeCatchUp(projectId, kind = null) {
   if (kind === null) {
     pendingWakeCatchUps.delete(projectId);
     pendingWakeCatchUpScheduled.delete(projectId);
+    clearPendingWakeCatchUpBackoffTimer(projectId);
     return;
   }
   const entry = pendingWakeCatchUps.get(projectId);
@@ -28638,6 +28691,7 @@ function deletePendingWakeCatchUp(projectId, kind = null) {
   if (Object.keys(entry).length === 0) {
     pendingWakeCatchUps.delete(projectId);
     pendingWakeCatchUpScheduled.delete(projectId);
+    clearPendingWakeCatchUpBackoffTimer(projectId);
   }
 }
 
@@ -28682,6 +28736,7 @@ function clearAllActiveBackgroundPollers() {
   activeBackgroundPollers.clear();
   pendingWakeCatchUps.clear();
   pendingWakeCatchUpScheduled.clear();
+  clearPendingWakeCatchUpBackoffTimer(null);
   designAppEligibilityPendingWake.clear();
   for (const projectId of [...nativeLastUsedIntakes.keys()]) {
     clearNativeLastUsedIntake(projectId);
@@ -28853,10 +28908,13 @@ function tryDispatchWakeCatchUp(projectId, kind) {
     if (typeof lsofInProgress !== 'undefined' && lsofInProgress.has(projectId)) {
       return false;
     }
-    deletePendingWakeCatchUp(projectId, 'lsof');
     invokeBackgroundCatchUpPoll(() => pollLsofForProject(projectId, obligation.activationToken));
     return true;
   }
+
+  const backoffRemainingMs = snapshot && typeof snapshot.backoffUntil === 'number'
+    ? Math.max(0, snapshot.backoffUntil - Date.now())
+    : 0;
 
   if (kind === 'ps') {
     if (typeof psInProgress !== 'undefined' && psInProgress.has(projectId)) {
@@ -28868,7 +28926,10 @@ function tryDispatchWakeCatchUp(projectId, kind) {
       }
       return false;
     }
-    deletePendingWakeCatchUp(projectId, 'ps');
+    if (backoffRemainingMs > 0) {
+      schedulePendingWakeCatchUpAfterBackoff(projectId, backoffRemainingMs);
+      return false;
+    }
     invokeBackgroundCatchUpPoll(() => pollPsForProject(projectId, obligation.activationToken));
     return true;
   }
@@ -28889,7 +28950,10 @@ function tryDispatchWakeCatchUp(projectId, kind) {
       }
       return false;
     }
-    deletePendingWakeCatchUp(projectId, 'lastUsed');
+    if (backoffRemainingMs > 0) {
+      schedulePendingWakeCatchUpAfterBackoff(projectId, backoffRemainingMs);
+      return false;
+    }
     invokeBackgroundCatchUpPoll(() => pollLastUsedForProject(projectId, obligation.activationToken));
     return true;
   }
@@ -28956,6 +29020,7 @@ function suspendBackgroundPolling(reason) {
   backgroundPollingWakeEpoch += 1;
   pendingWakeCatchUps.clear();
   pendingWakeCatchUpScheduled.clear();
+  clearPendingWakeCatchUpBackoffTimer(null);
   pauseActiveBackgroundPollerTimers();
   return true;
 }
@@ -28967,6 +29032,16 @@ function resumeBackgroundPolling(reason) {
 
   backgroundPollingWakeEpoch += 1;
   const wakeEpoch = backgroundPollingWakeEpoch;
+
+  if (
+    typeof nativeWatcherBridge !== 'undefined' &&
+    nativeWatcherBridge &&
+    typeof nativeWatcherBridge.clearNativeProcessSnapshot === 'function'
+  ) {
+    nativeWatcherBridge.clearNativeProcessSnapshot();
+  } else if (typeof clearNativeProcessSnapshot === 'function') {
+    clearNativeProcessSnapshot();
+  }
 
   if (inactivityCheckerDesired && typeof startInactivityChecker === 'function' && (typeof inactivityCheckerInterval === 'undefined' || !inactivityCheckerInterval)) {
     startInactivityChecker();

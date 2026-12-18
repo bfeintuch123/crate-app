@@ -407,15 +407,16 @@ test('explicit scan/package polls remain runnable while suspended and battery ev
   assert.equal(h.powerMonitor.listenerCount('lock-screen'), 1);
   assert.equal(h.powerMonitor.listenerCount('unlock-screen'), 1);
 
-  // While suspended, explicit direct poll calls (e.g. pre-package drain or explicit scan) still run
-  // and production poll/package functions are never gated by isBackgroundPollingSuspended().
+  // While suspended, explicit direct poll calls (e.g. pre-package drain or direct manual admission)
+  // still run without being gated by isBackgroundPollingSuspended(), while the periodic pollPsForProject
+  // wrapper rechecks suspension after awaiting any in-flight manual admission refresh (Round 2 B1).
   h.powerMonitor.emit('suspend');
   assert.equal(h.clock.count(), 0);
   const pollLsofSrc = fn('pollLsofForProject');
   const pollPsSrc = fn('pollPsForProject');
   const pollLastUsedSrc = fn('pollLastUsedForProject');
   assert.equal(pollLsofSrc.includes('isBackgroundPollingSuspended'), false);
-  assert.equal(pollPsSrc.includes('isBackgroundPollingSuspended'), false);
+  assert.equal(pollPsSrc.includes('isBackgroundPollingSuspended'), true);
   assert.equal(pollLastUsedSrc.includes('isBackgroundPollingSuspended'), false);
 
   // Verify production startInactivityChecker guards against duplicate intervals and honors suspension
@@ -523,7 +524,7 @@ function createGate() {
   return { promise, release };
 }
 
-function createProductionCoordinatorHarness(projectId = 'proj-coord', activationToken = 101) {
+function createProductionCoordinatorHarness(projectId = 'proj-coord', activationToken = 101, options = {}) {
   const clock = createManualClock();
   const powerMonitor = new EventEmitter();
   const account = { allowed: true, generation: 1, identity: 'account-a' };
@@ -534,18 +535,29 @@ function createProductionCoordinatorHarness(projectId = 'proj-coord', activation
   };
 
   const watchStartedAt = clock.now() - 10_000;
-  const projects = [{ id: projectId, status: 'watching', watchStartedAt, files: [], pendingFiles: [] }];
+  const projects = [{
+    id: projectId,
+    status: 'watching',
+    watchStartedAt,
+    files: [],
+    pendingFiles: [],
+    workingSourceLocators: options.workingSourceLocators || null,
+  }];
   const staged = [];
   const calls = {
     psCore: [],
     mdfind: [],
     getRunningPids: [],
     lsofShell: [],
+    refreshLocators: [],
   };
 
   let pidResponder = (cb) => cb([], new Map());
   let psCoreResponder = async () => {};
   let mdfindResponder = async () => ({ stdout: Buffer.from('') });
+  let locatorRefreshResponder = async (_id, _paths, isCurrent) => {
+    return typeof isCurrent === 'function' ? isCurrent() : true;
+  };
 
   const noop = () => {};
   const context = vm.createContext({
@@ -619,8 +631,15 @@ function createProductionCoordinatorHarness(projectId = 'proj-coord', activation
     discardFigmaFirstImportRun: noop,
     stopFigmaPolling: noop,
     cancelPendingSaveScans: noop,
-    canUseNativeProcessWatcher: () => false,
+    canUseNativeProcessWatcher: () => Boolean(options.nativeWatcherBridge),
+    nativeWatcherBridge: options.nativeWatcherBridge || null,
+    getNativeOpenFileExtensions: () => [],
     canUseHardenedProcessFallback: () => false,
+    refreshWorkingSourceLocators: async (id, filePaths, isCurrent) => {
+      const entry = { projectId: id, filePaths: [...filePaths], at: clock.now(), isCurrent };
+      calls.refreshLocators.push(entry);
+      return locatorRefreshResponder(id, filePaths, isCurrent);
+    },
     getRunningDesignAppPids: (cb) => {
       calls.getRunningPids.push({ at: clock.now() });
       return pidResponder(cb);
@@ -673,6 +692,7 @@ function createProductionCoordinatorHarness(projectId = 'proj-coord', activation
       pollLsofForProject,
       startPsPolling,
       stopPsPolling,
+      pollPsForProjectCore,
       pollPsForProject,
       startLastUsedPolling,
       stopLastUsedPolling,
@@ -716,6 +736,7 @@ function createProductionCoordinatorHarness(projectId = 'proj-coord', activation
     setPidResponder: fnResponder => { pidResponder = fnResponder; },
     setPsCoreResponder: fnResponder => { psCoreResponder = fnResponder; },
     setMdfindResponder: fnResponder => { mdfindResponder = fnResponder; },
+    setLocatorRefreshResponder: fnResponder => { locatorRefreshResponder = fnResponder; },
   };
 }
 
@@ -1207,5 +1228,358 @@ test('B3 stale-false: bounded native observations around wake are preserved unti
     await h.clock.advance(1000);
     await settleMicrotasks();
     assert.deepEqual(h.staged, [], `${mode} must prevent buffered wake observations from staging`);
+  }
+});
+
+test('Round 2 B1: periodic live-app poll awaiting activeEntry.wait() behind direct manual admission does not start while locked', async () => {
+  const P = 'proj-r2-b1';
+  const TOKEN = 601;
+  const h = createProductionCoordinatorHarness(P, TOKEN);
+  const manualGate = createGate();
+
+  h.setPsCoreResponder(async () => {
+    if (h.calls.psCore.length === 1) await manualGate.promise;
+  });
+
+  // 1. Direct manual Illustrator admission refresh enters pollPsForProjectCore directly (no coordinator ticket).
+  const manualRefresh = h.api.pollPsForProjectCore(P, TOKEN, null, () => true);
+  await settleMicrotasks();
+  assert.equal(h.calls.psCore.length, 1, 'direct manual admission started');
+  assert.equal(h.api.psInProgress.has(P), true);
+
+  // 2. Periodic live-app startup poll fires at 500ms, acquires a coordinator ticket, and suspends on activeEntry.wait().
+  h.api.startPsPolling(P, TOKEN);
+  await h.clock.advance(500);
+  await settleMicrotasks();
+  assert.equal(h.calls.psCore.length, 1, 'periodic poll waiting behind active manual refresh');
+
+  // 3. Screen locks while periodic poll holds ticket and awaits activeEntry.wait().
+  h.powerMonitor.emit('lock-screen');
+  assert.equal(h.api.isBackgroundPollingSuspended(), true);
+
+  // 4. Manual refresh completes -> periodic wrapper must recheck suspension and NOT enter pollPsForProjectCore.
+  manualGate.release();
+  await manualRefresh;
+  await settleMicrotasks();
+  assert.equal(h.calls.psCore.length, 1, 'periodic live-app core must not start while locked after activeEntry.wait()');
+
+  // 5. Direct manual admission path remains preserved while locked.
+  await h.api.pollPsForProjectCore(P, TOKEN, null, () => true);
+  assert.equal(h.calls.psCore.length, 2, 'direct manual admission path remains allowed while locked');
+});
+
+test('Round 2 B2: coordinator backoff followed by Package preserves wake catch-up until actual core admission for both live-app and Spotlight', async () => {
+  // Case A: Overdue pre-sleep live-app ticket released after wake triggers 1s backoff; Package runs during backoff -> fresh live-app catch-up runs after Package + backoff.
+  {
+    const P = 'proj-r2-b2-ps';
+    const TOKEN = 610;
+    const h = createProductionCoordinatorHarness(P, TOKEN);
+    const preSleepGate = createGate();
+
+    h.setPsCoreResponder(async () => {
+      if (h.calls.psCore.length === 1) await preSleepGate.promise;
+    });
+
+    h.api.startPsPolling(P, TOKEN);
+    await h.clock.advance(500);
+    await settleMicrotasks();
+    assert.equal(h.calls.psCore.length, 1, 'pre-sleep live-app running');
+
+    h.powerMonitor.emit('lock-screen');
+    await h.clock.advance(3000); // exceeds BACKGROUND_WATCHER_BUDGET_MS (2500ms) -> 1000ms backoff on finish
+    h.powerMonitor.emit('unlock-screen');
+    await settleMicrotasks();
+
+    // Release overdue pre-sleep live-app ticket -> coordinator enters 1000ms backoff.
+    preSleepGate.release();
+    await settleMicrotasks();
+    assert.equal(h.calls.psCore.length, 1, 'still in coordinator backoff');
+    assert.ok(h.api.getWatcherCoordinator(P).snapshot(P).backoffUntil > h.clock.now());
+
+    // Package starts and completes during backoff (clearing deferred queue and backoff).
+    const drained = await h.api.pauseWatcherCoordinatorForPackage(P);
+    assert.equal(drained, true);
+    await h.clock.advance(200);
+    h.api.resumeWatcherCoordinatorAfterPackage(P);
+    await settleMicrotasks();
+    // Obligation was retained across backoff + Package invalidation and dispatched cleanly once Package ended.
+    assert.equal(h.calls.psCore.length, 2, 'fresh live-app wake catch-up ran after Package during backoff');
+    assert.equal(h.api.state().pendingCatchUps.length, 0, 'obligation consumed upon actual core admission');
+  }
+
+  // Case A2: Overdue pre-sleep live-app ticket released after wake triggers 1s backoff with NO Package -> backoff retry timer dispatches catch-up once backoff expires.
+  {
+    const P = 'proj-r2-b2-ps-backoff-only';
+    const TOKEN = 612;
+    const h = createProductionCoordinatorHarness(P, TOKEN);
+    const preSleepGate = createGate();
+
+    h.setPsCoreResponder(async () => {
+      if (h.calls.psCore.length === 1) await preSleepGate.promise;
+    });
+
+    h.api.startPsPolling(P, TOKEN);
+    await h.clock.advance(500);
+    await settleMicrotasks();
+    assert.equal(h.calls.psCore.length, 1);
+
+    h.powerMonitor.emit('lock-screen');
+    await h.clock.advance(3000);
+    h.powerMonitor.emit('unlock-screen');
+    await settleMicrotasks();
+
+    preSleepGate.release();
+    await settleMicrotasks();
+    assert.equal(h.calls.psCore.length, 1, 'still waiting out 1000ms coordinator backoff');
+
+    await h.clock.advance(900);
+    await settleMicrotasks();
+    assert.equal(h.calls.psCore.length, 1, 'does not fire before backoff expires');
+
+    await h.clock.advance(150);
+    await settleMicrotasks();
+    assert.equal(h.calls.psCore.length, 2, 'backoff retry timer dispatches retained live-app catch-up on expiry');
+    assert.equal(h.api.state().pendingCatchUps.length, 0);
+  }
+
+  // Case B: Wake live-app runs >2.5s (triggering 1s backoff); Package runs during backoff -> fresh Spotlight mdfind runs after Package + backoff.
+  {
+    const P = 'proj-r2-b2-lu';
+    const TOKEN = 611;
+    const h = createProductionCoordinatorHarness(P, TOKEN);
+    const pidCallbacks = [];
+    const wakePsGate = createGate();
+
+    h.setPidResponder(cb => { pidCallbacks.push(cb); });
+    h.setPsCoreResponder(async () => {
+      if (h.calls.psCore.length === 2) await wakePsGate.promise;
+    });
+
+    h.api.startLsofPolling(P, TOKEN);
+    h.api.startPsPolling(P, TOKEN);
+    h.api.startLastUsedPolling(P, TOKEN);
+    await h.clock.advance(500);
+    pidCallbacks[0]([501], new Map([[501, '/Applications/Adobe Photoshop.app']]));
+    await settleMicrotasks();
+    assert.equal(h.calls.psCore.length, 1);
+
+    h.powerMonitor.emit('lock-screen');
+    h.powerMonitor.emit('unlock-screen');
+    await settleMicrotasks();
+    assert.equal(h.calls.psCore.length, 2, 'wake live-app started');
+
+    // Resolve fresh post-wake eligibility true while wake live-app is running.
+    pidCallbacks[1]([501], new Map([[501, '/Applications/Adobe Photoshop.app']]));
+    await settleMicrotasks();
+    assert.equal(h.api.designAppRunningCache.get(P), true);
+    assert.equal(h.calls.mdfind.length, 0, 'Spotlight waiting behind wake live-app');
+
+    // Wake live-app exceeds 2500ms budget -> 1000ms coordinator backoff upon completion.
+    await h.clock.advance(2600);
+    wakePsGate.release();
+    await settleMicrotasks();
+    assert.equal(h.calls.mdfind.length, 0, 'Spotlight deferred by backoff');
+
+    // Package starts and completes during backoff (clearing deferred queue).
+    const drained = await h.api.pauseWatcherCoordinatorForPackage(P);
+    assert.equal(drained, true);
+    await h.clock.advance(200);
+    h.api.resumeWatcherCoordinatorAfterPackage(P);
+    await settleMicrotasks();
+
+    // Advance past remaining backoff (still well before the 10s regular last-used interval).
+    await h.clock.advance(900);
+    await settleMicrotasks();
+    assert.equal(h.calls.mdfind.length, 1, 'fresh Spotlight wake catch-up ran after Package + backoff');
+    assert.equal(h.api.state().pendingCatchUps.length, 0, 'Spotlight obligation consumed upon actual core admission');
+  }
+});
+
+test('Round 2 B3a: resumeBackgroundPolling clears nativeWatcherBridge 500ms snapshot cache (both stale directions and pending promise)', async () => {
+  const nativeBridge = require('../parsers/native-watcher-bridge');
+
+  async function runScenario({ initialApps, postUnlockApps, holdInitialPromise = false }) {
+    const P = `proj-r2-b3a-${initialApps.length}-${postUnlockApps.length}-${holdInitialPromise ? 'pending' : 'cached'}`;
+    const TOKEN = 620;
+    let helperCalls = 0;
+    let currentApps = initialApps;
+    const pendingGate = createGate();
+
+    const fakeClient = {
+      runningApps: async () => {
+        helperCalls += 1;
+        if (holdInitialPromise && helperCalls === 1) {
+          await pendingGate.promise;
+        }
+        return { apps: currentApps };
+      },
+    };
+
+    const bridgeAdapter = {
+      clearNativeProcessSnapshot: () => nativeBridge.clearNativeProcessSnapshot({ client: fakeClient }),
+      getNativeRunningDesignApps: (keywords, timeoutMs) =>
+        nativeBridge.getNativeRunningDesignApps(keywords, timeoutMs, { client: fakeClient }),
+      pollNativeOpenFilesPartial: async () => null,
+    };
+
+    const h = createProductionCoordinatorHarness(P, TOKEN, { nativeWatcherBridge: bridgeAdapter });
+    h.setPidResponder((cb) => {
+      bridgeAdapter.getNativeRunningDesignApps(['Photoshop'], 3000)
+        .then(
+          res => cb(res.pids, res.pidToCmd),
+          () => cb([], new Map())
+        );
+    });
+
+    h.api.startLsofPolling(P, TOKEN);
+    h.api.startLastUsedPolling(P, TOKEN);
+    const onLastUsed = h.api.createNativeLastUsedIntake(
+      P,
+      TOKEN,
+      () => true,
+      () => h.account.allowed && h.api.watchingActivationTokens.get(P) === TOKEN
+    );
+
+    // Lock screen before populating pre-unlock native snapshot cache.
+    h.powerMonitor.emit('lock-screen');
+    onLastUsed('/Users/test/Desktop/wake-native.png', h.clock.now());
+
+    // Simulate a Package or permitted process inquiry populating the 500ms native snapshot cache immediately before unlock.
+    const preUnlockQuery = nativeBridge.getNativeProcessSnapshot(3000, { client: fakeClient, now: () => h.clock.now() });
+    if (!holdInitialPromise) {
+      await preUnlockQuery;
+    } else {
+      await settleMicrotasks();
+    }
+    assert.equal(helperCalls, 1, 'pre-unlock query populated native bridge cache');
+
+    // Change real app state and unlock within the 500ms TTL window.
+    currentApps = postUnlockApps;
+    h.powerMonitor.emit('unlock-screen');
+    await settleMicrotasks();
+
+    if (holdInitialPromise) {
+      pendingGate.release();
+      await preUnlockQuery;
+      await settleMicrotasks();
+    }
+
+    await h.clock.advance(1000);
+    await settleMicrotasks();
+    nativeBridge.clearNativeProcessSnapshot({ client: fakeClient });
+    return {
+      helperCalls,
+      eligible: h.api.designAppRunningCache.get(P),
+      stagedCount: h.staged.length,
+      mdfindCount: h.calls.mdfind.length,
+    };
+  }
+
+  const photoshop = [{ pid: 901, command: '/Applications/Adobe Photoshop 2026/Adobe Photoshop 2026.app/Contents/MacOS/Adobe Photoshop 2026' }];
+
+  // Direction 1: Stale-true cached before unlock, app stopped at unlock -> fresh query runs, 0 staged, 0 mdfind.
+  const staleTrue = await runScenario({ initialApps: photoshop, postUnlockApps: [] });
+  assert.equal(staleTrue.helperCalls, 2, 'wake must bypass pre-unlock cached snapshot');
+  assert.equal(staleTrue.eligible, false);
+  assert.equal(staleTrue.stagedCount, 0);
+  assert.equal(staleTrue.mdfindCount, 0);
+
+  // Direction 2: Stale-false cached before unlock, app running at unlock -> fresh query runs, native observation staged + mdfind runs.
+  const staleFalse = await runScenario({ initialApps: [], postUnlockApps: photoshop });
+  assert.equal(staleFalse.helperCalls, 2, 'wake must bypass pre-unlock empty snapshot');
+  assert.equal(staleFalse.eligible, true);
+  assert.equal(staleFalse.stagedCount, 1);
+  assert.equal(staleFalse.mdfindCount, 1);
+
+  // Direction 3: Pending pre-unlock snapshot promise evicted on unlock -> wake starts a fresh inventory request instead of reusing the pre-unlock promise.
+  const pendingEvicted = await runScenario({ initialApps: photoshop, postUnlockApps: [], holdInitialPromise: true });
+  assert.equal(pendingEvicted.helperCalls, 2, 'wake must evict pending pre-unlock snapshot promise');
+  assert.equal(pendingEvicted.eligible, false);
+  assert.equal(pendingEvicted.stagedCount, 0);
+  assert.equal(pendingEvicted.mdfindCount, 0);
+});
+
+test('Round 2 B3b: pre-lock in-flight mdfind returning after unlock + fresh false eligibility never mutates locators or stages files', async () => {
+  // Case 1: mdfind held across lock -> unlock -> fresh false eligibility
+  {
+    const P = 'proj-r2-b3b-mdfind';
+    const TOKEN = 630;
+    const h = createProductionCoordinatorHarness(P, TOKEN, { workingSourceLocators: true });
+    const pidCallbacks = [];
+    const mdfindGate = createGate();
+
+    h.setPidResponder(cb => { pidCallbacks.push(cb); });
+    h.setMdfindResponder(async () => {
+      await mdfindGate.promise;
+      return { stdout: Buffer.from('/Users/test/Desktop/delayed-prelock.png\0') };
+    });
+
+    h.api.startLsofPolling(P, TOKEN);
+    h.api.startLastUsedPolling(P, TOKEN);
+    await h.clock.advance(500);
+    pidCallbacks[0]([701], new Map([[701, '/Applications/Adobe Photoshop.app']]));
+    await settleMicrotasks();
+    assert.equal(h.api.designAppRunningCache.get(P), true);
+
+    // Start periodic Spotlight query before lock.
+    const inFlightSpotlight = h.api.pollLastUsedForProject(P, TOKEN);
+    await settleMicrotasks();
+    assert.equal(h.calls.mdfind.length, 1, 'pre-lock mdfind started');
+
+    // Lock, unlock, and resolve fresh post-wake lsof to false (design app closed).
+    h.powerMonitor.emit('lock-screen');
+    h.powerMonitor.emit('unlock-screen');
+    await settleMicrotasks();
+    assert.equal(pidCallbacks.length, 2, 'fresh post-wake lsof started');
+    pidCallbacks[1]([], new Map());
+    await settleMicrotasks();
+    assert.equal(h.api.designAppRunningCache.get(P), false);
+    assert.equal(h.api.isDesignAppEligibilityPendingWake(P), false);
+
+    // Now pre-lock mdfind returns a synthetic PNG -> must NOT refresh locators and must NOT stage.
+    mdfindGate.release();
+    await inFlightSpotlight;
+    await settleMicrotasks();
+    assert.equal(h.calls.refreshLocators.length, 0, 'stale pre-lock mdfind must not enter locator refresh');
+    assert.deepEqual(h.staged, [], 'stale pre-lock mdfind must not stage files after fresh eligibility resolved false');
+  }
+
+  // Case 2: mdfind returned before lock, locator refresh held across lock -> unlock -> fresh false eligibility
+  {
+    const P = 'proj-r2-b3b-locator';
+    const TOKEN = 631;
+    const h = createProductionCoordinatorHarness(P, TOKEN, { workingSourceLocators: true });
+    const pidCallbacks = [];
+    const locatorGate = createGate();
+    let predicateDuringRefresh = null;
+
+    h.setPidResponder(cb => { pidCallbacks.push(cb); });
+    h.setMdfindResponder(async () => ({ stdout: Buffer.from('/Users/test/Desktop/locator-prelock.png\0') }));
+    h.setLocatorRefreshResponder(async (_id, _paths, isCurrent) => {
+      await locatorGate.promise;
+      predicateDuringRefresh = isCurrent();
+    });
+
+    h.api.startLsofPolling(P, TOKEN);
+    h.api.startLastUsedPolling(P, TOKEN);
+    await h.clock.advance(500);
+    pidCallbacks[0]([702], new Map([[702, '/Applications/Adobe Photoshop.app']]));
+    await settleMicrotasks();
+
+    const inFlightSpotlight = h.api.pollLastUsedForProject(P, TOKEN);
+    await settleMicrotasks();
+    assert.equal(h.calls.refreshLocators.length, 1, 'locator refresh started before lock');
+
+    h.powerMonitor.emit('lock-screen');
+    h.powerMonitor.emit('unlock-screen');
+    await settleMicrotasks();
+    pidCallbacks[1]([], new Map());
+    await settleMicrotasks();
+
+    locatorGate.release();
+    await inFlightSpotlight;
+    await settleMicrotasks();
+    assert.equal(predicateDuringRefresh, false, 'locator refresh predicate must reject stale wake epoch / false eligibility');
+    assert.deepEqual(h.staged, [], 'stale Spotlight must not stage after locator refresh completes');
   }
 });
