@@ -306,3 +306,357 @@ test('observeAssetWindow skips requestAnimationFrame while hidden and paints onc
 
   owner.dispose();
 });
+
+test('B2: hidden updates to unrelated projects preserve selected project Review Assets controls and in-flight workspace reads', async () => {
+  const { document, elements } = fixture.createInteractiveRendererDom();
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const handlers = {};
+  const noop = () => {};
+
+  document.hidden = false;
+  document.visibilityState = 'visible';
+  document.hasFocus = () => true;
+  document.documentElement = {
+    classList: {
+      toggle() { return false; },
+      contains() { return false; },
+    },
+  };
+  document.addEventListener = (type, fn) => {
+    if (!docListeners.has(type)) docListeners.set(type, []);
+    docListeners.get(type).push(fn);
+  };
+
+  const makeProjectA = (status = 'watching') => ({
+    id: 'a',
+    name: 'Project A',
+    status,
+    files: [
+      {
+        name: 'hero.png',
+        path: '/Users/test/Desktop/hero.png',
+        ext: '.png',
+        assetOrigin: 'existing',
+        projectRole: 'asset',
+      },
+    ],
+    pendingFiles: [],
+    excludedAssetKeys: [],
+    figmaTrackedFiles: [],
+  });
+  const makeWorkspaceA = () => ({
+    projectId: 'a',
+    files: [
+      {
+        name: 'hero.png',
+        path: '/Users/test/Desktop/hero.png',
+        ext: '.png',
+        assetOrigin: 'existing',
+        projectRole: 'asset',
+        protectedSource: false,
+        included: true,
+        excluded: false,
+        visualIdentity: 'vis-hero',
+        visualRevision: 'rev-1',
+      },
+    ],
+    pendingFiles: [],
+    semanticCounts: { included: 1, excluded: 0, pending: 0 },
+  });
+
+  let summaryCalls = 0;
+  let workspaceCalls = 0;
+  let nextSummary = null;
+  let pendingWorkspaceResolve = null;
+  const existingDecisionCalls = [];
+
+  const renderer = fixture.loadRendererHelpers(document, {
+    crate: {
+      getProject: async id => ({ id, name: `Project ${id.toUpperCase()}`, status: 'paused', files: [], pendingFiles: [] }),
+      getProjectsSummary: async () => {
+        summaryCalls += 1;
+        return nextSummary();
+      },
+      getAssetWorkspace: async id => {
+        assert.equal(id, 'a');
+        workspaceCalls += 1;
+        if (pendingWorkspaceResolve) {
+          return new Promise(resolve => { pendingWorkspaceResolve = resolve; });
+        }
+        return makeWorkspaceA();
+      },
+      setExistingAssetsDecision: async (projectId, decision) => {
+        existingDecisionCalls.push({ projectId, decision });
+        return { success: true };
+      },
+      onFilesUpdated: fn => { handlers.files = fn; },
+      onPendingFilesUpdated: fn => { handlers.pending = fn; },
+      onProjectUpdated: fn => { handlers.projectUpdated = fn; },
+      onPackageTrigger: noop,
+      onFigmaAuthError: noop,
+      onFigmaScanStarted: noop,
+      onFigmaScanComplete: noop,
+      onFigmaScanProgress: noop,
+      onFigmaScanError: noop,
+    },
+  });
+  renderer.window.addEventListener = (type, fn) => {
+    if (!winListeners.has(type)) winListeners.set(type, []);
+    winListeners.get(type).push(fn);
+  };
+
+  const setHidden = (hidden) => {
+    document.hidden = hidden;
+    document.visibilityState = hidden ? 'hidden' : 'visible';
+    for (const fn of docListeners.get('visibilitychange') || []) fn();
+  };
+
+  const initialA = makeProjectA('watching');
+  const state = vm.runInContext(`
+    accountStatus = { canUseWorkspace: true, revision: 1, identity: { id: 'acct-1' } };
+    isTabActive = tab => tab === 'current-project';
+    setupMainProcessListeners();
+    state;
+  `, renderer);
+  state.projects = [
+    initialA,
+    { id: 'b', name: 'Project B', status: 'paused', files: [], pendingFiles: [] },
+    { id: 'c', name: 'Project C', status: 'paused', files: [], pendingFiles: [] },
+  ];
+  state.selectedProjectId = 'a';
+
+  // 1. Load authoritative workspace for A and open the actual Review Assets workspace -> Exclude All is enabled.
+  await renderer.renderFiles();
+  renderer.openAssetReviewWorkspace();
+  assert.equal(workspaceCalls, 1);
+  assert.equal(elements['asset-review-workspace'].classList.contains('hidden'), false, 'Review Assets workspace is open');
+  assert.equal(elements['btn-skip-all-existing'].disabled, false, 'Exclude All starts enabled for A');
+  assert.ok(renderer.getCurrentAssetReviewBatchWorkspace(initialA), 'authoritative receipt exists for A');
+
+  // 2. Hide window and send file updates for unrelated projects B and C.
+  // Reveal triggers one summary read returning cloned objects for A, B, and C.
+  nextSummary = () => [
+    makeProjectA('watching'),
+    { id: 'b', name: 'Project B', status: 'paused', files: [{ name: 'b.png', path: '/Users/test/Desktop/b.png' }], pendingFiles: [] },
+    { id: 'c', name: 'Project C', status: 'paused', files: [{ name: 'c.png', path: '/Users/test/Desktop/c.png' }], pendingFiles: [] },
+  ];
+  setHidden(true);
+  handlers.files({ projectId: 'b', revision: 1 });
+  handlers.files({ projectId: 'c', revision: 1 });
+  await settle();
+  assert.equal(summaryCalls, 0);
+
+  setHidden(false);
+  await settle();
+  assert.equal(summaryCalls, 1, 'unrelated hidden updates coalesce into one summary read');
+  assert.equal(workspaceCalls, 1, 'unchanged selected project A does not rerender');
+  assert.equal(state.projects[0], initialA, 'unchanged A preserves project object identity');
+  assert.equal(state.projects[1].files.length, 1, 'updated project B receives new summary');
+  assert.equal(state.projects[2].files.length, 1, 'updated project C receives new summary');
+  assert.equal(elements['asset-review-workspace'].classList.contains('hidden'), false, 'Review Assets stays open');
+  assert.ok(renderer.getCurrentAssetReviewBatchWorkspace(state.projects[0]), 'receipt remains valid for A');
+  assert.equal(elements['btn-skip-all-existing'].disabled, false, 'Exclude All stays enabled after unrelated reveal');
+
+  // Verify the real Review Assets batch action executes with the preserved receipt.
+  const skipped = await renderer.submitExistingAssetsBatchDecision('skip');
+  assert.equal(skipped, true, 'real Exclude All submission succeeds after unrelated reveal');
+  assert.deepEqual(existingDecisionCalls, [{ projectId: 'a', decision: 'skip' }]);
+  // Reload authoritative A reference for the subsequent in-flight & mutation checks.
+  const postSkipA = state.projects[0];
+  assert.equal(elements['btn-skip-all-existing'].disabled, false, 'Exclude All remains enabled after refresh');
+
+  // 3. Outstanding in-flight workspace read for A must not be invalidated by unrelated hidden B/C reveal.
+  let resolveInFlightWorkspace = null;
+  pendingWorkspaceResolve = true;
+  const inFlightRender = renderer.renderFiles();
+  await settle();
+  assert.equal(workspaceCalls, 3);
+  resolveInFlightWorkspace = pendingWorkspaceResolve;
+  pendingWorkspaceResolve = null;
+  assert.equal(typeof resolveInFlightWorkspace, 'function');
+
+  nextSummary = () => [
+    makeProjectA('watching'),
+    { id: 'b', name: 'Project B', status: 'paused', files: [{ name: 'b.png', path: '/Users/test/Desktop/b.png' }, { name: 'b2.png', path: '/Users/test/Desktop/b2.png' }], pendingFiles: [] },
+    { id: 'c', name: 'Project C', status: 'paused', files: [{ name: 'c.png', path: '/Users/test/Desktop/c.png' }, { name: 'c2.png', path: '/Users/test/Desktop/c2.png' }], pendingFiles: [] },
+  ];
+  setHidden(true);
+  handlers.files({ projectId: 'b', revision: 2 });
+  handlers.files({ projectId: 'c', revision: 2 });
+  setHidden(false);
+  await settle();
+  assert.equal(summaryCalls, 3);
+  assert.equal(state.projects[0], postSkipA, 'in-flight A identity stays intact across unrelated summary');
+
+  resolveInFlightWorkspace(makeWorkspaceA());
+  await inFlightRender;
+  assert.equal(workspaceCalls, 3, 'in-flight A render finishes without being aborted or restarted');
+  assert.ok(renderer.getCurrentAssetReviewBatchWorkspace(state.projects[0]), 'in-flight A render commits authoritative receipt');
+  assert.equal(elements['btn-skip-all-existing'].disabled, false, 'Exclude All enables once in-flight A render settles');
+
+  // 4. If A genuinely changed on the backend (e.g. auto-paused), replace A and refresh its workspace.
+  nextSummary = () => [
+    makeProjectA('paused'),
+    { id: 'b', name: 'Project B', status: 'watching', files: [], pendingFiles: [] },
+    { id: 'c', name: 'Project C', status: 'paused', files: [], pendingFiles: [] },
+  ];
+  setHidden(true);
+  handlers.files({ projectId: 'b', revision: 3 });
+  handlers.files({ projectId: 'c', revision: 3 });
+  setHidden(false);
+  await settle();
+  assert.equal(summaryCalls, 4);
+  assert.notEqual(state.projects[0], postSkipA, 'changed project A is replaced');
+  assert.equal(state.projects[0].status, 'paused');
+  assert.equal(workspaceCalls, 4, 'changed selected project A rerenders with fresh workspace');
+  assert.equal(elements['btn-skip-all-existing'].disabled, false, 'Exclude All re-enables on refreshed A workspace');
+});
+
+test('B1: same-identity account revision transition does not suppress restarted or monotonic file revisions', async () => {
+  const targetedReads = [];
+  let summaryReads = 0;
+  const fx = createVisibilityRendererFixture({
+    getProject: async id => {
+      targetedReads.push(id);
+      return { id, name: `read-${targetedReads.length}` };
+    },
+    getProjectsSummary: async () => {
+      summaryReads += 1;
+      return [{ id: 'a', name: 'summary-a' }, { id: 'b', name: 'summary-b' }];
+    },
+  });
+
+  // 1. Restarted file revision sequence after reveal:
+  //    hidden rev 30 under account rev 1 -> same-identity account rev 2 -> reveal -> rev 1 accepted.
+  fx.setHidden(true);
+  fx.files({ projectId: 'a', revision: 30 });
+  fx.renderer.acceptAccountSnapshot({ revision: 2, canUseWorkspace: true, identity: { id: 'acct-1' } });
+  await settle();
+  assert.equal(targetedReads.length, 0, 'no reads while hidden');
+
+  fx.setHidden(false);
+  await settle();
+  assert.deepEqual(targetedReads, ['a'], 'reveal still flushes pending project refresh once');
+  assert.equal(summaryReads, 0);
+  const afterFirstReveal = vm.runInContext("fileRefreshRevisions.get('a')", fx.renderer);
+  assert.equal(afterFirstReveal, undefined, 'obsolete account-rev-1 max must not be stamped under account rev 2');
+
+  fx.files({ projectId: 'a', revision: 1 });
+  await settle();
+  assert.deepEqual(targetedReads, ['a', 'a'], 'restarted revision 1 under account rev 2 is accepted');
+  fx.pending({ projectId: 'a', revision: 1 });
+  await settle();
+  assert.deepEqual(targetedReads, ['a', 'a'], 'duplicate revision 1 under account rev 2 is deduplicated');
+  fx.files({ projectId: 'a', revision: 2 });
+  await settle();
+  assert.deepEqual(targetedReads, ['a', 'a', 'a'], 'revision 2 under account rev 2 is accepted');
+
+  // 2. Restarted file revision sequence arriving before reveal:
+  //    hidden rev 30 under account rev 2 -> account rev 3 -> hidden rev 1 -> reveal -> rev 1 deduped, rev 2 accepted.
+  fx.setHidden(true);
+  fx.files({ projectId: 'a', revision: 30 });
+  fx.renderer.acceptAccountSnapshot({ revision: 3, canUseWorkspace: true, identity: { id: 'acct-1' } });
+  fx.files({ projectId: 'a', revision: 1 });
+  await settle();
+  assert.equal(targetedReads.length, 3, 'still zero reads while hidden');
+
+  fx.setHidden(false);
+  await settle();
+  assert.equal(targetedReads.length, 4, 'coalesced into one reveal read');
+  const afterSecondReveal = vm.runInContext("fileRefreshRevisions.get('a')", fx.renderer);
+  assert.deepEqual(
+    { accountRevision: afterSecondReveal?.accountRevision, revision: afterSecondReveal?.revision },
+    { accountRevision: 3, revision: 1 },
+    'reveal records rev 1 (not obsolete rev 30) under account rev 3'
+  );
+
+  fx.pending({ projectId: 'a', revision: 1 });
+  await settle();
+  assert.equal(targetedReads.length, 4, 'duplicate rev 1 under account rev 3 stays deduplicated');
+  fx.files({ projectId: 'a', revision: 2 });
+  await settle();
+  assert.equal(targetedReads.length, 5, 'subsequent rev 2 under account rev 3 is accepted');
+
+  // 3. Normal same-account token refresh (no delta bridge reset, monotonic revision continues 30 -> 31):
+  fx.setHidden(true);
+  fx.files({ projectId: 'a', revision: 30 });
+  fx.renderer.acceptAccountSnapshot({ revision: 4, canUseWorkspace: true, identity: { id: 'acct-1' } });
+  await settle();
+  assert.equal(targetedReads.length, 5);
+
+  fx.setHidden(false);
+  await settle();
+  assert.equal(targetedReads.length, 6, 'reveal flushes once after normal same-account refresh');
+
+  fx.files({ projectId: 'a', revision: 31 });
+  await settle();
+  assert.equal(targetedReads.length, 7, 'next monotonic revision 31 is accepted');
+  fx.pending({ projectId: 'a', revision: 31 });
+  await settle();
+  assert.equal(targetedReads.length, 7, 'duplicate monotonic revision 31 is deduplicated');
+});
+
+test('B3: obsolete account follow-up cannot swallow a new account reveal refresh', async () => {
+  let resolveOldRead;
+  const oldReadPromise = new Promise(resolve => { resolveOldRead = resolve; });
+  const targetedReads = [];
+  let summaryReads = 0;
+
+  const fx = createVisibilityRendererFixture({
+    getProject: async id => {
+      targetedReads.push(id);
+      if (targetedReads.length === 1) return oldReadPromise;
+      return { id, name: `new-acct-${id}` };
+    },
+    getProjectsSummary: async () => {
+      summaryReads += 1;
+      return [{ id: 'b', name: 'new-acct-summary-b' }];
+    },
+  });
+
+  // 1. Old account (acct-1): hold an in-flight read and queue an old-account follow-up.
+  const oldInFlight = fx.renderer.refreshProjectState('a', { fileEvent: true, revisioned: true });
+  await Promise.resolve();
+  const oldFollowUp = fx.renderer.refreshProjectState('a', { fileEvent: true, revisioned: true });
+  assert.deepEqual(targetedReads, ['a']);
+  assert.equal(vm.runInContext('pendingProjectRefreshIds.size', fx.renderer), 1);
+
+  // 2. Hide window and switch to a new account (acct-2) before the old read settles.
+  fx.setHidden(true);
+  fx.renderer.acceptAccountSnapshot({ revision: 2, canUseWorkspace: true, identity: { id: 'acct-2' } });
+  assert.equal(vm.runInContext('pendingProjectRefreshIds.size', fx.renderer), 0);
+
+  // 3. Receive a new-account hidden file event for project b and reveal while oldInFlight is still pending.
+  fx.files({ projectId: 'b', revision: 1 });
+  fx.setHidden(false);
+  assert.equal(vm.runInContext('pendingProjectRefreshIds.has("b")', fx.renderer), true);
+  assert.deepEqual(targetedReads, ['a'], 'new-account read waits for old in-flight read to settle');
+
+  // 4. Resolve the old-account read: obsolete follow-up returns false, while new-account follow-up runs and applies b.
+  resolveOldRead({ id: 'a', name: 'stale-old-acct-a' });
+  assert.equal(await oldInFlight, false, 'stale old-account read does not apply');
+  assert.equal(await oldFollowUp, false, 'obsolete old-account follow-up returns false without clearing replacement');
+  await settle();
+  await settle();
+
+  assert.deepEqual(targetedReads, ['a', 'b'], 'new-account follow-up executes targeted read for b');
+  assert.equal(summaryReads, 0);
+  assert.equal(vm.runInContext('pendingProjectRefreshIds.size', fx.renderer), 0, 'no project IDs stranded');
+  assert.equal(
+    vm.runInContext("state.projects.find(p => p.id === 'a')?.name", fx.renderer),
+    'A',
+    'stale old-account payload never overwrote state'
+  );
+  assert.equal(
+    vm.runInContext("state.projects.find(p => p.id === 'b')?.name", fx.renderer),
+    'new-acct-b',
+    'new-account project b applied cleanly'
+  );
+  const recordedB = vm.runInContext("fileRefreshRevisions.get('b')", fx.renderer);
+  assert.deepEqual(
+    { accountRevision: recordedB?.accountRevision, revision: recordedB?.revision },
+    { accountRevision: 2, revision: 1 },
+    'new-account revision stays recorded without false rollback'
+  );
+});

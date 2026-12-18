@@ -758,7 +758,6 @@ function queueDeferredHiddenRefresh(projectId, { fileEvent = false, revisioned =
       revisioned: revisioned,
       pendingRevisions: new Map(),
       accountWorkspaceEpoch,
-      accountRevision: accountStatus.revision,
       projectListReadEpoch,
     };
   }
@@ -766,8 +765,14 @@ function queueDeferredHiddenRefresh(projectId, { fileEvent = false, revisioned =
   if (!fileEvent) deferredHiddenRefresh.filesOnly = false;
   if (revisioned) deferredHiddenRefresh.revisioned = true;
   if (projectId && revisioned && Number.isSafeInteger(revision) && revision > 0) {
-    const prev = deferredHiddenRefresh.pendingRevisions.get(projectId) || 0;
-    if (revision > prev) deferredHiddenRefresh.pendingRevisions.set(projectId, revision);
+    const prev = deferredHiddenRefresh.pendingRevisions.get(projectId);
+    const currentAccountRevision = accountStatus.revision;
+    if (!prev || prev.accountRevision !== currentAccountRevision || revision > prev.revision) {
+      deferredHiddenRefresh.pendingRevisions.set(projectId, {
+        accountRevision: currentAccountRevision,
+        revision,
+      });
+    }
   }
 }
 
@@ -793,10 +798,13 @@ function flushDeferredHiddenRefresh() {
   }
 
   const recordedEntries = [];
-  for (const [projectId, revision] of pending.pendingRevisions) {
+  const currentAccountRevision = accountStatus.revision;
+  for (const [projectId, pendingEntry] of pending.pendingRevisions) {
+    if (!pendingEntry || pendingEntry.accountRevision !== currentAccountRevision) continue;
+    const { revision } = pendingEntry;
     const last = fileRefreshRevisions.get(projectId);
-    if (last && last.accountRevision === accountStatus.revision && last.revision >= revision) continue;
-    const entry = { accountRevision: accountStatus.revision, revision };
+    if (last && last.accountRevision === currentAccountRevision && last.revision >= revision) continue;
+    const entry = { accountRevision: currentAccountRevision, revision };
     fileRefreshRevisions.set(projectId, entry);
     recordedEntries.push([projectId, entry]);
   }
@@ -5421,6 +5429,7 @@ function acceptAccountSnapshot(snapshot) {
   if (!snapshot.canUseWorkspace || previousId !== snapshot.identity?.id) {
     accountWorkspaceEpoch++;
     pendingProjectRefreshIds.clear();
+    projectRefreshFollowUp = null;
     if (typeof clearDeferredHiddenRefresh === 'function') clearDeferredHiddenRefresh();
     // No Figma progress line outlives the account it belonged to.
     for (const projectId of Object.keys(state.figmaScanProgress)) clearFigmaScanProgressRow(projectId);
@@ -8270,28 +8279,76 @@ function applyProjectRefresh(projects, refreshGeneration, projectIds, projectLis
   return true;
 }
 
+function isProjectSummaryValueEqual(a, b, depth = 0) {
+  if (a === b) return true;
+  if (depth > 16 || a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
+  const aIsArray = Array.isArray(a);
+  if (aIsArray !== Array.isArray(b)) return false;
+  if (aIsArray) {
+    const len = a.length;
+    if (len !== b.length) return false;
+    for (let i = 0; i < len; i += 1) {
+      if (!isProjectSummaryValueEqual(a[i], b[i], depth + 1)) return false;
+    }
+    return true;
+  }
+  let aCount = 0;
+  for (const key in a) {
+    if (!Object.prototype.hasOwnProperty.call(a, key)) continue;
+    aCount += 1;
+    if (!Object.prototype.hasOwnProperty.call(b, key) || !isProjectSummaryValueEqual(a[key], b[key], depth + 1)) {
+      return false;
+    }
+  }
+  let bCount = 0;
+  for (const key in b) {
+    if (Object.prototype.hasOwnProperty.call(b, key)) bCount += 1;
+  }
+  return aCount === bCount;
+}
+
 function refreshProjectState(projectId, { fileEvent = false, revisioned = false } = {}) {
   if (projectRefreshInFlight) {
-    // A targeted read cannot cover another project. A distinct revision
-    // requires a follow-up even if it arrived in the same turn.
-    const coversProject = !projectRefreshInFlight.singleId || (fileEvent && projectRefreshInFlight.singleId === projectId);
+    // A targeted read cannot cover another project or another workspace epoch.
+    // A distinct revision requires a follow-up even if it arrived in the same turn.
+    const sameWorkspace =
+      projectRefreshInFlight.projectListRead === projectListReadEpoch &&
+      projectRefreshInFlight.accountEpoch === accountWorkspaceEpoch;
+    const coversProject =
+      sameWorkspace &&
+      (!projectRefreshInFlight.singleId || (fileEvent && projectRefreshInFlight.singleId === projectId));
     if (coversProject && !revisioned && projectRefreshInFlight.sameTurn) {
       if (projectId) projectRefreshInFlight.projectIds.add(projectId);
       return projectRefreshInFlight;
     }
     // A later update may postdate the read in flight: one more read follows
-    // it, and every caller that joins meanwhile gets that read's result, so
-    // a newer state (a Figma "Changed") is never left behind.
+    // it, and every caller in the same workspace epoch that joins meanwhile
+    // gets that read's result, so a newer state (a Figma "Changed") is never
+    // left behind and obsolete follow-ups never swallow a new account's refresh.
     if (projectId) pendingProjectRefreshIds.add(projectId);
-    if (!projectRefreshFollowUp) {
+    const followUpCurrent =
+      projectRefreshFollowUp &&
+      projectRefreshFollowUp.projectListRead === projectListReadEpoch &&
+      projectRefreshFollowUp.accountEpoch === accountWorkspaceEpoch;
+    if (!followUpCurrent) {
       const followUpEpoch = projectListReadEpoch;
-      projectRefreshFollowUp = projectRefreshInFlight.then(() => {
-        const filesOnly = projectRefreshFollowUp.filesOnly;
-        projectRefreshFollowUp = null;
-        if (followUpEpoch !== projectListReadEpoch || accountStatus.canUseWorkspace === false) return false;
+      const followUpAccountEpoch = accountWorkspaceEpoch;
+      const waitFor = projectRefreshInFlight;
+      let followUp;
+      followUp = waitFor.then(() => {
+        const filesOnly = followUp.filesOnly;
+        if (projectRefreshFollowUp === followUp) projectRefreshFollowUp = null;
+        if (
+          followUpEpoch !== projectListReadEpoch ||
+          followUpAccountEpoch !== accountWorkspaceEpoch ||
+          accountStatus.canUseWorkspace === false
+        ) return false;
         return refreshProjectState(undefined, { fileEvent: filesOnly });
       });
-      projectRefreshFollowUp.filesOnly = fileEvent;
+      followUp.filesOnly = fileEvent;
+      followUp.projectListRead = followUpEpoch;
+      followUp.accountEpoch = followUpAccountEpoch;
+      projectRefreshFollowUp = followUp;
     } else if (!fileEvent) {
       projectRefreshFollowUp.filesOnly = false;
     }
@@ -8300,6 +8357,7 @@ function refreshProjectState(projectId, { fileEvent = false, revisioned = false 
 
   const refreshGeneration = ++projectRefreshGeneration;
   const projectListRead = projectListReadEpoch;
+  const refreshAccountEpoch = accountWorkspaceEpoch;
   const projectIds = new Set(pendingProjectRefreshIds);
   pendingProjectRefreshIds = new Set();
   if (projectId) projectIds.add(projectId);
@@ -8312,7 +8370,8 @@ function refreshProjectState(projectId, { fileEvent = false, revisioned = false 
   } catch (error) {
     readResult = Promise.reject(error);
   }
-  projectRefreshInFlight = Promise.resolve(readResult)
+  let inFlight;
+  inFlight = Promise.resolve(readResult)
     .then(result => {
       let projects = result;
       if (singleId) {
@@ -8321,19 +8380,50 @@ function refreshProjectState(projectId, { fileEvent = false, revisioned = false 
         projects = result
           ? state.projects.map(item => item?.id === singleId ? result : item)
           : state.projects.filter(item => item?.id !== singleId);
+      } else if (
+        Array.isArray(result) &&
+        projectIds.size > 0 &&
+        state.selectedProjectId &&
+        !projectIds.has(state.selectedProjectId) &&
+        Array.isArray(state.projects) &&
+        state.projects.length > 0
+      ) {
+        // Preserve the selected project's object reference across summary refreshes
+        // for unrelated projects (such as hidden updates coalesced on reveal) so
+        // authoritative Review Assets receipts and in-flight workspace renders stay
+        // valid unless the selected project itself actually changed.
+        const selectedId = state.selectedProjectId;
+        const prevSelected = state.projects.find(existing => existing && existing.id === selectedId);
+        if (prevSelected) {
+          projects = result.map(item => {
+            if (!item || item.id !== selectedId) return item;
+            const quickMatch =
+              prevSelected.status === item.status &&
+              prevSelected.name === item.name &&
+              prevSelected.packagedAt === item.packagedAt &&
+              (Array.isArray(prevSelected.files) ? prevSelected.files.length : 0) === (Array.isArray(item.files) ? item.files.length : 0) &&
+              (Array.isArray(prevSelected.pendingFiles) ? prevSelected.pendingFiles.length : 0) === (Array.isArray(item.pendingFiles) ? item.pendingFiles.length : 0) &&
+              (Array.isArray(prevSelected.excludedAssetKeys) ? prevSelected.excludedAssetKeys.length : 0) === (Array.isArray(item.excludedAssetKeys) ? item.excludedAssetKeys.length : 0);
+            if (quickMatch && isProjectSummaryValueEqual(prevSelected, item)) return prevSelected;
+            projectIds.add(selectedId);
+            return item;
+          });
+        }
       }
       return applyProjectRefresh(projects, refreshGeneration, projectIds, projectListRead);
     })
     .catch(error => logRendererError('project state refresh failed', error))
     .finally(() => {
-      projectRefreshInFlight = null;
+      if (projectRefreshInFlight === inFlight) projectRefreshInFlight = null;
     });
-  projectRefreshInFlight.singleId = singleId;
-  projectRefreshInFlight.projectIds = projectIds;
-  const inFlight = projectRefreshInFlight;
+  projectRefreshInFlight = inFlight;
+  inFlight.singleId = singleId;
+  inFlight.projectIds = projectIds;
+  inFlight.projectListRead = projectListRead;
+  inFlight.accountEpoch = refreshAccountEpoch;
   inFlight.sameTurn = true;
   Promise.resolve().then(() => { inFlight.sameTurn = false; });
-  return projectRefreshInFlight;
+  return inFlight;
 }
 
 // ===== Main Process Listeners =====
