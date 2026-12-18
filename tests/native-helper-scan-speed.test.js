@@ -242,7 +242,7 @@ test('Step 2: main.swift bounds read-only concurrency at 4, serializes heavy par
   }
   assert.equal(readOnly.includes('clone_verified_file'), false, 'the mutating clone never runs concurrently');
   assert.equal(readOnly.includes('parse_'), false, 'whole-document parses keep the old one-at-a-time peak memory');
-  assert.match(MAIN_SWIFT, /static let heavyParseQueue = DispatchQueue\(label: "crate-helper\.heavy-parse"\)/);
+  assert.match(MAIN_SWIFT, /static let heavyParseQueue = DispatchQueue\(label: "crate-helper\.heavy-parse", qos: \.utility\)/);
   // Shutdown and stdin EOF both drain in-flight work before exit(0).
   assert.match(MAIN_SWIFT, /if op == "shutdown" \{\n\s+inFlight\.wait\(\)\n\s+writeResponse\(\["id": reqId, "ok": true\]\)\n\s+exit\(0\)/);
   assert.match(MAIN_SWIFT, /\/\/ stdin EOF[^\n]*\n\s+inFlight\.wait\(\)\n\s+exit\(0\)\n/);

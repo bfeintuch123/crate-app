@@ -34,6 +34,7 @@ enum FsEventsOps {
         kFSEventStreamCreateFlagFileEvents
             | kFSEventStreamCreateFlagNoDefer
             | kFSEventStreamCreateFlagWatchRoot
+            | kFSEventStreamCreateFlagIgnoreSelf
     )
 
     // A directory as the caller named it, and as FSEvents reports it.
