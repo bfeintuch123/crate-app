@@ -65,6 +65,11 @@ let state = {
 
 let rendererEventListenersBound = false;
 let mainProcessListenersBound = false;
+let windowActivityListenersBound = false;
+let windowBlurred = false;
+let deferredHiddenRefresh = null;
+const deferredHiddenFigmaProgressIds = new Set();
+const hiddenAssetWindowFlushers = new Set();
 const figmaInlineScanOwners = new Set();
 let packageReviewOpener = null;
 let packageReviewConfirmationInFlight = false;
@@ -727,13 +732,148 @@ function getAssetReviewSearchText(file) {
   return `${file?.name || ''} ${file?.ext || ''} ${file?.appFamily || ''} ${sourceName}`.toLowerCase();
 }
 
+function isDocumentHidden() {
+  return typeof document !== 'undefined' && (document.hidden === true || document.visibilityState === 'hidden');
+}
+
+function clearDeferredHiddenRefresh() {
+  deferredHiddenRefresh = null;
+  deferredHiddenFigmaProgressIds.clear();
+}
+
+function syncWindowActivityClasses() {
+  const root = typeof document !== 'undefined' ? document.documentElement : null;
+  if (!root || !root.classList || typeof root.classList.toggle !== 'function') return;
+  root.classList.toggle('crate-window-hidden', isDocumentHidden());
+  root.classList.toggle('crate-window-inactive', windowBlurred);
+}
+
+function queueDeferredHiddenRefresh(projectId, { fileEvent = false, revisioned = false, revision = null } = {}) {
+  if (!deferredHiddenRefresh ||
+      deferredHiddenRefresh.accountWorkspaceEpoch !== accountWorkspaceEpoch ||
+      deferredHiddenRefresh.projectListReadEpoch !== projectListReadEpoch) {
+    deferredHiddenRefresh = {
+      projectIds: new Set(),
+      filesOnly: fileEvent,
+      revisioned: revisioned,
+      pendingRevisions: new Map(),
+      accountWorkspaceEpoch,
+      projectListReadEpoch,
+    };
+  }
+  if (projectId) deferredHiddenRefresh.projectIds.add(projectId);
+  if (!fileEvent) deferredHiddenRefresh.filesOnly = false;
+  if (revisioned) deferredHiddenRefresh.revisioned = true;
+  if (projectId && revisioned && Number.isSafeInteger(revision) && revision > 0) {
+    const prev = deferredHiddenRefresh.pendingRevisions.get(projectId);
+    const currentAccountRevision = accountStatus.revision;
+    if (!prev || prev.accountRevision !== currentAccountRevision || revision > prev.revision) {
+      deferredHiddenRefresh.pendingRevisions.set(projectId, {
+        accountRevision: currentAccountRevision,
+        revision,
+      });
+    }
+  }
+}
+
+function flushDeferredHiddenRefresh() {
+  if (isDocumentHidden()) return null;
+  if (deferredHiddenFigmaProgressIds.size > 0) {
+    const progressIds = [...deferredHiddenFigmaProgressIds];
+    deferredHiddenFigmaProgressIds.clear();
+    for (const id of progressIds) updateFigmaScanProgressRows(id);
+  }
+  if (hiddenAssetWindowFlushers.size > 0) {
+    for (const flushWindow of [...hiddenAssetWindowFlushers]) flushWindow();
+  }
+  const pending = deferredHiddenRefresh;
+  deferredHiddenRefresh = null;
+  if (!pending) return null;
+  if (
+    pending.accountWorkspaceEpoch !== accountWorkspaceEpoch ||
+    pending.projectListReadEpoch !== projectListReadEpoch ||
+    accountStatus.canUseWorkspace === false
+  ) {
+    return null;
+  }
+
+  const recordedEntries = [];
+  const currentAccountRevision = accountStatus.revision;
+  for (const [projectId, pendingEntry] of pending.pendingRevisions) {
+    if (!pendingEntry || pendingEntry.accountRevision !== currentAccountRevision) continue;
+    const { revision } = pendingEntry;
+    const last = fileRefreshRevisions.get(projectId);
+    if (last && last.accountRevision === currentAccountRevision && last.revision >= revision) continue;
+    const entry = { accountRevision: currentAccountRevision, revision };
+    fileRefreshRevisions.set(projectId, entry);
+    recordedEntries.push([projectId, entry]);
+  }
+
+  let refreshPromise;
+  if (pending.projectIds.size === 1 && pending.filesOnly) {
+    const [onlyProjectId] = pending.projectIds;
+    refreshPromise = refreshProjectState(onlyProjectId, {
+      fileEvent: true,
+      revisioned: pending.revisioned || !!projectRefreshInFlight,
+    });
+  } else {
+    for (const id of pending.projectIds) pendingProjectRefreshIds.add(id);
+    refreshPromise = refreshProjectState(undefined, {
+      fileEvent: pending.filesOnly,
+      revisioned: pending.revisioned || !!projectRefreshInFlight,
+    });
+  }
+
+  if (recordedEntries.length > 0 && refreshPromise && typeof refreshPromise.then === 'function') {
+    refreshPromise.then(applied => {
+      if (applied) return;
+      for (const [projectId, entry] of recordedEntries) {
+        if (fileRefreshRevisions.get(projectId) === entry) fileRefreshRevisions.delete(projectId);
+      }
+    });
+  }
+  return refreshPromise;
+}
+
+function setupWindowActivityListeners() {
+  if (windowActivityListenersBound) return;
+  windowActivityListenersBound = true;
+  if (typeof document !== 'undefined' && typeof document.hasFocus === 'function') {
+    try { windowBlurred = !document.hasFocus(); } catch (_) { windowBlurred = false; }
+  }
+  syncWindowActivityClasses();
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', () => {
+      syncWindowActivityClasses();
+      if (!isDocumentHidden()) flushDeferredHiddenRefresh();
+    });
+  }
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('blur', () => {
+      windowBlurred = true;
+      syncWindowActivityClasses();
+    });
+    window.addEventListener('focus', () => {
+      windowBlurred = false;
+      syncWindowActivityClasses();
+      if (!isDocumentHidden()) flushDeferredHiddenRefresh();
+    });
+  }
+}
+
 // A list owns its listener, observer and pending frame. Guard callbacks even
 // after cancellation: the same DOM surface is reused across accounts.
 function observeAssetWindow(list, scroller, paint, { synchronousScroll = false } = {}) {
   let frame = null;
   let disposed = false;
+  let dirtyWhileHidden = false;
   const schedule = () => {
     if (disposed || frame !== null || owner.tab !== tabNavigationEpoch) return;
+    if (isDocumentHidden()) {
+      dirtyWhileHidden = true;
+      return;
+    }
+    dirtyWhileHidden = false;
     if (!window.requestAnimationFrame) return paint();
     const epoch = tabNavigationEpoch;
     frame = window.requestAnimationFrame(() => {
@@ -741,6 +881,12 @@ function observeAssetWindow(list, scroller, paint, { synchronousScroll = false }
       if (!disposed && epoch === tabNavigationEpoch && list.isConnected !== false) paint();
     });
   };
+  const flushWhenVisible = () => {
+    if (!dirtyWhileHidden || disposed || owner.tab !== tabNavigationEpoch) return;
+    dirtyWhileHidden = false;
+    schedule();
+  };
+  hiddenAssetWindowFlushers.add(flushWhenVisible);
   // Fixed-height Review, pending and nested lists must expose their new
   // range before scroll dispatch returns, even with a resize frame pending.
   const onScroll = synchronousScroll ? () => {
@@ -752,6 +898,8 @@ function observeAssetWindow(list, scroller, paint, { synchronousScroll = false }
     observer,
     dispose() {
       disposed = true;
+      dirtyWhileHidden = false;
+      hiddenAssetWindowFlushers.delete(flushWhenVisible);
       if (frame !== null) window.cancelAnimationFrame?.(frame);
       observer?.disconnect();
       scroller.removeEventListener('scroll', onScroll);
@@ -1064,6 +1212,9 @@ function setSelectedProject(projectId, { invalidate = false, restoreFocus = true
   state.selectedProjectId = nextProjectId;
   projectSelectionEpoch += 1;
   fileRefreshRevisions.clear();
+  if (typeof deferredHiddenRefresh !== 'undefined' && deferredHiddenRefresh) {
+    deferredHiddenRefresh.pendingRevisions.clear();
+  }
   assetReviewBatchProjection = null;
   reconcileCurrentAssetReviewBatchControls();
   workingSourceActions.clear();
@@ -5278,6 +5429,8 @@ function acceptAccountSnapshot(snapshot) {
   if (!snapshot.canUseWorkspace || previousId !== snapshot.identity?.id) {
     accountWorkspaceEpoch++;
     pendingProjectRefreshIds.clear();
+    projectRefreshFollowUp = null;
+    if (typeof clearDeferredHiddenRefresh === 'function') clearDeferredHiddenRefresh();
     // No Figma progress line outlives the account it belonged to.
     for (const projectId of Object.keys(state.figmaScanProgress)) clearFigmaScanProgressRow(projectId);
     for (const projectId of Object.keys(state.figmaProjectScansInFlight || {})) setFigmaProjectScanInFlight(projectId, false);
@@ -7538,6 +7691,7 @@ async function confirmClearAll() {
 function setupEventListeners() {
   if (rendererEventListenersBound) return;
   rendererEventListenersBound = true;
+  setupWindowActivityListeners();
 
   // Tab switching
   $$('.app-tab').forEach(tab => {
@@ -8125,28 +8279,76 @@ function applyProjectRefresh(projects, refreshGeneration, projectIds, projectLis
   return true;
 }
 
+function isProjectSummaryValueEqual(a, b, depth = 0) {
+  if (a === b) return true;
+  if (depth > 16 || a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
+  const aIsArray = Array.isArray(a);
+  if (aIsArray !== Array.isArray(b)) return false;
+  if (aIsArray) {
+    const len = a.length;
+    if (len !== b.length) return false;
+    for (let i = 0; i < len; i += 1) {
+      if (!isProjectSummaryValueEqual(a[i], b[i], depth + 1)) return false;
+    }
+    return true;
+  }
+  let aCount = 0;
+  for (const key in a) {
+    if (!Object.prototype.hasOwnProperty.call(a, key)) continue;
+    aCount += 1;
+    if (!Object.prototype.hasOwnProperty.call(b, key) || !isProjectSummaryValueEqual(a[key], b[key], depth + 1)) {
+      return false;
+    }
+  }
+  let bCount = 0;
+  for (const key in b) {
+    if (Object.prototype.hasOwnProperty.call(b, key)) bCount += 1;
+  }
+  return aCount === bCount;
+}
+
 function refreshProjectState(projectId, { fileEvent = false, revisioned = false } = {}) {
   if (projectRefreshInFlight) {
-    // A targeted read cannot cover another project. A distinct revision
-    // requires a follow-up even if it arrived in the same turn.
-    const coversProject = !projectRefreshInFlight.singleId || (fileEvent && projectRefreshInFlight.singleId === projectId);
+    // A targeted read cannot cover another project or another workspace epoch.
+    // A distinct revision requires a follow-up even if it arrived in the same turn.
+    const sameWorkspace =
+      projectRefreshInFlight.projectListRead === projectListReadEpoch &&
+      projectRefreshInFlight.accountEpoch === accountWorkspaceEpoch;
+    const coversProject =
+      sameWorkspace &&
+      (!projectRefreshInFlight.singleId || (fileEvent && projectRefreshInFlight.singleId === projectId));
     if (coversProject && !revisioned && projectRefreshInFlight.sameTurn) {
       if (projectId) projectRefreshInFlight.projectIds.add(projectId);
       return projectRefreshInFlight;
     }
     // A later update may postdate the read in flight: one more read follows
-    // it, and every caller that joins meanwhile gets that read's result, so
-    // a newer state (a Figma "Changed") is never left behind.
+    // it, and every caller in the same workspace epoch that joins meanwhile
+    // gets that read's result, so a newer state (a Figma "Changed") is never
+    // left behind and obsolete follow-ups never swallow a new account's refresh.
     if (projectId) pendingProjectRefreshIds.add(projectId);
-    if (!projectRefreshFollowUp) {
+    const followUpCurrent =
+      projectRefreshFollowUp &&
+      projectRefreshFollowUp.projectListRead === projectListReadEpoch &&
+      projectRefreshFollowUp.accountEpoch === accountWorkspaceEpoch;
+    if (!followUpCurrent) {
       const followUpEpoch = projectListReadEpoch;
-      projectRefreshFollowUp = projectRefreshInFlight.then(() => {
-        const filesOnly = projectRefreshFollowUp.filesOnly;
-        projectRefreshFollowUp = null;
-        if (followUpEpoch !== projectListReadEpoch || accountStatus.canUseWorkspace === false) return false;
+      const followUpAccountEpoch = accountWorkspaceEpoch;
+      const waitFor = projectRefreshInFlight;
+      let followUp;
+      followUp = waitFor.then(() => {
+        const filesOnly = followUp.filesOnly;
+        if (projectRefreshFollowUp === followUp) projectRefreshFollowUp = null;
+        if (
+          followUpEpoch !== projectListReadEpoch ||
+          followUpAccountEpoch !== accountWorkspaceEpoch ||
+          accountStatus.canUseWorkspace === false
+        ) return false;
         return refreshProjectState(undefined, { fileEvent: filesOnly });
       });
-      projectRefreshFollowUp.filesOnly = fileEvent;
+      followUp.filesOnly = fileEvent;
+      followUp.projectListRead = followUpEpoch;
+      followUp.accountEpoch = followUpAccountEpoch;
+      projectRefreshFollowUp = followUp;
     } else if (!fileEvent) {
       projectRefreshFollowUp.filesOnly = false;
     }
@@ -8155,6 +8357,7 @@ function refreshProjectState(projectId, { fileEvent = false, revisioned = false 
 
   const refreshGeneration = ++projectRefreshGeneration;
   const projectListRead = projectListReadEpoch;
+  const refreshAccountEpoch = accountWorkspaceEpoch;
   const projectIds = new Set(pendingProjectRefreshIds);
   pendingProjectRefreshIds = new Set();
   if (projectId) projectIds.add(projectId);
@@ -8167,7 +8370,8 @@ function refreshProjectState(projectId, { fileEvent = false, revisioned = false 
   } catch (error) {
     readResult = Promise.reject(error);
   }
-  projectRefreshInFlight = Promise.resolve(readResult)
+  let inFlight;
+  inFlight = Promise.resolve(readResult)
     .then(result => {
       let projects = result;
       if (singleId) {
@@ -8176,19 +8380,50 @@ function refreshProjectState(projectId, { fileEvent = false, revisioned = false 
         projects = result
           ? state.projects.map(item => item?.id === singleId ? result : item)
           : state.projects.filter(item => item?.id !== singleId);
+      } else if (
+        Array.isArray(result) &&
+        projectIds.size > 0 &&
+        state.selectedProjectId &&
+        !projectIds.has(state.selectedProjectId) &&
+        Array.isArray(state.projects) &&
+        state.projects.length > 0
+      ) {
+        // Preserve the selected project's object reference across summary refreshes
+        // for unrelated projects (such as hidden updates coalesced on reveal) so
+        // authoritative Review Assets receipts and in-flight workspace renders stay
+        // valid unless the selected project itself actually changed.
+        const selectedId = state.selectedProjectId;
+        const prevSelected = state.projects.find(existing => existing && existing.id === selectedId);
+        if (prevSelected) {
+          projects = result.map(item => {
+            if (!item || item.id !== selectedId) return item;
+            const quickMatch =
+              prevSelected.status === item.status &&
+              prevSelected.name === item.name &&
+              prevSelected.packagedAt === item.packagedAt &&
+              (Array.isArray(prevSelected.files) ? prevSelected.files.length : 0) === (Array.isArray(item.files) ? item.files.length : 0) &&
+              (Array.isArray(prevSelected.pendingFiles) ? prevSelected.pendingFiles.length : 0) === (Array.isArray(item.pendingFiles) ? item.pendingFiles.length : 0) &&
+              (Array.isArray(prevSelected.excludedAssetKeys) ? prevSelected.excludedAssetKeys.length : 0) === (Array.isArray(item.excludedAssetKeys) ? item.excludedAssetKeys.length : 0);
+            if (quickMatch && isProjectSummaryValueEqual(prevSelected, item)) return prevSelected;
+            projectIds.add(selectedId);
+            return item;
+          });
+        }
       }
       return applyProjectRefresh(projects, refreshGeneration, projectIds, projectListRead);
     })
     .catch(error => logRendererError('project state refresh failed', error))
     .finally(() => {
-      projectRefreshInFlight = null;
+      if (projectRefreshInFlight === inFlight) projectRefreshInFlight = null;
     });
-  projectRefreshInFlight.singleId = singleId;
-  projectRefreshInFlight.projectIds = projectIds;
-  const inFlight = projectRefreshInFlight;
+  projectRefreshInFlight = inFlight;
+  inFlight.singleId = singleId;
+  inFlight.projectIds = projectIds;
+  inFlight.projectListRead = projectListRead;
+  inFlight.accountEpoch = refreshAccountEpoch;
   inFlight.sameTurn = true;
   Promise.resolve().then(() => { inFlight.sameTurn = false; });
-  return projectRefreshInFlight;
+  return inFlight;
 }
 
 // ===== Main Process Listeners =====
@@ -8259,6 +8494,7 @@ function setupMainProcessListeners() {
     return;
   }
   mainProcessListenersBound = true;
+  setupWindowActivityListeners();
 
   const captureProjectListRead = () => projectListReadEpoch;
 
@@ -8267,12 +8503,20 @@ function setupMainProcessListeners() {
   function onFileState({ projectId, revision }) {
     const revisioned = Number.isSafeInteger(revision) && revision > 0;
     if (!revisioned) {
+      if (isDocumentHidden()) {
+        queueDeferredHiddenRefresh(projectId, { fileEvent: true, revisioned: false });
+        return;
+      }
       refreshProjectState(projectId, { fileEvent: true });
       return;
     }
     // Main may restart its revision sequence on an account transition.
     const last = fileRefreshRevisions.get(projectId);
     if (last && last.accountRevision === accountStatus.revision && last.revision >= revision) return;
+    if (isDocumentHidden()) {
+      queueDeferredHiddenRefresh(projectId, { fileEvent: true, revisioned: true, revision });
+      return;
+    }
     const entry = { accountRevision: accountStatus.revision, revision };
     fileRefreshRevisions.set(projectId, entry);
     refreshProjectState(projectId, { fileEvent: true, revisioned }).then(applied => {
@@ -8284,6 +8528,10 @@ function setupMainProcessListeners() {
 
   // Project updated (e.g. from notification action)
   window.crate.onProjectUpdated((data) => {
+    if (isDocumentHidden()) {
+      queueDeferredHiddenRefresh(data && data.projectId, { fileEvent: false, revisioned: false });
+      return;
+    }
     refreshProjectState(data.projectId);
   });
 
@@ -8429,6 +8677,10 @@ function clearFigmaScanProgressRow(projectId, { keepWaiting = false } = {}) {
 
 function updateFigmaScanProgressRows(projectId) {
   if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return;
+  if (isDocumentHidden()) {
+    if (typeof projectId === 'string' && projectId) deferredHiddenFigmaProgressIds.add(projectId);
+    return;
+  }
   const text = getFigmaScanProgressText(state.figmaScanProgress[projectId]);
   for (const line of document.querySelectorAll('.figma-scan-progress')) {
     if (line && typeof line.getAttribute === 'function' && line.getAttribute('data-project-id') === projectId) {
