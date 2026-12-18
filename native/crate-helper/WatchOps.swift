@@ -55,9 +55,59 @@ enum WatchOps {
     ]
     static let maxMdItemPaths = 256
 
+    private static func asciiLower(_ byte: UInt8) -> UInt8 {
+        (65...90).contains(byte) ? byte + 32 : byte
+    }
+
+    // Only reject definite misses. Unicode case mapping and canonical equivalents
+    // (including non-ASCII scalars that lowercase to ASCII) need the String path.
+    private static func mayMatchKeyword(
+        _ path: UnsafeRawBufferPointer, length: Int, keywords: [[UInt8]], caseSensitive: Bool
+    ) -> Bool {
+        for i in 0..<length where path[i] >= 128 { return true }
+        for word in keywords where word.count <= length {
+            for start in 0...(length - word.count) {
+                var i = 0
+                while i < word.count {
+                    let byte = path[start + i]
+                    if (caseSensitive ? byte : asciiLower(byte)) != word[i] { break }
+                    i += 1
+                }
+                if i == word.count { return true }
+            }
+        }
+        return false
+    }
+
+    // The final NSString check still decides dotfiles and other path edge cases.
+    private static func mayMatchExtension(
+        _ path: UnsafeBufferPointer<CChar>, suffixes: [[UInt8]]
+    ) -> Bool {
+        var i = path.count
+        while i > 0 {
+            i -= 1
+            let byte = path[i]
+            if byte < 0 { return true }
+            if byte == 47 { return i == path.count - 1 } // trailing slash
+            if byte != 46 { continue } // dot
+            for suffix in suffixes where suffix.count == path.count - i {
+                var j = 1
+                while j < suffix.count && asciiLower(UInt8(bitPattern: path[i + j])) == suffix[j] {
+                    j += 1
+                }
+                if j == suffix.count { return true }
+            }
+            return false
+        }
+        return false
+    }
+
     static func runningApps(keywords: [String], caseSensitive: Bool = false) throws -> [[String: Any]] {
         let exactKeywords = keywords.filter { !$0.isEmpty }
         let lowerKeywords = exactKeywords.map { $0.lowercased() }
+        let asciiKeywords = exactKeywords.allSatisfy { $0.utf8.allSatisfy { $0 < 128 } }
+            ? (caseSensitive ? exactKeywords : lowerKeywords).map { Array($0.utf8) } : []
+
         errno = 0
         let estimated = proc_listallpids(nil, 0)
         guard estimated > 0 else { throw HelperError("proc_listallpids_failed") }
@@ -103,6 +153,9 @@ enum WatchOps {
                 if isSkippablePidPathErrno(err) { continue }
                 throw HelperError("proc_pidpath_failed")
             }
+            if !asciiKeywords.isEmpty && !pathBuf.withUnsafeBytes({
+                mayMatchKeyword($0, length: min(Int(pathLen), $0.count), keywords: asciiKeywords, caseSensitive: caseSensitive)
+            }) { continue }
             let command = String(cString: pathBuf)
             if command.isEmpty { continue }
             let name = (command as NSString).lastPathComponent
@@ -139,7 +192,16 @@ enum WatchOps {
         let vnodeInfoSize = Int32(MemoryLayout<vnode_fdinfowithpath>.size)
         let regionInfoSize = Int32(MemoryLayout<proc_regionwithpathinfo>.size)
 
-        func recordIfMatching(pid: Int32, filePath: String, seenForPid: inout Set<String>) {
+        // A lone "." also represents files with no extension. Keep those and
+        // non-ASCII filters on the original path. The request already lowercases extensions.
+        let suffixes = extensions.allSatisfy { $0.hasPrefix(".") && $0 != "." && $0.utf8.allSatisfy { $0 < 128 } }
+            ? extensions.map { Array($0.utf8) } : []
+
+        func recordIfMatching(pid: Int32, path: UnsafePointer<CChar>, seenForPid: inout Set<String>) {
+            let length = strnlen(path, Int(MAXPATHLEN))
+            let bytes = UnsafeBufferPointer(start: path, count: length)
+            if !suffixes.isEmpty && !mayMatchExtension(bytes, suffixes: suffixes) { return }
+            let filePath = String(decoding: UnsafeRawBufferPointer(bytes), as: UTF8.self)
             guard !filePath.isEmpty, filePath.hasPrefix("/") else { return }
             if !extensions.isEmpty {
                 let ext = "." + ((filePath as NSString).pathExtension).lowercased()
@@ -224,12 +286,11 @@ enum WatchOps {
                 // Regular files only (VREG == 1)
                 if vnodeInfo.pvip.vip_vi.vi_type != 1 { continue }
 
-                let filePath = withUnsafePointer(to: &vnodeInfo.pvip.vip_path) { ptr -> String in
+                withUnsafePointer(to: &vnodeInfo.pvip.vip_path) { ptr in
                     ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { cStr in
-                        String(cString: cStr)
+                        recordIfMatching(pid: pid, path: cStr, seenForPid: &seenForPid)
                     }
                 }
-                recordIfMatching(pid: pid, filePath: filePath, seenForPid: &seenForPid)
             }
             if pidFailed {
                 failedPids.append(Int(pid))
@@ -254,12 +315,11 @@ enum WatchOps {
                     break
                 }
                 if regionInfo.prp_vip.vip_vi.vi_type == 1 {
-                    let filePath = withUnsafePointer(to: &regionInfo.prp_vip.vip_path) { ptr -> String in
+                    withUnsafePointer(to: &regionInfo.prp_vip.vip_path) { ptr in
                         ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { cStr in
-                            String(cString: cStr)
+                            recordIfMatching(pid: pid, path: cStr, seenForPid: &seenForPid)
                         }
                     }
-                    recordIfMatching(pid: pid, filePath: filePath, seenForPid: &seenForPid)
                 }
                 let regionStart = regionInfo.prp_prinfo.pri_address
                 let regionSize = regionInfo.prp_prinfo.pri_size
