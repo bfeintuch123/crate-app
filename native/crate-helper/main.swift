@@ -26,8 +26,8 @@ struct CrateHelperMain {
     static let maxConcurrentReadOnlyOps = 4
     static let readOnlySlots = DispatchSemaphore(value: maxConcurrentReadOnlyOps)
     static let inFlight = DispatchGroup()
-    static let readOnlyQueue = DispatchQueue(label: "crate-helper.read-only", qos: .utility, attributes: .concurrent)
-    static let heavyParseQueue = DispatchQueue(label: "crate-helper.heavy-parse", qos: .utility)
+    static let readOnlyQueue = DispatchQueue(label: "crate-helper.read-only", attributes: .concurrent)
+    static let heavyParseQueue = DispatchQueue(label: "crate-helper.heavy-parse")
     static let stdoutLock = NSLock()
 
     static let concurrentReadOnlyOps: Set<String> = [
@@ -47,8 +47,6 @@ struct CrateHelperMain {
     ]
 
     static func main() {
-        _ = setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, IOPOL_THROTTLE)
-
         // Ensure unbuffered line-by-line JSON responses on stdout.
         setvbuf(stdout, nil, _IOLBF, 0)
 

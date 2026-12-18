@@ -4,7 +4,7 @@ import Foundation
 
 // Native macOS watching primitives replacing repeated /bin/ps, /usr/sbin/lsof,
 // and /usr/bin/xattr subprocess spawns:
-//   - libproc proc_listpids / proc_pidpath             -> current-user process inventory
+//   - libproc proc_listallpids / proc_pidpath          -> live running apps in < 0.5 ms (no RunLoop cache!)
 //   - libproc PROC_PIDLISTFDS + PROC_PIDREGIONPATHINFO -> open & memory-mapped regular files in < 1 ms
 //   - Darwin getxattr(XATTR_NOFOLLOW)                  -> batch com.apple.lastuseddate#PS in < 0.2 ms
 //   - CoreServices MDItemCopyAttribute                 -> Spotlight attributes without spawning /usr/bin/mdls
@@ -108,15 +108,12 @@ enum WatchOps {
         let asciiKeywords = exactKeywords.allSatisfy { $0.utf8.allSatisfy { $0 < 128 } }
             ? (caseSensitive ? exactKeywords : lowerKeywords).map { Array($0.utf8) } : []
 
-        // proc_listpids returns bytes, proc_listallpids returns a PID count.
-        let pidStride = MemoryLayout<pid_t>.stride
-        let uid = getuid()
-        let estimateBytes = proc_listpids(UInt32(PROC_UID_ONLY), uid, nil, 0)
-        var userOnly = estimateBytes > 0
-        let estimated = userOnly ? Int(estimateBytes) / pidStride : Int(proc_listallpids(nil, 0))
+        errno = 0
+        let estimated = proc_listallpids(nil, 0)
         guard estimated > 0 else { throw HelperError("proc_listallpids_failed") }
 
-        var allocCount = max(estimated + 128, 256)
+        let pidStride = MemoryLayout<pid_t>.stride
+        var allocCount = max(Int(estimated) + 128, 256)
         var pids: [pid_t] = []
         var pidCount = 0
         var listComplete = false
@@ -126,17 +123,17 @@ enum WatchOps {
                 throw HelperError("proc_listallpids_failed")
             }
             pids = [pid_t](repeating: 0, count: allocCount)
-            let bytes = userOnly ? proc_listpids(UInt32(PROC_UID_ONLY), uid, &pids, Int32(byteCount)) : 0
-            if bytes <= 0 { userOnly = false }
-            let actualCount = userOnly ? Int(bytes) / pidStride : Int(proc_listallpids(&pids, Int32(byteCount)))
+            // proc_listallpids takes buffer size in bytes and returns the NUMBER of PIDs filled (not bytes).
+            errno = 0
+            let actualCount = proc_listallpids(&pids, Int32(byteCount))
             guard actualCount > 0 else { throw HelperError("proc_listallpids_failed") }
-            if actualCount >= pids.count {
+            if Int(actualCount) >= pids.count {
                 let (nextCount, countOverflow) = allocCount.multipliedReportingOverflow(by: 2)
                 if countOverflow { throw HelperError("proc_listallpids_failed") }
                 allocCount = nextCount
                 continue
             }
-            pidCount = actualCount
+            pidCount = Int(actualCount)
             listComplete = true
             break
         }
@@ -157,7 +154,7 @@ enum WatchOps {
                 throw HelperError("proc_pidpath_failed")
             }
             if !asciiKeywords.isEmpty && !pathBuf.withUnsafeBytes({
-                mayMatchKeyword($0, length: Int(pathLen), keywords: asciiKeywords, caseSensitive: caseSensitive)
+                mayMatchKeyword($0, length: min(Int(pathLen), $0.count), keywords: asciiKeywords, caseSensitive: caseSensitive)
             }) { continue }
             let command = String(cString: pathBuf)
             if command.isEmpty { continue }

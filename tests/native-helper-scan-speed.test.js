@@ -35,6 +35,7 @@ const MAIN_SOURCE = fs.readFileSync(path.join(ROOT, 'main.js'), 'utf8');
 const SWIFT_DIR = path.join(ROOT, 'native', 'crate-helper');
 const MAIN_SWIFT = fs.readFileSync(path.join(SWIFT_DIR, 'main.swift'), 'utf8');
 const WATCH_OPS_SWIFT = fs.readFileSync(path.join(SWIFT_DIR, 'WatchOps.swift'), 'utf8');
+const FSEVENTS_OPS_SWIFT = fs.readFileSync(path.join(SWIFT_DIR, 'FsEventsOps.swift'), 'utf8');
 
 function extractTopLevelFunction(name) {
   for (const prefix of [`\nasync function ${name}(`, `\nfunction ${name}(`]) {
@@ -242,7 +243,8 @@ test('Step 2: main.swift bounds read-only concurrency at 4, serializes heavy par
   }
   assert.equal(readOnly.includes('clone_verified_file'), false, 'the mutating clone never runs concurrently');
   assert.equal(readOnly.includes('parse_'), false, 'whole-document parses keep the old one-at-a-time peak memory');
-  assert.match(MAIN_SWIFT, /static let heavyParseQueue = DispatchQueue\(label: "crate-helper\.heavy-parse", qos: \.utility\)/);
+  assert.match(MAIN_SWIFT, /static let readOnlyQueue = DispatchQueue\(label: "crate-helper\.read-only", attributes: \.concurrent\)/);
+  assert.match(MAIN_SWIFT, /static let heavyParseQueue = DispatchQueue\(label: "crate-helper\.heavy-parse"\)/);
   // Shutdown and stdin EOF both drain in-flight work before exit(0).
   assert.match(MAIN_SWIFT, /if op == "shutdown" \{\n\s+inFlight\.wait\(\)\n\s+writeResponse\(\["id": reqId, "ok": true\]\)\n\s+exit\(0\)/);
   assert.match(MAIN_SWIFT, /\/\/ stdin EOF[^\n]*\n\s+inFlight\.wait\(\)\n\s+exit\(0\)\n/);
@@ -826,4 +828,45 @@ test('known documents still scan on open, close and reopen, with fresh locator a
   assert.deepEqual(scopes, ['illustrator', 'sketch']);
   assert.equal(reads, 2);
   assert.deepEqual(h.calls.errors, []);
+});
+
+test('WatchOps preserves all-PID proc_listallpids discovery without PROC_UID_ONLY narrowing', () => {
+  const code = WATCH_OPS_SWIFT.replace(/\/\/[^\n]*/g, '');
+  assert.equal(/\bPROC_UID_ONLY\b|\bproc_listpids\b/.test(WATCH_OPS_SWIFT), false,
+    'WatchOps must not narrow process discovery to current UID or keep stale proc_listpids references');
+  assert.match(code, /let estimated = proc_listallpids\(nil, 0\)/);
+  assert.match(code, /let actualCount = proc_listallpids\(&pids, Int32\(byteCount\)\)/);
+  assert.match(code, /allocCount\.multipliedReportingOverflow\(by: pidStride\)/);
+  assert.match(code, /allocCount\.multipliedReportingOverflow\(by: 2\)/);
+});
+
+test('main.swift avoids process-wide disk I/O throttling and keeps interactive queues at default QoS', () => {
+  const code = MAIN_SWIFT.replace(/\/\/[^\n]*/g, '');
+  assert.equal(/\bsetiopolicy_np\b|\bIOPOL_THROTTLE\b|\bIOPOL_SCOPE_PROCESS\b/.test(code), false,
+    'helper-wide disk I/O throttling would slow interactive Add Files, parsing, and Package operations');
+  assert.equal(/DispatchQueue\([^\n]*(?:crate-helper\.read-only|crate-helper\.heavy-parse)[^\n]*qos:\s*\.(?:utility|background)/.test(code), false,
+    'shared interactive read-only and heavy-parse queues must stay unthrottled at default QoS');
+  assert.match(code, /static let readOnlyQueue = DispatchQueue\(label: "crate-helper\.read-only", attributes: \.concurrent\)/);
+  assert.match(code, /static let heavyParseQueue = DispatchQueue\(label: "crate-helper\.heavy-parse"\)/);
+});
+
+test('WatchOps ASCII prefilters keep non-ASCII String/NSString fallback, bounded strnlen, and FsEventsOps self-ignore compatibility', () => {
+  const watchCode = WATCH_OPS_SWIFT.replace(/\/\/[^\n]*/g, '');
+  // Keyword prefilter: ASCII-only keywords, non-ASCII path bytes fall back to String, pathLen bounded.
+  assert.match(watchCode, /exactKeywords\.allSatisfy \{ \$0\.utf8\.allSatisfy \{ \$0 < 128 \} \}/);
+  assert.match(watchCode, /for i in 0\.\.<length where path\[i\] >= 128 \{ return true \}/);
+  assert.match(watchCode, /mayMatchKeyword\(\$0, length: min\(Int\(pathLen\), \$0\.count\), keywords: asciiKeywords, caseSensitive: caseSensitive\)/);
+  assert.match(watchCode, /let command = String\(cString: pathBuf\)/);
+  // Extension prefilter: bounded strnlen(MAXPATHLEN), skips lone "." and non-ASCII filters, falls back on non-ASCII / trailing slash.
+  assert.match(watchCode, /extensions\.allSatisfy \{ \$0\.hasPrefix\("\."\) && \$0 != "\." && \$0\.utf8\.allSatisfy \{ \$0 < 128 \} \}/);
+  assert.match(watchCode, /if byte < 0 \{ return true \}/);
+  assert.match(watchCode, /if byte == 47 \{ return i == path\.count - 1 \}/);
+  assert.match(watchCode, /let length = strnlen\(path, Int\(MAXPATHLEN\)\)/);
+  assert.match(watchCode, /let ext = "\." \+ \(\(filePath as NSString\)\.pathExtension\)\.lowercased\(\)/);
+  // FsEventsOps keeps IgnoreSelf alongside required stream flags on its isolated watcher queue.
+  const fsCode = FSEVENTS_OPS_SWIFT.replace(/\/\/[^\n]*/g, '');
+  for (const flag of ['FileEvents', 'NoDefer', 'WatchRoot', 'IgnoreSelf']) {
+    assert.match(fsCode, new RegExp(`kFSEventStreamCreateFlag${flag}\\b`));
+  }
+  assert.match(fsCode, /private static let queue = DispatchQueue\(label: "crate-helper\.fsevents", qos: \.utility\)/);
 });
