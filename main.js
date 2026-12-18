@@ -16953,6 +16953,10 @@ const LSOF_POLL_MS = 3000; // Preserve short-lived file detection; lsof's own gu
 
 function startLsofPolling(projectId, activationToken = null) {
   stopLsofPolling(projectId); // clear any existing interval first
+  if (typeof registerActiveBackgroundPoller === 'function') {
+    registerActiveBackgroundPoller(projectId, 'lsof', activationToken);
+  }
+  if (typeof isBackgroundPollingSuspended === 'function' && isBackgroundPollingSuspended()) return;
   // Run once immediately, then on the regular interval
   scheduleWatcherStartupTimer(projectId, 'lsof', 500, () => pollLsofForProject(projectId, activationToken));
   const intervalId = setInterval(() => pollLsofForProject(projectId, activationToken), LSOF_POLL_MS);
@@ -16960,6 +16964,12 @@ function startLsofPolling(projectId, activationToken = null) {
 }
 
 function stopLsofPolling(projectId) {
+  if (typeof unregisterActiveBackgroundPoller === 'function') {
+    unregisterActiveBackgroundPoller(projectId, 'lsof');
+  }
+  if (typeof clearWatcherStartupTimer === 'function') {
+    clearWatcherStartupTimer(projectId, 'lsof');
+  }
   const intervalId = lsofPollers.get(projectId);
   if (intervalId !== undefined) {
     clearInterval(intervalId);
@@ -28113,7 +28123,15 @@ async function pollPsForProject(projectId, activationToken = null) {
  */
 function startPsPolling(projectId, activationToken = null) {
   if (psPollers.has(projectId) || psPollerStarting.has(projectId)) return;
-  psPollerStarting.add(projectId);
+  const suspended = typeof isBackgroundPollingSuspended === 'function' && isBackgroundPollingSuspended();
+  const alreadyRegisteredWhileSuspended =
+    suspended &&
+    typeof hasActiveBackgroundPoller === 'function' &&
+    hasActiveBackgroundPoller(projectId, 'ps');
+  if (typeof registerActiveBackgroundPoller === 'function') {
+    registerActiveBackgroundPoller(projectId, 'ps', activationToken);
+  }
+  if (alreadyRegisteredWhileSuspended) return;
   logLiveAppDiagnostic(projectId, 'poll-installed', `live app evidence refresh installed for project ${projectId}`, 0);
   for (const appFamily of ['illustrator', 'photoshop', 'indesign']) {
     recordLiveAppStatusBreadcrumb(projectId, appFamily, {
@@ -28123,7 +28141,9 @@ function startPsPolling(projectId, activationToken = null) {
       errorCategory: 'script-not-attempted',
     });
   }
+  if (suspended) return;
 
+  psPollerStarting.add(projectId);
   const intervalId = setInterval(() => {
     return pollPsForProject(projectId, activationToken);
   }, PS_POLL_INTERVAL_MS);
@@ -28140,6 +28160,12 @@ function startPsPolling(projectId, activationToken = null) {
  * Stop Photoshop + InDesign polling for a project.
  */
 function stopPsPolling(projectId) {
+  if (typeof unregisterActiveBackgroundPoller === 'function') {
+    unregisterActiveBackgroundPoller(projectId, 'ps');
+  }
+  if (typeof clearWatcherStartupTimer === 'function') {
+    clearWatcherStartupTimer(projectId, 'live-app');
+  }
   illustratorContinuationSnapshots.delete(projectId);
   const intervalId = psPollers.get(projectId);
   if (intervalId) {
@@ -28393,6 +28419,10 @@ function createNativeLastUsedIntake(projectId, activationToken, isObservable, su
 
 function startLastUsedPolling(projectId, activationToken = null) {
   if (lastUsedPollers.has(projectId)) return;
+  if (typeof registerActiveBackgroundPoller === 'function') {
+    registerActiveBackgroundPoller(projectId, 'lastUsed', activationToken);
+  }
+  if (typeof isBackgroundPollingSuspended === 'function' && isBackgroundPollingSuspended()) return;
   const poll = () => pollLastUsedForProject(projectId, activationToken);
   lastUsedPollers.set(projectId, null);
   // v2.4.8: 10s delay — ensures watchStartedAt is written before first poll.
@@ -28405,11 +28435,163 @@ function startLastUsedPolling(projectId, activationToken = null) {
 }
 
 function stopLastUsedPolling(projectId) {
+  if (typeof unregisterActiveBackgroundPoller === 'function') {
+    unregisterActiveBackgroundPoller(projectId, 'lastUsed');
+  }
   const startupKey = `${projectId}:last-used`;
   clearTimeout(watcherStartupTimers.get(startupKey));
   watcherStartupTimers.delete(startupKey);
   clearInterval(lastUsedPollers.get(projectId));
   lastUsedPollers.delete(projectId);
+}
+
+// --- PR 3: Sleep / Lock-Screen Background Polling Suspension ---
+// Pauses scheduled background polling timers (lsof, live-app, last-used, and
+// the inactivity reminder interval) while the Mac is asleep or screen-locked,
+// without disturbing active watchers, continuation snapshots, or explicit
+// scan/package actions. Overlapping suspend + lock-screen reasons keep timers
+// paused until all active reasons clear, then trigger one catch-up pass and
+// re-arm intervals without creating duplicate timers.
+const BACKGROUND_POLLING_SUSPEND_REASONS = new Set(['suspend', 'lock-screen']);
+const backgroundPollingSuspendReasons = new Set();
+const activeBackgroundPollers = new Map(); // projectId -> { lsof?, ps?, lastUsed? }
+let inactivityCheckerDesired = false;
+let powerMonitorPollingListenersInstalled = false;
+
+function isBackgroundPollingSuspended() {
+  return backgroundPollingSuspendReasons.size > 0;
+}
+
+function hasActiveBackgroundPoller(projectId, kind) {
+  const entry = activeBackgroundPollers.get(projectId);
+  return Boolean(entry && Object.prototype.hasOwnProperty.call(entry, kind));
+}
+
+function registerActiveBackgroundPoller(projectId, kind, activationToken = null) {
+  let entry = activeBackgroundPollers.get(projectId);
+  if (!entry) {
+    entry = {};
+    activeBackgroundPollers.set(projectId, entry);
+  }
+  entry[kind] = { activationToken };
+}
+
+function unregisterActiveBackgroundPoller(projectId, kind) {
+  const entry = activeBackgroundPollers.get(projectId);
+  if (!entry) return;
+  delete entry[kind];
+  if (Object.keys(entry).length === 0) {
+    activeBackgroundPollers.delete(projectId);
+  }
+}
+
+function clearAllActiveBackgroundPollers() {
+  activeBackgroundPollers.clear();
+}
+
+function clearWatcherStartupTimer(projectId, kind) {
+  const key = `${projectId}:${kind}`;
+  const timerId = watcherStartupTimers.get(key);
+  if (timerId !== undefined) {
+    clearTimeout(timerId);
+    watcherStartupTimers.delete(key);
+  }
+}
+
+function invokeBackgroundCatchUpPoll(fn) {
+  try {
+    Promise.resolve(fn()).catch(() => {});
+  } catch (_) {
+    // Keep remaining project pollers resuming even if one catch-up throws.
+  }
+}
+
+function pauseActiveBackgroundPollerTimers() {
+  for (const projectId of activeBackgroundPollers.keys()) {
+    clearWatcherStartupTimer(projectId, 'lsof');
+    clearWatcherStartupTimer(projectId, 'live-app');
+    clearWatcherStartupTimer(projectId, 'last-used');
+  }
+  for (const [projectId, intervalId] of [...lsofPollers.entries()]) {
+    clearWatcherStartupTimer(projectId, 'lsof');
+    if (intervalId !== undefined && intervalId !== null) clearInterval(intervalId);
+    lsofPollers.delete(projectId);
+  }
+  for (const [projectId, intervalId] of [...psPollers.entries()]) {
+    clearWatcherStartupTimer(projectId, 'live-app');
+    if (intervalId !== undefined && intervalId !== null) clearInterval(intervalId);
+    psPollers.delete(projectId);
+  }
+  psPollerStarting.clear();
+  for (const [projectId, intervalId] of [...lastUsedPollers.entries()]) {
+    clearWatcherStartupTimer(projectId, 'last-used');
+    if (intervalId !== undefined && intervalId !== null) clearInterval(intervalId);
+    lastUsedPollers.delete(projectId);
+  }
+  if (typeof inactivityCheckerInterval !== 'undefined' && inactivityCheckerInterval) {
+    clearInterval(inactivityCheckerInterval);
+    inactivityCheckerInterval = null;
+  }
+}
+
+function suspendBackgroundPolling(reason) {
+  if (!BACKGROUND_POLLING_SUSPEND_REASONS.has(reason)) return false;
+  const wasSuspended = backgroundPollingSuspendReasons.size > 0;
+  backgroundPollingSuspendReasons.add(reason);
+  if (wasSuspended) return false;
+  pauseActiveBackgroundPollerTimers();
+  return true;
+}
+
+function resumeBackgroundPolling(reason) {
+  if (!BACKGROUND_POLLING_SUSPEND_REASONS.has(reason)) return false;
+  if (!backgroundPollingSuspendReasons.delete(reason)) return false;
+  if (backgroundPollingSuspendReasons.size > 0) return false;
+
+  if (inactivityCheckerDesired && typeof startInactivityChecker === 'function' && (typeof inactivityCheckerInterval === 'undefined' || !inactivityCheckerInterval)) {
+    startInactivityChecker();
+  }
+
+  for (const projectId of [...activeBackgroundPollers.keys()]) {
+    if (isBackgroundPollingSuspended()) return false;
+    const entry = activeBackgroundPollers.get(projectId);
+    if (entry && entry.lsof && !lsofPollers.has(projectId)) {
+      const { activationToken } = entry.lsof;
+      const intervalId = setInterval(() => pollLsofForProject(projectId, activationToken), LSOF_POLL_MS);
+      lsofPollers.set(projectId, intervalId);
+      invokeBackgroundCatchUpPoll(() => pollLsofForProject(projectId, activationToken));
+    }
+
+    if (isBackgroundPollingSuspended()) return false;
+    const afterLsof = activeBackgroundPollers.get(projectId);
+    if (afterLsof && afterLsof.ps && !psPollers.has(projectId)) {
+      const { activationToken } = afterLsof.ps;
+      const intervalId = setInterval(() => pollPsForProject(projectId, activationToken), PS_POLL_INTERVAL_MS);
+      psPollers.set(projectId, intervalId);
+      invokeBackgroundCatchUpPoll(() => pollPsForProject(projectId, activationToken));
+    }
+
+    if (isBackgroundPollingSuspended()) return false;
+    const afterPs = activeBackgroundPollers.get(projectId);
+    if (afterPs && afterPs.lastUsed && !lastUsedPollers.has(projectId)) {
+      const { activationToken } = afterPs.lastUsed;
+      const poll = () => pollLastUsedForProject(projectId, activationToken);
+      lastUsedPollers.set(projectId, setInterval(poll, LAST_USED_POLL_MS));
+      invokeBackgroundCatchUpPoll(poll);
+    }
+  }
+  return true;
+}
+
+function installPowerMonitorBackgroundPollingListeners(monitor = powerMonitor) {
+  if (powerMonitorPollingListenersInstalled) return false;
+  if (!monitor || typeof monitor.on !== 'function') return false;
+  powerMonitorPollingListenersInstalled = true;
+  monitor.on('suspend', () => suspendBackgroundPolling('suspend'));
+  monitor.on('resume', () => resumeBackgroundPolling('suspend'));
+  monitor.on('lock-screen', () => suspendBackgroundPolling('lock-screen'));
+  monitor.on('unlock-screen', () => resumeBackgroundPolling('lock-screen'));
+  return true;
 }
 
 // --- Scan-on-Open: per-format asset extractors ---
@@ -34857,6 +35039,12 @@ function closeInactivityPrompts() {
 }
 
 function startInactivityChecker() {
+  if (typeof inactivityCheckerDesired !== 'undefined') inactivityCheckerDesired = true;
+  if (inactivityCheckerInterval) {
+    clearInterval(inactivityCheckerInterval);
+    inactivityCheckerInterval = null;
+  }
+  if (typeof isBackgroundPollingSuspended === 'function' && isBackgroundPollingSuspended()) return;
   inactivityCheckerInterval = setInterval(() => {
     if (!accountSession?.canUseWorkspace()) return;
     const projects = getProjects();
@@ -43179,6 +43367,7 @@ registerTrustedIpcHandler('projects:delete-all', () => {
     clearInterval(intervalId);
   }
   lastUsedPollers.clear();
+  clearAllActiveBackgroundPollers();
   lastFileActivity.clear();
   inactivityNotified.clear();
   watchingActivationTokens.clear();
@@ -43698,6 +43887,15 @@ app.whenReady().then(async () => {
     console.warn('[crate][figma] resume listener unavailable:', redactFigmaLogText(e && e.message));
   }
 
+  // PR 3: Pause scheduled background watcher polling during Mac sleep and
+  // screen lock, resuming with catch-up on wake/unlock without altering
+  // explicit scans, packaging, or battery policy.
+  try {
+    installPowerMonitorBackgroundPollingListeners(powerMonitor);
+  } catch (e) {
+    console.warn('[crate][watcher] sleep/lock polling listener unavailable:', redactFigmaLogText(e && e.message));
+  }
+
   try {
     startupPhaseJournal.mark(
       configureFigmaCredentialStorage()
@@ -43847,12 +44045,15 @@ app.on('before-quit', () => {
     clearInterval(intervalId);
   }
   lastUsedPollers.clear();
+  clearAllActiveBackgroundPollers();
+  backgroundPollingSuspendReasons.clear();
   // v2.2.2: Clean up scan-on-open state
   scannedDesignFiles.clear();
   designFilePids.clear();
   disposeAddFilesWorkerPool();
   projectIpcDeltaBridge.clearAll();
   // C4: Clean up inactivity checker
+  inactivityCheckerDesired = false;
   if (inactivityCheckerInterval) {
     clearInterval(inactivityCheckerInterval);
     inactivityCheckerInterval = null;
