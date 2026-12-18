@@ -1445,13 +1445,16 @@ test('Round 2 B3a: resumeBackgroundPolling clears nativeWatcherBridge 500ms snap
     onLastUsed('/Users/test/Desktop/wake-native.png', h.clock.now());
 
     // Simulate a Package or permitted process inquiry populating the 500ms native snapshot cache immediately before unlock.
-    const preUnlockQuery = nativeBridge.getNativeProcessSnapshot(3000, { client: fakeClient, now: () => h.clock.now() });
+    // Use the default Date.now clock (matching getNativeRunningDesignApps) so a stale cache hit would occur without eviction.
+    const preUnlockQuery = nativeBridge.getNativeProcessSnapshot(3000, { client: fakeClient });
     if (!holdInitialPromise) {
       await preUnlockQuery;
+      // Control check: without eviction, a second immediate query reuses the cached snapshot (still 1 helper call).
+      await bridgeAdapter.getNativeRunningDesignApps(['Photoshop'], 3000);
     } else {
       await settleMicrotasks();
     }
-    assert.equal(helperCalls, 1, 'pre-unlock query populated native bridge cache');
+    assert.equal(helperCalls, 1, 'pre-unlock query populated native bridge cache and reused it before unlock');
 
     // Change real app state and unlock within the 500ms TTL window.
     currentApps = postUnlockApps;
@@ -1582,4 +1585,174 @@ test('Round 2 B3b: pre-lock in-flight mdfind returning after unlock + fresh fals
     assert.equal(predicateDuringRefresh, false, 'locator refresh predicate must reject stale wake epoch / false eligibility');
     assert.deepEqual(h.staged, [], 'stale Spotlight must not stage after locator refresh completes');
   }
+});
+
+test('Round 3 B4: persistent getProjectByIdFast throw in production pollPsForProjectCore bounds wake retries and preserves event-loop progress', async () => {
+  const P = 'proj-r3-b4';
+  const TOKEN = 701;
+  const clock = createManualClock();
+  const powerMonitor = new EventEmitter();
+  const account = { allowed: true, generation: 1, identity: 'account-a' };
+  const accountSession = {
+    get generation() { return account.generation; },
+    canUseWorkspace: () => account.allowed,
+    snapshot: () => ({ identity: { id: account.identity } }),
+  };
+
+  let readAttempts = 0;
+  let shouldThrowRead = false;
+  let operationErrors = 0;
+  const noop = () => {};
+  const projectRecord = { id: P, status: 'watching', watchStartedAt: clock.now() - 5000, files: [], pendingFiles: [] };
+
+  const PROD_B4_SOURCE = [
+    ...[
+      'watcherCoordinators',
+      'watcherStartupTimers',
+      'watcherDeferredOperations',
+      'watcherDeferredTimers',
+      'BACKGROUND_WATCHER_BUDGET_MS',
+      'BACKGROUND_WATCHER_DRAIN_TIMEOUT_MS',
+      'MAX_DEFERRED_WATCHER_OPERATIONS_PER_PROJECT',
+      'runningSaveScans',
+      'heldSaveEvents',
+      'heldSaveRetryTimers',
+      'HELD_SAVE_RETRY_MS',
+      'scanOnSaveTimers',
+      'scanOnSavePresentationTimers',
+      'scanOnSaveIllustratorTimers',
+      'lsofPollers',
+      'lsofInProgress',
+      'lsofIdleWaiters',
+      'designAppRunningCache',
+      'LSOF_POLL_MS',
+      'psPollers',
+      'LIVE_APP_REFRESH_INTERVAL_MS',
+      'PS_POLL_INTERVAL_MS',
+      'psInProgress',
+      'psInProgressEntries',
+      'lastUsedPollers',
+      'LAST_USED_POLL_MS',
+    ].map(constant),
+    ...[
+      'createWatcherCoordinator',
+      'getWatcherCoordinator',
+      'activateWatcherCoordinator',
+      'pauseWatcherCoordinatorForPackage',
+      'resumeWatcherCoordinatorAfterPackage',
+      'cancelWatcherCoordinator',
+      'flushSaveScansForPackage',
+      'clearHeldSaveEvents',
+      'replayHeldSaveEvents',
+      'clearDeferredWatcherOperations',
+      'deferWatcherOperation',
+      'scheduleDeferredWatcherOperation',
+      'scheduleWatcherStartupTimer',
+      'runBackgroundWatcherOperation',
+      'captureAccountAuthorization',
+      'captureAccountCurrent',
+      'isActiveWatchingProject',
+      'createPsInProgressEntry',
+      'clearPsInProgressEntry',
+      'clearAllPsInProgressEntries',
+      'pollPsForProjectCore',
+      'pollPsForProject',
+      'startPsPolling',
+      'stopPsPolling',
+    ].map(fn),
+    between(
+      '\n// --- PR 3: Sleep / Lock-Screen Background Polling Suspension ---',
+      '\nfunction installPowerMonitorBackgroundPollingListeners(monitor = powerMonitor) {'
+    ).replace(/\nfunction installPowerMonitorBackgroundPollingListeners\(monitor = powerMonitor\) \{$/, ''),
+    fn('installPowerMonitorBackgroundPollingListeners'),
+  ].join('\n');
+
+  const ctx = vm.createContext({
+    Map,
+    Set,
+    WeakMap,
+    Promise,
+    Object,
+    Array,
+    Error,
+    Date: Object.assign(function (...args) {
+      return args.length === 0 ? new Date(clock.now()) : new Date(...args);
+    }, { now: () => clock.now() }),
+    console: {
+      log: noop,
+      warn: noop,
+      error: (msg) => {
+        if (typeof msg === 'string' && msg.includes('operation-error')) operationErrors += 1;
+      },
+    },
+    setTimeout: clock.setTimeout,
+    setInterval: clock.setInterval,
+    clearTimeout: clock.clear,
+    clearInterval: clock.clear,
+    powerMonitor,
+    accountSession,
+    store: undefined,
+    verifiedLiveAppStatuses: new WeakMap(),
+    LIVE_APP_INITIAL_REFRESH_DELAY_MS: 500,
+    psPollerStarting: new Set(),
+    illustratorContinuationSnapshots: new Map(),
+    watchingActivationTokens: new Map([[P, TOKEN]]),
+    liveAppDiagnosticLogTimestamps: new Map(),
+    getProjects: () => [projectRecord],
+    getProjectByIdFast: () => {
+      readAttempts += 1;
+      if (readAttempts > 50) throw new Error('SAFETY_CAP_EXCEEDED');
+      if (shouldThrowRead) throw new Error('SQLITE_BUSY: synthetic normalization write failure');
+      return null; // harmless no-op when healthy during setup
+    },
+    clearIllustratorContinuationSnapshot: noop,
+    clearCurrentSessionFilesystemEvidence: noop,
+    logLiveAppDiagnostic: noop,
+    recordLiveAppStatusBreadcrumb: noop,
+    waitForLsofIdle: async () => {},
+  });
+
+  vm.runInContext(`
+    ${PROD_B4_SOURCE}
+    globalThis.b4 = {
+      activateWatcherCoordinator,
+      runBackgroundWatcherOperation,
+      startPsPolling,
+      installPowerMonitorBackgroundPollingListeners,
+      pendingWakeCatchUps,
+    };
+  `, ctx);
+
+  ctx.b4.installPowerMonitorBackgroundPollingListeners(powerMonitor);
+  ctx.b4.activateWatcherCoordinator(P);
+
+  // Register live-app poller and hold an unrelated coordinator ticket across lock -> unlock.
+  const holdGate = createGate();
+  ctx.b4.startPsPolling(P, TOKEN);
+  const heldTicket = ctx.b4.runBackgroundWatcherOperation(P, 'chokidar-change', async () => {
+    await holdGate.promise;
+  }, { operationKey: 'chokidar-change:/tmp/a.psd' });
+
+  powerMonitor.emit('lock-screen');
+  shouldThrowRead = true;
+  powerMonitor.emit('unlock-screen');
+
+  // While coordinator ticket is held, obligation stays retained (genuine deferral preserved).
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(readAttempts, 0, 'deferred behind held ticket');
+  assert.equal(ctx.b4.pendingWakeCatchUps.has(P), true, 'obligation retained during genuine deferral');
+
+  // Release ticket -> production pollPsForProjectCore is admitted, consumes wake obligation before getProjectByIdFast throws,
+  // and does NOT spin in an unbounded microtask retry loop.
+  holdGate.release();
+  await heldTicket;
+
+  let immediateFired = false;
+  await new Promise(resolve => setImmediate(() => { immediateFired = true; resolve(); }));
+  await settleMicrotasks();
+
+  assert.equal(immediateFired, true, 'event loop progressed without microtask starvation');
+  assert.equal(readAttempts, 1, 'persistent getProjectByIdFast failure attempted exactly once on wake');
+  assert.equal(operationErrors, 1, 'logged single operation-error without spinning');
+  assert.equal(ctx.b4.pendingWakeCatchUps.has(P), false, 'obligation cleared after admitted attempt threw');
 });

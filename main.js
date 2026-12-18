@@ -15080,6 +15080,13 @@ async function runBackgroundWatcherOperation(projectId, kind, work, {
     result = await work(ticket.generation);
   } catch {
     console.error(`[crate][watcher] ${kind} operation failed: operation-error`);
+    if (
+      typeof deletePendingWakeCatchUp === 'function' &&
+      typeof isPeriodicBackgroundCoordinatorOperation === 'function' &&
+      isPeriodicBackgroundCoordinatorOperation(kind, operationKey)
+    ) {
+      deletePendingWakeCatchUp(projectId, kind === 'live-app' ? 'ps' : 'lastUsed');
+    }
     result = { skipped: true, reason: 'operation-error' };
   } finally {
     const elapsedMs = Date.now() - ticket.startedAt;
@@ -27713,6 +27720,13 @@ function createInDesignLiveEvidenceRecords(projectId, activeState, project = nul
 async function pollPsForProjectCore(projectId, activationToken = null, watcherGeneration = null, accountCurrent = captureAccountCurrent()) {
   if (psInProgress.has(projectId)) return;
   if (!accountCurrent()) { clearIllustratorContinuationSnapshot(projectId, activationToken); return; }
+  if (
+    (typeof isBackgroundPollingSuspended !== 'function' || !isBackgroundPollingSuspended()) &&
+    typeof consumePendingWakeCatchUp === 'function' &&
+    typeof getBackgroundPollingWakeEpoch === 'function'
+  ) {
+    consumePendingWakeCatchUp(projectId, 'ps', activationToken, getBackgroundPollingWakeEpoch());
+  }
   // Checked after every wait below, before anything is recorded or published.
   // The SQLite status mirror and activation token answer this liveness
   // question without decoding the entire project after each app query.
@@ -27725,17 +27739,7 @@ async function pollPsForProjectCore(projectId, activationToken = null, watcherGe
     ? store.captureProjectReader(projectId, verified.revision)
     : null;
   let project = readSnapshot ? null : getProjectByIdFast(projectId);
-  if (!readSnapshot && !project) {
-    if (
-      (typeof isBackgroundPollingSuspended !== 'function' || !isBackgroundPollingSuspended()) &&
-      typeof consumePendingWakeCatchUp === 'function' &&
-      typeof getBackgroundPollingWakeEpoch === 'function'
-    ) {
-      consumePendingWakeCatchUp(projectId, 'ps', activationToken, getBackgroundPollingWakeEpoch());
-    }
-    clearIllustratorContinuationSnapshot(projectId, activationToken);
-    return;
-  }
+  if (!readSnapshot && !project) { clearIllustratorContinuationSnapshot(projectId, activationToken); return; }
   if (!isActiveWatchingProject(projectId, activationToken)) {
     clearIllustratorContinuationSnapshot(projectId, activationToken);
     if (activationToken !== null) return;
@@ -27752,13 +27756,6 @@ async function pollPsForProjectCore(projectId, activationToken = null, watcherGe
   }
 
   psInProgress.add(projectId);
-  if (
-    (typeof isBackgroundPollingSuspended !== 'function' || !isBackgroundPollingSuspended()) &&
-    typeof consumePendingWakeCatchUp === 'function' &&
-    typeof getBackgroundPollingWakeEpoch === 'function'
-  ) {
-    consumePendingWakeCatchUp(projectId, 'ps', activationToken, getBackgroundPollingWakeEpoch());
-  }
   const inProgressEntry = createPsInProgressEntry(activationToken);
   psInProgressEntries.set(projectId, inProgressEntry);
   logLiveAppDiagnostic(projectId, 'poll-fired', `live app evidence refresh fired for project ${projectId}`);
