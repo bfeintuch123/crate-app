@@ -102,11 +102,11 @@ function processEligibilityDefinitions() {
     extractTopLevelConst('DESIGN_APP_PROCESS_IDENTITIES', ']);'),
     extractTopLevelConst('DESIGN_APP_PROCESS_KEYWORDS', ');'),
     extractTopLevelConst('FIGMA_AGENT_EXACT_EXECUTABLE_PATH_RE', ';'),
-    extractTopLevelConst('FIGMA_AGENT_COMMAND_LINE_PATTERNS', ']);'),
     extractTopLevelFunction('isExcludedBackgroundAgentProcessCommand'),
-    extractTopLevelFunction('isEligibleDesignAppProcessCommand'),
     extractTopLevelFunction('filterEligibleNativeRunningApps'),
+    extractTopLevelConst('PRESENTATION_PROCESS_APP_FAMILIES', ']);'),
     extractTopLevelFunction('getDesignAppProcessIdentity'),
+    extractTopLevelFunction('isAllowedLsofPathForApp'),
   ].join('\n');
 }
 
@@ -120,6 +120,9 @@ const FIGMA_AGENT_ROOT_CMD = '/FigmaAgent.app/Contents/MacOS/figma_agent';
 const FIGMA_AGENT_ROOT_LEGACY_CMD = '/FigmaAgent.app/Contents/MacOS/FigmaAgent';
 const FIGMA_AGENT_BUNDLED_CMD = '/Applications/Figma.app/Contents/Resources/FigmaAgent.app/Contents/MacOS/figma_agent';
 const FIGMA_AGENT_HELPER_CMD = '/Applications/FigmaAgent.app/Contents/MacOS/FigmaAgent Helper';
+const FIGMA_AGENT_HYPHEN_HELPER_CMD = '/Applications/FigmaAgent.app/Contents/MacOS/FigmaAgent - Helper';
+const FIGMA_AGENT_HYPHEN_PARENT_CMD = 'FigmaAgent - Backup/Figma.app/Contents/MacOS/Figma';
+const FIGMA_AGENT_TRAILING_SPACE_CMD = `${FIGMA_AGENT_REAL_CMD} `;
 const FIGMA_DAEMON_CMD = '/Users/synthetic-designer/Library/Application Support/Figma/FigmaDaemon.app/Contents/MacOS/FigmaDaemon';
 const FIGMA_DAEMON_EQ_ARG_CMD = '/usr/local/bin/FigmaDaemon --agent=/Applications/FigmaAgent.app/Contents/MacOS/figma_agent';
 const FIGMA_NODE_EQ_ARG_CMD = '/opt/Figma/figma-node --agent=/Applications/FigmaAgent.app/Contents/MacOS/figma_agent';
@@ -127,16 +130,16 @@ const SKETCH_EQ_ARG_CMD = '/usr/local/bin/Sketch --open=/Applications/FigmaAgent
 const SKETCH_REL_ARG_CMD = '/usr/local/bin/Sketch rel/FigmaAgent.app/Contents/MacOS/figma_agent';
 
 // ---------------------------------------------------------------------------
-// 1. Confirmed FigmaAgent exclusion — exact executable path vs /bin/ps line
-//    (Site 1: getDesignAppProcessIdentity + B1 edge cases)
+// 1. Native-only FigmaAgent exclusion & flattened /bin/ps preservation
+//    (Site 1: isExcludedBackgroundAgentProcessCommand & getDesignAppProcessIdentity)
 // ---------------------------------------------------------------------------
 
-test('exact executable paths vs flattened /bin/ps command lines: B1 reproductions, root bundle, FigmaAgent Helper, and conservative handling', () => {
-  const context = { Object, Map, Array };
+test('native exactExecutablePath excludes confirmed FigmaAgent only; flattened /bin/ps rows are never excluded', () => {
+  const context = { Object, Set, Map, Array };
   vm.createContext(context);
   vm.runInContext(processEligibilityDefinitions(), context);
 
-  // Native proc_pidpath (exactExecutablePath: true): exact executable path only
+  // Verified native proc_pidpath (exactExecutablePath: true): exclude exact confirmed binaries only
   const exactExclude = [
     FIGMA_AGENT_ROOT_CMD,
     FIGMA_AGENT_ROOT_LEGACY_CMD,
@@ -150,10 +153,13 @@ test('exact executable paths vs flattened /bin/ps command lines: B1 reproduction
     assert.equal(context.getDesignAppProcessIdentity(cmd, { exactExecutablePath: true }), null, `exact identity must be null: ${cmd}`);
   }
 
+  // Verified native proc_pidpath: distinct executables (including hyphenated names & trailing spaces) stay eligible as figma
   const exactKeep = [
     FIGMA_AGENT_HELPER_CMD,
+    FIGMA_AGENT_HYPHEN_HELPER_CMD,
+    `/${FIGMA_AGENT_HYPHEN_PARENT_CMD}`,
     '/Users/synthetic-designer/Library/Application Support/Figma/FigmaAgent.app/Contents/MacOS/figma_agent Helper',
-    `${FIGMA_AGENT_REAL_CMD} `,
+    FIGMA_AGENT_TRAILING_SPACE_CMD,
     `${FIGMA_AGENT_REAL_CMD} --port 44950`,
     FIGMA_CMD,
     FIGMA_HELPER_CMD,
@@ -165,90 +171,71 @@ test('exact executable paths vs flattened /bin/ps command lines: B1 reproduction
   ];
   for (const cmd of exactKeep) {
     assert.equal(context.isExcludedBackgroundAgentProcessCommand(cmd, { exactExecutablePath: true }), false, `exact must keep: ${cmd}`);
-    assert.ok(context.getDesignAppProcessIdentity(cmd, { exactExecutablePath: true }), `exact identity must resolve: ${cmd}`);
+    const identity = context.getDesignAppProcessIdentity(cmd, { exactExecutablePath: true });
+    assert.equal(identity?.appFamily, 'figma', `exact identity must classify as figma: ${cmd}`);
   }
 
-  // Flattened /bin/ps command line (exactExecutablePath: false)
-  const psExclude = [
-    FIGMA_AGENT_ROOT_CMD,
-    `${FIGMA_AGENT_ROOT_CMD} --port 44950`,
-    FIGMA_AGENT_ROOT_LEGACY_CMD,
-    FIGMA_AGENT_REAL_CMD,
-    `${FIGMA_AGENT_REAL_CMD} --port 44950`,
-    '/Library/Application Support/Figma/FigmaAgent.app/Contents/MacOS/figma_agent',
-    FIGMA_AGENT_BUNDLED_CMD,
-    'figma_agent',
-    'figma_agent --port 44950',
-    'FigmaAgent',
-    'FigmaAgent -v',
-  ];
-  for (const cmd of psExclude) {
-    assert.equal(context.isExcludedBackgroundAgentProcessCommand(cmd, { exactExecutablePath: false }), true, `ps must exclude: ${cmd}`);
-    assert.equal(context.isEligibleDesignAppProcessCommand(cmd, context.DESIGN_APP_PROCESS_KEYWORDS, { exactExecutablePath: false }), false);
-    assert.equal(context.getDesignAppProcessIdentity(cmd), null, `ps identity must be null: ${cmd}`);
-  }
-
-  // Every Astra B1 reproduction + ambiguous /bin/ps command lines MUST be kept
-  const psKeep = [
+  // Flattened /bin/ps rows (exactExecutablePath: false or omitted): NEVER excluded
+  const psAllPreserved = [
+    FIGMA_AGENT_HYPHEN_HELPER_CMD,
+    FIGMA_AGENT_HYPHEN_PARENT_CMD,
+    FIGMA_AGENT_TRAILING_SPACE_CMD,
+    FIGMA_AGENT_HELPER_CMD,
     FIGMA_DAEMON_EQ_ARG_CMD,
     FIGMA_NODE_EQ_ARG_CMD,
     SKETCH_EQ_ARG_CMD,
     SKETCH_REL_ARG_CMD,
-    FIGMA_AGENT_HELPER_CMD,
-    'FigmaAgent Helper',
     FIGMA_CMD,
     FIGMA_HELPER_CMD,
     FIGMA_DAEMON_CMD,
-    'FigmaDaemon',
-    '/Applications/Figma.app/Contents/MacOS/Figma --open /tmp/FigmaAgent Project.fig',
-    '/Applications/Figma.app/Contents/MacOS/Figma --open /tmp/figma_agent.fig',
-    '/Applications/FigmaAgent Beta/Figma.app/Contents/MacOS/Figma',
-    '/Applications/FigmaAgent.app/Contents/MacOS/Figma',
-    `/Applications/Figma.app/Contents/MacOS/Figma ${FIGMA_AGENT_REAL_CMD}`,
-    `/Applications/Visual Studio Code.app/Contents/MacOS/Electron ${FIGMA_AGENT_REAL_CMD}`,
-    // Ambiguous space in /Users/<name> on flattened /bin/ps is preserved conservatively
+    FIGMA_AGENT_REAL_CMD,
+    `${FIGMA_AGENT_REAL_CMD} --port 44950`,
+    FIGMA_AGENT_ROOT_CMD,
+    FIGMA_AGENT_ROOT_LEGACY_CMD,
     FIGMA_AGENT_SPACED_USER_CMD,
-    '/Users/synthetic-designer/Library/Application Support/Figma/MyFigmaAgent.app/Contents/MacOS/figma_agent',
-    '/Users/synthetic-designer/Library/Application Support/Figma/FigmaAgent.app/Contents/MacOS/figma_agent_wrapper',
+    'FigmaAgent',
+    'FigmaAgent -v',
   ];
-  for (const cmd of psKeep) {
-    assert.equal(context.isExcludedBackgroundAgentProcessCommand(cmd, { exactExecutablePath: false }), false, `ps must keep: ${cmd}`);
-    assert.equal(context.isEligibleDesignAppProcessCommand(cmd, context.DESIGN_APP_PROCESS_KEYWORDS, { exactExecutablePath: false }), true, `ps must remain eligible: ${cmd}`);
-    assert.ok(context.getDesignAppProcessIdentity(cmd), `ps identity must resolve: ${cmd}`);
+  for (const cmd of psAllPreserved) {
+    assert.equal(context.isExcludedBackgroundAgentProcessCommand(cmd, { exactExecutablePath: false }), false, `ps must never exclude: ${cmd}`);
+    assert.equal(context.isExcludedBackgroundAgentProcessCommand(cmd), false, `default must never exclude: ${cmd}`);
+    assert.ok(context.getDesignAppProcessIdentity(cmd), `ps identity must remain intact: ${cmd}`);
   }
-
-  assert.equal(context.isExcludedBackgroundAgentProcessCommand(`/usr/bin/open ${FIGMA_AGENT_REAL_CMD}`), false);
-  assert.equal(context.isExcludedBackgroundAgentProcessCommand('/opt/Figma/figma-node'), false);
+  assert.equal(context.isExcludedBackgroundAgentProcessCommand('figma_agent', { exactExecutablePath: false }), false);
+  assert.equal(context.isExcludedBackgroundAgentProcessCommand('figma_agent --port 44950'), false);
 });
 
 // ---------------------------------------------------------------------------
-// 2. Site 2: getRunningDesignAppPids (native + /bin/ps + malformed fallback)
+// 2. Site 2: getRunningDesignAppPids (native exclusion + provenance + /bin/ps parity)
 // ---------------------------------------------------------------------------
 
-test('Site 2 (getRunningDesignAppPids): handles root bundle, FigmaAgent Helper, = args, and malformed native fallback', async () => {
+test('Site 2 (getRunningDesignAppPids): excludes FigmaAgent on native path with provenance and preserves all /bin/ps fallback rows', async () => {
   let nativeResult = {
-    pids: [10, 11, 12, 13, 14, 15, 16],
+    pids: [10, 11, 12, 13, 14, 15, 16, 17, 18],
     pidToCmd: new Map([
       [10, FIGMA_AGENT_REAL_CMD],
       [11, FIGMA_AGENT_ROOT_CMD],
       [12, FIGMA_AGENT_SPACED_USER_CMD],
       [13, FIGMA_AGENT_HELPER_CMD],
-      [14, FIGMA_CMD],
-      [15, FIGMA_DAEMON_CMD],
-      [16, '/Applications/FigmaAgent Beta/Figma.app/Contents/MacOS/Figma'],
+      [14, FIGMA_AGENT_HYPHEN_HELPER_CMD],
+      [15, FIGMA_AGENT_TRAILING_SPACE_CMD],
+      [16, FIGMA_CMD],
+      [17, FIGMA_DAEMON_CMD],
+      [18, `/${FIGMA_AGENT_HYPHEN_PARENT_CMD}`],
     ]),
   };
   let useNative = true;
   let psStdout = [
     `10 ${FIGMA_AGENT_REAL_CMD} --port 44950`,
     `11 ${FIGMA_AGENT_ROOT_CMD}`,
-    '12 figma_agent',
-    `13 ${FIGMA_AGENT_HELPER_CMD}`,
-    `14 ${FIGMA_DAEMON_EQ_ARG_CMD}`,
-    `15 ${FIGMA_NODE_EQ_ARG_CMD}`,
-    `16 ${SKETCH_EQ_ARG_CMD}`,
-    `17 ${SKETCH_REL_ARG_CMD}`,
-    `18 ${FIGMA_CMD}`,
+    `12 ${FIGMA_AGENT_HYPHEN_HELPER_CMD}`,
+    `13 ${FIGMA_AGENT_HYPHEN_PARENT_CMD}`,
+    `14 ${FIGMA_AGENT_HELPER_CMD}`,
+    `15 ${FIGMA_DAEMON_EQ_ARG_CMD}`,
+    `16 ${FIGMA_NODE_EQ_ARG_CMD}`,
+    `17 ${SKETCH_EQ_ARG_CMD}`,
+    `18 ${SKETCH_REL_ARG_CMD}`,
+    `19 ${FIGMA_CMD}`,
   ].join('\n');
 
   const context = {
@@ -267,37 +254,42 @@ test('Site 2 (getRunningDesignAppPids): handles root bundle, FigmaAgent Helper, 
     extractTopLevelFunction('getRunningDesignAppPids'),
   ].join('\n'), context);
 
-  const query = () => new Promise(resolve => context.getRunningDesignAppPids((pids, pidToCmd) => resolve({ pids, pidToCmd })));
+  const query = () => new Promise(resolve => context.getRunningDesignAppPids((pids, pidToCmd, meta) => resolve({ pids, pidToCmd, meta })));
 
-  // Native: excludes 10, 11 (root bundle), 12 (spaced user path); keeps 13 (FigmaAgent Helper) + 14-16
+  // Native: excludes 10, 11, 12; retains 13-18 including hyphenated & trailing-space executables; passes exactExecutablePath: true
   const nativeMixed = await query();
-  assert.deepEqual([...nativeMixed.pids], [13, 14, 15, 16]);
+  assert.deepEqual([...nativeMixed.pids], [13, 14, 15, 16, 17, 18]);
+  assert.equal(nativeMixed.meta.exactExecutablePath, true);
 
-  // Native with only confirmed FigmaAgent variants -> empty
+  // Native with only confirmed FigmaAgent variants -> empty with exactExecutablePath: true
   nativeResult = { pids: [10, 11], pidToCmd: new Map([[10, FIGMA_AGENT_REAL_CMD], [11, FIGMA_AGENT_ROOT_CMD]]) };
   const nativeAgentOnly = await query();
   assert.deepEqual([...nativeAgentOnly.pids], []);
+  assert.equal(nativeAgentOnly.meta.exactExecutablePath, true);
 
-  // Malformed native result (missing pids array) falls back to /bin/ps rather than reporting empty
+  // Malformed native result (missing pids array) falls back to /bin/ps with exactExecutablePath: false and preserves every row
   nativeResult = { pids: null, pidToCmd: new Map() };
   const fallbackFromMalformed = await query();
-  assert.deepEqual([...fallbackFromMalformed.pids], [13, 14, 15, 16, 17, 18]);
+  assert.deepEqual([...fallbackFromMalformed.pids], [10, 11, 12, 13, 14, 15, 16, 17, 18, 19]);
+  assert.equal(fallbackFromMalformed.meta.exactExecutablePath, false);
 
-  // Legacy /bin/ps: excludes 10, 11, 12; keeps 13 (FigmaAgent Helper), 14-17 (= and rel args), 18 (Figma)
+  // Legacy /bin/ps: never excludes any design-app row (including B1 hyphenated executable/parent & = args)
   useNative = false;
   const psMixed = await query();
-  assert.deepEqual([...psMixed.pids], [13, 14, 15, 16, 17, 18]);
+  assert.deepEqual([...psMixed.pids], [10, 11, 12, 13, 14, 15, 16, 17, 18, 19]);
+  assert.equal(psMixed.meta.exactExecutablePath, false);
 
-  psStdout = `10 ${FIGMA_AGENT_REAL_CMD}\n11 ${FIGMA_AGENT_ROOT_CMD}\n12 figma_agent\n`;
-  const psAgentOnly = await query();
-  assert.deepEqual([...psAgentOnly.pids], []);
+  psStdout = `17 ${FIGMA_AGENT_HYPHEN_HELPER_CMD}\n18 ${FIGMA_AGENT_HYPHEN_PARENT_CMD}\n`;
+  const psHyphenOnly = await query();
+  assert.deepEqual([...psHyphenOnly.pids], [17, 18]);
+  assert.equal(psHyphenOnly.meta.exactExecutablePath, false);
 });
 
 // ---------------------------------------------------------------------------
-// 3. Site 3: isFileOpenByDesignApp (native + /bin/ps)
+// 3. Site 3: isFileOpenByDesignApp (native exclusion + /bin/ps parity)
 // ---------------------------------------------------------------------------
 
-test('Site 3 (isFileOpenByDesignApp): excludes root/standard figma_agent while keeping FigmaAgent Helper and = arg editors', async () => {
+test('Site 3 (isFileOpenByDesignApp): excludes confirmed native FigmaAgent while preserving hyphenated native & all /bin/ps rows', async () => {
   const targetFile = `${HOME}/Desktop/design.fig`;
   let useNative = true;
   let nativeApps = {
@@ -305,7 +297,7 @@ test('Site 3 (isFileOpenByDesignApp): excludes root/standard figma_agent while k
     pidToCmd: new Map([[10, FIGMA_AGENT_REAL_CMD], [11, FIGMA_AGENT_ROOT_CMD]]),
   };
   let nativeOpenCalls = 0;
-  let psStdout = `10 ${FIGMA_AGENT_ROOT_CMD}\n`;
+  let psStdout = `10 ${FIGMA_AGENT_HYPHEN_HELPER_CMD}\n`;
 
   const context = {
     Object, Set, Map, Array, String, Number, parseInt,
@@ -334,87 +326,194 @@ test('Site 3 (isFileOpenByDesignApp): excludes root/standard figma_agent while k
   assert.equal(await context.isFileOpenByDesignApp(targetFile), false);
   assert.equal(nativeOpenCalls, 0);
 
-  // Native: FigmaAgent Helper stays eligible -> true
-  nativeApps = { pids: [10], pidToCmd: new Map([[10, FIGMA_AGENT_HELPER_CMD]]) };
+  // Native: distinct hyphenated executable stays eligible -> true
+  nativeApps = { pids: [10], pidToCmd: new Map([[10, FIGMA_AGENT_HYPHEN_HELPER_CMD]]) };
   assert.equal(await context.isFileOpenByDesignApp(targetFile), true);
   assert.equal(nativeOpenCalls, 1);
 
-  // /bin/ps: root figma_agent -> false
+  // Native: trailing-space executable stays eligible -> true
+  nativeApps = { pids: [10], pidToCmd: new Map([[10, FIGMA_AGENT_TRAILING_SPACE_CMD]]) };
+  assert.equal(await context.isFileOpenByDesignApp(targetFile), true);
+  assert.equal(nativeOpenCalls, 2);
+
+  // /bin/ps fallback: NEVER excludes hyphenated executable, hyphenated parent, = args, or flattened agent row
   useNative = false;
-  assert.equal(await context.isFileOpenByDesignApp(targetFile), false);
-
-  // /bin/ps: Sketch with = arg containing FigmaAgent path -> true
-  psStdout = `10 ${SKETCH_EQ_ARG_CMD}\n`;
-  assert.equal(await context.isFileOpenByDesignApp(targetFile), true);
-
-  // /bin/ps: FigmaAgent Helper -> true
-  psStdout = `10 ${FIGMA_AGENT_HELPER_CMD}\n`;
-  assert.equal(await context.isFileOpenByDesignApp(targetFile), true);
+  for (const cmd of [
+    FIGMA_AGENT_HYPHEN_HELPER_CMD,
+    FIGMA_AGENT_HYPHEN_PARENT_CMD,
+    SKETCH_EQ_ARG_CMD,
+    FIGMA_AGENT_HELPER_CMD,
+    FIGMA_AGENT_ROOT_CMD,
+  ]) {
+    psStdout = `10 ${cmd}\n`;
+    assert.equal(await context.isFileOpenByDesignApp(targetFile), true, `ps fallback must keep: ${cmd}`);
+  }
 });
 
 // ---------------------------------------------------------------------------
-// 4. Site 4: startWatching initial open-file snapshot (native + /bin/ps)
+// 4. Site 4: startWatching initial open-file snapshot (discovery + B2 identity & provenance)
 // ---------------------------------------------------------------------------
 
-test('Site 4 (startWatching initial scan): excludes root/standard figma_agent and preserves FigmaAgent Helper and = arg editors', async () => {
+test('Site 4 (startWatching initial scan): excludes confirmed native FigmaAgent, preserves /bin/ps rows, and keeps figma identity & provenance for retained native editors', async () => {
   const snippet = extractBetween(
     '      // Native libproc inventory first (shared 500 ms snapshot); /bin/ps otherwise.',
-    '    if (pids.length > 0) {'
+    '        if (snapshotResult) sendProjectFileStateToRenderer(projectId, activationToken);'
   );
   let useNative = true;
   let nativeApps = null;
   let psOut = '';
+  let nativeOpenOut = '';
+  let lsofExecOut = '';
+  const stagedCalls = [];
+  const provenanceCalls = [];
+  const snapshotDesignFiles = [];
+  let project = null;
 
   const context = {
+    path,
+    os: { homedir: () => HOME },
     Object, Set, Map, Array, String, Number, parseInt,
     canUseNativeProcessWatcher: () => useNative,
     canUseHardenedProcessFallback: () => true,
-    getFreshActiveWatchingProject: () => ({ id: 'proj-1' }),
+    isActiveWatchingProject: () => true,
+    getFreshActiveWatchingProject: () => project,
     initialWatcherOperation: { current: () => true },
+    getNativeOpenFileExtensions: () => ['.fig'],
+    getNormalizedPathSet: files => new Set((files || []).map(f => f.path).filter(Boolean)),
+    isExclusionRuleActive: () => false,
+    newProjectAtActivation: false,
+    deduplicateFiles: files => files,
+    sendProjectFileStateToRenderer: () => {},
+    LIVE_CAPTURE_STATES: { OBSERVED: 'observed', PENDING: 'pending' },
+    LIVE_CAPTURE_DECISIONS: { DIRECT_ADD: 'direct-add', PENDING_CANDIDATE: 'pending-candidate' },
+    normalizeTrackedFilePath: p => String(p || ''),
+    buildAutoCaptureFileEntry: (filePath, source, extra) => ({ path: filePath, name: path.basename(filePath), source, ...extra }),
+    stageLiveObservedFile: (proj, entry, opts) => {
+      stagedCalls.push({ path: entry.path, appFamily: opts.appFamily });
+      proj.files.push(entry);
+      return { changed: true, decision: 'direct-add' };
+    },
+    recordLsofAcceptedFileProvenance: (proj, fileEntry, processContext) => {
+      provenanceCalls.push({
+        path: fileEntry.path,
+        pid: processContext.pid,
+        command: processContext.command,
+        exactExecutablePath: processContext.exactExecutablePath,
+      });
+      context.recordLsofAppOpenedFile(proj, fileEntry, processContext);
+    },
+    NODE_TYPES: { APP: 'app', APP_PROCESS: 'app_process', FILE: 'file' },
+    OBSERVER_KINDS: { LSOF: 'lsof', PARSER: 'parser' },
+    EDGE_TYPES: { APP_OPENED_FILE: 'app_opened_file' },
+    CONFIDENCE_BANDS: { CANDIDATE: 'candidate' },
+    ensureProjectProvenance: proj => {
+      if (!proj.provenance) proj.provenance = { nodes: {}, observations: [], evidence: [] };
+      return proj.provenance;
+    },
+    getProjectProvenanceSessionId: () => 'sess-1',
+    createNodeId: (type, fields) => `${type}:${JSON.stringify(fields)}`,
+    upsertEvidence: (prov, ev) => {
+      const rec = { id: `ev-${prov.evidence.length + 1}`, ...ev };
+      prov.evidence.push(rec);
+      return rec;
+    },
+    createDedupeKey: (...parts) => parts.join('|'),
+    createObservationRecord: rec => rec,
+    createConfidence: (band, reason) => ({ band, reason }),
+    appendObservation: (prov, obs) => { prov.observations.push(obs); },
+    isScanOnSaveEmbeddedPsdFile: () => false,
+    isUnretainedExcludedScanSource: () => false,
+    snapshotDesignFiles,
+    mutateProject: (_id, fn) => fn(project),
     nativeWatcherBridge: {
       getNativeRunningDesignApps: async () => nativeApps,
+      pollNativeOpenFilesPartial: async () => ({ retryPids: [], lsofText: nativeOpenOut }),
     },
-    execFileAsync: async () => ({ stdout: psOut }),
+    execFileAsync: async (bin) => {
+      if (bin === '/bin/ps') return { stdout: psOut };
+      if (bin === '/usr/sbin/lsof') return { stdout: lsofExecOut };
+      return { stdout: '' };
+    },
+    execAsync: async () => ({ stdout: lsofExecOut }),
+    console: { warn: () => {} },
   };
   vm.createContext(context);
   vm.runInContext([
+    extractTopLevelConst('SCAN_ON_OPEN_EXTENSIONS', ']);'),
+    extractTopLevelConst('DESIGN_FILE_EXTENSIONS', ']);'),
+    extractTopLevelConst('PRIMARY_DESIGN_EXTENSIONS', ']);'),
     processEligibilityDefinitions(),
-    `async function runInitialSnapshotDiscovery(projectId, activationToken) {\n${snippet}\nreturn { pids, pidToCmd };\n}`,
+    extractTopLevelFunction('recordLsofAppOpenedFile'),
+    `async function runInitialSnapshot(projectId, activationToken) {
+      ${snippet}
+        }
+      }
+      return { pids, pidToCmd, exactExecutablePath };
+    }`,
   ].join('\n'), context);
 
-  // Native path: excludes 10 & 11 (real + root figma_agent), keeps 12 (FigmaAgent Helper) & 13 (Figma)
+  // Native path: excludes 10 & 11 (real + root figma_agent), keeps 12 (FigmaAgent - Helper) & 13 (trailing-space figma_agent)
+  // and preserves appFamily: 'figma' in both stageLiveObservedFile AND recordLsofAppOpenedFile provenance!
+  const fileA = `${HOME}/Desktop/brand-a.fig`;
+  const fileB = `${HOME}/Desktop/brand-b.fig`;
+  project = { id: 'proj-1', files: [], pendingFiles: [] };
   nativeApps = {
     pids: [10, 11, 12, 13],
     pidToCmd: new Map([
       [10, FIGMA_AGENT_REAL_CMD],
       [11, FIGMA_AGENT_ROOT_CMD],
-      [12, FIGMA_AGENT_HELPER_CMD],
-      [13, FIGMA_CMD],
+      [12, FIGMA_AGENT_HYPHEN_HELPER_CMD],
+      [13, FIGMA_AGENT_TRAILING_SPACE_CMD],
     ]),
   };
-  const nativeRes = await context.runInitialSnapshotDiscovery('proj-1', 1);
+  nativeOpenOut = [
+    'p12', 'tREG', `n${fileA}`,
+    'p13', 'tREG', `n${fileB}`,
+  ].join('\n');
+  const nativeRes = await context.runInitialSnapshot('proj-1', 1);
   assert.deepEqual([...nativeRes.pids], [12, 13]);
+  assert.equal(nativeRes.exactExecutablePath, true);
+  assert.deepEqual(stagedCalls, [
+    { path: fileA, appFamily: 'figma' },
+    { path: fileB, appFamily: 'figma' },
+  ]);
+  assert.deepEqual(provenanceCalls.map(c => ({ pid: c.pid, exactExecutablePath: c.exactExecutablePath })), [
+    { pid: 12, exactExecutablePath: true },
+    { pid: 13, exactExecutablePath: true },
+  ]);
+  assert.equal(project.provenance.observations.length, 2);
+  assert.deepEqual(project.provenance.observations.map(o => o.observer.appFamily), ['figma', 'figma']);
 
-  // /bin/ps fallback: excludes 10 & 11, keeps 12 (FigmaAgent Helper), 13-15 (= args), 16 (rel arg)
+  // /bin/ps fallback: never excludes any design-app row (including hyphenated executable & parent dir)
+  stagedCalls.length = 0;
+  provenanceCalls.length = 0;
+  project = { id: 'proj-1', files: [], pendingFiles: [] };
   useNative = false;
   psOut = [
     `10 ${FIGMA_AGENT_REAL_CMD}`,
-    `11 ${FIGMA_AGENT_ROOT_CMD}`,
-    `12 ${FIGMA_AGENT_HELPER_CMD}`,
-    `13 ${FIGMA_DAEMON_EQ_ARG_CMD}`,
-    `14 ${FIGMA_NODE_EQ_ARG_CMD}`,
+    `12 ${FIGMA_AGENT_HYPHEN_HELPER_CMD}`,
+    `13 ${FIGMA_AGENT_HYPHEN_PARENT_CMD}`,
+    `14 ${FIGMA_DAEMON_EQ_ARG_CMD}`,
     `15 ${SKETCH_EQ_ARG_CMD}`,
     `16 ${SKETCH_REL_ARG_CMD}`,
   ].join('\n');
-  const psRes = await context.runInitialSnapshotDiscovery('proj-1', 1);
-  assert.deepEqual([...psRes.pids], [12, 13, 14, 15, 16]);
+  lsofExecOut = `p12\ntREG\nn${fileA}\np13\ntREG\nn${fileB}\n`;
+  const psRes = await context.runInitialSnapshot('proj-1', 1);
+  assert.deepEqual([...psRes.pids], [10, 12, 13, 14, 15, 16]);
+  assert.equal(psRes.exactExecutablePath, false);
+  assert.deepEqual(stagedCalls, [
+    { path: fileA, appFamily: 'figma' },
+    { path: fileB, appFamily: 'figma' },
+  ]);
+  assert.equal(project.provenance.observations.length, 2);
+  assert.deepEqual(project.provenance.observations.map(o => o.observer.appFamily), ['figma', 'figma']);
 });
 
 // ---------------------------------------------------------------------------
-// 5. Site 5: projects:pre-package-scan getInScanRunningApps (native + /bin/ps)
+// 5. Site 5: projects:pre-package-scan getInScanRunningApps (native exclusion + /bin/ps parity)
 // ---------------------------------------------------------------------------
 
-test('Site 5 (pre-package-scan getInScanRunningApps): excludes root/standard figma_agent and keeps FigmaAgent Helper and = arg editors', async () => {
+test('Site 5 (pre-package-scan getInScanRunningApps): excludes confirmed native FigmaAgent and preserves hyphenated native & all /bin/ps rows', async () => {
   const snippet = extractBetween(
     '  const getInScanRunningApps = async (keywords =',
     '  const rememberInScanFileEntry ='
@@ -440,44 +539,50 @@ test('Site 5 (pre-package-scan getInScanRunningApps): excludes root/standard fig
     'globalThis.getInScanRunningApps = getInScanRunningApps;',
   ].join('\n'), context);
 
-  // Native: excludes 10 (real figma_agent) and 11 (root figma_agent), keeps 12 (FigmaAgent Helper) & 13 (Figma)
+  // Native: excludes 10 & 11 (real + root figma_agent), keeps 12 (FigmaAgent - Helper), 13 (trailing space), 14 (Figma)
   nativeApps = {
-    pids: [10, 11, 12, 13],
+    pids: [10, 11, 12, 13, 14],
     pidToCmd: new Map([
       [10, FIGMA_AGENT_REAL_CMD],
       [11, FIGMA_AGENT_ROOT_CMD],
-      [12, FIGMA_AGENT_HELPER_CMD],
-      [13, FIGMA_CMD],
+      [12, FIGMA_AGENT_HYPHEN_HELPER_CMD],
+      [13, FIGMA_AGENT_TRAILING_SPACE_CMD],
+      [14, FIGMA_CMD],
     ]),
   };
   const nativeRows = await context.getInScanRunningApps();
-  assert.deepEqual(Array.from(nativeRows, r => r.pid), ['12', '13']);
+  assert.deepEqual(Array.from(nativeRows, r => r.pid), ['12', '13', '14']);
 
-  // /bin/ps fallback: excludes 10 & 11, keeps 12 (FigmaAgent Helper), 13 (FigmaDaemon = arg), 14 (figma-node = arg), 15 (Sketch = arg)
+  // /bin/ps fallback: never excludes any row (including B1 hyphenated executable & parent dir)
   useNative = false;
   psOut = [
     `10 ${FIGMA_AGENT_REAL_CMD} --port 44950`,
     `11 ${FIGMA_AGENT_ROOT_CMD}`,
-    `12 ${FIGMA_AGENT_HELPER_CMD}`,
-    `13 ${FIGMA_DAEMON_EQ_ARG_CMD}`,
-    `14 ${FIGMA_NODE_EQ_ARG_CMD}`,
+    `12 ${FIGMA_AGENT_HYPHEN_HELPER_CMD}`,
+    `13 ${FIGMA_AGENT_HYPHEN_PARENT_CMD}`,
+    `14 ${FIGMA_DAEMON_EQ_ARG_CMD}`,
     `15 ${SKETCH_EQ_ARG_CMD}`,
   ].join('\n');
   const psRows = await context.getInScanRunningApps();
-  assert.deepEqual(Array.from(psRows, r => r.pid), ['12', '13', '14', '15']);
+  assert.deepEqual(Array.from(psRows, r => r.pid), ['10', '11', '12', '13', '14', '15']);
 });
 
 // ---------------------------------------------------------------------------
-// 6. Isolated JS polling & Swift source parity checks
+// 6. Isolated JS polling (B1 + B2 end-to-end staging/provenance) & Swift checks
 // ---------------------------------------------------------------------------
 
-function createFullLsofHarness() {
+function createFullLsofHarness({ useNative = true } = {}) {
+  let nativeEnabled = useNative;
   let currentNativeApps = { pids: [], pidToCmd: new Map() };
+  let psStdout = '';
+  let lsofFallbackStdout = '';
   let nativeOpenResponder = async () => ({ files: [], complete: true, failedPids: [], pidErrors: {} });
   const project = { id: 'proj-1', status: 'watching', files: [], pendingFiles: [] };
   const openFilesCalls = [];
   const scanOnOpenCalls = [];
-  const stagedFiles = [];
+  const stagedCalls = [];
+  const provenanceCalls = [];
+  const firstPassScopeCalls = [];
 
   const context = {
     path,
@@ -492,6 +597,10 @@ function createFullLsofHarness() {
     inactivityNotified: new Set(),
     LIVE_CAPTURE_STATES: { OBSERVED: 'observed', PENDING: 'pending' },
     LIVE_CAPTURE_DECISIONS: { DIRECT_ADD: 'direct-add', PENDING_CANDIDATE: 'pending-candidate' },
+    NODE_TYPES: { APP: 'app', APP_PROCESS: 'app_process', FILE: 'file' },
+    OBSERVER_KINDS: { LSOF: 'lsof' },
+    EDGE_TYPES: { APP_OPENED_FILE: 'app_opened_file' },
+    CONFIDENCE_BANDS: { CANDIDATE: 'candidate' },
     store: { hasWorkingSourceLocators: () => false },
     figmaProjectCacheDirPath: id => `${HOME}/.crate/figma-assets/${id}`,
     isDeferredFigmaAssetFile: () => false,
@@ -499,7 +608,10 @@ function createFullLsofHarness() {
     getWatcherCoordinator: () => ({ isCurrent: () => true }),
     getFreshActiveWatchingProject: () => project,
     getExactAppFamilyMarker: family => family,
-    isIllustratorScopedFileAllowed: () => true,
+    isIllustratorScopedFileAllowed: (_proj, entry, opts) => {
+      firstPassScopeCalls.push({ path: entry.path, appFamily: opts?.appFamily });
+      return true;
+    },
     runScanOnOpen: async (_projectId, filePath) => { scanOnOpenCalls.push(filePath); return null; },
     refreshWorkingSourceLocators: async () => {},
     createIllustratorProjectFilePathSnapshot: files => ({ paths: files.map(f => f.path).filter(Boolean) }),
@@ -507,17 +619,40 @@ function createFullLsofHarness() {
     normalizeTrackedFilePath: p => (typeof p === 'string' ? p : ''),
     buildAutoCaptureFileEntry: (filePath, source, extra) => ({ path: filePath, name: path.basename(filePath), source, ...extra }),
     getKnownPackageOutputPaths: () => new Set(),
-    stageLiveObservedFile: (proj, entry) => {
-      stagedFiles.push(entry.path);
+    stageLiveObservedFile: (proj, entry, opts) => {
+      stagedCalls.push({ path: entry.path, appFamily: opts?.appFamily });
       proj.files.push(entry);
       return { changed: true, evidenceChanged: false, decision: 'direct-add' };
     },
-    recordLsofAcceptedFileProvenance: () => {},
+    ensureProjectProvenance: proj => {
+      if (!proj.provenance) proj.provenance = { nodes: {}, observations: [], evidence: [] };
+      return proj.provenance;
+    },
+    getProjectProvenanceSessionId: () => 'sess-1',
+    createNodeId: (type, fields) => `${type}:${JSON.stringify(fields)}`,
+    upsertEvidence: (prov, ev) => {
+      const rec = { id: `ev-${prov.evidence.length + 1}`, ...ev };
+      prov.evidence.push(rec);
+      return rec;
+    },
+    createDedupeKey: (...parts) => parts.join('|'),
+    createObservationRecord: rec => rec,
+    createConfidence: (band, reason) => ({ band, reason }),
+    appendObservation: (prov, obs) => { prov.observations.push(obs); },
+    recordLsofAcceptedFileProvenance: (proj, fileEntry, processContext) => {
+      provenanceCalls.push({
+        path: fileEntry.path,
+        pid: processContext.pid,
+        command: processContext.command,
+        exactExecutablePath: processContext.exactExecutablePath,
+      });
+      context.recordLsofAppOpenedFile(proj, fileEntry, processContext);
+    },
     deduplicateFiles: files => files,
     mutateProject: (_id, fn) => fn(project),
     sendProjectFileStateToRenderer: () => {},
     finishLsofPoll: (id, onComplete) => { context.lsofInProgress.delete(id); onComplete(); },
-    canUseNativeProcessWatcher: () => true,
+    canUseNativeProcessWatcher: () => nativeEnabled,
     canUseHardenedProcessFallback: () => true,
     nativeWatcherBridge: {
       getNativeRunningDesignApps: async () => ({
@@ -533,8 +668,16 @@ function createFullLsofHarness() {
       },
       getLsofReportedPids: bridge.getLsofReportedPids,
     },
-    execFile: (_file, _args, _opts, cb) => queueMicrotask(() => cb(null, '')),
-    exec: (_cmd, _opts, cb) => queueMicrotask(() => cb(null, '')),
+    execFile: (file, _args, _opts, cb) => queueMicrotask(() => {
+      if (file === '/bin/ps') return cb(null, psStdout);
+      if (file === '/usr/sbin/lsof') return cb(null, lsofFallbackStdout);
+      return cb(null, '');
+    }),
+    exec: (cmd, _opts, cb) => queueMicrotask(() => {
+      if (cmd.startsWith('/bin/ps')) return cb(null, psStdout);
+      if (cmd.startsWith('/usr/sbin/lsof')) return cb(null, lsofFallbackStdout);
+      return cb(null, '');
+    }),
   };
   vm.createContext(context);
   vm.runInContext([
@@ -544,31 +687,36 @@ function createFullLsofHarness() {
     extractTopLevelConst('LOCAL_ADOBE_CONTINUATION_EXTENSIONS', ']);'),
     extractTopLevelConst('LSOF_IMAGE_EXTENSIONS', ']);'),
     extractTopLevelConst('LSOF_SKIP_APPS', '];'),
-    extractTopLevelConst('PRESENTATION_PROCESS_APP_FAMILIES', ']);'),
     extractTopLevelConst('getNativeOpenFileExtensions', '])];'),
     processEligibilityDefinitions(),
-    extractTopLevelFunction('isAllowedLsofPathForApp'),
+    extractTopLevelFunction('recordLsofAppOpenedFile'),
     extractTopLevelFunction('getRunningDesignAppPids'),
     extractTopLevelFunction('pollLsofForProjectCore'),
   ].join('\n'), context);
 
   return {
     context,
+    project,
     openFilesCalls,
     scanOnOpenCalls,
-    stagedFiles,
+    stagedCalls,
+    provenanceCalls,
+    firstPassScopeCalls,
+    setNativeEnabled: val => { nativeEnabled = val; },
     setNativeApps: entries => {
       currentNativeApps = {
         pids: entries.map(e => e.pid),
         pidToCmd: new Map(entries.map(e => [e.pid, e.cmd])),
       };
     },
+    setPsStdout: text => { psStdout = text; },
+    setLsofFallbackStdout: text => { lsofFallbackStdout = text; },
     setOpenResponder: fn => { nativeOpenResponder = fn; },
     poll: () => new Promise(resolve => context.pollLsofForProjectCore('proj-1', 1, resolve, null)),
   };
 }
 
-test('pollLsofForProjectCore skips openFiles and marks designAppRunningCache=false when only confirmed figma_agent variants are running', async () => {
+test('pollLsofForProjectCore skips openFiles and marks designAppRunningCache=false when only confirmed native figma_agent variants are running', async () => {
   const h = createFullLsofHarness();
   h.setNativeApps([
     { pid: 10, cmd: FIGMA_AGENT_REAL_CMD },
@@ -577,6 +725,67 @@ test('pollLsofForProjectCore skips openFiles and marks designAppRunningCache=fal
   await h.poll();
   assert.equal(h.context.designAppRunningCache.get('proj-1'), false);
   assert.equal(h.openFilesCalls.length, 0);
+});
+
+test('pollLsofForProjectCore B2 regression: retained native editors (FigmaAgent - Helper & trailing-space path) keep figma appFamily and provenance', async () => {
+  const h = createFullLsofHarness({ useNative: true });
+  const fileA = `${HOME}/Desktop/screen-a.fig`;
+  const fileB = `${HOME}/Desktop/screen-b.fig`;
+  h.setNativeApps([
+    { pid: 10, cmd: FIGMA_AGENT_REAL_CMD },
+    { pid: 17, cmd: FIGMA_AGENT_HYPHEN_HELPER_CMD },
+    { pid: 18, cmd: FIGMA_AGENT_TRAILING_SPACE_CMD },
+  ]);
+  h.setOpenResponder(async (pids) => ({
+    files: [
+      { pid: 17, path: fileA },
+      { pid: 18, path: fileB },
+    ].filter(f => pids.includes(f.pid)),
+    complete: true,
+    failedPids: [],
+    pidErrors: {},
+  }));
+
+  await h.poll();
+  assert.equal(h.context.designAppRunningCache.get('proj-1'), true);
+  assert.deepEqual(h.openFilesCalls[0].pids, [17, 18]);
+  assert.deepEqual(h.stagedCalls, [
+    { path: fileA, appFamily: 'figma' },
+    { path: fileB, appFamily: 'figma' },
+  ]);
+  assert.deepEqual(h.provenanceCalls.map(c => ({ pid: c.pid, exactExecutablePath: c.exactExecutablePath })), [
+    { pid: 17, exactExecutablePath: true },
+    { pid: 18, exactExecutablePath: true },
+  ]);
+  assert.equal(h.project.provenance.observations.length, 2);
+  assert.deepEqual(h.project.provenance.observations.map(o => o.observer.appFamily), ['figma', 'figma']);
+});
+
+test('pollLsofForProjectCore B1 regression: /bin/ps fallback with only hyphenated FigmaAgent executable or parent dir keeps designAppRunningCache=true and stages as figma', async () => {
+  const h = createFullLsofHarness({ useNative: false });
+  const fileA = `${HOME}/Desktop/deck-a.fig`;
+  const fileB = `${HOME}/Desktop/deck-b.fig`;
+  h.setPsStdout([
+    `17 ${FIGMA_AGENT_HYPHEN_HELPER_CMD}`,
+    `18 ${FIGMA_AGENT_HYPHEN_PARENT_CMD}`,
+  ].join('\n'));
+  h.setLsofFallbackStdout([
+    'p17', 'tREG', `n${fileA}`,
+    'p18', 'tREG', `n${fileB}`,
+  ].join('\n'));
+
+  await h.poll();
+  assert.equal(h.context.designAppRunningCache.get('proj-1'), true);
+  assert.deepEqual(h.stagedCalls, [
+    { path: fileA, appFamily: 'figma' },
+    { path: fileB, appFamily: 'figma' },
+  ]);
+  assert.deepEqual(h.provenanceCalls.map(c => ({ pid: c.pid, exactExecutablePath: c.exactExecutablePath })), [
+    { pid: 17, exactExecutablePath: false },
+    { pid: 18, exactExecutablePath: false },
+  ]);
+  assert.equal(h.project.provenance.observations.length, 2);
+  assert.deepEqual(h.project.provenance.observations.map(o => o.observer.appFamily), ['figma', 'figma']);
 });
 
 test('pollLsofForProjectCore simulated inventory sequence preserves open, multi-PID handoff, close, and reopen scans without VM-tiering options', async () => {
