@@ -1076,10 +1076,15 @@ function withRealpathTurnMemo(fn) {
   }
 }
 
-function normalizeTrackedFilePath(filePath) {
+function normalizeTrackedFilePath(filePath, watcherPaths = null) {
   if (typeof filePath !== 'string' || filePath.trim() === '') return '';
   const memo = normalizeTrackedFilePath.turnMemo;
   if (memo && memo.has(filePath)) return memo.get(filePath);
+  // Only the synchronous watcher passes supply this map. Keep the exact raw
+  // spelling as the key, and retry failed lookups (a volume may reappear).
+  // Array.map also calls this function directly, with an index as argument 2.
+  const paths = watcherPaths instanceof Map ? watcherPaths : null;
+  if (paths?.has(filePath)) return paths.get(filePath);
 
   const resolvedPath = path.resolve(filePath.trim()).replace(/\/+$/, '');
 
@@ -1090,6 +1095,7 @@ function normalizeTrackedFilePath(filePath) {
   let normalized;
   try {
     normalized = fs.realpathSync.native(resolvedPath).replace(/\/+$/, '').toLowerCase();
+    if (paths) paths.set(filePath, normalized);
   } catch (e) {
     normalized = resolvedPath.toLowerCase();
   }
@@ -1143,7 +1149,7 @@ function getFigmaAssetDedupKey(record) {
 // L1: Cache stat results to avoid redundant fs.statSync calls across invocations.
 // The cache is short-lived (cleared each call) — just prevents re-stat of the same
 // path within a single dedup pass.
-function deduplicateFiles(files, dedupKeyOf = getTrackedFileDedupKey) {
+function deduplicateFiles(files, dedupKeyOf = getTrackedFileDedupKey, watcherPaths = null) {
 
   // Do all sizing and hashing before computing the first path key. A symlink
   // retargeted during a slow read must be seen consistently by this whole write.
@@ -1155,8 +1161,10 @@ function deduplicateFiles(files, dedupKeyOf = getTrackedFileDedupKey) {
     .every(key => typeof a[key] === 'bigint' && a[key] === b[key]);
   const presentationGroups = new Map();
   const presentationContent = new Map();
+  let checkedMediaOnDisk = false;
   let scratch;
   const readCollision = (filePath, expectedSize, algorithm) => {
+    checkedMediaOnDisk = true;
     let fd;
     try {
       fd = fs.openSync(filePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
@@ -1211,6 +1219,7 @@ function deduplicateFiles(files, dedupKeyOf = getTrackedFileDedupKey) {
       if (!f || typeof f.path !== 'string') continue;
       if (f.source === 'embedded-media') {
         if (embeddedKeys.has(f.path)) continue;
+        checkedMediaOnDisk = true;
         let size;
         try { size = fs.statSync(f.path).size; } catch (_) { continue; }
         if (!Number.isSafeInteger(size) || size < 0) continue;
@@ -1249,10 +1258,14 @@ function deduplicateFiles(files, dedupKeyOf = getTrackedFileDedupKey) {
   }
 
   // Pass 1: normalized path dedup (catches case/trailing-slash/relative variants)
+  // Sizing or hashing media can race a symlink retarget. Discard paths
+  // from before that disk work, even if the stat or read failed.
+  if (checkedMediaOnDisk) watcherPaths?.clear();
   const seenPaths = new Set();
+  const resolvePath = watcherPaths ? raw => normalizeTrackedFilePath(raw, watcherPaths) : undefined;
   const pathDeduped = files.filter(f => {
     // Compare aliases only here. Persisted keys and the surviving row keep their original spelling.
-    const key = dedupKeyOf(f);
+    const key = resolvePath ? dedupKeyOf(f, resolvePath) : dedupKeyOf(f);
     const norm = typeof key === 'string' && key.startsWith('/')
       ? key.normalize('NFC').replace(/^\/system\/volumes\/data(?=\/)/, '')
       : key;
@@ -1418,9 +1431,9 @@ const LIVE_CAPTURE_STATE_RANK = Object.freeze({
   [LIVE_CAPTURE_STATES.PACKAGE_READY]: 4,
 });
 
-function getNormalizedPathSet(files) {
+function getNormalizedPathSet(files, watcherPaths = null) {
   return new Set((Array.isArray(files) ? files : [])
-    .map(file => normalizeTrackedFilePath(file && file.path))
+    .map(file => normalizeTrackedFilePath(file && file.path, watcherPaths))
     .filter(Boolean));
 }
 
@@ -1434,37 +1447,42 @@ function getTrackedFileKeySet(files, dedupKeyOf = getTrackedFileDedupKey) {
 
 // Request-local indexes for synchronous file staging. Never carry one
 // across an await, a watcher tick or a project mutation boundary.
-function createLiveObservedFileStageContext(project, outputPaths = getKnownPackageOutputPaths()) {
+function createLiveObservedFileStageContext(project, outputPaths = getKnownPackageOutputPaths(), watcherPaths = null) {
   // This context is private to one synchronous staging batch. Defaults at
   // every other call site retain their fresh-read behavior.
   const isExcluded = filePath => isAutoCaptureExcludedPath(filePath, [], outputPaths);
   let scope;
-  return { project, isExcluded, scope: () => scope || (scope = buildProjectSessionScope(project, isExcluded)) };
+  return { project, isExcluded, watcherPaths,
+    scope: () => scope || (scope = buildProjectSessionScope(project, isExcluded, watcherPaths)) };
 }
 
-function createLiveObservedFileStageIndex(project, outputPaths) {
+function createLiveObservedFileStageIndex(project, outputPaths, watcherPaths = null) {
   const files = Array.isArray(project?.files) ? project.files : [];
   const pendingFiles = Array.isArray(project?.pendingFiles) ? project.pendingFiles : [];
   const firstFileByPath = new Map();
-  const protectedKeys = new Set();
+  // A watcher also uses this index for a single new file. Defer hashing
+  // every project path until the ledger actually needs to evict a row.
+  const protectedKeys = watcherPaths ? null : new Set();
   const acceptedKeys = new Set();
   const pendingKeys = new Set();
   // One lookup per row for all three indexes. Logical Figma and embedded
   // rows still get their own dedup keys, even when they share a path.
   for (const [rows, keys] of [[files, acceptedKeys], [pendingFiles, pendingKeys]]) {
     for (const file of rows) {
-      const normalizedPath = normalizeTrackedFilePath(file && file.path);
+      const normalizedPath = normalizeTrackedFilePath(file && file.path, watcherPaths);
       const key = getTrackedFileDedupKey(file, () => normalizedPath);
       if (key) keys.add(key);
       if (!normalizedPath || firstFileByPath.has(normalizedPath)) continue;
       firstFileByPath.set(normalizedPath, file);
-      const evidenceKey = getLiveEvidenceKeyHash(normalizedPath);
-      if (evidenceKey) protectedKeys.add(evidenceKey);
+      if (protectedKeys) {
+        const evidenceKey = getLiveEvidenceKeyHash(normalizedPath);
+        if (evidenceKey) protectedKeys.add(evidenceKey);
+      }
     }
   }
   return {
     project,
-    context: createLiveObservedFileStageContext(project, outputPaths),
+    context: createLiveObservedFileStageContext(project, outputPaths, watcherPaths),
     acceptedKeys,
     pendingKeys,
     firstFileByPath,
@@ -1487,8 +1505,10 @@ function updateLiveObservedFileStageIndex(index, project, fileEntry, staged) {
   if (key) index.pendingKeys.add(key);
   if (normalizedPath && !index.firstFileByPath.has(normalizedPath)) {
     index.firstFileByPath.set(normalizedPath, stagedFile);
-    const evidenceKey = getLiveEvidenceKeyHash(normalizedPath);
-    if (evidenceKey) index.protectedKeys.add(evidenceKey);
+    if (index.protectedKeys) {
+      const evidenceKey = getLiveEvidenceKeyHash(normalizedPath);
+      if (evidenceKey) index.protectedKeys.add(evidenceKey);
+    }
   }
   return index;
 }
@@ -1643,10 +1663,10 @@ function isWeakBroadObserverFile(file) {
   );
 }
 
-function hasAcceptedPendingProvenance(project, filePath) {
+function hasAcceptedPendingProvenance(project, filePath, watcherPaths = null) {
   const observations = project?.provenance?.observations;
   if (!Array.isArray(observations) || !observations.length) return false;
-  const normalizedPath = normalizeTrackedFilePath(filePath);
+  const normalizedPath = normalizeTrackedFilePath(filePath, watcherPaths);
   if (!normalizedPath) return false;
   const fileNodeId = createNodeId(NODE_TYPES.FILE, { normalizedPath });
   return observations.some(observation => (
@@ -1658,8 +1678,8 @@ function hasAcceptedPendingProvenance(project, filePath) {
   ));
 }
 
-function isAcceptedPendingCapturedFile(project, file) {
-  return !!(file && file.acceptedPending === true) || hasAcceptedPendingProvenance(project, file && file.path);
+function isAcceptedPendingCapturedFile(project, file, watcherPaths = null) {
+  return !!(file && file.acceptedPending === true) || hasAcceptedPendingProvenance(project, file && file.path, watcherPaths);
 }
 
 function hasExplicitUserAuthority(file) {
@@ -1759,13 +1779,13 @@ function hasPersistedWatcherObservation(project, filePath) {
   ));
 }
 
-function isPersistedAcceptedWatcherSource(project, file) {
+function isPersistedAcceptedWatcherSource(project, file, watcherPaths = null) {
   if (!project || !file || !Array.isArray(project.files)) return false;
   const ext = (file.ext || path.extname(file.path || '') || '').toLowerCase();
   if (!PRIMARY_DESIGN_EXTENSIONS.has(ext) || !ILLUSTRATOR_SOURCE_EXTENSIONS.has(ext)) return false;
-  const normalizedPath = normalizeTrackedFilePath(file.path);
+  const normalizedPath = normalizeTrackedFilePath(file.path, watcherPaths);
   if (!normalizedPath) return false;
-  if (!project.files.some(acceptedFile => normalizeTrackedFilePath(acceptedFile && acceptedFile.path) === normalizedPath)) return false;
+  if (!project.files.some(acceptedFile => normalizeTrackedFilePath(acceptedFile && acceptedFile.path, watcherPaths) === normalizedPath)) return false;
   return hasPersistedWatcherObservation(project, normalizedPath) || (Array.isArray(project.provenance?.observations) && project.provenance.observations.some(observation => (
     observation &&
     observation.relationType === EDGE_TYPES.SESSION_OBSERVED_FILE &&
@@ -1778,13 +1798,13 @@ function isPersistedAcceptedWatcherSource(project, file) {
   )));
 }
 
-function isTrustedSessionProjectFile(project, file, isExcluded = isAutoCaptureExcludedPath) {
+function isTrustedSessionProjectFile(project, file, isExcluded = isAutoCaptureExcludedPath, watcherPaths = null) {
   if (!file || typeof file.path !== 'string' || !file.path.trim()) return false;
   if (isExcluded(file.path)) return false;
   if (isExplicitUserCapturedFile(file)) return true;
-  if (isAcceptedPendingCapturedFile(project, file)) return true;
+  if (isAcceptedPendingCapturedFile(project, file, watcherPaths)) return true;
   if (isSavedOrConfirmedProjectFile(file)) return true;
-  if (isPersistedAcceptedWatcherSource(project, file)) return true;
+  if (isPersistedAcceptedWatcherSource(project, file, watcherPaths)) return true;
   if (isCurrentSessionSavedSource(project, file)) return true;
   const captureEvidence = file.captureEvidence || {};
   return captureEvidence.evidenceStrength === LIVE_APP_EVIDENCE_STRENGTHS.STRUCTURED_APP_DOCUMENT &&
@@ -1848,7 +1868,7 @@ function getPrimaryDesignAppFamilyForExt(ext) {
   return null;
 }
 
-function buildProjectSessionScope(project, isExcluded = isAutoCaptureExcludedPath) {
+function buildProjectSessionScope(project, isExcluded = isAutoCaptureExcludedPath, watcherPaths = null) {
   const checkedDirs = new Set();
   const scope = {
     anchorPaths: new Set(),
@@ -1862,8 +1882,8 @@ function buildProjectSessionScope(project, isExcluded = isAutoCaptureExcludedPat
   ];
 
   for (const file of files) {
-    if (!isTrustedSessionProjectFile(project, file, isExcluded)) continue;
-    const normalizedPath = normalizeTrackedFilePath(file.path);
+    if (!isTrustedSessionProjectFile(project, file, isExcluded, watcherPaths)) continue;
+    const normalizedPath = normalizeTrackedFilePath(file.path, watcherPaths);
     if (!normalizedPath) continue;
     scope.anchorPaths.add(normalizedPath);
 
@@ -1900,13 +1920,13 @@ function isRelationshipSourceSessionTrusted(project, sourcePath) {
   ));
 }
 
-function isWeakBroadEvidenceSessionRelated(project, fileEntry, evidence = {}, scopeProvider = null) {
+function isWeakBroadEvidenceSessionRelated(project, fileEntry, evidence = {}, scopeProvider = null, watcherPaths = null) {
   if (!project || !fileEntry || typeof fileEntry.path !== 'string') return false;
   if (evidence.explicitUserAdd || evidence.acceptedPending || isSavedOrConfirmedLiveEvidence(evidence)) return true;
   if (evidence.relationshipSourcePath && isRelationshipSourceSessionTrusted(project, evidence.relationshipSourcePath)) return true;
   if (evidence.sourceDocumentPath && isRelationshipSourceSessionTrusted(project, evidence.sourceDocumentPath)) return true;
 
-  const normalizedPath = normalizeTrackedFilePath(fileEntry.path);
+  const normalizedPath = normalizeTrackedFilePath(fileEntry.path, watcherPaths);
   const scope = scopeProvider ? scopeProvider() : buildProjectSessionScope(project);
   if (normalizedPath && scope.anchorPaths.has(normalizedPath)) return true;
 
@@ -1947,7 +1967,7 @@ function shouldKeepPendingFileForSession(project, file, context = null) {
     policyReason: getFileCaptureReason(file),
     evidenceStrength: LIVE_APP_EVIDENCE_STRENGTHS.BROAD_APP_SIGNAL,
     broadObserver: true,
-  }, context?.scope);
+  }, context?.scope, context?.watcherPaths);
 }
 
 function demoteBroadObserverFileForReview(file) {
@@ -2027,8 +2047,8 @@ function normalizeAutoCaptureProjectState(project, stageContext = null, outputPa
   // that were read before any key was computed, so they do not touch the disk. A key is reused only for the same
   // row object with the same raw path, and nothing here is kept after this function returns.
   const rowKeys = new Map();
-  const rememberRowKey = file => {
-    const key = getTrackedFileDedupKey(file);
+  const rememberRowKey = (file, resolvePath) => {
+    const key = getTrackedFileDedupKey(file, resolvePath);
     rowKeys.set(file, { rawPath: file.path, key });
     if (resolvedPathsOut && file && !isScanOnSaveEmbeddedPsdFile(file) && typeof file.path === 'string') {
       resolvedPathsOut.set(file.path, key);
@@ -2044,7 +2064,7 @@ function normalizeAutoCaptureProjectState(project, stageContext = null, outputPa
     const beforeLength = project.files.length;
     if (pruneExcludedAutoCapturedFiles(project, outputPaths)) changed = true;
     if (cleanupBroadObserverProjectState(project)) changed = true;
-    project.files = deduplicateFiles(project.files, rememberRowKey);
+    project.files = deduplicateFiles(project.files, rememberRowKey, context?.watcherPaths);
     if (project.files.length !== beforeLength) changed = true;
   }
 
@@ -2062,8 +2082,9 @@ function normalizeAutoCaptureProjectState(project, stageContext = null, outputPa
     // Build its session scope once, after any pruning and demotions above.
     const pendingContext = context || (project.pendingFiles.length > 1
       ? createLiveObservedFileStageContext(project, outputPaths || undefined) : null);
+    const resolvePending = context?.watcherPaths ? raw => normalizeTrackedFilePath(raw, context.watcherPaths) : undefined;
     project.pendingFiles = project.pendingFiles.filter(file => {
-      const key = getTrackedFileDedupKey(file);
+      const key = getTrackedFileDedupKey(file, resolvePending);
       if (!key || acceptedKeys.has(key) || seenPendingKeys.has(key)) return false;
       if (!shouldKeepPendingFileForSession(project, file, pendingContext)) return false;
       if (isWeakBroadObserverFile(file)) {
@@ -2798,6 +2819,13 @@ function pruneLiveEvidenceLedger(project, extraProtectedKey = null, stageIndex =
   }
 
   const index = stageIndex?.project === project ? stageIndex : null;
+  if (index && index.protectedKeys === null) {
+    index.protectedKeys = new Set();
+    for (const normalizedPath of index.firstFileByPath.keys()) {
+      const key = getLiveEvidenceKeyHash(normalizedPath);
+      if (key) index.protectedKeys.add(key);
+    }
+  }
   const protectedKeys = index ? index.protectedKeys : getLiveEvidenceProtectedKeys(project, extraProtectedKey);
   const addedExtraKey = !!(index && typeof extraProtectedKey === 'string' && extraProtectedKey &&
     !protectedKeys.has(extraProtectedKey));
@@ -14045,7 +14073,7 @@ function isDiagnosticManifestDestinationSafe(destFolder, relativePath = path.joi
 }
 
 // FIX 1 (C1): Atomic store helper — prevents read-mutate-write race conditions
-function mutateProject(projectId, fn, { persistIfChanged = false, trustResultChanged = false, packageStageContext = false } = {}) {
+function mutateProject(projectId, fn, { persistIfChanged = false, trustResultChanged = false, packageStageContext = false, watcherPaths = null } = {}) {
   const canUseSingleProjectPath = (
     typeof store?.getProjectById === 'function' &&
     typeof store?.upsertProject === 'function' &&
@@ -14101,7 +14129,11 @@ function mutateProject(projectId, fn, { persistIfChanged = false, trustResultCha
   const result = canUseSingleProjectPath ? fn(project) : fn(project, projects);
   const resultChanged = !!(result && result.changed === true);
   if (!persistIfChanged || !trustResultChanged || resultChanged) {
-    normalizeAutoCaptureProjectState(project, packageStageContext ? createLiveObservedFileStageContext(project) : null);
+    // Rebuild session scope and output exclusions from the mutated rows.
+    // Only successful path lookups survive from the observer's staging pass.
+    const context = packageStageContext || watcherPaths
+      ? createLiveObservedFileStageContext(project, undefined, watcherPaths) : null;
+    normalizeAutoCaptureProjectState(project, context);
     normalizeProjectAssetReviewState(project);
     safelyEnsureProjectProvenance(project);
     retireRemovedPsdReceiptHolds(project, heldPsdMembers);
@@ -16755,13 +16787,17 @@ function pollLsofForProjectCore(projectId, activationToken = null, onComplete = 
       if (tracked?.observations && secondPassCandidates.length <= tracked.observations.candidateLimit &&
           secondPassCandidates.every(candidate => repeatsUnrelatedImage(tracked, 'lsof', candidate))) return;
 
+      // Private to the synchronous mutation. Observed candidates are still
+      // resolved fresh, independently of the project's existing rows.
+      const watcherPaths = new Map();
       const result = mutateProject(projectId, (proj) => {
         if (!isActiveWatchingProject(projectId, activationToken)) return { changed: false };
 
         const phaseProjectFiles = proj.files || [];
-        const phaseProjectFilePaths = createIllustratorProjectFilePathSnapshot(phaseProjectFiles);
+        const phaseProjectFilePaths = createIllustratorProjectFilePathSnapshot(phaseProjectFiles,
+          raw => normalizeTrackedFilePath(raw, watcherPaths));
         const existingPaths = new Set(phaseProjectFilePaths.paths.filter(Boolean));
-        const pendingPaths = getNormalizedPathSet(proj.pendingFiles);
+        const pendingPaths = getNormalizedPathSet(proj.pendingFiles, watcherPaths);
 
         // v2.5.3: Directory scoping — derive project root from existing files to prevent
         // cross-project contamination when multiple projects are open in the same design app
@@ -16798,9 +16834,7 @@ function pollLsofForProjectCore(projectId, activationToken = null, onComplete = 
         let changed = false;
         let freshOutputPaths = null;
         let stageIndex = null;
-        const getStageIndex = secondPassCandidates.length > 1
-          ? () => (stageIndex ||= createLiveObservedFileStageIndex(proj, freshOutputPaths))
-          : null;
+        const getStageIndex = () => (stageIndex ||= createLiveObservedFileStageIndex(proj, freshOutputPaths, watcherPaths));
 
         for (const candidate of secondPassCandidates) {
           const { filePath, ext, pid, processCommand, isInAllowedDir } = candidate;
@@ -16841,7 +16875,9 @@ function pollLsofForProjectCore(projectId, activationToken = null, onComplete = 
             projectFilePaths: phaseProjectFilePaths,
             outputPaths: freshOutputPaths,
           }, getStageIndex);
-          if (stageIndex) stageIndex = updateLiveObservedFileStageIndex(stageIndex, proj, fileEntry, staged);
+          if (stageIndex && secondPassCandidates.length > 1) {
+            stageIndex = updateLiveObservedFileStageIndex(stageIndex, proj, fileEntry, staged);
+          }
           if (staged.evidenceChanged) changed = true;
           if (!staged.changed) continue;
           if (staged.decision === LIVE_CAPTURE_DECISIONS.DIRECT_ADD) {
@@ -16860,10 +16896,10 @@ function pollLsofForProjectCore(projectId, activationToken = null, onComplete = 
         }
 
         if (changed) {
-          proj.files = deduplicateFiles(proj.files);
+          proj.files = deduplicateFiles(proj.files, undefined, watcherPaths);
         }
         return { changed, files: proj.files, pendingFiles: proj.pendingFiles || [] };
-      }, { persistIfChanged: true, trustResultChanged: true });
+      }, { persistIfChanged: true, trustResultChanged: true, watcherPaths });
 
       if (result && result.changed) sendProjectFileStateToRenderer(projectId, activationToken);
       } catch {
@@ -28190,6 +28226,7 @@ async function pollLastUsedForProjectCore(projectId, activationToken = null, wat
   let outputPaths = null;
   const PRESENTATION_SOURCE_EXTS_LU = new Set(['.pptx', '.pptm', '.ppt', '.key', '.keynote']);
   const newFiles = [];
+  let watcherPaths = null;
 
   // v2.4.2: Single mdfind query instead of per-file mdls spawning.
   // Asks Spotlight for all files with kMDItemLastUsedDate >= watchStart in one shot.
@@ -28259,8 +28296,9 @@ async function pollLastUsedForProjectCore(projectId, activationToken = null, wat
         }
         if (!project) project = getProjectByIdFast(projectId);
         if (!project) return;
-        existingPaths = getNormalizedPathSet(project.files);
-        pendingPaths = getNormalizedPathSet(project.pendingFiles);
+        watcherPaths = new Map();
+        existingPaths = getNormalizedPathSet(project.files, watcherPaths);
+        pendingPaths = getNormalizedPathSet(project.pendingFiles, watcherPaths);
         for (const row of deferred) collect(row.fullPath, row.name, row.ext);
       }
       collect(fullPath, name, ext);
@@ -28274,6 +28312,9 @@ async function pollLastUsedForProjectCore(projectId, activationToken = null, wat
   if (newFiles.length === 0 || !current()) return;
   if (!coordinated()) return { interrupted: true };
   if (project.workingSourceLocators) {
+    // A locator refresh can change both the project and symlink targets.
+    // Never carry a filesystem answer over that await.
+    watcherPaths.clear();
     try {
       await refreshWorkingSourceLocators(projectId, newFiles.map(file => file.path), () => current() && coordinated());
     } catch (error) {
@@ -28288,16 +28329,14 @@ async function pollLastUsedForProjectCore(projectId, activationToken = null, wat
     const acceptedFiles = [];
     let added = 0;
     let stageIndex = null;
-    const getStageIndex = newFiles.length > 1
-      ? () => (stageIndex ||= createLiveObservedFileStageIndex(proj))
-      : null;
+    const getStageIndex = () => (stageIndex ||= createLiveObservedFileStageIndex(proj, undefined, watcherPaths));
     for (const f of newFiles) {
       const staged = stageLiveObservedFile(proj, f, {
         forcePending: true,
         appFamily: 'generic',
         reason: 'lastused-broad-observer',
       }, getStageIndex);
-      if (stageIndex) stageIndex = updateLiveObservedFileStageIndex(stageIndex, proj, f, staged);
+      if (stageIndex && newFiles.length > 1) stageIndex = updateLiveObservedFileStageIndex(stageIndex, proj, f, staged);
       if (!staged.changed) continue;
       if (staged.decision === LIVE_CAPTURE_DECISIONS.DIRECT_ADD) {
         acceptedFiles.push(f);
@@ -28305,7 +28344,7 @@ async function pollLastUsedForProjectCore(projectId, activationToken = null, wat
       added++;
     }
     if (added === 0) return null;
-    proj.files = deduplicateFiles(proj.files);
+    proj.files = deduplicateFiles(proj.files, undefined, watcherPaths);
     for (const file of acceptedFiles) {
       const storedFile = proj.files.find(item => item.path === file.path && item.source === file.source);
       if (!storedFile) continue;
@@ -28319,7 +28358,7 @@ async function pollLastUsedForProjectCore(projectId, activationToken = null, wat
       });
     }
     return { changed: true, files: proj.files, pendingFiles: proj.pendingFiles || [] };
-  }, { persistIfChanged: true, trustResultChanged: true });
+  }, { persistIfChanged: true, trustResultChanged: true, watcherPaths });
 
   if (result && accountCurrent()) sendProjectFileStateToRenderer(projectId, activationToken);
   } catch (e) {

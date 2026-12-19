@@ -30368,3 +30368,135 @@ test('active watch defers project reads without losing the entry snapshot or rol
     assert.equal(read(id).name, 'Edit during detection');
     assert.equal(queries, 12);
   }));
+
+function installActiveWatchInventory(id, token, handles) {
+  setChildProcessHandler(({ kind, command }) => {
+    if (kind === 'exec' && command.startsWith('/bin/ps ax -o pid=')) {
+      return { stdout: '222 /Applications/Figma.app/Contents/MacOS/Figma\n' };
+    }
+    if (kind === 'exec' && command.startsWith('/usr/sbin/lsof')) {
+      return { stdout: 'p222\n' + handles.map(p => 'tREG\nn' + p + '\n').join('') };
+    }
+    if (kind === 'execFile' && command === '/usr/bin/mdfind') {
+      return { stdout: formatBulkSpotlightOutput(handles) };
+    }
+    return { stdout: '' };
+  });
+  return {
+    inventory: () => metadataTestHooks.pollLsofForProject(id, token),
+    spotlight: () => metadataTestHooks.pollLastUsedForProject(id, token),
+  };
+}
+
+for (const channel of ['inventory', 'spotlight']) {
+  test('active watch resolves project aliases afresh on each ' + channel + ' poll', () =>
+    withActiveWatchTestStore('Alias changes', ['alias.png'], async ({ db, id, rows, token, write }) => {
+      const alias = rows[0].path;
+      const original = write('Desktop/known', 'original.png');
+      const replacement = write('Desktop/known', 'replacement.png');
+      const retarget = target => { fs.unlinkSync(alias); fs.symlinkSync(target, alias); };
+      retarget(original);
+      const handles = [];
+      const poll = installActiveWatchInventory(id, token, handles);
+      await poll.inventory(); // Establish that a design application is running.
+      handles.push(original);
+      await poll[channel](); // The first read fills the stored row's asset origin and role.
+      assert.deepEqual(db.getProjectById(id).pendingFiles, []);
+      const revision = db.getProjectRevisionById(id);
+      await poll[channel]();
+      assert.equal(db.getProjectRevisionById(id), revision, 'existing alias is not a new observation');
+      retarget(replacement); // No SQLite write or project revision bump.
+      handles.push(replacement);
+      await poll[channel]();
+      const state = db.getProjectById(id);
+      assert.deepEqual(state.files.map(f => f.path), [alias]);
+      assert.deepEqual(state.pendingFiles.map(f => f.path), [original]);
+    }));
+}
+
+test('active watch retries a failed lookup in the same poll and preserves the accepted alias', () =>
+  withActiveWatchTestStore('Transient path failure', ['alias.png'], async ({ db, id, rows, token, write }) => {
+    const alias = rows[0].path;
+    const target = write('Desktop/known', 'target.png');
+    fs.unlinkSync(alias);
+    fs.symlinkSync(target, alias);
+    const unrelated = write('Desktop/known', 'new.png');
+    const poll = installActiveWatchInventory(id, token, [target, unrelated]);
+    const realpath = fs.realpathSync.native;
+    let calls = 0;
+    try {
+      fs.realpathSync.native = (file, ...args) => {
+        if (file === alias && ++calls === 1) throw Object.assign(new Error('transient'), { code: 'ENOENT' });
+        return realpath(file, ...args);
+      };
+      await poll.inventory();
+    } finally { fs.realpathSync.native = realpath; }
+    assert.ok(calls >= 2, 'the observer must retry before deciding membership');
+    const state = db.getProjectById(id);
+    assert.equal(state.liveEvidenceLedger.candidates[liveEvidenceKeyForTest(target)].latest.reason, 'already-accepted');
+    assert.deepEqual(state.files.map(f => f.path), [alias]);
+    assert.deepEqual(state.pendingFiles.map(f => f.path), [unrelated]);
+  }));
+
+test('active watch resolves linked rows once per observer write even with acceptance history', () =>
+  withActiveWatchTestStore('Linked paths', Array.from({ length: 49 }, (_, i) => i + '.png'),
+    async ({ db, id, token, rows, write }) => {
+      const state = db.getProjectById(id);
+      const sources = ['linked-asset', 'psd-linked', 'scan-on-save-presentation'];
+      state.files = rows.map((row, i) => i ? { ...row, source: sources[i % sources.length] } : row);
+      state.provenance = { ...state.provenance, observations: [{
+        objectNodeId: createNodeId(NODE_TYPES.FILE, { normalizedPath: normalizeLedgerPathForTest(rows[1].path) }),
+        observer: { kind: OBSERVER_KINDS.MANUAL_USER_ACTION, method: 'projects:accept-pending' },
+      }] };
+      db.upsertProject(state);
+      const handles = [];
+      const poll = installActiveWatchInventory(id, token, handles);
+      const realpath = fs.realpathSync.native, upsert = db.upsertProject;
+      const counts = new Map(rows.map(file => [file.path, 0]));
+      const writes = [];
+      try {
+        fs.realpathSync.native = (file, ...args) => {
+          if (counts.has(file)) counts.set(file, counts.get(file) + 1);
+          return realpath(file, ...args);
+        };
+        db.upsertProject = function (project, ...args) {
+          // Renderer snapshots after persistence have a separate lifetime.
+          if (project.pendingFiles?.some(file => file.path === handles[0])) writes.push([...counts.values()]);
+          return upsert.call(this, project, ...args);
+        };
+        for (const channel of ['inventory', 'spotlight']) {
+          handles[0] = write('Desktop/known', channel + '.png');
+          for (const key of counts.keys()) counts.set(key, 0);
+          await poll[channel]();
+        }
+      } finally {
+        db.upsertProject = upsert;
+        fs.realpathSync.native = realpath;
+      }
+      assert.equal(writes.length, 2);
+      for (const lookups of writes) assert.deepEqual(lookups, rows.map(() => 1));
+      assert.deepEqual(db.getProjectById(id).pendingFiles.map(f => f.name), ['inventory.png', 'spotlight.png']);
+    }));
+
+test('active watch protects accepted and pending paths when the evidence ledger fills mid-batch', () =>
+  withActiveWatchTestStore('Evidence overflow', ['anchor.png'], async ({ db, id, token, rows, write }) => {
+    const pending = write('Desktop/known', 'pending.png');
+    const accepted = rows[0].path;
+    const old = Array.from({ length: EXPECTED_LIVE_EVIDENCE_CANDIDATE_CAP - 2 }, (_, i) =>
+      makeLiveEvidenceLedgerEntry(path.join(TEST_HOME, 'ignored-' + i + '.png'), 'ignored', 100 + i));
+    const candidates = Object.fromEntries([
+      makeLiveEvidenceLedgerEntry(accepted, 'ignored', 1),
+      makeLiveEvidenceLedgerEntry(pending, 'ignored', 2),
+      ...old,
+    ]);
+    db.upsertProject({ ...db.getProjectById(id), pendingFiles: [makePendingFile(pending, 'lsof')],
+      liveEvidenceLedger: { schemaVersion: 1, candidates } });
+    const added = ['a.png', 'b.png'].map(name => write('Desktop/known', name));
+    await installActiveWatchInventory(id, token, added).inventory();
+    const state = db.getProjectById(id);
+    const ledger = state.liveEvidenceLedger.candidates;
+    assert.equal(Object.keys(ledger).length, EXPECTED_LIVE_EVIDENCE_CANDIDATE_CAP);
+    assert.deepEqual(state.pendingFiles.map(f => f.path), [pending, ...added]);
+    for (const file of [accepted, pending, ...added]) assert.ok(ledger[liveEvidenceKeyForTest(file)]);
+    assert.ok(!ledger[old[0][0]] && !ledger[old[1][0]] && ledger[old[2][0]]);
+  }));

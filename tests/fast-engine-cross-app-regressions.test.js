@@ -838,6 +838,7 @@ function createProjectWriteHarness(t) {
     return call(target, ...rest);
   };
   const ctx = {
+    Map,
     fs: {
       ...fs,
       realpathSync: Object.assign((...args) => fs.realpathSync(...args), { native: logged('lookup', (...args) => fs.realpathSync.native(...args)) }),
@@ -854,7 +855,7 @@ function createProjectWriteHarness(t) {
     normalizeProjectAssetReviewState: () => false,
     clearFileVisualProjectCache: () => {},
     capturePsdReceiptHeldMembers: () => null,
-    createLiveObservedFileStageContext: () => null,
+    createLiveObservedFileStageContext: (project, _outputs, watcherPaths) => ({ project, watcherPaths }),
     safelyEnsureProjectProvenance: () => {},
     retireRemovedPsdReceiptHolds: () => {},
     scheduleNeedsSaveNotificationSync: () => {},
@@ -892,10 +893,15 @@ function createProjectWriteHarness(t) {
     count: kind => log.filter(entry => entry === kind).length,
     // True when no file was sized or read after the first path lookup.
     diskWorkBeforeLookups: () => log.indexOf('lookup') === -1 || !log.slice(log.indexOf('lookup')).some(entry => entry !== 'lookup'),
-    write(project) {
+    write(project, observedAlias = null) {
       store.upsertProject({ id: 'proj-write-path', name: 'Write path', status: 'paused', pendingFiles: [], ...project });
+      const watcherPaths = observedAlias ? new Map() : null;
+      if (observedAlias) {
+        ctx.normalizeTrackedFilePath(observedAlias, watcherPaths);
+        assert.ok(watcherPaths.has(observedAlias));
+      }
       log.length = 0;
-      ctx.mutateProject('proj-write-path', () => ({}));
+      ctx.mutateProject('proj-write-path', () => ({}), { watcherPaths });
       before = null;
       return store.getProjectById('proj-write-path');
     },
@@ -910,13 +916,14 @@ test('main.js behavioral project write: a path retargeted while a presentation o
   const cases = [
     { name: 'presentation media', slow: 'content', source: 'scan-on-save-presentation', slowName: 'Deck — image1.png' },
     { name: 'embedded media', slow: 'size', source: 'embedded-media', slowName: 'Embedded_1.png' },
+    { name: 'failed embedded-media stat', slow: 'size', source: 'embedded-media', slowName: 'Missing.png', missing: true },
   ];
-  for (const { name, slow, source, slowName } of cases) {
-    await t.test(name, st => {
+  for (const { name, slow, source, slowName, missing } of cases) {
+    for (const watcher of [false, true]) await t.test(name + (watcher ? ' after a watcher lookup' : ''), st => {
       const h = createProjectWriteHarness(st);
       h.put('First.png', 'first target');
       h.put('Second.png', 'second target');
-      h.put(slowName, 'slow row');
+      if (!missing) h.put(slowName, 'slow row');
       fs.symlinkSync(h.at('First.png'), h.at('Alias.png'));
       const files = [h.row('Alias.png', 'indd-linked'), h.row(slowName, source)];
       if (slow === 'content') {
@@ -933,7 +940,8 @@ test('main.js behavioral project write: a path retargeted while a presentation o
         fs.unlinkSync(h.at('Alias.png'));
         fs.symlinkSync(h.at('Second.png'), h.at('Alias.png'));
       });
-      const stored = h.write({ files, pendingFiles: [h.row('Second.png', 'indd-linked')], excludedPendingFiles: [h.excluded('Second.png')] });
+      const stored = h.write({ files, pendingFiles: [h.row('Second.png', 'indd-linked')], excludedPendingFiles: [h.excluded('Second.png')] },
+        watcher ? h.at('Alias.png') : null);
       assert.equal(retargets, 1, 'the symlink was retargeted once, while that one file was being read');
       assert.deepEqual(stored.files, files, 'all project rows are kept');
       assert.equal(h.diskWorkBeforeLookups(), true);
@@ -941,6 +949,16 @@ test('main.js behavioral project write: a path retargeted while a presentation o
       assert.deepEqual(stored.excludedPendingFiles, [], 'the excluded record for that file is retired in this write');
     });
   }
+});
+
+test('a noncolliding presentation name does not force a second watcher path pass', t => {
+  const h = createProjectWriteHarness(t);
+  const anchor = h.put('Anchor.png', 'anchor');
+  h.put('Deck — image1.png', 'image');
+  const files = [h.row('Anchor.png', 'manual-browse'), h.row('Deck — image1.png', 'scan-on-save-presentation')];
+  assert.deepEqual(h.write({ files }, anchor).files, files);
+  assert.equal(h.count('content'), 0);
+  assert.equal(h.count('lookup'), 1, 'only the presentation image still needs a lookup');
 });
 
 test('main.js behavioral project write: one path lookup per row with presentation and embedded-media rows and with waiting and excluded rows, and no file is read after the first lookup (write cost)', t => {
