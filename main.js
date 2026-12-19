@@ -11556,17 +11556,31 @@ function isExcludedBackgroundAgentProcessCommand(commandText, { exactExecutableP
   return FIGMA_AGENT_EXACT_EXECUTABLE_PATH_RE.test(commandText);
 }
 
+function hasVerifiedNativeExecutablePath(nativeApps, pid) {
+  return Boolean(
+    nativeApps &&
+    nativeApps.exactExecutablePathPids &&
+    typeof nativeApps.exactExecutablePathPids.has === 'function' &&
+    nativeApps.exactExecutablePathPids.has(pid)
+  );
+}
+
 function filterEligibleNativeRunningApps(nativeApps) {
   if (!nativeApps || !Array.isArray(nativeApps.pids)) return null;
   const pids = [];
   const pidToCmd = new Map();
+  const exactExecutablePathPids = new Set();
   for (const pid of nativeApps.pids) {
     const cmd = nativeApps.pidToCmd?.get(pid) || '';
-    if (isExcludedBackgroundAgentProcessCommand(cmd, { exactExecutablePath: true })) continue;
+    const exactExecutablePath = hasVerifiedNativeExecutablePath(nativeApps, pid);
+    if (isExcludedBackgroundAgentProcessCommand(cmd, { exactExecutablePath })) continue;
     pids.push(pid);
     pidToCmd.set(pid, cmd);
+    if (exactExecutablePath) {
+      exactExecutablePathPids.add(pid);
+    }
   }
-  return { pids, pidToCmd };
+  return { pids, pidToCmd, exactExecutablePathPids };
 }
 
 const PRESENTATION_PROCESS_APP_FAMILIES = new Set(['powerpoint', 'keynote']);
@@ -16481,7 +16495,7 @@ function getRunningDesignAppPids(callback) {
   const runLegacyPs = () => {
     const onPsOutput = (err, stdout) => {
       // Only a complete process list can establish that every app quit.
-      if (err || typeof stdout !== 'string') { callback(null, new Map(), { exactExecutablePath: false }); return; }
+      if (err || typeof stdout !== 'string') { callback(null, new Map(), { exactExecutablePathPids: null }); return; }
       const pids = [];
       const pidToCmd = new Map(); // v2.5.3: PID → command string for lsof image filtering
       for (const line of stdout.trim().split('\n')) {
@@ -16494,7 +16508,7 @@ function getRunningDesignAppPids(callback) {
           pidToCmd.set(pid, cmd);
         }
       }
-      callback(pids, pidToCmd, { exactExecutablePath: false });
+      callback(pids, pidToCmd, { exactExecutablePathPids: null });
     };
     // Production: no shell, full-width command lines, bounded output. Mock-double
     // test suites keep the exact legacy exec string.
@@ -16513,7 +16527,9 @@ function getRunningDesignAppPids(callback) {
           ? filterEligibleNativeRunningApps(result)
           : (result && Array.isArray(result.pids) ? result : null);
         if (filtered) {
-          callback(filtered.pids, filtered.pidToCmd, { exactExecutablePath: true });
+          callback(filtered.pids, filtered.pidToCmd, {
+            exactExecutablePathPids: filtered.exactExecutablePathPids || null,
+          });
         } else {
           runLegacyPs();
         }
@@ -16575,7 +16591,13 @@ function pollLsofForProjectCore(projectId, activationToken = null, onComplete = 
   lsofInProgress.add(projectId);
 
   getRunningDesignAppPids((pids, pidToCmd, processInventoryMeta) => {
-    const exactExecutablePath = Boolean(processInventoryMeta?.exactExecutablePath);
+    const exactExecutablePathPids = processInventoryMeta?.exactExecutablePathPids || null;
+    const hasExactExecutablePath = (pid) => Boolean(
+      pid &&
+      exactExecutablePathPids &&
+      typeof exactExecutablePathPids.has === 'function' &&
+      exactExecutablePathPids.has(pid)
+    );
     if (!isActiveWatchingProject(projectId, activationToken)) {
       finishLsofPoll(projectId, onComplete);
       return;
@@ -16665,7 +16687,9 @@ function pollLsofForProjectCore(projectId, activationToken = null, onComplete = 
         const ext = path.extname(filePath).toLowerCase();
         if (!SCAN_ON_OPEN_EXTENSIONS.has(ext)) continue;
         const processIdentity = currentPid
-          ? getDesignAppProcessIdentity(pidToCmd.get(currentPid) || '', { exactExecutablePath })
+          ? getDesignAppProcessIdentity(pidToCmd.get(currentPid) || '', {
+            exactExecutablePath: hasExactExecutablePath(currentPid),
+          })
           : null;
         // For these plain lsof entries an explicit app marker takes precedence
         // over the project ledger in getScopedFileAppFamily. Only Illustrator
@@ -16810,7 +16834,8 @@ function pollLsofForProjectCore(projectId, activationToken = null, onComplete = 
         if (filePath.includes('.app/Contents/')) continue;
 
         const processCommand = currentPid ? pidToCmd.get(currentPid) || '' : '';
-        if (!isAllowedLsofPathForApp(filePath, processCommand, home, { exactExecutablePath })) continue;
+        const processExactExecutablePath = hasExactExecutablePath(currentPid);
+        if (!isAllowedLsofPathForApp(filePath, processCommand, home, { exactExecutablePath: processExactExecutablePath })) continue;
 
         const basename = path.basename(filePath);
         if (basename.startsWith('~$')) continue;
@@ -16842,7 +16867,7 @@ function pollLsofForProjectCore(projectId, activationToken = null, onComplete = 
           ext,
           pid: currentPid,
           processCommand,
-          exactExecutablePath,
+          exactExecutablePath: processExactExecutablePath,
           isInAllowedDir,
         });
       }
@@ -16899,7 +16924,7 @@ function pollLsofForProjectCore(projectId, activationToken = null, onComplete = 
           : null;
 
         for (const candidate of secondPassCandidates) {
-          const { filePath, ext, pid, processCommand, isInAllowedDir } = candidate;
+          const { filePath, ext, pid, processCommand, exactExecutablePath, isInAllowedDir } = candidate;
 
           // v2.5.3: Directory scoping — reject lsof hits outside project root.
           // v2.6.4: Also exempt files in Desktop/Documents/Downloads — these are the user's
@@ -34913,7 +34938,13 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
           : { timeout: 5000, encoding: 'utf8' }));
       }
     if (!getFreshActiveWatchingProject(projectId, activationToken) || !initialWatcherOperation.current()) return null;
-    const exactExecutablePath = Boolean(nativeSnapshotApps);
+    const exactExecutablePathPids = nativeSnapshotApps?.exactExecutablePathPids || null;
+    const hasExactExecutablePath = (pid) => Boolean(
+      pid &&
+      exactExecutablePathPids &&
+      typeof exactExecutablePathPids.has === 'function' &&
+      exactExecutablePathPids.has(pid)
+    );
     const pids = nativeSnapshotApps ? [...nativeSnapshotApps.pids] : [];
     const pidToCmd = nativeSnapshotApps ? new Map(nativeSnapshotApps.pidToCmd) : new Map();
     for (const line of psOut.trim().split('\n')) {
@@ -35004,7 +35035,8 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
             if (filePath.includes('.app/Contents/')) continue;
 
             const processCommand = currentPid ? pidToCmd.get(currentPid) || '' : '';
-            if (!isAllowedLsofPathForApp(filePath, processCommand, home, { exactExecutablePath })) continue;
+            const processExactExecutablePath = hasExactExecutablePath(currentPid);
+            if (!isAllowedLsofPathForApp(filePath, processCommand, home, { exactExecutablePath: processExactExecutablePath })) continue;
 
             if (path.basename(filePath).startsWith('~$')) continue;
 
@@ -35049,7 +35081,7 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
             if (pendingPaths.has(normalizedFilePath)) continue;
 
             const processIdentity = currentPid
-              ? getDesignAppProcessIdentity(processCommand, { exactExecutablePath })
+              ? getDesignAppProcessIdentity(processCommand, { exactExecutablePath: processExactExecutablePath })
               : null;
             const fileEntry = buildAutoCaptureFileEntry(filePath, 'lsof', { ext });
             const staged = stageLiveObservedFile(project, fileEntry, {
@@ -35065,7 +35097,7 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
                 method: 'initial-snapshot',
                 pid: currentPid,
                 command: processCommand,
-                exactExecutablePath,
+                exactExecutablePath: processExactExecutablePath,
               });
               existingPaths.add(normalizedFilePath);
               if (SCAN_ON_OPEN_EXTENSIONS.has(ext)) {
@@ -36634,7 +36666,9 @@ registerTrustedIpcHandler('projects:pre-package-scan', async (event, projectId) 
         const nativeApps = await nativeWatcherBridge.getNativeRunningDesignApps(keywords, 3000);
         if (nativeApps && nativeApps.pidToCmd) {
           return [...nativeApps.pidToCmd.entries()]
-            .filter(([, cmd]) => !isExcludedBackgroundAgentProcessCommand(cmd, { exactExecutablePath: true }))
+            .filter(([pid, cmd]) => !isExcludedBackgroundAgentProcessCommand(cmd, {
+              exactExecutablePath: hasVerifiedNativeExecutablePath(nativeApps, pid),
+            }))
             .map(([pid, cmd]) => ({ pid: String(pid), cmd }));
         }
       } catch (_) {}

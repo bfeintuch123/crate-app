@@ -86,8 +86,10 @@ async function readNativeLastUsedXattrs(filePaths, timeoutMs, { client: explicit
 /**
  * One libproc process inventory shared by every check made within
  * PROCESS_SNAPSHOT_TTL_MS (per helper client). Resolves to a frozen array of
- * `{ pid, command }`, where `command` is the executable path. A failed read is
- * never cached, so the next caller retries (and main.js falls back to /bin/ps).
+ * `{ pid, command, exactExecutablePath }`, where `exactExecutablePath` is true
+ * only when `command` came directly from `appInfo.command` (not fallback `name`).
+ * A failed read is never cached, so the next caller retries (and main.js falls
+ * back to /bin/ps).
  */
 function getNativeProcessSnapshot(timeoutMs = 3000, { client: explicitClient = null, now = Date.now } = {}) {
   const client = explicitClient || watcherNativeHelper || nativeHelper;
@@ -106,11 +108,16 @@ function getNativeProcessSnapshot(timeoutMs = 3000, { client: explicitClient = n
       const apps = [];
       for (const appInfo of result.apps) {
         if (!appInfo || !Number.isInteger(appInfo.pid) || appInfo.pid <= 0) continue;
-        const command = typeof appInfo.command === 'string' && appInfo.command
+        const hasExactExecutablePath = typeof appInfo.command === 'string' && appInfo.command.trim().length > 0;
+        const command = hasExactExecutablePath
           ? appInfo.command
           : (typeof appInfo.name === 'string' ? appInfo.name : '');
         if (!command) continue;
-        apps.push(Object.freeze({ pid: appInfo.pid, command }));
+        apps.push(Object.freeze({
+          pid: appInfo.pid,
+          command,
+          exactExecutablePath: hasExactExecutablePath,
+        }));
       }
       return Object.freeze(apps);
     });
@@ -134,6 +141,7 @@ async function getNativeRunningDesignApps(keywords, timeoutMs = 3000, { client: 
   if (!Array.isArray(apps)) throw new Error('incomplete native runningApps result');
   const pids = [];
   const pidToCmd = new Map();
+  const exactExecutablePathPids = new Set();
   const filterKeywords = Array.isArray(keywords) ? keywords.filter(k => typeof k === 'string' && k.length > 0) : [];
   for (const appInfo of apps) {
     const cmd = appInfo.command;
@@ -141,8 +149,13 @@ async function getNativeRunningDesignApps(keywords, timeoutMs = 3000, { client: 
     if (filterKeywords.length > 0 && !filterKeywords.some(kw => cmd.includes(kw))) continue;
     pids.push(appInfo.pid);
     pidToCmd.set(appInfo.pid, cmd);
+    if (appInfo.exactExecutablePath === true) {
+      exactExecutablePathPids.add(appInfo.pid);
+    } else {
+      exactExecutablePathPids.delete(appInfo.pid);
+    }
   }
-  return { pids, pidToCmd };
+  return { pids, pidToCmd, exactExecutablePathPids };
 }
 
 // Native replacement for `mdls -name <attr> -raw <path>`. Resolves to a Map of
