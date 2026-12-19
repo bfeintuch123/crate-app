@@ -1600,6 +1600,7 @@ test('Round 3 B4: persistent getProjectByIdFast throw in production pollPsForPro
   };
 
   let readAttempts = 0;
+  let safetyCapHit = false;
   let shouldThrowRead = false;
   let operationErrors = 0;
   const noop = () => {};
@@ -1701,7 +1702,10 @@ test('Round 3 B4: persistent getProjectByIdFast throw in production pollPsForPro
     getProjects: () => [projectRecord],
     getProjectByIdFast: () => {
       readAttempts += 1;
-      if (readAttempts > 50) throw new Error('SAFETY_CAP_EXCEEDED');
+      if (readAttempts > 50) {
+        safetyCapHit = true;
+        return null; // non-throwing breaker so a spin regression cannot be masked by coordinator catch
+      }
       if (shouldThrowRead) throw new Error('SQLITE_BUSY: synthetic normalization write failure');
       return null; // harmless no-op when healthy during setup
     },
@@ -1752,7 +1756,372 @@ test('Round 3 B4: persistent getProjectByIdFast throw in production pollPsForPro
   await settleMicrotasks();
 
   assert.equal(immediateFired, true, 'event loop progressed without microtask starvation');
+  assert.equal(safetyCapHit, false, 'non-throwing safety cap must not be hit');
   assert.equal(readAttempts, 1, 'persistent getProjectByIdFast failure attempted exactly once on wake');
   assert.equal(operationErrors, 1, 'logged single operation-error without spinning');
   assert.equal(ctx.b4.pendingWakeCatchUps.has(P), false, 'obligation cleared after admitted attempt threw');
+});
+
+test('Round 4 B5: poller-scoped admission identity + activationToken fence preserves post-wake catch-up on pre-lock failure and bounds pre-consume throws', async () => {
+  // Verify generic runBackgroundWatcherOperation catch no longer performs unconditional wake deletion.
+  assert.equal(
+    fn('runBackgroundWatcherOperation').includes('deletePendingWakeCatchUp'),
+    false,
+    'generic coordinator catch must not unconditionally delete wake obligations'
+  );
+
+  // Case 1 (B5): Failing pre-lock periodic live-app poll finishing after unlock preserves post-wake obligation and executes exactly one fresh post-wake catch-up.
+  {
+    const P = 'proj-r4-b5-prelock';
+    const TOKEN = 801;
+    const h = createProductionCoordinatorHarness(P, TOKEN);
+    const preLockGate = createGate();
+
+    h.setPsCoreResponder(async () => {
+      if (h.calls.psCore.length === 1) {
+        await preLockGate.promise;
+        // Simulate an error escaping pollPsForProjectCore (e.g. failing getFreshActiveWatchingProject reread inside catch at main.js:28148).
+        throw new Error('SQLITE_BUSY: pre-lock reread failed inside catch');
+      }
+    });
+
+    h.api.startPsPolling(P, TOKEN);
+    await h.clock.advance(500);
+    await settleMicrotasks();
+    assert.equal(h.calls.psCore.length, 1, 'pre-lock periodic live-app poll started');
+
+    // Lock and unlock while pre-lock poll is still running -> creates fresh post-wake obligation behind the running ticket.
+    h.powerMonitor.emit('lock-screen');
+    h.powerMonitor.emit('unlock-screen');
+    await settleMicrotasks();
+    assert.equal(h.api.pendingWakeCatchUps.has(P), true, 'post-wake obligation queued behind running pre-lock poll');
+
+    // Old pre-lock poll rejects out of pollPsForProjectCore into pollPsForProject catch -> must NOT erase newer post-wake obligation.
+    preLockGate.release();
+    await settleMicrotasks();
+    assert.equal(h.calls.psCore.length, 2, 'exactly one fresh post-wake live-app catch-up executed after pre-lock failure');
+    assert.equal(h.api.pendingWakeCatchUps.has(P), false, 'post-wake obligation consumed by the fresh catch-up');
+  }
+
+  // Case 2 (Fenced catch branch — throw BEFORE pollPsForProjectCore consumption):
+  // A wake-admitted pollPsForProject awaits activeEntry.wait() and then throws in isActiveWatchingProject before core runs ->
+  // fenced catch clears the admitted obligation so it does NOT spin and event loop progresses.
+  {
+    const P = 'proj-r4-b5-preconsume';
+    const TOKEN = 802;
+    const clock = createManualClock();
+    const powerMonitor = new EventEmitter();
+    const account = { allowed: true, generation: 1, identity: 'account-a' };
+    const accountSession = {
+      get generation() { return account.generation; },
+      canUseWorkspace: () => account.allowed,
+      snapshot: () => ({ identity: { id: account.identity } }),
+    };
+
+    let watchChecks = 0;
+    let shouldThrowWatchCheck = false;
+    let safetyCapHit = false;
+    let coreCalls = 0;
+    const noop = () => {};
+
+    const ctx = vm.createContext({
+      Map,
+      Set,
+      Promise,
+      Object,
+      Array,
+      Error,
+      Date: Object.assign(function (...args) {
+        return args.length === 0 ? new Date(clock.now()) : new Date(...args);
+      }, { now: () => clock.now() }),
+      console: { log: noop, warn: noop, error: noop },
+      setTimeout: clock.setTimeout,
+      setInterval: clock.setInterval,
+      clearTimeout: clock.clear,
+      clearInterval: clock.clear,
+      powerMonitor,
+      accountSession,
+      store: undefined,
+      LIVE_APP_INITIAL_REFRESH_DELAY_MS: 500,
+      psPollerStarting: new Set(),
+      illustratorContinuationSnapshots: new Map(),
+      watchingActivationTokens: new Map([[P, TOKEN]]),
+      liveAppDiagnosticLogTimestamps: new Map(),
+      getProjects: () => {
+        watchChecks += 1;
+        if (watchChecks > 50) {
+          safetyCapHit = true;
+          return [];
+        }
+        if (shouldThrowWatchCheck) throw new Error('SQLITE_BUSY: getProjects failed before core admission');
+        return [{ id: P, status: 'watching', watchStartedAt: clock.now() - 5000, files: [], pendingFiles: [] }];
+      },
+      clearIllustratorContinuationSnapshot: noop,
+      clearCurrentSessionFilesystemEvidence: noop,
+      logLiveAppDiagnostic: noop,
+      recordLiveAppStatusBreadcrumb: noop,
+      waitForLsofIdle: async () => {},
+      onCoreCall: () => { coreCalls += 1; },
+    });
+
+    const PRECONSUME_SRC = [
+      ...[
+        'watcherCoordinators',
+        'watcherStartupTimers',
+        'watcherDeferredOperations',
+        'watcherDeferredTimers',
+        'BACKGROUND_WATCHER_BUDGET_MS',
+        'BACKGROUND_WATCHER_DRAIN_TIMEOUT_MS',
+        'MAX_DEFERRED_WATCHER_OPERATIONS_PER_PROJECT',
+        'runningSaveScans',
+        'heldSaveEvents',
+        'heldSaveRetryTimers',
+        'HELD_SAVE_RETRY_MS',
+        'scanOnSaveTimers',
+        'scanOnSavePresentationTimers',
+        'scanOnSaveIllustratorTimers',
+        'lsofPollers',
+        'lsofInProgress',
+        'lsofIdleWaiters',
+        'designAppRunningCache',
+        'LSOF_POLL_MS',
+        'psPollers',
+        'LIVE_APP_REFRESH_INTERVAL_MS',
+        'PS_POLL_INTERVAL_MS',
+        'psInProgress',
+        'psInProgressEntries',
+        'lastUsedPollers',
+        'LAST_USED_POLL_MS',
+      ].map(constant),
+      ...[
+        'createWatcherCoordinator',
+        'getWatcherCoordinator',
+        'activateWatcherCoordinator',
+        'clearHeldSaveEvents',
+        'clearDeferredWatcherOperations',
+        'deferWatcherOperation',
+        'scheduleDeferredWatcherOperation',
+        'scheduleWatcherStartupTimer',
+        'runBackgroundWatcherOperation',
+        'captureAccountAuthorization',
+        'captureAccountCurrent',
+        'isActiveWatchingProject',
+        'createPsInProgressEntry',
+        'clearPsInProgressEntry',
+        'clearAllPsInProgressEntries',
+        'pollPsForProject',
+        'startPsPolling',
+        'stopPsPolling',
+      ].map(fn),
+      between(
+        '\n// --- PR 3: Sleep / Lock-Screen Background Polling Suspension ---',
+        '\nfunction installPowerMonitorBackgroundPollingListeners(monitor = powerMonitor) {'
+      ).replace(/\nfunction installPowerMonitorBackgroundPollingListeners\(monitor = powerMonitor\) \{$/, ''),
+      fn('installPowerMonitorBackgroundPollingListeners'),
+    ].join('\n');
+
+    vm.runInContext(`
+      ${PRECONSUME_SRC}
+      async function pollPsForProjectCore() { onCoreCall(); }
+      globalThis.pc = {
+        activateWatcherCoordinator,
+        createPsInProgressEntry,
+        clearPsInProgressEntry,
+        psInProgressEntries,
+        pollPsForProject,
+        startPsPolling,
+        installPowerMonitorBackgroundPollingListeners,
+        pendingWakeCatchUps,
+      };
+    `, ctx);
+
+    ctx.pc.installPowerMonitorBackgroundPollingListeners(powerMonitor);
+    ctx.pc.activateWatcherCoordinator(P);
+    ctx.pc.startPsPolling(P, TOKEN);
+
+    // Seed an activeEntry (without psInProgress) so the wake-admitted pollPsForProject enters activeEntry.wait()
+    // and then hits isActiveWatchingProject() before pollPsForProjectCore can run.
+    const waitEntry = ctx.pc.createPsInProgressEntry(TOKEN);
+    ctx.pc.psInProgressEntries.set(P, waitEntry);
+
+    powerMonitor.emit('lock-screen');
+    powerMonitor.emit('unlock-screen');
+    await settleMicrotasks();
+    assert.equal(ctx.pc.pendingWakeCatchUps.has(P), true, 'wake obligation admitted into pollPsForProject awaiting activeEntry');
+
+    // Now make getProjects/isActiveWatchingProject throw before pollPsForProjectCore runs, and settle activeEntry.
+    shouldThrowWatchCheck = true;
+    ctx.pc.clearPsInProgressEntry(P, waitEntry);
+    waitEntry.settle();
+
+    let immediateFired = false;
+    await new Promise(resolve => setImmediate(() => { immediateFired = true; resolve(); }));
+    await settleMicrotasks();
+
+    assert.equal(immediateFired, true, 'event loop progressed without microtask starvation');
+    assert.equal(safetyCapHit, false, 'non-throwing safety cap must not be hit');
+    assert.equal(coreCalls, 0, 'threw before pollPsForProjectCore was reached');
+    assert.equal(ctx.pc.pendingWakeCatchUps.has(P), false, 'fenced catch cleared the admitted obligation on pre-consume throw');
+  }
+
+  // Case 3 (Activation-token isolation — actual throw from stale activation):
+  // A stale-activation pollPsForProject(P, OLD_TOKEN) that actually throws while a newer activation's wake obligation (NEW_TOKEN) exists
+  // must NOT delete the newer activation's obligation.
+  {
+    const P = 'proj-r4-b5-token';
+    const OLD_TOKEN = 810;
+    const NEW_TOKEN = 811;
+    const clock = createManualClock();
+    const powerMonitor = new EventEmitter();
+    const account = { allowed: true, generation: 1, identity: 'account-a' };
+    const accountSession = {
+      get generation() { return account.generation; },
+      canUseWorkspace: () => account.allowed,
+      snapshot: () => ({ identity: { id: account.identity } }),
+    };
+
+    let staleThrew = false;
+    const coreTokens = [];
+    const noop = () => {};
+
+    const TOKEN_SRC = [
+      ...[
+        'watcherCoordinators',
+        'watcherStartupTimers',
+        'watcherDeferredOperations',
+        'watcherDeferredTimers',
+        'BACKGROUND_WATCHER_BUDGET_MS',
+        'BACKGROUND_WATCHER_DRAIN_TIMEOUT_MS',
+        'MAX_DEFERRED_WATCHER_OPERATIONS_PER_PROJECT',
+        'runningSaveScans',
+        'heldSaveEvents',
+        'heldSaveRetryTimers',
+        'HELD_SAVE_RETRY_MS',
+        'scanOnSaveTimers',
+        'scanOnSavePresentationTimers',
+        'scanOnSaveIllustratorTimers',
+        'lsofPollers',
+        'lsofInProgress',
+        'lsofIdleWaiters',
+        'designAppRunningCache',
+        'LSOF_POLL_MS',
+        'psPollers',
+        'LIVE_APP_REFRESH_INTERVAL_MS',
+        'PS_POLL_INTERVAL_MS',
+        'psInProgress',
+        'psInProgressEntries',
+        'lastUsedPollers',
+        'LAST_USED_POLL_MS',
+      ].map(constant),
+      ...[
+        'createWatcherCoordinator',
+        'getWatcherCoordinator',
+        'activateWatcherCoordinator',
+        'clearHeldSaveEvents',
+        'clearDeferredWatcherOperations',
+        'deferWatcherOperation',
+        'scheduleDeferredWatcherOperation',
+        'scheduleWatcherStartupTimer',
+        'runBackgroundWatcherOperation',
+        'captureAccountAuthorization',
+        'captureAccountCurrent',
+        'isActiveWatchingProject',
+        'createPsInProgressEntry',
+        'clearPsInProgressEntry',
+        'clearAllPsInProgressEntries',
+        'pollPsForProject',
+        'startPsPolling',
+        'stopPsPolling',
+      ].map(fn),
+      between(
+        '\n// --- PR 3: Sleep / Lock-Screen Background Polling Suspension ---',
+        '\nfunction installPowerMonitorBackgroundPollingListeners(monitor = powerMonitor) {'
+      ).replace(/\nfunction installPowerMonitorBackgroundPollingListeners\(monitor = powerMonitor\) \{$/, ''),
+      fn('installPowerMonitorBackgroundPollingListeners'),
+    ].join('\n');
+
+    const ctx = vm.createContext({
+      Map,
+      Set,
+      Promise,
+      Object,
+      Array,
+      Error,
+      Date: Object.assign(function (...args) {
+        return args.length === 0 ? new Date(clock.now()) : new Date(...args);
+      }, { now: () => clock.now() }),
+      console: { log: noop, warn: noop, error: noop },
+      setTimeout: clock.setTimeout,
+      setInterval: clock.setInterval,
+      clearTimeout: clock.clear,
+      clearInterval: clock.clear,
+      powerMonitor,
+      accountSession,
+      store: undefined,
+      LIVE_APP_INITIAL_REFRESH_DELAY_MS: 500,
+      psPollerStarting: new Set(),
+      illustratorContinuationSnapshots: new Map(),
+      watchingActivationTokens: new Map([[P, NEW_TOKEN]]),
+      liveAppDiagnosticLogTimestamps: new Map(),
+      getProjects: () => [{ id: P, status: 'watching', watchStartedAt: clock.now() - 5000, files: [], pendingFiles: [] }],
+      clearIllustratorContinuationSnapshot: noop,
+      clearCurrentSessionFilesystemEvidence: noop,
+      logLiveAppDiagnostic: noop,
+      recordLiveAppStatusBreadcrumb: noop,
+      waitForLsofIdle: async () => {},
+      onCoreRun: (token) => {
+        coreTokens.push(token);
+        if (token === OLD_TOKEN) {
+          staleThrew = true;
+          throw new Error('stale activation poll threw');
+        }
+      },
+    });
+
+    vm.runInContext(`
+      ${TOKEN_SRC}
+      async function pollPsForProjectCore(id, token) {
+        if (!isBackgroundPollingSuspended()) {
+          consumePendingWakeCatchUp(id, 'ps', token, getBackgroundPollingWakeEpoch());
+        }
+        onCoreRun(token);
+      }
+      globalThis.tk = {
+        activateWatcherCoordinator,
+        runBackgroundWatcherOperation,
+        startPsPolling,
+        pollPsForProject,
+        installPowerMonitorBackgroundPollingListeners,
+        pendingWakeCatchUps,
+      };
+    `, ctx);
+
+    ctx.tk.installPowerMonitorBackgroundPollingListeners(powerMonitor);
+    ctx.tk.activateWatcherCoordinator(P);
+    ctx.tk.startPsPolling(P, NEW_TOKEN);
+
+    const holdGate = createGate();
+    const heldTicket = ctx.tk.runBackgroundWatcherOperation(P, 'chokidar-change', async () => {
+      await holdGate.promise;
+    }, { operationKey: 'chokidar-change:/tmp/b.psd' });
+
+    powerMonitor.emit('lock-screen');
+    powerMonitor.emit('unlock-screen');
+    await settleMicrotasks();
+    const newerObligation = ctx.tk.pendingWakeCatchUps.get(P)?.ps;
+    assert.ok(newerObligation && newerObligation.activationToken === NEW_TOKEN, 'wake obligation belongs to NEW_TOKEN');
+
+    // Enqueue a stale-token pollPsForProject directly behind the held ticket, then release the ticket.
+    // The stale-token poll actually throws in pollPsForProject catch, which must NOT clear NEW_TOKEN's obligation.
+    const staleAttempt = ctx.tk.pollPsForProject(P, OLD_TOKEN);
+    holdGate.release();
+    await heldTicket;
+    await clock.advance(10);
+    await staleAttempt;
+    await settleMicrotasks();
+
+    assert.equal(staleThrew, true, 'stale-token poll actually threw inside pollPsForProject');
+    assert.deepEqual(coreTokens, [OLD_TOKEN, NEW_TOKEN], 'NEW_TOKEN wake catch-up ran cleanly after stale-token throw');
+    assert.equal(ctx.tk.pendingWakeCatchUps.has(P), false, 'NEW_TOKEN obligation consumed by its own catch-up');
+  }
 });

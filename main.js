@@ -15080,13 +15080,6 @@ async function runBackgroundWatcherOperation(projectId, kind, work, {
     result = await work(ticket.generation);
   } catch {
     console.error(`[crate][watcher] ${kind} operation failed: operation-error`);
-    if (
-      typeof deletePendingWakeCatchUp === 'function' &&
-      typeof isPeriodicBackgroundCoordinatorOperation === 'function' &&
-      isPeriodicBackgroundCoordinatorOperation(kind, operationKey)
-    ) {
-      deletePendingWakeCatchUp(projectId, kind === 'live-app' ? 'ps' : 'lastUsed');
-    }
     result = { skipped: true, reason: 'operation-error' };
   } finally {
     const elapsedMs = Date.now() - ticket.startedAt;
@@ -28169,22 +28162,32 @@ async function pollPsForProject(projectId, activationToken = null) {
   // or changed during the wait ends it before it writes anything.
   const accountCurrent = captureAccountCurrent();
   return runBackgroundWatcherOperation(projectId, 'live-app', async (watcherGeneration) => {
-    const activeEntry = psInProgressEntries.get(projectId);
-    if (activeEntry) {
-      await activeEntry.wait();
-      if (
-        !isActiveWatchingProject(projectId, activationToken) ||
-        (watcherGeneration !== null && !getWatcherCoordinator(projectId).isCurrent(projectId, watcherGeneration)) ||
-        psInProgress.has(projectId)
-      ) {
-        return;
+    const admittedObligation = typeof capturePendingWakeCatchUpForAdmission === 'function'
+      ? capturePendingWakeCatchUpForAdmission(projectId, 'ps', activationToken)
+      : null;
+    try {
+      const activeEntry = psInProgressEntries.get(projectId);
+      if (activeEntry) {
+        await activeEntry.wait();
+        if (
+          !isActiveWatchingProject(projectId, activationToken) ||
+          (watcherGeneration !== null && !getWatcherCoordinator(projectId).isCurrent(projectId, watcherGeneration)) ||
+          psInProgress.has(projectId)
+        ) {
+          return;
+        }
       }
+      if (!accountCurrent()) { clearIllustratorContinuationSnapshot(projectId, activationToken); return; }
+      if (typeof isBackgroundPollingSuspended === 'function' && isBackgroundPollingSuspended()) {
+        return { skipped: true, reason: 'background-polling-suspended' };
+      }
+      return await pollPsForProjectCore(projectId, activationToken, watcherGeneration, accountCurrent);
+    } catch (error) {
+      if (admittedObligation && typeof clearAdmittedPendingWakeCatchUp === 'function') {
+        clearAdmittedPendingWakeCatchUp(projectId, 'ps', admittedObligation);
+      }
+      throw error;
     }
-    if (!accountCurrent()) { clearIllustratorContinuationSnapshot(projectId, activationToken); return; }
-    if (typeof isBackgroundPollingSuspended === 'function' && isBackgroundPollingSuspended()) {
-      return { skipped: true, reason: 'background-polling-suspended' };
-    }
-    return pollPsForProjectCore(projectId, activationToken, watcherGeneration, accountCurrent);
   }, { awaitDeferred: true });
 }
 
@@ -28455,9 +28458,19 @@ async function pollLastUsedForProjectCore(projectId, activationToken = null, wat
 async function pollLastUsedForProject(projectId, activationToken = null) {
   // As in pollPsForProject: no write after the requesting account is retired.
   const accountCurrent = captureAccountCurrent();
-  return runBackgroundWatcherOperation(projectId, 'last-used', (watcherGeneration) => {
-    if (!accountCurrent()) return undefined;
-    return pollLastUsedForProjectCore(projectId, activationToken, watcherGeneration, accountCurrent);
+  return runBackgroundWatcherOperation(projectId, 'last-used', async (watcherGeneration) => {
+    const admittedObligation = typeof capturePendingWakeCatchUpForAdmission === 'function'
+      ? capturePendingWakeCatchUpForAdmission(projectId, 'lastUsed', activationToken)
+      : null;
+    try {
+      if (!accountCurrent()) return undefined;
+      return await pollLastUsedForProjectCore(projectId, activationToken, watcherGeneration, accountCurrent);
+    } catch (error) {
+      if (admittedObligation && typeof clearAdmittedPendingWakeCatchUp === 'function') {
+        clearAdmittedPendingWakeCatchUp(projectId, 'lastUsed', admittedObligation);
+      }
+      throw error;
+    }
   });
 }
 
@@ -28755,6 +28768,22 @@ function invokeBackgroundCatchUpPoll(fn) {
   } catch (_) {
     // Keep remaining project pollers resuming even if one catch-up throws.
   }
+}
+
+function capturePendingWakeCatchUpForAdmission(projectId, kind, activationToken = null) {
+  if (isBackgroundPollingSuspended()) return null;
+  const entry = pendingWakeCatchUps.get(projectId);
+  const obligation = entry && entry[kind];
+  if (!obligation || obligation.activationToken !== activationToken) return null;
+  return obligation;
+}
+
+function clearAdmittedPendingWakeCatchUp(projectId, kind, admittedObligation) {
+  if (!admittedObligation) return false;
+  const entry = pendingWakeCatchUps.get(projectId);
+  if (!entry || entry[kind] !== admittedObligation) return false;
+  deletePendingWakeCatchUp(projectId, kind);
+  return true;
 }
 
 function consumePendingWakeCatchUp(projectId, kind, activationToken = null, startedAtEpoch = backgroundPollingWakeEpoch) {
