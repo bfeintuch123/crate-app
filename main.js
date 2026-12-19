@@ -11545,31 +11545,65 @@ const DESIGN_APP_PROCESS_KEYWORDS = Object.freeze(
 // Confirmed macOS Figma font-helper background agent executable only.
 // Excludes FigmaAgent.app's real binary (`figma_agent`, plus `FigmaAgent` for
 // legacy/bare comm output) while never excluding FigmaDaemon, figma-node,
-// real Figma Desktop / helpers, parent folders containing "FigmaAgent", or
-// CLI arguments passed to another executable.
-const NON_EDITOR_BACKGROUND_AGENT_PROCESS_PATTERNS = Object.freeze([
-  /^\/(?:(?!\.app\/Contents\/MacOS\/|\s\/)[^\0])*?\/FigmaAgent\.app\/Contents\/MacOS\/(?:figma_agent|FigmaAgent)(?:\s|$)/,
-  /^(?:figma_agent|FigmaAgent)(?:\s|$)/,
+// distinct executables such as `FigmaAgent Helper`, real Figma Desktop /
+// helpers, parent folders containing "FigmaAgent", or CLI arguments passed to
+// another executable.
+//
+// Native `proc_pidpath` strings (`exactExecutablePath: true`) carry only the
+// raw executable path and match the exact path boundary (`$`). Flattened
+// `/bin/ps` command lines (`exactExecutablePath: false`) do not quote spaces,
+// so ambiguous commands are preserved conservatively rather than excluding a
+// real editor.
+const FIGMA_AGENT_EXACT_EXECUTABLE_PATH_RE =
+  /^\/(?:[^/\0]+\/)*FigmaAgent\.app\/Contents\/MacOS\/(?:figma_agent|FigmaAgent)$/;
+
+const FIGMA_AGENT_COMMAND_LINE_PATTERNS = Object.freeze([
+  /^\/(?:[^/\s\0=]+\/)*FigmaAgent\.app\/Contents\/MacOS\/(?:figma_agent|FigmaAgent)(?:$|\s+-)/,
+  /^\/(?:Users\/[^/\s\0=]+\/)?Library\/Application Support\/Figma\/FigmaAgent\.app\/Contents\/MacOS\/(?:figma_agent|FigmaAgent)(?:$|\s+-)/,
+  /^(?:figma_agent|FigmaAgent)(?:$|\s+-)/,
 ]);
 
-function isExcludedBackgroundAgentProcessCommand(commandText) {
-  if (typeof commandText !== 'string') return false;
+function isExcludedBackgroundAgentProcessCommand(commandText, { exactExecutablePath = false } = {}) {
+  if (typeof commandText !== 'string' || !commandText) return false;
+  if (exactExecutablePath) {
+    return FIGMA_AGENT_EXACT_EXECUTABLE_PATH_RE.test(commandText);
+  }
   const trimmed = commandText.trim();
   if (!trimmed) return false;
-  return NON_EDITOR_BACKGROUND_AGENT_PROCESS_PATTERNS.some(pattern => pattern.test(trimmed));
+  return FIGMA_AGENT_COMMAND_LINE_PATTERNS.some(pattern => pattern.test(trimmed));
 }
 
-function isEligibleDesignAppProcessCommand(commandText, keywords = DESIGN_APP_PROCESS_KEYWORDS) {
+function isEligibleDesignAppProcessCommand(
+  commandText,
+  keywords = DESIGN_APP_PROCESS_KEYWORDS,
+  { exactExecutablePath = false } = {}
+) {
   if (typeof commandText !== 'string' || !commandText.trim()) return false;
-  if (isExcludedBackgroundAgentProcessCommand(commandText)) return false;
+  if (isExcludedBackgroundAgentProcessCommand(commandText, { exactExecutablePath })) return false;
   return keywords.some(kw => commandText.includes(kw));
+}
+
+function filterEligibleNativeRunningApps(nativeApps) {
+  if (!nativeApps || !Array.isArray(nativeApps.pids)) return null;
+  const pids = [];
+  const pidToCmd = new Map();
+  for (const pid of nativeApps.pids) {
+    const cmd = nativeApps.pidToCmd?.get(pid) || '';
+    if (isExcludedBackgroundAgentProcessCommand(cmd, { exactExecutablePath: true })) continue;
+    pids.push(pid);
+    pidToCmd.set(pid, cmd);
+  }
+  return { pids, pidToCmd };
 }
 
 const PRESENTATION_PROCESS_APP_FAMILIES = new Set(['powerpoint', 'keynote']);
 
-function getDesignAppProcessIdentity(commandText) {
+function getDesignAppProcessIdentity(commandText, { exactExecutablePath = false } = {}) {
   if (typeof commandText !== 'string' || !commandText.trim()) return null;
-  if (typeof isExcludedBackgroundAgentProcessCommand === 'function' && isExcludedBackgroundAgentProcessCommand(commandText)) {
+  if (
+    typeof isExcludedBackgroundAgentProcessCommand === 'function' &&
+    isExcludedBackgroundAgentProcessCommand(commandText, { exactExecutablePath })
+  ) {
     return null;
   }
   const match = DESIGN_APP_PROCESS_IDENTITIES.find(identity => commandText.includes(identity.keyword));
@@ -12194,13 +12228,13 @@ async function isFileOpenByDesignApp(filePath) {
   if (canUseNativeProcessWatcher()) {
     try {
       const running = await nativeWatcherBridge.getNativeRunningDesignApps(DESIGN_APP_PROCESS_KEYWORDS, 3000);
-      if (running) {
-        const eligiblePids = running.pids.filter(pid => !isExcludedBackgroundAgentProcessCommand(running.pidToCmd?.get(pid) || ''));
-        if (eligiblePids.length === 0) return false;
+      const filtered = filterEligibleNativeRunningApps(running);
+      if (filtered) {
+        if (filtered.pids.length === 0) return false;
         // libproc reports kernel (resolved) paths; compare against both spellings.
         const wanted = new Set([filePath]);
         try { wanted.add(fs.realpathSync.native(filePath)); } catch (_) {}
-        const lsofText = await nativeWatcherBridge.pollNativeOpenFilesAsLsofF(eligiblePids, 5000);
+        const lsofText = await nativeWatcherBridge.pollNativeOpenFilesAsLsofF(filtered.pids, 5000);
         // null means at least one design app could not be fully read: use lsof.
         if (typeof lsofText === 'string') {
           return lsofText.split('\n').some(line => line.startsWith('n') && wanted.has(line.slice(1)));
@@ -12230,7 +12264,7 @@ async function isFileOpenByDesignApp(filePath) {
       if (!m) continue;
       const pid = parseInt(m[1]);
       if (!filePids.has(pid)) continue;
-      if (isEligibleDesignAppProcessCommand(m[2], allKeywords)) return true;
+      if (isEligibleDesignAppProcessCommand(m[2], allKeywords, { exactExecutablePath: false })) return true;
     }
     return false;
   } catch (e) {
@@ -16469,9 +16503,9 @@ const LAST_USED_POLL_MS = 10000;      // 10 seconds
 // Get PIDs of all running supported design apps so one project can span apps.
 // Uses `ps ax -o pid= -o command=` which gives full app paths (not truncated like lsof COMMAND).
 function getRunningDesignAppPids(callback) {
-  const isExcludedAgent = cmd => (
+  const isExcludedAgent = (cmd, exactExecutablePath) => (
     typeof isExcludedBackgroundAgentProcessCommand === 'function' &&
-    isExcludedBackgroundAgentProcessCommand(cmd)
+    isExcludedBackgroundAgentProcessCommand(cmd, { exactExecutablePath })
   );
   const runLegacyPs = () => {
     const onPsOutput = (err, stdout) => {
@@ -16484,7 +16518,7 @@ function getRunningDesignAppPids(callback) {
         if (!m) continue;
         const pid = parseInt(m[1]);
         const cmd = m[2];
-        if (!isExcludedAgent(cmd) && DESIGN_APP_PROCESS_KEYWORDS.some(kw => cmd.includes(kw))) {
+        if (!isExcludedAgent(cmd, false) && DESIGN_APP_PROCESS_KEYWORDS.some(kw => cmd.includes(kw))) {
           pids.push(pid);
           pidToCmd.set(pid, cmd);
         }
@@ -16504,16 +16538,11 @@ function getRunningDesignAppPids(callback) {
   if (canUseNativeProcessWatcher()) {
     nativeWatcherBridge.getNativeRunningDesignApps(DESIGN_APP_PROCESS_KEYWORDS, 3000)
       .then(result => {
-        if (result) {
-          const pids = [];
-          const pidToCmd = new Map();
-          for (const pid of result.pids || []) {
-            const cmd = result.pidToCmd?.get(pid) || '';
-            if (isExcludedAgent(cmd)) continue;
-            pids.push(pid);
-            pidToCmd.set(pid, cmd);
-          }
-          callback(pids, pidToCmd);
+        const filtered = typeof filterEligibleNativeRunningApps === 'function'
+          ? filterEligibleNativeRunningApps(result)
+          : (result && Array.isArray(result.pids) ? result : null);
+        if (filtered) {
+          callback(filtered.pids, filtered.pidToCmd);
         } else {
           runLegacyPs();
         }
@@ -34891,7 +34920,9 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
       let nativeSnapshotApps = null;
       if (canUseNativeProcessWatcher()) {
         try {
-          nativeSnapshotApps = await nativeWatcherBridge.getNativeRunningDesignApps(DESIGN_APP_PROCESS_KEYWORDS, 3000);
+          nativeSnapshotApps = filterEligibleNativeRunningApps(
+            await nativeWatcherBridge.getNativeRunningDesignApps(DESIGN_APP_PROCESS_KEYWORDS, 3000)
+          );
         } catch (_) {
           nativeSnapshotApps = null;
         }
@@ -34906,22 +34937,14 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
           : { timeout: 5000, encoding: 'utf8' }));
       }
     if (!getFreshActiveWatchingProject(projectId, activationToken) || !initialWatcherOperation.current()) return null;
-    const pids = [];
-    const pidToCmd = new Map();
-    if (nativeSnapshotApps) {
-      for (const pid of nativeSnapshotApps.pids || []) {
-        const cmd = nativeSnapshotApps.pidToCmd?.get(pid) || '';
-        if (isExcludedBackgroundAgentProcessCommand(cmd)) continue;
-        pids.push(pid);
-        pidToCmd.set(pid, cmd);
-      }
-    }
+    const pids = nativeSnapshotApps ? [...nativeSnapshotApps.pids] : [];
+    const pidToCmd = nativeSnapshotApps ? new Map(nativeSnapshotApps.pidToCmd) : new Map();
     for (const line of psOut.trim().split('\n')) {
       const m = line.trim().match(/^\s*(\d+)\s+(.+)$/);
       if (!m) continue;
       const pid = parseInt(m[1]);
       const cmd = m[2];
-      if (isEligibleDesignAppProcessCommand(cmd)) {
+      if (isEligibleDesignAppProcessCommand(cmd, DESIGN_APP_PROCESS_KEYWORDS, { exactExecutablePath: false })) {
         pids.push(pid);
         pidToCmd.set(pid, cmd);
       }
@@ -36633,7 +36656,7 @@ registerTrustedIpcHandler('projects:pre-package-scan', async (event, projectId) 
         const nativeApps = await nativeWatcherBridge.getNativeRunningDesignApps(keywords, 3000);
         if (nativeApps && nativeApps.pidToCmd) {
           return [...nativeApps.pidToCmd.entries()]
-            .filter(([, cmd]) => !isExcludedBackgroundAgentProcessCommand(cmd))
+            .filter(([, cmd]) => !isExcludedBackgroundAgentProcessCommand(cmd, { exactExecutablePath: true }))
             .map(([pid, cmd]) => ({ pid: String(pid), cmd }));
         }
       } catch (_) {}
@@ -36652,7 +36675,9 @@ registerTrustedIpcHandler('projects:pre-package-scan', async (event, projectId) 
       const rows = [];
       for (const line of psOut.trim().split('\n')) {
         const m = line.trim().match(/^\s*(\d+)\s+(.+)$/);
-        if (m && !isExcludedBackgroundAgentProcessCommand(m[2])) rows.push({ pid: m[1], cmd: m[2] });
+        if (m && !isExcludedBackgroundAgentProcessCommand(m[2], { exactExecutablePath: false })) {
+          rows.push({ pid: m[1], cmd: m[2] });
+        }
       }
       return rows;
     } catch (_) {
