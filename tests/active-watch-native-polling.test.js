@@ -152,6 +152,21 @@ test('native-watcher-bridge preserves per-PID exactExecutablePath provenance and
     // Duplicate PID overwritten by a fallback-name entry must lose exactExecutablePath provenance
     { pid: 48, command: FIGMA_AGENT_APPS_CMD, name: 'figma_agent' },
     { pid: 48, name: FIGMA_AGENT_APPS_CMD },
+    // Reverse order: fallback editor BEFORE verified FigmaAgent -> MUST stay unverified
+    { pid: 49, name: 'Figma' },
+    { pid: 49, command: FIGMA_AGENT_APPS_CMD },
+    // Verified Figma Desktop BEFORE verified FigmaAgent -> MUST stay unverified
+    { pid: 50, command: FIGMA_CMD },
+    { pid: 50, command: FIGMA_AGENT_APPS_CMD },
+    // Reverse order: verified FigmaAgent BEFORE verified Figma Desktop -> MUST stay unverified
+    { pid: 51, command: FIGMA_AGENT_APPS_CMD },
+    { pid: 51, command: FIGMA_CMD },
+    // Non-matching command (Photoshop) BEFORE verified FigmaAgent (even when filtering for ['Figma']) -> MUST stay unverified
+    { pid: 52, command: PS_CMD },
+    { pid: 52, command: FIGMA_AGENT_APPS_CMD },
+    // Missing both command & name BEFORE verified FigmaAgent -> MUST stay unverified
+    { pid: 53 },
+    { pid: 53, command: FIGMA_AGENT_APPS_CMD },
   ];
   const client = { runningApps: async () => ({ apps: rawApps }) };
   const snapshot = await bridge.getNativeProcessSnapshot(3000, { client });
@@ -163,13 +178,19 @@ test('native-watcher-bridge preserves per-PID exactExecutablePath provenance and
   assert.equal(snapshot.find(a => a.pid === 46).exactExecutablePath, false);
   assert.equal(snapshot.find(a => a.pid === 47).exactExecutablePath, true);
   assert.equal(snapshot.find(a => a.pid === 47).command, FIGMA_AGENT_TRAILING_SPACE_CMD);
+  for (const conflictPid of [48, 49, 50, 51, 52, 53]) {
+    const rowsForPid = snapshot.filter(a => a.pid === conflictPid);
+    assert.ok(rowsForPid.length >= 1, `expected snapshot rows for conflicting pid ${conflictPid}`);
+    for (const row of rowsForPid) {
+      assert.equal(row.exactExecutablePath, false, `conflicting pid ${conflictPid} must have exactExecutablePath=false`);
+    }
+  }
 
   const running = await bridge.getNativeRunningDesignApps(['Figma'], 3000, { client });
   assert.equal(running.exactExecutablePathPids.has(10), true);
   assert.equal(running.exactExecutablePathPids.has(47), true);
-  for (const fallbackPid of [42, 43, 44, 45, 46, 48]) {
-    assert.equal(running.pidToCmd.get(fallbackPid), FIGMA_AGENT_APPS_CMD);
-    assert.equal(running.exactExecutablePathPids.has(fallbackPid), false, `fallback pid ${fallbackPid} must not be marked exactExecutablePath`);
+  for (const fallbackPid of [42, 43, 44, 45, 46, 48, 49, 50, 51, 52, 53]) {
+    assert.equal(running.exactExecutablePathPids.has(fallbackPid), false, `unverified/conflicting pid ${fallbackPid} must not be marked exactExecutablePath`);
   }
 });
 
@@ -838,6 +859,198 @@ test('pollLsofForProjectCore malformed bridge regression: missing/invalid comman
   ]);
   assert.equal(h.project.provenance.observations.length, 1);
   assert.equal(h.project.provenance.observations[0].observer.appFamily, 'figma');
+});
+
+test('conflicting duplicate PID identities never exclude PID 42 in either order across polling, initial discovery, file-open, and pre-Package while still excluding unambiguous FigmaAgent PID 10', async () => {
+  const scenarios = [
+    {
+      name: 'fallback editor before verified FigmaAgent',
+      rows: [
+        { pid: 10, command: FIGMA_AGENT_REAL_CMD, name: 'figma_agent' },
+        { pid: 42, name: 'Figma' },
+        { pid: 42, command: FIGMA_AGENT_APPS_CMD },
+      ],
+    },
+    {
+      name: 'verified FigmaAgent before fallback editor',
+      rows: [
+        { pid: 10, command: FIGMA_AGENT_REAL_CMD, name: 'figma_agent' },
+        { pid: 42, command: FIGMA_AGENT_APPS_CMD },
+        { pid: 42, name: 'Figma' },
+      ],
+    },
+    {
+      name: 'verified Figma Desktop before verified FigmaAgent',
+      rows: [
+        { pid: 10, command: FIGMA_AGENT_REAL_CMD, name: 'figma_agent' },
+        { pid: 42, command: FIGMA_CMD, name: 'Figma' },
+        { pid: 42, command: FIGMA_AGENT_APPS_CMD, name: 'figma_agent' },
+      ],
+    },
+    {
+      name: 'verified FigmaAgent before verified Figma Desktop',
+      rows: [
+        { pid: 10, command: FIGMA_AGENT_REAL_CMD, name: 'figma_agent' },
+        { pid: 42, command: FIGMA_AGENT_APPS_CMD, name: 'figma_agent' },
+        { pid: 42, command: FIGMA_CMD, name: 'Figma' },
+      ],
+    },
+    {
+      name: 'non-Figma Photoshop command before verified FigmaAgent (cross-keyword conflict)',
+      rows: [
+        { pid: 10, command: FIGMA_AGENT_REAL_CMD, name: 'figma_agent' },
+        { pid: 42, command: PS_CMD, name: 'Adobe Photoshop 2026' },
+        { pid: 42, command: FIGMA_AGENT_APPS_CMD, name: 'figma_agent' },
+      ],
+    },
+    {
+      name: 'verified FigmaAgent before non-Figma Photoshop command (cross-keyword conflict)',
+      rows: [
+        { pid: 10, command: FIGMA_AGENT_REAL_CMD, name: 'figma_agent' },
+        { pid: 42, command: FIGMA_AGENT_APPS_CMD, name: 'figma_agent' },
+        { pid: 42, command: PS_CMD, name: 'Adobe Photoshop 2026' },
+      ],
+    },
+  ];
+
+  // Build reusable VM contexts for isFileOpenByDesignApp, startWatching, and pre-package getInScanRunningApps
+  const targetFile = `${HOME}/Desktop/conflict.fig`;
+  let activeRows = [];
+
+  const fileOpenCtx = {
+    Object, Set, Map, Array, String, Number, parseInt,
+    fs: { realpathSync: { native: p => p } },
+    canUseNativeProcessWatcher: () => true,
+    nativeWatcherBridge: {
+      getNativeRunningDesignApps: async (keywords, timeoutMs) => queryRealBridge(keywords, timeoutMs, activeRows),
+      pollNativeOpenFilesAsLsofF: async (pids) => (
+        pids.includes(42) ? `p42\ntREG\nn${targetFile}` : ''
+      ),
+    },
+    execFileAsync: async () => ({ stdout: '' }),
+  };
+  vm.createContext(fileOpenCtx);
+  vm.runInContext([
+    processEligibilityDefinitions(),
+    extractTopLevelFunction('isFileOpenByDesignApp'),
+  ].join('\n'), fileOpenCtx);
+
+  const prePackageSnippet = extractBetween(
+    '  const getInScanRunningApps = async (keywords =',
+    '  const rememberInScanFileEntry ='
+  );
+  const prePackageCtx = {
+    Object, Set, Map, Array, String, Number, parseInt,
+    canUseNativeProcessWatcher: () => true,
+    canUseHardenedProcessFallback: () => true,
+    nativeWatcherBridge: {
+      getNativeRunningDesignApps: async (keywords, timeoutMs) => queryRealBridge(keywords, timeoutMs, activeRows),
+    },
+    execFileAsync: async () => ({ stdout: '' }),
+    execAsync: async () => ({ stdout: '' }),
+  };
+  vm.createContext(prePackageCtx);
+  vm.runInContext([
+    processEligibilityDefinitions(),
+    prePackageSnippet,
+    'globalThis.getInScanRunningApps = getInScanRunningApps;',
+  ].join('\n'), prePackageCtx);
+
+  const startWatchSnippet = extractBetween(
+    '      // Native libproc inventory first (shared 500 ms snapshot); /bin/ps otherwise.',
+    '        if (snapshotResult) sendProjectFileStateToRenderer(projectId, activationToken);'
+  );
+  let snapshotProject = null;
+  const startWatchCtx = {
+    path,
+    os: { homedir: () => HOME },
+    Object, Set, Map, Array, String, Number, parseInt,
+    canUseNativeProcessWatcher: () => true,
+    canUseHardenedProcessFallback: () => true,
+    isActiveWatchingProject: () => true,
+    getFreshActiveWatchingProject: () => snapshotProject,
+    initialWatcherOperation: { current: () => true },
+    getNativeOpenFileExtensions: () => ['.fig'],
+    getNormalizedPathSet: files => new Set((files || []).map(f => f.path).filter(Boolean)),
+    isExclusionRuleActive: () => false,
+    newProjectAtActivation: false,
+    deduplicateFiles: files => files,
+    sendProjectFileStateToRenderer: () => {},
+    LIVE_CAPTURE_STATES: { OBSERVED: 'observed', PENDING: 'pending' },
+    LIVE_CAPTURE_DECISIONS: { DIRECT_ADD: 'direct-add', PENDING_CANDIDATE: 'pending-candidate' },
+    normalizeTrackedFilePath: p => String(p || ''),
+    buildAutoCaptureFileEntry: (filePath, source, extra) => ({ path: filePath, name: path.basename(filePath), source, ...extra }),
+    stageLiveObservedFile: (proj, entry, opts) => {
+      proj.staged.push({ path: entry.path, appFamily: opts.appFamily });
+      proj.files.push(entry);
+      return { changed: true, decision: 'direct-add' };
+    },
+    recordLsofAcceptedFileProvenance: () => {},
+    isScanOnSaveEmbeddedPsdFile: () => false,
+    isUnretainedExcludedScanSource: () => false,
+    snapshotDesignFiles: [],
+    mutateProject: (_id, fn) => fn(snapshotProject),
+    nativeWatcherBridge: {
+      getNativeRunningDesignApps: async (keywords, timeoutMs) => queryRealBridge(keywords, timeoutMs, activeRows),
+      pollNativeOpenFilesPartial: async (pids) => ({
+        retryPids: [],
+        lsofText: pids.includes(42) ? `p42\ntREG\nn${targetFile}` : '',
+      }),
+    },
+    execFileAsync: async () => ({ stdout: '' }),
+    execAsync: async () => ({ stdout: '' }),
+  };
+  vm.createContext(startWatchCtx);
+  vm.runInContext([
+    extractTopLevelConst('SCAN_ON_OPEN_EXTENSIONS', ']);'),
+    extractTopLevelConst('DESIGN_FILE_EXTENSIONS', ']);'),
+    extractTopLevelConst('PRIMARY_DESIGN_EXTENSIONS', ']);'),
+    processEligibilityDefinitions(),
+    `async function runInitialSnapshot(projectId, activationToken) {
+      ${startWatchSnippet}
+        }
+      }
+      return { pids, exactExecutablePathPids };
+    }`,
+  ].join('\n'), startWatchCtx);
+
+  for (const scenario of scenarios) {
+    activeRows = scenario.rows;
+
+    // 1. Polling (getRunningDesignAppPids + pollLsofForProjectCore)
+    const h = createFullLsofHarness({ useNative: true });
+    h.setNativeApps(scenario.rows);
+    h.setOpenResponder(async (pids) => ({
+      files: [{ pid: 42, path: targetFile }].filter(f => pids.includes(f.pid)),
+      complete: true,
+      failedPids: [],
+      pidErrors: {},
+    }));
+    await h.poll();
+    assert.equal(h.context.designAppRunningCache.get('proj-1'), true, `poll must keep active for: ${scenario.name}`);
+    assert.equal(h.openFilesCalls.length, 1, `poll must inspect open files for: ${scenario.name}`);
+    assert.equal(h.openFilesCalls[0].pids.includes(10), false, `poll must still exclude unambiguous PID 10 for: ${scenario.name}`);
+    assert.equal(h.openFilesCalls[0].pids.includes(42), true, `poll must retain conflicting PID 42 for: ${scenario.name}`);
+    assert.equal(h.stagedCalls.length, 1, `poll must stage file for conflicting PID 42: ${scenario.name}`);
+    assert.equal(h.provenanceCalls[0].exactExecutablePath, false, `poll provenance must stay unverified for conflicting PID 42: ${scenario.name}`);
+
+    // 2. Initial discovery (startWatching)
+    snapshotProject = { id: 'proj-1', files: [], pendingFiles: [], staged: [] };
+    const snap = await startWatchCtx.runInitialSnapshot('proj-1', 1);
+    assert.equal([...snap.pids].includes(10), false, `startWatching must still exclude unambiguous PID 10 for: ${scenario.name}`);
+    assert.equal([...snap.pids].includes(42), true, `startWatching must retain conflicting PID 42 for: ${scenario.name}`);
+    assert.equal(snap.exactExecutablePathPids.has(42), false, `startWatching must mark conflicting PID 42 unverified for: ${scenario.name}`);
+    assert.equal(snapshotProject.staged.length, 1, `startWatching must stage open file for conflicting PID 42: ${scenario.name}`);
+
+    // 3. File-open detection (isFileOpenByDesignApp)
+    assert.equal(await fileOpenCtx.isFileOpenByDesignApp(targetFile), true, `isFileOpenByDesignApp must return true for: ${scenario.name}`);
+
+    // 4. Pre-Package (projects:pre-package-scan getInScanRunningApps)
+    const prePkgRows = await prePackageCtx.getInScanRunningApps(['Figma']);
+    const prePkgPids = Array.from(prePkgRows, r => r.pid);
+    assert.equal(prePkgPids.includes('10'), false, `pre-package must still exclude unambiguous PID 10 for: ${scenario.name}`);
+    assert.equal(prePkgPids.includes('42'), true, `pre-package must retain conflicting PID 42 for: ${scenario.name}`);
+  }
 });
 
 test('pollLsofForProjectCore B2 regression: retained native editors (FigmaAgent - Helper, trailing-space path, & fallback-name PID) keep figma appFamily and per-PID provenance', async () => {
