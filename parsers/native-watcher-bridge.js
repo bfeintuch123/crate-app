@@ -223,13 +223,10 @@ async function pollNativeOpenFilesPartial(validPids, timeoutMs = 12000, {
   extensions = [],
   allowedPrefixes = [],
   excludedSubstrings = [],
-  includeVmRegions = true,
 } = {}) {
   const client = explicitClient || watcherNativeHelper || nativeHelper;
   if (!client || !Array.isArray(validPids) || validPids.length === 0) return null;
-  const openOptions = { allowedPrefixes, excludedSubstrings };
-  if (includeVmRegions === false) openOptions.includeVmRegions = false;
-  const response = await client.openFiles(validPids, extensions, timeoutMs, openOptions);
+  const response = await client.openFiles(validPids, extensions, timeoutMs, { allowedPrefixes, excludedSubstrings });
   if (!response || !Array.isArray(response.files)) return null;
   const failedList = Array.isArray(response.failedPids) ? response.failedPids : [];
   if (!failedList.every(pid => Number.isInteger(pid) && validPids.includes(pid))) return null;
@@ -253,26 +250,11 @@ async function pollNativeOpenFilesPartial(validPids, timeoutMs = 12000, {
   }
   const healthy = new Set(healthyPids);
   const files = response.files.filter(entry => entry && healthy.has(entry.pid));
-  const vmRegionsScanned = typeof response.vmRegionsScanned === 'boolean'
-    ? response.vmRegionsScanned
-    : includeVmRegions !== false;
-  const vmOnlyFiles = vmRegionsScanned && Array.isArray(response.vmOnlyFiles)
-    ? response.vmOnlyFiles.filter(entry => (
-      entry &&
-      healthy.has(entry.pid) &&
-      typeof entry.path === 'string' &&
-      entry.path.length > 0 &&
-      !entry.path.includes('\n') &&
-      !entry.path.includes('\r')
-    ))
-    : [];
   return {
     lsofText: healthyPids.length > 0 ? formatNativeOpenFilesAsLsofF(healthyPids, files) : '',
     healthyPids,
     gonePids,
     retryPids,
-    vmRegionsScanned,
-    vmOnlyFiles,
   };
 }
 

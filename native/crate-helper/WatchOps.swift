@@ -183,11 +183,9 @@ enum WatchOps {
         pids: [Int32],
         extensions: Set<String>,
         allowedPrefixes: [String] = [],
-        excludedSubstrings: [String] = [],
-        includeVmRegions: Bool = true
+        excludedSubstrings: [String] = []
     ) -> [String: Any] {
         var results: [[String: Any]] = []
-        var vmOnlyResults: [[String: Any]] = []
         var failedPids: [Int] = []
         var pidErrors: [String: String] = [:]
         let fdInfoSize = MemoryLayout<proc_fdinfo>.stride
@@ -199,12 +197,7 @@ enum WatchOps {
         let suffixes = extensions.allSatisfy { $0.hasPrefix(".") && $0 != "." && $0.utf8.allSatisfy { $0 < 128 } }
             ? extensions.map { Array($0.utf8) } : []
 
-        func recordIfMatching(
-            pid: Int32,
-            path: UnsafePointer<CChar>,
-            seenForPid: inout Set<String>,
-            fromVmRegion: Bool = false
-        ) {
+        func recordIfMatching(pid: Int32, path: UnsafePointer<CChar>, seenForPid: inout Set<String>) {
             let length = strnlen(path, Int(MAXPATHLEN))
             let bytes = UnsafeBufferPointer(start: path, count: length)
             if !suffixes.isEmpty && !mayMatchExtension(bytes, suffixes: suffixes) { return }
@@ -217,14 +210,10 @@ enum WatchOps {
             if !allowedPrefixes.isEmpty && !allowedPrefixes.contains(where: { filePath.hasPrefix($0) }) { return }
             if excludedSubstrings.contains(where: { filePath.contains($0) }) { return }
             if seenForPid.insert(filePath).inserted {
-                let entry: [String: Any] = [
+                results.append([
                     "pid": Int(pid),
                     "path": filePath,
-                ]
-                results.append(entry)
-                if fromVmRegion {
-                    vmOnlyResults.append(entry)
-                }
+                ])
             }
         }
 
@@ -309,54 +298,49 @@ enum WatchOps {
                 continue
             }
 
-            // 2. Memory-mapped regular files (PROC_PIDREGIONPATHINFO) — matches lsof TXT/mapped vnodes.
-            // Callers on intermediate 3s ticks may set includeVmRegions = false to skip this
-            // scan for already-inventoried PIDs, running full FD + VM sweeps on new PIDs,
-            // wake catch-up, explicit scans, close verification, and the periodic VM cadence.
-            if includeVmRegions {
-                var address: UInt64 = 0
-                var vmScanExhausted = false
-                for _ in 0..<maxVmRegionsPerPid {
-                    var regionInfo = proc_regionwithpathinfo()
-                    errno = 0
-                    let ret = proc_pidinfo(pid, PROC_PIDREGIONPATHINFO, address, &regionInfo, regionInfoSize)
-                    if ret <= 0 {
-                        let err = errno
-                        vmScanExhausted = isNormalVmRegionEndErrno(err)
-                        break
-                    }
-                    if ret < regionInfoSize {
-                        vmScanExhausted = false
-                        break
-                    }
-                    if regionInfo.prp_vip.vip_vi.vi_type == 1 {
-                        withUnsafePointer(to: &regionInfo.prp_vip.vip_path) { ptr in
-                            ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { cStr in
-                                recordIfMatching(pid: pid, path: cStr, seenForPid: &seenForPid, fromVmRegion: true)
-                            }
+            // 2. Memory-mapped regular files (PROC_PIDREGIONPATHINFO) — matches lsof TXT/mapped vnodes
+            var address: UInt64 = 0
+            var vmScanExhausted = false
+            for _ in 0..<maxVmRegionsPerPid {
+                var regionInfo = proc_regionwithpathinfo()
+                errno = 0
+                let ret = proc_pidinfo(pid, PROC_PIDREGIONPATHINFO, address, &regionInfo, regionInfoSize)
+                if ret <= 0 {
+                    let err = errno
+                    vmScanExhausted = isNormalVmRegionEndErrno(err)
+                    break
+                }
+                if ret < regionInfoSize {
+                    vmScanExhausted = false
+                    break
+                }
+                if regionInfo.prp_vip.vip_vi.vi_type == 1 {
+                    withUnsafePointer(to: &regionInfo.prp_vip.vip_path) { ptr in
+                        ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { cStr in
+                            recordIfMatching(pid: pid, path: cStr, seenForPid: &seenForPid)
                         }
                     }
-                    let regionStart = regionInfo.prp_prinfo.pri_address
-                    let regionSize = regionInfo.prp_prinfo.pri_size
-                    if regionSize == 0 {
-                        vmScanExhausted = false
-                        break
-                    }
-                    let (nextAddress, overflow) = regionStart.addingReportingOverflow(regionSize)
-                    if overflow {
-                        vmScanExhausted = true
-                        break
-                    }
-                    if nextAddress <= address {
-                        vmScanExhausted = false
-                        break
-                    }
-                    address = nextAddress
                 }
-                if !vmScanExhausted {
-                    failedPids.append(Int(pid))
-                    pidErrors[String(pid)] = "vm_limit"
+                let regionStart = regionInfo.prp_prinfo.pri_address
+                let regionSize = regionInfo.prp_prinfo.pri_size
+                if regionSize == 0 {
+                    vmScanExhausted = false
+                    break
                 }
+                let (nextAddress, overflow) = regionStart.addingReportingOverflow(regionSize)
+                if overflow {
+                    vmScanExhausted = true
+                    break
+                }
+                if nextAddress <= address {
+                    vmScanExhausted = false
+                    break
+                }
+                address = nextAddress
+            }
+            if !vmScanExhausted {
+                failedPids.append(Int(pid))
+                pidErrors[String(pid)] = "vm_limit"
             }
         }
         return [
@@ -364,8 +348,6 @@ enum WatchOps {
             "complete": failedPids.isEmpty,
             "failedPids": failedPids,
             "pidErrors": pidErrors,
-            "vmRegionsScanned": includeVmRegions,
-            "vmOnlyFiles": vmOnlyResults,
         ]
     }
 

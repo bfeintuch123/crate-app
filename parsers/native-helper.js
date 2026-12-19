@@ -431,16 +431,10 @@ class NativeHelperClient {
   // `allowedPrefixes` and `excludedSubstrings` are optional Swift-side filters.
   // Only pass a non-empty `allowedPrefixes` when the caller has no consumer that
   // needs paths outside those prefixes (see main.js pollLsofForProjectCore).
-  // `includeVmRegions: false` skips PROC_PIDREGIONPATHINFO on intermediate ticks.
-  openFiles(pids = [], extensions = [], timeoutMs = 5000, {
-    allowedPrefixes = [],
-    excludedSubstrings = [],
-    includeVmRegions = true,
-  } = {}) {
+  openFiles(pids = [], extensions = [], timeoutMs = 5000, { allowedPrefixes = [], excludedSubstrings = [] } = {}) {
     const payload = { pids, extensions };
     if (Array.isArray(allowedPrefixes) && allowedPrefixes.length > 0) payload.allowedPrefixes = allowedPrefixes;
     if (Array.isArray(excludedSubstrings) && excludedSubstrings.length > 0) payload.excludedSubstrings = excludedSubstrings;
-    if (includeVmRegions === false) payload.includeVmRegions = false;
     return this.call('open_files', payload, timeoutMs);
   }
 
@@ -590,8 +584,7 @@ class FsEventsClient extends NativeHelperClient {
  */
 function attachFsEventsStream({
   client, watcher, roots, primaryExtensions, lastUsedExtensions, maxDepth = 3,
-  coverageStart = Date.now(), reconcileCurrent = () => true, onReady = () => {},
-  onRescan = () => {}, onFallback = () => {},
+  coverageStart = Date.now(), reconcileCurrent = () => true, onFallback = () => {},
   isAccepted = () => false, onLastUsed = () => {}, log = () => {}, reconcileLimits = FSEVENTS_RECONCILE_LIMITS,
 }) {
   const primary = new Set(primaryExtensions);
@@ -893,9 +886,6 @@ function attachFsEventsStream({
         if (!stream) {
           stream = client.openStream(config(), { onEvent, onEnd: useChokidar });
           await stream.ready;
-          if (mode === 'native') {
-            try { onReady(); } catch {}
-          }
           // The helper's first event ID was sampled after watcher installation.
           if (mode === 'native' && reconcileCurrent()) requestReconcile(null);
         } else {
@@ -910,7 +900,6 @@ function attachFsEventsStream({
   function onEvent(event) {
     if (mode !== 'native') return;
     if (event.type === 'file') { onFile(event); return; }
-    try { onRescan(event.reason, event.path); } catch {}
     requestReconcile(event.path, event.reason === 'directory');
     // Refresh the stream without granting a new destination to an alias.
     if (event.reason === 'root_changed') later('configure', FSEVENTS_CONFIG_RETRY_MS, () => { void configure(); });

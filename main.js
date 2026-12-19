@@ -11542,17 +11542,21 @@ const DESIGN_APP_PROCESS_KEYWORDS = Object.freeze(
   DESIGN_APP_PROCESS_IDENTITIES.map(identity => identity.keyword)
 );
 
-// Non-editor background agents that stay running on macOS even when the design
-// editor itself is closed (e.g. Figma's local font helper agent). Excluding
-// them prevents 24/7 active-watch polling when no editor is actually open.
+// Confirmed macOS Figma font-helper background agent executable only.
+// Excludes FigmaAgent.app's real binary (`figma_agent`, plus `FigmaAgent` for
+// legacy/bare comm output) while never excluding FigmaDaemon, figma-node,
+// real Figma Desktop / helpers, parent folders containing "FigmaAgent", or
+// CLI arguments passed to another executable.
 const NON_EDITOR_BACKGROUND_AGENT_PROCESS_PATTERNS = Object.freeze([
-  /(?:^|\/)FigmaAgent\.app\/Contents\/MacOS\/FigmaAgent(?:\s|$)/,
-  /(?:^|\/)FigmaAgent(?:\s|$)/,
+  /^\/(?:(?!\.app\/Contents\/MacOS\/|\s\/)[^\0])*?\/FigmaAgent\.app\/Contents\/MacOS\/(?:figma_agent|FigmaAgent)(?:\s|$)/,
+  /^(?:figma_agent|FigmaAgent)(?:\s|$)/,
 ]);
 
 function isExcludedBackgroundAgentProcessCommand(commandText) {
-  if (typeof commandText !== 'string' || !commandText.trim()) return false;
-  return NON_EDITOR_BACKGROUND_AGENT_PROCESS_PATTERNS.some(pattern => pattern.test(commandText));
+  if (typeof commandText !== 'string') return false;
+  const trimmed = commandText.trim();
+  if (!trimmed) return false;
+  return NON_EDITOR_BACKGROUND_AGENT_PROCESS_PATTERNS.some(pattern => pattern.test(trimmed));
 }
 
 function isEligibleDesignAppProcessCommand(commandText, keywords = DESIGN_APP_PROCESS_KEYWORDS) {
@@ -11565,11 +11569,9 @@ const PRESENTATION_PROCESS_APP_FAMILIES = new Set(['powerpoint', 'keynote']);
 
 function getDesignAppProcessIdentity(commandText) {
   if (typeof commandText !== 'string' || !commandText.trim()) return null;
-  if (
-    typeof isExcludedBackgroundAgentProcessCommand === 'function'
-      ? isExcludedBackgroundAgentProcessCommand(commandText)
-      : /(?:^|\/)FigmaAgent(?:\.app\/Contents\/MacOS\/FigmaAgent)?(?:\s|$)/.test(commandText)
-  ) return null;
+  if (typeof isExcludedBackgroundAgentProcessCommand === 'function' && isExcludedBackgroundAgentProcessCommand(commandText)) {
+    return null;
+  }
   const match = DESIGN_APP_PROCESS_IDENTITIES.find(identity => commandText.includes(identity.keyword));
   if (!match) return null;
   return {
@@ -16468,9 +16470,8 @@ const LAST_USED_POLL_MS = 10000;      // 10 seconds
 // Uses `ps ax -o pid= -o command=` which gives full app paths (not truncated like lsof COMMAND).
 function getRunningDesignAppPids(callback) {
   const isExcludedAgent = cmd => (
-    typeof isExcludedBackgroundAgentProcessCommand === 'function'
-      ? isExcludedBackgroundAgentProcessCommand(cmd)
-      : /(?:^|\/)FigmaAgent(?:\.app\/Contents\/MacOS\/FigmaAgent)?(?:\s|$)/.test(String(cmd || ''))
+    typeof isExcludedBackgroundAgentProcessCommand === 'function' &&
+    isExcludedBackgroundAgentProcessCommand(cmd)
   );
   const runLegacyPs = () => {
     const onPsOutput = (err, stdout) => {
@@ -16558,120 +16559,6 @@ function repeatsUnrelatedImage(tracked, source, { filePath, ext, pid, processCom
   return latest?.reason === result.reason && (lastUsed || sameLiveEvidenceSummary(latest, result.evidenceSummary));
 }
 
-// Tiered VM-map scanning for the 3s active open-file poll (PR 3):
-// FD-only scans (`includeVmRegions: false`) run on intermediate 3s ticks while
-// full FD + VM scans (`includeVmRegions: true`) run on first sight of any PID
-// (or PID command reuse), wake/unlock catch-up, every LSOF_VM_REGION_POLL_MS,
-// and immediate targeted verification when a still-alive PID loses a previously
-// FD-backed SCAN_ON_OPEN file. Known VM-only mapped files on still-alive PIDs
-// stay alive across intermediate FD-only ticks until the PID exits or the next
-// full FD + VM sweep confirms close.
-const LSOF_VM_REGION_POLL_MS = 30000;
-const lsofVmScanState = new Map(); // projectId -> { activationToken, lastFullVmAt, scannedPids: Map<pid, cmd>, vmOnlyFilesByPid: Map<pid, Set<path>> }
-
-function getOrResetLsofVmScanState(projectId, activationToken = null) {
-  const existing = lsofVmScanState.get(projectId);
-  if (existing && existing.activationToken === activationToken) return existing;
-  const fresh = {
-    activationToken,
-    lastFullVmAt: 0,
-    scannedPids: new Map(),
-    vmOnlyFilesByPid: new Map(),
-  };
-  lsofVmScanState.set(projectId, fresh);
-  return fresh;
-}
-
-function clearLsofVmScanState(projectId = null) {
-  if (projectId === null) {
-    lsofVmScanState.clear();
-    return;
-  }
-  lsofVmScanState.delete(projectId);
-}
-
-function invalidateLsofVmScanCadenceForWake(projectId = null) {
-  if (projectId === null) {
-    for (const entry of lsofVmScanState.values()) entry.lastFullVmAt = 0;
-    return;
-  }
-  const entry = lsofVmScanState.get(projectId);
-  if (entry) entry.lastFullVmAt = 0;
-}
-
-function parseOpenFilesByPidFromLsofText(lsofText) {
-  const filesByPid = new Map();
-  if (typeof lsofText !== 'string' || !lsofText) return filesByPid;
-  let currentPid = null;
-  let currentType = null;
-  for (const line of lsofText.split('\n')) {
-    if (line.length === 0) continue;
-    const tag = line[0];
-    const value = line.slice(1);
-    if (tag === 'p') {
-      currentPid = parseInt(value, 10);
-      currentType = null;
-      if (Number.isInteger(currentPid) && currentPid > 0 && !filesByPid.has(currentPid)) {
-        filesByPid.set(currentPid, new Set());
-      }
-      continue;
-    }
-    if (tag === 'f') { currentType = null; continue; }
-    if (tag === 't') { currentType = value; continue; }
-    if (tag !== 'n') continue;
-    if (currentType === 'REG' && Number.isInteger(currentPid) && currentPid > 0) {
-      filesByPid.get(currentPid).add(value);
-    }
-    currentType = null;
-  }
-  return filesByPid;
-}
-
-function filterOutPidsFromLsofText(lsofText, excludedPids) {
-  if (typeof lsofText !== 'string' || !lsofText || !excludedPids || excludedPids.size === 0) {
-    return typeof lsofText === 'string' ? lsofText : '';
-  }
-  const kept = [];
-  let includeCurrent = false;
-  for (const line of lsofText.split('\n')) {
-    if (line.length === 0) continue;
-    if (line[0] === 'p') {
-      const pid = parseInt(line.slice(1), 10);
-      includeCurrent = !(Number.isInteger(pid) && excludedPids.has(pid));
-    }
-    if (includeCurrent) kept.push(line);
-  }
-  return kept.join('\n');
-}
-
-function recordFullVmScanStateForPartial(vmState, partial, pidToCmd) {
-  if (!vmState || !partial) return;
-  const vmOnlyByPid = new Map();
-  for (const entry of partial.vmOnlyFiles || []) {
-    if (!entry || !Number.isInteger(entry.pid) || typeof entry.path !== 'string' || !entry.path) continue;
-    let set = vmOnlyByPid.get(entry.pid);
-    if (!set) {
-      set = new Set();
-      vmOnlyByPid.set(entry.pid, set);
-    }
-    set.add(entry.path);
-  }
-  for (const pid of partial.healthyPids || []) {
-    vmState.scannedPids.set(pid, pidToCmd?.get(pid) || '');
-    const vmSet = vmOnlyByPid.get(pid);
-    if (vmSet && vmSet.size > 0) vmState.vmOnlyFilesByPid.set(pid, vmSet);
-    else vmState.vmOnlyFilesByPid.delete(pid);
-  }
-  for (const pid of partial.gonePids || []) {
-    vmState.scannedPids.delete(pid);
-    vmState.vmOnlyFilesByPid.delete(pid);
-  }
-  for (const pid of partial.retryPids || []) {
-    vmState.scannedPids.delete(pid);
-    vmState.vmOnlyFilesByPid.delete(pid);
-  }
-}
-
 // Poll lsof for a single watching project. Runs every LSOF_POLL_MS.
 // Finds files that design apps have open (reads + writes) in watched dirs → Tier 1 auto-capture.
 function pollLsofForProjectCore(projectId, activationToken = null, onComplete = () => {}, watcherGeneration = null) {
@@ -16681,9 +16568,9 @@ function pollLsofForProjectCore(projectId, activationToken = null, onComplete = 
 
   const eligibilityEpochAtStart = typeof getBackgroundPollingWakeEpoch === 'function' ? getBackgroundPollingWakeEpoch() : 0;
   const startedWhileSuspended = typeof isBackgroundPollingSuspended === 'function' && isBackgroundPollingSuspended();
-  const consumedWakeCatchUp = (!startedWhileSuspended && typeof consumePendingWakeCatchUp === 'function')
-    ? consumePendingWakeCatchUp(projectId, 'lsof', activationToken, eligibilityEpochAtStart)
-    : false;
+  if (!startedWhileSuspended && typeof consumePendingWakeCatchUp === 'function') {
+    consumePendingWakeCatchUp(projectId, 'lsof', activationToken, eligibilityEpochAtStart);
+  }
 
   lsofInProgress.add(projectId);
 
@@ -16725,10 +16612,7 @@ function pollLsofForProjectCore(projectId, activationToken = null, onComplete = 
     // unreadablePids: PIDs whose open files could not be read this tick (native
     // eperm / vm_limit and the lsof retry also failed). Their files are neither
     // confirmed open nor confirmed closed, so they never trigger scan-on-close.
-    // deferredVmCloseByFile: filePath -> Set<pid> for known VM-only mapped files on
-    // still-alive healthy PIDs during intermediate FD-only ticks (preserved until the
-    // PID exits or the next full FD + VM sweep confirms close).
-    const handleLsofOutput = async (err, stdout, unreadablePids = null, deferredVmCloseByFile = null) => {
+    const handleLsofOutput = async (err, stdout, unreadablePids = null) => {
       const parserScans = [];
       try {
       // macOS lsof also uses exit 1 for errors. Neither an empty result on
@@ -16825,14 +16709,6 @@ function pollLsofForProjectCore(projectId, activationToken = null, onComplete = 
         if (!currentPollFiles.has(filePath)) {
           // Unknown inventory is not a close: keep the previous PID state untouched.
           if (unreadablePids && unreadablePids.size > 0 && [...prevPidSet].some(pid => unreadablePids.has(pid))) continue;
-          const deferredPids = deferredVmCloseByFile?.get(filePath);
-          if (deferredPids && deferredPids.size > 0) {
-            const kept = new Set([...prevPidSet].filter(pid => deferredPids.has(pid)));
-            if (kept.size > 0) {
-              prevPids.set(filePath, kept);
-              continue;
-            }
-          }
           // v2.2.3: Scan-on-close — re-scan file that just closed to catch final-save assets
           if (prevPidSet.size > 0 && isActiveWatchingProject(projectId, activationToken)) {
             parserScans.push(runScanOnOpen(projectId, filePath, activationToken).catch(() => null));
@@ -16842,13 +16718,9 @@ function pollLsofForProjectCore(projectId, activationToken = null, onComplete = 
       }
       for (const [filePath, pids] of currentPollFiles) {
         // A second app may still have the same file open. Don't lose its
-        // unknown PID or deferred VM-only PID just because another owner was readable this tick.
+        // unknown PID just because another owner was readable this tick.
         if (unreadablePids?.size) {
           for (const pid of prevPids.get(filePath) || []) if (unreadablePids.has(pid)) pids.add(pid);
-        }
-        const deferredPids = deferredVmCloseByFile?.get(filePath);
-        if (deferredPids?.size) {
-          for (const pid of prevPids.get(filePath) || []) if (deferredPids.has(pid)) pids.add(pid);
         }
         prevPids.set(filePath, pids);
       }
@@ -17096,22 +16968,14 @@ function pollLsofForProjectCore(projectId, activationToken = null, onComplete = 
 
     // Exactly one handleLsofOutput per poll, so finishLsofPoll runs exactly once.
     let lsofOutputHandled = false;
-    const handleLsofOutputOnce = (err, stdout, unreadablePids = null, deferredVmCloseByFile = null) => {
+    const handleLsofOutputOnce = (err, stdout, unreadablePids = null) => {
       if (lsofOutputHandled) return undefined;
       lsofOutputHandled = true;
-      return handleLsofOutput(err, stdout, unreadablePids, deferredVmCloseByFile);
+      return handleLsofOutput(err, stdout, unreadablePids);
     };
     // A successful process query with no design apps is an empty inventory.
     // Use the same close detection and child-parser drain without spawning lsof.
-    if (validPids.length === 0) {
-      if (typeof getOrResetLsofVmScanState === 'function') {
-        const emptyState = getOrResetLsofVmScanState(projectId, activationToken);
-        emptyState.scannedPids.clear();
-        emptyState.vmOnlyFilesByPid.clear();
-        emptyState.lastFullVmAt = Date.now();
-      }
-      return handleLsofOutputOnce(null, '');
-    }
+    if (validPids.length === 0) return handleLsofOutputOnce(null, '');
     // Production (real child_process builtins): hardened execFile lsof, no shell,
     // no DNS / port lookups, no blocking stat calls, 16 MiB output ceiling.
     // Mock-double test suites keep the exact legacy exec string.
@@ -17129,203 +16993,33 @@ function pollLsofForProjectCore(projectId, activationToken = null, onComplete = 
     };
 
     if (canUseNativeProcessWatcher()) {
-      const extensions = getNativeOpenFileExtensions();
-      const canTierVm = typeof getOrResetLsofVmScanState === 'function' &&
-        typeof parseOpenFilesByPidFromLsofText === 'function' &&
-        typeof filterOutPidsFromLsofText === 'function' &&
-        typeof recordFullVmScanStateForPartial === 'function' &&
-        typeof LSOF_VM_REGION_POLL_MS === 'number';
-      const pollCurrentStillValid = () => (
-        isActiveWatchingProject(projectId, activationToken) &&
-        (watcherGeneration === null || getWatcherCoordinator(projectId).isCurrent(projectId, watcherGeneration))
-      );
-
-      if (!canTierVm) {
-        nativeWatcherBridge.pollNativeOpenFilesPartial(validPids, 12000, { extensions })
-          .then(partial => {
-            if (!partial) {
-              runShellLsof(validPids, handleLsofOutputOnce);
-              return undefined;
-            }
-            if (partial.retryPids.length === 0) return handleLsofOutputOnce(null, partial.lsofText);
-            runShellLsof(partial.retryPids, (retryErr, retryOut) => {
-              let combined = partial.lsofText;
-              let unreadable = new Set(partial.retryPids);
-              try {
-                const retryText = !retryErr && typeof retryOut === 'string' ? retryOut : '';
-                const readable = nativeWatcherBridge.getLsofReportedPids(retryText);
-                unreadable = new Set(partial.retryPids.filter(pid => !readable.has(pid)));
-                combined = [partial.lsofText, retryText.trim()].filter(Boolean).join('\n');
-              } catch (_) {
-                // Keep the healthy native result; every retry PID stays unreadable.
-              }
-              handleLsofOutputOnce(null, combined, unreadable);
-            });
-            return undefined;
-          })
-          .catch(() => {
+      nativeWatcherBridge.pollNativeOpenFilesPartial(validPids, 12000, { extensions: getNativeOpenFileExtensions() })
+        .then(partial => {
+          if (!partial) {
             runShellLsof(validPids, handleLsofOutputOnce);
+            return undefined;
+          }
+          if (partial.retryPids.length === 0) return handleLsofOutputOnce(null, partial.lsofText);
+          // Re-read only the PIDs libproc could not inventory; healthy PIDs keep
+          // their native result. A PID lsof also cannot read stays unreadable.
+          runShellLsof(partial.retryPids, (retryErr, retryOut) => {
+            let combined = partial.lsofText;
+            let unreadable = new Set(partial.retryPids);
+            try {
+              const retryText = !retryErr && typeof retryOut === 'string' ? retryOut : '';
+              const readable = nativeWatcherBridge.getLsofReportedPids(retryText);
+              unreadable = new Set(partial.retryPids.filter(pid => !readable.has(pid)));
+              combined = [partial.lsofText, retryText.trim()].filter(Boolean).join('\n');
+            } catch (_) {
+              // Keep the healthy native result; every retry PID stays unreadable.
+            }
+            handleLsofOutputOnce(null, combined, unreadable);
           });
-        return;
-      }
-
-      (async () => {
-        const vmState = getOrResetLsofVmScanState(projectId, activationToken);
-        const validPidSet = new Set(validPids);
-        for (const pid of [...vmState.scannedPids.keys()]) {
-          if (!validPidSet.has(pid)) {
-            vmState.scannedPids.delete(pid);
-            vmState.vmOnlyFilesByPid.delete(pid);
-          }
-        }
-        const now = Date.now();
-        const fullSweepDue = consumedWakeCatchUp ||
-          vmState.lastFullVmAt === 0 ||
-          (now - vmState.lastFullVmAt) >= LSOF_VM_REGION_POLL_MS;
-        const fullPids = fullSweepDue
-          ? [...validPids]
-          : validPids.filter(pid => !vmState.scannedPids.has(pid) || vmState.scannedPids.get(pid) !== (pidToCmd.get(pid) || ''));
-        const fdOnlyPids = fullSweepDue
-          ? []
-          : validPids.filter(pid => vmState.scannedPids.has(pid) && vmState.scannedPids.get(pid) === (pidToCmd.get(pid) || ''));
-
-        const fullPartial = fullPids.length > 0
-          ? await nativeWatcherBridge.pollNativeOpenFilesPartial(fullPids, 12000, { extensions, includeVmRegions: true })
-          : null;
-        if (fullPids.length > 0 && !fullPartial) {
+          return undefined;
+        })
+        .catch(() => {
           runShellLsof(validPids, handleLsofOutputOnce);
-          return;
-        }
-        if (!pollCurrentStillValid()) {
-          finishLsofPoll(projectId, onComplete);
-          return;
-        }
-
-        const fdPartial = fdOnlyPids.length > 0
-          ? await nativeWatcherBridge.pollNativeOpenFilesPartial(fdOnlyPids, 12000, { extensions, includeVmRegions: false })
-          : null;
-        if (fdOnlyPids.length > 0 && !fdPartial) {
-          runShellLsof(validPids, handleLsofOutputOnce);
-          return;
-        }
-        if (!pollCurrentStillValid()) {
-          finishLsofPoll(projectId, onComplete);
-          return;
-        }
-
-        const textParts = [];
-        const allRetryPids = new Set();
-        let deferredVmCloseByFile = null;
-
-        if (fullPartial) {
-          if (fullPartial.lsofText) textParts.push(fullPartial.lsofText);
-          for (const pid of fullPartial.retryPids || []) allRetryPids.add(pid);
-          if (fullPartial.vmRegionsScanned !== false) {
-            recordFullVmScanStateForPartial(vmState, fullPartial, pidToCmd);
-            if (fullSweepDue) vmState.lastFullVmAt = Date.now();
-          }
-        }
-
-        if (fdPartial) {
-          for (const pid of fdPartial.retryPids || []) {
-            allRetryPids.add(pid);
-            vmState.scannedPids.delete(pid);
-            vmState.vmOnlyFilesByPid.delete(pid);
-          }
-          for (const pid of fdPartial.gonePids || []) {
-            vmState.scannedPids.delete(pid);
-            vmState.vmOnlyFilesByPid.delete(pid);
-          }
-
-          if (fdPartial.vmRegionsScanned !== false) {
-            if (fdPartial.lsofText) textParts.push(fdPartial.lsofText);
-            recordFullVmScanStateForPartial(vmState, fdPartial, pidToCmd);
-          } else {
-            const fdHealthyPids = new Set(fdPartial.healthyPids || []);
-            const fdFilesByPid = parseOpenFilesByPidFromLsofText(fdPartial.lsofText);
-            const prevTracked = designFilePids.get(projectId);
-            const verifyClosePids = new Set();
-            const deferredMap = new Map();
-
-            if (prevTracked && prevTracked.size > 0 && fdHealthyPids.size > 0) {
-              for (const [filePath, prevPidSet] of prevTracked) {
-                for (const pid of prevPidSet) {
-                  if (!fdHealthyPids.has(pid)) continue;
-                  if (fdFilesByPid.get(pid)?.has(filePath)) continue;
-                  if (vmState.vmOnlyFilesByPid.get(pid)?.has(filePath)) {
-                    let set = deferredMap.get(filePath);
-                    if (!set) {
-                      set = new Set();
-                      deferredMap.set(filePath, set);
-                    }
-                    set.add(pid);
-                  } else {
-                    verifyClosePids.add(pid);
-                  }
-                }
-              }
-            }
-
-            let fdText = fdPartial.lsofText || '';
-            if (verifyClosePids.size > 0) {
-              const verifyList = [...verifyClosePids];
-              const verifyPartial = await nativeWatcherBridge.pollNativeOpenFilesPartial(verifyList, 12000, {
-                extensions,
-                includeVmRegions: true,
-              });
-              if (!pollCurrentStillValid()) {
-                finishLsofPoll(projectId, onComplete);
-                return;
-              }
-              fdText = filterOutPidsFromLsofText(fdText, verifyClosePids);
-              for (const [filePath, pidSet] of deferredMap) {
-                for (const pid of verifyClosePids) pidSet.delete(pid);
-                if (pidSet.size === 0) deferredMap.delete(filePath);
-              }
-              if (!verifyPartial) {
-                for (const pid of verifyList) {
-                  allRetryPids.add(pid);
-                  vmState.scannedPids.delete(pid);
-                  vmState.vmOnlyFilesByPid.delete(pid);
-                }
-              } else {
-                if (verifyPartial.lsofText) textParts.push(verifyPartial.lsofText);
-                for (const pid of verifyPartial.retryPids || []) allRetryPids.add(pid);
-                if (verifyPartial.vmRegionsScanned !== false) {
-                  recordFullVmScanStateForPartial(vmState, verifyPartial, pidToCmd);
-                }
-              }
-            }
-
-            if (fdText) textParts.push(fdText);
-            if (deferredMap.size > 0) deferredVmCloseByFile = deferredMap;
-          }
-        }
-
-        const combinedNativeText = textParts.filter(Boolean).join('\n');
-        const retryList = [...allRetryPids];
-        if (retryList.length === 0) {
-          handleLsofOutputOnce(null, combinedNativeText, null, deferredVmCloseByFile);
-          return;
-        }
-        // Re-read only the PIDs libproc could not inventory; healthy PIDs keep
-        // their native result. A PID lsof also cannot read stays unreadable.
-        runShellLsof(retryList, (retryErr, retryOut) => {
-          let combined = combinedNativeText;
-          let unreadable = new Set(retryList);
-          try {
-            const retryText = !retryErr && typeof retryOut === 'string' ? retryOut : '';
-            const readable = nativeWatcherBridge.getLsofReportedPids(retryText);
-            unreadable = new Set(retryList.filter(pid => !readable.has(pid)));
-            combined = [combinedNativeText, retryText.trim()].filter(Boolean).join('\n');
-          } catch (_) {
-            // Keep the healthy native result; every retry PID stays unreadable.
-          }
-          handleLsofOutputOnce(null, combined, unreadable, deferredVmCloseByFile);
         });
-      })().catch(() => {
-        runShellLsof(validPids, handleLsofOutputOnce);
-      });
       return;
     }
 
@@ -17367,9 +17061,6 @@ function stopLsofPolling(projectId) {
   }
   if (typeof clearWatcherStartupTimer === 'function') {
     clearWatcherStartupTimer(projectId, 'lsof');
-  }
-  if (typeof clearLsofVmScanState === 'function') {
-    clearLsofVmScanState(projectId);
   }
   const intervalId = lsofPollers.get(projectId);
   if (intervalId !== undefined) {
@@ -28618,38 +28309,6 @@ function stopPsPolling(projectId) {
 // `observed` is null for the periodic Spotlight query. The FSEvents stream passes
 // the files it just saw a last-used date written to, as { path, lastUsedMs }, and
 // they take the same filters, staging and provenance as a Spotlight result.
-// When native FSEvents is ready and covering all active Spotlight scan roots,
-// com.apple.lastuseddate#PS xattr updates stream directly into
-// createNativeLastUsedIntake. Cadence the periodic /usr/bin/mdfind spawn to a
-// 60-second safety-net reconciliation while keeping immediate runs on watch
-// start, wake/unlock catch-up, FSEvents rescan, and immediate 10s fallback.
-const LAST_USED_NATIVE_FSEVENTS_RECONCILE_MS = 60000;
-const lastUsedMdfindPollAt = new Map(); // projectId -> { activationToken, at }
-
-function clearLastUsedMdfindState(projectId = null) {
-  if (projectId === null) {
-    lastUsedMdfindPollAt.clear();
-    return;
-  }
-  lastUsedMdfindPollAt.delete(projectId);
-}
-
-function markLastUsedMdfindDue(projectId) {
-  lastUsedMdfindPollAt.delete(projectId);
-}
-
-function isNativeFsEventsCoveringLastUsedDirs(projectId, activationToken, existingScanDirs) {
-  if (typeof acceptedSourceWatchSubscriptions === 'undefined' || !Array.isArray(existingScanDirs) || existingScanDirs.length === 0) {
-    return false;
-  }
-  const sub = acceptedSourceWatchSubscriptions.get(projectId);
-  if (!sub || sub.nativeEvents !== true || sub.nativeStreamReady !== true) return false;
-  if (activationToken !== null && sub.activationToken !== activationToken) return false;
-  if (!Array.isArray(sub.roots) || sub.roots.length === 0) return false;
-  const coveredRoots = new Set(sub.roots);
-  return existingScanDirs.every(dir => coveredRoots.has(normalizeTrackedFilePath(dir)));
-}
-
 async function pollLastUsedForProjectCore(projectId, activationToken = null, watcherGeneration = null, accountCurrent = captureAccountCurrent(), observed = null) {
   try {
   if (!accountCurrent() || !isActiveWatchingProject(projectId, activationToken)) return;
@@ -28670,11 +28329,13 @@ async function pollLastUsedForProjectCore(projectId, activationToken = null, wat
     return observed ? { interrupted: true } : undefined;
   }
   if (!designAppRunningCache.get(projectId)) return; // only run when a design app is open
-  const wasWakeCatchUp = (
+  if (
     !observed &&
     typeof consumePendingWakeCatchUp === 'function' &&
     typeof getBackgroundPollingWakeEpoch === 'function'
-  ) ? consumePendingWakeCatchUp(projectId, 'lastUsed', activationToken, wakeEpochAtStart) : false;
+  ) {
+    consumePendingWakeCatchUp(projectId, 'lastUsed', activationToken, wakeEpochAtStart);
+  }
   let tracked = typeof store === 'undefined' ? null : store?.getWatcherPathIndex?.(projectId);
   let project = tracked ? null : getProjectByIdFast(projectId);
   if (!tracked && !project) return;
@@ -28698,27 +28359,8 @@ async function pollLastUsedForProjectCore(projectId, activationToken = null, wat
   // Asks Spotlight for all files with kMDItemLastUsedDate >= watchStart in one shot.
   const watchStartDate = new Date(watchStart);
   const mdfindTimestamp = `$time.iso(${watchStartDate.toISOString()})`;
-  const existingScanDirs = scanDirs.filter(d => fs.existsSync(d));
-  const onlyinArgs = existingScanDirs.flatMap(d => ['-onlyin', d]);
+  const onlyinArgs = scanDirs.filter(d => fs.existsSync(d)).flatMap(d => ['-onlyin', d]);
   if (onlyinArgs.length === 0) return;
-
-  if (
-    !observed &&
-    !wasWakeCatchUp &&
-    typeof isNativeFsEventsCoveringLastUsedDirs === 'function' &&
-    typeof lastUsedMdfindPollAt !== 'undefined' &&
-    typeof LAST_USED_NATIVE_FSEVENTS_RECONCILE_MS === 'number' &&
-    isNativeFsEventsCoveringLastUsedDirs(projectId, activationToken, existingScanDirs)
-  ) {
-    const lastPoll = lastUsedMdfindPollAt.get(projectId);
-    if (
-      lastPoll &&
-      lastPoll.activationToken === activationToken &&
-      (Date.now() - lastPoll.at) < LAST_USED_NATIVE_FSEVENTS_RECONCILE_MS
-    ) {
-      return;
-    }
-  }
 
   try {
     let usedPaths;
@@ -28737,9 +28379,6 @@ async function pollLastUsedForProjectCore(projectId, activationToken = null, wat
       if (tracked) {
         tracked = store.getWatcherPathIndex(projectId);
         if (!tracked || tracked.watchStartedAt !== watchStart) return;
-      }
-      if (typeof lastUsedMdfindPollAt !== 'undefined') {
-        lastUsedMdfindPollAt.set(projectId, { activationToken, at: Date.now() });
       }
       usedPaths = mdfindOut.toString('utf8').split('\0');
     }
@@ -28999,9 +28638,6 @@ function stopLastUsedPolling(projectId) {
   if (typeof unregisterActiveBackgroundPoller === 'function') {
     unregisterActiveBackgroundPoller(projectId, 'lastUsed');
   }
-  if (typeof clearLastUsedMdfindState === 'function') {
-    clearLastUsedMdfindState(projectId);
-  }
   const startupKey = `${projectId}:last-used`;
   clearTimeout(watcherStartupTimers.get(startupKey));
   watcherStartupTimers.delete(startupKey);
@@ -29115,9 +28751,6 @@ function clearProjectBackgroundWakeState(projectId) {
   deletePendingWakeCatchUp(projectId, null);
   designAppEligibilityPendingWake.delete(projectId);
   clearNativeLastUsedIntake(projectId);
-  if (typeof clearLastUsedMdfindState === 'function') {
-    clearLastUsedMdfindState(projectId);
-  }
 }
 
 function hasActiveBackgroundPoller(projectId, kind) {
@@ -29157,12 +28790,6 @@ function clearAllActiveBackgroundPollers() {
   pendingWakeCatchUpScheduled.clear();
   clearPendingWakeCatchUpBackoffTimer(null);
   designAppEligibilityPendingWake.clear();
-  if (typeof clearLsofVmScanState === 'function') {
-    clearLsofVmScanState(null);
-  }
-  if (typeof clearLastUsedMdfindState === 'function') {
-    clearLastUsedMdfindState(null);
-  }
   for (const projectId of [...nativeLastUsedIntakes.keys()]) {
     clearNativeLastUsedIntake(projectId);
   }
@@ -29482,9 +29109,6 @@ function resumeBackgroundPolling(reason) {
     nativeWatcherBridge.clearNativeProcessSnapshot();
   } else if (typeof clearNativeProcessSnapshot === 'function') {
     clearNativeProcessSnapshot();
-  }
-  if (typeof invalidateLsofVmScanCadenceForWake === 'function') {
-    invalidateLsofVmScanCadenceForWake(null);
   }
 
   if (inactivityCheckerDesired && typeof startInactivityChecker === 'function' && (typeof inactivityCheckerInterval === 'undefined' || !inactivityCheckerInterval)) {
@@ -35963,7 +35587,6 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
   if (nativeWatchRoots) {
     sourceSubscription.roots = nativeWatchRoots.map(normalizeTrackedFilePath);
     sourceSubscription.nativeEvents = true;
-    sourceSubscription.nativeStreamReady = false;
     const accountCurrent = captureAccountCurrent();
     const subscriptionCurrent = () => isAcceptedSourceWatchSubscriptionCurrent(projectId, sourceSubscription);
     attachFsEventsStream({
@@ -35972,22 +35595,10 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
       roots: nativeWatchRoots,
       coverageStart: nativeCoverageStart,
       reconcileCurrent: () => accountCurrent() && subscriptionCurrent(),
-      onReady: () => {
-        if (acceptedSourceWatchSubscriptions.get(projectId) !== sourceSubscription ||
-            !accountCurrent() || !subscriptionCurrent()) return;
-        sourceSubscription.nativeStreamReady = true;
-      },
-      onRescan: () => {
-        if (acceptedSourceWatchSubscriptions.get(projectId) !== sourceSubscription ||
-            !accountCurrent() || !subscriptionCurrent()) return;
-        if (typeof markLastUsedMdfindDue === 'function') markLastUsedMdfindDue(projectId);
-      },
       onFallback: () => {
         if (acceptedSourceWatchSubscriptions.get(projectId) !== sourceSubscription ||
             !accountCurrent() || !subscriptionCurrent()) return;
         sourceSubscription.nativeEvents = false;
-        sourceSubscription.nativeStreamReady = false;
-        if (typeof markLastUsedMdfindDue === 'function') markLastUsedMdfindDue(projectId);
         acceptedIndex = null;
         syncAcceptedSourceWatchSubscriptions(projectId);
       },

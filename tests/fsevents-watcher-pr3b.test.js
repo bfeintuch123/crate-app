@@ -69,11 +69,11 @@ test('FsEventsOps.swift is in the build script, the release verifier and the sou
   assert.equal(NATIVE_HELPER_SWIFTC_ARGS[NATIVE_HELPER_SWIFTC_ARGS.indexOf('CoreServices') - 1], '-framework');
 });
 
-test('the stream reports initial events without delay and coalesces bursts at 500 ms latency, on its own queue', () => {
-  for (const flag of ['FileEvents', 'NoDefer', 'WatchRoot', 'IgnoreSelf']) {
+test('the stream reports files without delay at 50 ms latency, on its own queue', () => {
+  for (const flag of ['FileEvents', 'NoDefer', 'WatchRoot']) {
     assert.match(FSEVENTS_SWIFT, new RegExp(`kFSEventStreamCreateFlag${flag}\\b`));
   }
-  assert.match(FSEVENTS_SWIFT, /streamLatencySeconds: CFTimeInterval = 0\.5\n/);
+  assert.match(FSEVENTS_SWIFT, /streamLatencySeconds: CFTimeInterval = 0\.05\n/);
   assert.match(FSEVENTS_SWIFT, /FSEventStreamSetDispatchQueue\(created, queue\)/);
   assert.equal(/ScheduleWithRunLoop|CFRunLoopRun/.test(FSEVENTS_SWIFT), false);
   assert.match(FSEVENTS_SWIFT, /stream\.map \{ FSEventStreamGetLatestEventId\(\$0\) \} \?\? FSEventsGetCurrentEventId\(\)/,

@@ -22,7 +22,7 @@ import Foundation
 // A rescan is only a signal. The walk is JavaScript's, and it is bounded there.
 
 enum FsEventsOps {
-    static let streamLatencySeconds: CFTimeInterval = 0.5
+    static let streamLatencySeconds: CFTimeInterval = 0.05
     static let maxRoots = 16
     static let maxExactPaths = 256
     static let maxExtensions = 64
