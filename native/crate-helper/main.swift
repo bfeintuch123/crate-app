@@ -248,11 +248,13 @@ struct CrateHelperMain {
             let extensions = Set(((req["extensions"] as? [String]) ?? []).map { $0.lowercased() })
             let allowedPrefixes = ((req["allowedPrefixes"] as? [String]) ?? []).filter { $0.hasPrefix("/") }
             let excludedSubstrings = ((req["excludedSubstrings"] as? [String]) ?? []).filter { !$0.isEmpty }
+            let includeVmRegions = (req["includeVmRegions"] as? Bool) ?? true
             let openResult = WatchOps.openFiles(
                 pids: pids,
                 extensions: extensions,
                 allowedPrefixes: allowedPrefixes,
-                excludedSubstrings: excludedSubstrings
+                excludedSubstrings: excludedSubstrings,
+                includeVmRegions: includeVmRegions
             )
             return ["id": reqId, "ok": true, "result": openResult]
 
