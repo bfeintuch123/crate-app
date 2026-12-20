@@ -30369,10 +30369,10 @@ test('active watch defers project reads without losing the entry snapshot or rol
     assert.equal(queries, 12);
   }));
 
-function installActiveWatchInventory(id, token, handles) {
+function installActiveWatchInventory(id, token, handles, app = 'Figma') {
   setChildProcessHandler(({ kind, command }) => {
     if (kind === 'exec' && command.startsWith('/bin/ps ax -o pid=')) {
-      return { stdout: '222 /Applications/Figma.app/Contents/MacOS/Figma\n' };
+      return { stdout: '222 /Applications/' + app + '.app/Contents/MacOS/' + app + '\n' };
     }
     if (kind === 'exec' && command.startsWith('/usr/sbin/lsof')) {
       return { stdout: 'p222\n' + handles.map(p => 'tREG\nn' + p + '\n').join('') };
@@ -30570,3 +30570,130 @@ for (const channel of ['inventory', 'spotlight']) {
         }));
   }
 }
+
+for (const channel of ['inventory', 'spotlight']) {
+  test('active watch bounds path work for repeated ' + channel + ' images with an excluded asset', t =>
+    withActiveWatchTestStore('Repeated images', Array.from({ length: 400 }, (_, i) => i + '.png'),
+      async ({ db, id, rows, token, write }) => {
+        db.upsertProject({ ...db.getProjectById(id), excludedAssetKeys: [rows[0].path] });
+        const handles = [];
+        const poll = installActiveWatchInventory(id, token, handles);
+        if (channel === 'spotlight') await poll.inventory();
+        for (let i = 0; i < 20; i++) handles.push(write('Documents/other', 'outside-' + i + '.png'));
+        await poll[channel]();
+        const revision = db.getProjectRevisionById(id);
+        for (let i = 0; i < 2; i++) {
+          const costs = await measureProjectFileVisualRequests(poll[channel]);
+          t.diagnostic(JSON.stringify({ channel, realpaths: costs.realpathSync, stats: costs.lstatSync }));
+          assert.equal(db.getProjectRevisionById(id), revision);
+          assert.deepEqual(db.getProjectById(id).pendingFiles, []);
+          assert.ok(costs.lstatSync >= handles.length, 'the poll must inspect the images');
+          // The original watcher needed three passes plus per-observation work.
+          assert.ok(costs.realpathSync <= 3 * rows.length + 10 * handles.length + 3, String(costs.realpathSync));
+        }
+      }));
+
+  test('active watch bounds path work for working files in ' + channel, t =>
+    withActiveWatchTestStore('Working files', Array.from({ length: 400 }, (_, i) => i + '.png'),
+      async ({ db, id, rows, token, write }) => {
+        const handles = [];
+        const poll = installActiveWatchInventory(id, token, handles);
+        if (channel === 'spotlight') await poll.inventory();
+        for (let i = 0; i < 40; i++) handles.push(write('Desktop/known', 'source-' + i + '.psd'));
+        if (channel === 'inventory') {
+          // Finish the separate first-open parser scans before measuring staging.
+          const before = db.getProjectById(id);
+          await poll.inventory();
+          db.upsertProject(before);
+        }
+        const costs = await measureProjectFileVisualRequests(poll[channel]);
+        t.diagnostic(JSON.stringify({ channel, realpaths: costs.realpathSync, stats: costs.lstatSync }));
+        const state = db.getProjectById(id);
+        assert.deepEqual(state.files.map(file => file.path), rows.map(file => file.path));
+        assert.deepEqual(state.pendingFiles.map(file => file.path), handles);
+        assert.ok(costs.lstatSync >= handles.length, 'the poll must inspect working file identities');
+        // Includes persistence and the renderer snapshot after the write.
+        assert.ok(costs.realpathSync <= 7 * rows.length + 10 * handles.length + 3, String(costs.realpathSync));
+      }));
+}
+
+for (const [channel, app] of [['inventory', 'Figma'], ['spotlight', 'Figma'], ['inventory', 'Adobe Illustrator']]) {
+  test('active watch rechecks a changed ' + app + ' ' + channel + ' candidate after a later fingerprint read', () =>
+    withActiveWatchTestStore('Changed candidate', ['excluded.png'], async ({ db, id, rows, token, write }) => {
+      const excluded = rows[0].path;
+      db.upsertProject({ ...db.getProjectById(id), excludedAssetKeys: [excluded] });
+      const first = write('Desktop/known/first', 'candidate.png');
+      const second = write('Desktop/known/second', 'candidate.png');
+      const alias = path.join(path.dirname(excluded), 'alias');
+      fs.symlinkSync(path.dirname(first), alias);
+      const candidate = path.join(alias, 'candidate.png');
+      const later = write('Desktop/known', 'later.png');
+      const illustrator = app === 'Adobe Illustrator';
+      if (illustrator) {
+        // Only the original target and the later trigger are in scope.
+        const scope = metadataTestHooks.getProjectOperationScope(id);
+        scope.allowedLinkedPaths.add(normalizeLedgerPathForTest(first));
+        scope.allowedLinkedPaths.add(normalizeLedgerPathForTest(later));
+      } else {
+        fs.copyFileSync(excluded, second);
+      }
+      const handles = [];
+      const poll = installActiveWatchInventory(id, token, handles, app);
+      if (channel === 'spotlight') await poll.inventory();
+      handles.push(candidate, later);
+      const open = fs.openSync;
+      let swapped = false;
+      try {
+        fs.openSync = (file, ...args) => {
+          if (!swapped && file === later) {
+            fs.symlinkSync(path.dirname(second), alias + '.new');
+            fs.renameSync(alias + '.new', alias);
+            swapped = true;
+          }
+          return open(file, ...args);
+        };
+        await poll[channel]();
+      } finally { fs.openSync = open; }
+      assert.ok(swapped);
+      const state = db.getProjectById(id);
+      assert.deepEqual(state.pendingFiles.map(file => file.path), [later]);
+      const ledger = state.liveEvidenceLedger.candidates;
+      assert.equal(ledger[liveEvidenceKeyForTest(first)], undefined);
+      if (illustrator) assert.equal(ledger[liveEvidenceKeyForTest(second)], undefined);
+      else assert.equal(ledger[liveEvidenceKeyForTest(second)].latest.reason, 'user-excluded-asset');
+    }));
+}
+
+test('active watch rechecks later inventory handles that initially duplicate accepted, pending or earlier files', () =>
+  withActiveWatchTestStore('Changed handles', ['excluded.png', 'anchor.png'], async ({ db, id, rows, token, write }) => {
+    const pending = write('Desktop/known', 'pending.png');
+    const first = write('Desktop/known', 'first.png');
+    db.upsertProject({ ...db.getProjectById(id), excludedAssetKeys: [rows[0].path],
+      pendingFiles: [makePendingFile(pending, 'lsof')] });
+    const aliases = [rows[1].path, pending, first].map((target, i) => {
+      const alias = path.join(path.dirname(first), 'alias-' + i + '.png');
+      fs.symlinkSync(target, alias);
+      return { alias, replacement: write('Desktop/known', 'new-' + i + '.png') };
+    });
+    const handles = [first, ...aliases.map(item => item.alias)];
+    const poll = installActiveWatchInventory(id, token, handles);
+    const open = fs.openSync;
+    let swapped = false;
+    try {
+      fs.openSync = (file, ...args) => {
+        if (!swapped && file === first) {
+          for (const { alias, replacement } of aliases) {
+            fs.symlinkSync(replacement, alias + '.new');
+            fs.renameSync(alias + '.new', alias);
+          }
+          swapped = true;
+        }
+        return open(file, ...args);
+      };
+      await poll.inventory();
+    } finally { fs.openSync = open; }
+    assert.ok(swapped);
+    const state = db.getProjectById(id);
+    assert.deepEqual(state.pendingFiles.map(file => file.path), [pending, ...handles]);
+    for (const { replacement } of aliases) assert.ok(state.liveEvidenceLedger.candidates[liveEvidenceKeyForTest(replacement)]);
+  }));
