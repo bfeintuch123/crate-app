@@ -7,10 +7,14 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
-const skipNative = process.platform !== 'darwin' || process.arch !== 'arm64';
+const skipNative = process.platform !== 'darwin' || (process.arch !== 'arm64' && process.arch !== 'x64');
 if (!skipNative) require('./native-helper-test-binary').ensureNativeHelperTestBinary();
 const { NativeHelperClient } = require('../parsers/native-helper');
-const { NATIVE_HELPER_SOURCE_FILES, NATIVE_HELPER_SWIFTC_ARGS } = require('../scripts/verify-macos-release-app');
+const {
+  NATIVE_HELPER_SOURCE_FILES,
+  NATIVE_HELPER_SWIFTC_ARGS,
+  NATIVE_HELPER_SWIFTC_TARGETS,
+} = require('../scripts/verify-macos-release-app');
 const fontHandoff = require('../parsers/font-handoff');
 const { buildFont, buildCollection, englishNames, nameRecord } = require('./font-fixtures');
 
@@ -32,8 +36,18 @@ function workspace(t) {
 
 test('CoreText helper recipe matches the verifier and preserves deterministic Swift guards', () => {
   const script = read('scripts/build-native-helper.sh');
-  const tokens = script.split('/usr/bin/swiftc')[1].split('-o "$OUT_BIN"')[0].replaceAll('\\', '').trim().split(/\s+/);
-  assert.deepEqual(tokens, [...NATIVE_HELPER_SWIFTC_ARGS, ...NATIVE_HELPER_SOURCE_FILES.map(name => '"$SRC_DIR/' + name + '"')]);
+  const tokens = script.split('/usr/bin/swiftc')[1].split('-o "$slice_out"')[0].replaceAll('\\', '').trim().split(/\s+/);
+  const expectedPrefix = [
+    ...NATIVE_HELPER_SWIFTC_ARGS.slice(0, 3),
+    '-target',
+    '"$target"',
+    ...NATIVE_HELPER_SWIFTC_ARGS.slice(3),
+  ];
+  assert.deepEqual(tokens, [...expectedPrefix, ...NATIVE_HELPER_SOURCE_FILES.map(name => '"$SRC_DIR/' + name + '"')]);
+  for (const target of NATIVE_HELPER_SWIFTC_TARGETS) {
+    assert.ok(script.includes(`compile_slice "${target}"`), `missing target ${target}`);
+  }
+  assert.match(script, /\/usr\/bin\/lipo -create/);
   assert.deepEqual(NATIVE_HELPER_SWIFTC_ARGS.slice(-4), ['-framework', 'CoreText', '-framework', 'CoreServices']);
   assert.ok(NATIVE_HELPER_SOURCE_FILES.includes('FontOps.swift'));
   assert.deepEqual(fs.readdirSync(path.join(root, 'native/crate-helper')).sort(), [...NATIVE_HELPER_SOURCE_FILES].sort());

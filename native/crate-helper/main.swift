@@ -116,6 +116,14 @@ struct CrateHelperMain {
         return val > 0 ? val : nil
     }
 
+    #if arch(arm64)
+    static let compiledArch = "arm64"
+    #elseif arch(x86_64)
+    static let compiledArch = "x86_64"
+    #else
+    static let compiledArch = "unknown"
+    #endif
+
     static func dispatch(op: String, req: [String: Any], reqId: Any) -> [String: Any] {
         switch op {
         case "ping":
@@ -125,7 +133,7 @@ struct CrateHelperMain {
                 "result": [
                     "version": 1,
                     "pid": Int(getpid()),
-                    "arch": "arm64",
+                    "arch": compiledArch,
                 ],
             ]
 

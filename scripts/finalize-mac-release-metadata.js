@@ -48,10 +48,10 @@ function releaseArtifactNames(version) {
     throw new Error('Release metadata version validation failed.');
   }
   return Object.freeze({
-    dmg: `Crate-${version}-arm64.dmg`,
-    dmgBlockmap: `Crate-${version}-arm64.dmg.blockmap`,
-    zip: `Crate-${version}-arm64-mac.zip`,
-    zipBlockmap: `Crate-${version}-arm64-mac.zip.blockmap`,
+    dmg: `Crate-${version}-universal.dmg`,
+    dmgBlockmap: `Crate-${version}-universal.dmg.blockmap`,
+    zip: `Crate-${version}-universal-mac.zip`,
+    zipBlockmap: `Crate-${version}-universal-mac.zip.blockmap`,
     metadata: 'latest-mac.yml',
   });
 }

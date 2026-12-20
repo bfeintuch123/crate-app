@@ -23,7 +23,7 @@ test('Swift native helper: ping and clean shutdown', { skip: !hasNativeBinary },
   t.after(() => client.shutdown());
   const pong = await client.ping();
   assert.equal(pong.version, 1);
-  assert.equal(pong.arch, 'arm64');
+  assert.equal(pong.arch, process.arch === 'x64' ? 'x86_64' : 'arm64');
   assert.ok(Number.isInteger(pong.pid) && pong.pid > 0);
 });
 
