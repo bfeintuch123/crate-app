@@ -112,6 +112,7 @@ const EXPECTED_HELPER_INFO_KEYS = Object.freeze([
   'DTSDKName',
   'DTXcode',
   'DTXcodeBuild',
+  'ElectronAsarIntegrity',
   'LSEnvironment',
   'LSUIElement',
   'NSAppleEventsUsageDescription',
@@ -444,6 +445,8 @@ function hasApprovedHelperInfoPlist(infoPlist, helperName, options = {}) {
     hasExactObjectKeys(infoPlist, EXPECTED_HELPER_INFO_KEYS) &&
     hasRequiredBuildMetadata(infoPlist) &&
     isDeepStrictEqual(buildMetadata(infoPlist), options.expectedBuildMetadata) &&
+    hasValidAsarIntegrity(infoPlist) &&
+    isDeepStrictEqual(infoPlist.ElectronAsarIntegrity, options.expectedAsarIntegrity) &&
     infoPlist.CFBundleDisplayName === helperExecutable &&
     infoPlist.CFBundleExecutable === helperExecutable &&
     infoPlist.CFBundleIdentifier === expectedHelperIdentifier(helperName, appId) &&
@@ -456,16 +459,42 @@ function hasApprovedHelperInfoPlist(infoPlist, helperName, options = {}) {
     isDeepStrictEqual(infoPlist.LSEnvironment, { MallocNanoZone: '0' });
 }
 
+function hasApprovedSignatureMetadata(metadata, expectedIdentifier, expectedTeamId) {
+  return isPlainObject(metadata) &&
+    metadata.identifier === expectedIdentifier &&
+    metadata.teamIdentifier === expectedTeamId &&
+    /^[a-f0-9]{64}$/u.test(String(metadata.codeDirectoryHash || '')) &&
+    Array.isArray(metadata.authorities) &&
+    metadata.authorities.some(authority => /^Developer ID Application:/u.test(authority)) &&
+    metadata.hardenedRuntime === true &&
+    metadata.timestamped === true;
+}
+
 function hasApprovedNestedSignature(signature, expectedIdentifier, expectedTeamId) {
   return isPlainObject(signature) &&
     signature.valid === true &&
-    signature.identifier === expectedIdentifier &&
-    signature.teamIdentifier === expectedTeamId &&
-    /^[a-f0-9]{64}$/u.test(String(signature.codeDirectoryHash || '')) &&
-    Array.isArray(signature.authorities) &&
-    signature.authorities.some(authority => /^Developer ID Application:/u.test(authority)) &&
-    signature.hardenedRuntime === true &&
-    signature.timestamped === true;
+    hasApprovedSignatureMetadata(signature, expectedIdentifier, expectedTeamId) &&
+    isPlainObject(signature.architectures) &&
+    hasExactObjectKeys(signature.architectures, EXPECTED_ARCHITECTURES) &&
+    EXPECTED_ARCHITECTURES.every(arch => hasApprovedSignatureMetadata(
+      signature.architectures[arch],
+      expectedIdentifier,
+      expectedTeamId
+    ));
+}
+
+function hasApprovedEntitlementsByArch(entitlementsByArch, expectedKeys) {
+  return isPlainObject(entitlementsByArch) &&
+    hasExactObjectKeys(entitlementsByArch, EXPECTED_ARCHITECTURES) &&
+    EXPECTED_ARCHITECTURES.every(arch => hasExactTrueKeys(entitlementsByArch[arch], expectedKeys));
+}
+
+function hasEmptyEntitlementsByArch(entitlementsByArch) {
+  return isPlainObject(entitlementsByArch) &&
+    hasExactObjectKeys(entitlementsByArch, EXPECTED_ARCHITECTURES) &&
+    EXPECTED_ARCHITECTURES.every(arch => (
+      isPlainObject(entitlementsByArch[arch]) && Object.keys(entitlementsByArch[arch]).length === 0
+    ));
 }
 
 function hasValidAsarIntegrity(infoPlist) {
@@ -656,9 +685,9 @@ function normalizeFuseWire(wire) {
   for (const name of Object.keys(EXPECTED_FUSES)) {
     const index = FUSE_INDEX_BY_NAME[name];
     const value = wire && wire[index];
-    if (value === true || value === 1 || value === 49 || value === '1') {
+    if (value === true || value === 49 || value === '1') {
       normalized[name] = true;
-    } else if (value === false || value === 0 || value === 48 || value === '0') {
+    } else if (value === false || value === 48 || value === '0') {
       normalized[name] = false;
     } else {
       normalized[name] = null;
@@ -679,10 +708,16 @@ function readFuseWireFromSlice(sliceBytes) {
   if (wirePosition + 2 > sliceBytes.length) return null;
   const wireVersion = sliceBytes[wirePosition];
   const wireLength = sliceBytes[wirePosition + 1];
-  if (wirePosition + 2 + wireLength > sliceBytes.length) return null;
+  if (wireVersion !== Number(EXPECTED_FUSE_VERSION) ||
+      wireLength !== EXPECTED_FUSE_INDICES.length ||
+      wirePosition + 2 + wireLength > sliceBytes.length) {
+    return null;
+  }
   const wire = { version: String(wireVersion) };
   for (let index = 0; index < wireLength; index += 1) {
-    wire[index] = sliceBytes[wirePosition + 2 + index];
+    const rawByte = sliceBytes[wirePosition + 2 + index];
+    if (rawByte !== 48 && rawByte !== 49) return null;
+    wire[index] = rawByte;
   }
   return wire;
 }
@@ -753,6 +788,15 @@ function collectPolicyFailures(evidence, options = {}) {
   if (signature.timestamped !== true) failures.push('Secure signing timestamp is missing.');
   if (!/^[a-f0-9]{64}$/u.test(String(signature.codeDirectoryHash || ''))) {
     failures.push('Signed code fingerprint is missing or invalid.');
+  }
+  if (!isPlainObject(signature.architectures) ||
+      !hasExactObjectKeys(signature.architectures, EXPECTED_ARCHITECTURES) ||
+      !EXPECTED_ARCHITECTURES.every(arch => hasApprovedSignatureMetadata(
+        signature.architectures[arch],
+        expectedAppId,
+        expectedTeamId
+      ))) {
+    failures.push('Code signature policy does not match across all universal architectures.');
   }
 
   const architecture = evidence.architecture || {};
@@ -827,7 +871,8 @@ function collectPolicyFailures(evidence, options = {}) {
     failures.push('Electron fuse policy does not match across all universal architectures.');
   }
 
-  if (!hasExactTrueKeys(evidence.mainEntitlements, EXPECTED_MAIN_ENTITLEMENTS)) {
+  if (!hasExactTrueKeys(evidence.mainEntitlements, EXPECTED_MAIN_ENTITLEMENTS) ||
+      !hasApprovedEntitlementsByArch(evidence.mainEntitlementsByArch, EXPECTED_MAIN_ENTITLEMENTS)) {
     failures.push('Main app entitlements do not match the approved policy.');
   }
 
@@ -849,8 +894,10 @@ function collectPolicyFailures(evidence, options = {}) {
   }
   if (helpers.some(helper => (
     !hasExactTrueKeys(helper && helper.entitlements, EXPECTED_HELPER_ENTITLEMENTS) ||
+    !hasApprovedEntitlementsByArch(helper && helper.entitlementsByArch, EXPECTED_HELPER_ENTITLEMENTS) ||
     !hasApprovedHelperInfoPlist(helper && helper.infoPlist, helper && helper.name, {
       expectedBuildMetadata: buildMetadata(infoPlist),
+      expectedAsarIntegrity: infoPlist.ElectronAsarIntegrity,
       expectedAppId,
       expectedExecutableName,
       expectedVersion,
@@ -879,7 +926,8 @@ function collectPolicyFailures(evidence, options = {}) {
   if (nestedBundleNames.length !== EXPECTED_NESTED_BUNDLE_NAMES.length ||
       !nestedBundleNames.every((name, index) => name === EXPECTED_NESTED_BUNDLE_NAMES[index]) ||
       nestedBundles.some(bundle => !isPlainObject(bundle && bundle.entitlements) ||
-        Object.keys(bundle.entitlements).length !== 0)) {
+        Object.keys(bundle.entitlements).length !== 0 ||
+        !hasEmptyEntitlementsByArch(bundle && bundle.entitlementsByArch))) {
     failures.push('Nested code bundle policy changed.');
   }
   if (nestedBundles.some(bundle => !hasApprovedNestedSignature(
@@ -947,7 +995,8 @@ function nativeHelperPolicyFailures(nativeHelper, expectedTeamId) {
       helper.strictRequirementValid !== true) {
     failures.push('Bundled native helper signature policy changed.');
   }
-  if (!hasExactTrueKeys(helper.entitlements, EXPECTED_HELPER_ENTITLEMENTS)) {
+  if (!hasExactTrueKeys(helper.entitlements, EXPECTED_HELPER_ENTITLEMENTS) ||
+      !hasApprovedEntitlementsByArch(helper.entitlementsByArch, EXPECTED_HELPER_ENTITLEMENTS)) {
     failures.push('Bundled native helper entitlements do not match the approved policy.');
   }
   if (helper.sourceBound !== true) {
@@ -981,6 +1030,15 @@ function buildPrivacySafeProof(evidence, failures, options = {}) {
   const codeDirectoryHash = /^[a-f0-9]{64}$/u.test(String(signature.codeDirectoryHash || ''))
     ? signature.codeDirectoryHash
     : null;
+  const arm64CdHash = /^[a-f0-9]{64}$/u.test(String(signature.architectures?.arm64?.codeDirectoryHash || ''))
+    ? signature.architectures.arm64.codeDirectoryHash
+    : null;
+  const x64CdHash = /^[a-f0-9]{64}$/u.test(String(signature.architectures?.x86_64?.codeDirectoryHash || ''))
+    ? signature.architectures.x86_64.codeDirectoryHash
+    : null;
+  const codeDirectoryHashes = codeDirectoryHash && arm64CdHash && x64CdHash
+    ? { arm64: arm64CdHash, x86_64: x64CdHash }
+    : null;
   const sourceRevision = /^[a-f0-9]{40}$/u.test(String(sourceBinding.revision || ''))
     ? sourceBinding.revision
     : null;
@@ -997,6 +1055,7 @@ function buildPrivacySafeProof(evidence, failures, options = {}) {
       version,
       buildVersion,
       codeDirectoryHash,
+      codeDirectoryHashes,
       sourceRevision,
     },
     checks: {
@@ -1173,8 +1232,14 @@ function parseEntitlements(plistText, commandRunner = runCommand) {
   }
 }
 
-function readSignedEntitlements(bundlePath, commandRunner = runCommand) {
-  const result = commandRunner('/usr/bin/codesign', ['-d', '--entitlements', ':-', bundlePath]);
+function readSignedEntitlementsForArch(bundlePath, arch, commandRunner = runCommand) {
+  const result = commandRunner('/usr/bin/codesign', [
+    '-d',
+    '--entitlements',
+    ':-',
+    `--arch=${arch}`,
+    bundlePath,
+  ]);
   if (!result.ok) throw createVerificationError('Unable to read signed entitlements.');
   const combined = `${result.stdout}\n${result.stderr}`;
   const plistStart = combined.indexOf('<?xml');
@@ -1184,6 +1249,33 @@ function readSignedEntitlements(bundlePath, commandRunner = runCommand) {
     combined.slice(plistStart, plistEnd + '</plist>'.length),
     commandRunner
   );
+}
+
+function readSignedEntitlementsByArch(bundlePath, commandRunner = runCommand) {
+  const byArch = {};
+  for (const arch of EXPECTED_ARCHITECTURES) {
+    byArch[arch] = readSignedEntitlementsForArch(bundlePath, arch, commandRunner);
+  }
+  return byArch;
+}
+
+function readSignedEntitlements(bundlePath, commandRunner = runCommand) {
+  return readSignedEntitlementsByArch(bundlePath, commandRunner).arm64;
+}
+
+function readSignatureDetailsByArch(bundlePath, commandRunner = runCommand, errorMessage = 'Unable to read code-signature metadata.') {
+  const byArch = {};
+  for (const arch of EXPECTED_ARCHITECTURES) {
+    const details = commandRunner('/usr/bin/codesign', [
+      '-dv',
+      '--verbose=4',
+      `--arch=${arch}`,
+      bundlePath,
+    ]);
+    if (!details.ok) throw createVerificationError(errorMessage);
+    byArch[arch] = parseCodeSignatureMetadata(`${details.stdout}\n${details.stderr}`);
+  }
+  return byArch;
 }
 
 function appleDeveloperIdRequirement(identifier, teamIdentifier) {
@@ -1225,8 +1317,11 @@ function readNestedSignature(
     '--verbose=4',
     bundlePath,
   ]);
-  const details = commandRunner('/usr/bin/codesign', ['-dv', '--verbose=4', bundlePath]);
-  if (!details.ok) throw createVerificationError('Unable to read nested code-signature metadata.');
+  const architectures = readSignatureDetailsByArch(
+    bundlePath,
+    commandRunner,
+    'Unable to read nested code-signature metadata.'
+  );
   return {
     valid: verification.ok && verifyAppleDeveloperIdSignature(
       bundlePath,
@@ -1234,7 +1329,8 @@ function readNestedSignature(
       expectedTeamIdentifier,
       commandRunner
     ),
-    ...parseCodeSignatureMetadata(`${details.stdout}\n${details.stderr}`),
+    ...architectures.arm64,
+    architectures,
   };
 }
 
@@ -2548,6 +2644,10 @@ function normalizeElectronFuseBytes(filePath) {
           wirePosition + 2 + wireLength > bytes.length) {
         return false;
       }
+      for (let index = 0; index < wireLength; index += 1) {
+        const rawByte = bytes[wirePosition + 2 + index];
+        if (rawByte !== 48 && rawByte !== 49) return false;
+      }
       bytes.fill(48, wirePosition + 2, wirePosition + 2 + wireLength);
       found += 1;
       offset = wirePosition + 2 + wireLength;
@@ -2561,7 +2661,7 @@ function normalizeElectronFuseBytes(filePath) {
 }
 
 function isFrameworkInfoPlistPath(normalizedPath) {
-  return /^[^/]+\.framework\/Versions\/A\/Resources\/Info\.plist$/u.test(normalizedPath);
+  return /(?:^|\/)Info\.plist$/u.test(normalizedPath);
 }
 
 function isArchSpecificV8SnapshotPath(normalizedPath) {
@@ -2576,6 +2676,9 @@ function frameworkInfoPlistMatches(
   expectedAsarIntegrity = null
 ) {
   try {
+    if (!hasValidAsarIntegrity({ ElectronAsarIntegrity: expectedAsarIntegrity })) {
+      return false;
+    }
     const packagedPlist = parseJsonPlist(packagedPath, commandRunner);
     const arm64Plist = parseJsonPlist(arm64SourcePath, commandRunner);
     const x64Plist = parseJsonPlist(x64SourcePath, commandRunner);
@@ -2583,12 +2686,9 @@ function frameworkInfoPlistMatches(
       return false;
     }
     const { ElectronAsarIntegrity: packagedIntegrity, ...packagedWithoutIntegrity } = packagedPlist;
-    if (packagedIntegrity !== undefined) {
-      if (!hasValidAsarIntegrity({ ElectronAsarIntegrity: packagedIntegrity })) return false;
-      if (expectedAsarIntegrity !== null && expectedAsarIntegrity !== undefined &&
-          !isDeepStrictEqual(packagedIntegrity, expectedAsarIntegrity)) {
-        return false;
-      }
+    if (!hasValidAsarIntegrity({ ElectronAsarIntegrity: packagedIntegrity }) ||
+        !isDeepStrictEqual(packagedIntegrity, expectedAsarIntegrity)) {
+      return false;
     }
     return isDeepStrictEqual(packagedWithoutIntegrity, arm64Plist) &&
       isDeepStrictEqual(packagedWithoutIntegrity, x64Plist);
@@ -2645,13 +2745,6 @@ function canonicalElectronRuntimeFileMatches(
   const x64IsMachO = /^Mach-O\b/u.test(String(x64Type.stdout || '').trim());
   if (packagedIsMachO !== arm64IsMachO || packagedIsMachO !== x64IsMachO) return false;
   if (!packagedIsMachO) {
-    const packagedHash = hashBuffer(fs.readFileSync(packagedPath));
-    const arm64Hash = hashBuffer(fs.readFileSync(arm64SourcePath));
-    const x64Hash = hashBuffer(fs.readFileSync(x64SourcePath));
-    if (packagedHash === arm64Hash && packagedHash === x64Hash) return true;
-    if (path.basename(path.dirname(normalizedPath)) === 'MainMenu.nib') {
-      return packagedHash === x64Hash || packagedHash === arm64Hash;
-    }
     if (isFrameworkInfoPlistPath(normalizedPath)) {
       return frameworkInfoPlistMatches(
         packagedPath,
@@ -2661,10 +2754,20 @@ function canonicalElectronRuntimeFileMatches(
         options.expectedAsarIntegrity ?? null
       );
     }
+    const packagedHash = hashBuffer(fs.readFileSync(packagedPath));
+    const arm64Hash = hashBuffer(fs.readFileSync(arm64SourcePath));
+    const x64Hash = hashBuffer(fs.readFileSync(x64SourcePath));
+    if (packagedHash === arm64Hash && packagedHash === x64Hash) return true;
+    if (path.basename(path.dirname(normalizedPath)) === 'MainMenu.nib') {
+      return packagedHash === x64Hash || packagedHash === arm64Hash;
+    }
     return false;
   }
 
-  if (!hasExactValues(readMachOArchitectures(packagedPath, commandRunner), EXPECTED_ARCHITECTURES)) {
+  const packagedFatBytes = readStableRegularFile(packagedPath);
+  if (!packagedFatBytes ||
+      !parseUniversalMachOSlices(packagedFatBytes, { allowedFileTypes: MACHO_ALLOWED_FILETYPES }) ||
+      !hasExactValues(readMachOArchitectures(packagedPath, commandRunner), EXPECTED_ARCHITECTURES)) {
     return false;
   }
 
@@ -3613,6 +3716,7 @@ function invalidNativeHelperEvidence() {
     signature: null,
     strictRequirementValid: false,
     entitlements: null,
+    entitlementsByArch: null,
     sourceBound: false,
   };
 }
@@ -3654,8 +3758,10 @@ function collectNativeHelperEvidence(
     helperPath,
   ]).ok === true;
   try {
-    evidence.entitlements = readSignedEntitlements(helperPath, commandRunner);
+    evidence.entitlementsByArch = readSignedEntitlementsByArch(helperPath, commandRunner);
+    evidence.entitlements = evidence.entitlementsByArch.arm64;
   } catch (error) {
+    evidence.entitlementsByArch = null;
     evidence.entitlements = null;
   }
   const sourceBytesByName = readCommittedNativeHelperSources(sourceRoot, revision, commandRunner);
@@ -4138,12 +4244,11 @@ async function collectReleaseEvidenceFromSnapshot(appPath, options = {}) {
     '--verbose=4',
     resolvedAppPath,
   ]);
-  const signatureDetails = commandRunner('/usr/bin/codesign', [
-    '-dv',
-    '--verbose=4',
+  const initialSignatureByArch = readSignatureDetailsByArch(
     resolvedAppPath,
-  ]);
-  if (!signatureDetails.ok) throw createVerificationError('Unable to read code-signature metadata.');
+    commandRunner,
+    'Unable to read code-signature metadata.'
+  );
   const signature = {
     valid: signatureVerification.ok && verifyAppleDeveloperIdSignature(
       resolvedAppPath,
@@ -4151,7 +4256,8 @@ async function collectReleaseEvidenceFromSnapshot(appPath, options = {}) {
       expectedTeamId,
       commandRunner
     ),
-    ...parseCodeSignatureMetadata(`${signatureDetails.stdout}\n${signatureDetails.stderr}`),
+    ...initialSignatureByArch.arm64,
+    architectures: initialSignatureByArch,
   };
 
   const inspectArchitectures = options.inspectArchitectures || inspectAppArchitectures;
@@ -4162,6 +4268,7 @@ async function collectReleaseEvidenceFromSnapshot(appPath, options = {}) {
   const helperBundles = allNestedBundles.filter(bundle => bundle.name.endsWith('.app'));
   const helpers = helperBundles.map(helper => {
     const helperInfo = parseJsonPlist(path.join(helper.path, 'Contents', 'Info.plist'), commandRunner);
+    const entitlementsByArch = readSignedEntitlementsByArch(helper.path, commandRunner);
     return {
       name: helper.name,
       infoPlist: helperInfo,
@@ -4171,23 +4278,28 @@ async function collectReleaseEvidenceFromSnapshot(appPath, options = {}) {
         expectedTeamId,
         commandRunner
       ),
-      entitlements: readSignedEntitlements(helper.path, commandRunner),
+      entitlements: entitlementsByArch.arm64,
+      entitlementsByArch,
       usageDescription: helperInfo.NSAppleEventsUsageDescription,
       privacyUsageKeys: privacyUsageKeys(helperInfo),
     };
   });
   const nestedBundles = allNestedBundles
     .filter(bundle => !bundle.name.endsWith('.app'))
-    .map(bundle => ({
-      name: bundle.name,
-      signature: readNestedSignature(
-        bundle.path,
-        EXPECTED_NESTED_BUNDLE_IDENTIFIERS[bundle.name],
-        expectedTeamId,
-        commandRunner
-      ),
-      entitlements: readSignedEntitlements(bundle.path, commandRunner),
-    }));
+    .map(bundle => {
+      const entitlementsByArch = readSignedEntitlementsByArch(bundle.path, commandRunner);
+      return {
+        name: bundle.name,
+        signature: readNestedSignature(
+          bundle.path,
+          EXPECTED_NESTED_BUNDLE_IDENTIFIERS[bundle.name],
+          expectedTeamId,
+          commandRunner
+        ),
+        entitlements: entitlementsByArch.arm64,
+        entitlementsByArch,
+      };
+    });
 
   let packagedContents = null;
   try {
@@ -4311,7 +4423,8 @@ async function collectReleaseEvidenceFromSnapshot(appPath, options = {}) {
     ]).ok;
   }
 
-  const mainEntitlements = readSignedEntitlements(resolvedAppPath, commandRunner);
+  const mainEntitlementsByArch = readSignedEntitlementsByArch(resolvedAppPath, commandRunner);
+  const mainEntitlements = mainEntitlementsByArch.arm64;
   if (typeof options.beforeFinalArtifactRecheck === 'function') {
     await options.beforeFinalArtifactRecheck();
   }
@@ -4329,14 +4442,12 @@ async function collectReleaseEvidenceFromSnapshot(appPath, options = {}) {
     '--verbose=4',
     resolvedAppPath,
   ]);
-  const finalSignatureDetails = commandRunner('/usr/bin/codesign', [
-    '-dv',
-    '--verbose=4',
-    resolvedAppPath,
-  ]);
-  const finalSignatureMetadata = finalSignatureDetails.ok
-    ? parseCodeSignatureMetadata(`${finalSignatureDetails.stdout}\n${finalSignatureDetails.stderr}`)
-    : null;
+  let finalSignatureByArch = null;
+  try {
+    finalSignatureByArch = readSignatureDetailsByArch(resolvedAppPath, commandRunner);
+  } catch (error) {
+    finalSignatureByArch = null;
+  }
   const finalTrustAccepted = verifyAppleDeveloperIdSignature(
     resolvedAppPath,
     expectedAppId,
@@ -4359,19 +4470,11 @@ async function collectReleaseEvidenceFromSnapshot(appPath, options = {}) {
         resolvedAppPath,
       ]).ok;
   }
-  const initialSignatureMetadata = {
-    identifier: signature.identifier,
-    teamIdentifier: signature.teamIdentifier,
-    codeDirectoryHash: signature.codeDirectoryHash,
-    authorities: signature.authorities,
-    hardenedRuntime: signature.hardenedRuntime,
-    timestamped: signature.timestamped,
-  };
   const artifactStable = artifactIdentityMatchedBeforeFinalChecks &&
     finalSignatureVerification.ok &&
     finalTrustAccepted &&
-    finalSignatureMetadata !== null &&
-    isDeepStrictEqual(finalSignatureMetadata, initialSignatureMetadata) &&
+    finalSignatureByArch !== null &&
+    isDeepStrictEqual(finalSignatureByArch, initialSignatureByArch) &&
     directoryIdentityMatches(resolvedAppPath, initialAppIdentity);
 
   return {
@@ -4387,6 +4490,7 @@ async function collectReleaseEvidenceFromSnapshot(appPath, options = {}) {
     fuses: inspectedFuses.states,
     fuseSlices,
     mainEntitlements,
+    mainEntitlementsByArch,
     helpers,
     nestedBundles,
     bundleLayout,

@@ -147,6 +147,7 @@ const REVIEWED_HELPER_INFO_KEYS = Object.freeze([
   'DTSDKName',
   'DTXcode',
   'DTXcodeBuild',
+  'ElectronAsarIntegrity',
   'LSEnvironment',
   'LSUIElement',
   'NSAppleEventsUsageDescription',
@@ -492,15 +493,24 @@ test('packaged manifest policy rejects override drift', () => {
   assert.equal(packagedManifestMatchesSource(packageJson, packagedManifest), false);
 });
 
-function safeNestedSignature(identifier) {
+function safeSignatureMetadata(identifier, hashCharacter = 'd', authorities = ['Developer ID Application: Private Signer Name (YY7WDMUFWJ)']) {
   return {
-    valid: true,
     identifier,
     teamIdentifier: 'YY7WDMUFWJ',
-    codeDirectoryHash: 'd'.repeat(64),
-    authorities: ['Developer ID Application: Private Signer Name (YY7WDMUFWJ)'],
+    codeDirectoryHash: hashCharacter.repeat(64),
+    authorities: [...authorities],
     hardenedRuntime: true,
     timestamped: true,
+  };
+}
+
+function safeNestedSignature(identifier) {
+  const arm64 = safeSignatureMetadata(identifier, 'd');
+  const x86_64 = safeSignatureMetadata(identifier, 'e');
+  return {
+    valid: true,
+    ...arm64,
+    architectures: { arm64, x86_64 },
   };
 }
 
@@ -549,7 +559,17 @@ function safeMainInfo(version = packageJson.version, executableName = 'Crate', a
   };
 }
 
-function safeHelperInfo(name, version = packageJson.version, appId = PUBLIC_APP_ID) {
+function safeHelperInfo(
+  name,
+  version = packageJson.version,
+  appId = PUBLIC_APP_ID,
+  expectedAsarIntegrity = {
+    'Resources/app.asar': {
+      algorithm: 'SHA256',
+      hash: 'a'.repeat(64),
+    },
+  }
+) {
   const helperExecutable = name.slice(0, -'.app'.length);
   const suffix = name.match(/ Helper(?: \((GPU|Plugin|Renderer)\))?\.app$/u);
   const identifierSuffix = suffix && suffix[1] ? `.${suffix[1]}` : '';
@@ -562,6 +582,7 @@ function safeHelperInfo(name, version = packageJson.version, appId = PUBLIC_APP_
     CFBundleName: `Electron Helper${helperRoleName}`,
     CFBundlePackageType: 'APPL',
     CFBundleVersion: version,
+    ElectronAsarIntegrity: structuredClone(expectedAsarIntegrity),
     LSEnvironment: { MallocNanoZone: '0' },
     LSUIElement: true,
     NSAppleEventsUsageDescription: afterPack.APPLE_EVENTS_USAGE_DESCRIPTION,
@@ -572,11 +593,16 @@ function safeHelperInfo(name, version = packageJson.version, appId = PUBLIC_APP_
 function safeHelper(name, version = packageJson.version) {
   const suffix = name.match(/ Helper(?: \((GPU|Plugin|Renderer)\))?\.app$/u);
   const identifierSuffix = suffix && suffix[1] ? `.${suffix[1]}` : '';
+  const entitlements = Object.fromEntries(EXPECTED_HELPER_ENTITLEMENTS.map(key => [key, true]));
   return {
     name,
     infoPlist: safeHelperInfo(name, version),
     signature: safeNestedSignature(`com.crate.app.helper${identifierSuffix}`),
-    entitlements: Object.fromEntries(EXPECTED_HELPER_ENTITLEMENTS.map(key => [key, true])),
+    entitlements,
+    entitlementsByArch: {
+      arm64: { ...entitlements },
+      x86_64: { ...entitlements },
+    },
     usageDescription: afterPack.APPLE_EVENTS_USAGE_DESCRIPTION,
     privacyUsageKeys: [...EXPECTED_PRIVACY_USAGE_KEYS],
   };
@@ -593,6 +619,10 @@ function safeNestedBundle(name) {
     name,
     signature: safeNestedSignature(identifiers[name]),
     entitlements: {},
+    entitlementsByArch: {
+      arm64: {},
+      x86_64: {},
+    },
   };
 }
 
@@ -665,31 +695,39 @@ function writeNativeHelperResource(resourcesPath, bytes = syntheticNativeHelperB
 }
 
 function safeNativeHelper() {
+  const entitlements = Object.fromEntries(EXPECTED_HELPER_ENTITLEMENTS.map(key => [key, true]));
   return {
     resourceValid: true,
     signature: safeNestedSignature('crate-helper'),
     strictRequirementValid: true,
-    entitlements: Object.fromEntries(EXPECTED_HELPER_ENTITLEMENTS.map(key => [key, true])),
+    entitlements,
+    entitlementsByArch: {
+      arm64: { ...entitlements },
+      x86_64: { ...entitlements },
+    },
     sourceBound: true,
   };
 }
 
 function safeEvidence(version = packageJson.version) {
+  const mainAuthorities = [
+    'Developer ID Application: Private Signer Name (YY7WDMUFWJ)',
+    'Developer ID Certification Authority',
+    'Apple Root CA',
+  ];
+  const mainArm64Sig = safeSignatureMetadata('com.crate.app', 'c', mainAuthorities);
+  const mainX64Sig = safeSignatureMetadata('com.crate.app', 'f', mainAuthorities);
+  const mainEntitlements = Object.fromEntries(EXPECTED_MAIN_ENTITLEMENTS.map(key => [key, true]));
   return {
     artifactPath: '/Users/example/private-builds/Crate.app',
     artifactStable: true,
     signature: {
       valid: true,
-      identifier: 'com.crate.app',
-      teamIdentifier: 'YY7WDMUFWJ',
-      codeDirectoryHash: 'c'.repeat(64),
-      authorities: [
-        'Developer ID Application: Private Signer Name (YY7WDMUFWJ)',
-        'Developer ID Certification Authority',
-        'Apple Root CA',
-      ],
-      hardenedRuntime: true,
-      timestamped: true,
+      ...mainArm64Sig,
+      architectures: {
+        arm64: mainArm64Sig,
+        x86_64: mainX64Sig,
+      },
     },
     architecture: {
       valid: true,
@@ -711,7 +749,11 @@ function safeEvidence(version = packageJson.version) {
       arm64: { version: '1', indices: [0, 1, 2, 3, 4, 5, 6, 7, 8], states: { ...EXPECTED_FUSES } },
       x86_64: { version: '1', indices: [0, 1, 2, 3, 4, 5, 6, 7, 8], states: { ...EXPECTED_FUSES } },
     },
-    mainEntitlements: Object.fromEntries(EXPECTED_MAIN_ENTITLEMENTS.map(key => [key, true])),
+    mainEntitlements,
+    mainEntitlementsByArch: {
+      arm64: { ...mainEntitlements },
+      x86_64: { ...mainEntitlements },
+    },
     helpers: [
       safeHelper('Crate Helper.app', version),
       safeHelper('Crate Helper (GPU).app', version),
@@ -841,6 +883,24 @@ test('release evidence rejects non-universal or incomplete architecture proof', 
   assert.equal(fuseResult.ok, false);
   assert.equal(
     fuseResult.failures.includes('Electron fuse policy does not match across all universal architectures.'),
+    true
+  );
+
+  // Single-slice signature drift on x86_64 fails closed even while arm64 stays valid.
+  const singleSliceSig = safeEvidence();
+  singleSliceSig.signature.architectures.x86_64.hardenedRuntime = false;
+  const sigResult = evaluateReleaseEvidence(singleSliceSig, releaseOptions());
+  assert.equal(sigResult.ok, false);
+  assert.equal(
+    sigResult.failures.includes('Code signature policy does not match across all universal architectures.'),
+    true
+  );
+  const missingX64Sig = safeEvidence();
+  delete missingX64Sig.signature.architectures.x86_64;
+  assert.equal(
+    evaluateReleaseEvidence(missingX64Sig, releaseOptions()).failures.includes(
+      'Code signature policy does not match across all universal architectures.'
+    ),
     true
   );
 });
@@ -1275,6 +1335,12 @@ test('release evidence requires the source-bound Developer ID native helper', ()
     }, [NATIVE_HELPER_FAILURES.signature]],
     ['no hardened runtime', helper => { helper.signature.hardenedRuntime = false; }, [NATIVE_HELPER_FAILURES.signature]],
     ['no secure timestamp', helper => { helper.signature.timestamped = false; }, [NATIVE_HELPER_FAILURES.signature]],
+    ['x86_64 slice missing hardened runtime', helper => {
+      helper.signature.architectures.x86_64.hardenedRuntime = false;
+    }, [NATIVE_HELPER_FAILURES.signature]],
+    ['x86_64 slice missing signature metadata', helper => {
+      delete helper.signature.architectures.x86_64;
+    }, [NATIVE_HELPER_FAILURES.signature]],
     ['missing code fingerprint', helper => { delete helper.signature.codeDirectoryHash; }, [NATIVE_HELPER_FAILURES.signature]],
     ['missing signature', helper => { helper.signature = null; }, [NATIVE_HELPER_FAILURES.signature]],
     ['strict requirement rejected', helper => { helper.strictRequirementValid = false; }, [NATIVE_HELPER_FAILURES.signature]],
@@ -1282,6 +1348,10 @@ test('release evidence requires the source-bound Developer ID native helper', ()
     ['missing entitlement', helper => {
       delete helper.entitlements['com.apple.security.cs.allow-jit'];
     }, [NATIVE_HELPER_FAILURES.entitlements]],
+    ['x86_64 slice extra entitlement', helper => {
+      helper.entitlementsByArch.x86_64['com.apple.security.automation.apple-events'] = true;
+    }, [NATIVE_HELPER_FAILURES.entitlements]],
+    ['missing entitlementsByArch', helper => { helper.entitlementsByArch = null; }, [NATIVE_HELPER_FAILURES.entitlements]],
     ['extra entitlement', helper => {
       helper.entitlements['com.apple.security.automation.apple-events'] = true;
     }, [NATIVE_HELPER_FAILURES.entitlements]],
@@ -1371,12 +1441,30 @@ function nativeHelperCommandRunner(sourceRoot, gitOptions = {}, behavior = {}) {
     calls.push({ command, args: [...args] });
     if (command === '/usr/bin/git') return gitRunner(command, args, options);
     if (command === '/usr/bin/codesign' && args[0] === '-dv') {
-      return { ok: true, stdout: '', stderr: signedMetadata(NATIVE_HELPER_IDENTIFIER, 'e') };
-    }
-    if (command === '/usr/bin/codesign' && args.includes('--entitlements')) {
+      const archArg = args.find(value => value.startsWith('--arch='));
+      const arch = archArg ? archArg.slice('--arch='.length) : null;
+      if (behavior.x86_64NoRuntime && arch === 'x86_64') {
+        return {
+          ok: true,
+          stdout: '',
+          stderr: signedMetadata(NATIVE_HELPER_IDENTIFIER, 'f').replace('flags=0x10000(runtime)', 'flags=0x0(none)'),
+        };
+      }
       return {
         ok: true,
-        stdout: '<?xml version="1.0"?><plist><dict><key>helper-entitlements</key><true/></dict></plist>',
+        stdout: '',
+        stderr: signedMetadata(NATIVE_HELPER_IDENTIFIER, arch === 'x86_64' ? 'f' : 'e'),
+      };
+    }
+    if (command === '/usr/bin/codesign' && args.includes('--entitlements')) {
+      const archArg = args.find(value => value.startsWith('--arch='));
+      const arch = archArg ? archArg.slice('--arch='.length) : null;
+      const marker = behavior.x86_64ExtraEntitlement && arch === 'x86_64'
+        ? 'helper-entitlements-extra'
+        : 'helper-entitlements';
+      return {
+        ok: true,
+        stdout: `<?xml version="1.0"?><plist><dict><key>${marker}</key><true/></dict></plist>`,
         stderr: '',
       };
     }
@@ -1388,9 +1476,13 @@ function nativeHelperCommandRunner(sourceRoot, gitOptions = {}, behavior = {}) {
       return { ok: true, stdout: '', stderr: '' };
     }
     if (command === '/usr/bin/plutil' && options.input) {
+      const base = Object.fromEntries(EXPECTED_HELPER_ENTITLEMENTS.map(key => [key, true]));
+      if (options.input.includes('helper-entitlements-extra')) {
+        base['com.apple.security.automation.apple-events'] = true;
+      }
       return {
         ok: true,
-        stdout: JSON.stringify(Object.fromEntries(EXPECTED_HELPER_ENTITLEMENTS.map(key => [key, true]))),
+        stdout: JSON.stringify(base),
         stderr: '',
       };
     }
@@ -1431,15 +1523,51 @@ test('native helper evidence binds packaged bytes to a rebuild of the exact comm
     assert.equal(accepted.evidence.sourceBound, true);
     assert.equal(accepted.evidence.signature.valid, true);
     assert.equal(accepted.evidence.signature.identifier, NATIVE_HELPER_IDENTIFIER);
+    assert.equal(accepted.evidence.signature.architectures.arm64.codeDirectoryHash, 'e'.repeat(64));
+    assert.equal(accepted.evidence.signature.architectures.x86_64.codeDirectoryHash, 'f'.repeat(64));
     assert.deepEqual(
       Object.keys(accepted.evidence.entitlements).sort(),
       [...EXPECTED_HELPER_ENTITLEMENTS]
+    );
+    assert.deepEqual(
+      Object.keys(accepted.evidence.entitlementsByArch.x86_64).sort(),
+      [...EXPECTED_HELPER_ENTITLEMENTS]
+    );
+    assert.deepEqual(
+      accepted.calls
+        .filter(call => call.command === '/usr/bin/codesign' && call.args[0] === '-dv')
+        .map(call => call.args),
+      [
+        ['-dv', '--verbose=4', '--arch=arm64', fixture.helperPath],
+        ['-dv', '--verbose=4', '--arch=x86_64', fixture.helperPath],
+      ]
+    );
+    assert.deepEqual(
+      accepted.calls
+        .filter(call => call.command === '/usr/bin/codesign' && call.args.includes('--entitlements'))
+        .map(call => call.args),
+      [
+        ['-d', '--entitlements', ':-', '--arch=arm64', fixture.helperPath],
+        ['-d', '--entitlements', ':-', '--arch=x86_64', fixture.helperPath],
+      ]
     );
     const acceptedReport = evaluateReleaseEvidence(
       { ...safeEvidence(), nativeHelper: accepted.evidence },
       releaseOptions()
     );
     assert.deepEqual(acceptedReport.failures, []);
+
+    const x64ExtraEnt = collect({}, {}, { x86_64ExtraEntitlement: true });
+    assert.deepEqual(
+      evaluateReleaseEvidence({ ...safeEvidence(), nativeHelper: x64ExtraEnt.evidence }, releaseOptions()).failures,
+      [NATIVE_HELPER_FAILURES.entitlements]
+    );
+    const x64NoRuntime = collect({}, {}, { x86_64NoRuntime: true });
+    assert.deepEqual(
+      evaluateReleaseEvidence({ ...safeEvidence(), nativeHelper: x64NoRuntime.evidence }, releaseOptions()).failures,
+      [NATIVE_HELPER_FAILURES.signature]
+    );
+    compilerCalls.length = 1;
     assert.equal(compilerCalls.length, 1);
     assert.deepEqual(Object.keys(compilerCalls[0].sources), [...NATIVE_HELPER_SOURCE_FILES]);
     for (const name of NATIVE_HELPER_SOURCE_FILES) {
@@ -1516,6 +1644,7 @@ test('native helper evidence binds packaged bytes to a rebuild of the exact comm
       signature: null,
       strictRequirementValid: false,
       entitlements: null,
+      entitlementsByArch: null,
       sourceBound: false,
     });
     assert.equal(rejectedResource.calls.length, 0);
@@ -1698,6 +1827,7 @@ test('release evidence rejects permissive transport, permission, and ASAR metada
     'App Transport Security is not the approved strict policy.',
     'Privacy permission declarations do not match the approved policy.',
     'Embedded ASAR integrity metadata is missing or invalid.',
+    'Helper app metadata or entitlements do not match the approved policy.',
     'Final app bundle layout contains unapproved content.',
   ]);
 });
@@ -1737,6 +1867,46 @@ test('release evidence rejects unapproved main and helper launch metadata', () =
   inconsistentHelperBuild.helpers[0].infoPlist.DTXcodeBuild = 'DIFFERENT';
   assert.equal(
     evaluateReleaseEvidence(inconsistentHelperBuild, releaseOptions()).failures.includes(
+      'Helper app metadata or entitlements do not match the approved policy.'
+    ),
+    true
+  );
+
+  // B1: Helper Info.plist must include ElectronAsarIntegrity matching the verified main app plist.
+  const missingHelperIntegrity = safeEvidence();
+  delete missingHelperIntegrity.helpers[0].infoPlist.ElectronAsarIntegrity;
+  assert.equal(
+    evaluateReleaseEvidence(missingHelperIntegrity, releaseOptions()).failures.includes(
+      'Helper app metadata or entitlements do not match the approved policy.'
+    ),
+    true
+  );
+
+  const mismatchedHelperIntegrity = safeEvidence();
+  mismatchedHelperIntegrity.helpers[1].infoPlist.ElectronAsarIntegrity['Resources/app.asar'].hash = 'b'.repeat(64);
+  assert.equal(
+    evaluateReleaseEvidence(mismatchedHelperIntegrity, releaseOptions()).failures.includes(
+      'Helper app metadata or entitlements do not match the approved policy.'
+    ),
+    true
+  );
+
+  const invalidHelperIntegrityAlg = safeEvidence();
+  invalidHelperIntegrityAlg.helpers[2].infoPlist.ElectronAsarIntegrity['Resources/app.asar'].algorithm = 'SHA1';
+  assert.equal(
+    evaluateReleaseEvidence(invalidHelperIntegrityAlg, releaseOptions()).failures.includes(
+      'Helper app metadata or entitlements do not match the approved policy.'
+    ),
+    true
+  );
+
+  const extraHelperIntegrityKey = safeEvidence();
+  extraHelperIntegrityKey.helpers[3].infoPlist.ElectronAsarIntegrity['Resources/extra.asar'] = {
+    algorithm: 'SHA256',
+    hash: 'a'.repeat(64),
+  };
+  assert.equal(
+    evaluateReleaseEvidence(extraHelperIntegrityKey, releaseOptions()).failures.includes(
       'Helper app metadata or entitlements do not match the approved policy.'
     ),
     true
@@ -2123,9 +2293,17 @@ test('release evidence requires exact main and helper entitlements', () => {
   extraMain.mainEntitlements['com.apple.security.network.server'] = true;
   assert.equal(evaluateReleaseEvidence(extraMain, releaseOptions()).failures.includes('Main app entitlements do not match the approved policy.'), true);
 
+  const extraMainX64 = safeEvidence();
+  extraMainX64.mainEntitlementsByArch.x86_64['com.apple.security.network.server'] = true;
+  assert.equal(evaluateReleaseEvidence(extraMainX64, releaseOptions()).failures.includes('Main app entitlements do not match the approved policy.'), true);
+
   const helperAutomation = safeEvidence();
   helperAutomation.helpers[0].entitlements['com.apple.security.automation.apple-events'] = true;
   assert.equal(evaluateReleaseEvidence(helperAutomation, releaseOptions()).failures.includes('Helper app metadata or entitlements do not match the approved policy.'), true);
+
+  const helperAutomationX64 = safeEvidence();
+  helperAutomationX64.helpers[1].entitlementsByArch.x86_64['com.apple.security.automation.apple-events'] = true;
+  assert.equal(evaluateReleaseEvidence(helperAutomationX64, releaseOptions()).failures.includes('Helper app metadata or entitlements do not match the approved policy.'), true);
 
   const helperPrivacyExpansion = safeEvidence();
   helperPrivacyExpansion.helpers[0].privacyUsageKeys.push('NSContactsUsageDescription');
@@ -2134,6 +2312,10 @@ test('release evidence requires exact main and helper entitlements', () => {
   const foreignHelper = safeEvidence();
   foreignHelper.helpers[0].signature.teamIdentifier = 'OTHERTEAM1';
   assert.equal(evaluateReleaseEvidence(foreignHelper, releaseOptions()).failures.includes('Helper app signature policy changed.'), true);
+
+  const foreignHelperX64 = safeEvidence();
+  foreignHelperX64.helpers[2].signature.architectures.x86_64.timestamped = false;
+  assert.equal(evaluateReleaseEvidence(foreignHelperX64, releaseOptions()).failures.includes('Helper app signature policy changed.'), true);
 
   const missingHelper = safeEvidence();
   missingHelper.helpers.pop();
@@ -2147,9 +2329,17 @@ test('release evidence requires exact main and helper entitlements', () => {
   nestedAuthority.nestedBundles[0].entitlements['com.apple.security.automation.apple-events'] = true;
   assert.equal(evaluateReleaseEvidence(nestedAuthority, releaseOptions()).failures.includes('Nested code bundle policy changed.'), true);
 
+  const nestedAuthorityX64 = safeEvidence();
+  nestedAuthorityX64.nestedBundles[1].entitlementsByArch.x86_64['com.apple.security.cs.allow-jit'] = true;
+  assert.equal(evaluateReleaseEvidence(nestedAuthorityX64, releaseOptions()).failures.includes('Nested code bundle policy changed.'), true);
+
   const foreignFramework = safeEvidence();
   foreignFramework.nestedBundles[0].signature.identifier = 'com.example.replacement';
   assert.equal(evaluateReleaseEvidence(foreignFramework, releaseOptions()).failures.includes('Nested code-signature policy changed.'), true);
+
+  const foreignFrameworkX64 = safeEvidence();
+  foreignFrameworkX64.nestedBundles[0].signature.architectures.x86_64.hardenedRuntime = false;
+  assert.equal(evaluateReleaseEvidence(foreignFrameworkX64, releaseOptions()).failures.includes('Nested code-signature policy changed.'), true);
 
   const legacyMantleIdentifier = safeEvidence();
   legacyMantleIdentifier.nestedBundles.find(bundle => (
@@ -3149,17 +3339,20 @@ test('Electron runtime comparison normalizes the complete nine-state fuse wire a
     'Resources'
   );
   const sentinel = Buffer.from('dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX');
-  const sliceBytes = (arch, states) => Buffer.concat([
-    Buffer.from(`mach-o-${arch}-prefix`),
-    sentinel,
-    Buffer.from([1, states.length]),
-    Buffer.from(states.map(value => (value ? 49 : 48))),
-    Buffer.from(`mach-o-${arch}-suffix`),
-  ]);
-  const packMarker = (arm64Buf, x64Buf) => Buffer.from(JSON.stringify({
-    arm64: arm64Buf.toString('base64'),
-    x86_64: x64Buf.toString('base64'),
-  }));
+  const rawSliceBytes = (arch, wireBytes) => {
+    const cpuType = arch === 'arm64' ? 0x0100000c : 0x01000007;
+    const cpuSubtype = arch === 'arm64' ? 0 : 3;
+    const payload = Buffer.concat([
+      Buffer.from(`mach-o-${arch}-prefix`),
+      sentinel,
+      Buffer.from([1, wireBytes.length]),
+      Buffer.from(wireBytes),
+      Buffer.from(`mach-o-${arch}-suffix`),
+    ]);
+    return syntheticThinMachOBytes(cpuType, cpuSubtype, 6, payload);
+  };
+  const sliceBytes = (arch, states) => rawSliceBytes(arch, states.map(value => (value ? 49 : 48)));
+  const packFat = (arm64Buf, x64Buf) => packSyntheticFatMachO(arm64Buf, x64Buf);
   const commandRunner = (command, args) => {
     if (command === '/usr/bin/file') {
       return { ok: true, stdout: 'Mach-O universal binary with 2 architectures', stderr: '' };
@@ -3171,8 +3364,11 @@ test('Electron runtime comparison normalizes the complete nine-state fuse wire a
       const arch = args[1];
       const inputPath = args[2];
       const outputPath = args[4];
-      const parsed = JSON.parse(fs.readFileSync(inputPath, 'utf8'));
-      fs.writeFileSync(outputPath, Buffer.from(parsed[arch], 'base64'));
+      const parsed = parseUniversalMachOSlices(fs.readFileSync(inputPath), {
+        allowedFileTypes: new Set([2, 6, 8]),
+      });
+      if (!parsed || !parsed[arch]) return { ok: false, stdout: '', stderr: '' };
+      fs.writeFileSync(outputPath, parsed[arch].bytes);
       return { ok: true, stdout: '', stderr: '' };
     }
     if (command === '/usr/bin/codesign' || command === '/usr/bin/strip') {
@@ -3192,9 +3388,9 @@ test('Electron runtime comparison normalizes the complete nine-state fuse wire a
       fs.mkdirSync(path.join(appPath, resourcesDir), { recursive: true });
       fs.chmodSync(path.dirname(mainPath), 0o755);
     }
-    const arm64Main = Buffer.from('main-arm64');
-    const x64Main = Buffer.from('main-x64');
-    fs.writeFileSync(path.join(packagedApp, 'Contents', 'MacOS', 'Crate'), packMarker(arm64Main, x64Main));
+    const arm64Main = syntheticThinMachOBytes(0x0100000c, 0, 2, Buffer.from('main-arm64'));
+    const x64Main = syntheticThinMachOBytes(0x01000007, 3, 2, Buffer.from('main-x64'));
+    fs.writeFileSync(path.join(packagedApp, 'Contents', 'MacOS', 'Crate'), packFat(arm64Main, x64Main));
     fs.chmodSync(path.join(packagedApp, 'Contents', 'MacOS', 'Crate'), 0o755);
     fs.writeFileSync(path.join(arm64SourceApp, 'Contents', 'MacOS', 'Electron'), arm64Main);
     fs.chmodSync(path.join(arm64SourceApp, 'Contents', 'MacOS', 'Electron'), 0o755);
@@ -3215,7 +3411,7 @@ test('Electron runtime comparison normalizes the complete nine-state fuse wire a
     fs.writeFileSync(path.join(x64SourceApp, frameworkPath), x64Framework);
     fs.writeFileSync(
       path.join(packagedApp, frameworkPath),
-      packMarker(sliceBytes('arm64', goodStates), sliceBytes('x86_64', goodStates))
+      packFat(sliceBytes('arm64', goodStates), sliceBytes('x86_64', goodStates))
     );
     const sources = { arm64: arm64SourceApp, x64: x64SourceApp };
     const snapAwareRunner = (command, args) => {
@@ -3234,7 +3430,7 @@ test('Electron runtime comparison normalizes the complete nine-state fuse wire a
     // Truncated fuse wire on x86_64 slice alone fails closed even when arm64 matches.
     fs.writeFileSync(
       path.join(packagedApp, frameworkPath),
-      packMarker(sliceBytes('arm64', goodStates), sliceBytes('x86_64', goodStates.slice(0, 8)))
+      packFat(sliceBytes('arm64', goodStates), sliceBytes('x86_64', goodStates.slice(0, 8)))
     );
     assert.equal(electronRuntimePayloadMatches(
       packagedApp,
@@ -3243,11 +3439,57 @@ test('Electron runtime comparison normalizes the complete nine-state fuse wire a
       { commandRunner: snapAwareRunner }
     ), false);
 
-    // Tampered x86_64 V8 snapshot fails closed.
+    // B3: Raw non-ASCII 0x01 fuse byte in x86_64 slice fails closed rather than normalizing to ASCII '0'.
+    const rawNonAsciiWire = goodStates.map(value => (value ? 49 : 48));
+    rawNonAsciiWire[4] = 1;
     fs.writeFileSync(
       path.join(packagedApp, frameworkPath),
-      packMarker(sliceBytes('arm64', goodStates), sliceBytes('x86_64', goodStates))
+      packFat(sliceBytes('arm64', goodStates), rawSliceBytes('x86_64', rawNonAsciiWire))
     );
+    assert.equal(electronRuntimePayloadMatches(
+      packagedApp,
+      sources,
+      'Crate',
+      { commandRunner: snapAwareRunner }
+    ), false);
+
+    // B5: Valid universal framework binary with trailing bytes or non-zero fat header gap fails closed.
+    const validFatFramework = packFat(sliceBytes('arm64', goodStates), sliceBytes('x86_64', goodStates));
+    fs.writeFileSync(
+      path.join(packagedApp, frameworkPath),
+      Buffer.concat([validFatFramework, Buffer.from('extra-trailing-bytes')])
+    );
+    assert.equal(electronRuntimePayloadMatches(
+      packagedApp,
+      sources,
+      'Crate',
+      { commandRunner: snapAwareRunner }
+    ), false);
+    const alignedFatFramework = packSyntheticFatMachO(
+      sliceBytes('arm64', goodStates),
+      sliceBytes('x86_64', goodStates),
+      6
+    );
+    fs.writeFileSync(path.join(packagedApp, frameworkPath), alignedFatFramework);
+    assert.equal(electronRuntimePayloadMatches(
+      packagedApp,
+      sources,
+      'Crate',
+      { commandRunner: snapAwareRunner }
+    ), true);
+    const dirtyGapFramework = Buffer.from(alignedFatFramework);
+    assert.equal(dirtyGapFramework[48], 0);
+    dirtyGapFramework[48] = 0x99;
+    fs.writeFileSync(path.join(packagedApp, frameworkPath), dirtyGapFramework);
+    assert.equal(electronRuntimePayloadMatches(
+      packagedApp,
+      sources,
+      'Crate',
+      { commandRunner: snapAwareRunner }
+    ), false);
+
+    // Tampered x86_64 V8 snapshot fails closed.
+    fs.writeFileSync(path.join(packagedApp, frameworkPath), validFatFramework);
     fs.writeFileSync(path.join(packagedApp, resourcesDir, 'v8_context_snapshot.x86_64.bin'), 'tampered-x64-snap');
     assert.equal(electronRuntimePayloadMatches(
       packagedApp,
@@ -3257,7 +3499,7 @@ test('Electron runtime comparison normalizes the complete nine-state fuse wire a
     ), false);
 
     // Restoring snapshot and adding a framework Info.plist rewritten by @electron/universal with
-    // matching ElectronAsarIntegrity passes, while drifted integrity or plist key fails closed.
+    // matching ElectronAsarIntegrity passes, while missing/drifted integrity or plist key fails closed.
     fs.writeFileSync(path.join(packagedApp, resourcesDir, 'v8_context_snapshot.x86_64.bin'), 'x64-snap');
     const expectedIntegrity = {
       'Resources/app.asar': { algorithm: 'SHA256', hash: 'a'.repeat(64) },
@@ -3284,6 +3526,31 @@ test('Electron runtime comparison normalizes the complete nine-state fuse wire a
       'Crate',
       { commandRunner: plistAwareRunner, expectedAsarIntegrity: expectedIntegrity }
     ), true);
+
+    // B4: Raw unmerged framework Info.plist (byte-identical to upstream arm64/x64, missing ElectronAsarIntegrity)
+    // must fail closed rather than bypassing frameworkInfoPlistMatches via raw hash equality.
+    fs.writeFileSync(
+      path.join(packagedApp, resourcesDir, 'Info.plist'),
+      JSON.stringify(baseFrameworkPlist)
+    );
+    assert.equal(electronRuntimePayloadMatches(
+      packagedApp,
+      sources,
+      'Crate',
+      { commandRunner: plistAwareRunner, expectedAsarIntegrity: expectedIntegrity }
+    ), false);
+
+    // B4: Missing expectedAsarIntegrity fails closed for framework Info.plist.
+    fs.writeFileSync(
+      path.join(packagedApp, resourcesDir, 'Info.plist'),
+      JSON.stringify({ ...baseFrameworkPlist, ElectronAsarIntegrity: expectedIntegrity })
+    );
+    assert.equal(electronRuntimePayloadMatches(
+      packagedApp,
+      sources,
+      'Crate',
+      { commandRunner: plistAwareRunner }
+    ), false);
 
     // Mismatched ElectronAsarIntegrity in framework Info.plist fails closed.
     fs.writeFileSync(
@@ -4157,7 +4424,11 @@ test('artifact collector exercises macOS metadata, signatures, fuses, and source
         ));
         return {
           ok: true,
-          stdout: JSON.stringify(helperName ? safeHelperInfo(helperName) : mainInfo),
+          stdout: JSON.stringify(
+            helperName
+              ? safeHelperInfo(helperName, packageJson.version, PUBLIC_APP_ID, mainInfo.ElectronAsarIntegrity)
+              : mainInfo
+          ),
           stderr: '',
         };
       }
@@ -4175,7 +4446,9 @@ test('artifact collector exercises macOS metadata, signatures, fuses, and source
       if (command === '/usr/bin/codesign' && args[0] === '-dv') {
         const name = path.basename(target);
         const identifier = target === appPath ? PUBLIC_APP_ID : helperIdentifiers[name];
-        return { ok: true, stdout: '', stderr: signedMetadata(identifier, 'd') };
+        const archArg = args.find(value => value.startsWith('--arch='));
+        const arch = archArg ? archArg.slice('--arch='.length) : null;
+        return { ok: true, stdout: '', stderr: signedMetadata(identifier, arch === 'x86_64' ? 'e' : 'd') };
       }
       if (command === '/usr/bin/codesign' || command === '/usr/sbin/spctl' ||
           command === '/usr/bin/xcrun' || command === '/usr/bin/strip') {
@@ -4217,7 +4490,25 @@ test('artifact collector exercises macOS metadata, signatures, fuses, and source
     assert.deepEqual(evidence.nativeHelper.signature, {
       valid: true,
       ...parseCodeSignatureMetadata(signedMetadata(NATIVE_HELPER_IDENTIFIER, 'd')),
+      architectures: {
+        arm64: parseCodeSignatureMetadata(signedMetadata(NATIVE_HELPER_IDENTIFIER, 'd')),
+        x86_64: parseCodeSignatureMetadata(signedMetadata(NATIVE_HELPER_IDENTIFIER, 'e')),
+      },
     });
+    assert.equal(evidence.signature.architectures.arm64.codeDirectoryHash, 'd'.repeat(64));
+    assert.equal(evidence.signature.architectures.x86_64.codeDirectoryHash, 'e'.repeat(64));
+    assert.equal(
+      commandCalls.some(call => call.command === '/usr/bin/codesign' &&
+        call.args[0] === '-dv' && call.args.includes('--arch=x86_64') &&
+        call.args[call.args.length - 1] === appPath),
+      true
+    );
+    assert.equal(
+      commandCalls.some(call => call.command === '/usr/bin/codesign' &&
+        call.args.includes('--entitlements') && call.args.includes('--arch=x86_64') &&
+        call.args[call.args.length - 1] === appPath),
+      true
+    );
     assert.equal(evidence.nativeHelper.resourceValid, true);
     assert.equal(evidence.nativeHelper.strictRequirementValid, true);
     assert.equal(evidence.nativeHelper.sourceBound, true);
@@ -4497,6 +4788,62 @@ test('artifact collector exercises macOS metadata, signatures, fuses, and source
       ),
       true
     );
+    fs.rmSync(tamperMarker, { force: true });
+
+    // B2: x86_64-only entitlement drift and final stability CDHash drift fail closed.
+    const x64MainEntEvidence = await collectReleaseEvidence(appPath, {
+      ...nativeOptions,
+      commandRunner(command, args, options) {
+        if (command === '/usr/bin/codesign' && args.includes('--entitlements') &&
+            args.includes('--arch=x86_64') && args[args.length - 1] === appPath) {
+          return {
+            ok: true,
+            stdout: '<?xml version="1.0"?><plist><dict><key>main-entitlements-x64-extra</key><true/></dict></plist>',
+            stderr: '',
+          };
+        }
+        if (command === '/usr/bin/plutil' && options && options.input &&
+            options.input.includes('main-entitlements-x64-extra')) {
+          return {
+            ok: true,
+            stdout: JSON.stringify({
+              ...Object.fromEntries(EXPECTED_MAIN_ENTITLEMENTS.map(key => [key, true])),
+              'com.apple.security.network.server': true,
+            }),
+            stderr: '',
+          };
+        }
+        return commandRunner(command, args, options);
+      },
+    });
+    assert.equal(
+      evaluateReleaseEvidence(x64MainEntEvidence, releaseOptions()).failures.includes(
+        'Main app entitlements do not match the approved policy.'
+      ),
+      true
+    );
+
+    let x64FinalRecheckDrifted = false;
+    const x64StabilityDriftEvidence = await collectReleaseEvidence(appPath, {
+      ...nativeOptions,
+      commandRunner(command, args, options) {
+        if (x64FinalRecheckDrifted && command === '/usr/bin/codesign' && args[0] === '-dv' &&
+            args.includes('--arch=x86_64') && args[args.length - 1] === appPath) {
+          return { ok: true, stdout: '', stderr: signedMetadata(PUBLIC_APP_ID, '9') };
+        }
+        return commandRunner(command, args, options);
+      },
+      beforeFinalArtifactRecheck() {
+        x64FinalRecheckDrifted = true;
+      },
+    });
+    assert.equal(x64StabilityDriftEvidence.artifactStable, false);
+    assert.equal(
+      evaluateReleaseEvidence(x64StabilityDriftEvidence, releaseOptions()).failures.includes(
+        'Signed app changed during verification.'
+      ),
+      true
+    );
   } finally {
     fs.rmSync(fixtureRoot, { recursive: true, force: true });
   }
@@ -4538,11 +4885,16 @@ test('proof binds to safe code and source fingerprints without local metadata', 
   assert.equal(serialized.includes('Timestamp'), false);
   assert.equal(serialized.includes('Crate.app'), false);
   assert.equal(proof.artifact.codeDirectoryHash, 'c'.repeat(64));
+  assert.deepEqual(proof.artifact.codeDirectoryHashes, {
+    arm64: 'c'.repeat(64),
+    x86_64: 'f'.repeat(64),
+  });
   assert.equal(proof.artifact.sourceRevision, 'b'.repeat(40));
   assert.deepEqual(Object.keys(proof.artifact).sort(), [
     'buildVersion',
     'bundleIdentifier',
     'codeDirectoryHash',
+    'codeDirectoryHashes',
     'kind',
     'productName',
     'sourceRevision',
@@ -4560,6 +4912,7 @@ test('failed JSON proof nulls hostile metadata instead of reflecting paths or co
   evidence.signature.identifier = hostile;
   evidence.signature.teamIdentifier = hostile;
   evidence.signature.codeDirectoryHash = hostile;
+  evidence.signature.architectures.x86_64.codeDirectoryHash = hostile;
   evidence.sourceBinding.revision = hostile;
   const result = evaluateReleaseEvidence(evidence, releaseOptions());
   const serialized = JSON.stringify(result.proof);
@@ -4575,6 +4928,7 @@ test('failed JSON proof nulls hostile metadata instead of reflecting paths or co
     version: null,
     buildVersion: null,
     codeDirectoryHash: null,
+    codeDirectoryHashes: null,
     sourceRevision: null,
   });
 });
@@ -7094,6 +7448,35 @@ test('universal Electron framework fuse reader validates both slices independent
     const sentinel = Buffer.from('dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX', 'ascii');
     const wire = Buffer.from([1, approvedStates.length, ...approvedStates.map(v => (v ? 49 : 48))]);
     assert.equal(readFuseWireFromSlice(Buffer.concat([sentinel, wire, sentinel, wire])), null);
+
+    // B3: Non-ASCII raw fuse bytes (0x00, 0x01, 0x32/'2') fail closed in both readFuseWireFromSlice
+    // and readUniversalFuseWiresFromFramework, and numeric 0/1 is rejected by inspectFuseWire.
+    for (const badByte of [0x00, 0x01, 0x32]) {
+      for (const badIndex of [0, 4, 5]) {
+        const badWireBytes = approvedStates.map(v => (v ? 49 : 48));
+        badWireBytes[badIndex] = badByte;
+        const badWire = Buffer.from([1, approvedStates.length, ...badWireBytes]);
+        assert.equal(readFuseWireFromSlice(Buffer.concat([sentinel, badWire])), null);
+      }
+    }
+    const malformedX64Bytes = approvedStates.map(v => (v ? 49 : 48));
+    malformedX64Bytes[4] = 0x01; // Raw 0x01 instead of ASCII '1' (0x31) for EnableEmbeddedAsarIntegrityValidation.
+    const goodSlice = syntheticThinMachOBytes(0x0100000c, 0, 6, Buffer.concat([sentinel, wire]));
+    const malformedX64Slice = syntheticThinMachOBytes(
+      0x01000007,
+      3,
+      6,
+      Buffer.concat([sentinel, Buffer.from([1, approvedStates.length, ...malformedX64Bytes])])
+    );
+    fs.writeFileSync(frameworkBinary, packSyntheticFatMachO(goodSlice, malformedX64Slice));
+    assert.equal(readUniversalFuseWiresFromFramework(appPath), null);
+
+    const numericWire = { version: '1' };
+    approvedStates.forEach((value, index) => {
+      numericWire[index] = value ? 1 : 0;
+    });
+    const inspectedNumeric = inspectFuseWire(numericWire);
+    assert.equal(Object.values(inspectedNumeric.states).every(value => value === null), true);
   } finally {
     fs.rmSync(fixtureRoot, { recursive: true, force: true });
   }
@@ -7111,6 +7494,25 @@ test('universal canonical native digest binds both arm64 and x86_64 slices indep
   assert.match(String(digestA), /^[a-f0-9]{64}$/u);
   assert.match(String(digestB), /^[a-f0-9]{64}$/u);
   assert.notEqual(digestA, digestB);
+
+  // B5: Trailing payload bytes or non-zero inter-slice / header gap bytes fail closed.
+  assert.equal(
+    canonicalNativeDigestFromBytes(Buffer.concat([fatA, Buffer.from('hidden-trailing')]), passThroughRunner),
+    null
+  );
+  const fatAligned64 = packSyntheticFatMachO(arm64A, x64A, 6);
+  assert.match(String(canonicalNativeDigestFromBytes(fatAligned64, passThroughRunner)), /^[a-f0-9]{64}$/u);
+  const dirtyHeaderGap = Buffer.from(fatAligned64);
+  assert.equal(dirtyHeaderGap[48], 0);
+  dirtyHeaderGap[48] = 0x55;
+  assert.equal(canonicalNativeDigestFromBytes(dirtyHeaderGap, passThroughRunner), null);
+  const unalignedArm64 = syntheticThinMachOBytes(0x0100000c, 0, 2, Buffer.from('arm64-code-v1-odd'));
+  const fatWithInterSliceGap = packSyntheticFatMachO(unalignedArm64, x64A, 6);
+  assert.match(String(canonicalNativeDigestFromBytes(fatWithInterSliceGap, passThroughRunner)), /^[a-f0-9]{64}$/u);
+  const dirtyInterSliceGap = Buffer.from(fatWithInterSliceGap);
+  assert.equal(dirtyInterSliceGap[64 + unalignedArm64.length], 0);
+  dirtyInterSliceGap[64 + unalignedArm64.length] = 0xaa;
+  assert.equal(canonicalNativeDigestFromBytes(dirtyInterSliceGap, passThroughRunner), null);
 });
 
 test('real Swift toolchain rebuilds the committed helper byte-identically from different private directories', {

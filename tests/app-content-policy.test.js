@@ -51,15 +51,19 @@ function syntheticUniversalMachO({
   x86_64FatCpuSubtype = 3,
   align = 4,
   overlap = false,
+  offset0Override = null,
+  headerGapByte = 0,
+  interSliceGapByte = 0,
+  trailingBytes = Buffer.alloc(0),
 } = {}) {
   const alignBytes = 1 << align;
   const headerSize = 8 + 2 * 20;
-  const offset0 = Math.ceil(headerSize / alignBytes) * alignBytes;
+  const offset0 = offset0Override ?? Math.ceil(headerSize / alignBytes) * alignBytes;
   const offset1 = overlap
     ? offset0
     : Math.ceil((offset0 + arm64Slice.length) / alignBytes) * alignBytes;
-  const totalSize = Math.max(offset0 + arm64Slice.length, offset1 + x86_64Slice.length);
-  const out = Buffer.alloc(totalSize);
+  const bodySize = Math.max(offset0 + arm64Slice.length, offset1 + x86_64Slice.length);
+  const out = Buffer.alloc(bodySize + trailingBytes.length);
   out.writeUInt32BE(0xcafebabe, 0);
   out.writeUInt32BE(2, 4);
   // Entry 0 (arm64)
@@ -74,6 +78,50 @@ function syntheticUniversalMachO({
   out.writeUInt32BE(offset1 >>> 0, 36);
   out.writeUInt32BE(x86_64Slice.length >>> 0, 40);
   out.writeUInt32BE(align >>> 0, 44);
+  if (headerGapByte !== 0) {
+    assert.ok(offset0 > headerSize, 'headerGapByte requires a non-empty header alignment gap');
+    out[headerSize] = headerGapByte;
+  }
+  arm64Slice.copy(out, offset0);
+  if (interSliceGapByte !== 0) {
+    assert.ok(offset1 > offset0 + arm64Slice.length, 'interSliceGapByte requires a non-empty inter-slice gap');
+    out[offset0 + arm64Slice.length] = interSliceGapByte;
+  }
+  x86_64Slice.copy(out, offset1);
+  if (trailingBytes.length > 0) {
+    trailingBytes.copy(out, bodySize);
+  }
+  return out;
+}
+
+function syntheticUniversalMachO64({
+  arm64Slice = syntheticMachO({ cpuType: 0x0100000c, cpuSubtype: 0, fileType: 2, length: 64 }),
+  x86_64Slice = syntheticMachO({ cpuType: 0x01000007, cpuSubtype: 3, fileType: 2, length: 64 }),
+  align = 4,
+  reserved0 = 0,
+  reserved1 = 0,
+} = {}) {
+  const alignBytes = 1 << align;
+  const headerSize = 8 + 2 * 32;
+  const offset0 = Math.ceil(headerSize / alignBytes) * alignBytes;
+  const offset1 = Math.ceil((offset0 + arm64Slice.length) / alignBytes) * alignBytes;
+  const out = Buffer.alloc(offset1 + x86_64Slice.length);
+  out.writeUInt32BE(0xcafebabf, 0);
+  out.writeUInt32BE(2, 4);
+  // Entry 0 (arm64)
+  out.writeUInt32BE(0x0100000c, 8);
+  out.writeUInt32BE(0, 12);
+  out.writeBigUInt64BE(BigInt(offset0), 16);
+  out.writeBigUInt64BE(BigInt(arm64Slice.length), 24);
+  out.writeUInt32BE(align, 32);
+  out.writeUInt32BE(reserved0 >>> 0, 36);
+  // Entry 1 (x86_64)
+  out.writeUInt32BE(0x01000007, 40);
+  out.writeUInt32BE(3, 44);
+  out.writeBigUInt64BE(BigInt(offset1), 48);
+  out.writeBigUInt64BE(BigInt(x86_64Slice.length), 56);
+  out.writeUInt32BE(align, 64);
+  out.writeUInt32BE(reserved1 >>> 0, 68);
   arm64Slice.copy(out, offset0);
   x86_64Slice.copy(out, offset1);
   return out;
@@ -402,6 +450,11 @@ test('native helper resource accepts only one regular mode-0755 universal (arm64
     const accepted = inspectNativeHelperResource(validResources);
     assert.equal(accepted.valid, true);
     assert.equal(Buffer.compare(accepted.bytes, validBytes), 0);
+    const validFat64Bytes = syntheticUniversalMachO64();
+    const validFat64Resources = freshResources();
+    writeNativeHelper(validFat64Resources, validFat64Bytes);
+    assert.equal(inspectNativeHelperResource(validFat64Resources).valid, true);
+    assert.equal(hasUniversalExecuteHeader(validFat64Bytes), true);
     assert.equal(hasThinArm64ExecuteHeader(syntheticMachO({ length: 32 })), true);
     assert.equal(hasThinX86_64ExecuteHeader(syntheticMachO({ cpuType: 0x01000007, cpuSubtype: 3, length: 32 })), true);
     assert.equal(hasUniversalExecuteHeader(validBytes), true);
@@ -476,6 +529,16 @@ test('native helper resource accepts only one regular mode-0755 universal (arm64
         x86_64Slice: syntheticMachO({ cpuType: 0x01000007, cpuSubtype: 3, fileType: 6 }),
       })],
       ['universal with overlapping slices', syntheticUniversalMachO({ overlap: true })],
+      ['universal with non-zero header alignment gap', syntheticUniversalMachO({ align: 6, headerGapByte: 0x42 })],
+      ['universal with non-zero inter-slice alignment gap', syntheticUniversalMachO({
+        arm64Slice: syntheticMachO({ cpuType: 0x0100000c, cpuSubtype: 0, fileType: 2, length: 68 }),
+        interSliceGapByte: 0x7f,
+      })],
+      ['universal with trailing payload bytes after last slice', syntheticUniversalMachO({
+        trailingBytes: Buffer.from('#!/bin/sh\necho hidden\n'),
+      })],
+      ['universal with misaligned slice offset', syntheticUniversalMachO({ offset0Override: 52 })],
+      ['FAT64 with non-zero reserved field', syntheticUniversalMachO64({ reserved1: 1 })],
       ['java class magic', javaClass],
       ['32-bit arm', syntheticMachO({ magic: 0xfeedface, cpuType: 12 })],
       ['MH_DYLIB', syntheticMachO({ fileType: 6 })],

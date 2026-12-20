@@ -125,6 +125,7 @@ function parseUniversalMachOSlices(bytes, { allowedFileTypes = MACHO_EXECUTE_FIL
       sliceOffset = Number(rawOffset);
       sliceSize = Number(rawSize);
       align = bytes.readUInt32BE(entryOffset + 24);
+      if (bytes.readUInt32BE(entryOffset + 28) !== 0) return null;
     } else {
       sliceOffset = bytes.readUInt32BE(entryOffset + 8);
       sliceSize = bytes.readUInt32BE(entryOffset + 12);
@@ -162,7 +163,12 @@ function parseUniversalMachOSlices(bytes, { allowedFileTypes = MACHO_EXECUTE_FIL
 
   if (!slices.arm64 || !slices.x86_64) return null;
   ranges.sort((left, right) => left[0] - right[0]);
-  if (ranges[0][1] > ranges[1][0]) return null;
+  if (ranges[0][1] > ranges[1][0] || ranges[1][1] !== bytes.length) return null;
+  for (const [gapStart, gapEnd] of [[tableEnd, ranges[0][0]], [ranges[0][1], ranges[1][0]]]) {
+    for (let cursor = gapStart; cursor < gapEnd; cursor += 1) {
+      if (bytes[cursor] !== 0) return null;
+    }
+  }
   return slices;
 }
 
