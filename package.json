@@ -56,6 +56,9 @@
       "onlyLoadAppFromAsar": true,
       "grantFileProtocolExtraPrivileges": true
     },
+    "asar": {
+      "smartUnpack": false
+    },
     "files": [
       "main.js",
       "startup-phase-journal.js",

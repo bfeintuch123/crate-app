@@ -1003,15 +1003,22 @@ test('bundle layout requires the configured executable and exact resource entry 
 
     fs.rmSync(path.join(contentsPath, 'CodeResources'));
     assert.equal(inspectBundleLayout(appPath, 'Crate').valid, false);
+    assert.deepEqual(
+      inspectBundleLayout(appPath, 'Crate', { requireNotarization: false }),
+      { valid: true, containedQaLayout: true }
+    );
     fs.mkdirSync(path.join(contentsPath, 'CodeResources'));
     assert.equal(inspectBundleLayout(appPath, 'Crate').valid, false);
+    assert.equal(inspectBundleLayout(appPath, 'Crate', { requireNotarization: false }).valid, false);
     fs.rmSync(path.join(contentsPath, 'CodeResources'), { recursive: true });
     fs.symlinkSync('_CodeSignature/CodeResources', path.join(contentsPath, 'CodeResources'));
     assert.equal(inspectBundleLayout(appPath, 'Crate').valid, false);
+    assert.equal(inspectBundleLayout(appPath, 'Crate', { requireNotarization: false }).valid, false);
     fs.unlinkSync(path.join(contentsPath, 'CodeResources'));
     fs.writeFileSync(path.join(contentsPath, 'CodeResources'), 'fixture');
     fs.writeFileSync(path.join(contentsPath, 'unexpected-ticket'), 'fixture');
     assert.equal(inspectBundleLayout(appPath, 'Crate').valid, false);
+    assert.equal(inspectBundleLayout(appPath, 'Crate', { requireNotarization: false }).valid, false);
     fs.rmSync(path.join(contentsPath, 'unexpected-ticket'));
 
     const realContentsPath = path.join(appPath, 'Contents-authenticated');
@@ -1038,13 +1045,27 @@ test('bundle layout requires the configured executable and exact resource entry 
     const updateMetadataPath = path.join(contentsPath, 'Resources', 'app-update.yml');
     fs.writeFileSync(updateMetadataPath, 'owner: unapproved\n');
     assert.equal(inspectBundleLayout(appPath, 'Crate').valid, false);
+    assert.equal(inspectBundleLayout(appPath, 'Crate', { requireNotarization: false }).valid, false);
     fs.rmSync(updateMetadataPath);
     assert.equal(inspectBundleLayout(appPath, 'Crate').valid, false);
+    assert.deepEqual(
+      inspectBundleLayout(appPath, 'Crate', { requireNotarization: false }),
+      { valid: true, containedQaLayout: true }
+    );
+    fs.rmSync(path.join(contentsPath, 'CodeResources'));
+    assert.equal(inspectBundleLayout(appPath, 'Crate').valid, false);
+    assert.deepEqual(
+      inspectBundleLayout(appPath, 'Crate', { requireNotarization: false }),
+      { valid: true, containedQaLayout: true }
+    );
+    fs.writeFileSync(path.join(contentsPath, 'CodeResources'), 'fixture');
     fs.mkdirSync(updateMetadataPath);
     assert.equal(inspectBundleLayout(appPath, 'Crate').valid, false);
+    assert.equal(inspectBundleLayout(appPath, 'Crate', { requireNotarization: false }).valid, false);
     fs.rmSync(updateMetadataPath, { recursive: true });
     fs.symlinkSync('icon.icns', updateMetadataPath);
     assert.equal(inspectBundleLayout(appPath, 'Crate').valid, false);
+    assert.equal(inspectBundleLayout(appPath, 'Crate', { requireNotarization: false }).valid, false);
     fs.unlinkSync(updateMetadataPath);
     fs.writeFileSync(
       updateMetadataPath,
@@ -1056,7 +1077,20 @@ test('bundle layout requires the configured executable and exact resource entry 
     const unexpectedResourcePath = path.join(contentsPath, 'Resources', 'unexpected');
     fs.writeFileSync(unexpectedResourcePath, 'fixture');
     assert.equal(inspectBundleLayout(appPath, 'Crate').valid, false);
+    assert.equal(inspectBundleLayout(appPath, 'Crate', { requireNotarization: false }).valid, false);
     fs.rmSync(unexpectedResourcePath);
+
+    // A contained-QA layout marker cannot satisfy a notarization-required release evaluation.
+    const mixedLayoutEvidence = safeEvidence();
+    mixedLayoutEvidence.bundleLayout = { valid: true, containedQaLayout: true };
+    assert.equal(
+      evaluateReleaseEvidence(mixedLayoutEvidence, releaseOptions()).failures.includes(
+        'Final app bundle layout contains unapproved content.'
+      ),
+      true
+    );
+    mixedLayoutEvidence.notarization = { required: false, gatekeeperAccepted: null, stapleValid: null };
+    assert.equal(evaluateReleaseEvidence(mixedLayoutEvidence, releaseOptions()).ok, true);
 
     const unpackedPath = path.join(contentsPath, 'Resources', 'app.asar.unpacked');
     fs.rmSync(unpackedPath, { recursive: true });
@@ -1556,6 +1590,12 @@ test('native helper evidence binds packaged bytes to a rebuild of the exact comm
       releaseOptions()
     );
     assert.deepEqual(acceptedReport.failures, []);
+    assert.equal(compilerCalls.length, 1);
+    assert.deepEqual(Object.keys(compilerCalls[0].sources), [...NATIVE_HELPER_SOURCE_FILES]);
+    for (const name of NATIVE_HELPER_SOURCE_FILES) {
+      assert.equal(compilerCalls[0].sources[name].equals(fixture.sourceBytes[name]), true);
+    }
+    assert.equal(compilerCalls[0].options.commandRunner, accepted.runner);
 
     const x64ExtraEnt = collect({}, {}, { x86_64ExtraEntitlement: true });
     assert.deepEqual(
@@ -1567,13 +1607,6 @@ test('native helper evidence binds packaged bytes to a rebuild of the exact comm
       evaluateReleaseEvidence({ ...safeEvidence(), nativeHelper: x64NoRuntime.evidence }, releaseOptions()).failures,
       [NATIVE_HELPER_FAILURES.signature]
     );
-    compilerCalls.length = 1;
-    assert.equal(compilerCalls.length, 1);
-    assert.deepEqual(Object.keys(compilerCalls[0].sources), [...NATIVE_HELPER_SOURCE_FILES]);
-    for (const name of NATIVE_HELPER_SOURCE_FILES) {
-      assert.equal(compilerCalls[0].sources[name].equals(fixture.sourceBytes[name]), true);
-    }
-    assert.equal(compilerCalls[0].options.commandRunner, accepted.runner);
     assert.deepEqual(
       accepted.calls.filter(call => call.args.includes(`-R=${EXPECTED_NATIVE_HELPER_REQUIREMENT}`)),
       [{
@@ -3439,19 +3472,35 @@ test('Electron runtime comparison normalizes the complete nine-state fuse wire a
       { commandRunner: snapAwareRunner }
     ), false);
 
-    // B3: Raw non-ASCII 0x01 fuse byte in x86_64 slice fails closed rather than normalizing to ASCII '0'.
-    const rawNonAsciiWire = goodStates.map(value => (value ? 49 : 48));
-    rawNonAsciiWire[4] = 1;
-    fs.writeFileSync(
-      path.join(packagedApp, frameworkPath),
-      packFat(sliceBytes('arm64', goodStates), rawSliceBytes('x86_64', rawNonAsciiWire))
-    );
-    assert.equal(electronRuntimePayloadMatches(
-      packagedApp,
-      sources,
-      'Crate',
-      { commandRunner: snapAwareRunner }
-    ), false);
+    // B3: Raw non-ASCII fuse bytes (0x00, 0x01, 0x32) at ASAR-integrity (index 4) and ASAR-only (index 5)
+    // fail closed independently on BOTH arm64-malformed/x86_64-valid and arm64-valid/x86_64-malformed slices.
+    for (const badIndex of [4, 5]) {
+      for (const badByte of [0x00, 0x01, 0x32]) {
+        const rawNonAsciiWire = goodStates.map(value => (value ? 49 : 48));
+        rawNonAsciiWire[badIndex] = badByte;
+        fs.writeFileSync(
+          path.join(packagedApp, frameworkPath),
+          packFat(sliceBytes('arm64', goodStates), rawSliceBytes('x86_64', rawNonAsciiWire))
+        );
+        assert.equal(electronRuntimePayloadMatches(
+          packagedApp,
+          sources,
+          'Crate',
+          { commandRunner: snapAwareRunner }
+        ), false, `x86_64 malformed fuse index ${badIndex} byte ${badByte}`);
+
+        fs.writeFileSync(
+          path.join(packagedApp, frameworkPath),
+          packFat(rawSliceBytes('arm64', rawNonAsciiWire), sliceBytes('x86_64', goodStates))
+        );
+        assert.equal(electronRuntimePayloadMatches(
+          packagedApp,
+          sources,
+          'Crate',
+          { commandRunner: snapAwareRunner }
+        ), false, `arm64 malformed fuse index ${badIndex} byte ${badByte}`);
+      }
+    }
 
     // B5: Valid universal framework binary with trailing bytes or non-zero fat header gap fails closed.
     const validFatFramework = packFat(sliceBytes('arm64', goodStates), sliceBytes('x86_64', goodStates));
@@ -4844,6 +4893,34 @@ test('artifact collector exercises macOS metadata, signatures, fuses, and source
       ),
       true
     );
+
+    // B6-B: Contained-QA (--allow-unnotarized) accepts unstapled directory builds without
+    // Contents/CodeResources or app-update.yml, while release mode still rejects them.
+    fs.rmSync(path.join(contentsPath, 'CodeResources'));
+    fs.rmSync(path.join(contentsPath, 'Resources', 'app-update.yml'));
+    const unstapledReleaseEvidence = await collectReleaseEvidence(appPath, {
+      ...nativeOptions,
+      requireNotarization: true,
+    });
+    assert.equal(unstapledReleaseEvidence.bundleLayout.valid, false);
+    assert.equal(
+      evaluateReleaseEvidence(unstapledReleaseEvidence, releaseOptions()).failures.includes(
+        'Final app bundle layout contains unapproved content.'
+      ),
+      true
+    );
+    const unstapledContainedQaEvidence = await collectReleaseEvidence(appPath, {
+      ...nativeOptions,
+      requireNotarization: false,
+    });
+    assert.deepEqual(unstapledContainedQaEvidence.bundleLayout, {
+      valid: true,
+      containedQaLayout: true,
+    });
+    const containedQaReport = evaluateReleaseEvidence(unstapledContainedQaEvidence, releaseOptions());
+    assert.equal(containedQaReport.ok, true);
+    assert.deepEqual(containedQaReport.failures, []);
+    assert.equal(containedQaReport.proof.releaseReady, false);
   } finally {
     fs.rmSync(fixtureRoot, { recursive: true, force: true });
   }
@@ -7459,17 +7536,35 @@ test('universal Electron framework fuse reader validates both slices independent
         assert.equal(readFuseWireFromSlice(Buffer.concat([sentinel, badWire])), null);
       }
     }
-    const malformedX64Bytes = approvedStates.map(v => (v ? 49 : 48));
-    malformedX64Bytes[4] = 0x01; // Raw 0x01 instead of ASCII '1' (0x31) for EnableEmbeddedAsarIntegrityValidation.
-    const goodSlice = syntheticThinMachOBytes(0x0100000c, 0, 6, Buffer.concat([sentinel, wire]));
-    const malformedX64Slice = syntheticThinMachOBytes(
-      0x01000007,
-      3,
-      6,
-      Buffer.concat([sentinel, Buffer.from([1, approvedStates.length, ...malformedX64Bytes])])
-    );
-    fs.writeFileSync(frameworkBinary, packSyntheticFatMachO(goodSlice, malformedX64Slice));
-    assert.equal(readUniversalFuseWiresFromFramework(appPath), null);
+    const goodArm64Slice = syntheticThinMachOBytes(0x0100000c, 0, 6, Buffer.concat([sentinel, wire]));
+    const goodX64Slice = syntheticThinMachOBytes(0x01000007, 3, 6, Buffer.concat([sentinel, wire]));
+    for (const badIndex of [4, 5]) {
+      for (const badByte of [0x00, 0x01, 0x32]) {
+        const malformedBytes = approvedStates.map(v => (v ? 49 : 48));
+        malformedBytes[badIndex] = badByte;
+        const malformedPayload = Buffer.concat([sentinel, Buffer.from([1, approvedStates.length, ...malformedBytes])]);
+        // arm64 valid + x86_64 malformed
+        fs.writeFileSync(
+          frameworkBinary,
+          packSyntheticFatMachO(goodArm64Slice, syntheticThinMachOBytes(0x01000007, 3, 6, malformedPayload))
+        );
+        assert.equal(
+          readUniversalFuseWiresFromFramework(appPath),
+          null,
+          `x86_64 malformed fuse index ${badIndex} byte ${badByte}`
+        );
+        // arm64 malformed + x86_64 valid
+        fs.writeFileSync(
+          frameworkBinary,
+          packSyntheticFatMachO(syntheticThinMachOBytes(0x0100000c, 0, 6, malformedPayload), goodX64Slice)
+        );
+        assert.equal(
+          readUniversalFuseWiresFromFramework(appPath),
+          null,
+          `arm64 malformed fuse index ${badIndex} byte ${badByte}`
+        );
+      }
+    }
 
     const numericWire = { version: '1' };
     approvedStates.forEach((value, index) => {

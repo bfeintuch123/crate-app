@@ -943,7 +943,9 @@ function collectPolicyFailures(evidence, options = {}) {
       !Number.isInteger(packagedContents.unpackedEntryCount) || packagedContents.unpackedEntryCount < 0) {
     failures.push('Packaged-content verification did not produce valid proof.');
   }
-  if (!evidence.bundleLayout || evidence.bundleLayout.valid !== true) {
+  if (!evidence.bundleLayout || evidence.bundleLayout.valid !== true ||
+      (evidence.bundleLayout.containedQaLayout === true &&
+        (!evidence.notarization || evidence.notarization.required !== false))) {
     failures.push('Final app bundle layout contains unapproved content.');
   }
   failures.push(...nativeHelperPolicyFailures(evidence.nativeHelper, expectedTeamId));
@@ -1363,20 +1365,31 @@ function findNestedCodeBundles(appPath) {
   return bundles.sort((left, right) => left.name.localeCompare(right.name));
 }
 
-function hasExactTypedEntries(directoryPath, expectedTypes) {
+function hasExactTypedEntries(directoryPath, expectedTypes, optionalTypes = {}) {
   const entries = fs.readdirSync(directoryPath, { withFileTypes: true });
-  const expectedNames = Object.keys(expectedTypes).sort();
-  if (!hasExactValues(entries.map(entry => entry.name).sort(), expectedNames)) return false;
-  return entries.every(entry => {
+  const requiredNames = new Set(Object.keys(expectedTypes));
+  const seenNames = new Set();
+  for (const entry of entries) {
+    if (seenNames.has(entry.name)) return false;
+    seenNames.add(entry.name);
+    const expectedType = Object.hasOwn(expectedTypes, entry.name)
+      ? expectedTypes[entry.name]
+      : Object.hasOwn(optionalTypes, entry.name)
+        ? optionalTypes[entry.name]
+        : null;
+    if (!expectedType) return false;
     const metadata = fs.lstatSync(path.join(directoryPath, entry.name));
     if (metadata.isSymbolicLink()) return false;
-    return expectedTypes[entry.name] === 'directory'
-      ? metadata.isDirectory()
-      : metadata.isFile();
-  });
+    if (expectedType === 'directory' ? !metadata.isDirectory() : !metadata.isFile()) {
+      return false;
+    }
+    requiredNames.delete(entry.name);
+  }
+  return requiredNames.size === 0;
 }
 
-function inspectBundleLayout(appPath, executableName) {
+function inspectBundleLayout(appPath, executableName, options = {}) {
+  const requireNotarization = options.requireNotarization !== false;
   try {
     const appMetadata = fs.lstatSync(appPath);
     if (appMetadata.isSymbolicLink() || !appMetadata.isDirectory()) return { valid: false };
@@ -1387,15 +1400,19 @@ function inspectBundleLayout(appPath, executableName) {
         fs.realpathSync(contentsPath) !== path.join(canonicalAppPath, 'Contents')) {
       return { valid: false };
     }
-    if (!hasExactTypedEntries(contentsPath, {
-      CodeResources: 'file',
+    const requiredContentsEntries = {
+      ...(requireNotarization ? { CodeResources: 'file' } : {}),
       Frameworks: 'directory',
       'Info.plist': 'file',
       MacOS: 'directory',
       PkgInfo: 'file',
       Resources: 'directory',
       _CodeSignature: 'directory',
-    })) return { valid: false };
+    };
+    const optionalContentsEntries = requireNotarization ? {} : { CodeResources: 'file' };
+    if (!hasExactTypedEntries(contentsPath, requiredContentsEntries, optionalContentsEntries)) {
+      return { valid: false };
+    }
     if (!hasExactTypedEntries(path.join(contentsPath, 'MacOS'), {
       [executableName]: 'file',
     })) {
@@ -1424,11 +1441,14 @@ function inspectBundleLayout(appPath, executableName) {
     const resourcesPath = path.join(contentsPath, 'Resources');
     const resourceEntries = fs.readdirSync(resourcesPath, { withFileTypes: true });
     const requiredResources = new Set([
-      'app-update.yml',
+      ...(requireNotarization ? ['app-update.yml'] : []),
       'app.asar',
       'icon.icns',
       'native',
     ]);
+    const optionalResourceFiles = new Set(
+      requireNotarization ? [] : ['app-update.yml']
+    );
     const optionalResourceDirectories = new Set([
       'app.asar.unpacked',
     ]);
@@ -1439,6 +1459,17 @@ function inspectBundleLayout(appPath, executableName) {
       if (optionalResourceDirectories.has(entry.name)) {
         if (!metadata.isDirectory()) return { valid: false };
         optionalResourceDirectories.delete(entry.name);
+        continue;
+      }
+      if (optionalResourceFiles.has(entry.name)) {
+        if (!metadata.isFile()) return { valid: false };
+        if (entry.name === 'app-update.yml') {
+          const metadataBytes = readStableRegularFile(entryPath);
+          if (!metadataBytes || !metadataBytes.equals(EXPECTED_APP_UPDATE_METADATA)) {
+            return { valid: false };
+          }
+        }
+        optionalResourceFiles.delete(entry.name);
         continue;
       }
       if (requiredResources.has(entry.name)) {
@@ -1466,7 +1497,10 @@ function inspectBundleLayout(appPath, executableName) {
         return { valid: false };
       }
     }
-    return { valid: requiredResources.size === 0 };
+    const valid = requiredResources.size === 0;
+    return requireNotarization
+      ? { valid }
+      : { valid, containedQaLayout: true };
   } catch (error) {
     return { valid: false };
   }
@@ -4264,7 +4298,11 @@ async function collectReleaseEvidenceFromSnapshot(appPath, options = {}) {
   const architecture = inspectArchitectures(resolvedAppPath, executablePath, commandRunner);
 
   const allNestedBundles = findNestedCodeBundles(resolvedAppPath);
-  const bundleLayout = inspectBundleLayout(resolvedAppPath, infoPlist.CFBundleExecutable);
+  const bundleLayout = inspectBundleLayout(
+    resolvedAppPath,
+    infoPlist.CFBundleExecutable,
+    { requireNotarization }
+  );
   const helperBundles = allNestedBundles.filter(bundle => bundle.name.endsWith('.app'));
   const helpers = helperBundles.map(helper => {
     const helperInfo = parseJsonPlist(path.join(helper.path, 'Contents', 'Info.plist'), commandRunner);

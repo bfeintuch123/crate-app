@@ -224,6 +224,7 @@ test('electron-builder uses the explicit Crate runtime allowlist', () => {
 });
 
 test('electron-builder locks production execution to the signed ASAR', () => {
+  assert.deepEqual(packageJson.build.asar, { smartUnpack: false });
   assert.deepEqual(packageJson.build.electronFuses, {
     runAsNode: false,
     enableNodeOptionsEnvironmentVariable: false,
