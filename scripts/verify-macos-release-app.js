@@ -16,10 +16,6 @@ const {
   resolveAsarPath,
   verifyPackagedAppContents,
 } = require('./verify-app-contents');
-const {
-  APPROVED_CANVAS_PREBUILD_FILES,
-  collectApprovedCanvasPrebuildDigests,
-} = require('./install-approved-canvas-prebuild');
 
 const EXPECTED_FUSES = Object.freeze({
   RunAsNode: false,
@@ -59,9 +55,6 @@ const APPROVED_UNIVERSAL_MACHO = Object.freeze({
     'x86_64',
   ]),
 });
-const APPROVED_CANVAS_PREBUILD_ENTRIES = Object.freeze([
-  ...APPROVED_CANVAS_PREBUILD_FILES,
-]);
 
 const EXPECTED_RUNTIME_ENTITLEMENTS = Object.freeze([
   'com.apple.security.cs.allow-jit',
@@ -1273,16 +1266,23 @@ function inspectBundleLayout(appPath, executableName) {
     const requiredResources = new Set([
       'app-update.yml',
       'app.asar',
-      'app.asar.unpacked',
       'icon.icns',
       'native',
+    ]);
+    const optionalResourceDirectories = new Set([
+      'app.asar.unpacked',
     ]);
     for (const entry of resourceEntries) {
       const entryPath = path.join(resourcesPath, entry.name);
       const metadata = fs.lstatSync(entryPath);
       if (metadata.isSymbolicLink()) return { valid: false };
+      if (optionalResourceDirectories.has(entry.name)) {
+        if (!metadata.isDirectory()) return { valid: false };
+        optionalResourceDirectories.delete(entry.name);
+        continue;
+      }
       if (requiredResources.has(entry.name)) {
-        const expectedType = entry.name === 'app.asar.unpacked' || entry.name === 'native'
+        const expectedType = entry.name === 'native'
           ? 'directory'
           : 'file';
         if ((expectedType === 'directory' && !metadata.isDirectory()) ||
@@ -1813,10 +1813,6 @@ function dependencyPathIsExcluded(relativePath, packageName) {
     if (parentPath.endsWith('Release') && (name === '.deps' || name === 'obj.target')) {
       return true;
     }
-    if (packageName === 'canvas' && parentPath.endsWith('build/Release') &&
-        name === '.forge-meta') {
-      return true;
-    }
     if (index === 0 && name === 'src' &&
         (packageName === 'keytar' || packageName === 'keytar-prebuild')) {
       return true;
@@ -2134,7 +2130,7 @@ function collectArchivePackageFiles(packageRoot) {
   });
 }
 
-function archivePackageMatchesInstalled(archiveFiles, installedFiles, packageName) {
+function archivePackageMatchesInstalled(archiveFiles, installedFiles) {
   const archiveEntries = [...archiveFiles.keys()].sort();
   const installedEntries = [...installedFiles.keys()].sort();
   for (const entry of archiveEntries) {
@@ -2144,10 +2140,7 @@ function archivePackageMatchesInstalled(archiveFiles, installedFiles, packageNam
     }
   }
   const actualExtras = installedEntries.filter(entry => !archiveFiles.has(entry));
-  const expectedExtras = packageName === 'canvas'
-    ? [...APPROVED_CANVAS_PREBUILD_ENTRIES].sort()
-    : [];
-  return isDeepStrictEqual(actualExtras, expectedExtras);
+  return isDeepStrictEqual(actualExtras, []);
 }
 
 function packageEvidenceMapsEqual(left, right) {
@@ -2164,27 +2157,6 @@ function authenticatedPackageStateMatches(packageRoot, authenticated) {
   }
   const current = collectArchivePackageFiles(packageRoot);
   return current.valid && packageEvidenceMapsEqual(authenticated.authenticatedFiles, current.files);
-}
-
-function approvedCanvasPrebuildMatchesSnapshot(packageRoot, installedFiles, options) {
-  if (typeof options.canvasPrebuildVerifier === 'function') {
-    return options.canvasPrebuildVerifier(packageRoot, options.canvasPrebuild) === true;
-  }
-  if (typeof options.canvasPrebuild !== 'string') return false;
-  const execFileSync = typeof options.commandRunner === 'function'
-    ? (command, args) => {
-      const result = options.commandRunner(command, args);
-      if (!result || result.ok !== true) throw new Error('Canvas archive inspection failed.');
-      return result.stdout;
-    }
-    : undefined;
-  const approved = collectApprovedCanvasPrebuildDigests(options.canvasPrebuild, {
-    ...(execFileSync ? { execFileSync } : {}),
-  });
-  if (!approved.valid) return false;
-  return APPROVED_CANVAS_PREBUILD_ENTRIES.every(entry => (
-    installedFiles.has(entry) && approved.files.get(entry) === installedFiles.get(entry).rawDigest
-  ));
 }
 
 function authenticateInstalledPackageSnapshot(packageRoot, packageName, metadata, options = {}) {
@@ -2211,11 +2183,9 @@ function authenticateInstalledPackageSnapshot(packageRoot, packageName, metadata
       ))) {
     return invalid();
   }
-  const canvasMatches = () => packageName !== 'canvas' ||
-    approvedCanvasPrebuildMatchesSnapshot(packageRoot, installedInventory.files, options);
   if (typeof options.archiveVerifier === 'function') {
     const valid = options.archiveVerifier({ metadata, packageName, packageRoot }) === true &&
-      canvasMatches() && directoryIdentityMatches(packageRoot, rootIdentity);
+      directoryIdentityMatches(packageRoot, rootIdentity);
     return valid ? {
       authenticatedFiles: installedInventory.files,
       files: expectedInventory.files,
@@ -2268,10 +2238,9 @@ function authenticateInstalledPackageSnapshot(packageRoot, packageName, metadata
     const archiveMatches = archiveInventory.valid &&
       archivePackageMatchesInstalled(
         archiveInventory.files,
-        installedInventory.files,
-        packageName
+        installedInventory.files
       );
-    const valid = archiveMatches && canvasMatches() &&
+    const valid = archiveMatches &&
       directoryIdentityMatches(packageRoot, rootIdentity);
     return valid ? {
       authenticatedFiles: installedInventory.files,
@@ -2815,9 +2784,6 @@ function collectExpectedProductionPackages(sourceRoot, sourceManifest, options =
     if (!authenticated.valid) {
       return { valid: false, packages: new Map() };
     }
-    if (name === 'canvas' && !authenticated.files.has('build/Release/canvas.node')) {
-      return { valid: false, packages: new Map() };
-    }
     const manifest = authenticated.files.get('package.json')?.json;
     if (!isPlainObject(manifest) || manifest.name !== name || manifest.version !== version ||
         !dependencyTopologyMatchesManifest(manifest, metadata)) {
@@ -2847,62 +2813,153 @@ function collectExpectedProductionPackages(sourceRoot, sourceManifest, options =
 function collectActualUnpackedFiles(asarPath) {
   const root = `${asarPath}.unpacked`;
   const files = new Set();
-  if (!fs.existsSync(root)) return { valid: true, files };
+  const directories = new Set();
+  let rootMetadata;
   try {
-    const rootMetadata = fs.lstatSync(root);
-    if (rootMetadata.isSymbolicLink() || !rootMetadata.isDirectory()) return { valid: false, files };
+    rootMetadata = fs.lstatSync(root);
+  } catch (error) {
+    return error && error.code === 'ENOENT'
+      ? { valid: true, exists: false, files, directories }
+      : { valid: false, exists: false, files, directories };
+  }
+  try {
+    if (rootMetadata.isSymbolicLink() || !rootMetadata.isDirectory()) {
+      return { valid: false, exists: true, files, directories };
+    }
     const pending = [root];
     while (pending.length > 0) {
       const current = pending.pop();
       for (const name of fs.readdirSync(current).sort()) {
         const absolutePath = path.join(current, name);
         const metadata = fs.lstatSync(absolutePath);
-        if (metadata.isSymbolicLink()) return { valid: false, files: new Set() };
-        if (metadata.isDirectory()) {
-          pending.push(absolutePath);
-          continue;
-        }
+        if (metadata.isSymbolicLink()) return { valid: false, exists: true, files: new Set(), directories: new Set() };
         const relativePath = normalizeArchiveEntry(
           path.relative(root, absolutePath).split(path.sep).join('/')
         );
+        if (metadata.isDirectory()) {
+          if (!relativePath || (relativePath !== 'node_modules' && !relativePath.startsWith('node_modules/'))) {
+            return { valid: false, exists: true, files: new Set(), directories: new Set() };
+          }
+          directories.add(relativePath);
+          pending.push(absolutePath);
+          continue;
+        }
         if (!metadata.isFile() || !relativePath || !relativePath.startsWith('node_modules/')) {
-          return { valid: false, files: new Set() };
+          return { valid: false, exists: true, files: new Set(), directories: new Set() };
         }
         files.add(relativePath);
       }
     }
   } catch (error) {
-    return { valid: false, files: new Set() };
+    return { valid: false, exists: true, files: new Set(), directories: new Set() };
   }
-  return { valid: true, files };
+  return { valid: true, exists: true, files, directories };
+}
+
+function inspectRawAsarHeaderUnpacked(asar, asarPath) {
+  const unpackedFiles = new Set();
+  const unpackedDirs = new Set();
+  if (typeof asar.getRawHeader !== 'function') {
+    return { valid: true, hasUnpacked: false, unpackedFiles, unpackedDirs };
+  }
+  let header;
+  try {
+    const raw = asar.getRawHeader(asarPath);
+    if (isPlainObject(raw && raw.header)) {
+      header = raw.header;
+    } else if (raw && typeof raw.headerString === 'string') {
+      header = JSON.parse(raw.headerString);
+    } else {
+      return { valid: false, hasUnpacked: false, unpackedFiles, unpackedDirs };
+    }
+  } catch (error) {
+    return { valid: false, hasUnpacked: false, unpackedFiles, unpackedDirs };
+  }
+  if (!isPlainObject(header) || !isPlainObject(header.files) || Boolean(header.unpacked)) {
+    return { valid: false, hasUnpacked: false, unpackedFiles, unpackedDirs };
+  }
+  let hasUnpacked = false;
+  const pending = [{ node: header, prefix: '' }];
+  while (pending.length > 0) {
+    const current = pending.pop();
+    for (const [name, child] of Object.entries(current.node.files)) {
+      if (!name || name === '.' || name === '..' || name.includes('/') ||
+          name.includes('\\') || name.includes('\0') || !isPlainObject(child)) {
+        return { valid: false, hasUnpacked: false, unpackedFiles: new Set(), unpackedDirs: new Set() };
+      }
+      const relativePath = current.prefix ? `${current.prefix}/${name}` : name;
+      const isDependencyPath = relativePath === 'node_modules' ||
+        relativePath.startsWith('node_modules/');
+      const isUnpacked = Boolean(child.unpacked);
+      if (isUnpacked) {
+        hasUnpacked = true;
+        if (!isDependencyPath) {
+          return { valid: false, hasUnpacked: false, unpackedFiles: new Set(), unpackedDirs: new Set() };
+        }
+      }
+      if (Object.hasOwn(child, 'link')) {
+        if (typeof child.link !== 'string' || Object.hasOwn(child, 'files') ||
+            isDependencyPath || isUnpacked) {
+          return { valid: false, hasUnpacked: false, unpackedFiles: new Set(), unpackedDirs: new Set() };
+        }
+      } else if (Object.hasOwn(child, 'files')) {
+        if (!isPlainObject(child.files)) {
+          return { valid: false, hasUnpacked: false, unpackedFiles: new Set(), unpackedDirs: new Set() };
+        }
+        if (isUnpacked) unpackedDirs.add(relativePath);
+        pending.push({ node: child, prefix: relativePath });
+      } else if (isUnpacked) {
+        unpackedFiles.add(relativePath);
+      }
+    }
+  }
+  return { valid: true, hasUnpacked, unpackedFiles, unpackedDirs };
 }
 
 function collectPackagedDependencyFiles(asar, asarPath) {
   const files = new Map();
   const integrityBlockSizes = new Map();
+  const seenEntries = new Set();
   const unpackedFiles = new Set();
+  const unpackedDirs = new Set();
+  const rawHeader = inspectRawAsarHeaderUnpacked(asar, asarPath);
+  if (!rawHeader.valid) return { valid: false, files: new Map() };
+  let hasUnpackedHeaderEntry = rawHeader.hasUnpacked;
+  for (const file of rawHeader.unpackedFiles) unpackedFiles.add(file);
+  for (const dir of rawHeader.unpackedDirs) unpackedDirs.add(dir);
   try {
     for (const entry of asar.listPackage(asarPath)) {
       const normalized = normalizeArchiveEntry(entry);
-      if (!normalized) return { valid: false, files };
-      if (normalized !== 'node_modules' && !normalized.startsWith('node_modules/')) continue;
+      if (!normalized || seenEntries.has(normalized)) return { valid: false, files: new Map() };
+      seenEntries.add(normalized);
       const metadata = asar.statFile(asarPath, normalized, false);
+      const isUnpacked = Boolean(metadata && metadata.unpacked);
+      if (isUnpacked) hasUnpackedHeaderEntry = true;
+      if (normalized !== 'node_modules' && !normalized.startsWith('node_modules/')) {
+        if (isUnpacked) return { valid: false, files: new Map() };
+        continue;
+      }
       if (metadata && metadata.link) return { valid: false, files: new Map() };
-      if (metadata && metadata.files) continue;
+      if (metadata && metadata.files) {
+        if (isUnpacked) unpackedDirs.add(normalized);
+        continue;
+      }
       if (files.has(normalized)) return { valid: false, files: new Map() };
       files.set(normalized, Buffer.from(asar.extractFile(asarPath, normalized)));
       if (Number.isSafeInteger(metadata?.integrity?.blockSize) &&
           metadata.integrity.blockSize >= 1) {
         integrityBlockSizes.set(normalized, metadata.integrity.blockSize);
       }
-      if (metadata && metadata.unpacked === true) unpackedFiles.add(normalized);
+      if (isUnpacked) unpackedFiles.add(normalized);
     }
   } catch (error) {
     return { valid: false, files: new Map() };
   }
   const actualUnpacked = collectActualUnpackedFiles(asarPath);
   if (!actualUnpacked.valid ||
-      !isDeepStrictEqual([...actualUnpacked.files].sort(), [...unpackedFiles].sort())) {
+      (!actualUnpacked.exists && hasUnpackedHeaderEntry) ||
+      !isDeepStrictEqual([...actualUnpacked.files].sort(), [...unpackedFiles].sort()) ||
+      [...unpackedDirs].some(dir => !actualUnpacked.directories.has(dir))) {
     return { valid: false, files: new Map() };
   }
   return { valid: files.size > 0, files, integrityBlockSizes };
@@ -3690,8 +3747,6 @@ function collectSourceBinding(appPath, commandRunner, options = {}) {
       sourceManifest,
       {
         arch: options.arch,
-        canvasPrebuild: options.canvasPrebuild,
-        canvasPrebuildVerifier: options.canvasPrebuildVerifier,
         commandRunner: options.nativeCommandRunner || commandRunner,
         nativeFileMatcher: options.nativeFileMatcher,
         npmCacheRoot: options.npmCacheRoot,
@@ -3912,8 +3967,6 @@ async function collectReleaseEvidenceFromSnapshot(appPath, options = {}) {
   const sourceBinding = collectSourceBinding(resolvedAppPath, commandRunner, {
     asar,
     arch: options.arch,
-    canvasPrebuild: options.canvasPrebuild,
-    canvasPrebuildVerifier: options.canvasPrebuildVerifier,
     nativeFileMatcher: options.nativeFileMatcher,
     nativeCommandRunner: options.nativeCommandRunner,
     npmCacheRoot: options.npmCacheRoot,
@@ -4110,7 +4163,6 @@ async function collectReleaseEvidence(appPath, options = {}) {
 function parseCliArguments(argv) {
   const parsed = {
     appPath: null,
-    canvasPrebuild: null,
     electronArchive: null,
     expectedAppId: null,
     expectedExecutableName: null,
@@ -4154,15 +4206,6 @@ function parseCliArguments(argv) {
         throw createVerificationError('Electron proof archive must be an absolute path.', 2);
       }
       parsed.electronArchive = path.resolve(electronArchive);
-      index += 1;
-      continue;
-    }
-    if (argument === '--canvas-prebuild') {
-      const canvasPrebuild = argv[index + 1];
-      if (!canvasPrebuild || !path.isAbsolute(canvasPrebuild)) {
-        throw createVerificationError('Canvas proof archive must be an absolute path.', 2);
-      }
-      parsed.canvasPrebuild = path.resolve(canvasPrebuild);
       index += 1;
       continue;
     }
@@ -4211,9 +4254,6 @@ function parseCliArguments(argv) {
   if (!parsed.electronArchive) {
     throw createVerificationError('An authenticated Electron proof archive is required.', 2);
   }
-  if (!parsed.canvasPrebuild) {
-    throw createVerificationError('An authenticated Canvas proof archive is required.', 2);
-  }
   if (parsed.requireNotarization && !parsed.expectedRevision) {
     throw createVerificationError('Public release verification requires an approved commit revision.', 2);
   }
@@ -4243,7 +4283,6 @@ async function runCli(argv = process.argv.slice(2), dependencies = {}) {
     const expectedExecutableName = cli.expectedExecutableName || packageJson.productName;
     const evidence = await (dependencies.collectEvidence || collectReleaseEvidence)(cli.appPath, {
       asar: dependencies.asar,
-      canvasPrebuild: cli.canvasPrebuild,
       electronArchive: cli.electronArchive,
       expectedAppId,
       expectedExecutableName,
@@ -4288,7 +4327,6 @@ if (require.main === module) {
 }
 
 module.exports = {
-  APPROVED_CANVAS_PREBUILD_ENTRIES,
   EXPECTED_ARCHITECTURE,
   EXTERNAL_SOURCE_BOUND_ENTRIES,
   EXPECTED_FUSES,
@@ -4312,6 +4350,7 @@ module.exports = {
   authenticateVerifierToolchain,
   canonicalNativeDigestFromBytes,
   collectNativeHelperEvidence,
+  collectPackagedDependencyFiles,
   compileNativeHelper,
   collectElectronRuntimeEvidence,
   collectReachableProductionLockPaths,

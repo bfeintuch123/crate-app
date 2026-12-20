@@ -12,7 +12,6 @@
   },
   "dependencies": {
     "ag-psd": "31.0.3",
-    "canvas": "^3.2.1",
     "chokidar": "4.0.3",
     "electron-store": "^8.2.0",
     "jose": "6.2.12",
