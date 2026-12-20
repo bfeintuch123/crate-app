@@ -437,6 +437,39 @@ test('stopping last-used polling before the first poll leaves no timer, and a re
   assert.deepEqual(f.polls, [15000]);
 });
 
+test('last-used polling drops earlier path resolutions before awaiting a locator refresh', async () => {
+  const alias = '/synthetic/Desktop/alias.png', candidate = '/synthetic/Desktop/new.png';
+  const project = { watchStartedAt: 1000, files: [{ path: alias }], pendingFiles: [], workingSourceLocators: {} };
+  const lookups = [], staged = [];
+  let target = '/synthetic/Desktop/old.png';
+  const context = vm.createContext({
+    path, Date, console: { error: message => assert.fail(message) }, captureAccountCurrent: () => () => true,
+    os: { homedir: () => '/synthetic' }, fs: { existsSync: () => true, realpathSync: { native(file) {
+      if (file !== alias) return file;
+      lookups.push(target);
+      return target;
+    } } },
+    designAppRunningCache: new Map([[PROJECT, true]]), isActiveWatchingProject: () => true,
+    getProjectByIdFast: () => project, appendICloudWorkspaceScanDirs: dirs => dirs,
+    getKnownPackageOutputPaths: () => [], isAutoCaptureExcludedPath: () => false,
+    execFileAsync: async () => ({ stdout: Buffer.from(candidate + '\0') }),
+    refreshWorkingSourceLocators: async () => { await settle(); target = candidate; },
+    mutateProject: (_id, mutate) => mutate(project),
+    getTrackedFileDedupKey: (file, resolve) => resolve(file.path),
+    stageLiveObservedFile: (_project, file, _options, getIndex) => {
+      staged.push(getIndex().acceptedKeys.has(context.normalizeTrackedFilePath(file.path)));
+      return { changed: false };
+    },
+  });
+  vm.runInContext([constant('PRIMARY_DESIGN_EXTENSIONS'), constant('LSOF_IMAGE_EXTENSIONS'),
+    ...['normalizeTrackedFilePath', 'getNormalizedPathSet', 'createLiveObservedFileStageContext',
+      'createLiveObservedFileStageIndex', 'updateLiveObservedFileStageIndex', 'pollLastUsedForProjectCore'].map(fn),
+  ].join('\n'), context);
+  await context.pollLastUsedForProjectCore(PROJECT);
+  assert.deepEqual(lookups, ['/synthetic/Desktop/old.png', candidate]);
+  assert.deepEqual(staged, [true]);
+});
+
 test('last-used polling reads NUL-delimited Spotlight output and keeps every path exact', async () => {
   const expected = ['/synthetic/Desktop/two  spaces .d/ logo.png', '/synthetic/Desktop/line\nbreak.png',
     '/synthetic/Desktop/ leading/\n/caf\u00e9.psd'];
