@@ -16,10 +16,6 @@ const {
   resolveAsarPath,
   verifyPackagedAppContents,
 } = require('./verify-app-contents');
-const {
-  APPROVED_CANVAS_PREBUILD_FILES,
-  collectApprovedCanvasPrebuildDigests,
-} = require('./install-approved-canvas-prebuild');
 
 const EXPECTED_FUSES = Object.freeze({
   RunAsNode: false,
@@ -59,9 +55,6 @@ const APPROVED_UNIVERSAL_MACHO = Object.freeze({
     'x86_64',
   ]),
 });
-const APPROVED_CANVAS_PREBUILD_ENTRIES = Object.freeze([
-  ...APPROVED_CANVAS_PREBUILD_FILES,
-]);
 
 const EXPECTED_RUNTIME_ENTITLEMENTS = Object.freeze([
   'com.apple.security.cs.allow-jit',
@@ -1813,10 +1806,6 @@ function dependencyPathIsExcluded(relativePath, packageName) {
     if (parentPath.endsWith('Release') && (name === '.deps' || name === 'obj.target')) {
       return true;
     }
-    if (packageName === 'canvas' && parentPath.endsWith('build/Release') &&
-        name === '.forge-meta') {
-      return true;
-    }
     if (index === 0 && name === 'src' &&
         (packageName === 'keytar' || packageName === 'keytar-prebuild')) {
       return true;
@@ -2134,7 +2123,7 @@ function collectArchivePackageFiles(packageRoot) {
   });
 }
 
-function archivePackageMatchesInstalled(archiveFiles, installedFiles, packageName) {
+function archivePackageMatchesInstalled(archiveFiles, installedFiles) {
   const archiveEntries = [...archiveFiles.keys()].sort();
   const installedEntries = [...installedFiles.keys()].sort();
   for (const entry of archiveEntries) {
@@ -2144,10 +2133,7 @@ function archivePackageMatchesInstalled(archiveFiles, installedFiles, packageNam
     }
   }
   const actualExtras = installedEntries.filter(entry => !archiveFiles.has(entry));
-  const expectedExtras = packageName === 'canvas'
-    ? [...APPROVED_CANVAS_PREBUILD_ENTRIES].sort()
-    : [];
-  return isDeepStrictEqual(actualExtras, expectedExtras);
+  return isDeepStrictEqual(actualExtras, []);
 }
 
 function packageEvidenceMapsEqual(left, right) {
@@ -2164,27 +2150,6 @@ function authenticatedPackageStateMatches(packageRoot, authenticated) {
   }
   const current = collectArchivePackageFiles(packageRoot);
   return current.valid && packageEvidenceMapsEqual(authenticated.authenticatedFiles, current.files);
-}
-
-function approvedCanvasPrebuildMatchesSnapshot(packageRoot, installedFiles, options) {
-  if (typeof options.canvasPrebuildVerifier === 'function') {
-    return options.canvasPrebuildVerifier(packageRoot, options.canvasPrebuild) === true;
-  }
-  if (typeof options.canvasPrebuild !== 'string') return false;
-  const execFileSync = typeof options.commandRunner === 'function'
-    ? (command, args) => {
-      const result = options.commandRunner(command, args);
-      if (!result || result.ok !== true) throw new Error('Canvas archive inspection failed.');
-      return result.stdout;
-    }
-    : undefined;
-  const approved = collectApprovedCanvasPrebuildDigests(options.canvasPrebuild, {
-    ...(execFileSync ? { execFileSync } : {}),
-  });
-  if (!approved.valid) return false;
-  return APPROVED_CANVAS_PREBUILD_ENTRIES.every(entry => (
-    installedFiles.has(entry) && approved.files.get(entry) === installedFiles.get(entry).rawDigest
-  ));
 }
 
 function authenticateInstalledPackageSnapshot(packageRoot, packageName, metadata, options = {}) {
@@ -2211,11 +2176,9 @@ function authenticateInstalledPackageSnapshot(packageRoot, packageName, metadata
       ))) {
     return invalid();
   }
-  const canvasMatches = () => packageName !== 'canvas' ||
-    approvedCanvasPrebuildMatchesSnapshot(packageRoot, installedInventory.files, options);
   if (typeof options.archiveVerifier === 'function') {
     const valid = options.archiveVerifier({ metadata, packageName, packageRoot }) === true &&
-      canvasMatches() && directoryIdentityMatches(packageRoot, rootIdentity);
+      directoryIdentityMatches(packageRoot, rootIdentity);
     return valid ? {
       authenticatedFiles: installedInventory.files,
       files: expectedInventory.files,
@@ -2268,10 +2231,9 @@ function authenticateInstalledPackageSnapshot(packageRoot, packageName, metadata
     const archiveMatches = archiveInventory.valid &&
       archivePackageMatchesInstalled(
         archiveInventory.files,
-        installedInventory.files,
-        packageName
+        installedInventory.files
       );
-    const valid = archiveMatches && canvasMatches() &&
+    const valid = archiveMatches &&
       directoryIdentityMatches(packageRoot, rootIdentity);
     return valid ? {
       authenticatedFiles: installedInventory.files,
@@ -2813,9 +2775,6 @@ function collectExpectedProductionPackages(sourceRoot, sourceManifest, options =
       sealForPackaging: true,
     });
     if (!authenticated.valid) {
-      return { valid: false, packages: new Map() };
-    }
-    if (name === 'canvas' && !authenticated.files.has('build/Release/canvas.node')) {
       return { valid: false, packages: new Map() };
     }
     const manifest = authenticated.files.get('package.json')?.json;
@@ -3690,8 +3649,6 @@ function collectSourceBinding(appPath, commandRunner, options = {}) {
       sourceManifest,
       {
         arch: options.arch,
-        canvasPrebuild: options.canvasPrebuild,
-        canvasPrebuildVerifier: options.canvasPrebuildVerifier,
         commandRunner: options.nativeCommandRunner || commandRunner,
         nativeFileMatcher: options.nativeFileMatcher,
         npmCacheRoot: options.npmCacheRoot,
@@ -3912,8 +3869,6 @@ async function collectReleaseEvidenceFromSnapshot(appPath, options = {}) {
   const sourceBinding = collectSourceBinding(resolvedAppPath, commandRunner, {
     asar,
     arch: options.arch,
-    canvasPrebuild: options.canvasPrebuild,
-    canvasPrebuildVerifier: options.canvasPrebuildVerifier,
     nativeFileMatcher: options.nativeFileMatcher,
     nativeCommandRunner: options.nativeCommandRunner,
     npmCacheRoot: options.npmCacheRoot,
@@ -4110,7 +4065,6 @@ async function collectReleaseEvidence(appPath, options = {}) {
 function parseCliArguments(argv) {
   const parsed = {
     appPath: null,
-    canvasPrebuild: null,
     electronArchive: null,
     expectedAppId: null,
     expectedExecutableName: null,
@@ -4154,15 +4108,6 @@ function parseCliArguments(argv) {
         throw createVerificationError('Electron proof archive must be an absolute path.', 2);
       }
       parsed.electronArchive = path.resolve(electronArchive);
-      index += 1;
-      continue;
-    }
-    if (argument === '--canvas-prebuild') {
-      const canvasPrebuild = argv[index + 1];
-      if (!canvasPrebuild || !path.isAbsolute(canvasPrebuild)) {
-        throw createVerificationError('Canvas proof archive must be an absolute path.', 2);
-      }
-      parsed.canvasPrebuild = path.resolve(canvasPrebuild);
       index += 1;
       continue;
     }
@@ -4211,9 +4156,6 @@ function parseCliArguments(argv) {
   if (!parsed.electronArchive) {
     throw createVerificationError('An authenticated Electron proof archive is required.', 2);
   }
-  if (!parsed.canvasPrebuild) {
-    throw createVerificationError('An authenticated Canvas proof archive is required.', 2);
-  }
   if (parsed.requireNotarization && !parsed.expectedRevision) {
     throw createVerificationError('Public release verification requires an approved commit revision.', 2);
   }
@@ -4243,7 +4185,6 @@ async function runCli(argv = process.argv.slice(2), dependencies = {}) {
     const expectedExecutableName = cli.expectedExecutableName || packageJson.productName;
     const evidence = await (dependencies.collectEvidence || collectReleaseEvidence)(cli.appPath, {
       asar: dependencies.asar,
-      canvasPrebuild: cli.canvasPrebuild,
       electronArchive: cli.electronArchive,
       expectedAppId,
       expectedExecutableName,
@@ -4288,7 +4229,6 @@ if (require.main === module) {
 }
 
 module.exports = {
-  APPROVED_CANVAS_PREBUILD_ENTRIES,
   EXPECTED_ARCHITECTURE,
   EXTERNAL_SOURCE_BOUND_ENTRIES,
   EXPECTED_FUSES,

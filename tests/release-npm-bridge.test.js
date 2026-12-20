@@ -102,7 +102,7 @@ function archiveFixture(t) {
   const scripts = path.join(root, 'scripts');
   fs.mkdirSync(scripts);
   for (const name of ['run-electron-builder-release.js', 'verify-macos-release-app.js',
-    'patch-helper-info-plists.js', 'verify-app-contents.js', 'install-approved-canvas-prebuild.js']) {
+    'patch-helper-info-plists.js', 'verify-app-contents.js']) {
     fs.copyFileSync(path.join(__dirname, '..', 'scripts', name), path.join(scripts, name));
   }
   const launcher = require(path.join(scripts, 'run-electron-builder-release.js'));

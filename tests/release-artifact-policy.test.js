@@ -8,10 +8,6 @@ const path = require('node:path');
 const test = require('node:test');
 const debug = require('debug');
 
-const {
-  APPROVED_CANVAS_PREBUILD,
-} = require('../scripts/install-approved-canvas-prebuild');
-
 const afterPack = require('../scripts/patch-helper-info-plists');
 const {
   NOTARYTOOL_KEYCHAIN_PROFILE,
@@ -19,7 +15,6 @@ const {
 } = require('../scripts/notarize');
 const packageJson = require('../package.json');
 const {
-  APPROVED_CANVAS_PREBUILD_ENTRIES,
   EXTERNAL_SOURCE_BOUND_ENTRIES,
   EXPECTED_ARCHITECTURE,
   EXPECTED_FUSES,
@@ -203,46 +198,6 @@ const REVIEWED_EXTERNAL_SOURCE_BOUND_ENTRIES = Object.freeze([
     artifact: 'Contents/Resources/icon.icns',
     source: 'assets/icon.icns',
   }),
-]);
-const REVIEWED_CANVAS_PREBUILD_OUTPUTS = Object.freeze([
-  'build/Release/canvas.node',
-  'build/Release/libX11.6.dylib',
-  'build/Release/libXau.6.dylib',
-  'build/Release/libXdmcp.6.dylib',
-  'build/Release/libXext.6.dylib',
-  'build/Release/libXrender.1.dylib',
-  'build/Release/libcairo-gobject.2.dylib',
-  'build/Release/libcairo.2.dylib',
-  'build/Release/libfontconfig.1.dylib',
-  'build/Release/libfreetype.6.dylib',
-  'build/Release/libfribidi.0.dylib',
-  'build/Release/libgdk_pixbuf-2.0.0.dylib',
-  'build/Release/libgif.7.2.0.dylib',
-  'build/Release/libgio-2.0.0.dylib',
-  'build/Release/libglib-2.0.0.dylib',
-  'build/Release/libgmodule-2.0.0.dylib',
-  'build/Release/libgobject-2.0.0.dylib',
-  'build/Release/libgraphite2.3.2.1.dylib',
-  'build/Release/libharfbuzz.0.dylib',
-  'build/Release/libintl.8.dylib',
-  'build/Release/libjpeg.8.3.2.dylib',
-  'build/Release/libpango-1.0.0.dylib',
-  'build/Release/libpangocairo-1.0.0.dylib',
-  'build/Release/libpangoft2-1.0.0.dylib',
-  'build/Release/libpcre2-8.0.dylib',
-  'build/Release/libpixman-1.0.dylib',
-  'build/Release/libpng16.16.dylib',
-  'build/Release/librsvg-2.2.dylib',
-  'build/Release/libxcb-render.0.0.0.dylib',
-  'build/Release/libxcb-shm.0.0.0.dylib',
-  'build/Release/libxcb.1.1.0.dylib',
-]);
-const REVIEWED_CANVAS_PREBUILD_METADATA = Object.freeze([
-  'build/Makefile',
-  'build/binding.Makefile',
-  'build/canvas.target.mk',
-  'build/config.gypi',
-  'build/gyp-mac-tool',
 ]);
 
 function workflowRunsByStepName(workflow) {
@@ -463,10 +418,6 @@ test('release policy allowlists match the independent reviewed snapshot', () => 
   assert.deepEqual(EXPECTED_PRIVACY_USAGE_KEYS, REVIEWED_PRIVACY_USAGE_KEYS);
   assert.deepEqual(SOURCE_BOUND_ENTRIES, REVIEWED_SOURCE_BOUND_ENTRIES);
   assert.deepEqual(EXTERNAL_SOURCE_BOUND_ENTRIES, REVIEWED_EXTERNAL_SOURCE_BOUND_ENTRIES);
-  assert.deepEqual(
-    [...APPROVED_CANVAS_PREBUILD_ENTRIES].sort(),
-    [...REVIEWED_CANVAS_PREBUILD_OUTPUTS, ...REVIEWED_CANVAS_PREBUILD_METADATA].sort()
-  );
 });
 
 test('package transaction worker preserves the disabled RunAsNode boundary', () => {
@@ -2815,6 +2766,16 @@ test('installed dependency bytes are authenticated against the lockfile tarball'
 
   const fixtureRoot = fs.mkdtempSync('/tmp/crate-lock-archive-drift-');
   try {
+    const copiedExtraRoot = path.join(fixtureRoot, 'yargs-extra');
+    fs.cpSync(packageRoot, copiedExtraRoot, { recursive: true });
+    const unexpectedNative = path.join(copiedExtraRoot, 'build', 'Release', 'unexpected.node');
+    fs.mkdirSync(path.dirname(unexpectedNative), { recursive: true });
+    fs.writeFileSync(unexpectedNative, 'unexpected native addon');
+    assert.equal(
+      installedPackageMatchesLockArchive(copiedExtraRoot, 'yargs', metadata),
+      false
+    );
+
     const copiedPackageRoot = path.join(fixtureRoot, 'yargs');
     fs.cpSync(packageRoot, copiedPackageRoot, { recursive: true });
     fs.appendFileSync(path.join(copiedPackageRoot, 'index.cjs'), '\n// substituted\n');
@@ -2824,63 +2785,6 @@ test('installed dependency bytes are authenticated against the lockfile tarball'
     );
   } finally {
     fs.rmSync(fixtureRoot, { recursive: true, force: true });
-  }
-
-  const canvasMetadata = lockfile.packages['node_modules/canvas'];
-  const canvasRoot = path.join(ROOT, 'node_modules', 'canvas');
-  const canvasFixtureRoot = fs.mkdtempSync('/tmp/crate-canvas-rebuild-proof-');
-  try {
-    const copiedCanvasRoot = path.join(canvasFixtureRoot, 'canvas');
-    fs.cpSync(canvasRoot, copiedCanvasRoot, { recursive: true });
-    fs.rmSync(path.join(copiedCanvasRoot, 'build'), { recursive: true, force: true });
-    for (const entry of APPROVED_CANVAS_PREBUILD_ENTRIES) {
-      const outputPath = path.join(copiedCanvasRoot, ...entry.split('/'));
-      fs.mkdirSync(path.dirname(outputPath), { recursive: true });
-      fs.writeFileSync(outputPath, `reviewed rebuild output for ${entry}`);
-    }
-    assert.equal(
-      installedPackageMatchesLockArchive(copiedCanvasRoot, 'canvas', canvasMetadata, {
-        canvasPrebuild: '/tmp/authenticated-canvas-prebuild.tar.gz',
-        canvasPrebuildVerifier: () => true,
-      }),
-      true
-    );
-    assert.equal(
-      installedPackageMatchesLockArchive(copiedCanvasRoot, 'canvas', canvasMetadata),
-      false
-    );
-    const requiredOutput = path.join(copiedCanvasRoot, 'build', 'Release', 'canvas.node');
-    fs.rmSync(requiredOutput);
-    assert.equal(
-      installedPackageMatchesLockArchive(copiedCanvasRoot, 'canvas', canvasMetadata, {
-        canvasPrebuild: '/tmp/authenticated-canvas-prebuild.tar.gz',
-        canvasPrebuildVerifier: () => true,
-      }),
-      false
-    );
-    fs.writeFileSync(requiredOutput, 'reviewed rebuild output for canvas.node');
-    fs.writeFileSync(path.join(copiedCanvasRoot, 'build', 'Release', 'unexpected.js'), 'unsafe');
-    assert.equal(
-      installedPackageMatchesLockArchive(copiedCanvasRoot, 'canvas', canvasMetadata, {
-        canvasPrebuild: '/tmp/authenticated-canvas-prebuild.tar.gz',
-        canvasPrebuildVerifier: () => true,
-      }),
-      false
-    );
-    fs.rmSync(path.join(copiedCanvasRoot, 'build', 'Release', 'unexpected.js'));
-    fs.writeFileSync(path.join(copiedCanvasRoot, 'build', 'Release', 'unexpected.dylib'), 'unsafe');
-    assert.equal(
-      installedPackageMatchesLockArchive(copiedCanvasRoot, 'canvas', canvasMetadata),
-      false
-    );
-    fs.rmSync(path.join(copiedCanvasRoot, 'build', 'Release', 'unexpected.dylib'));
-    fs.appendFileSync(path.join(copiedCanvasRoot, 'index.js'), '\n// source drift\n');
-    assert.equal(
-      installedPackageMatchesLockArchive(copiedCanvasRoot, 'canvas', canvasMetadata),
-      false
-    );
-  } finally {
-    fs.rmSync(canvasFixtureRoot, { recursive: true, force: true });
   }
 });
 
@@ -3184,38 +3088,22 @@ test('Electron runtime proof binds the dev dependency archive and packaged paylo
   }
 });
 
-test('Canvas prebuild exception is limited to the reviewed official archive inventory', () => {
-  assert.equal(Object.isFrozen(APPROVED_CANVAS_PREBUILD_ENTRIES), true);
-  assert.equal(APPROVED_CANVAS_PREBUILD_ENTRIES.includes('build/Release/canvas.node'), true);
-  assert.equal(APPROVED_CANVAS_PREBUILD_ENTRIES.includes('build/Release/libcairo.2.dylib'), true);
-  assert.equal(APPROVED_CANVAS_PREBUILD_ENTRIES.includes('build/Makefile'), true);
-  assert.equal(APPROVED_CANVAS_PREBUILD_ENTRIES.includes('build/Release/.forge-meta'), false);
-  for (const unsafeEntry of [
-    'build/generated.o',
-    'build/Release/postinstall.js',
-    'build/Release/unexpected.dylib',
-    'build/Debug/canvas.node',
-  ]) {
-    assert.equal(APPROVED_CANVAS_PREBUILD_ENTRIES.includes(unsafeEntry), false);
-  }
-});
-
-test('packaged Canvas native output must match the authenticated prebuild', () => {
-  const fixtureRoot = fs.mkdtempSync('/tmp/crate-canvas-native-match-');
+test('packaged native output must match the authenticated binary', () => {
+  const fixtureRoot = fs.mkdtempSync('/tmp/crate-native-match-');
   try {
-    const sourcePath = path.join(fixtureRoot, 'canvas.node');
+    const sourcePath = path.join(fixtureRoot, 'addon.node');
     fs.writeFileSync(sourcePath, 'authenticated-prebuild');
     const expectedPackage = {
-      files: new Map([['build/Release/canvas.node', {
+      files: new Map([['build/Release/addon.node', {
         kind: 'native-custom',
         rawDigest: crypto.createHash('sha256').update('authenticated-prebuild').digest('hex'),
       }]]),
     };
     const matching = new Map([
-      ['build/Release/canvas.node', Buffer.from('authenticated-prebuild')],
+      ['build/Release/addon.node', Buffer.from('authenticated-prebuild')],
     ]);
     const substituted = new Map([
-      ['build/Release/canvas.node', Buffer.from('substituted-signed-code')],
+      ['build/Release/addon.node', Buffer.from('substituted-signed-code')],
     ]);
     const options = {
       nativeFileMatcher(packagedBytes, evidence) {
@@ -4237,7 +4125,6 @@ test('code-signature metadata parser captures only policy inputs', () => {
 test('CLI requires notarization by default and makes QA bypass explicit', () => {
   const revision = 'b'.repeat(40);
   const proofRoot = '/tmp/crate-release-proof-source';
-  const canvasPrebuild = '/tmp/canvas-v3.2.1-napi-v7-darwin-arm64.tar.gz';
   const electronArchive = '/tmp/electron-v42.9.0-darwin-arm64.zip';
   assert.equal(require('../package.json').build.appId, PUBLIC_APP_ID);
   assert.equal(expectedTeamIdentifier(), PUBLIC_TEAM_ID);
@@ -4246,8 +4133,6 @@ test('CLI requires notarization by default and makes QA bypass explicit', () => 
       '/tmp/Crate.app',
       '--electron-archive',
       electronArchive,
-      '--canvas-prebuild',
-      canvasPrebuild,
       '--source-root',
       proofRoot,
     ]),
@@ -4257,15 +4142,12 @@ test('CLI requires notarization by default and makes QA bypass explicit', () => 
     '/tmp/Crate.app',
     '--electron-archive',
     electronArchive,
-    '--canvas-prebuild',
-    canvasPrebuild,
     '--expected-revision',
     revision,
     '--source-root',
     proofRoot,
   ]), {
     appPath: '/tmp/Crate.app',
-    canvasPrebuild,
     electronArchive,
     expectedAppId: null,
     expectedExecutableName: null,
@@ -4279,8 +4161,6 @@ test('CLI requires notarization by default and makes QA bypass explicit', () => 
     '--allow-unnotarized',
     '--electron-archive',
     electronArchive,
-    '--canvas-prebuild',
-    canvasPrebuild,
     '--expected-app-id',
     'com.crate.app.qa',
     '--expected-executable-name',
@@ -4290,7 +4170,6 @@ test('CLI requires notarization by default and makes QA bypass explicit', () => 
     '--json',
   ]), {
     appPath: '/tmp/Crate QA.app',
-    canvasPrebuild,
     electronArchive,
     expectedAppId: 'com.crate.app.qa',
     expectedExecutableName: 'Crate QA',
@@ -4304,8 +4183,6 @@ test('CLI requires notarization by default and makes QA bypass explicit', () => 
       '/tmp/Other.app',
       '--electron-archive',
       electronArchive,
-      '--canvas-prebuild',
-      canvasPrebuild,
       '--expected-app-id',
       'com.example.other',
       '--expected-executable-name',
@@ -4320,8 +4197,6 @@ test('CLI requires notarization by default and makes QA bypass explicit', () => 
       '/tmp/Crate.app',
       '--electron-archive',
       electronArchive,
-      '--canvas-prebuild',
-      canvasPrebuild,
       '--expected-revision',
       'not-a-commit',
       '--source-root',
@@ -4334,8 +4209,6 @@ test('CLI requires notarization by default and makes QA bypass explicit', () => 
       '/tmp/Crate.app',
       '--electron-archive',
       electronArchive,
-      '--canvas-prebuild',
-      canvasPrebuild,
       '--expected-revision',
       revision,
     ]),
@@ -4356,8 +4229,6 @@ test('CLI requires notarization by default and makes QA bypass explicit', () => 
       '/tmp/Crate.app',
       '--electron-archive',
       'electron.zip',
-      '--canvas-prebuild',
-      canvasPrebuild,
       '--expected-revision',
       revision,
       '--source-root',
@@ -4371,8 +4242,6 @@ test('CLI requires notarization by default and makes QA bypass explicit', () => 
       '--allow-unnotarized',
       '--electron-archive',
       electronArchive,
-      '--canvas-prebuild',
-      canvasPrebuild,
       '--expected-app-id',
       'com.crate.app.qa',
       '--source-root',
@@ -4385,8 +4254,6 @@ test('CLI requires notarization by default and makes QA bypass explicit', () => 
       '/tmp/Crate.app',
       '--electron-archive',
       electronArchive,
-      '--canvas-prebuild',
-      canvasPrebuild,
       '--expected-executable-name',
       'Renamed Crate',
       '--expected-revision',
@@ -4401,12 +4268,14 @@ test('CLI requires notarization by default and makes QA bypass explicit', () => 
       '/tmp/Crate.app',
       '--electron-archive',
       electronArchive,
+      '--canvas-prebuild',
+      '/tmp/canvas.tar.gz',
       '--expected-revision',
       revision,
       '--source-root',
       proofRoot,
     ]),
-    /authenticated Canvas proof archive/u
+    /Unknown verifier option/u
   );
 });
 
@@ -4444,8 +4313,6 @@ test('CLI wiring propagates release mode, revision, proof output, and exit statu
     '/tmp/Crate.app',
     '--electron-archive',
     '/tmp/electron.zip',
-    '--canvas-prebuild',
-    '/tmp/canvas.tar.gz',
     '--expected-revision',
     revision,
     '--source-root',
@@ -4455,7 +4322,6 @@ test('CLI wiring propagates release mode, revision, proof output, and exit statu
   assert.equal(releaseRun.exitCode, 0);
   assert.equal(releaseRun.result.proof.releaseReady, true);
   assert.equal(calls[0].collectOptions.requireNotarization, true);
-  assert.equal(calls[0].collectOptions.canvasPrebuild, '/tmp/canvas.tar.gz');
   assert.equal(calls[0].evaluation.options.expectedRevision, revision);
   assert.equal(JSON.parse(outputs[0]).releaseReady, true);
 
@@ -4464,8 +4330,6 @@ test('CLI wiring propagates release mode, revision, proof output, and exit statu
     '--allow-unnotarized',
     '--electron-archive',
     '/tmp/electron.zip',
-    '--canvas-prebuild',
-    '/tmp/canvas.tar.gz',
     '--expected-app-id',
     'com.crate.app.qa',
     '--expected-executable-name',
@@ -4739,7 +4603,6 @@ test('CI source gate is least privilege, pinned, sharded with coverage proof, an
     '          node --check scripts/ci-chrome.js',
     '          node --check scripts/ci-shard-plan.js',
     '          node --check scripts/ci-syntax-check.js',
-    '          node --check scripts/install-approved-canvas-prebuild.js',
     '          node --check scripts/run-tests.js',
     '          node --check scripts/verify-app-contents.js',
     '          node --check scripts/verify-dependency-audit.js',
@@ -4949,10 +4812,6 @@ test('CI source gate is least privilege, pinned, sharded with coverage proof, an
   }
   assert.match(
     workflowStepBlock(workflow, 'Check security verifier syntax'),
-    /node --check scripts\/install-approved-canvas-prebuild\.js/u
-  );
-  assert.match(
-    workflowStepBlock(workflow, 'Check security verifier syntax'),
     /node --check scripts\/run-macos-release-proof\.js/u
   );
   assert.equal(
@@ -5006,7 +4865,7 @@ test('release gate requires the signed-app verifier for approved artifacts', () 
   );
   assert.match(
     releaseGate,
-    /\(cd <isolated-verifier-source-root> && <sanitized-node-environment> "<canonical-node-executable>" scripts\/run-macos-release-proof\.js <path-to-app> --electron-archive <electron-arm64-archive> --canvas-prebuild <canvas-arm64-prebuild> --expected-revision <approved-release-commit> --source-root <isolated-proof-source-root> --json\)/u
+    /\(cd <isolated-verifier-source-root> && <sanitized-node-environment> "<canonical-node-executable>" scripts\/run-macos-release-proof\.js <path-to-app> --electron-archive <electron-arm64-archive> --expected-revision <approved-release-commit> --source-root <isolated-proof-source-root> --json\)/u
   );
   assert.doesNotMatch(releaseGate, /scripts\/verify-macos-release-app\.js <path-to-app>/u);
   assert.match(releaseGate, /code-owner approval from a controlling principal different from the PR author/u);
@@ -5128,23 +4987,8 @@ test('release flow reconstructs dependencies narrowly and proves the stapled app
   );
   assert.match(standardFlow, /root `preversion`, `version`, and `postversion` hooks are absent/iu);
   assert.match(standardFlow, /"<canonical-node-executable>" scripts\/verify-install-scripts\.js/u);
-  assert.match(
-    standardFlow,
-    /"<canonical-node-executable>" scripts\/install-approved-canvas-prebuild\.js <canvas-arm64-prebuild>/u
-  );
-  assert.match(standardFlow, /exact pinned official Canvas arm64 prebuild/iu);
-  assert.match(standardFlow, /do not run Canvas, npm, or dependency lifecycle scripts/iu);
-  const canvasDownloadLine = standardFlow.split('\n')
-    .find(line => line.includes('/usr/bin/curl -q --noproxy')) || '';
-  assert.match(
-    canvasDownloadLine,
-    /\/usr\/bin\/env -i HOME="<private-live-check-home>" PATH=\/usr\/bin:\/bin:\/usr\/sbin:\/sbin \/usr\/bin\/curl -q --noproxy '\*' --proto '=https' --tlsv1\.2 --fail --silent --show-error --location/u
-  );
-  assert.equal(canvasDownloadLine.includes('--output "<canvas-arm64-prebuild>"'), true);
-  assert.equal(canvasDownloadLine.includes(`"${APPROVED_CANVAS_PREBUILD.url}"`), true);
-  assert.match(standardFlow, /new path inside `<private-release-temp-root>`/u);
-  assert.match(standardFlow, /resulting path to be a regular file, not a symlink/iu);
-  assert.doesNotMatch(standardFlow, /Download[^\n]+with `\/usr\/bin\/curl /iu);
+  assert.match(standardFlow, /Do not run npm or dependency lifecycle scripts/iu);
+  assert.doesNotMatch(standardFlow, /install-approved-canvas-prebuild\.js/u);
   assert.doesNotMatch(standardFlow, /(?:npm|<canonical-npm-cli>)`? rebuild|rebuild canvas/iu);
   assert.match(standardFlow, /canonical realpath Node executable and one canonical npm CLI file/iu);
   assert.match(standardFlow, /record their realpaths, SHA-256 hashes, and versions/iu);
@@ -5153,8 +4997,7 @@ test('release flow reconstructs dependencies narrowly and proves the stapled app
   assert.doesNotMatch(standardFlow, /command -v npm/u);
   assert.doesNotMatch(standardFlow, /<canonical-npm-executable>/u);
   assert.match(standardFlow, /prevents Node\/npm\/script-shell injection and package-local executable lookup/iu);
-  assert.match(standardFlow, /Rerun the install-script verifier/iu);
-  assert.match(standardFlow, /exact Canvas native bytes to reviewed inputs/iu);
+  assert.match(standardFlow, /every authenticated production package's dependency declarations and bytes to reviewed inputs/iu);
   assert.match(standardFlow, /exact `@electron\/asar` and `@electron\/fuses` execution closure from the committed lockfile/iu);
   assert.match(standardFlow, /authenticates every installed package in that closure against its registry integrity before loading either module/iu);
   assert.match(standardFlow, /rechecks both package bytes and committed verifier sources after proof execution/iu);
@@ -5206,7 +5049,7 @@ test('release flow reconstructs dependencies narrowly and proves the stapled app
   assert.match(standardFlow, /From `<isolated-verifier-source-root>`/u);
   assert.match(standardFlow, /exact launch and security metadata.*internally consistent main\/helper build metadata/iu);
   assert.match(standardFlow, /--electron-archive <electron-arm64-archive>/u);
-  assert.match(standardFlow, /--canvas-prebuild <canvas-arm64-prebuild>/u);
+  assert.doesNotMatch(standardFlow, /--canvas-prebuild/u);
   assert.match(standardFlow, /--source-root <isolated-proof-source-root>/u);
   assert.match(standardFlow, /latest-mac\.yml/iu);
   assert.match(standardFlow, /blockmap/iu);
@@ -5331,8 +5174,8 @@ test('release flow reconstructs dependencies narrowly and proves the stapled app
   assert.equal(siteMergeIndex < deployIndex, true);
 
   const dmgEnvelopeFlow = standardFlow.slice(
-    standardFlow.indexOf('11. With separate approval'),
-    standardFlow.indexOf('12. With explicit approval')
+    standardFlow.indexOf('10. With separate approval'),
+    standardFlow.indexOf('11. With explicit approval')
   );
   const dmgCodesignIndex = dmgEnvelopeFlow.indexOf('/usr/bin/codesign --verify --strict --verbose=2 <dmg>');
   const dmgSubmitIndex = dmgEnvelopeFlow.indexOf('/usr/bin/xcrun notarytool submit <dmg>');
@@ -5532,7 +5375,8 @@ test('top-level release authority matches the hardened release playbook', () => 
   assert.match(instructions, /combined build, signing, app-notarization, app-stapling, and app-staple-validation approval/iu);
   assert.match(instructions, /separate clean proof and verifier worktrees at the release commit/iu);
   assert.match(instructions, /canonical paths differ/iu);
-  assert.match(instructions, /exact pinned official Canvas arm64 prebuild/iu);
+  assert.match(instructions, /verify the approved lifecycle allowlist without running dependency lifecycle scripts/iu);
+  assert.doesNotMatch(instructions, /Canvas\s+(?:arm64\s+)?(?:prebuild|archive)|install-approved-canvas-prebuild/iu);
   assert.match(instructions, /exact release SHA, GitHub Actions app, check suite/iu);
   assert.match(instructions, /exact launch\/security metadata/iu);
   assert.match(instructions, /internally consistent main\/helper build metadata/iu);

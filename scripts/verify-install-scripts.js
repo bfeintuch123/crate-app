@@ -29,28 +29,14 @@ const DEPENDENCY_LIFECYCLE_NAMES = Object.freeze([
   'install',
   'postinstall',
 ]);
-const CANVAS_REBUILD_LIFECYCLE_NAMES = Object.freeze([
-  ...DEPENDENCY_LIFECYCLE_NAMES,
-  'prepare',
-]);
 const FORBIDDEN_ROOT_PACKAGE_MANAGER_FILES = Object.freeze([
   '.npmrc',
   'npm-shrinkwrap.json',
 ]);
 const APPROVED_EXECUTABLE_LINKS = Object.freeze({
   'node-gyp': '../node-gyp/bin/node-gyp.js',
-  'prebuild-install': '../prebuild-install/bin.js',
 });
 const APPROVED_INSTALL_SCRIPTS = Object.freeze([
-  Object.freeze({
-    lockPath: 'node_modules/canvas',
-    name: 'canvas',
-    version: '3.2.1',
-    resolved: 'https://registry.npmjs.org/canvas/-/canvas-3.2.1.tgz',
-    integrity: 'sha512-ej1sPFR5+0YWtaVp6S1N1FVz69TQCqmrkGeRvQxZeAB1nAIcjNTHVwrZtYtWFFBmQsF40/uDLehsW5KuYC99mg==',
-    scripts: Object.freeze({ install: 'prebuild-install -r napi || node-gyp rebuild' }),
-    implicitInstall: null,
-  }),
   Object.freeze({
     lockPath: 'node_modules/electron-winstaller',
     name: 'electron-winstaller',
@@ -75,7 +61,7 @@ function implicitInstallBehavior(packageRoot, manifest, scripts = lifecycleScrip
   return fs.existsSync(path.join(packageRoot, 'binding.gyp')) ? 'node-gyp rebuild' : null;
 }
 
-function approvedCanvasBuildToolPathsAreValid(projectRoot) {
+function approvedBuildToolPathsAreValid(projectRoot) {
   const nodeModulesRoot = path.join(projectRoot, 'node_modules');
   try {
     const binRoot = path.join(nodeModulesRoot, '.bin');
@@ -92,21 +78,6 @@ function approvedCanvasBuildToolPathsAreValid(projectRoot) {
         if (!error || error.code !== 'ENOENT') return false;
       }
     }
-    let ancestor = path.join(nodeModulesRoot, 'canvas');
-    while (true) {
-      const candidate = path.join(ancestor, 'node_modules', '.bin');
-      if (path.resolve(candidate) !== path.resolve(binRoot)) {
-        try {
-          fs.lstatSync(candidate);
-          return false;
-        } catch (error) {
-          if (!error || error.code !== 'ENOENT') return false;
-        }
-      }
-      const parent = path.dirname(ancestor);
-      if (parent === ancestor) break;
-      ancestor = parent;
-    }
     const canonicalNodeModulesRoot = fs.realpathSync(nodeModulesRoot);
     for (const [name, expectedTarget] of Object.entries(APPROVED_EXECUTABLE_LINKS)) {
       const linkPath = path.join(nodeModulesRoot, '.bin', name);
@@ -120,24 +91,6 @@ function approvedCanvasBuildToolPathsAreValid(projectRoot) {
       }
     }
     return true;
-  } catch (error) {
-    return false;
-  }
-}
-
-function approvedCanvasRebuildLifecycleIsValid(projectRoot) {
-  const approval = APPROVED_INSTALL_SCRIPTS.find(item => item.name === 'canvas');
-  if (!approval) return false;
-  try {
-    const manifest = JSON.parse(fs.readFileSync(
-      path.join(projectRoot, approval.lockPath, 'package.json'),
-      'utf8'
-    ));
-    return manifest.name === approval.name && manifest.version === approval.version &&
-      isDeepStrictEqual(
-        lifecycleScripts(manifest, CANVAS_REBUILD_LIFECYCLE_NAMES),
-        approval.scripts
-      );
   } catch (error) {
     return false;
   }
@@ -229,11 +182,8 @@ function inspectInstallScriptPolicy(projectRoot = path.resolve(__dirname, '..'))
       implicitInstallBehavior(projectRoot, rootManifest, rootLifecycleScripts)) {
     failures.add('Root package lifecycle scripts are not approved.');
   }
-  if (!approvedCanvasBuildToolPathsAreValid(projectRoot)) {
+  if (!approvedBuildToolPathsAreValid(projectRoot)) {
     failures.add('Approved dependency executable links changed.');
-  }
-  if (!approvedCanvasRebuildLifecycleIsValid(projectRoot)) {
-    failures.add('Approved Canvas rebuild lifecycle changed.');
   }
   if (!lockfile.packages || typeof lockfile.packages !== 'object' || Array.isArray(lockfile.packages)) {
     return {
@@ -244,9 +194,12 @@ function inspectInstallScriptPolicy(projectRoot = path.resolve(__dirname, '..'))
   }
 
   const approvals = new Map(APPROVED_INSTALL_SCRIPTS.map(item => [item.lockPath, item]));
-  const lifecycleLockPaths = Object.entries(lockfile.packages)
-    .filter(([, metadata]) => metadata && metadata.hasInstallScript === true)
-    .map(([lockPath]) => lockPath);
+  const lifecycleLockEntries = Object.entries(lockfile.packages)
+    .filter(([, metadata]) => metadata && metadata.hasInstallScript === true);
+  if (lifecycleLockEntries.some(([, metadata]) => metadata.dev !== true)) {
+    failures.add('Production lifecycle scripts are not approved.');
+  }
+  const lifecycleLockPaths = lifecycleLockEntries.map(([lockPath]) => lockPath);
   if (lifecycleLockPaths.some(lockPath => !approvals.has(lockPath))) {
     failures.add('Unapproved lifecycle package in package-lock.json.');
   }
@@ -315,12 +268,10 @@ if (require.main === module) run();
 module.exports = {
   APPROVED_EXECUTABLE_LINKS,
   APPROVED_INSTALL_SCRIPTS,
-  CANVAS_REBUILD_LIFECYCLE_NAMES,
   DEPENDENCY_LIFECYCLE_NAMES,
   FORBIDDEN_ROOT_PACKAGE_MANAGER_FILES,
   ROOT_LIFECYCLE_NAMES,
-  approvedCanvasBuildToolPathsAreValid,
-  approvedCanvasRebuildLifecycleIsValid,
+  approvedBuildToolPathsAreValid,
   implicitInstallBehavior,
   inspectInstallScriptPolicy,
   lifecycleScripts,

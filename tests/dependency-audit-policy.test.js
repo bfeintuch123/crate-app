@@ -655,8 +655,8 @@ test('links, bundles and workspaces are rejected rather than modelled', () => {
     },
     'link false is still not supported': lockfile => { lockfile.packages['node_modules/pako'].link = false; },
     inBundle: lockfile => { lockfile.packages['node_modules/pako'].inBundle = true; },
-    'bundleDependencies in an entry': lockfile => { lockfile.packages['node_modules/canvas'].bundleDependencies = ['nan']; },
-    'bundledDependencies in an entry': lockfile => { lockfile.packages['node_modules/canvas'].bundledDependencies = true; },
+    'bundleDependencies in an entry': lockfile => { lockfile.packages['node_modules/ag-psd'].bundleDependencies = ['nan']; },
+    'bundledDependencies in an entry': lockfile => { lockfile.packages['node_modules/ag-psd'].bundledDependencies = true; },
     'workspaces in the lockfile root': lockfile => { lockfile.packages[''].workspaces = ['packages/*']; },
     'workspaces in package.json': (lockfile, manifest) => { manifest.workspaces = ['packages/*']; },
     'bundleDependencies in package.json': (lockfile, manifest) => { manifest.bundleDependencies = ['pako']; },
@@ -726,9 +726,9 @@ test('every package entry and declaration map must have the expected types', () 
     'dependency value object': lockfile => { lockfile.packages['node_modules/chokidar'].dependencies = { readdirp: {} }; },
     'dependency value number': lockfile => { lockfile.packages['node_modules/chokidar'].dependencies = { readdirp: 4 }; },
     'dependency value empty': lockfile => { lockfile.packages['node_modules/chokidar'].dependencies = { readdirp: '' }; },
-    'optionalDependencies array': lockfile => { lockfile.packages['node_modules/canvas'].optionalDependencies = ['x']; },
-    'peerDependencies value null': lockfile => { lockfile.packages['node_modules/canvas'].peerDependencies = { x: null }; },
-    'devDependencies value object': lockfile => { lockfile.packages['node_modules/canvas'].devDependencies = { x: {} }; },
+    'optionalDependencies array': lockfile => { lockfile.packages['node_modules/ag-psd'].optionalDependencies = ['x']; },
+    'peerDependencies value null': lockfile => { lockfile.packages['node_modules/ag-psd'].peerDependencies = { x: null }; },
+    'devDependencies value object': lockfile => { lockfile.packages['node_modules/ag-psd'].devDependencies = { x: {} }; },
     'peerDependenciesMeta malformed': lockfile => { lockfile.packages['node_modules/node-fetch'].peerDependenciesMeta = { encoding: true }; },
     'peerDependenciesMeta optional string': lockfile => { lockfile.packages['node_modules/node-fetch'].peerDependenciesMeta = { encoding: { optional: 'true' } }; },
     'manifest dependency value {} (review counterexample)': (lockfile, manifest) => { manifest.dependencies.pako = {}; },
@@ -803,7 +803,7 @@ test('an excepted package reachable from runtime dependencies is rejected', () =
       lockfile.packages['node_modules/chokidar'].dependencies.tinyglobby = '^0.2.17';
     },
     'transitive optionalDependency': lockfile => {
-      lockfile.packages['node_modules/canvas'].optionalDependencies = { 'node-gyp': '^12.4.0' };
+      lockfile.packages['node_modules/ag-psd'].optionalDependencies = { 'node-gyp': '^12.4.0' };
     },
     'transitive peerDependency': lockfile => {
       lockfile.packages['node_modules/jose'].peerDependencies = { '@electron/rebuild': '*' };
@@ -826,11 +826,11 @@ test('an excepted package reachable from runtime dependencies is rejected', () =
 test('the runtime closure follows nested resolution', () => {
   const closure = runtimeClosure(LIVE_LOCKFILE, LIVE_MANIFEST);
   assert.deepEqual(closure.unresolved, []);
-  for (const lockPath of ['node_modules/canvas', 'node_modules/chokidar', 'node_modules/electron-store', 'node_modules/jose']) {
+  for (const lockPath of ['node_modules/ag-psd', 'node_modules/chokidar', 'node_modules/electron-store', 'node_modules/jose']) {
     assert.equal(closure.paths.has(lockPath), true, lockPath);
   }
-  // decompress-response has its own nested mimic-response.
-  assert.equal(closure.paths.has('node_modules/decompress-response/node_modules/mimic-response'), true);
+  // onetime has its own nested mimic-fn.
+  assert.equal(closure.paths.has('node_modules/onetime/node_modules/mimic-fn'), true);
   for (const item of EXCEPTED_FINDINGS) assert.equal(closure.paths.has(item.lockPath), false, item.lockPath);
 });
 
@@ -882,7 +882,7 @@ test('a second copy of an excepted package anywhere in the lockfile is rejected'
       lockfile.packages['node_modules/app-builder-lib/node_modules/@electron/rebuild'] = lockEntry('@electron/rebuild', '4.2.1');
     },
     'second node-gyp': lockfile => {
-      lockfile.packages['node_modules/canvas/node_modules/node-gyp'] = lockEntry('node-gyp', '11.1.0');
+      lockfile.packages['node_modules/ag-psd/node_modules/node-gyp'] = lockEntry('node-gyp', '11.1.0');
     },
   };
   for (const [label, mutate] of Object.entries(cases)) {
