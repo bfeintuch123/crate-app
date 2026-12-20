@@ -370,7 +370,8 @@ test('The trusted-result mutateProject callers in main.js are exactly the 22 aud
   // by hand for that contract; this test pins the list only, so a new caller
   // fails it until it is audited and added here.
   const callers = [];
-  const pattern = /\{ persistIfChanged: true, trustResultChanged: true \}\)/g;
+  const pathUsers = [];
+  const pattern = /\{ persistIfChanged: true, trustResultChanged: true(, watcherPaths)? \}\)/g;
   let match;
   while ((match = pattern.exec(mainSource))) {
     const head = mainSource.lastIndexOf('mutateProject(', match.index);
@@ -382,6 +383,7 @@ test('The trusted-result mutateProject callers in main.js are exactly the 22 aud
     const scope = mainSource.slice(start, start + 200);
     const name = (/^\nregisterTrustedIpcHandler\('([^']+)'/.exec(scope) || /function ([A-Za-z0-9_]+)\(/.exec(scope))[1];
     const twoArgument = /mutateProject\(projectId, \([A-Za-z]+, [A-Za-z]+\) =>/.test(mainSource.slice(head, head + 80));
+    if (match[1]) pathUsers.push(name);
     callers.push(`${name}${twoArgument ? ' (whole-list fn)' : ''}`);
   }
   const audited = [
@@ -420,9 +422,10 @@ test('The trusted-result mutateProject callers in main.js are exactly the 22 aud
     'projects:pre-package-scan',
   ];
   assert.deepEqual(callers, audited);
+  assert.deepEqual(pathUsers, ['pollLsofForProjectCore', 'pollLastUsedForProjectCore']);
   // Cross-check against the bare literal count, so a caller the scope walk
   // above misnames still changes the count.
-  assert.equal(mainSource.split('{ persistIfChanged: true, trustResultChanged: true })').length - 1, audited.length);
+  assert.equal(mainSource.split('{ persistIfChanged: true, trustResultChanged: true').length - 1, audited.length);
   // #384 Route B r2 (C7): the connect check no longer calls a file
   // inaccessible, and its trusted caller is gone.
   assert.equal(mainSource.includes('markFigmaFileInaccessibleAfterConnect'), false);

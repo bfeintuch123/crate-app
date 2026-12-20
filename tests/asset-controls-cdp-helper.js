@@ -8,6 +8,7 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { pathToFileURL } = require('node:url');
 const childProcess = require('node:child_process');
 const ciChrome = require('../scripts/ci-chrome');
 
@@ -27,7 +28,7 @@ function productionPage(rendererDir, bootstrapSource) {
     .replace(/<meta http-equiv="Content-Security-Policy"[^>]+>/u, '')
     .replace(/<link[^>]+https:\/\/fonts\.googleapis\.com[^>]+>/u, '')
     .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gu, '')
-    .replace('<head>', `<head><base href="${new URL(`file://${rendererDir}/`).href}">`);
+    .replace('<head>', `<head><base href="${pathToFileURL(rendererDir + path.sep).href}">`);
   const cut = html.lastIndexOf('</body>');
   return html.slice(0, cut) +
     '<script src="app.js"></script><script>document.removeEventListener("DOMContentLoaded", init);\n' +
@@ -52,7 +53,28 @@ function cleanupFailure(errors) {
   return combined;
 }
 
-async function launch({ browser, rendererDir, bootstrapSource, width = 1100, height = 760 }) {
+// Shared by the Chrome pipe and the hidden Electron window in the CPU replay.
+function pageControls(call) {
+  return {
+    async emulateReducedMotion(enabled) {
+      await call('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: enabled ? 'reduce' : 'no-preference' }] });
+    },
+    async setCpuSlowdown(rate) {
+      await call('Emulation.setCPUThrottlingRate', { rate });
+    },
+    async startCpuMetrics() {
+      await call('Performance.enable', { timeDomain: 'threadTicks' });
+      return async () => {
+        const { metrics } = await call('Performance.getMetrics');
+        const value = metrics.find(metric => metric.name === 'ThreadTime')?.value;
+        if (!Number.isFinite(value)) throw new Error('Renderer thread CPU clock unavailable');
+        return value * 1000;
+      };
+    },
+  };
+}
+
+async function launch({ browser, rendererDir, bootstrapSource, width = 1100, height = 760, isolated = false }) {
   const pinned = process.env.CRATE_UI_TEST_BROWSER_PIN === '1' && browser === process.env.CRATE_UI_TEST_BROWSER;
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
   // processExited: an actual exit/close of the spawned process was observed.
@@ -124,10 +146,14 @@ async function launch({ browser, rendererDir, bootstrapSource, width = 1100, hei
     child = childProcess.spawn(browser, [
       '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
       '--disable-background-networking', '--disable-component-update', '--allow-file-access-from-files',
+      ...(isolated ? ['--use-mock-keychain', '--disable-sync', '--host-resolver-rules=MAP * ~NOTFOUND'] : []),
       '--hide-scrollbars', '--force-device-scale-factor=1',
       `--user-data-dir=${path.join(directory, 'profile')}`, `--window-size=${width},${height}`,
-      '--remote-debugging-pipe', new URL('file://' + page).href,
-    ], { detached: true, stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
+      '--remote-debugging-pipe', pathToFileURL(page).href,
+    ], {
+      detached: true, stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'],
+      ...(isolated ? { env: { HOME: directory, TMPDIR: directory, PATH: '/usr/bin:/bin:/usr/sbin:/sbin' } } : {}),
+    });
     // A failed spawn (for example EACCES) is reported asynchronously; handle it
     // and any pipe error so the test fails cleanly instead of crashing Node.
     child.on('error', error => failTransport(error));
@@ -191,11 +217,7 @@ async function launch({ browser, rendererDir, bootstrapSource, width = 1100, hei
     async function setViewport(nextWidth, nextHeight) {
       await call('Emulation.setDeviceMetricsOverride', { width: nextWidth, height: nextHeight, deviceScaleFactor: 1, mobile: false });
     }
-    // Matches CI's macOS runner, which reports prefers-reduced-motion: reduce.
-    async function emulateReducedMotion(enabled) {
-      await call('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: enabled ? 'reduce' : 'no-preference' }] });
-    }
-    return { evaluate, press, clickAt, moveAway, screenshot, setViewport, emulateReducedMotion, close, sleep };
+    return { evaluate, press, clickAt, moveAway, screenshot, setViewport, close, sleep, ...pageControls(call) };
   } catch (error) {
     try { await close(); } catch (cleanupError) { throw combineFailures(error, cleanupError); }
     throw error;
@@ -218,4 +240,4 @@ async function withBrowserPage(options, run, launcher = launch) {
   }
 }
 
-module.exports = { findBrowser, launch, withBrowserPage, combineFailures };
+module.exports = { findBrowser, launch, withBrowserPage, combineFailures, productionPage, pageControls };
