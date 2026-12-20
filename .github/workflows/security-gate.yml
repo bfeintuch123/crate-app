@@ -113,7 +113,6 @@ jobs:
           node --check scripts/ci-chrome.js
           node --check scripts/ci-shard-plan.js
           node --check scripts/ci-syntax-check.js
-          node --check scripts/install-approved-canvas-prebuild.js
           node --check scripts/run-tests.js
           node --check scripts/verify-app-contents.js
           node --check scripts/verify-dependency-audit.js
