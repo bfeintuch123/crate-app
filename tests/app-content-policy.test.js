@@ -251,13 +251,13 @@ test('packaged-content policy rejects traversal-shaped entries', () => {
 test('unpacked-content policy permits production dependencies only', () => {
   const accepted = inspectUnpackedEntries([
     '/node_modules',
-    '/node_modules/canvas/build/Release/canvas.node'
+    '/node_modules/example/build/Release/addon.node'
   ]);
   assert.deepEqual(accepted.invalidEntries, []);
   assert.deepEqual(accepted.disallowedEntries, []);
 
   const rejected = inspectUnpackedEntries([
-    '/node_modules/canvas/build/Release/canvas.node',
+    '/node_modules/example/build/Release/addon.node',
     '/node_modules/example/.npmrc',
     '/node_modules/example/id_ed25519',
     '/.env',

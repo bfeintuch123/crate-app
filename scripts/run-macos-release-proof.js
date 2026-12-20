@@ -14,7 +14,6 @@ const AUTHENTICATED_SOURCE_FILES = Object.freeze([
   'account-credential-store.js',
   'account-provider.js',
   'account-session.js',
-  'scripts/install-approved-canvas-prebuild.js',
   'scripts/patch-helper-info-plists.js',
   'scripts/run-macos-release-proof.js',
   'scripts/verify-app-contents.js',
