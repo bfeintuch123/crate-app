@@ -36,6 +36,7 @@ const {
   canonicalNativeDigestFromBytes,
   collectElectronRuntimeEvidence,
   collectNativeHelperEvidence,
+  collectPackagedDependencyFiles,
   compileNativeHelper,
   collectReachableProductionLockPaths,
   collectReachableVerifierToolLockPaths,
@@ -970,6 +971,86 @@ test('bundle layout requires the configured executable and exact resource entry 
     }
 
     assert.equal(inspectBundleLayout(appPath, 'Renamed').valid, false);
+  } finally {
+    fs.rmSync(fixtureRoot, { recursive: true, force: true });
+  }
+});
+
+test('packaged dependency collector rejects any unpacked header entry when app.asar.unpacked is absent', () => {
+  const fixtureRoot = fs.mkdtempSync('/tmp/crate-unpacked-header-policy-');
+  try {
+    const asarPath = path.join(fixtureRoot, 'app.asar');
+    const makeAsar = (entries, metaOverrides = {}) => {
+      const files = new Map(entries.filter(([, value]) => value !== null));
+      return {
+        listPackage() {
+          return entries.map(([entry]) => `/${entry}`);
+        },
+        statFile(_path, entry) {
+          const normalized = String(entry).replace(/^\/+/u, '');
+          if (Object.hasOwn(metaOverrides, normalized)) return metaOverrides[normalized];
+          const content = files.get(normalized);
+          if (content === undefined) return { files: {} };
+          return { size: Buffer.byteLength(content) };
+        },
+        extractFile(_path, entry) {
+          const normalized = String(entry).replace(/^\/+/u, '');
+          const content = files.get(normalized);
+          if (content === undefined) throw new Error(`missing ${normalized}`);
+          return Buffer.from(content);
+        },
+      };
+    };
+
+    const baseEntries = [
+      ['main.js', 'module.exports = {};'],
+      ['node_modules', null],
+      ['node_modules/pkg', null],
+      ['node_modules/pkg/index.js', 'module.exports = 1;'],
+    ];
+    // Absent app.asar.unpacked with zero unpacked header declarations passes.
+    assert.equal(collectPackagedDependencyFiles(makeAsar(baseEntries), asarPath).valid, true);
+
+    // Directory-only unpacked header under node_modules fails when app.asar.unpacked is absent.
+    const unpackedDirAsar = makeAsar(
+      [...baseEntries, ['node_modules/pkg/empty-unpacked', null]],
+      { 'node_modules/pkg/empty-unpacked': { files: {}, unpacked: true } }
+    );
+    assert.equal(collectPackagedDependencyFiles(unpackedDirAsar, asarPath).valid, false);
+
+    // Unpacked file header under node_modules fails when app.asar.unpacked is absent.
+    const unpackedFileAsar = makeAsar(
+      [...baseEntries, ['node_modules/pkg/addon.node', 'binary']],
+      { 'node_modules/pkg/addon.node': { size: 6, unpacked: true } }
+    );
+    assert.equal(collectPackagedDependencyFiles(unpackedFileAsar, asarPath).valid, false);
+
+    // Non-dependency unpacked directory or file header fails when app.asar.unpacked is absent.
+    const unpackedRendererDirAsar = makeAsar(
+      [...baseEntries, ['renderer', null]],
+      { renderer: { files: {}, unpacked: true } }
+    );
+    assert.equal(collectPackagedDependencyFiles(unpackedRendererDirAsar, asarPath).valid, false);
+    const unpackedMainAsar = makeAsar(
+      baseEntries,
+      { 'main.js': { size: 20, unpacked: true } }
+    );
+    assert.equal(collectPackagedDependencyFiles(unpackedMainAsar, asarPath).valid, false);
+
+    // Dangling symlink at app.asar.unpacked fails closed even with zero unpacked entries.
+    fs.symlinkSync(path.join(fixtureRoot, 'missing-target'), `${asarPath}.unpacked`);
+    assert.equal(collectPackagedDependencyFiles(makeAsar(baseEntries), asarPath).valid, false);
+    fs.unlinkSync(`${asarPath}.unpacked`);
+
+    // Present real app.asar.unpacked matching unpacked file + directory passes, while
+    // forged missing unpacked directory or non-dependency unpacked entry still fails.
+    const unpackedPkgDir = path.join(`${asarPath}.unpacked`, 'node_modules', 'pkg');
+    fs.mkdirSync(unpackedPkgDir, { recursive: true });
+    fs.writeFileSync(path.join(unpackedPkgDir, 'addon.node'), 'binary');
+    assert.equal(collectPackagedDependencyFiles(unpackedFileAsar, asarPath).valid, true);
+    assert.equal(collectPackagedDependencyFiles(unpackedDirAsar, asarPath).valid, false);
+    assert.equal(collectPackagedDependencyFiles(unpackedRendererDirAsar, asarPath).valid, false);
+    assert.equal(collectPackagedDependencyFiles(unpackedMainAsar, asarPath).valid, false);
   } finally {
     fs.rmSync(fixtureRoot, { recursive: true, force: true });
   }

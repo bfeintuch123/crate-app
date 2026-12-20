@@ -2813,68 +2813,87 @@ function collectExpectedProductionPackages(sourceRoot, sourceManifest, options =
 function collectActualUnpackedFiles(asarPath) {
   const root = `${asarPath}.unpacked`;
   const files = new Set();
+  const directories = new Set();
   let rootMetadata;
   try {
     rootMetadata = fs.lstatSync(root);
   } catch (error) {
     return error && error.code === 'ENOENT'
-      ? { valid: true, files }
-      : { valid: false, files };
+      ? { valid: true, exists: false, files, directories }
+      : { valid: false, exists: false, files, directories };
   }
   try {
-    if (rootMetadata.isSymbolicLink() || !rootMetadata.isDirectory()) return { valid: false, files };
+    if (rootMetadata.isSymbolicLink() || !rootMetadata.isDirectory()) {
+      return { valid: false, exists: true, files, directories };
+    }
     const pending = [root];
     while (pending.length > 0) {
       const current = pending.pop();
       for (const name of fs.readdirSync(current).sort()) {
         const absolutePath = path.join(current, name);
         const metadata = fs.lstatSync(absolutePath);
-        if (metadata.isSymbolicLink()) return { valid: false, files: new Set() };
-        if (metadata.isDirectory()) {
-          pending.push(absolutePath);
-          continue;
-        }
+        if (metadata.isSymbolicLink()) return { valid: false, exists: true, files: new Set(), directories: new Set() };
         const relativePath = normalizeArchiveEntry(
           path.relative(root, absolutePath).split(path.sep).join('/')
         );
+        if (metadata.isDirectory()) {
+          if (!relativePath || (relativePath !== 'node_modules' && !relativePath.startsWith('node_modules/'))) {
+            return { valid: false, exists: true, files: new Set(), directories: new Set() };
+          }
+          directories.add(relativePath);
+          pending.push(absolutePath);
+          continue;
+        }
         if (!metadata.isFile() || !relativePath || !relativePath.startsWith('node_modules/')) {
-          return { valid: false, files: new Set() };
+          return { valid: false, exists: true, files: new Set(), directories: new Set() };
         }
         files.add(relativePath);
       }
     }
   } catch (error) {
-    return { valid: false, files: new Set() };
+    return { valid: false, exists: true, files: new Set(), directories: new Set() };
   }
-  return { valid: true, files };
+  return { valid: true, exists: true, files, directories };
 }
 
 function collectPackagedDependencyFiles(asar, asarPath) {
   const files = new Map();
   const integrityBlockSizes = new Map();
   const unpackedFiles = new Set();
+  const unpackedDirs = new Set();
+  let hasUnpackedHeaderEntry = false;
   try {
     for (const entry of asar.listPackage(asarPath)) {
       const normalized = normalizeArchiveEntry(entry);
       if (!normalized) return { valid: false, files };
-      if (normalized !== 'node_modules' && !normalized.startsWith('node_modules/')) continue;
       const metadata = asar.statFile(asarPath, normalized, false);
+      const isUnpacked = Boolean(metadata && metadata.unpacked);
+      if (isUnpacked) hasUnpackedHeaderEntry = true;
+      if (normalized !== 'node_modules' && !normalized.startsWith('node_modules/')) {
+        if (isUnpacked) return { valid: false, files: new Map() };
+        continue;
+      }
       if (metadata && metadata.link) return { valid: false, files: new Map() };
-      if (metadata && metadata.files) continue;
+      if (metadata && metadata.files) {
+        if (isUnpacked) unpackedDirs.add(normalized);
+        continue;
+      }
       if (files.has(normalized)) return { valid: false, files: new Map() };
       files.set(normalized, Buffer.from(asar.extractFile(asarPath, normalized)));
       if (Number.isSafeInteger(metadata?.integrity?.blockSize) &&
           metadata.integrity.blockSize >= 1) {
         integrityBlockSizes.set(normalized, metadata.integrity.blockSize);
       }
-      if (metadata && metadata.unpacked === true) unpackedFiles.add(normalized);
+      if (isUnpacked) unpackedFiles.add(normalized);
     }
   } catch (error) {
     return { valid: false, files: new Map() };
   }
   const actualUnpacked = collectActualUnpackedFiles(asarPath);
   if (!actualUnpacked.valid ||
-      !isDeepStrictEqual([...actualUnpacked.files].sort(), [...unpackedFiles].sort())) {
+      (!actualUnpacked.exists && hasUnpackedHeaderEntry) ||
+      !isDeepStrictEqual([...actualUnpacked.files].sort(), [...unpackedFiles].sort()) ||
+      [...unpackedDirs].some(dir => !actualUnpacked.directories.has(dir))) {
     return { valid: false, files: new Map() };
   }
   return { valid: files.size > 0, files, integrityBlockSizes };
@@ -4265,6 +4284,7 @@ module.exports = {
   authenticateVerifierToolchain,
   canonicalNativeDigestFromBytes,
   collectNativeHelperEvidence,
+  collectPackagedDependencyFiles,
   compileNativeHelper,
   collectElectronRuntimeEvidence,
   collectReachableProductionLockPaths,
