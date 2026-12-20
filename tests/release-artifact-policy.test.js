@@ -895,6 +895,24 @@ test('bundle layout requires the configured executable and exact resource entry 
     assert.equal(inspectBundleLayout(appPath, 'Crate').valid, false);
     fs.rmSync(unexpectedResourcePath);
 
+    const unpackedPath = path.join(contentsPath, 'Resources', 'app.asar.unpacked');
+    fs.rmSync(unpackedPath, { recursive: true });
+    assert.equal(inspectBundleLayout(appPath, 'Crate').valid, true, 'absent app.asar.unpacked');
+    fs.writeFileSync(unpackedPath, 'fixture');
+    assert.equal(inspectBundleLayout(appPath, 'Crate').valid, false, 'file app.asar.unpacked');
+    fs.rmSync(unpackedPath);
+    const realUnpacked = path.join(fixtureRoot, 'real-unpacked');
+    fs.mkdirSync(realUnpacked);
+    fs.symlinkSync(realUnpacked, unpackedPath);
+    assert.equal(inspectBundleLayout(appPath, 'Crate').valid, false, 'symlinked app.asar.unpacked');
+    fs.unlinkSync(unpackedPath);
+    fs.rmSync(realUnpacked, { recursive: true });
+    fs.symlinkSync(path.join(fixtureRoot, 'missing-unpacked'), unpackedPath);
+    assert.equal(inspectBundleLayout(appPath, 'Crate').valid, false, 'dangling symlink app.asar.unpacked');
+    fs.unlinkSync(unpackedPath);
+    fs.mkdirSync(unpackedPath);
+    assert.equal(inspectBundleLayout(appPath, 'Crate').valid, true, 'real directory app.asar.unpacked');
+
     const nativePath = path.join(contentsPath, 'Resources', 'native');
     const helperPath = path.join(nativePath, 'crate-helper');
     const resetNative = () => {

@@ -1266,16 +1266,23 @@ function inspectBundleLayout(appPath, executableName) {
     const requiredResources = new Set([
       'app-update.yml',
       'app.asar',
-      'app.asar.unpacked',
       'icon.icns',
       'native',
+    ]);
+    const optionalResourceDirectories = new Set([
+      'app.asar.unpacked',
     ]);
     for (const entry of resourceEntries) {
       const entryPath = path.join(resourcesPath, entry.name);
       const metadata = fs.lstatSync(entryPath);
       if (metadata.isSymbolicLink()) return { valid: false };
+      if (optionalResourceDirectories.has(entry.name)) {
+        if (!metadata.isDirectory()) return { valid: false };
+        optionalResourceDirectories.delete(entry.name);
+        continue;
+      }
       if (requiredResources.has(entry.name)) {
-        const expectedType = entry.name === 'app.asar.unpacked' || entry.name === 'native'
+        const expectedType = entry.name === 'native'
           ? 'directory'
           : 'file';
         if ((expectedType === 'directory' && !metadata.isDirectory()) ||
@@ -2806,9 +2813,15 @@ function collectExpectedProductionPackages(sourceRoot, sourceManifest, options =
 function collectActualUnpackedFiles(asarPath) {
   const root = `${asarPath}.unpacked`;
   const files = new Set();
-  if (!fs.existsSync(root)) return { valid: true, files };
+  let rootMetadata;
   try {
-    const rootMetadata = fs.lstatSync(root);
+    rootMetadata = fs.lstatSync(root);
+  } catch (error) {
+    return error && error.code === 'ENOENT'
+      ? { valid: true, files }
+      : { valid: false, files };
+  }
+  try {
     if (rootMetadata.isSymbolicLink() || !rootMetadata.isDirectory()) return { valid: false, files };
     const pending = [root];
     while (pending.length > 0) {
