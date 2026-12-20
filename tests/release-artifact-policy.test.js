@@ -324,6 +324,23 @@ function createFakeAsar(files, headerString = 'fixture-asar-header') {
       ],
     };
   };
+  const header = { files: {} };
+  for (const [entry, value] of files.entries()) {
+    const segments = String(entry).replace(/^\/+/u, '').split('/').filter(Boolean);
+    let cursor = header;
+    for (let index = 0; index < segments.length - 1; index += 1) {
+      const segment = segments[index];
+      if (!cursor.files[segment]) cursor.files[segment] = { files: {} };
+      cursor = cursor.files[segment];
+    }
+    const leaf = segments[segments.length - 1];
+    if (leaf) {
+      cursor.files[leaf] = {
+        size: Buffer.byteLength(value),
+        integrity: integrityFor(value),
+      };
+    }
+  }
   return {
     extractFile(_asarPath, entry) {
       const normalized = String(entry).replace(/^\/+/, '');
@@ -331,7 +348,7 @@ function createFakeAsar(files, headerString = 'fixture-asar-header') {
       return Buffer.from(files.get(normalized));
     },
     getRawHeader() {
-      return { headerString };
+      return { header, headerString };
     },
     listPackage() {
       return [...files.keys()].sort().map(entry => `/${entry}`);
@@ -1011,6 +1028,14 @@ test('packaged dependency collector rejects any unpacked header entry when app.a
     // Absent app.asar.unpacked with zero unpacked header declarations passes.
     assert.equal(collectPackagedDependencyFiles(makeAsar(baseEntries), asarPath).valid, true);
 
+    // Ambiguous duplicate normalized path in listPackage fails closed before directory filtering
+    // (isolated: identical to baseEntries except the duplicate directory entry).
+    const duplicateDirAsar = makeAsar([
+      ...baseEntries,
+      ['node_modules/pkg', null],
+    ]);
+    assert.equal(collectPackagedDependencyFiles(duplicateDirAsar, asarPath).valid, false);
+
     // Directory-only unpacked header under node_modules fails when app.asar.unpacked is absent.
     const unpackedDirAsar = makeAsar(
       [...baseEntries, ['node_modules/pkg/empty-unpacked', null]],
@@ -1043,14 +1068,99 @@ test('packaged dependency collector rejects any unpacked header entry when app.a
     fs.unlinkSync(`${asarPath}.unpacked`);
 
     // Present real app.asar.unpacked matching unpacked file + directory passes, while
-    // forged missing unpacked directory or non-dependency unpacked entry still fails.
+    // an isolated missing unpacked directory or non-dependency unpacked entry fails.
     const unpackedPkgDir = path.join(`${asarPath}.unpacked`, 'node_modules', 'pkg');
-    fs.mkdirSync(unpackedPkgDir, { recursive: true });
+    const unpackedSubDir = path.join(unpackedPkgDir, 'unpacked-dir');
+    fs.mkdirSync(unpackedSubDir, { recursive: true });
     fs.writeFileSync(path.join(unpackedPkgDir, 'addon.node'), 'binary');
-    assert.equal(collectPackagedDependencyFiles(unpackedFileAsar, asarPath).valid, true);
-    assert.equal(collectPackagedDependencyFiles(unpackedDirAsar, asarPath).valid, false);
+    const unpackedFileAndPresentDirAsar = makeAsar(
+      [
+        ...baseEntries,
+        ['node_modules/pkg/unpacked-dir', null],
+        ['node_modules/pkg/addon.node', 'binary'],
+      ],
+      {
+        'node_modules/pkg/unpacked-dir': { files: {}, unpacked: true },
+        'node_modules/pkg/addon.node': { size: 6, unpacked: true },
+      }
+    );
+    assert.equal(collectPackagedDependencyFiles(unpackedFileAndPresentDirAsar, asarPath).valid, true);
+    // Isolated missing-directory failure: addon.node matches, only the declared unpacked directory is absent.
+    const unpackedFileAndMissingDirAsar = makeAsar(
+      [
+        ...baseEntries,
+        ['node_modules/pkg/missing-unpacked-dir', null],
+        ['node_modules/pkg/addon.node', 'binary'],
+      ],
+      {
+        'node_modules/pkg/missing-unpacked-dir': { files: {}, unpacked: true },
+        'node_modules/pkg/addon.node': { size: 6, unpacked: true },
+      }
+    );
+    assert.equal(collectPackagedDependencyFiles(unpackedFileAndMissingDirAsar, asarPath).valid, false);
     assert.equal(collectPackagedDependencyFiles(unpackedRendererDirAsar, asarPath).valid, false);
     assert.equal(collectPackagedDependencyFiles(unpackedMainAsar, asarPath).valid, false);
+  } finally {
+    fs.rmSync(fixtureRoot, { recursive: true, force: true });
+  }
+});
+
+test('packaged dependency collector rejects empty-key unpacked ASAR header with real @electron/asar', async () => {
+  const asar = require('@electron/asar');
+  const encodeAsarHeader = headerObject => {
+    const jsonBytes = Buffer.from(JSON.stringify(headerObject), 'utf8');
+    const padBytes = (4 - (jsonBytes.length % 4)) % 4;
+    const headerPayloadLen = 4 + jsonBytes.length + padBytes;
+    const headerBuf = Buffer.alloc(4 + headerPayloadLen);
+    headerBuf.writeUInt32LE(headerPayloadLen, 0);
+    headerBuf.writeUInt32LE(jsonBytes.length, 4);
+    jsonBytes.copy(headerBuf, 8);
+    const sizeBuf = Buffer.alloc(8);
+    sizeBuf.writeUInt32LE(4, 0);
+    sizeBuf.writeUInt32LE(headerBuf.length, 4);
+    return Buffer.concat([sizeBuf, headerBuf]);
+  };
+  const fixtureRoot = fs.mkdtempSync('/tmp/crate-real-asar-header-');
+  try {
+    const srcRoot = path.join(fixtureRoot, 'src');
+    fs.mkdirSync(path.join(srcRoot, 'node_modules', 'pkg', 'unpacked-dir'), { recursive: true });
+    fs.writeFileSync(path.join(srcRoot, 'main.js'), 'module.exports = {};\n');
+    fs.writeFileSync(path.join(srcRoot, 'node_modules', 'pkg', 'index.js'), 'module.exports = 1;\n');
+    fs.writeFileSync(path.join(srcRoot, 'node_modules', 'pkg', 'unpacked-dir', 'bin.dat'), 'data');
+
+    // 1. Clean packed-only archive (no app.asar.unpacked) passes.
+    const cleanAsarPath = path.join(fixtureRoot, 'clean.asar');
+    await asar.createPackage(srcRoot, cleanAsarPath);
+    assert.equal(fs.existsSync(`${cleanAsarPath}.unpacked`), false);
+    assert.equal(collectPackagedDependencyFiles(asar, cleanAsarPath).valid, true);
+
+    // 2. Clean unpacked-dir archive passes when physical root matches and fails if root is removed.
+    const unpackedAsarPath = path.join(fixtureRoot, 'with-unpacked.asar');
+    await asar.createPackageWithOptions(srcRoot, unpackedAsarPath, {
+      unpackDir: 'node_modules/pkg/unpacked-dir',
+    });
+    assert.equal(fs.existsSync(`${unpackedAsarPath}.unpacked`), true);
+    assert.equal(collectPackagedDependencyFiles(asar, unpackedAsarPath).valid, true);
+    fs.rmSync(`${unpackedAsarPath}.unpacked`, { recursive: true });
+    assert.equal(collectPackagedDependencyFiles(asar, unpackedAsarPath).valid, false);
+
+    // 3. Crafted archive with empty-string child key carrying unpacked: true fails closed.
+    const raw = asar.getRawHeader(cleanAsarPath);
+    const craftedHeader = structuredClone(raw.header);
+    craftedHeader.files.node_modules.files.pkg.files[''] = { files: {}, unpacked: true };
+    const originalBytes = fs.readFileSync(cleanAsarPath);
+    const payloadOffset = 8 + raw.headerSize;
+    const craftedAsarPath = path.join(fixtureRoot, 'crafted-empty-key.asar');
+    fs.writeFileSync(craftedAsarPath, Buffer.concat([
+      encodeAsarHeader(craftedHeader),
+      originalBytes.subarray(payloadOffset),
+    ]));
+    assert.equal(fs.existsSync(`${craftedAsarPath}.unpacked`), false);
+    assert.equal(
+      asar.listPackage(craftedAsarPath).filter(entry => entry === '/node_modules/pkg').length,
+      2
+    );
+    assert.equal(collectPackagedDependencyFiles(asar, craftedAsarPath).valid, false);
   } finally {
     fs.rmSync(fixtureRoot, { recursive: true, force: true });
   }

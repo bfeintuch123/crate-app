@@ -2856,16 +2856,82 @@ function collectActualUnpackedFiles(asarPath) {
   return { valid: true, exists: true, files, directories };
 }
 
+function inspectRawAsarHeaderUnpacked(asar, asarPath) {
+  const unpackedFiles = new Set();
+  const unpackedDirs = new Set();
+  if (typeof asar.getRawHeader !== 'function') {
+    return { valid: true, hasUnpacked: false, unpackedFiles, unpackedDirs };
+  }
+  let header;
+  try {
+    const raw = asar.getRawHeader(asarPath);
+    if (isPlainObject(raw && raw.header)) {
+      header = raw.header;
+    } else if (raw && typeof raw.headerString === 'string') {
+      header = JSON.parse(raw.headerString);
+    } else {
+      return { valid: false, hasUnpacked: false, unpackedFiles, unpackedDirs };
+    }
+  } catch (error) {
+    return { valid: false, hasUnpacked: false, unpackedFiles, unpackedDirs };
+  }
+  if (!isPlainObject(header) || !isPlainObject(header.files) || Boolean(header.unpacked)) {
+    return { valid: false, hasUnpacked: false, unpackedFiles, unpackedDirs };
+  }
+  let hasUnpacked = false;
+  const pending = [{ node: header, prefix: '' }];
+  while (pending.length > 0) {
+    const current = pending.pop();
+    for (const [name, child] of Object.entries(current.node.files)) {
+      if (!name || name === '.' || name === '..' || name.includes('/') ||
+          name.includes('\\') || name.includes('\0') || !isPlainObject(child)) {
+        return { valid: false, hasUnpacked: false, unpackedFiles: new Set(), unpackedDirs: new Set() };
+      }
+      const relativePath = current.prefix ? `${current.prefix}/${name}` : name;
+      const isDependencyPath = relativePath === 'node_modules' ||
+        relativePath.startsWith('node_modules/');
+      const isUnpacked = Boolean(child.unpacked);
+      if (isUnpacked) {
+        hasUnpacked = true;
+        if (!isDependencyPath) {
+          return { valid: false, hasUnpacked: false, unpackedFiles: new Set(), unpackedDirs: new Set() };
+        }
+      }
+      if (Object.hasOwn(child, 'link')) {
+        if (typeof child.link !== 'string' || Object.hasOwn(child, 'files') ||
+            isDependencyPath || isUnpacked) {
+          return { valid: false, hasUnpacked: false, unpackedFiles: new Set(), unpackedDirs: new Set() };
+        }
+      } else if (Object.hasOwn(child, 'files')) {
+        if (!isPlainObject(child.files)) {
+          return { valid: false, hasUnpacked: false, unpackedFiles: new Set(), unpackedDirs: new Set() };
+        }
+        if (isUnpacked) unpackedDirs.add(relativePath);
+        pending.push({ node: child, prefix: relativePath });
+      } else if (isUnpacked) {
+        unpackedFiles.add(relativePath);
+      }
+    }
+  }
+  return { valid: true, hasUnpacked, unpackedFiles, unpackedDirs };
+}
+
 function collectPackagedDependencyFiles(asar, asarPath) {
   const files = new Map();
   const integrityBlockSizes = new Map();
+  const seenEntries = new Set();
   const unpackedFiles = new Set();
   const unpackedDirs = new Set();
-  let hasUnpackedHeaderEntry = false;
+  const rawHeader = inspectRawAsarHeaderUnpacked(asar, asarPath);
+  if (!rawHeader.valid) return { valid: false, files: new Map() };
+  let hasUnpackedHeaderEntry = rawHeader.hasUnpacked;
+  for (const file of rawHeader.unpackedFiles) unpackedFiles.add(file);
+  for (const dir of rawHeader.unpackedDirs) unpackedDirs.add(dir);
   try {
     for (const entry of asar.listPackage(asarPath)) {
       const normalized = normalizeArchiveEntry(entry);
-      if (!normalized) return { valid: false, files };
+      if (!normalized || seenEntries.has(normalized)) return { valid: false, files: new Map() };
+      seenEntries.add(normalized);
       const metadata = asar.statFile(asarPath, normalized, false);
       const isUnpacked = Boolean(metadata && metadata.unpacked);
       if (isUnpacked) hasUnpackedHeaderEntry = true;
