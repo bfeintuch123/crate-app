@@ -15,6 +15,8 @@ const {
   REQUIRED_ASAR_ENTRIES,
   RUNTIME_PARSER_FILES,
   hasThinArm64ExecuteHeader,
+  hasThinX86_64ExecuteHeader,
+  hasUniversalExecuteHeader,
   inspectAsarEntries,
   inspectNativeHelperResource,
   inspectUnpackedEntries,
@@ -40,7 +42,92 @@ function syntheticMachO({
   return bytes;
 }
 
-function writeNativeHelper(resourcesPath, bytes = syntheticMachO(), mode = 0o755) {
+function syntheticUniversalMachO({
+  arm64Slice = syntheticMachO({ cpuType: 0x0100000c, cpuSubtype: 0, fileType: 2, length: 64 }),
+  x86_64Slice = syntheticMachO({ cpuType: 0x01000007, cpuSubtype: 3, fileType: 2, length: 64 }),
+  arm64FatCpuType = 0x0100000c,
+  arm64FatCpuSubtype = 0,
+  x86_64FatCpuType = 0x01000007,
+  x86_64FatCpuSubtype = 3,
+  align = 4,
+  overlap = false,
+  offset0Override = null,
+  headerGapByte = 0,
+  interSliceGapByte = 0,
+  trailingBytes = Buffer.alloc(0),
+} = {}) {
+  const alignBytes = 1 << align;
+  const headerSize = 8 + 2 * 20;
+  const offset0 = offset0Override ?? Math.ceil(headerSize / alignBytes) * alignBytes;
+  const offset1 = overlap
+    ? offset0
+    : Math.ceil((offset0 + arm64Slice.length) / alignBytes) * alignBytes;
+  const bodySize = Math.max(offset0 + arm64Slice.length, offset1 + x86_64Slice.length);
+  const out = Buffer.alloc(bodySize + trailingBytes.length);
+  out.writeUInt32BE(0xcafebabe, 0);
+  out.writeUInt32BE(2, 4);
+  // Entry 0 (arm64)
+  out.writeUInt32BE(arm64FatCpuType >>> 0, 8);
+  out.writeUInt32BE(arm64FatCpuSubtype >>> 0, 12);
+  out.writeUInt32BE(offset0 >>> 0, 16);
+  out.writeUInt32BE(arm64Slice.length >>> 0, 20);
+  out.writeUInt32BE(align >>> 0, 24);
+  // Entry 1 (x86_64)
+  out.writeUInt32BE(x86_64FatCpuType >>> 0, 28);
+  out.writeUInt32BE(x86_64FatCpuSubtype >>> 0, 32);
+  out.writeUInt32BE(offset1 >>> 0, 36);
+  out.writeUInt32BE(x86_64Slice.length >>> 0, 40);
+  out.writeUInt32BE(align >>> 0, 44);
+  if (headerGapByte !== 0) {
+    assert.ok(offset0 > headerSize, 'headerGapByte requires a non-empty header alignment gap');
+    out[headerSize] = headerGapByte;
+  }
+  arm64Slice.copy(out, offset0);
+  if (interSliceGapByte !== 0) {
+    assert.ok(offset1 > offset0 + arm64Slice.length, 'interSliceGapByte requires a non-empty inter-slice gap');
+    out[offset0 + arm64Slice.length] = interSliceGapByte;
+  }
+  x86_64Slice.copy(out, offset1);
+  if (trailingBytes.length > 0) {
+    trailingBytes.copy(out, bodySize);
+  }
+  return out;
+}
+
+function syntheticUniversalMachO64({
+  arm64Slice = syntheticMachO({ cpuType: 0x0100000c, cpuSubtype: 0, fileType: 2, length: 64 }),
+  x86_64Slice = syntheticMachO({ cpuType: 0x01000007, cpuSubtype: 3, fileType: 2, length: 64 }),
+  align = 4,
+  reserved0 = 0,
+  reserved1 = 0,
+} = {}) {
+  const alignBytes = 1 << align;
+  const headerSize = 8 + 2 * 32;
+  const offset0 = Math.ceil(headerSize / alignBytes) * alignBytes;
+  const offset1 = Math.ceil((offset0 + arm64Slice.length) / alignBytes) * alignBytes;
+  const out = Buffer.alloc(offset1 + x86_64Slice.length);
+  out.writeUInt32BE(0xcafebabf, 0);
+  out.writeUInt32BE(2, 4);
+  // Entry 0 (arm64)
+  out.writeUInt32BE(0x0100000c, 8);
+  out.writeUInt32BE(0, 12);
+  out.writeBigUInt64BE(BigInt(offset0), 16);
+  out.writeBigUInt64BE(BigInt(arm64Slice.length), 24);
+  out.writeUInt32BE(align, 32);
+  out.writeUInt32BE(reserved0 >>> 0, 36);
+  // Entry 1 (x86_64)
+  out.writeUInt32BE(0x01000007, 40);
+  out.writeUInt32BE(3, 44);
+  out.writeBigUInt64BE(BigInt(offset1), 48);
+  out.writeBigUInt64BE(BigInt(x86_64Slice.length), 56);
+  out.writeUInt32BE(align, 64);
+  out.writeUInt32BE(reserved1 >>> 0, 68);
+  arm64Slice.copy(out, offset0);
+  x86_64Slice.copy(out, offset1);
+  return out;
+}
+
+function writeNativeHelper(resourcesPath, bytes = syntheticUniversalMachO(), mode = 0o755) {
   const nativePath = path.join(resourcesPath, 'native');
   fs.mkdirSync(nativePath, { recursive: true });
   const helperPath = path.join(nativePath, 'crate-helper');
@@ -137,6 +224,7 @@ test('electron-builder uses the explicit Crate runtime allowlist', () => {
 });
 
 test('electron-builder locks production execution to the signed ASAR', () => {
+  assert.deepEqual(packageJson.build.asar, { smartUnpack: false });
   assert.deepEqual(packageJson.build.electronFuses, {
     runAsNode: false,
     enableNodeOptionsEnvironmentVariable: false,
@@ -341,7 +429,7 @@ test('afterPack hardens the final app transport policy before signing', () => {
   }
 });
 
-test('native helper resource accepts only one regular mode-0755 thin arm64 executable', () => {
+test('native helper resource accepts only one regular mode-0755 universal (arm64 + x86_64) executable', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crate-native-resource-'));
   let caseIndex = 0;
   const freshResources = () => {
@@ -358,19 +446,26 @@ test('native helper resource accepts only one regular mode-0755 thin arm64 execu
   try {
     assert.equal(NATIVE_HELPER_FILE_MODE, 0o755);
     const validResources = freshResources();
-    const validBytes = syntheticMachO();
+    const validBytes = syntheticUniversalMachO();
     writeNativeHelper(validResources, validBytes);
     const accepted = inspectNativeHelperResource(validResources);
     assert.equal(accepted.valid, true);
     assert.equal(Buffer.compare(accepted.bytes, validBytes), 0);
+    const validFat64Bytes = syntheticUniversalMachO64();
+    const validFat64Resources = freshResources();
+    writeNativeHelper(validFat64Resources, validFat64Bytes);
+    assert.equal(inspectNativeHelperResource(validFat64Resources).valid, true);
+    assert.equal(hasUniversalExecuteHeader(validFat64Bytes), true);
     assert.equal(hasThinArm64ExecuteHeader(syntheticMachO({ length: 32 })), true);
+    assert.equal(hasThinX86_64ExecuteHeader(syntheticMachO({ cpuType: 0x01000007, cpuSubtype: 3, length: 32 })), true);
+    assert.equal(hasUniversalExecuteHeader(validBytes), true);
 
     rejects('missing native directory', () => {});
     rejects('empty native directory', resourcesPath => {
       fs.mkdirSync(path.join(resourcesPath, 'native'));
     });
     rejects('native is a file', resourcesPath => {
-      fs.writeFileSync(path.join(resourcesPath, 'native'), syntheticMachO());
+      fs.writeFileSync(path.join(resourcesPath, 'native'), syntheticUniversalMachO());
     });
     for (const sibling of ['extra-file', '.DS_Store']) {
       rejects(`extra sibling ${sibling}`, resourcesPath => {
@@ -385,13 +480,13 @@ test('native helper resource accepts only one regular mode-0755 thin arm64 execu
     rejects('symlinked native directory', resourcesPath => {
       const realNative = path.join(path.dirname(resourcesPath), 'real-native');
       fs.mkdirSync(realNative);
-      fs.writeFileSync(path.join(realNative, 'crate-helper'), syntheticMachO());
+      fs.writeFileSync(path.join(realNative, 'crate-helper'), syntheticUniversalMachO());
       fs.chmodSync(path.join(realNative, 'crate-helper'), 0o755);
       fs.symlinkSync(realNative, path.join(resourcesPath, 'native'));
     });
     rejects('symlinked helper', resourcesPath => {
       const target = path.join(path.dirname(resourcesPath), 'real-helper');
-      fs.writeFileSync(target, syntheticMachO());
+      fs.writeFileSync(target, syntheticUniversalMachO());
       fs.chmodSync(target, 0o755);
       fs.mkdirSync(path.join(resourcesPath, 'native'));
       fs.symlinkSync(target, path.join(resourcesPath, 'native', 'crate-helper'));
@@ -408,17 +503,44 @@ test('native helper resource accepts only one regular mode-0755 thin arm64 execu
     });
     for (const mode of [0o644, 0o700, 0o775, 0o4755]) {
       rejects(`mode ${mode.toString(8)}`, resourcesPath => {
-        const helperPath = writeNativeHelper(resourcesPath, syntheticMachO(), mode);
+        const helperPath = writeNativeHelper(resourcesPath, syntheticUniversalMachO(), mode);
         assert.equal(fs.lstatSync(helperPath).mode & 0o7777, mode);
       });
     }
-    const fatHeader = syntheticMachO();
-    fatHeader.writeUInt32BE(0xcafebabe, 0);
+    const javaClass = Buffer.alloc(64);
+    javaClass.writeUInt32BE(0xcafebabe, 0);
+    javaClass.writeUInt32BE(0x00000037, 4);
     for (const [label, bytes] of [
-      ['x86_64', syntheticMachO({ cpuType: 0x01000007 })],
-      ['fat', fatHeader],
-      ['arm64e', syntheticMachO({ cpuSubtype: 2 })],
-      ['arm64e with pointer-auth capability bits', syntheticMachO({ cpuSubtype: 0x80000002 })],
+      ['thin arm64 only', syntheticMachO({ cpuType: 0x0100000c, cpuSubtype: 0 })],
+      ['thin x86_64 only', syntheticMachO({ cpuType: 0x01000007, cpuSubtype: 3 })],
+      ['duplicate arm64 slices', syntheticUniversalMachO({
+        x86_64Slice: syntheticMachO({ cpuType: 0x0100000c, cpuSubtype: 0 }),
+        x86_64FatCpuType: 0x0100000c,
+        x86_64FatCpuSubtype: 0,
+      })],
+      ['universal with arm64e slice', syntheticUniversalMachO({
+        arm64Slice: syntheticMachO({ cpuType: 0x0100000c, cpuSubtype: 2 }),
+        arm64FatCpuSubtype: 2,
+      })],
+      ['universal with x86_64h slice', syntheticUniversalMachO({
+        x86_64Slice: syntheticMachO({ cpuType: 0x01000007, cpuSubtype: 8 }),
+        x86_64FatCpuSubtype: 8,
+      })],
+      ['universal with dylib slice', syntheticUniversalMachO({
+        x86_64Slice: syntheticMachO({ cpuType: 0x01000007, cpuSubtype: 3, fileType: 6 }),
+      })],
+      ['universal with overlapping slices', syntheticUniversalMachO({ overlap: true })],
+      ['universal with non-zero header alignment gap', syntheticUniversalMachO({ align: 6, headerGapByte: 0x42 })],
+      ['universal with non-zero inter-slice alignment gap', syntheticUniversalMachO({
+        arm64Slice: syntheticMachO({ cpuType: 0x0100000c, cpuSubtype: 0, fileType: 2, length: 68 }),
+        interSliceGapByte: 0x7f,
+      })],
+      ['universal with trailing payload bytes after last slice', syntheticUniversalMachO({
+        trailingBytes: Buffer.from('#!/bin/sh\necho hidden\n'),
+      })],
+      ['universal with misaligned slice offset', syntheticUniversalMachO({ offset0Override: 52 })],
+      ['FAT64 with non-zero reserved field', syntheticUniversalMachO64({ reserved1: 1 })],
+      ['java class magic', javaClass],
       ['32-bit arm', syntheticMachO({ magic: 0xfeedface, cpuType: 12 })],
       ['MH_DYLIB', syntheticMachO({ fileType: 6 })],
       ['MH_BUNDLE', syntheticMachO({ fileType: 8 })],
@@ -454,13 +576,15 @@ test('packaged app verification rejects a missing or invalid bundled helper but 
     fs.mkdirSync(path.join(resourcesPath, 'native'));
     expectRejected(appBundle);
 
-    const helperPath = writeNativeHelper(resourcesPath, syntheticMachO(), 0o644);
+    const helperPath = writeNativeHelper(resourcesPath, syntheticUniversalMachO(), 0o644);
     expectRejected(appBundle);
     fs.chmodSync(helperPath, 0o755);
     fs.writeFileSync(helperPath, syntheticMachO({ cpuType: 0x01000007 }));
     expectRejected(appBundle);
+    fs.writeFileSync(helperPath, syntheticMachO({ cpuType: 0x0100000c }));
+    expectRejected(appBundle);
 
-    fs.writeFileSync(helperPath, syntheticMachO());
+    fs.writeFileSync(helperPath, syntheticUniversalMachO());
     assert.equal(verifyPackagedAppContents(appBundle, options).asarEntryCount, REQUIRED_ASAR_ENTRIES.length);
 
     const bareAsar = path.join(root, 'bare', 'app.asar');

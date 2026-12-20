@@ -20,12 +20,16 @@ const {
 const {
   REQUIRED_ARGS,
   authenticateElectronArchive,
+  authenticateElectronArchives,
   authenticateReleaseProcess,
   forceTraversalCollector,
   releaseArgsAreExact,
   sha256,
   stageNativeHelper,
 } = require('../scripts/run-electron-builder-release');
+const {
+  hasUniversalExecuteHeader,
+} = require('../scripts/verify-app-contents');
 const {
   NATIVE_HELPER_SOURCE_FILES,
   compileNativeHelper,
@@ -59,9 +63,13 @@ function archiveFixture(t) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'crate-launcher-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const archiveName = 'electron-v42.10.0-darwin-arm64.zip';
+  const x64ArchiveName = 'electron-v42.10.0-darwin-x64.zip';
   const archive = path.join(root, archiveName);
-  const bytes = Buffer.from('controlled authenticated Electron ZIP fixture');
+  const x64Archive = path.join(root, x64ArchiveName);
+  const bytes = Buffer.from('controlled authenticated Electron arm64 ZIP fixture');
+  const x64Bytes = Buffer.from('controlled authenticated Electron x64 ZIP fixture');
   fs.writeFileSync(archive, bytes);
+  fs.writeFileSync(x64Archive, x64Bytes);
   const packageRoot = path.join(root, 'node_modules', 'electron');
   const tarRoot = path.join(root, 'tar', 'package');
   fs.mkdirSync(packageRoot, { recursive: true });
@@ -71,6 +79,7 @@ function archiveFixture(t) {
     'package.json': JSON.stringify(electronManifest),
     'checksums.json': JSON.stringify({
       [archiveName]: crypto.createHash('sha256').update(bytes).digest('hex'),
+      [x64ArchiveName]: crypto.createHash('sha256').update(x64Bytes).digest('hex'),
     }),
   };
   for (const [name, contents] of Object.entries(files)) {
@@ -106,7 +115,7 @@ function archiveFixture(t) {
     fs.copyFileSync(path.join(__dirname, '..', 'scripts', name), path.join(scripts, name));
   }
   const launcher = require(path.join(scripts, 'run-electron-builder-release.js'));
-  return { root, archive, bytes, packageRoot, cache, contentPath, manifest, lock, launcher };
+  return { root, archive, x64Archive, bytes, x64Bytes, packageRoot, cache, contentPath, manifest, lock, launcher };
 }
 
 async function invokeFixture(fixture, args = REQUIRED_ARGS, env = {}, build = async () => [], stage = null) {
@@ -152,7 +161,12 @@ async function invokeFixture(fixture, args = REQUIRED_ARGS, env = {}, build = as
     try {
       status = await fixture.launcher.run(
         args,
-        { ...NODE_ENV, CRATE_RELEASE_ELECTRON_ARCHIVE: fixture.archive, ...env },
+        {
+          ...NODE_ENV,
+          CRATE_RELEASE_ELECTRON_ARCHIVE: fixture.archive,
+          CRATE_RELEASE_ELECTRON_X64_ARCHIVE: fixture.x64Archive,
+          ...env,
+        },
         { stageNativeHelper: stageNativeHelperStub }
       );
     } catch (caught) { error = caught; }
@@ -195,17 +209,22 @@ test('release launcher fixture canonicalizes an owned temporary directory alias 
   assert.equal(result.builderCalls, 1);
 });
 
-test('release launcher passes only the authenticated local ZIP to the supported Builder configuration', async t => {
+test('release launcher passes only the authenticated local ZIP directory to the supported Builder configuration', async t => {
   const fixture = archiveFixture(t);
-  const result = await invokeFixture(fixture);
+  let snapshotFiles = null;
+  const result = await invokeFixture(fixture, REQUIRED_ARGS, {}, async options => {
+    snapshotFiles = fs.readdirSync(options.config.electronDist).sort();
+    return [];
+  });
   assert.equal(result.error, undefined);
   assert.equal(result.status, 0);
   assert.equal(result.builderCalls, 1);
   assert.deepEqual(result.observedArgs, REQUIRED_ARGS);
   const options = result.observedOptions;
   assert.notEqual(options.config.electronDist, fixture.archive);
-  assert.equal(path.basename(options.config.electronDist), path.basename(fixture.archive));
-  assert.equal(fs.existsSync(path.dirname(options.config.electronDist)), false);
+  assert.notEqual(options.config.electronDist, fixture.root);
+  assert.deepEqual(snapshotFiles, [path.basename(fixture.archive), path.basename(fixture.x64Archive)].sort());
+  assert.equal(fs.existsSync(options.config.electronDist), false);
   assert.equal(typeof options.config.afterExtract, 'function');
   assert.equal(options.publish, 'never');
   // The CLI parser preserves config scalar strings; Builder converts them when merging configuration.
@@ -213,14 +232,16 @@ test('release launcher passes only the authenticated local ZIP to the supported 
 });
 
 for (const [name, mutate] of [
-  ['missing archive', fixture => fs.unlinkSync(fixture.archive)],
-  ['mismatched digest', fixture => fs.appendFileSync(fixture.archive, 'changed')],
+  ['missing arm64 archive', fixture => fs.unlinkSync(fixture.archive)],
+  ['missing x64 archive', fixture => fs.unlinkSync(fixture.x64Archive)],
+  ['mismatched arm64 digest', fixture => fs.appendFileSync(fixture.archive, 'changed')],
+  ['mismatched x64 digest', fixture => fs.appendFileSync(fixture.x64Archive, 'changed')],
   ['directory archive', fixture => { fs.unlinkSync(fixture.archive); fs.mkdirSync(fixture.archive); }],
   ['symlink archive', fixture => { fs.renameSync(fixture.archive, `${fixture.archive}.original`); fs.symlinkSync(`${fixture.archive}.original`, fixture.archive); }],
   ['wrong version', fixture => { fixture.archive = path.join(fixture.root, 'electron-v42.9.0-darwin-arm64.zip'); fs.writeFileSync(fixture.archive, fixture.bytes); }],
   ['wrong architecture', fixture => { fixture.archive = path.join(fixture.root, 'electron-v42.10.0-darwin-x64.zip'); fs.writeFileSync(fixture.archive, fixture.bytes); }],
   ['wrong platform', fixture => { fixture.archive = path.join(fixture.root, 'electron-v42.10.0-linux-arm64.zip'); fs.writeFileSync(fixture.archive, fixture.bytes); }],
-  ['forged checksum package', fixture => fs.writeFileSync(path.join(fixture.packageRoot, 'checksums.json'), JSON.stringify({ [path.basename(fixture.archive)]: '0'.repeat(64) }))],
+  ['forged checksum package', fixture => fs.writeFileSync(path.join(fixture.packageRoot, 'checksums.json'), JSON.stringify({ [path.basename(fixture.archive)]: '0'.repeat(64), [path.basename(fixture.x64Archive)]: '0'.repeat(64) }))],
   ['mismatched installed version', fixture => fs.writeFileSync(path.join(fixture.packageRoot, 'package.json'), JSON.stringify({ name: 'electron', version: '42.9.0' }))],
   ['corrupted integrity archive', fixture => fs.appendFileSync(fixture.contentPath, 'changed')],
   ['unrelated configured override', fixture => { fixture.manifest.build.electronVersion = '42.9.0'; fs.writeFileSync(path.join(fixture.root, 'package.json'), JSON.stringify(fixture.manifest)); }],
@@ -234,15 +255,36 @@ for (const [name, mutate] of [
   });
 }
 
-test('release launcher rejects empty local input and Node authentication failure before Builder', async t => {
+test('release launcher rejects empty or partial local input and Node authentication failure before Builder', async t => {
   const fixture = archiveFixture(t);
   for (const env of [
     { CRATE_RELEASE_ELECTRON_ARCHIVE: '' },
+    { CRATE_RELEASE_ELECTRON_X64_ARCHIVE: '' },
     { CRATE_RELEASE_CANONICAL_NODE_SHA256: '0'.repeat(64) },
   ]) {
     const result = await invokeFixture(fixture, REQUIRED_ARGS, env);
     assert.equal(result.builderCalls, 0);
     assert.ok(result.error);
+  }
+  const originalCwd = process.cwd();
+  const originalCache = process.env.npm_config_cache;
+  try {
+    process.chdir(fixture.root);
+    process.env.npm_config_cache = fixture.cache;
+    assert.throws(() => fixture.launcher.run(
+      REQUIRED_ARGS,
+      { ...NODE_ENV, CRATE_RELEASE_ELECTRON_ARCHIVE: fixture.archive },
+      { stageNativeHelper: () => {} }
+    ), /require both arm64 and x64/u);
+    assert.throws(() => fixture.launcher.run(
+      REQUIRED_ARGS,
+      { ...NODE_ENV, CRATE_RELEASE_ELECTRON_X64_ARCHIVE: fixture.x64Archive },
+      { stageNativeHelper: () => {} }
+    ), /require both arm64 and x64/u);
+  } finally {
+    process.chdir(originalCwd);
+    if (originalCache === undefined) delete process.env.npm_config_cache;
+    else process.env.npm_config_cache = originalCache;
   }
 });
 
@@ -328,21 +370,26 @@ for (const [name, replace] of [
 ]) {
   test(`release launcher isolates authenticated bytes from original ZIP ${name} after authentication`, async t => {
     const fixture = archiveFixture(t);
-    let snapshot;
+    let snapshotDir;
     const result = await invokeFixture(fixture, REQUIRED_ARGS, {}, async options => {
-      snapshot = options.config.electronDist;
-      assert.notEqual(snapshot, fixture.archive);
-      assert.equal(fs.realpathSync(snapshot), snapshot);
-      assert.equal(fs.lstatSync(path.dirname(snapshot)).mode & 0o777, 0o700);
-      assert.equal(fs.lstatSync(snapshot).mode & 0o777, 0o600);
+      snapshotDir = options.config.electronDist;
+      const snapshotArm64 = path.join(snapshotDir, path.basename(fixture.archive));
+      const snapshotX64 = path.join(snapshotDir, path.basename(fixture.x64Archive));
+      assert.notEqual(snapshotArm64, fixture.archive);
+      assert.equal(fs.realpathSync(snapshotDir), snapshotDir);
+      assert.equal(fs.lstatSync(snapshotDir).mode & 0o777, 0o700);
+      assert.equal(fs.lstatSync(snapshotArm64).mode & 0o777, 0o600);
+      assert.equal(fs.lstatSync(snapshotX64).mode & 0o777, 0o600);
       replace(fixture);
-      assert.deepEqual(fs.readFileSync(snapshot), fixture.bytes);
-      assert.equal(sha256(snapshot), crypto.createHash('sha256').update(fixture.bytes).digest('hex'));
+      assert.deepEqual(fs.readFileSync(snapshotArm64), fixture.bytes);
+      assert.deepEqual(fs.readFileSync(snapshotX64), fixture.x64Bytes);
+      assert.equal(sha256(snapshotArm64), crypto.createHash('sha256').update(fixture.bytes).digest('hex'));
+      assert.equal(sha256(snapshotX64), crypto.createHash('sha256').update(fixture.x64Bytes).digest('hex'));
       return [];
     });
     assert.equal(result.error, undefined);
     assert.equal(result.status, 0);
-    assert.equal(fs.existsSync(path.dirname(snapshot)), false);
+    assert.equal(fs.existsSync(snapshotDir), false);
     assert.equal(fs.existsSync(fixture.contentPath), true);
   });
 }
@@ -353,13 +400,14 @@ test('release launcher snapshot survives its return through asynchronous Builder
   let releaseBuild;
   const started = new Promise(resolve => { signalStarted = resolve; });
   const completion = new Promise(resolve => { releaseBuild = resolve; });
-  let snapshot;
+  let snapshotDir;
   let settled = false;
   const pending = invokeFixture(fixture, REQUIRED_ARGS, {}, async options => {
-    snapshot = options.config.electronDist;
+    snapshotDir = options.config.electronDist;
     signalStarted();
     await completion;
-    assert.deepEqual(fs.readFileSync(snapshot), fixture.bytes);
+    assert.deepEqual(fs.readFileSync(path.join(snapshotDir, path.basename(fixture.archive))), fixture.bytes);
+    assert.deepEqual(fs.readFileSync(path.join(snapshotDir, path.basename(fixture.x64Archive))), fixture.x64Bytes);
     return [];
   }).then(result => {
     settled = true;
@@ -374,28 +422,28 @@ test('release launcher snapshot survives its return through asynchronous Builder
   ]);
   await Promise.resolve();
   assert.equal(settled, false);
-  assert.equal(fs.existsSync(snapshot), true);
+  assert.equal(fs.existsSync(snapshotDir), true);
   assert.equal(fs.existsSync(fixture.archive), true);
   releaseBuild();
   const result = await pending;
   assert.equal(result.status, 0);
   assert.equal(result.error, undefined);
-  assert.equal(fs.existsSync(path.dirname(snapshot)), false);
+  assert.equal(fs.existsSync(snapshotDir), false);
   assert.deepEqual(fs.readFileSync(fixture.archive), fixture.bytes);
 });
 
 test('release launcher cleans its owned snapshot after asynchronous Builder failure', async t => {
   const fixture = archiveFixture(t);
   const failure = new Error('controlled build cancellation');
-  let snapshot;
+  let snapshotDir;
   const result = await invokeFixture(fixture, REQUIRED_ARGS, {}, async options => {
-    snapshot = options.config.electronDist;
+    snapshotDir = options.config.electronDist;
     await Promise.resolve();
-    assert.equal(fs.existsSync(snapshot), true);
+    assert.equal(fs.existsSync(snapshotDir), true);
     throw failure;
   });
   assert.equal(result.error, failure);
-  assert.equal(fs.existsSync(path.dirname(snapshot)), false);
+  assert.equal(fs.existsSync(snapshotDir), false);
   assert.deepEqual(fs.readFileSync(fixture.archive), fixture.bytes);
 });
 
@@ -407,8 +455,8 @@ for (const change of ['unrelated-file', 'archive-symlink', 'directory-replacemen
     const cleanupRoots = [];
     t.after(() => { for (const root of cleanupRoots) fs.rmSync(root, { recursive: true, force: true }); });
     const result = await invokeFixture(fixture, REQUIRED_ARGS, {}, async options => {
-      const snapshot = options.config.electronDist;
-      directory = path.dirname(snapshot);
+      directory = options.config.electronDist;
+      const snapshotArm64 = path.join(directory, path.basename(fixture.archive));
       cleanupRoots.push(directory);
       if (change === 'directory-replacement') {
         fs.renameSync(directory, `${directory}.held`);
@@ -418,8 +466,8 @@ for (const change of ['unrelated-file', 'archive-symlink', 'directory-replacemen
       unrelated = path.join(directory, 'unrelated-fixture');
       fs.writeFileSync(unrelated, 'preserve unrelated content');
       if (change === 'archive-symlink') {
-        fs.unlinkSync(snapshot);
-        fs.symlinkSync(fixture.archive, snapshot);
+        fs.unlinkSync(snapshotArm64);
+        fs.symlinkSync(fixture.archive, snapshotArm64);
         fs.unlinkSync(unrelated); // Isolate the changed-archive guard from the extra-content guard.
         unrelated = fixture.archive;
       }
@@ -454,28 +502,34 @@ test('locked successful extraction continuation removes only official defaults b
   const originalDownload = electronGet.downloadElectronArtifactZip;
   const originalLog = log.info;
   let downloads = 0;
-  let snapshot;
+  let snapshotDir;
   const output = path.join(fixture.root, 'stage');
+  const x64Output = path.join(fixture.root, 'stage-x64');
   const app = path.join(output, 'Electron.app');
   const contents = path.join(app, 'Contents');
   const resources = path.join(contents, 'Resources');
   const frameworkBytes = Buffer.from('controlled expected runtime content');
   electronGet.extractArchive = async (archive, destination) => {
-    assert.equal(archive, snapshot);
-    assert.deepEqual(fs.readFileSync(archive), fixture.bytes);
-    for (const directory of ['Resources', 'MacOS', 'Frameworks', '_CodeSignature']) fs.mkdirSync(path.join(contents, directory), { recursive: true });
+    const expectedArm64 = path.join(snapshotDir, path.basename(fixture.archive));
+    const expectedX64 = path.join(snapshotDir, path.basename(fixture.x64Archive));
+    assert.equal(archive === expectedArm64 || archive === expectedX64, true);
+    assert.deepEqual(fs.readFileSync(archive), archive === expectedArm64 ? fixture.bytes : fixture.x64Bytes);
+    const targetApp = path.join(destination, 'Electron.app');
+    const targetContents = path.join(targetApp, 'Contents');
+    const targetResources = path.join(targetContents, 'Resources');
+    for (const directory of ['Resources', 'MacOS', 'Frameworks', '_CodeSignature']) fs.mkdirSync(path.join(targetContents, directory), { recursive: true });
     for (const name of [...EXPECTED_NESTED_BUNDLE_NAMES, 'Electron Helper.app', 'Electron Helper (GPU).app', 'Electron Helper (Plugin).app', 'Electron Helper (Renderer).app']) {
-      fs.mkdirSync(path.join(contents, 'Frameworks', name));
+      fs.mkdirSync(path.join(targetContents, 'Frameworks', name));
     }
-    fs.writeFileSync(path.join(contents, 'Frameworks', 'Electron Framework.framework', 'runtime'), frameworkBytes);
-    fs.writeFileSync(path.join(contents, 'MacOS', 'Electron'), frameworkBytes);
-    for (const name of ['CodeResources', 'Info.plist']) fs.writeFileSync(path.join(contents, name), 'controlled metadata');
-    fs.writeFileSync(path.join(contents, 'PkgInfo'), 'APPL????');
-    fs.writeFileSync(path.join(contents, '_CodeSignature', 'CodeResources'), 'controlled signature placeholder');
-    fs.writeFileSync(path.join(resources, 'default_app.asar'), 'official default app fixture');
-    fs.writeFileSync(path.join(resources, 'icon.icns'), 'controlled icon');
-    fs.mkdirSync(path.join(resources, 'app.asar.unpacked'));
-    fs.writeFileSync(path.join(resources, 'app-update.yml'), 'owner: bfeintuch123\nrepo: crate-app\nprovider: github\nupdaterCacheDirName: crate-app-updater\n');
+    fs.writeFileSync(path.join(targetContents, 'Frameworks', 'Electron Framework.framework', 'runtime'), frameworkBytes);
+    fs.writeFileSync(path.join(targetContents, 'MacOS', 'Electron'), frameworkBytes);
+    for (const name of ['CodeResources', 'Info.plist']) fs.writeFileSync(path.join(targetContents, name), 'controlled metadata');
+    fs.writeFileSync(path.join(targetContents, 'PkgInfo'), 'APPL????');
+    fs.writeFileSync(path.join(targetContents, '_CodeSignature', 'CodeResources'), 'controlled signature placeholder');
+    fs.writeFileSync(path.join(targetResources, 'default_app.asar'), 'official default app fixture');
+    fs.writeFileSync(path.join(targetResources, 'icon.icns'), 'controlled icon');
+    fs.mkdirSync(path.join(targetResources, 'app.asar.unpacked'));
+    fs.writeFileSync(path.join(targetResources, 'app-update.yml'), 'owner: bfeintuch123\nrepo: crate-app\nprovider: github\nupdaterCacheDirName: crate-app-updater\n');
     fs.writeFileSync(path.join(destination, 'version'), '42.10.0');
     fs.writeFileSync(path.join(destination, 'LICENSE'), 'preserve official runtime license');
   };
@@ -483,7 +537,7 @@ test('locked successful extraction continuation removes only official defaults b
   log.info = () => {};
   try {
     const result = await invokeFixture(fixture, REQUIRED_ARGS, {}, async options => {
-      snapshot = options.config.electronDist;
+      snapshotDir = options.config.electronDist;
       const config = await getConfig(fixture.root, null, options.config);
       await validateConfiguration(config, { isEnabled: false });
       for (const key of ['afterPack', 'afterSign', 'electronFuses', 'mac', 'asar', 'asarUnpack']) assert.deepEqual(config[key], fixture.manifest.build[key]);
@@ -491,6 +545,13 @@ test('locked successful extraction continuation removes only official defaults b
       assert.equal(config.npmRebuild, false);
       const packager = { config, projectDir: fixture.root, platform: Platform.MAC };
       const framework = await createElectronFrameworkSupport({ electronVersion: '42.10.0' }, packager);
+      // Exercise BOTH arm64 and x64 extraction & afterExtract cleanup (universal build flow).
+      await framework.prepareApplicationStageDirectory({ packager, appOutDir: x64Output, platformName: 'darwin', arch: 'x64' });
+      assert.equal(fs.existsSync(path.join(x64Output, 'Electron.app', 'Contents', 'Resources', 'default_app.asar')), true);
+      await config.afterExtract({ packager, appOutDir: x64Output, electronPlatformName: 'darwin', arch: Arch.x64 });
+      assert.equal(fs.existsSync(path.join(x64Output, 'Electron.app', 'Contents', 'Resources', 'default_app.asar')), false);
+      assert.equal(fs.existsSync(path.join(x64Output, 'version')), false);
+
       await framework.prepareApplicationStageDirectory({ packager, appOutDir: output, platformName: 'darwin', arch: 'arm64' });
       assert.equal(fs.existsSync(path.join(resources, 'default_app.asar')), true);
       assert.equal(fs.existsSync(path.join(output, 'version')), true);
@@ -526,7 +587,7 @@ test('locked successful extraction continuation removes only official defaults b
     assert.equal(result.error, undefined);
     assert.equal(result.status, 0);
     assert.equal(downloads, 0);
-    assert.equal(fs.existsSync(path.dirname(snapshot)), false);
+    assert.equal(fs.existsSync(snapshotDir), false);
   } finally {
     electronGet.extractArchive = originalExtract;
     electronGet.downloadElectronArtifactZip = originalDownload;
@@ -537,9 +598,9 @@ test('locked successful extraction continuation removes only official defaults b
 test('local extraction hook rejects a symlink cleanup target without deleting unrelated files', async t => {
   const fixture = archiveFixture(t);
   const { Arch } = require('builder-util');
-  let snapshot;
+  let snapshotDir;
   const result = await invokeFixture(fixture, REQUIRED_ARGS, {}, async options => {
-    snapshot = options.config.electronDist;
+    snapshotDir = options.config.electronDist;
     const output = path.join(fixture.root, 'unsafe-stage');
     const resources = path.join(output, 'Electron.app', 'Contents', 'Resources');
     fs.mkdirSync(resources, { recursive: true });
@@ -551,7 +612,7 @@ test('local extraction hook rejects a symlink cleanup target without deleting un
   assert.match(result.error.message, /cleanup target is invalid/u);
   assert.deepEqual(fs.readFileSync(fixture.archive), fixture.bytes);
   assert.equal(fs.readFileSync(path.join(fixture.root, 'unsafe-stage', 'version'), 'utf8'), '42.10.0');
-  assert.equal(fs.existsSync(path.dirname(snapshot)), false);
+  assert.equal(fs.existsSync(snapshotDir), false);
 });
 
 test('local extraction hook preserves an existing asynchronous hook failure and cleans the snapshot', async t => {
@@ -561,9 +622,9 @@ test('local extraction hook preserves an existing asynchronous hook failure and 
   fixture.manifest.build.afterExtract = hook;
   fs.writeFileSync(path.join(fixture.root, 'package.json'), JSON.stringify(fixture.manifest));
   const { Arch } = require('builder-util');
-  let snapshot;
+  let snapshotDir;
   const result = await invokeFixture(fixture, REQUIRED_ARGS, {}, async options => {
-    snapshot = options.config.electronDist;
+    snapshotDir = options.config.electronDist;
     const output = path.join(fixture.root, 'hook-failure-stage');
     const resources = path.join(output, 'Electron.app', 'Contents', 'Resources');
     fs.mkdirSync(resources, { recursive: true });
@@ -574,29 +635,36 @@ test('local extraction hook preserves an existing asynchronous hook failure and 
   });
   assert.equal(result.error.message, 'controlled existing hook failure');
   assert.equal(fs.existsSync(path.join(fixture.root, 'hook-failure-stage', 'version')), false);
-  assert.equal(fs.existsSync(path.dirname(snapshot)), false);
+  assert.equal(fs.existsSync(snapshotDir), false);
   assert.deepEqual(fs.readFileSync(fixture.archive), fixture.bytes);
 });
 
-test('locked extraction fails without a downloader if the private ZIP disappears before extraction', async t => {
+test('locked extraction fails without a downloader if the private snapshot disappears before extraction', async t => {
   const fixture = archiveFixture(t);
   const electronGet = require('app-builder-lib/out/util/electronGet');
   const { createElectronFrameworkSupport } = require('app-builder-lib/out/electron/ElectronFramework');
   const originalDownload = electronGet.downloadElectronArtifactZip;
   let downloads = 0;
-  let snapshot;
+  let snapshotDir;
+  let extractionError;
   electronGet.downloadElectronArtifactZip = async () => { downloads += 1; throw new Error('Downloader is forbidden.'); };
   try {
     const result = await invokeFixture(fixture, REQUIRED_ARGS, {}, async options => {
-      snapshot = options.config.electronDist;
-      fs.unlinkSync(snapshot);
+      snapshotDir = options.config.electronDist;
+      fs.rmSync(snapshotDir, { recursive: true, force: true });
       const packager = { config: options.config, projectDir: fixture.root };
       const framework = await createElectronFrameworkSupport({ electronVersion: '42.10.0' }, packager);
-      await framework.prepareApplicationStageDirectory({ packager, appOutDir: path.join(fixture.root, 'unused-stage'), platformName: 'darwin', arch: 'arm64' });
+      try {
+        await framework.prepareApplicationStageDirectory({ packager, appOutDir: path.join(fixture.root, 'unused-stage'), platformName: 'darwin', arch: 'arm64' });
+      } catch (caught) {
+        extractionError = caught;
+        throw caught;
+      }
     });
-    assert.match(result.error.message, /specified electronDist does not exist/u);
+    assert.ok(result.error);
+    assert.match(String(extractionError && extractionError.message), /specified electronDist does not exist/u);
     assert.equal(downloads, 0);
-    assert.equal(fs.existsSync(path.dirname(snapshot)), false);
+    assert.equal(fs.existsSync(snapshotDir), false);
     assert.equal(fs.existsSync(path.join(fixture.root, 'unused-stage')), false);
   } finally { electronGet.downloadElectronArtifactZip = originalDownload; }
 });
@@ -716,14 +784,35 @@ test('traversal collector builds the production graph without a package-manager 
   assert.equal(result.nodeModules.some(dependency => dependency.name === 'electron-store'), true);
 });
 
-// Synthetic header bytes only; never executed.
+// Synthetic universal Fat Mach-O (arm64 + x86_64) header bytes only; never executed.
 function syntheticHelperBytes(marker = 'staged') {
-  const bytes = Buffer.alloc(96, 0);
-  bytes.writeUInt32LE(0xfeedfacf, 0);
-  bytes.writeUInt32LE(0x0100000c, 4);
-  bytes.writeUInt32LE(2, 12);
-  Buffer.from(marker).copy(bytes, 32);
-  return bytes;
+  const makeSlice = (cpuType, cpuSubtype) => {
+    const slice = Buffer.alloc(64, 0);
+    slice.writeUInt32LE(0xfeedfacf, 0);
+    slice.writeUInt32LE(cpuType >>> 0, 4);
+    slice.writeUInt32LE(cpuSubtype >>> 0, 8);
+    slice.writeUInt32LE(2, 12);
+    Buffer.from(marker).copy(slice, 32, 0, Math.min(32, Buffer.byteLength(marker)));
+    return slice;
+  };
+  const arm64Slice = makeSlice(0x0100000c, 0);
+  const x64Slice = makeSlice(0x01000007, 3);
+  const fat = Buffer.alloc(64 + 64 + 64, 0);
+  fat.writeUInt32BE(0xcafebabe, 0);
+  fat.writeUInt32BE(2, 4);
+  fat.writeUInt32BE(0x0100000c, 8);
+  fat.writeUInt32BE(0, 12);
+  fat.writeUInt32BE(64, 16);
+  fat.writeUInt32BE(64, 20);
+  fat.writeUInt32BE(4, 24);
+  fat.writeUInt32BE(0x01000007, 28);
+  fat.writeUInt32BE(3, 32);
+  fat.writeUInt32BE(128, 36);
+  fat.writeUInt32BE(64, 40);
+  fat.writeUInt32BE(4, 44);
+  arm64Slice.copy(fat, 64);
+  x64Slice.copy(fat, 128);
+  return fat;
 }
 
 function nativeProjectFixture(t, sourceDirectory = path.join(__dirname, '..', 'native', 'crate-helper')) {
@@ -758,9 +847,8 @@ test('native helper staging replaces a stale output with the freshly compiled he
   assert.equal(metadata.mode & 0o7777, 0o755);
   assert.equal(metadata.isFile() && !metadata.isSymbolicLink(), true);
   assert.equal(metadata.ino === staleIdentity.ino && written.equals(Buffer.from('stale helper from an earlier build')), false);
-  assert.equal(written.readUInt32LE(0), 0xfeedfacf);
-  assert.equal(written.readUInt32LE(4), 0x0100000c);
-  assert.equal(written.readUInt32LE(12), 2);
+  assert.equal(written.readUInt32BE(0), 0xcafebabe);
+  assert.equal(hasUniversalExecuteHeader(written), true);
   const sources = Object.fromEntries(NATIVE_HELPER_SOURCE_FILES.map(name => [
     name,
     fs.readFileSync(path.join(project.sources, name)),

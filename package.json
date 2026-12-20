@@ -56,6 +56,9 @@
       "onlyLoadAppFromAsar": true,
       "grantFileProtocolExtraPrivileges": true
     },
+    "asar": {
+      "smartUnpack": false
+    },
     "files": [
       "main.js",
       "startup-phase-journal.js",
@@ -83,6 +86,7 @@
     "mac": {
       "icon": "assets/icon.icns",
       "category": "public.app-category.productivity",
+      "minimumSystemVersion": "13.0",
       "identity": "Bryant Feintuch (YY7WDMUFWJ)",
       "hardenedRuntime": true,
       "gatekeeperAssess": false,
@@ -103,13 +107,13 @@
         {
           "target": "dmg",
           "arch": [
-            "arm64"
+            "universal"
           ]
         },
         {
           "target": "zip",
           "arch": [
-            "arm64"
+            "universal"
           ]
         }
       ]

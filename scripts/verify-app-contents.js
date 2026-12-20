@@ -66,19 +66,116 @@ const NATIVE_HELPER_RESOURCE_DIRECTORY = 'native';
 const NATIVE_HELPER_FILE_NAME = 'crate-helper';
 const NATIVE_HELPER_FILE_MODE = 0o755;
 const MACHO_MAGIC_64 = 0xfeedfacf;
+const MACHO_FAT_MAGIC = 0xcafebabe;
+const MACHO_FAT_MAGIC_64 = 0xcafebabf;
 const MACHO_CPU_TYPE_ARM64 = 0x0100000c;
+const MACHO_CPU_TYPE_X86_64 = 0x01000007;
+const MACHO_CPU_SUBTYPE_ARM64_ALL = 0;
+const MACHO_CPU_SUBTYPE_X86_64_ALL = 3;
 const MACHO_CPU_SUBTYPE_MASK = 0x00ffffff;
 const MACHO_FILE_TYPE_EXECUTE = 2;
 const MACHO_HEADER_64_SIZE = 32;
+const MACHO_EXECUTE_FILE_TYPES = Object.freeze(new Set([MACHO_FILE_TYPE_EXECUTE]));
 
-// Thin little-endian arm64 (CPU_SUBTYPE_ARM64_ALL) MH_EXECUTE only: fat, x86_64,
-// arm64e, dylib, bundle and script inputs are all rejected.
+// Thin little-endian arm64 (CPU_SUBTYPE_ARM64_ALL) MH_EXECUTE header check.
 function hasThinArm64ExecuteHeader(bytes) {
   return Buffer.isBuffer(bytes) && bytes.length >= MACHO_HEADER_64_SIZE &&
     bytes.readUInt32LE(0) === MACHO_MAGIC_64 &&
     bytes.readUInt32LE(4) === MACHO_CPU_TYPE_ARM64 &&
-    (bytes.readUInt32LE(8) & MACHO_CPU_SUBTYPE_MASK) === 0 &&
+    (bytes.readUInt32LE(8) & MACHO_CPU_SUBTYPE_MASK) === MACHO_CPU_SUBTYPE_ARM64_ALL &&
     bytes.readUInt32LE(12) === MACHO_FILE_TYPE_EXECUTE;
+}
+
+// Thin little-endian x86_64 (CPU_SUBTYPE_X86_64_ALL) MH_EXECUTE header check.
+function hasThinX86_64ExecuteHeader(bytes) {
+  return Buffer.isBuffer(bytes) && bytes.length >= MACHO_HEADER_64_SIZE &&
+    bytes.readUInt32LE(0) === MACHO_MAGIC_64 &&
+    bytes.readUInt32LE(4) === MACHO_CPU_TYPE_X86_64 &&
+    (bytes.readUInt32LE(8) & MACHO_CPU_SUBTYPE_MASK) === MACHO_CPU_SUBTYPE_X86_64_ALL &&
+    bytes.readUInt32LE(12) === MACHO_FILE_TYPE_EXECUTE;
+}
+
+// Strict Fat Mach-O universal binary parser requiring exactly two non-overlapping,
+// properly aligned slices: arm64 (CPU_SUBTYPE_ARM64_ALL) and x86_64 (CPU_SUBTYPE_X86_64_ALL).
+function parseUniversalMachOSlices(bytes, { allowedFileTypes = MACHO_EXECUTE_FILE_TYPES } = {}) {
+  if (!Buffer.isBuffer(bytes) || bytes.length < 8) return null;
+  const fatMagic = bytes.readUInt32BE(0);
+  if (fatMagic !== MACHO_FAT_MAGIC && fatMagic !== MACHO_FAT_MAGIC_64) return null;
+  const archCount = bytes.readUInt32BE(4);
+  if (archCount !== 2) return null;
+  const entrySize = fatMagic === MACHO_FAT_MAGIC_64 ? 32 : 20;
+  const tableEnd = 8 + archCount * entrySize;
+  if (bytes.length < tableEnd) return null;
+
+  const slices = {};
+  const ranges = [];
+  for (let index = 0; index < archCount; index += 1) {
+    const entryOffset = 8 + index * entrySize;
+    const cpuType = bytes.readUInt32BE(entryOffset);
+    const cpuSubtype = bytes.readUInt32BE(entryOffset + 4) & MACHO_CPU_SUBTYPE_MASK;
+    let sliceOffset;
+    let sliceSize;
+    let align;
+    if (fatMagic === MACHO_FAT_MAGIC_64) {
+      const rawOffset = bytes.readBigUInt64BE(entryOffset + 8);
+      const rawSize = bytes.readBigUInt64BE(entryOffset + 16);
+      if (rawOffset > BigInt(Number.MAX_SAFE_INTEGER) || rawSize > BigInt(Number.MAX_SAFE_INTEGER)) {
+        return null;
+      }
+      sliceOffset = Number(rawOffset);
+      sliceSize = Number(rawSize);
+      align = bytes.readUInt32BE(entryOffset + 24);
+      if (bytes.readUInt32BE(entryOffset + 28) !== 0) return null;
+    } else {
+      sliceOffset = bytes.readUInt32BE(entryOffset + 8);
+      sliceSize = bytes.readUInt32BE(entryOffset + 12);
+      align = bytes.readUInt32BE(entryOffset + 16);
+    }
+    if (!Number.isSafeInteger(sliceOffset) || !Number.isSafeInteger(sliceSize) ||
+        sliceOffset < tableEnd || sliceSize < MACHO_HEADER_64_SIZE ||
+        sliceOffset + sliceSize > bytes.length || align > 30) {
+      return null;
+    }
+    if (align > 0 && (BigInt(sliceOffset) & ((1n << BigInt(align)) - 1n)) !== 0n) {
+      return null;
+    }
+
+    let archName = null;
+    if (cpuType === MACHO_CPU_TYPE_ARM64 && cpuSubtype === MACHO_CPU_SUBTYPE_ARM64_ALL) {
+      archName = 'arm64';
+    } else if (cpuType === MACHO_CPU_TYPE_X86_64 && cpuSubtype === MACHO_CPU_SUBTYPE_X86_64_ALL) {
+      archName = 'x86_64';
+    } else {
+      return null;
+    }
+    if (Object.hasOwn(slices, archName)) return null;
+
+    const sliceBytes = bytes.subarray(sliceOffset, sliceOffset + sliceSize);
+    if (sliceBytes.readUInt32LE(0) !== MACHO_MAGIC_64 ||
+        sliceBytes.readUInt32LE(4) !== cpuType ||
+        (sliceBytes.readUInt32LE(8) & MACHO_CPU_SUBTYPE_MASK) !== cpuSubtype ||
+        !allowedFileTypes.has(sliceBytes.readUInt32LE(12))) {
+      return null;
+    }
+    slices[archName] = { offset: sliceOffset, size: sliceSize, bytes: sliceBytes };
+    ranges.push([sliceOffset, sliceOffset + sliceSize]);
+  }
+
+  if (!slices.arm64 || !slices.x86_64) return null;
+  ranges.sort((left, right) => left[0] - right[0]);
+  if (ranges[0][1] > ranges[1][0] || ranges[1][1] !== bytes.length) return null;
+  for (const [gapStart, gapEnd] of [[tableEnd, ranges[0][0]], [ranges[0][1], ranges[1][0]]]) {
+    for (let cursor = gapStart; cursor < gapEnd; cursor += 1) {
+      if (bytes[cursor] !== 0) return null;
+    }
+  }
+  return slices;
+}
+
+// Universal Fat Mach-O containing exactly arm64 + x86_64 MH_EXECUTE slices only:
+// thin arm64, thin x86_64, arm64e, x86_64h, dylib, bundle and script inputs are all rejected.
+function hasUniversalExecuteHeader(bytes) {
+  return parseUniversalMachOSlices(bytes) !== null;
 }
 
 function sameFileIdentity(left, right) {
@@ -119,7 +216,7 @@ function readStableNativeHelperBytes(filePath) {
 }
 
 // `<Resources>/native` must be a real directory holding exactly one regular,
-// mode-0755, thin arm64 executable named `crate-helper`.
+// mode-0755, universal (arm64 + x86_64) Fat Mach-O executable named `crate-helper`.
 function inspectNativeHelperResource(resourcesPath) {
   const invalid = { valid: false, bytes: null };
   try {
@@ -129,7 +226,7 @@ function inspectNativeHelperResource(resourcesPath) {
     const entries = fs.readdirSync(nativePath);
     if (entries.length !== 1 || entries[0] !== NATIVE_HELPER_FILE_NAME) return invalid;
     const bytes = readStableNativeHelperBytes(path.join(nativePath, NATIVE_HELPER_FILE_NAME));
-    if (!bytes || !hasThinArm64ExecuteHeader(bytes)) return invalid;
+    if (!bytes || !hasUniversalExecuteHeader(bytes)) return invalid;
     const nativeAfter = fs.lstatSync(nativePath);
     if (nativeAfter.isSymbolicLink() || !nativeAfter.isDirectory() ||
         nativeAfter.dev !== nativeBefore.dev || nativeAfter.ino !== nativeBefore.ino) {
@@ -313,7 +410,7 @@ function verifyPackagedAppContents(inputPath, options = {}) {
 }
 
 function run(argv = process.argv.slice(2)) {
-  const inputPath = argv[0] || path.join('dist', 'mac-arm64', 'Crate.app');
+  const inputPath = argv[0] || path.join('dist', 'mac-universal', 'Crate.app');
   try {
     const result = verifyPackagedAppContents(inputPath);
     console.log(`Crate packaged-content policy passed (${result.asarEntryCount} ASAR entries, ${result.unpackedEntryCount} unpacked entries).`);
@@ -332,12 +429,15 @@ module.exports = {
   REQUIRED_ASAR_ENTRIES,
   RUNTIME_PARSER_FILES,
   hasThinArm64ExecuteHeader,
+  hasThinX86_64ExecuteHeader,
+  hasUniversalExecuteHeader,
   inspectAsarEntries,
   inspectNativeHelperResource,
   inspectUnpackedEntries,
   isAllowedAsarEntry,
   isSensitiveEntry,
   normalizeEntry,
+  parseUniversalMachOSlices,
   readStableNativeHelperBytes,
   resolveAsarPath,
   verifyPackagedAppContents

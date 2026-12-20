@@ -50,16 +50,21 @@ function planNativeHelperTestBinary({
   env = process.env,
   devBinaryPath = DEV_BINARY_PATH,
   swiftcPath = '/usr/bin/swiftc',
+  lipoPath = '/usr/bin/lipo',
   isExecutable = isExecutableRegularFile,
   exists = fs.existsSync,
 } = {}) {
-  if (platform !== 'darwin' || arch !== 'arm64') return { action: 'none', reason: 'requires macOS arm64' };
+  if (platform !== 'darwin' || (arch !== 'arm64' && arch !== 'x64')) {
+    return { action: 'none', reason: 'requires macOS arm64 or x64' };
+  }
   if (env.CRATE_DISABLE_NATIVE_HELPER === '1') return { action: 'none', reason: 'native helper disabled' };
   if (isExecutable(devBinaryPath)) return { action: 'use-dev-binary', binaryPath: devBinaryPath };
   if (isExecutable(env.CRATE_NATIVE_HELPER_PATH)) {
     return { action: 'use-env-binary', binaryPath: env.CRATE_NATIVE_HELPER_PATH };
   }
-  if (!exists(swiftcPath)) return { action: 'none', reason: 'requires /usr/bin/swiftc' };
+  if (!exists(swiftcPath) || !exists(lipoPath)) {
+    return { action: 'none', reason: 'requires /usr/bin/swiftc and /usr/bin/lipo' };
+  }
   return { action: 'compile' };
 }
 

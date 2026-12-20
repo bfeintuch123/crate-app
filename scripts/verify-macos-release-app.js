@@ -12,7 +12,10 @@ const afterPack = require('./patch-helper-info-plists');
 const {
   RUNTIME_PARSER_FILES,
   hasThinArm64ExecuteHeader,
+  hasThinX86_64ExecuteHeader,
+  hasUniversalExecuteHeader,
   inspectNativeHelperResource,
+  parseUniversalMachOSlices,
   resolveAsarPath,
   verifyPackagedAppContents,
 } = require('./verify-app-contents');
@@ -31,7 +34,9 @@ const EXPECTED_FUSES = Object.freeze({
 
 const PUBLIC_APP_ID = 'com.crate.app';
 const PUBLIC_TEAM_ID = 'YY7WDMUFWJ';
-const EXPECTED_ARCHITECTURE = 'arm64';
+const EXPECTED_ARCHITECTURE = 'universal';
+const EXPECTED_ARCHITECTURES = Object.freeze(['arm64', 'x86_64']);
+const EXPECTED_MINIMUM_SYSTEM_VERSION = '13.0';
 const SAFE_GIT_ARGUMENT_PREFIX = Object.freeze([
   '--no-optional-locks',
   '--no-replace-objects',
@@ -49,12 +54,6 @@ const EXPECTED_ELECTRON_ARCHIVE_ROOT_ENTRIES = Object.freeze([
   'LICENSES.chromium.html',
   'version',
 ]);
-const APPROVED_UNIVERSAL_MACHO = Object.freeze({
-  'Resources/app.asar.unpacked/node_modules/fsevents/fsevents.node': Object.freeze([
-    'arm64',
-    'x86_64',
-  ]),
-});
 
 const EXPECTED_RUNTIME_ENTITLEMENTS = Object.freeze([
   'com.apple.security.cs.allow-jit',
@@ -113,6 +112,7 @@ const EXPECTED_HELPER_INFO_KEYS = Object.freeze([
   'DTSDKName',
   'DTXcode',
   'DTXcodeBuild',
+  'ElectronAsarIntegrity',
   'LSEnvironment',
   'LSUIElement',
   'NSAppleEventsUsageDescription',
@@ -195,12 +195,14 @@ const NATIVE_HELPER_SOURCE_FILES = Object.freeze([
   'FontOps.swift',
 ]);
 // Must stay token-for-token identical to scripts/build-native-helper.sh.
+const NATIVE_HELPER_SWIFTC_TARGETS = Object.freeze([
+  'arm64-apple-macosx13.0',
+  'x86_64-apple-macosx13.0',
+]);
 const NATIVE_HELPER_SWIFTC_ARGS = Object.freeze([
   '-O',
   '-whole-module-optimization',
   '-parse-as-library',
-  '-target',
-  'arm64-apple-macosx14.0',
   '-lz',
   '-framework',
   'Foundation',
@@ -413,7 +415,7 @@ function hasApprovedMainInfoPlist(infoPlist, options = {}) {
     infoPlist.CFBundleVersion === version &&
     infoPlist.CFBundleIconFile === 'icon.icns' &&
     infoPlist.LSApplicationCategoryType === packageJson.build.mac.category &&
-    infoPlist.LSMinimumSystemVersion === '12.0' &&
+    infoPlist.LSMinimumSystemVersion === EXPECTED_MINIMUM_SYSTEM_VERSION &&
     infoPlist.NSMainNibFile === 'MainMenu' &&
     infoPlist.NSPrincipalClass === 'AtomApplication' &&
     infoPlist.NSHighResolutionCapable === true &&
@@ -443,6 +445,8 @@ function hasApprovedHelperInfoPlist(infoPlist, helperName, options = {}) {
     hasExactObjectKeys(infoPlist, EXPECTED_HELPER_INFO_KEYS) &&
     hasRequiredBuildMetadata(infoPlist) &&
     isDeepStrictEqual(buildMetadata(infoPlist), options.expectedBuildMetadata) &&
+    hasValidAsarIntegrity(infoPlist) &&
+    isDeepStrictEqual(infoPlist.ElectronAsarIntegrity, options.expectedAsarIntegrity) &&
     infoPlist.CFBundleDisplayName === helperExecutable &&
     infoPlist.CFBundleExecutable === helperExecutable &&
     infoPlist.CFBundleIdentifier === expectedHelperIdentifier(helperName, appId) &&
@@ -455,16 +459,42 @@ function hasApprovedHelperInfoPlist(infoPlist, helperName, options = {}) {
     isDeepStrictEqual(infoPlist.LSEnvironment, { MallocNanoZone: '0' });
 }
 
+function hasApprovedSignatureMetadata(metadata, expectedIdentifier, expectedTeamId) {
+  return isPlainObject(metadata) &&
+    metadata.identifier === expectedIdentifier &&
+    metadata.teamIdentifier === expectedTeamId &&
+    /^[a-f0-9]{64}$/u.test(String(metadata.codeDirectoryHash || '')) &&
+    Array.isArray(metadata.authorities) &&
+    metadata.authorities.some(authority => /^Developer ID Application:/u.test(authority)) &&
+    metadata.hardenedRuntime === true &&
+    metadata.timestamped === true;
+}
+
 function hasApprovedNestedSignature(signature, expectedIdentifier, expectedTeamId) {
   return isPlainObject(signature) &&
     signature.valid === true &&
-    signature.identifier === expectedIdentifier &&
-    signature.teamIdentifier === expectedTeamId &&
-    /^[a-f0-9]{64}$/u.test(String(signature.codeDirectoryHash || '')) &&
-    Array.isArray(signature.authorities) &&
-    signature.authorities.some(authority => /^Developer ID Application:/u.test(authority)) &&
-    signature.hardenedRuntime === true &&
-    signature.timestamped === true;
+    hasApprovedSignatureMetadata(signature, expectedIdentifier, expectedTeamId) &&
+    isPlainObject(signature.architectures) &&
+    hasExactObjectKeys(signature.architectures, EXPECTED_ARCHITECTURES) &&
+    EXPECTED_ARCHITECTURES.every(arch => hasApprovedSignatureMetadata(
+      signature.architectures[arch],
+      expectedIdentifier,
+      expectedTeamId
+    ));
+}
+
+function hasApprovedEntitlementsByArch(entitlementsByArch, expectedKeys) {
+  return isPlainObject(entitlementsByArch) &&
+    hasExactObjectKeys(entitlementsByArch, EXPECTED_ARCHITECTURES) &&
+    EXPECTED_ARCHITECTURES.every(arch => hasExactTrueKeys(entitlementsByArch[arch], expectedKeys));
+}
+
+function hasEmptyEntitlementsByArch(entitlementsByArch) {
+  return isPlainObject(entitlementsByArch) &&
+    hasExactObjectKeys(entitlementsByArch, EXPECTED_ARCHITECTURES) &&
+    EXPECTED_ARCHITECTURES.every(arch => (
+      isPlainObject(entitlementsByArch[arch]) && Object.keys(entitlementsByArch[arch]).length === 0
+    ));
 }
 
 function hasValidAsarIntegrity(infoPlist) {
@@ -655,15 +685,78 @@ function normalizeFuseWire(wire) {
   for (const name of Object.keys(EXPECTED_FUSES)) {
     const index = FUSE_INDEX_BY_NAME[name];
     const value = wire && wire[index];
-    if (value === true || value === 1 || value === 49 || value === '1') {
+    if (value === true || value === 49 || value === '1') {
       normalized[name] = true;
-    } else if (value === false || value === 0 || value === 48 || value === '0') {
+    } else if (value === false || value === 48 || value === '0') {
       normalized[name] = false;
     } else {
       normalized[name] = null;
     }
   }
   return normalized;
+}
+
+function readFuseWireFromSlice(sliceBytes) {
+  if (!Buffer.isBuffer(sliceBytes) || sliceBytes.length < ELECTRON_FUSE_SENTINEL.length + 2) {
+    return null;
+  }
+  const firstIndex = sliceBytes.indexOf(ELECTRON_FUSE_SENTINEL);
+  if (firstIndex === -1) return null;
+  const secondIndex = sliceBytes.indexOf(ELECTRON_FUSE_SENTINEL, firstIndex + 1);
+  if (secondIndex !== -1) return null;
+  const wirePosition = firstIndex + ELECTRON_FUSE_SENTINEL.length;
+  if (wirePosition + 2 > sliceBytes.length) return null;
+  const wireVersion = sliceBytes[wirePosition];
+  const wireLength = sliceBytes[wirePosition + 1];
+  if (wireVersion !== Number(EXPECTED_FUSE_VERSION) ||
+      wireLength !== EXPECTED_FUSE_INDICES.length ||
+      wirePosition + 2 + wireLength > sliceBytes.length) {
+    return null;
+  }
+  const wire = { version: String(wireVersion) };
+  for (let index = 0; index < wireLength; index += 1) {
+    const rawByte = sliceBytes[wirePosition + 2 + index];
+    if (rawByte !== 48 && rawByte !== 49) return null;
+    wire[index] = rawByte;
+  }
+  return wire;
+}
+
+function readUniversalFuseWiresFromFramework(appPath) {
+  try {
+    const canonicalApp = fs.realpathSync(appPath);
+    const frameworkRelative = 'Contents/Frameworks/Electron Framework.framework/Versions/A';
+    if (!realDirectoryInside(canonicalApp, frameworkRelative)) return null;
+    const frameworkBinary = path.join(canonicalApp, ...frameworkRelative.split('/'), 'Electron Framework');
+    const bytes = readStableRegularFile(frameworkBinary);
+    if (!bytes) return null;
+    const slices = parseUniversalMachOSlices(bytes, { allowedFileTypes: MACHO_ALLOWED_FILETYPES });
+    if (!slices) return null;
+    const arm64Wire = readFuseWireFromSlice(slices.arm64.bytes);
+    const x86_64Wire = readFuseWireFromSlice(slices.x86_64.bytes);
+    if (!arm64Wire || !x86_64Wire) return null;
+    return {
+      arm64: inspectFuseWire(arm64Wire),
+      x86_64: inspectFuseWire(x86_64Wire),
+    };
+  } catch (error) {
+    return null;
+  }
+}
+
+function hasApprovedInspectedFuseWire(inspected) {
+  if (!isPlainObject(inspected) ||
+      inspected.version !== EXPECTED_FUSE_VERSION ||
+      !Array.isArray(inspected.indices) ||
+      inspected.indices.length !== EXPECTED_FUSE_INDICES.length ||
+      !inspected.indices.every((index, position) => index === EXPECTED_FUSE_INDICES[position]) ||
+      !isPlainObject(inspected.states)) {
+    return false;
+  }
+  if (Object.keys(inspected.states).some(name => !Object.hasOwn(EXPECTED_FUSES, name))) {
+    return false;
+  }
+  return Object.entries(EXPECTED_FUSES).every(([name, expected]) => inspected.states[name] === expected);
 }
 
 function collectPolicyFailures(evidence, options = {}) {
@@ -696,12 +789,21 @@ function collectPolicyFailures(evidence, options = {}) {
   if (!/^[a-f0-9]{64}$/u.test(String(signature.codeDirectoryHash || ''))) {
     failures.push('Signed code fingerprint is missing or invalid.');
   }
+  if (!isPlainObject(signature.architectures) ||
+      !hasExactObjectKeys(signature.architectures, EXPECTED_ARCHITECTURES) ||
+      !EXPECTED_ARCHITECTURES.every(arch => hasApprovedSignatureMetadata(
+        signature.architectures[arch],
+        expectedAppId,
+        expectedTeamId
+      ))) {
+    failures.push('Code signature policy does not match across all universal architectures.');
+  }
 
   const architecture = evidence.architecture || {};
   if (architecture.valid !== true || architecture.expected !== EXPECTED_ARCHITECTURE ||
-      !hasExactValues(architecture.main, [EXPECTED_ARCHITECTURE]) ||
+      !hasExactValues(architecture.main, EXPECTED_ARCHITECTURES) ||
       !Number.isInteger(architecture.machOBinaryCount) || architecture.machOBinaryCount < 1) {
-    failures.push('Packaged executable architectures do not match the approved arm64 target.');
+    failures.push('Packaged executable architectures do not match the approved universal target.');
   }
 
   if (infoPlist.CFBundleIdentifier !== expectedAppId) {
@@ -762,8 +864,15 @@ function collectPolicyFailures(evidence, options = {}) {
   if (evidence.fuses && Object.keys(evidence.fuses).some(name => !Object.hasOwn(EXPECTED_FUSES, name))) {
     failures.push('Electron fuse policy contains unreviewed entries.');
   }
+  const fuseSlices = evidence.fuseSlices;
+  if (!isPlainObject(fuseSlices) ||
+      !hasExactObjectKeys(fuseSlices, EXPECTED_ARCHITECTURES) ||
+      !EXPECTED_ARCHITECTURES.every(arch => hasApprovedInspectedFuseWire(fuseSlices[arch]))) {
+    failures.push('Electron fuse policy does not match across all universal architectures.');
+  }
 
-  if (!hasExactTrueKeys(evidence.mainEntitlements, EXPECTED_MAIN_ENTITLEMENTS)) {
+  if (!hasExactTrueKeys(evidence.mainEntitlements, EXPECTED_MAIN_ENTITLEMENTS) ||
+      !hasApprovedEntitlementsByArch(evidence.mainEntitlementsByArch, EXPECTED_MAIN_ENTITLEMENTS)) {
     failures.push('Main app entitlements do not match the approved policy.');
   }
 
@@ -785,8 +894,10 @@ function collectPolicyFailures(evidence, options = {}) {
   }
   if (helpers.some(helper => (
     !hasExactTrueKeys(helper && helper.entitlements, EXPECTED_HELPER_ENTITLEMENTS) ||
+    !hasApprovedEntitlementsByArch(helper && helper.entitlementsByArch, EXPECTED_HELPER_ENTITLEMENTS) ||
     !hasApprovedHelperInfoPlist(helper && helper.infoPlist, helper && helper.name, {
       expectedBuildMetadata: buildMetadata(infoPlist),
+      expectedAsarIntegrity: infoPlist.ElectronAsarIntegrity,
       expectedAppId,
       expectedExecutableName,
       expectedVersion,
@@ -815,7 +926,8 @@ function collectPolicyFailures(evidence, options = {}) {
   if (nestedBundleNames.length !== EXPECTED_NESTED_BUNDLE_NAMES.length ||
       !nestedBundleNames.every((name, index) => name === EXPECTED_NESTED_BUNDLE_NAMES[index]) ||
       nestedBundles.some(bundle => !isPlainObject(bundle && bundle.entitlements) ||
-        Object.keys(bundle.entitlements).length !== 0)) {
+        Object.keys(bundle.entitlements).length !== 0 ||
+        !hasEmptyEntitlementsByArch(bundle && bundle.entitlementsByArch))) {
     failures.push('Nested code bundle policy changed.');
   }
   if (nestedBundles.some(bundle => !hasApprovedNestedSignature(
@@ -831,7 +943,9 @@ function collectPolicyFailures(evidence, options = {}) {
       !Number.isInteger(packagedContents.unpackedEntryCount) || packagedContents.unpackedEntryCount < 0) {
     failures.push('Packaged-content verification did not produce valid proof.');
   }
-  if (!evidence.bundleLayout || evidence.bundleLayout.valid !== true) {
+  if (!evidence.bundleLayout || evidence.bundleLayout.valid !== true ||
+      (evidence.bundleLayout.containedQaLayout === true &&
+        (!evidence.notarization || evidence.notarization.required !== false))) {
     failures.push('Final app bundle layout contains unapproved content.');
   }
   failures.push(...nativeHelperPolicyFailures(evidence.nativeHelper, expectedTeamId));
@@ -883,7 +997,8 @@ function nativeHelperPolicyFailures(nativeHelper, expectedTeamId) {
       helper.strictRequirementValid !== true) {
     failures.push('Bundled native helper signature policy changed.');
   }
-  if (!hasExactTrueKeys(helper.entitlements, EXPECTED_HELPER_ENTITLEMENTS)) {
+  if (!hasExactTrueKeys(helper.entitlements, EXPECTED_HELPER_ENTITLEMENTS) ||
+      !hasApprovedEntitlementsByArch(helper.entitlementsByArch, EXPECTED_HELPER_ENTITLEMENTS)) {
     failures.push('Bundled native helper entitlements do not match the approved policy.');
   }
   if (helper.sourceBound !== true) {
@@ -917,6 +1032,15 @@ function buildPrivacySafeProof(evidence, failures, options = {}) {
   const codeDirectoryHash = /^[a-f0-9]{64}$/u.test(String(signature.codeDirectoryHash || ''))
     ? signature.codeDirectoryHash
     : null;
+  const arm64CdHash = /^[a-f0-9]{64}$/u.test(String(signature.architectures?.arm64?.codeDirectoryHash || ''))
+    ? signature.architectures.arm64.codeDirectoryHash
+    : null;
+  const x64CdHash = /^[a-f0-9]{64}$/u.test(String(signature.architectures?.x86_64?.codeDirectoryHash || ''))
+    ? signature.architectures.x86_64.codeDirectoryHash
+    : null;
+  const codeDirectoryHashes = codeDirectoryHash && arm64CdHash && x64CdHash
+    ? { arm64: arm64CdHash, x86_64: x64CdHash }
+    : null;
   const sourceRevision = /^[a-f0-9]{40}$/u.test(String(sourceBinding.revision || ''))
     ? sourceBinding.revision
     : null;
@@ -933,6 +1057,7 @@ function buildPrivacySafeProof(evidence, failures, options = {}) {
       version,
       buildVersion,
       codeDirectoryHash,
+      codeDirectoryHashes,
       sourceRevision,
     },
     checks: {
@@ -1109,8 +1234,14 @@ function parseEntitlements(plistText, commandRunner = runCommand) {
   }
 }
 
-function readSignedEntitlements(bundlePath, commandRunner = runCommand) {
-  const result = commandRunner('/usr/bin/codesign', ['-d', '--entitlements', ':-', bundlePath]);
+function readSignedEntitlementsForArch(bundlePath, arch, commandRunner = runCommand) {
+  const result = commandRunner('/usr/bin/codesign', [
+    '-d',
+    '--entitlements',
+    ':-',
+    `--arch=${arch}`,
+    bundlePath,
+  ]);
   if (!result.ok) throw createVerificationError('Unable to read signed entitlements.');
   const combined = `${result.stdout}\n${result.stderr}`;
   const plistStart = combined.indexOf('<?xml');
@@ -1120,6 +1251,33 @@ function readSignedEntitlements(bundlePath, commandRunner = runCommand) {
     combined.slice(plistStart, plistEnd + '</plist>'.length),
     commandRunner
   );
+}
+
+function readSignedEntitlementsByArch(bundlePath, commandRunner = runCommand) {
+  const byArch = {};
+  for (const arch of EXPECTED_ARCHITECTURES) {
+    byArch[arch] = readSignedEntitlementsForArch(bundlePath, arch, commandRunner);
+  }
+  return byArch;
+}
+
+function readSignedEntitlements(bundlePath, commandRunner = runCommand) {
+  return readSignedEntitlementsByArch(bundlePath, commandRunner).arm64;
+}
+
+function readSignatureDetailsByArch(bundlePath, commandRunner = runCommand, errorMessage = 'Unable to read code-signature metadata.') {
+  const byArch = {};
+  for (const arch of EXPECTED_ARCHITECTURES) {
+    const details = commandRunner('/usr/bin/codesign', [
+      '-dv',
+      '--verbose=4',
+      `--arch=${arch}`,
+      bundlePath,
+    ]);
+    if (!details.ok) throw createVerificationError(errorMessage);
+    byArch[arch] = parseCodeSignatureMetadata(`${details.stdout}\n${details.stderr}`);
+  }
+  return byArch;
 }
 
 function appleDeveloperIdRequirement(identifier, teamIdentifier) {
@@ -1161,8 +1319,11 @@ function readNestedSignature(
     '--verbose=4',
     bundlePath,
   ]);
-  const details = commandRunner('/usr/bin/codesign', ['-dv', '--verbose=4', bundlePath]);
-  if (!details.ok) throw createVerificationError('Unable to read nested code-signature metadata.');
+  const architectures = readSignatureDetailsByArch(
+    bundlePath,
+    commandRunner,
+    'Unable to read nested code-signature metadata.'
+  );
   return {
     valid: verification.ok && verifyAppleDeveloperIdSignature(
       bundlePath,
@@ -1170,7 +1331,8 @@ function readNestedSignature(
       expectedTeamIdentifier,
       commandRunner
     ),
-    ...parseCodeSignatureMetadata(`${details.stdout}\n${details.stderr}`),
+    ...architectures.arm64,
+    architectures,
   };
 }
 
@@ -1203,20 +1365,31 @@ function findNestedCodeBundles(appPath) {
   return bundles.sort((left, right) => left.name.localeCompare(right.name));
 }
 
-function hasExactTypedEntries(directoryPath, expectedTypes) {
+function hasExactTypedEntries(directoryPath, expectedTypes, optionalTypes = {}) {
   const entries = fs.readdirSync(directoryPath, { withFileTypes: true });
-  const expectedNames = Object.keys(expectedTypes).sort();
-  if (!hasExactValues(entries.map(entry => entry.name).sort(), expectedNames)) return false;
-  return entries.every(entry => {
+  const requiredNames = new Set(Object.keys(expectedTypes));
+  const seenNames = new Set();
+  for (const entry of entries) {
+    if (seenNames.has(entry.name)) return false;
+    seenNames.add(entry.name);
+    const expectedType = Object.hasOwn(expectedTypes, entry.name)
+      ? expectedTypes[entry.name]
+      : Object.hasOwn(optionalTypes, entry.name)
+        ? optionalTypes[entry.name]
+        : null;
+    if (!expectedType) return false;
     const metadata = fs.lstatSync(path.join(directoryPath, entry.name));
     if (metadata.isSymbolicLink()) return false;
-    return expectedTypes[entry.name] === 'directory'
-      ? metadata.isDirectory()
-      : metadata.isFile();
-  });
+    if (expectedType === 'directory' ? !metadata.isDirectory() : !metadata.isFile()) {
+      return false;
+    }
+    requiredNames.delete(entry.name);
+  }
+  return requiredNames.size === 0;
 }
 
-function inspectBundleLayout(appPath, executableName) {
+function inspectBundleLayout(appPath, executableName, options = {}) {
+  const requireNotarization = options.requireNotarization !== false;
   try {
     const appMetadata = fs.lstatSync(appPath);
     if (appMetadata.isSymbolicLink() || !appMetadata.isDirectory()) return { valid: false };
@@ -1227,15 +1400,19 @@ function inspectBundleLayout(appPath, executableName) {
         fs.realpathSync(contentsPath) !== path.join(canonicalAppPath, 'Contents')) {
       return { valid: false };
     }
-    if (!hasExactTypedEntries(contentsPath, {
-      CodeResources: 'file',
+    const requiredContentsEntries = {
+      ...(requireNotarization ? { CodeResources: 'file' } : {}),
       Frameworks: 'directory',
       'Info.plist': 'file',
       MacOS: 'directory',
       PkgInfo: 'file',
       Resources: 'directory',
       _CodeSignature: 'directory',
-    })) return { valid: false };
+    };
+    const optionalContentsEntries = requireNotarization ? {} : { CodeResources: 'file' };
+    if (!hasExactTypedEntries(contentsPath, requiredContentsEntries, optionalContentsEntries)) {
+      return { valid: false };
+    }
     if (!hasExactTypedEntries(path.join(contentsPath, 'MacOS'), {
       [executableName]: 'file',
     })) {
@@ -1264,11 +1441,14 @@ function inspectBundleLayout(appPath, executableName) {
     const resourcesPath = path.join(contentsPath, 'Resources');
     const resourceEntries = fs.readdirSync(resourcesPath, { withFileTypes: true });
     const requiredResources = new Set([
-      'app-update.yml',
+      ...(requireNotarization ? ['app-update.yml'] : []),
       'app.asar',
       'icon.icns',
       'native',
     ]);
+    const optionalResourceFiles = new Set(
+      requireNotarization ? [] : ['app-update.yml']
+    );
     const optionalResourceDirectories = new Set([
       'app.asar.unpacked',
     ]);
@@ -1279,6 +1459,17 @@ function inspectBundleLayout(appPath, executableName) {
       if (optionalResourceDirectories.has(entry.name)) {
         if (!metadata.isDirectory()) return { valid: false };
         optionalResourceDirectories.delete(entry.name);
+        continue;
+      }
+      if (optionalResourceFiles.has(entry.name)) {
+        if (!metadata.isFile()) return { valid: false };
+        if (entry.name === 'app-update.yml') {
+          const metadataBytes = readStableRegularFile(entryPath);
+          if (!metadataBytes || !metadataBytes.equals(EXPECTED_APP_UPDATE_METADATA)) {
+            return { valid: false };
+          }
+        }
+        optionalResourceFiles.delete(entry.name);
         continue;
       }
       if (requiredResources.has(entry.name)) {
@@ -1306,7 +1497,10 @@ function inspectBundleLayout(appPath, executableName) {
         return { valid: false };
       }
     }
-    return { valid: requiredResources.size === 0 };
+    const valid = requiredResources.size === 0;
+    return requireNotarization
+      ? { valid }
+      : { valid, containedQaLayout: true };
   } catch (error) {
     return { valid: false };
   }
@@ -1367,13 +1561,9 @@ function inspectAppArchitectures(appPath, executablePath, commandRunner = runCom
         }
         if (!/^Mach-O\b/u.test(String(fileType.stdout || '').trim())) continue;
         const architectures = readMachOArchitectures(canonicalPath, commandRunner);
-        const relativePath = path.relative(canonicalContentsPath, canonicalPath).split(path.sep).join('/');
-        const expectedArchitectures = APPROVED_UNIVERSAL_MACHO[relativePath] || [
-          EXPECTED_ARCHITECTURE,
-        ];
         machOBinaryCount += 1;
         if (canonicalPath === mainPath) main = architectures;
-        if (!hasExactValues(architectures, expectedArchitectures)) {
+        if (!hasExactValues(architectures, EXPECTED_ARCHITECTURES)) {
           valid = false;
           break;
         }
@@ -1384,7 +1574,7 @@ function inspectAppArchitectures(appPath, executablePath, commandRunner = runCom
   }
 
   return {
-    valid: valid && machOBinaryCount > 0 && hasExactValues(main, [EXPECTED_ARCHITECTURE]),
+    valid: valid && machOBinaryCount > 0 && hasExactValues(main, EXPECTED_ARCHITECTURES),
     expected: EXPECTED_ARCHITECTURE,
     main,
     machOBinaryCount,
@@ -2488,6 +2678,10 @@ function normalizeElectronFuseBytes(filePath) {
           wirePosition + 2 + wireLength > bytes.length) {
         return false;
       }
+      for (let index = 0; index < wireLength; index += 1) {
+        const rawByte = bytes[wirePosition + 2 + index];
+        if (rawByte !== 48 && rawByte !== 49) return false;
+      }
       bytes.fill(48, wirePosition + 2, wirePosition + 2 + wireLength);
       found += 1;
       offset = wirePosition + 2 + wireLength;
@@ -2500,28 +2694,55 @@ function normalizeElectronFuseBytes(filePath) {
   }
 }
 
-function canonicalElectronRuntimeFileMatches(
+function isFrameworkInfoPlistPath(normalizedPath) {
+  return /(?:^|\/)Info\.plist$/u.test(normalizedPath);
+}
+
+function isArchSpecificV8SnapshotPath(normalizedPath) {
+  return /^Electron Framework\.framework\/Versions\/A\/Resources\/[^/]+\.bin$/u.test(normalizedPath);
+}
+
+function frameworkInfoPlistMatches(
   packagedPath,
-  sourcePath,
+  arm64SourcePath,
+  x64SourcePath,
+  commandRunner = runCommand,
+  expectedAsarIntegrity = null
+) {
+  try {
+    if (!hasValidAsarIntegrity({ ElectronAsarIntegrity: expectedAsarIntegrity })) {
+      return false;
+    }
+    const packagedPlist = parseJsonPlist(packagedPath, commandRunner);
+    const arm64Plist = parseJsonPlist(arm64SourcePath, commandRunner);
+    const x64Plist = parseJsonPlist(x64SourcePath, commandRunner);
+    if (!isPlainObject(packagedPlist) || !isPlainObject(arm64Plist) || !isPlainObject(x64Plist)) {
+      return false;
+    }
+    const { ElectronAsarIntegrity: packagedIntegrity, ...packagedWithoutIntegrity } = packagedPlist;
+    if (!hasValidAsarIntegrity({ ElectronAsarIntegrity: packagedIntegrity }) ||
+        !isDeepStrictEqual(packagedIntegrity, expectedAsarIntegrity)) {
+      return false;
+    }
+    return isDeepStrictEqual(packagedWithoutIntegrity, arm64Plist) &&
+      isDeepStrictEqual(packagedWithoutIntegrity, x64Plist);
+  } catch (error) {
+    return false;
+  }
+}
+
+function canonicalThinElectronRuntimeFileMatches(
+  packagedThinPath,
+  sourceThinPath,
   normalizedPath,
   commandRunner = runCommand
 ) {
-  const packagedType = commandRunner('/usr/bin/file', ['-b', packagedPath]);
-  const sourceType = commandRunner('/usr/bin/file', ['-b', sourcePath]);
-  if (!packagedType.ok || !sourceType.ok) return false;
-  const packagedIsMachO = /^Mach-O\b/u.test(String(packagedType.stdout || '').trim());
-  const sourceIsMachO = /^Mach-O\b/u.test(String(sourceType.stdout || '').trim());
-  if (packagedIsMachO !== sourceIsMachO) return false;
-  if (!packagedIsMachO) {
-    return hashBuffer(fs.readFileSync(packagedPath)) === hashBuffer(fs.readFileSync(sourcePath));
-  }
-
   const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'crate-electron-runtime-'));
   const packagedCopy = path.join(temporaryRoot, 'packaged');
   const sourceCopy = path.join(temporaryRoot, 'source');
   try {
-    fs.copyFileSync(packagedPath, packagedCopy);
-    fs.copyFileSync(sourcePath, sourceCopy);
+    fs.copyFileSync(packagedThinPath, packagedCopy);
+    fs.copyFileSync(sourceThinPath, sourceCopy);
     for (const filePath of [packagedCopy, sourceCopy]) {
       if (!commandRunner('/usr/bin/codesign', ['--remove-signature', filePath]).ok ||
           !commandRunner('/usr/bin/strip', ['-S', filePath]).ok) {
@@ -2541,43 +2762,164 @@ function canonicalElectronRuntimeFileMatches(
   }
 }
 
-function electronRuntimePayloadMatches(appPath, electronAppPath, executableName, options = {}) {
+function canonicalElectronRuntimeFileMatches(
+  packagedPath,
+  arm64SourcePath,
+  x64SourcePath,
+  normalizedPath,
+  commandRunner = runCommand,
+  options = {}
+) {
+  const packagedType = commandRunner('/usr/bin/file', ['-b', packagedPath]);
+  const arm64Type = commandRunner('/usr/bin/file', ['-b', arm64SourcePath]);
+  const x64Type = commandRunner('/usr/bin/file', ['-b', x64SourcePath]);
+  if (!packagedType.ok || !arm64Type.ok || !x64Type.ok) return false;
+  const packagedIsMachO = /^Mach-O\b/u.test(String(packagedType.stdout || '').trim());
+  const arm64IsMachO = /^Mach-O\b/u.test(String(arm64Type.stdout || '').trim());
+  const x64IsMachO = /^Mach-O\b/u.test(String(x64Type.stdout || '').trim());
+  if (packagedIsMachO !== arm64IsMachO || packagedIsMachO !== x64IsMachO) return false;
+  if (!packagedIsMachO) {
+    if (isFrameworkInfoPlistPath(normalizedPath)) {
+      return frameworkInfoPlistMatches(
+        packagedPath,
+        arm64SourcePath,
+        x64SourcePath,
+        commandRunner,
+        options.expectedAsarIntegrity ?? null
+      );
+    }
+    const packagedHash = hashBuffer(fs.readFileSync(packagedPath));
+    const arm64Hash = hashBuffer(fs.readFileSync(arm64SourcePath));
+    const x64Hash = hashBuffer(fs.readFileSync(x64SourcePath));
+    if (packagedHash === arm64Hash && packagedHash === x64Hash) return true;
+    if (path.basename(path.dirname(normalizedPath)) === 'MainMenu.nib') {
+      return packagedHash === x64Hash || packagedHash === arm64Hash;
+    }
+    return false;
+  }
+
+  const packagedFatBytes = readStableRegularFile(packagedPath);
+  if (!packagedFatBytes ||
+      !parseUniversalMachOSlices(packagedFatBytes, { allowedFileTypes: MACHO_ALLOWED_FILETYPES }) ||
+      !hasExactValues(readMachOArchitectures(packagedPath, commandRunner), EXPECTED_ARCHITECTURES)) {
+    return false;
+  }
+
+  const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'crate-electron-universal-'));
+  const packagedArm64 = path.join(temporaryRoot, 'packaged-arm64');
+  const packagedX64 = path.join(temporaryRoot, 'packaged-x86_64');
   try {
+    if (!commandRunner('/usr/bin/lipo', ['-thin', 'arm64', packagedPath, '-output', packagedArm64]).ok ||
+        !commandRunner('/usr/bin/lipo', ['-thin', 'x86_64', packagedPath, '-output', packagedX64]).ok) {
+      return false;
+    }
+    return canonicalThinElectronRuntimeFileMatches(
+      packagedArm64,
+      arm64SourcePath,
+      normalizedPath,
+      commandRunner
+    ) && canonicalThinElectronRuntimeFileMatches(
+      packagedX64,
+      x64SourcePath,
+      normalizedPath,
+      commandRunner
+    );
+  } catch (error) {
+    return false;
+  } finally {
+    fs.rmSync(temporaryRoot, { recursive: true, force: true });
+  }
+}
+
+function electronRuntimePayloadMatches(appPath, electronAppPaths, executableName, options = {}) {
+  try {
+    if (!isPlainObject(electronAppPaths) ||
+        typeof electronAppPaths.arm64 !== 'string' ||
+        typeof electronAppPaths.x64 !== 'string') {
+      return false;
+    }
     const packagedMain = path.join(appPath, 'Contents', 'MacOS', executableName);
-    const sourceMain = path.join(electronAppPath, 'Contents', 'MacOS', 'Electron');
+    const arm64Main = path.join(electronAppPaths.arm64, 'Contents', 'MacOS', 'Electron');
+    const x64Main = path.join(electronAppPaths.x64, 'Contents', 'MacOS', 'Electron');
     const packagedMainMode = fs.lstatSync(packagedMain).mode & 0o777;
-    const sourceMainMode = fs.lstatSync(sourceMain).mode & 0o777;
-    if ((packagedMainMode & 0o111) === 0 || packagedMainMode !== sourceMainMode) return false;
-    const matcher = options.runtimeFileMatcher || ((packagedPath, sourcePath, relativePath) => (
+    const arm64MainMode = fs.lstatSync(arm64Main).mode & 0o777;
+    const x64MainMode = fs.lstatSync(x64Main).mode & 0o777;
+    if ((packagedMainMode & 0o111) === 0 ||
+        packagedMainMode !== arm64MainMode ||
+        packagedMainMode !== x64MainMode) {
+      return false;
+    }
+    const matcher = options.runtimeFileMatcher || ((packagedPath, arm64Path, x64Path, relativePath) => (
       canonicalElectronRuntimeFileMatches(
         packagedPath,
-        sourcePath,
+        arm64Path,
+        x64Path,
         relativePath,
-        options.commandRunner || runCommand
+        options.commandRunner || runCommand,
+        { expectedAsarIntegrity: options.expectedAsarIntegrity ?? null }
       )
     ));
-    if (!matcher(packagedMain, sourceMain, 'Contents/MacOS/Electron')) return false;
+    if (!matcher(packagedMain, arm64Main, x64Main, 'Contents/MacOS/Electron')) return false;
 
     const packaged = collectElectronRuntimeTree(
       path.join(appPath, 'Contents', 'Frameworks'),
       executableName
     );
-    const source = collectElectronRuntimeTree(
-      path.join(electronAppPath, 'Contents', 'Frameworks'),
+    const arm64Source = collectElectronRuntimeTree(
+      path.join(electronAppPaths.arm64, 'Contents', 'Frameworks'),
       'Electron'
     );
-    if (!packaged.valid || !source.valid) return false;
+    const x64Source = collectElectronRuntimeTree(
+      path.join(electronAppPaths.x64, 'Contents', 'Frameworks'),
+      'Electron'
+    );
+    if (!packaged.valid || !arm64Source.valid || !x64Source.valid) return false;
+    const expectedEntriesSet = new Set([
+      ...arm64Source.entries.keys(),
+      ...x64Source.entries.keys(),
+    ]);
+    for (const entry of arm64Source.entries.keys()) {
+      if (!x64Source.entries.has(entry) && !isArchSpecificV8SnapshotPath(entry)) return false;
+    }
+    for (const entry of x64Source.entries.keys()) {
+      if (!arm64Source.entries.has(entry) && !isArchSpecificV8SnapshotPath(entry)) return false;
+    }
     const packagedEntries = [...packaged.entries.keys()].sort();
-    const sourceEntries = [...source.entries.keys()].sort();
-    if (!isDeepStrictEqual(packagedEntries, sourceEntries)) return false;
-    for (const entry of sourceEntries) {
+    const expectedEntries = [...expectedEntriesSet].sort();
+    if (!isDeepStrictEqual(packagedEntries, expectedEntries)) return false;
+    for (const entry of expectedEntries) {
       const packagedItem = packaged.entries.get(entry);
-      const sourceItem = source.entries.get(entry);
-      if (packagedItem.type !== sourceItem.type) return false;
-      if (sourceItem.type === 'link' && packagedItem.target !== sourceItem.target) return false;
-      if (sourceItem.type === 'file' && packagedItem.mode !== sourceItem.mode) return false;
-      if (sourceItem.type === 'file' &&
-          !matcher(packagedItem.absolutePath, sourceItem.absolutePath, entry)) {
+      const arm64Item = arm64Source.entries.get(entry);
+      const x64Item = x64Source.entries.get(entry);
+      if (arm64Item && !x64Item) {
+        if (packagedItem.type !== 'file' || arm64Item.type !== 'file' ||
+            packagedItem.mode !== arm64Item.mode ||
+            hashBuffer(fs.readFileSync(packagedItem.absolutePath)) !==
+              hashBuffer(fs.readFileSync(arm64Item.absolutePath))) {
+          return false;
+        }
+        continue;
+      }
+      if (x64Item && !arm64Item) {
+        if (packagedItem.type !== 'file' || x64Item.type !== 'file' ||
+            packagedItem.mode !== x64Item.mode ||
+            hashBuffer(fs.readFileSync(packagedItem.absolutePath)) !==
+              hashBuffer(fs.readFileSync(x64Item.absolutePath))) {
+          return false;
+        }
+        continue;
+      }
+      if (packagedItem.type !== arm64Item.type || arm64Item.type !== x64Item.type) return false;
+      if (arm64Item.type === 'link' &&
+          (packagedItem.target !== arm64Item.target || packagedItem.target !== x64Item.target)) {
+        return false;
+      }
+      if (arm64Item.type === 'file' &&
+          (packagedItem.mode !== arm64Item.mode || packagedItem.mode !== x64Item.mode)) {
+        return false;
+      }
+      if (arm64Item.type === 'file' &&
+          !matcher(packagedItem.absolutePath, arm64Item.absolutePath, x64Item.absolutePath, entry)) {
         return false;
       }
     }
@@ -2599,7 +2941,7 @@ function invalidElectronRuntimeEvidence(lockedVersion = '') {
 function collectElectronRuntimeEvidence(
   appPath,
   sourceRoot,
-  electronArchivePath,
+  electronArchiveInput,
   executableName,
   commandRunner = runCommand,
   options = {}
@@ -2607,8 +2949,13 @@ function collectElectronRuntimeEvidence(
   let lockedVersion = '';
   const invalid = () => invalidElectronRuntimeEvidence(lockedVersion);
   try {
+    const electronArchives = isPlainObject(electronArchiveInput)
+      ? electronArchiveInput
+      : { arm64: electronArchiveInput, x64: options.electronX64Archive };
     const sourceRevision = String(options.sourceRevision || '').toLowerCase();
-    if (!isSafeExecutableName(executableName) || !electronArchivePath ||
+    if (!isSafeExecutableName(executableName) ||
+        typeof electronArchives.arm64 !== 'string' || !electronArchives.arm64 ||
+        typeof electronArchives.x64 !== 'string' || !electronArchives.x64 ||
         !/^[a-f0-9]{40}$/u.test(sourceRevision)) {
       return invalid();
     }
@@ -2650,51 +2997,63 @@ function collectElectronRuntimeEvidence(
     }
     const installedManifest = authenticatedElectron.authenticatedFiles.get('package.json')?.json;
     const checksums = authenticatedElectron.authenticatedFiles.get('checksums.json')?.json;
-    const archiveName = `electron-v${lockedVersion}-darwin-arm64.zip`;
-    const expectedChecksum = checksums && checksums[archiveName];
+    const archiveSpecs = [
+      { arch: 'arm64', archiveName: `electron-v${lockedVersion}-darwin-arm64.zip`, archivePath: electronArchives.arm64 },
+      { arch: 'x64', archiveName: `electron-v${lockedVersion}-darwin-x64.zip`, archivePath: electronArchives.x64 },
+    ];
     if (!isPlainObject(installedManifest) || !isPlainObject(checksums) ||
-        installedManifest.name !== 'electron' || installedManifest.version !== lockedVersion ||
-        !/^[a-f0-9]{64}$/u.test(String(expectedChecksum || ''))) {
+        installedManifest.name !== 'electron' || installedManifest.version !== lockedVersion) {
       return invalid();
     }
-
-    const archiveBytes = readStableRegularFile(electronArchivePath);
-    if (!archiveBytes || crypto.createHash('sha256').update(archiveBytes).digest('hex') !==
-        expectedChecksum) {
-      return invalid();
+    const authenticatedArchives = {};
+    for (const spec of archiveSpecs) {
+      const expectedChecksum = checksums[spec.archiveName];
+      if (!/^[a-f0-9]{64}$/u.test(String(expectedChecksum || ''))) return invalid();
+      const archiveBytes = readStableRegularFile(spec.archivePath);
+      if (!archiveBytes || crypto.createHash('sha256').update(archiveBytes).digest('hex') !==
+          expectedChecksum) {
+        return invalid();
+      }
+      authenticatedArchives[spec.arch] = { archiveName: spec.archiveName, bytes: archiveBytes };
     }
 
     const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'crate-electron-archive-'));
     try {
       const privateRoot = path.join(temporaryRoot, 'authenticated');
-      const extractedRoot = path.join(temporaryRoot, 'extracted');
       fs.mkdirSync(privateRoot, { mode: 0o700 });
-      fs.mkdirSync(extractedRoot, { mode: 0o700 });
-      const privateArchivePath = path.join(privateRoot, archiveName);
-      fs.writeFileSync(privateArchivePath, archiveBytes, { flag: 'wx', mode: 0o600 });
       const extractor = options.extractElectronArchive || ((archivePath, outputPath) => (
         commandRunner('/usr/bin/ditto', ['-x', '-k', archivePath, outputPath]).ok
       ));
-      if (!extractor(privateArchivePath, extractedRoot) ||
-          !hasExactTypedEntries(extractedRoot, {
-            'Electron.app': 'directory',
-            LICENSE: 'file',
-            'LICENSES.chromium.html': 'file',
-            version: 'file',
-          }) ||
-          !hasExactValues(
-            fs.readdirSync(extractedRoot).sort(),
-            [...EXPECTED_ELECTRON_ARCHIVE_ROOT_ENTRIES].sort()
-          ) ||
-          fs.readFileSync(path.join(extractedRoot, 'version'), 'utf8').trim() !== lockedVersion) {
-        return invalid();
+      const extractedApps = {};
+      for (const arch of ['arm64', 'x64']) {
+        const { archiveName, bytes } = authenticatedArchives[arch];
+        const extractedRoot = path.join(temporaryRoot, `extracted-${arch}`);
+        fs.mkdirSync(extractedRoot, { mode: 0o700 });
+        const privateArchivePath = path.join(privateRoot, archiveName);
+        fs.writeFileSync(privateArchivePath, bytes, { flag: 'wx', mode: 0o600 });
+        if (!extractor(privateArchivePath, extractedRoot) ||
+            !hasExactTypedEntries(extractedRoot, {
+              'Electron.app': 'directory',
+              LICENSE: 'file',
+              'LICENSES.chromium.html': 'file',
+              version: 'file',
+            }) ||
+            !hasExactValues(
+              fs.readdirSync(extractedRoot).sort(),
+              [...EXPECTED_ELECTRON_ARCHIVE_ROOT_ENTRIES].sort()
+            ) ||
+            fs.readFileSync(path.join(extractedRoot, 'version'), 'utf8').trim() !== lockedVersion) {
+          return invalid();
+        }
+        extractedApps[arch] = path.join(extractedRoot, 'Electron.app');
       }
       const payloadMatches = electronRuntimePayloadMatches(
         appPath,
-        path.join(extractedRoot, 'Electron.app'),
+        extractedApps,
         executableName,
         {
           commandRunner,
+          expectedAsarIntegrity: options.expectedAsarIntegrity ?? null,
           runtimeFileMatcher: options.runtimeFileMatcher,
         }
       );
@@ -2966,7 +3325,11 @@ function collectPackagedDependencyFiles(asar, asarPath) {
 }
 
 const MACHO_64_MAGIC_LE = 0xfeedfacf;
+const MACHO_FAT_MAGIC_BE = 0xcafebabe;
+const MACHO_FAT_MAGIC_64_BE = 0xcafebabf;
 const MACHO_CPU_TYPE_ARM64 = 0x0100000c;
+const MACHO_CPU_TYPE_X86_64 = 0x01000007;
+const MACHO_ALLOWED_CPU_TYPES = new Set([MACHO_CPU_TYPE_ARM64, MACHO_CPU_TYPE_X86_64]);
 const MACHO_ALLOWED_FILETYPES = new Set([2, 6, 8]); // MH_EXECUTE, MH_DYLIB, MH_BUNDLE
 const MACHO_ZEROFILL_SECTION_TYPES = new Set([0x01, 0x0c, 0x12]); // S_ZEROFILL, S_GB_ZEROFILL, S_THREAD_LOCAL_ZEROFILL
 const MACHO_LINKEDIT_DATA_COMMANDS = new Set([
@@ -3033,7 +3396,7 @@ function readSingleCodeSignatureHeader(bytes) {
   const ncmds = bytes.readUInt32LE(16);
   const sizeofcmds = bytes.readUInt32LE(20);
   if (magic !== MACHO_64_MAGIC_LE ||
-      cputype !== MACHO_CPU_TYPE_ARM64 ||
+      !MACHO_ALLOWED_CPU_TYPES.has(cputype) ||
       !MACHO_ALLOWED_FILETYPES.has(filetype) ||
       ncmds < 1 ||
       sizeofcmds < 8) {
@@ -3062,7 +3425,7 @@ function readSingleCodeSignatureHeader(bytes) {
     offset += cmdsize;
   }
   if (offset !== cmdsEnd || codeSig === null) return null;
-  return { filetype, codeSig };
+  return { cputype, filetype, codeSig };
 }
 
 // Normalizes the 1..15 zero bytes of 16-byte LC_CODE_SIGNATURE alignment padding
@@ -3082,7 +3445,7 @@ function trimRemovedSignaturePadding(originalBytes, removedBytes) {
   const ncmds = removedBytes.readUInt32LE(16);
   const sizeofcmds = removedBytes.readUInt32LE(20);
   if (magic !== MACHO_64_MAGIC_LE ||
-      cputype !== MACHO_CPU_TYPE_ARM64 ||
+      cputype !== original.cputype ||
       filetype !== original.filetype ||
       ncmds < 1 ||
       sizeofcmds < 8) {
@@ -3235,7 +3598,7 @@ function trimRemovedSignaturePadding(originalBytes, removedBytes) {
   return trimmed;
 }
 
-function canonicalNativeDigestFromBytes(bytes, commandRunner = runCommand) {
+function canonicalThinNativeDigestFromBytes(bytes, commandRunner = runCommand) {
   const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'crate-native-proof-'));
   const privatePath = path.join(temporaryRoot, 'native');
   try {
@@ -3255,6 +3618,21 @@ function canonicalNativeDigestFromBytes(bytes, commandRunner = runCommand) {
   }
 }
 
+function canonicalNativeDigestFromBytes(bytes, commandRunner = runCommand) {
+  if (Buffer.isBuffer(bytes) && bytes.length >= 4) {
+    const magic = bytes.readUInt32BE(0);
+    if (magic === MACHO_FAT_MAGIC_BE || magic === MACHO_FAT_MAGIC_64_BE) {
+      const slices = parseUniversalMachOSlices(bytes, { allowedFileTypes: MACHO_ALLOWED_FILETYPES });
+      if (!slices) return null;
+      const arm64Digest = canonicalThinNativeDigestFromBytes(slices.arm64.bytes, commandRunner);
+      const x86_64Digest = canonicalThinNativeDigestFromBytes(slices.x86_64.bytes, commandRunner);
+      if (!arm64Digest || !x86_64Digest) return null;
+      return hashBuffer(Buffer.from(`universal:arm64:${arm64Digest}:x86_64:${x86_64Digest}`, 'utf8'));
+    }
+  }
+  return canonicalThinNativeDigestFromBytes(bytes, commandRunner);
+}
+
 function compileNativeHelper(sourceBytesByName, { commandRunner = runCommand } = {}) {
   if (!isPlainObject(sourceBytesByName) ||
       !hasExactValues(Object.keys(sourceBytesByName).sort(), [...NATIVE_HELPER_SOURCE_FILES].sort()) ||
@@ -3272,16 +3650,39 @@ function compileNativeHelper(sourceBytesByName, { commandRunner = runCommand } =
     });
     const outputDirectory = path.join(temporaryRoot, 'out');
     fs.mkdirSync(outputDirectory, { mode: 0o700 });
+    const slicePaths = [];
+    for (const target of NATIVE_HELPER_SWIFTC_TARGETS) {
+      const archLabel = target.split('-')[0];
+      const slicePath = path.join(outputDirectory, `${NATIVE_HELPER_IDENTIFIER}-${archLabel}`);
+      const result = commandRunner('/usr/bin/swiftc', [
+        '-O',
+        '-whole-module-optimization',
+        '-parse-as-library',
+        '-target',
+        target,
+        ...NATIVE_HELPER_SWIFTC_ARGS.slice(3),
+        ...sourcePaths,
+        '-o',
+        slicePath,
+      ], { cwd: temporaryRoot });
+      if (!result || result.ok !== true) return null;
+      const sliceBytes = readStableRegularFile(slicePath);
+      const validSlice = archLabel === 'arm64'
+        ? hasThinArm64ExecuteHeader(sliceBytes)
+        : hasThinX86_64ExecuteHeader(sliceBytes);
+      if (!validSlice) return null;
+      slicePaths.push(slicePath);
+    }
     const outputPath = path.join(outputDirectory, NATIVE_HELPER_IDENTIFIER);
-    const result = commandRunner('/usr/bin/swiftc', [
-      ...NATIVE_HELPER_SWIFTC_ARGS,
-      ...sourcePaths,
-      '-o',
+    const lipoResult = commandRunner('/usr/bin/lipo', [
+      '-create',
+      ...slicePaths,
+      '-output',
       outputPath,
     ], { cwd: temporaryRoot });
-    if (!result || result.ok !== true) return null;
+    if (!lipoResult || lipoResult.ok !== true) return null;
     const bytes = readStableRegularFile(outputPath);
-    return bytes && hasThinArm64ExecuteHeader(bytes) ? bytes : null;
+    return bytes && hasUniversalExecuteHeader(bytes) ? bytes : null;
   } catch (error) {
     return null;
   } finally {
@@ -3349,6 +3750,7 @@ function invalidNativeHelperEvidence() {
     signature: null,
     strictRequirementValid: false,
     entitlements: null,
+    entitlementsByArch: null,
     sourceBound: false,
   };
 }
@@ -3390,8 +3792,10 @@ function collectNativeHelperEvidence(
     helperPath,
   ]).ok === true;
   try {
-    evidence.entitlements = readSignedEntitlements(helperPath, commandRunner);
+    evidence.entitlementsByArch = readSignedEntitlementsByArch(helperPath, commandRunner);
+    evidence.entitlements = evidence.entitlementsByArch.arm64;
   } catch (error) {
+    evidence.entitlementsByArch = null;
     evidence.entitlements = null;
   }
   const sourceBytesByName = readCommittedNativeHelperSources(sourceRoot, revision, commandRunner);
@@ -3874,12 +4278,11 @@ async function collectReleaseEvidenceFromSnapshot(appPath, options = {}) {
     '--verbose=4',
     resolvedAppPath,
   ]);
-  const signatureDetails = commandRunner('/usr/bin/codesign', [
-    '-dv',
-    '--verbose=4',
+  const initialSignatureByArch = readSignatureDetailsByArch(
     resolvedAppPath,
-  ]);
-  if (!signatureDetails.ok) throw createVerificationError('Unable to read code-signature metadata.');
+    commandRunner,
+    'Unable to read code-signature metadata.'
+  );
   const signature = {
     valid: signatureVerification.ok && verifyAppleDeveloperIdSignature(
       resolvedAppPath,
@@ -3887,17 +4290,23 @@ async function collectReleaseEvidenceFromSnapshot(appPath, options = {}) {
       expectedTeamId,
       commandRunner
     ),
-    ...parseCodeSignatureMetadata(`${signatureDetails.stdout}\n${signatureDetails.stderr}`),
+    ...initialSignatureByArch.arm64,
+    architectures: initialSignatureByArch,
   };
 
   const inspectArchitectures = options.inspectArchitectures || inspectAppArchitectures;
   const architecture = inspectArchitectures(resolvedAppPath, executablePath, commandRunner);
 
   const allNestedBundles = findNestedCodeBundles(resolvedAppPath);
-  const bundleLayout = inspectBundleLayout(resolvedAppPath, infoPlist.CFBundleExecutable);
+  const bundleLayout = inspectBundleLayout(
+    resolvedAppPath,
+    infoPlist.CFBundleExecutable,
+    { requireNotarization }
+  );
   const helperBundles = allNestedBundles.filter(bundle => bundle.name.endsWith('.app'));
   const helpers = helperBundles.map(helper => {
     const helperInfo = parseJsonPlist(path.join(helper.path, 'Contents', 'Info.plist'), commandRunner);
+    const entitlementsByArch = readSignedEntitlementsByArch(helper.path, commandRunner);
     return {
       name: helper.name,
       infoPlist: helperInfo,
@@ -3907,23 +4316,28 @@ async function collectReleaseEvidenceFromSnapshot(appPath, options = {}) {
         expectedTeamId,
         commandRunner
       ),
-      entitlements: readSignedEntitlements(helper.path, commandRunner),
+      entitlements: entitlementsByArch.arm64,
+      entitlementsByArch,
       usageDescription: helperInfo.NSAppleEventsUsageDescription,
       privacyUsageKeys: privacyUsageKeys(helperInfo),
     };
   });
   const nestedBundles = allNestedBundles
     .filter(bundle => !bundle.name.endsWith('.app'))
-    .map(bundle => ({
-      name: bundle.name,
-      signature: readNestedSignature(
-        bundle.path,
-        EXPECTED_NESTED_BUNDLE_IDENTIFIERS[bundle.name],
-        expectedTeamId,
-        commandRunner
-      ),
-      entitlements: readSignedEntitlements(bundle.path, commandRunner),
-    }));
+    .map(bundle => {
+      const entitlementsByArch = readSignedEntitlementsByArch(bundle.path, commandRunner);
+      return {
+        name: bundle.name,
+        signature: readNestedSignature(
+          bundle.path,
+          EXPECTED_NESTED_BUNDLE_IDENTIFIERS[bundle.name],
+          expectedTeamId,
+          commandRunner
+        ),
+        entitlements: entitlementsByArch.arm64,
+        entitlementsByArch,
+      };
+    });
 
   let packagedContents = null;
   try {
@@ -3944,6 +4358,8 @@ async function collectReleaseEvidenceFromSnapshot(appPath, options = {}) {
     throw createVerificationError('Unable to read the Electron fuse policy.');
   }
   const inspectedFuses = inspectFuseWire(fuseWire);
+  const universalFuseReader = options.getUniversalFuseWires || readUniversalFuseWiresFromFramework;
+  const fuseSlices = universalFuseReader(resolvedAppPath);
   let asar = options.asar;
   if (!asar) {
     try {
@@ -3995,12 +4411,17 @@ async function collectReleaseEvidenceFromSnapshot(appPath, options = {}) {
   let electronRuntime = verifyElectronRuntime(
     resolvedAppPath,
     sourceRoot,
-    options.electronArchive,
+    {
+      arm64: options.electronArchive,
+      x64: options.electronX64Archive,
+    },
     infoPlist.CFBundleExecutable,
     commandRunner,
     {
       archiveVerifier: options.archiveVerifier,
       afterElectronDependencyAuthentication: options.afterElectronDependencyAuthentication,
+      electronX64Archive: options.electronX64Archive,
+      expectedAsarIntegrity: infoPlist.ElectronAsarIntegrity,
       extractElectronArchive: options.extractElectronArchive,
       npmCacheRoot: options.npmCacheRoot,
       runtimeFileMatcher: options.runtimeFileMatcher,
@@ -4040,7 +4461,8 @@ async function collectReleaseEvidenceFromSnapshot(appPath, options = {}) {
     ]).ok;
   }
 
-  const mainEntitlements = readSignedEntitlements(resolvedAppPath, commandRunner);
+  const mainEntitlementsByArch = readSignedEntitlementsByArch(resolvedAppPath, commandRunner);
+  const mainEntitlements = mainEntitlementsByArch.arm64;
   if (typeof options.beforeFinalArtifactRecheck === 'function') {
     await options.beforeFinalArtifactRecheck();
   }
@@ -4058,14 +4480,12 @@ async function collectReleaseEvidenceFromSnapshot(appPath, options = {}) {
     '--verbose=4',
     resolvedAppPath,
   ]);
-  const finalSignatureDetails = commandRunner('/usr/bin/codesign', [
-    '-dv',
-    '--verbose=4',
-    resolvedAppPath,
-  ]);
-  const finalSignatureMetadata = finalSignatureDetails.ok
-    ? parseCodeSignatureMetadata(`${finalSignatureDetails.stdout}\n${finalSignatureDetails.stderr}`)
-    : null;
+  let finalSignatureByArch = null;
+  try {
+    finalSignatureByArch = readSignatureDetailsByArch(resolvedAppPath, commandRunner);
+  } catch (error) {
+    finalSignatureByArch = null;
+  }
   const finalTrustAccepted = verifyAppleDeveloperIdSignature(
     resolvedAppPath,
     expectedAppId,
@@ -4088,19 +4508,11 @@ async function collectReleaseEvidenceFromSnapshot(appPath, options = {}) {
         resolvedAppPath,
       ]).ok;
   }
-  const initialSignatureMetadata = {
-    identifier: signature.identifier,
-    teamIdentifier: signature.teamIdentifier,
-    codeDirectoryHash: signature.codeDirectoryHash,
-    authorities: signature.authorities,
-    hardenedRuntime: signature.hardenedRuntime,
-    timestamped: signature.timestamped,
-  };
   const artifactStable = artifactIdentityMatchedBeforeFinalChecks &&
     finalSignatureVerification.ok &&
     finalTrustAccepted &&
-    finalSignatureMetadata !== null &&
-    isDeepStrictEqual(finalSignatureMetadata, initialSignatureMetadata) &&
+    finalSignatureByArch !== null &&
+    isDeepStrictEqual(finalSignatureByArch, initialSignatureByArch) &&
     directoryIdentityMatches(resolvedAppPath, initialAppIdentity);
 
   return {
@@ -4114,7 +4526,9 @@ async function collectReleaseEvidenceFromSnapshot(appPath, options = {}) {
     fuseVersion: inspectedFuses.version,
     fuseIndices: inspectedFuses.indices,
     fuses: inspectedFuses.states,
+    fuseSlices,
     mainEntitlements,
+    mainEntitlementsByArch,
     helpers,
     nestedBundles,
     bundleLayout,
@@ -4164,6 +4578,7 @@ function parseCliArguments(argv) {
   const parsed = {
     appPath: null,
     electronArchive: null,
+    electronX64Archive: null,
     expectedAppId: null,
     expectedExecutableName: null,
     expectedRevision: null,
@@ -4209,6 +4624,15 @@ function parseCliArguments(argv) {
       index += 1;
       continue;
     }
+    if (argument === '--electron-x64-archive') {
+      const electronX64Archive = argv[index + 1];
+      if (!electronX64Archive || !path.isAbsolute(electronX64Archive)) {
+        throw createVerificationError('Electron x64 proof archive must be an absolute path.', 2);
+      }
+      parsed.electronX64Archive = path.resolve(electronX64Archive);
+      index += 1;
+      continue;
+    }
     if (argument === '--expected-revision') {
       const revision = String(argv[index + 1] || '').toLowerCase();
       if (!/^[a-f0-9]{40}$/u.test(revision)) {
@@ -4251,8 +4675,8 @@ function parseCliArguments(argv) {
       2
     );
   }
-  if (!parsed.electronArchive) {
-    throw createVerificationError('An authenticated Electron proof archive is required.', 2);
+  if (!parsed.electronArchive || !parsed.electronX64Archive) {
+    throw createVerificationError('Authenticated arm64 and x64 Electron proof archives are required.', 2);
   }
   if (parsed.requireNotarization && !parsed.expectedRevision) {
     throw createVerificationError('Public release verification requires an approved commit revision.', 2);
@@ -4284,10 +4708,12 @@ async function runCli(argv = process.argv.slice(2), dependencies = {}) {
     const evidence = await (dependencies.collectEvidence || collectReleaseEvidence)(cli.appPath, {
       asar: dependencies.asar,
       electronArchive: cli.electronArchive,
+      electronX64Archive: cli.electronX64Archive,
       expectedAppId,
       expectedExecutableName,
       expectedRevision: cli.expectedRevision,
       getFuseWire: dependencies.getFuseWire,
+      getUniversalFuseWires: dependencies.getUniversalFuseWires,
       requireNotarization: cli.requireNotarization,
       sourceRoot: cli.sourceRoot || undefined,
     });
@@ -4328,6 +4754,8 @@ if (require.main === module) {
 
 module.exports = {
   EXPECTED_ARCHITECTURE,
+  EXPECTED_ARCHITECTURES,
+  EXPECTED_MINIMUM_SYSTEM_VERSION,
   EXTERNAL_SOURCE_BOUND_ENTRIES,
   EXPECTED_FUSES,
   EXPECTED_FUSE_INDICES,
@@ -4343,6 +4771,7 @@ module.exports = {
   NATIVE_HELPER_SOURCE_DIR,
   NATIVE_HELPER_SOURCE_FILES,
   NATIVE_HELPER_SWIFTC_ARGS,
+  NATIVE_HELPER_SWIFTC_TARGETS,
   PUBLIC_APP_ID,
   PUBLIC_TEAM_ID,
   SAFE_GIT_ARGUMENT_PREFIX,
@@ -4373,6 +4802,8 @@ module.exports = {
   normalizeFuseWire,
   parseCliArguments,
   parseCodeSignatureMetadata,
+  readFuseWireFromSlice,
+  readUniversalFuseWiresFromFramework,
   runCli,
   safeCliErrorMessage,
   trimRemovedSignaturePadding,

@@ -28,6 +28,7 @@ const testBinary = require('./native-helper-test-binary');
 const {
   NATIVE_HELPER_SOURCE_FILES,
   NATIVE_HELPER_SWIFTC_ARGS,
+  NATIVE_HELPER_SWIFTC_TARGETS,
 } = require('../scripts/verify-macos-release-app');
 
 const ROOT = path.join(__dirname, '..');
@@ -177,12 +178,15 @@ function fakeOpenFilesClient(responder) {
 // Step 1: Swift tests run on macOS CI
 // ---------------------------------------------------------------------------
 
-test('Step 1: the test-binary helper compiles only on macOS arm64 without a developer build, and is not itself a test file', () => {
+test('Step 1: the test-binary helper compiles only on macOS arm64/x64 without a developer build, and is not itself a test file', () => {
   const never = () => false;
   assert.deepEqual(testBinary.planNativeHelperTestBinary({ platform: 'linux', arch: 'x64', env: {} }),
-    { action: 'none', reason: 'requires macOS arm64' });
-  assert.deepEqual(testBinary.planNativeHelperTestBinary({ platform: 'darwin', arch: 'x64', env: {} }),
-    { action: 'none', reason: 'requires macOS arm64' });
+    { action: 'none', reason: 'requires macOS arm64 or x64' });
+  assert.deepEqual(testBinary.planNativeHelperTestBinary({ platform: 'darwin', arch: 'ia32', env: {} }),
+    { action: 'none', reason: 'requires macOS arm64 or x64' });
+  assert.deepEqual(testBinary.planNativeHelperTestBinary({
+    platform: 'darwin', arch: 'x64', env: {}, isExecutable: never, exists: () => true,
+  }), { action: 'compile' });
   assert.deepEqual(testBinary.planNativeHelperTestBinary({
     platform: 'darwin', arch: 'arm64', env: { CRATE_DISABLE_NATIVE_HELPER: '1' },
   }), { action: 'none', reason: 'native helper disabled' });
@@ -192,7 +196,7 @@ test('Step 1: the test-binary helper compiles only on macOS arm64 without a deve
   }), { action: 'use-dev-binary', binaryPath: '/dev-build/crate-helper' });
   assert.deepEqual(testBinary.planNativeHelperTestBinary({
     platform: 'darwin', arch: 'arm64', env: {}, isExecutable: never, exists: () => false,
-  }), { action: 'none', reason: 'requires /usr/bin/swiftc' });
+  }), { action: 'none', reason: 'requires /usr/bin/swiftc and /usr/bin/lipo' });
   assert.deepEqual(testBinary.planNativeHelperTestBinary({
     platform: 'darwin', arch: 'arm64', env: {}, isExecutable: never, exists: () => true,
   }), { action: 'compile' });
@@ -560,10 +564,20 @@ test('Step 4: getMdlsLastUsedMs uses the native op first and falls back to the e
 
 test('Step 4 / token lock: build script and release verifier add CoreServices in lockstep, with no OSAKit', () => {
   const script = fs.readFileSync(path.join(ROOT, 'scripts', 'build-native-helper.sh'), 'utf8');
-  const invocation = script.match(/\/usr\/bin\/swiftc \\\n([\s\S]*?)\n\s*-o "\$OUT_BIN"\n/u);
+  const invocation = script.match(/\/usr\/bin\/swiftc \\\n([\s\S]*?)\n\s*-o "\$slice_out"\n/u);
+  assert.ok(invocation, 'expected swiftc invocation in build-native-helper.sh');
   const tokens = invocation[1].replace(/\s*\\$/u, '').split(/\\\n/u).flatMap(line => line.trim().split(/\s+/u)).filter(Boolean);
   const firstSource = tokens.findIndex(token => token.startsWith('"$SRC_DIR/'));
-  assert.deepEqual(tokens.slice(0, firstSource), [...NATIVE_HELPER_SWIFTC_ARGS]);
+  const expectedPrefix = [
+    ...NATIVE_HELPER_SWIFTC_ARGS.slice(0, 3),
+    '-target',
+    '"$target"',
+    ...NATIVE_HELPER_SWIFTC_ARGS.slice(3),
+  ];
+  assert.deepEqual(tokens.slice(0, firstSource), expectedPrefix);
+  for (const target of NATIVE_HELPER_SWIFTC_TARGETS) {
+    assert.equal(script.includes(`compile_slice "${target}"`), true, `missing ${target}`);
+  }
   assert.deepEqual(NATIVE_HELPER_SWIFTC_ARGS.slice(-2), ['-framework', 'CoreServices']);
   assert.equal(NATIVE_HELPER_SWIFTC_ARGS.includes('OSAKit'), false);
   assert.equal(/OSAKit|OSAScript|NSAppleScript/.test(MAIN_SWIFT + WATCH_OPS_SWIFT), false);

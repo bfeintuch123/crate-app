@@ -7,7 +7,7 @@ const path = require('node:path');
 
 const REQUIRED_ARGS = Object.freeze([
   '--mac',
-  '--arm64',
+  '--universal',
   '--config.npmRebuild=false',
   '--config.publish.provider=github',
   '--config.publish.owner=bfeintuch123',
@@ -130,8 +130,15 @@ function readStableReleaseFile(filePath) {
   }
 }
 
-function authenticateElectronArchive(archivePath, projectRoot = fs.realpathSync(path.join(__dirname, '..'))) {
-  if (typeof archivePath !== 'string' || !path.isAbsolute(archivePath) || /[\r\n]/u.test(archivePath)) {
+const ELECTRON_ARCHIVE_ARCHES = Object.freeze(['arm64', 'x64']);
+
+function authenticateElectronArchive(
+  archivePath,
+  projectRoot = fs.realpathSync(path.join(__dirname, '..')),
+  arch = 'arm64'
+) {
+  if (typeof archivePath !== 'string' || !path.isAbsolute(archivePath) || /[\r\n]/u.test(archivePath) ||
+      !ELECTRON_ARCHIVE_ARCHES.includes(arch)) {
     throw new Error('Release Electron archive path is invalid.');
   }
   const manifest = JSON.parse(readStableReleaseFile(path.join(projectRoot, 'package.json')));
@@ -145,7 +152,7 @@ function authenticateElectronArchive(archivePath, projectRoot = fs.realpathSync(
       fs.realpathSync(electronRoot) !== electronRoot || !fs.lstatSync(electronRoot).isDirectory()) {
     throw new Error('Release Electron archive configuration is invalid.');
   }
-  const archiveName = `electron-v${version}-darwin-arm64.zip`;
+  const archiveName = `electron-v${version}-darwin-${arch}.zip`;
   if (path.basename(archivePath) !== archiveName) {
     throw new Error('Release Electron archive identity does not match the lockfile.');
   }
@@ -164,16 +171,37 @@ function authenticateElectronArchive(archivePath, projectRoot = fs.realpathSync(
       crypto.createHash('sha256').update(bytes).digest('hex') !== expectedDigest) {
     throw new Error('Release Electron archive authentication failed.');
   }
-  return { bytes, archiveName, digest: expectedDigest, manifest, version };
+  return { arch, bytes, archiveName, digest: expectedDigest, manifest, version };
+}
+
+function authenticateElectronArchives(
+  archivePaths,
+  projectRoot = fs.realpathSync(path.join(__dirname, '..'))
+) {
+  if (!archivePaths || typeof archivePaths !== 'object') {
+    throw new Error('Release Electron archive paths are invalid.');
+  }
+  const arm64 = authenticateElectronArchive(archivePaths.arm64, projectRoot, 'arm64');
+  const x64 = authenticateElectronArchive(archivePaths.x64, projectRoot, 'x64');
+  if (arm64.version !== x64.version) {
+    throw new Error('Release Electron archive versions do not match.');
+  }
+  return {
+    archives: [arm64, x64],
+    manifest: arm64.manifest,
+    version: arm64.version,
+  };
 }
 
 function createElectronSnapshot(authenticated) {
+  const archives = Array.isArray(authenticated.archives)
+    ? authenticated.archives
+    : [authenticated];
   const tempRoot = fs.realpathSync(process.env.TMPDIR || os.tmpdir());
   const directory = fs.mkdtempSync(path.join(tempRoot, 'crate-electron-release-'));
   fs.chmodSync(directory, 0o700);
   const directoryIdentity = fs.lstatSync(directory);
-  const archivePath = path.join(directory, authenticated.archiveName);
-  let fileIdentity;
+  const writtenFiles = new Map();
   const sameIdentity = (current, expected) => current.dev === expected.dev && current.ino === expected.ino;
   const cleanup = () => {
     const currentDirectory = fs.lstatSync(directory);
@@ -182,43 +210,57 @@ function createElectronSnapshot(authenticated) {
         (currentDirectory.mode & 0o777) !== 0o700) {
       throw new Error('Release Electron snapshot cleanup refused an unexpected directory.');
     }
-    const entries = fs.readdirSync(directory);
-    if (entries.length === 0) {
+    const entries = fs.readdirSync(directory).sort();
+    const expectedEntries = [...writtenFiles.keys()].sort();
+    if (entries.length === 0 && expectedEntries.length === 0) {
       fs.rmdirSync(directory);
       return;
     }
-    if (entries.length !== 1 || entries[0] !== authenticated.archiveName || !fileIdentity) {
+    if (entries.length !== expectedEntries.length ||
+        !entries.every((name, index) => name === expectedEntries[index])) {
       throw new Error('Release Electron snapshot cleanup refused unexpected contents.');
     }
-    const currentFile = fs.lstatSync(archivePath);
-    if (!currentFile.isFile() || currentFile.isSymbolicLink() || !sameIdentity(currentFile, fileIdentity) ||
-        (currentFile.mode & 0o777) !== 0o600 || sha256(archivePath) !== authenticated.digest) {
-      throw new Error('Release Electron snapshot cleanup refused a changed archive.');
+    for (const [archiveName, record] of writtenFiles.entries()) {
+      const currentFile = fs.lstatSync(record.archivePath);
+      if (!currentFile.isFile() || currentFile.isSymbolicLink() || !sameIdentity(currentFile, record.fileIdentity) ||
+          (currentFile.mode & 0o777) !== 0o600 || sha256(record.archivePath) !== record.digest) {
+        throw new Error('Release Electron snapshot cleanup refused a changed archive.');
+      }
+      fs.unlinkSync(record.archivePath);
+      writtenFiles.delete(archiveName);
     }
-    fs.unlinkSync(archivePath);
     fs.rmdirSync(directory);
   };
   try {
-    // Write exactly the already-authenticated bytes, never reopen the caller's ZIP.
-    fs.writeFileSync(archivePath, authenticated.bytes, { flag: 'wx', mode: 0o600 });
-    fileIdentity = fs.lstatSync(archivePath);
-    if (fs.realpathSync(archivePath) !== archivePath || !fileIdentity.isFile() ||
-        (fileIdentity.mode & 0o777) !== 0o600 ||
-        crypto.createHash('sha256').update(readStableReleaseFile(archivePath)).digest('hex') !== authenticated.digest) {
-      throw new Error('Release Electron snapshot authentication failed.');
+    // Write only the already-authenticated bytes, never reopen the caller's ZIPs.
+    for (const entry of archives) {
+      const archivePath = path.join(directory, entry.archiveName);
+      fs.writeFileSync(archivePath, entry.bytes, { flag: 'wx', mode: 0o600 });
+      const fileIdentity = fs.lstatSync(archivePath);
+      writtenFiles.set(entry.archiveName, { archivePath, digest: entry.digest, fileIdentity });
+      if (fs.realpathSync(archivePath) !== archivePath || !fileIdentity.isFile() ||
+          (fileIdentity.mode & 0o777) !== 0o600 ||
+          crypto.createHash('sha256').update(readStableReleaseFile(archivePath)).digest('hex') !== entry.digest) {
+        throw new Error('Release Electron snapshot authentication failed.');
+      }
     }
-    return { archivePath, cleanup };
+    return {
+      directory,
+      archivePaths: Object.fromEntries(archives.map(entry => [entry.arch || 'arm64', path.join(directory, entry.archiveName)])),
+      cleanup,
+    };
   } catch (error) {
     cleanup();
     throw error;
   }
 }
 
-function cleanOfficialElectronDistribution(context, version, snapshotPath) {
+function cleanOfficialElectronDistribution(context, version, snapshotDirectory) {
   const { Arch } = require('builder-util');
   const output = context.appOutDir;
-  if (context.electronPlatformName !== 'darwin' || context.arch !== Arch.arm64 ||
-      context.packager.config.electronDist !== snapshotPath || !path.isAbsolute(output) ||
+  if (context.electronPlatformName !== 'darwin' ||
+      (context.arch !== Arch.arm64 && context.arch !== Arch.x64) ||
+      context.packager.config.electronDist !== snapshotDirectory || !path.isAbsolute(output) ||
       fs.realpathSync(output) !== output) {
     throw new Error('Release Electron cleanup context is invalid.');
   }
@@ -361,9 +403,9 @@ async function runLocalRelease(argv, authenticated, projectRoot) {
     builder.configureBuildCommand(parser);
     const options = builder.normalizeOptions(parser.parse(argv));
     options.projectDir = projectRoot;
-    options.config.electronDist = snapshot.archivePath;
+    options.config.electronDist = snapshot.directory;
     options.config.afterExtract = async context => {
-      cleanOfficialElectronDistribution(context, authenticated.version, snapshot.archivePath);
+      cleanOfficialElectronDistribution(context, authenticated.version, snapshot.directory);
       if (existingHook) await existingHook(context);
     };
     // The supported API returns the complete asynchronous build lifetime.
@@ -383,11 +425,19 @@ function run(argv = process.argv.slice(2), env = process.env, dependencies = {})
   const projectRoot = fs.realpathSync(path.join(__dirname, '..'));
   // Stage the freshly compiled helper before any Builder route can copy extraResources.
   (dependencies.stageNativeHelper || stageNativeHelper)(projectRoot);
-  if (Object.hasOwn(env, 'CRATE_RELEASE_ELECTRON_ARCHIVE')) {
+  const hasArm64Archive = Object.hasOwn(env, 'CRATE_RELEASE_ELECTRON_ARCHIVE');
+  const hasX64Archive = Object.hasOwn(env, 'CRATE_RELEASE_ELECTRON_X64_ARCHIVE');
+  if (hasArm64Archive || hasX64Archive) {
+    if (!hasArm64Archive || !hasX64Archive) {
+      throw new Error('Universal release builds require both arm64 and x64 Electron archives.');
+    }
     if (fs.realpathSync(process.cwd()) !== projectRoot) {
       throw new Error('Release Electron archive requires the canonical project directory.');
     }
-    const authenticated = authenticateElectronArchive(env.CRATE_RELEASE_ELECTRON_ARCHIVE, projectRoot);
+    const authenticated = authenticateElectronArchives({
+      arm64: env.CRATE_RELEASE_ELECTRON_ARCHIVE,
+      x64: env.CRATE_RELEASE_ELECTRON_X64_ARCHIVE,
+    }, projectRoot);
     return runLocalRelease(argv, authenticated, projectRoot);
   }
   forceTraversalCollector();
@@ -413,6 +463,7 @@ module.exports = {
   USAGE,
   authenticateNode,
   authenticateElectronArchive,
+  authenticateElectronArchives,
   authenticateReleaseProcess,
   forceTraversalCollector,
   releaseArgsAreExact,

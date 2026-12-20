@@ -106,10 +106,16 @@ test('finalizer rejects symlinked artifacts and output paths', async t => {
   assert.equal(fs.readFileSync(external, 'utf8'), 'external');
 });
 
-test('release artifact names reject malformed versions', () => {
+test('release artifact names reject malformed versions and match universal macOS outputs', () => {
   assert.throws(() => releaseArtifactNames('../private'));
   assert.throws(() => releaseArtifactNames('3.0.0 beta.2'));
-  assert.equal(releaseArtifactNames('3.0.0-beta.2').metadata, 'latest-mac.yml');
+  assert.deepEqual(releaseArtifactNames('3.0.0-beta.2'), {
+    dmg: 'Crate-3.0.0-beta.2-universal.dmg',
+    dmgBlockmap: 'Crate-3.0.0-beta.2-universal.dmg.blockmap',
+    zip: 'Crate-3.0.0-beta.2-universal-mac.zip',
+    zipBlockmap: 'Crate-3.0.0-beta.2-universal-mac.zip.blockmap',
+    metadata: 'latest-mac.yml',
+  });
 });
 
 test('finalizer requires every final release input', async t => {
