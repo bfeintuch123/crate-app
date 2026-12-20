@@ -1452,7 +1452,7 @@ function createLiveObservedFileStageContext(project, outputPaths = getKnownPacka
   // every other call site retain their fresh-read behavior.
   const isExcluded = filePath => isAutoCaptureExcludedPath(filePath, [], outputPaths);
   let scope;
-  return { project, isExcluded, watcherPaths,
+  return { project, isExcluded, outputPaths, watcherPaths,
     scope: () => scope || (scope = buildProjectSessionScope(project, isExcluded, watcherPaths)) };
 }
 
@@ -1488,6 +1488,21 @@ function createLiveObservedFileStageIndex(project, outputPaths, watcherPaths = n
     firstFileByPath,
     protectedKeys,
   };
+}
+
+// A single exclusion check can inspect several files. Rebuild once, after
+// the last read (even a failed one), before using any path-derived index.
+// Keep the object shared with the rest of this synchronous watcher batch.
+function withWatcherDiskCheck(index, check) {
+  const paths = index?.context?.watcherPaths;
+  if (!paths) return check();
+  let inspected = false;
+  const result = check(() => { inspected = true; });
+  if (inspected) {
+    paths.clear();
+    Object.assign(index, createLiveObservedFileStageIndex(index.project, index.context.outputPaths, paths));
+  }
+  return result;
 }
 
 function updateLiveObservedFileStageIndex(index, project, fileEntry, staged) {
@@ -3099,7 +3114,7 @@ function recordLiveEvidence(project, fileEntry, classification, stageIndex = nul
     : [...(project.files || []), ...(project.pendingFiles || [])].find(file =>
       normalizeTrackedFilePath(file.path) === normalizedFilePath) || fileEntry;
   const routeKey = getAssetBaselineSourceRecoveryRouteKey(project, sourceFile);
-  const identity = getExplicitWorkingFileIdentity(project, sourceFile);
+  const identity = withWatcherDiskCheck(index, onRead => getExplicitWorkingFileIdentity(project, sourceFile, onRead));
   const holds = project.workingFileDirtyHolds;
   const validHolds = holds === undefined || (holds && holds.version === 1 && holds.records &&
     typeof holds.records === 'object' && !Array.isArray(holds.records));
@@ -3412,7 +3427,7 @@ function getProjectedExcludedPendingEntries(project, scopedProject) {
 }
 
 function classifyLiveObservedFile(project, fileEntry, observation = {}, stageIndex = null) {
-  const normalizedPath = normalizeTrackedFilePath(fileEntry && fileEntry.path);
+  let normalizedPath = normalizeTrackedFilePath(fileEntry && fileEntry.path);
   if (!project || !fileEntry || !normalizedPath) {
     const evidence = normalizeLiveEvidence(project, fileEntry || {}, observation, normalizedPath);
     const reason = 'invalid-path';
@@ -3428,7 +3443,8 @@ function classifyLiveObservedFile(project, fileEntry, observation = {}, stageInd
   }
 
   const index = stageIndex?.project === project ? stageIndex : null;
-  const evidence = normalizeLiveEvidence(project, fileEntry, observation, normalizedPath, index?.context);
+  const stageContext = index?.context;
+  let evidence = normalizeLiveEvidence(project, fileEntry, observation, normalizedPath, stageContext);
   const excludedByGeneratedOutput = index
     ? index.context.isExcluded(fileEntry.path)
     : observation.outputPaths
@@ -3449,7 +3465,14 @@ function classifyLiveObservedFile(project, fileEntry, observation = {}, stageInd
     };
   }
 
-  if (isAssetReviewFileExcluded(project, fileEntry)) {
+  const excludedByReview = withWatcherDiskCheck(index,
+    onRead => isAssetReviewFileExcluded(project, fileEntry, null, onRead));
+  if (index?.context !== stageContext) {
+    // The candidate's own link or a session anchor may have moved too.
+    normalizedPath = normalizeTrackedFilePath(fileEntry.path);
+    evidence = normalizeLiveEvidence(project, fileEntry, observation, normalizedPath, index.context);
+  }
+  if (excludedByReview) {
     const reason = 'user-excluded-asset';
     return {
       decision: LIVE_CAPTURE_DECISIONS.IGNORE_EXCLUDED,
@@ -8083,9 +8106,10 @@ function getWorkingFileChoiceRecoveryRevision(project) {
     getActiveWatchingActivationToken(project.id), getPackageSelectionInputSignature(project)])).digest('hex');
 }
 
-function getExplicitWorkingFileIdentity(project, file) {
+function getExplicitWorkingFileIdentity(project, file, onRead = null) {
   if (!file || file.virtual === true || !isWorkingSourceFile(file) ||
       !path.isAbsolute(file.path || '') || !SCAN_ON_OPEN_EXTENSIONS.has(path.extname(file.path).toLowerCase())) return null;
+  onRead?.();
   try {
     const stat = fs.lstatSync(file.path, { bigint: true });
     if (stat.isSymbolicLink() || stat.birthtimeNs <= 0n) return null;
@@ -10620,8 +10644,10 @@ function getExistingAssetReviewFiles(project) {
 }
 
 const assetContentFingerprintCache = new Map();
-function getAssetReviewContentFingerprint(file) {
+function getAssetReviewContentFingerprint(file, onRead = null) {
   if (!file || inferProjectFileRole(file) !== 'asset' || isDeferredFigmaAssetFile(file)) return null;
+  if (!file.embedded && !EMBEDDED_MEDIA_EXTENSIONS.has(path.extname(file.path || file.name || '').toLowerCase())) return null;
+  onRead?.();
   if (file.embedded) {
     try {
       const source = file.parentPsd || file.path;
@@ -10637,7 +10663,6 @@ function getAssetReviewContentFingerprint(file) {
       return value;
     } catch (_) { return null; }
   }
-  if (!EMBEDDED_MEDIA_EXTENSIONS.has(path.extname(file.path || file.name || '').toLowerCase())) return null;
   try {
     const fingerprint = getPackageReviewSourceFingerprint(file.path);
     if (fingerprint.state !== 'present' || BigInt(fingerprint.source.size) > BigInt(MAX_PARSE_FILE_SIZE)) return null;
@@ -10761,7 +10786,7 @@ function createAssetReviewExclusionContext(project) {
     individualContentExclusions: null,
   };
 }
-function getIndividualAssetContentExclusions(project, exclusionContext = null) {
+function getIndividualAssetContentExclusions(project, exclusionContext = null, onRead = null) {
   const ctx = exclusionContext && exclusionContext.project === project ? exclusionContext : null;
   if (ctx && ctx.individualContentExclusions !== null) return ctx.individualContentExclusions;
   const excluded = ctx ? ctx.excludedKeys : new Set(project?.excludedAssetKeys || []);
@@ -10773,21 +10798,21 @@ function getIndividualAssetContentExclusions(project, exclusionContext = null) {
   for (const file of project?.files || []) {
     if (!excluded.has(getAssetReviewExclusionKey(file)) || inferProjectFileRole(file) !== 'asset') continue;
     if (project.assetBaseline?.decision === 'skip' && file.assetOrigin === 'existing' && !file.individualContentExclusion) continue;
-    const fingerprint = file.individualContentExclusion || getAssetReviewContentFingerprint(file);
+    const fingerprint = file.individualContentExclusion || getAssetReviewContentFingerprint(file, onRead);
     if (isPackageContentFingerprint(fingerprint)) values.add(fingerprint);
   }
   if (ctx) ctx.individualContentExclusions = values;
   return values;
 }
-function isAssetReviewFileExcluded(project, file, exclusionContext = null) {
+function isAssetReviewFileExcluded(project, file, exclusionContext = null, onRead = null) {
   const ctx = exclusionContext && exclusionContext.project === project ? exclusionContext : null;
   const key = getAssetReviewExclusionKey(file);
   const excludedKeys = ctx ? ctx.excludedKeys : new Set(project?.excludedAssetKeys || []);
   if (key && excludedKeys.has(key)) return true;
   if (!file || inferProjectFileRole(file) !== 'asset') return false;
-  const excluded = getIndividualAssetContentExclusions(project, ctx);
+  const excluded = getIndividualAssetContentExclusions(project, ctx, onRead);
   if (!excluded.size) return false;
-  const fingerprint = getAssetReviewContentFingerprint(file);
+  const fingerprint = getAssetReviewContentFingerprint(file, onRead);
   return !!(fingerprint && fingerprint !== file.individualContentInclude && excluded.has(fingerprint));
 }
 

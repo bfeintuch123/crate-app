@@ -30500,3 +30500,73 @@ test('active watch protects accepted and pending paths when the evidence ledger 
     for (const file of [accepted, pending, ...added]) assert.ok(ledger[liveEvidenceKeyForTest(file)]);
     assert.ok(!ledger[old[0][0]] && !ledger[old[1][0]] && ledger[old[2][0]]);
   }));
+
+for (const channel of ['inventory', 'spotlight']) {
+  for (const scenario of [
+    { check: 'asset read', method: 'openSync', target: 'pending' },
+    { check: 'failed asset open', method: 'openSync', target: 'excluded', fail: true },
+    { check: 'failed read of the excluded asset', method: 'openSync', target: 'pending', readExcluded: true, fail: true },
+    { check: 'asset read for the current candidate', method: 'openSync', target: 'current' },
+    { check: 'working file identity', method: 'lstatSync', target: 'later' },
+    { check: 'failed working file stat', method: 'lstatSync', target: 'pending', fail: true },
+  ]) {
+    test('active watch refreshes aliases during ' + channel + ' ' + scenario.check, () =>
+      withActiveWatchTestStore('Retarget during staging', ['alias.png', 'excluded.png'],
+        async ({ db, id, rows, token, write }) => {
+          const alias = rows[0].path;
+          fs.unlinkSync(alias);
+          fs.symlinkSync(write('Desktop/known', 'first.png'), alias);
+          const target = write('Desktop/known', 'second.png');
+          const asset = scenario.method === 'openSync';
+          const observed = write('Desktop/known', asset ? 'new.png' : 'new.psd');
+          const pending = makePendingFile(target, 'lsof');
+          const project = db.getProjectById(id);
+          if (asset && !scenario.readExcluded) {
+            // A saved exclusion leaves the candidate as the only disk read.
+            // Reading both would hide a missing invalidation on either path.
+            const bytes = fs.readFileSync(rows[1].path);
+            project.files[1].individualContentExclusion = bytes.length + ':' + crypto.createHash('sha256').update(bytes).digest('hex');
+          }
+          db.upsertProject({ ...project,
+            excludedAssetKeys: asset ? [rows[1].path] : [],
+            pendingFiles: scenario.target === 'pending' ? [pending] : [],
+            excludedPendingFiles: scenario.target === 'excluded'
+              ? [{ ...pending, excludedRecordVersion: 1, excludedAt: 1 }] : [],
+          });
+          const handles = [];
+          const poll = installActiveWatchInventory(id, token, handles);
+          if (channel === 'spotlight') await poll.inventory(); // Establish a running design app.
+          if (scenario.target === 'current') handles.push(target);
+          handles.push(observed);
+          if (scenario.target === 'later') handles.push(target);
+
+          // A different process can replace the accepted link while the main
+          // thread checks a fingerprint or source identity, even on failure.
+          const inspectedFile = scenario.readExcluded ? rows[1].path : handles[0];
+          const original = fs[scenario.method];
+          let swapped = false;
+          try {
+            fs[scenario.method] = (file, ...args) => {
+              if (!swapped && file === inspectedFile) {
+                fs.symlinkSync(target, alias + '.new');
+                fs.renameSync(alias + '.new', alias);
+                swapped = true;
+                if (scenario.fail) throw Object.assign(new Error('gone'), { code: 'ENOENT' });
+              }
+              return original(file, ...args);
+            };
+            await poll[channel]();
+          } finally { fs[scenario.method] = original; }
+
+          assert.ok(swapped, 'the poll must exercise the disk check');
+          const state = db.getProjectById(id);
+          assert.deepEqual(state.files.map(file => file.path), rows.map(file => file.path));
+          assert.deepEqual(state.pendingFiles.map(file => file.path), [observed]);
+          assert.deepEqual(state.excludedPendingFiles, []);
+          if (handles.includes(target)) {
+            // Final deduplication alone would still leave incorrect evidence.
+            assert.equal(state.liveEvidenceLedger.candidates[liveEvidenceKeyForTest(target)].latest.reason, 'already-accepted');
+          }
+        }));
+  }
+}
