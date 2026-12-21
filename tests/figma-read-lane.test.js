@@ -1828,7 +1828,7 @@ test('structural round: a poll chunk sets the record in the write that adds its 
   assert.match(completed, /^figmaIngestionComplete\s*\) \{[\s\S]{0,500}?clearFigmaFirstImportRecord\(projectId, \(\) => operationCurrent\(\) && isFigmaScopeCurrent\(\),\s*getFigmaCompletelyReadFileKeys\(figmaScanResult\.scopeEntries\)\);/);
   const unblock = 'figmaPackageTransferBlocks.delete(projectId);';
   assert.equal(completed.split(unblock).length, 2, 'only one path can clear the transfer block');
-  assert.match(completed, /renderRows = prepareFigmaPackageRenders\([^\n]+\);\s*if \(renderRows === null\) \{\s*figmaPackageError = FIGMA_PACKAGE_TRANSFER_ERROR;[^}]*\} else \{\s*figmaPackageTransferBlocks\.delete\(projectId\);/);
+  assert.match(completed, /renderRows = prepareFigmaPackageRenders\([^\n]+\);\s*if \(renderRows === null\) \{\s*figmaPackageError = FIGMA_PACKAGE_TRANSFER_ERROR;[^}]*\} else if \(!renderRows\.length \|\| !isFigmaHydrationAssetSettledForPackage\(renderProject\)\) \{\s*figmaPackageTransferBlocks\.delete\(projectId\);/);
   assert.equal((MAIN.match(/clearFigmaFirstImportRecord\(/g) || []).length, 3, 'its definition and two tails (a poll, a package scan)');
   // The downloads end the job's wait however they end (round 4d).
   assert.match(MAIN, /downloads = await downloadFigmaAssetsForIngest\([\s\S]*?\} finally \{\s*\/\/ Round 4d[\s\S]*?job\.downloadsPending = false;\s*\}/);

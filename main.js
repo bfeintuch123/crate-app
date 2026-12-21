@@ -23450,33 +23450,32 @@ function isFigmaFirstImportSubsetBlocked(project) {
   return [...(project.files || []), ...(project.pendingFiles || [])].some(file => file && file.source === 'figma-auto');
 }
 
-// Correction 1 (F5): one main-side predicate, at prepare, at issuance and in
-// projects:package, so no review and no package silently leaves out Figma
-// (Figma-only projects with zero local assets included).  It refuses while a
-// first-import run exists (the existing "still reading" result), for a
-// watching, linked project that has not imported its file, for a paused,
-// linked project with no Figma baseline and a recorded Figma failure
-// (correction 1B), and for an Existing Assets decision that is owed but not
-// presentable (all with the existing retry message).  Returns the refusal,
-// or null.
+// Check at preparation, token issuance and Package. A scope or transfer
+// failure can remove every Figma row from the selection, even in a project
+// with other files that could still be packaged.
 function getFigmaFirstImportReviewRefusal(project) {
   if (!project) return null;
   const run = figmaFirstImportRuns.get(project.id);
   if (run) return figmaStillReadingResult(getFigmaFirstImportReadBytes(run));
   const blocked = () => ({ error: figmaPackageTransferBlocks.get(project.id) || FIGMA_PACKAGE_TRANSFER_ERROR });
-  // A rejected render lookup may also make the link temporarily unavailable.
-  // Its disappearance from the selection cannot authorize a partial Review.
-  if (figmaPackageTransferBlocks.has(project.id) && figmaPackageAssetChecks.has(project.id)) return blocked();
-  if (getActiveWatchingActivationToken(project.id) !== null && projectLinksFigmaForImport(project) &&
-      classifyFigmaImportState(project) === 'not-imported') {
+  // Rejection can invalidate both the page lock and the render checks. Even
+  // an empty selection must honor the transfer failure at Review and Package.
+  if (figmaPackageTransferBlocks.has(project.id) && projectLinksFigmaForImport(project)) {
+    if (figmaPackageTransferBlocks.get(project.id) === FIGMA_STILL_READING_ERROR) {
+      return figmaStillReadingResult(figmaStillReadingProgress.get(project.id));
+    }
     return blocked();
   }
-  // Correction 1B (approved, narrow): a paused project that links Figma, has
-  // not established its Figma baseline and has a recorded Figma failure is
-  // refused before Review with that failure.  With no recorded failure the
-  // paused path is unchanged (Package runs the existing pre-package pass).
-  if (getActiveWatchingActivationToken(project.id) === null && projectLinksFigmaForImport(project) &&
-      !hasEstablishedFigmaAssetBaseline(project) && figmaPackageTransferBlocks.has(project.id)) {
+  // The saved lock outlives the in-memory transfer result. A failed read
+  // cannot turn an established Current Page import into an empty selection.
+  if (hasEstablishedFigmaAssetBaseline(project) && projectHasFigmaTrackedFiles(project) &&
+      getProjectFigmaScopeMode(project) === FIGMA_SCOPE_CURRENT_PAGE) {
+    const entries = project.figmaSession?.trackedFiles;
+    if (!Array.isArray(entries) || !entries.length ||
+        entries.some(entry => entry?.lockStatus !== 'locked' || !entry.lockedPageId)) return blocked();
+  }
+  if (getActiveWatchingActivationToken(project.id) !== null && projectLinksFigmaForImport(project) &&
+      classifyFigmaImportState(project) === 'not-imported') {
     return blocked();
   }
   if (project.assetBaseline?.status === 'decision-required' && !isExistingAssetsDecisionPresentable(project)) {
@@ -24212,12 +24211,22 @@ function startOrJoinFigmaHydration(projectId, rowsNeeded) {
                 failedNodeKeys,
               };
             } catch (error) {
-              if (error && error._crateFigmaParserSafe && error._crateFigmaApiStatus === 401) authRejected = true;
               if (run.isCurrent()) {
-                noteFigmaRefreshRejection(projectId, error, { activationToken: run.activationToken, packageScan: true });
+                authRejected = noteFigmaRefreshRejection(projectId, error, {
+                  activationToken: run.activationToken, packageScan: true,
+                }) === 'auth';
               }
               return { ok: false, error, failedRefFiles, failedNodeKeys };
             }
+          };
+          const refreshInterrupted = () => {
+            if (run.isCurrent()) return false;
+            // A 401 handled by this run clears its own render checks. Report
+            // the failed transfer rather than treating it as a user stop.
+            outcome = authRejected && run.renderChecks
+              ? { kind: 'failed', reason: 'transfer-failed' }
+              : { kind: 'cancelled', reason: 'not-current' };
+            return true;
           };
           const wasItemRefreshFailed = (refreshed, item) => {
             if (!refreshed || !refreshed.ok) return true;
@@ -24230,7 +24239,7 @@ function startOrJoinFigmaHydration(projectId, rowsNeeded) {
           const readyToDownload = uncached.filter(item => !!item.asset.url);
           if (missingUrlItems.length > 0) {
             const refreshed = await refreshBatchUrls(missingUrlItems);
-            if (!run.isCurrent()) { outcome = { kind: 'cancelled', reason: 'not-current' }; return; }
+            if (refreshInterrupted()) return;
             if (!refreshed.ok) {
               transientFailure = true;
             } else {
@@ -24303,7 +24312,7 @@ function startOrJoinFigmaHydration(projectId, rowsNeeded) {
 
             if (expired.length > 0 && run.isCurrent()) {
               const refreshed = await refreshBatchUrls(expired);
-              if (!run.isCurrent()) { outcome = { kind: 'cancelled', reason: 'not-current' }; return; }
+              if (refreshInterrupted()) return;
               if (!refreshed.ok) {
                 transientFailure = true;
               } else {
@@ -24362,14 +24371,18 @@ function startOrJoinFigmaHydration(projectId, rowsNeeded) {
         outcome = { kind: 'cancelled', reason: 'not-current' };
         return;
       }
-      if (unavailableMap.size > 0 && run.isCurrent()) {
+      // The progress response may already have returned. Publish the result
+      // here, while this run still owns the transfer, even without a waiter.
+      if (unavailableMap.size > 0) {
         commitHydratedFigmaAssetChunk(projectId, [], [...unavailableMap.keys()], () => run.isCurrent());
-        sendToRenderer('project:updated', { projectId });
       }
-      if (unavailableMap.size > 0 && !transientFailure) {
-        outcome = { kind: 'unavailable', unavailableAssets: [...unavailableMap.values()] };
-      } else if (transientFailure || unavailableMap.size > 0) {
-        outcome = { kind: 'failed', reason: 'transfer-failed', unavailableAssets: [...unavailableMap.values()] };
+      if (transientFailure || unavailableMap.size > 0) {
+        figmaPackageTransferBlocks.set(projectId, transientFailure ? FIGMA_PACKAGE_TRANSFER_ERROR : FIGMA_ASSETS_UNAVAILABLE_ERROR);
+        const unavailableAssets = [...unavailableMap.values()];
+        outcome = transientFailure
+          ? { kind: 'failed', reason: 'transfer-failed', unavailableAssets }
+          : { kind: 'unavailable', unavailableAssets };
+        sendToRenderer('project:updated', { projectId });
       } else {
         figmaPackageTransferBlocks.delete(projectId);
         outcome = { kind: 'hydrated', hydratedCount: run.progressDone };
@@ -38487,11 +38500,14 @@ end if`;
           if (retireMissingFigmaAutoRows(projectId, scopes, written, prePackageFencesCurrent)) {
             sendProjectFileStateToRenderer(projectId, operation.activationToken);
           }
-          renderRows = prepareFigmaPackageRenders(getProjectByIdFast(projectId), figmaScanResult, prePackageDecisions, freshPackageSummaries);
+          // Keep the block through a pending render. An outstanding Existing
+          // Assets decision must still be presented before hydration starts.
+          const renderProject = getProjectByIdFast(projectId);
+          renderRows = prepareFigmaPackageRenders(renderProject, figmaScanResult, prePackageDecisions, freshPackageSummaries);
           if (renderRows === null) {
             figmaPackageError = FIGMA_PACKAGE_TRANSFER_ERROR;
             forgetFigmaDocumentSummaries(projectId);
-          } else {
+          } else if (!renderRows.length || !isFigmaHydrationAssetSettledForPackage(renderProject)) {
             figmaPackageTransferBlocks.delete(projectId);
           }
           const clearedRateLimit = clearFigmaRateLimitState(projectId);

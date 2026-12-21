@@ -90,7 +90,7 @@ let elapsed = 0;
 test.before(() => {
   configureFigmaStreamReaderLauncher(launchReader);
   assert.equal(h.sfi().backend(), h.SFI_BACKEND);
-  // Advance only for server cooldowns. Timers, IPC and performance.now stay real.
+  // Advance for server cooldowns and the Package relay deadline. Timers, IPC and performance.now stay real.
   Date.now = () => now() + elapsed;
 });
 test.afterEach(async () => h.resetSfiState());
@@ -583,6 +583,97 @@ for (const damage of ['extra', 'missing', 'rate-limited']) {
     api.render = render;
     await hydrate(id);
     await checkPackage(id, api, ['41:1', '41:2', photo]);
+    assert.equal(await status(id), 'ready');
+  });
+}
+
+test('P0 pending renders preserve the Existing Assets choice before Package', async () => {
+  const api = exportFixture();
+  const photo = api.add(1, 'Photo');
+  const id = await create(api, 1);
+  assert.equal(stored(id).assetBaseline.status, 'decision-required');
+  await hydrate(id);
+  const review = await callIpcRaw('projects:prepare-package-review', id);
+  assert.equal(review.error, 'asset_baseline_decision_required');
+  assert.equal(review.token, undefined);
+  assert.ok(!api.requests.some(r => r.kind === 'render'));
+  await include(id);
+  await hydrate(id);
+  await checkPackage(id, api, [photo, '41:1', '41:2']);
+});
+
+// A response can arrive after the renderer got progress but before its next
+// poll. Check the IPC gates directly, including a Review from before the edit.
+for (const [code, late] of [[401, false], [401, true], [500, true], ['missing', true], [429, true]]) {
+  test(`P0 rejected render ${code} ${late ? 'after progress' : 'during Package'} blocks Review and output until retry`, async t => {
+    t.after(() => clearRequestState());
+    const api = exportFixture();
+    const photo = api.add(1, 'Photo');
+    const id = await create(api, 1);
+    await include(id);
+    await hydrate(id);
+    const output = fs.mkdtempSync(path.join(h.TEST_HOME, 'failed-render-'));
+    const old = await callIpcRaw('projects:prepare-package-review', id, output);
+    assert.ok(old.token);
+    const original = api.render;
+    const hold = gate();
+    let requested = false;
+    try {
+      api.advance();
+      if (code === 'missing') api.render = ids => ({ ...original(ids), '41:1': null });
+      api.intercept = async request => {
+        // Spend the relay's time budget before hydration. Keep the render
+        // pending until the real relay timer has returned progress.
+        if (late && request.kind === 'meta') elapsed += 11000;
+        if (request.kind !== 'render') return 200;
+        requested = true;
+        if (late) await hold.promise;
+        return code === 'missing' ? 200 : code;
+      };
+      const result = await preScan(id);
+      if (late) {
+        assert.equal(result.figmaImport?.outcome, 'running');
+        assert.equal(result.figmaImport.phase, 'hydrating');
+        await waitFor(() => requested, 'render request never began');
+        assert.ok(h.sfi().maps().transferBlocks.has(id), 'still blocked during the render');
+        const pending = await callIpcRaw('projects:prepare-package-review', id, output);
+        assert.equal(pending.token, undefined);
+        assert.ok(pending.error);
+        hold.release();
+      }
+      await idle(id);
+      assert.ok(requested);
+      if (code === 401 || code === 429) {
+        assert.equal(stored(id).figmaSession.trackedFiles[0].lockStatus, 'unresolved');
+      }
+      const packaged = await callIpcRaw('projects:package', id, output, old.token);
+      const review = await callIpcRaw('projects:prepare-package-review', id, output);
+      assert.equal(review.token, undefined);
+      assert.ok(review.error);
+      assert.equal(packaged.error, review.error);
+      assert.deepEqual(fs.readdirSync(output), []);
+      if (!late) assert.equal(result.error, review.error);
+      if (code === 'missing') assert.equal(review.error, 'figma_assets_unavailable');
+      else assert.match(review.error, /could not securely retrieve all Figma assets/i);
+      assert.notEqual(await status(id), 'ready');
+      if (late && (code === 401 || code === 429)) {
+        forgetSummaries(id);
+        assert.ok(h.sfi().maps().transferBlocks.delete(id));
+        const afterReset = await callIpcRaw('projects:prepare-package-review', id, output);
+        assert.equal(afterReset.token, undefined);
+        assert.equal(afterReset.error, review.error, 'the saved lock must still block Review');
+      }
+    } finally {
+      hold.release();
+      if (code === 429) elapsed += 31000;
+      api.intercept = null;
+      api.render = original;
+      await callIpcRaw('projects:package-review-closed', id, old.token);
+      fs.rmSync(output, { recursive: true, force: true });
+    }
+    await hydrate(id);
+    await idle(id);
+    await checkPackage(id, api, [photo, '41:1', '41:2']);
     assert.equal(await status(id), 'ready');
   });
 }
@@ -1541,15 +1632,15 @@ test('Current Page keeps the same lock across sibling-only changes and a rename,
     assert.match(entry.statusReason, /requested-(page|node)-not-found/);
     assert.equal(await status(id), 'blocked');
     assert.match((await preScan(id)).error, /could not securely retrieve all Figma assets/i);
-    // An empty review may still be issued. The transfer block applies to
-    // Package itself, and no asset may appear in that review.
+    // Refuse the empty Review itself, before a token can be issued.
     const review = await callIpcRaw('projects:prepare-package-review', id);
+    assert.equal(review.token, undefined);
+    assert.match(review.error, /could not securely retrieve all Figma assets/i);
     assert.deepEqual(review.files || [], []);
     const output = path.join(h.TEST_HOME, 'blocked-output');
     const packaged = await callIpcRaw('projects:package', id, output, review.token);
-    assert.match(packaged.error, /could not securely retrieve all Figma assets/i);
+    assert.equal(packaged.error, 'package_review_required');
     assert.equal(fs.existsSync(output), false);
-    if (review.token) await callIpcRaw('projects:package-review-closed', id, review.token);
     assert.ok(api.requests.slice(start).every(r => r.kind === 'meta' || (r.kind === 'page' && r.ids === '1:1')));
     inventory(id, api, refs, { n: 1 });
     assert.deepEqual(api.unexpected, []);
