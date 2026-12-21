@@ -90,7 +90,7 @@ let elapsed = 0;
 test.before(() => {
   configureFigmaStreamReaderLauncher(launchReader);
   assert.equal(h.sfi().backend(), h.SFI_BACKEND);
-  // Advance for server cooldowns and the Package relay deadline. Timers, IPC and performance.now stay real.
+  // Advance for server cooldowns and Package deadlines. Timers, IPC and performance.now stay real.
   Date.now = () => now() + elapsed;
 });
 test.afterEach(async () => h.resetSfiState());
@@ -584,6 +584,89 @@ for (const damage of ['extra', 'missing', 'rate-limited']) {
     await hydrate(id);
     await checkPackage(id, api, ['41:1', '41:2', photo]);
     assert.equal(await status(id), 'ready');
+  });
+}
+
+// After the renderer's 12 s race, Review can arrive during the same click's
+// pre-scan. Hold the document response and advance the clock for deadlines.
+// Timestamp-only metadata forces a fresh read on every click.
+for (const scenario of ['photo', 'pause', 'exports', 'read timeout', 'read failure', 'render timeout', 'render failure']) {
+  test(`P0 slow Figma pre-scan hands off to Review: ${scenario}`, async t => {
+    t.after(() => clearRequestState());
+    const api = exportFixture();
+    const photosOnly = scenario === 'photo' || scenario === 'pause';
+    if (photosOnly) api.pages[0].images.length = 0;
+    api.timestampOnly = scenario !== 'read timeout';
+    const photo = api.add(1, 'Photo');
+    const refs = photosOnly ? [photo] : [photo, '41:1', '41:2'];
+    const id = await create(api, 1);
+    await include(id);
+    await hydrate(id);
+    await idle(id);
+    api.advance();
+    const holdRead = gate(), holdRender = gate();
+    let reading = false, rendering = false;
+    api.intercept = async request => {
+      if (request.kind === 'page') {
+        reading = true;
+        await holdRead.promise;
+        if (scenario === 'read failure') return 500;
+      }
+      if (request.kind === 'render') {
+        rendering = true;
+        await holdRender.promise;
+        if (scenario === 'render failure') return 500;
+      }
+      return 200;
+    };
+    const scan = preScan(id);
+    let review;
+    try {
+      await waitFor(() => reading, 'document read never started');
+      elapsed += 12000;
+      const pending = callIpcRaw('projects:prepare-package-review', id).then(result => (review = result));
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(review, undefined, 'Review returned before the read settled');
+      if (scenario === 'pause') {
+        await callIpcRaw('projects:pause', id);
+        holdRead.release();
+        await pending;
+        assert.equal(stored(id).status, 'paused');
+        assert.equal(review.token, undefined);
+        assert.equal(review.error, 'package_review_changed');
+        return;
+      }
+      if (scenario !== 'read timeout') holdRead.release();
+      if (!photosOnly && !scenario.startsWith('read')) {
+        await waitFor(() => rendering, 'render never started');
+        // Cross one scan-wait poll with the render still pending.
+        await new Promise(resolve => setTimeout(resolve, 300));
+        assert.equal(review, undefined, 'Review must wait for the pending render');
+      }
+      if (scenario.endsWith('timeout')) elapsed += 31000;
+      else holdRender.release();
+      await pending;
+      if (scenario.endsWith('timeout')) {
+        assert.equal(review.token, undefined);
+        assert.equal(review.error, 'figma_still_reading');
+        assert.equal(review.diagnostics.figmaReadMegabytes, 0);
+      } else if (scenario.endsWith('failure')) {
+        assert.equal(review.token, undefined);
+        assert.match(review.error, /could not securely retrieve all Figma assets/i);
+      } else {
+        assert.ok(review.token, review.error);
+        exact(review.files.map(file => file.name), names(api, refs), 'same-click review');
+      }
+    } finally {
+      holdRead.release();
+      holdRender.release();
+      await scan;
+      await idle(id);
+      api.intercept = null;
+      if (review?.token) await callIpcRaw('projects:package-review-closed', id, review.token);
+    }
+    if (scenario.endsWith('failure')) await hydrate(id);
+    await checkPackage(id, api, refs);
   });
 }
 

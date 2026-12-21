@@ -23453,10 +23453,24 @@ function isFigmaFirstImportSubsetBlocked(project) {
 // Check at preparation, token issuance and Package. A scope or transfer
 // failure can remove every Figma row from the selection, even in a project
 // with other files that could still be packaged.
-function getFigmaFirstImportReviewRefusal(project) {
+function getFigmaFirstImportReviewRefusal(project, reviewWait = null) {
   if (!project) return null;
   const run = figmaFirstImportRuns.get(project.id);
   if (run) return figmaStillReadingResult(getFigmaFirstImportReadBytes(run));
+  // After the renderer's 12 s race the pre-scan may still be reading.
+  // Only Review preparation can wait out its provisional transfer block.
+  // Token issuance and Package always check the block immediately.
+  const { id } = project;
+  if (reviewWait && projectLinksFigmaForImport(project) &&
+      (scanInFlight.has(id) || figmaPostScanHandoffs.has(id))) {
+    const scope = getFigmaScopeRevision(id);
+    const connection = figmaConnectionGeneration;
+    const activation = getActiveWatchingActivationToken(id);
+    reviewWait.figmaCurrent = () => scope === getFigmaScopeRevision(id) &&
+      connection === figmaConnectionGeneration && activation === getActiveWatchingActivationToken(id);
+    reviewWait.figmaPending = () => figmaPostScanHandoffs.has(id) || figmaHydrationRuns.has(id);
+    return null;
+  }
   const blocked = () => ({ error: figmaPackageTransferBlocks.get(project.id) || FIGMA_PACKAGE_TRANSFER_ERROR });
   // Rejection can invalidate both the page lock and the render checks. Even
   // an empty selection must honor the transfer failure at Review and Package.
@@ -23589,6 +23603,9 @@ async function continuePackageThroughFigmaFirstImport(projectId, { deadlineAt = 
 // Single-flight per-project hydration owned by Package, running outside
 // scanInFlight behind the same 10 s typed progress relay used by first import.
 const figmaHydrationRuns = new Map(); // projectId -> run (in memory only)
+// After the scan slot is released, selecting deferred files can itself
+// await disk checks before the download run is registered.
+const figmaPostScanHandoffs = new Map(); // projectId -> pending hydration call
 
 // Older projects may have only the composite key. Image refs are content
 // addressed, whereas node IDs (including instance IDs) identify mutable art.
@@ -38599,9 +38616,16 @@ end if`;
     scheduleDeletedProjectCacheCleanup(projectId);
   }
   if (needsPostScanFigmaHydration && preScanReturnResult) {
-    const postHydration = await continuePackageThroughFigmaHydration(projectId, {
+    const handoff = continuePackageThroughFigmaHydration(projectId, {
       returnImmediately: !renderRows.length, deadlineAt: relayDeadlineAt, renderRows,
     });
+    figmaPostScanHandoffs.set(projectId, handoff);
+    let postHydration;
+    try {
+      postHydration = await handoff;
+    } finally {
+      if (figmaPostScanHandoffs.get(projectId) === handoff) figmaPostScanHandoffs.delete(projectId);
+    }
     if (postHydration === FIGMA_FIRST_IMPORT_CLICK_STOPPED) return figmaFirstImportClickStoppedResult();
     if (postHydration) return postHydration;
     const refreshedProject = getProjects().find(item => item.id === projectId);
@@ -39183,7 +39207,7 @@ function hasInFlightPackageInputScan(projectId, pendingReviewDeckKeys = null) {
 
 async function waitForPackageInputScans(projectId, timeoutMs = PACKAGE_SCAN_WAIT_TIMEOUT_MS, review = null) {
   const scanWaitStart = Date.now();
-  while (hasInFlightPackageInputScan(projectId, review?.pendingReviewDeckKeys)) {
+  while (hasInFlightPackageInputScan(projectId, review?.pendingReviewDeckKeys) || review?.figmaPending?.()) {
     // Review can report an existing refusal without waiting for cleanup.
     // A pre-scan still settling retains precedence, even after its deadline.
     if (review && !scanInFlight.has(projectId)) {
@@ -41690,9 +41714,9 @@ registerTrustedIpcHandler('projects:prepare-package-review', async (event, proje
   if (Number.isSafeInteger(getProjectByIdFast(projectId)?.figmaFirstImportEffectsPendingAt)) {
     completeFigmaFirstImportDecisionEffects(projectId);
   }
-  // Correction 1 (F5, F1): the Figma reason comes before any Existing Assets
-  // answer (asset_baseline_decision_required is decided later, in the build).
-  const figmaFirstImportRefusal = getFigmaFirstImportReviewRefusal(getProjectByIdFast(projectId));
+  const pendingReviewDeckKeys = new Set();
+  const reviewWait = { pendingReviewDeckKeys };
+  const figmaFirstImportRefusal = getFigmaFirstImportReviewRefusal(getProjectByIdFast(projectId), reviewWait);
   if (figmaFirstImportRefusal) {
     if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(projectId, preScanProofToken);
     return figmaFirstImportRefusal;
@@ -41703,8 +41727,6 @@ registerTrustedIpcHandler('projects:prepare-package-review', async (event, proje
     return { error: 'package_in_flight' };
   }
   const scanWaitStartedAt = Date.now();
-  const pendingReviewDeckKeys = new Set();
-  const reviewWait = { pendingReviewDeckKeys };
   // An active reader with earlier media choices gets the existing blocked
   // review. The pinned deck forces a non-materializable manifest, never a token.
   const drained = await waitForPackageInputScans(projectId, PACKAGE_SCAN_WAIT_TIMEOUT_MS, reviewWait);
@@ -41722,6 +41744,7 @@ registerTrustedIpcHandler('projects:prepare-package-review', async (event, proje
     // A package scan still waiting on a long Figma read says so.
     const figmaReadBytes = getFigmaPrePackageReadProgress(projectId);
     if (figmaReadBytes !== null) return figmaStillReadingResult(figmaReadBytes);
+    if (reviewWait.figmaPending?.()) return figmaStillReadingResult(0);
     return createPackageReviewErrorResult(projectId, 'package_scan_in_flight', {
       failurePhase: 'package-input-scan-wait',
       phaseElapsedMs: Math.max(0, Date.now() - scanWaitStartedAt),
@@ -41732,9 +41755,17 @@ registerTrustedIpcHandler('projects:prepare-package-review', async (event, proje
     return { error: 'package_in_flight' };
   }
   const reviewStartedAt = Date.now();
-  if (!isPackageReviewAuthorizationCurrent(accountAuthorization)) {
+  if (!isPackageReviewAuthorizationCurrent(accountAuthorization) || reviewWait.figmaCurrent?.() === false) {
     if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(projectId, preScanProofToken);
     return { error: 'package_review_changed' };
+  }
+  // Re-read the settled state before any Existing Assets choice or manifest.
+  if (reviewWait.figmaPending) {
+    const refusal = getFigmaFirstImportReviewRefusal(getProjectByIdFast(projectId));
+    if (refusal) {
+      if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(projectId, preScanProofToken);
+      return refusal;
+    }
   }
   // List changed presentation media for review. If a capture already owns
   // the deck, block this review without waiting for it or reading it twice.
@@ -44374,6 +44405,7 @@ registerTrustedIpcHandler('projects:delete', (event, id) => {
   figmaScopeUpdateIdleWaiters.delete(id);
   figmaPollingRestartAfterScopeUpdate.delete(id);
   figmaPackageTransferBlocks.delete(id);
+  figmaPostScanHandoffs.delete(id);
   figmaStillReadingProgress.delete(id);
   let removed = null;
   const result = withFigmaScanStateTransaction(() => {
@@ -44433,6 +44465,7 @@ registerTrustedIpcHandler('projects:delete-all', () => {
   figmaManualScanInFlight.clear();
   figmaManualScanTokens.clear();
   figmaPackageTransferBlocks.clear();
+  figmaPostScanHandoffs.clear();
   figmaStillReadingProgress.clear();
   figmaRescanAfterLinkChange.clear();
   // Correction 1 (F2): every first-import state goes, before the revisions do.

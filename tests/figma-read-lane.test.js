@@ -865,7 +865,7 @@ test('a package scan that stops waiting leaves the read running, reports its pro
 
 test('the package flow reports "still reading" instead of a bare in-flight error', () => {
   const prepare = extractIpcHandler('projects:prepare-package-review');
-  assert.match(prepare, /const figmaReadBytes = getFigmaPrePackageReadProgress\(projectId\);\s*if \(figmaReadBytes !== null\) return figmaStillReadingResult\(figmaReadBytes\);\s*return createPackageReviewErrorResult\(projectId, 'package_scan_in_flight'/);
+  assert.match(prepare, /const figmaReadBytes = getFigmaPrePackageReadProgress\(projectId\);\s*if \(figmaReadBytes !== null\) return figmaStillReadingResult\(figmaReadBytes\);\s*if \(reviewWait\.figmaPending\?\.\(\)\) return figmaStillReadingResult\(0\);\s*return createPackageReviewErrorResult\(projectId, 'package_scan_in_flight'/);
   const packaging = MAIN.slice(MAIN.indexOf("registerTrustedIpcHandler('projects:package'"), MAIN.indexOf('// The destination chooser is a sheet'));
   assert.match(packaging, /const figmaReadBytes = getFigmaPrePackageReadProgress\(id\);\s*if \(figmaReadBytes !== null\) return figmaStillReadingResult\(figmaReadBytes\);/);
   assert.match(packaging, /if \(figmaPackageError === FIGMA_STILL_READING_ERROR\) return figmaStillReadingResult\(figmaStillReadingProgress\.get\(id\)\);/);
@@ -1761,9 +1761,13 @@ test('structural round: provisional first-import rows are decided by a record on
     return MAIN.slice(start, MAIN.indexOf('\nregisterTrustedIpcHandler(', start + 1));
   };
   const prepare = handlerSource('projects:prepare-package-review');
-  assert.match(prepare, /const figmaFirstImportRefusal = getFigmaFirstImportReviewRefusal\(getProjectByIdFast\(projectId\)\);\s*if \(figmaFirstImportRefusal\) \{[^{}]*return figmaFirstImportRefusal;\s*\}/);
+  assert.match(prepare, /const figmaFirstImportRefusal = getFigmaFirstImportReviewRefusal\(getProjectByIdFast\(projectId\), reviewWait\);\s*if \(figmaFirstImportRefusal\) \{[^{}]*return figmaFirstImportRefusal;\s*\}/);
   assert.ok(prepare.indexOf('getFigmaFirstImportReviewRefusal(') < prepare.indexOf('capturePackageReviewAuthorization()'),
     'prepare refuses before it builds a review');
+  const settledCheck = prepare.indexOf('getFigmaFirstImportReviewRefusal(getProjectByIdFast(projectId))');
+  assert.ok(settledCheck > prepare.indexOf('await waitForPackageInputScans(') &&
+    settledCheck < prepare.indexOf('await buildCanonicalPackageReviewManifest('),
+    'a Review waiting for Figma must check the settled result before building its manifest');
   const packageHandler = handlerSource('projects:package');
   assert.match(packageHandler, /const figmaFirstImportRefusal = getFigmaFirstImportReviewRefusal\(getProjectByIdFast\(id\)\);\s*if \(figmaFirstImportRefusal\) \{[^{}]*return figmaFirstImportRefusal;\s*\}/);
   // The predicate refuses while a first-import run exists and for a watching,
