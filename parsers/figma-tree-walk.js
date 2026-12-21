@@ -62,6 +62,9 @@ function collectNode(node, out) {
     }
     if (render && out.nodeIds) {
       out.nodeIds.push(node.id);
+      // Dependency walks have no nodeIds. Their image refs belong to the
+      // instance, but their off-page export settings do not.
+      if (node.exportSettings?.length > 0) out.exportNodeIds?.push(node.id);
       setOwn(out.nodeNames, node.id, node.name || node.id);
     }
   }

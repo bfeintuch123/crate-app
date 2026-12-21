@@ -189,6 +189,8 @@ function loadLane({ now = () => Date.now() } = {}) {
     'const packageReviewPreparing = new Map();',
     'let figmaReadSequence = 0;',
     'const figmaDocumentSummaries = new Map();',
+    'const figmaPackageAssetChecks = new Map();',
+    'const figmaVerifiedRenderBytes = new Map();',
     extractConstant('FIGMA_LOCK_FIELDS'),
     extractConstant('FIGMA_STORED_ROW_READ_DECISIONS'),
     'const figmaPendingNotices = new Map();',
@@ -203,7 +205,7 @@ function loadLane({ now = () => Date.now() } = {}) {
     ...LANE_FUNCTIONS.map(extractTopLevelFunction),
     extractIpcHandler('projects:package-review-closed'),
     `globalThis.lane = { ${LANE_FUNCTIONS.join(', ')}, figmaReadRegistry, figmaReadOwners, figmaPendingCommits,
-      figmaCommitInProgress, figmaCommitRetryTimers, packageReviewPreparing, figmaDocumentSummaries, figmaPrePackageReadOwners,
+      figmaCommitInProgress, figmaCommitRetryTimers, packageReviewPreparing, figmaDocumentSummaries, figmaPackageAssetChecks, figmaVerifiedRenderBytes, figmaPrePackageReadOwners,
       figmaPendingNotices, figmaRowReadSequences, figmaWrittenReadSequences, figmaRateLimitBackoffSetAt };`,
   ].join('\n');
   vm.createContext(context);
@@ -725,6 +727,39 @@ test('a read of another version is never joined: the change token is part of the
   await Promise.all([first.promise, same.promise, other.promise]);
 });
 
+test('a Package read without a version never joins or adopts an earlier timestamp-only read', async () => {
+  const { lane } = loadLane();
+  const gate = deferred();
+  const changeToken = { source: 'meta', touchedAt: TOKEN_V7.touchedAt };
+  const prior = laneRead(lane, lane.openFigmaReadOwner('P1', 'session'),
+    { changeToken, gate: gate.promise, summary: { ...LOCKED_SUMMARY, version: '7' } });
+  const freshPackageSummaries = new Map();
+  const current = laneRead(lane, lane.openFigmaReadOwner('P1', 'pre-package'),
+    { changeToken, options: { freshPackageSummaries }, summary: { ...LOCKED_SUMMARY, version: '8' } });
+  await settleTurns();
+  gate.resolve();
+  await Promise.all([prior.promise, current.promise]);
+  assert.equal(current.runs(), 1);
+  assert.equal(freshPackageSummaries.get('K\0K').version, '8');
+});
+
+test('a timestamp-only Package timeout stops a transfer that no other click can use', async () => {
+  const { lane } = loadLane();
+  const owner = lane.openFigmaReadOwner('P1', 'pre-package');
+  let stillReading = false;
+  const read = laneRead(lane, owner, {
+    changeToken: { source: 'meta', touchedAt: TOKEN_V7.touchedAt },
+    gate: new Promise(() => {}),
+    options: { freshPackageSummaries: new Map(), deadlineAt: Date.now() + 20,
+      keepOnTimeout: true, onTimeout: () => { stillReading = true; } },
+  });
+  await assert.rejects(read.promise, error => error._crateFigmaLaneReason === 'timeout');
+  assert.equal(read.signal().aborted, true);
+  assert.equal(stillReading, false);
+  lane.closeFigmaReadOwner(owner);
+  assert.equal(lane.figmaReadRegistry.size, 0);
+});
+
 test('a completed document read is kept for reuse, and handed to no scan; each D3 condition is required', async () => {
   const { lane, world, context } = loadLane();
   const owner = lane.openFigmaReadOwner('P1', 'session');
@@ -774,13 +809,21 @@ test('kept summaries are forgotten with the project\'s reads (link, scope, conne
   const { lane } = loadLane();
   await laneRead(lane, lane.openFigmaReadOwner('P1', 'session')).promise;
   await laneRead(lane, lane.openFigmaReadOwner('P2', 'session')).promise;
+  lane.figmaPackageAssetChecks.set('P1', new Map());
+  lane.figmaPackageAssetChecks.set('P2', new Map());
+  lane.figmaVerifiedRenderBytes.set('1', { projectId: 'P1' });
+  lane.figmaVerifiedRenderBytes.set('2', { projectId: 'P2' });
   assert.equal(lane.figmaDocumentSummaries.size, 2);
   lane.closeFigmaReadOwners('P1', ['session']);
   assert.equal(lane.figmaDocumentSummaries.size, 2, 'stopping a project\'s polling keeps them');
   lane.closeFigmaReadOwners('P1');
   assert.equal(lane.figmaDocumentSummaries.size, 1);
+  assert.deepEqual([...lane.figmaPackageAssetChecks.keys()], ['P2']);
+  assert.deepEqual([...lane.figmaVerifiedRenderBytes.keys()], ['2']);
   lane.closeFigmaReadOwners(null);
   assert.equal(lane.figmaDocumentSummaries.size, 0);
+  assert.equal(lane.figmaPackageAssetChecks.size, 0);
+  assert.equal(lane.figmaVerifiedRenderBytes.size, 0);
 });
 
 test('a package scan that stops waiting leaves the read running, reports its progress, and keeps its summary', async () => {
@@ -1167,7 +1210,7 @@ test('a package scan skips the downloads only when every manifest asset is impor
       projectId: 'P1', primaryKey: 'K', scopeKey: 'scope:current-page', changeToken: TOKEN_V7, resolvedKey: 'K',
       documentComplete: true, assetsComplete: true, scopeMode: 'current-page', lockStatus: 'locked', lockedPageId: '1:1',
       lockedPageName: 'Page One', fileFetchStatus: 'success', assetFetchStatus: 'success',
-      manifest: { items: [['r', 'img-a'], ['n', '9:1']] },
+      exportsInventoried: true, manifest: { items: [['r', 'img-a'], ['n', '9:1']] },
     };
     // Rows as the import writes them: identity = the image ref, or the node.
     world.projects = [{ id: 'P1', files: [
@@ -1196,6 +1239,7 @@ test('a package scan skips the downloads only when every manifest asset is impor
     'another live version': () => { query.changeToken = TOKEN_V8; },
     'document flag false': () => { world.row.documentComplete = false; },
     'assets flag false': () => { world.row.assetsComplete = false; },
+    'legacy inventory': () => { delete world.row.exportsInventoried; },
     'no manifest': () => { world.row.manifest = null; },
     'no stored row': () => { world.row = null; },
     'resolved to another file': () => { world.row.resolvedKey = 'OTHER'; },
@@ -1236,7 +1280,7 @@ test('a package scan skips the downloads only when every manifest asset is impor
   const prePackage = MAIN.slice(MAIN.indexOf("registerTrustedIpcHandler('projects:pre-package-scan'"));
   // #384 fix c3 (Neon/Fable): the pre-package wait gate (PR-7 P3) sits
   // between the two, and nothing else does.
-  assert.match(prePackage, /const complete = getCompleteFigmaImportDecision\(projectId, \{[\s\S]{0,300}?\}\);\s*if \(complete\) return complete;\s*(?:\/\/[^\n]*\n\s*)*const limited = gateFigmaReadForRateLimits\(\{[\s\S]{0,200}?\}\);\s*if \(limited\) return limited;\s*const reuseSummary = getReusableFigmaDocumentSummary/);
+  assert.match(prePackage, /const complete = getCompleteFigmaImportDecision\(projectId, \{[\s\S]{0,300}?\}\);\s*if \(complete\) \{\s*decision\.manifest = complete\.manifest;\s*return complete;\s*\}\s*(?:\/\/[^\n]*\n\s*)*const limited = gateFigmaReadForRateLimits\(\{[\s\S]{0,200}?\}\);\s*if \(limited\) return limited;\s*const reuseSummary = getReusableFigmaDocumentSummary/);
 });
 
 // ---------- PR-4: downloads and the progress hook ----------
@@ -1780,7 +1824,11 @@ test('structural round: a poll chunk sets the record in the write that adds its 
   assert.match(extractTopLevelFunction('completeFigmaAssetBaselineScan'),
     /delete project\.figmaAssetBaselinePendingAt;[\s\S]*?delete project\.figmaFirstImportPendingAt;/);
   const prePackage = MAIN.slice(MAIN.indexOf("registerTrustedIpcHandler('projects:pre-package-scan'"));
-  assert.match(prePackage, /figmaIngestionComplete\s*\) \{\s*figmaPackageTransferBlocks\.delete\(projectId\);[\s\S]{0,500}?clearFigmaFirstImportRecord\(projectId, \(\) => operationCurrent\(\) && isFigmaScopeCurrent\(\),\s*getFigmaCompletelyReadFileKeys\(figmaScanResult\.scopeEntries\)\);/);
+  const completed = prePackage.slice(prePackage.search(/figmaIngestionComplete\s*\) \{/), prePackage.indexOf('} else if (figmaStillReadingBytes !== null)'));
+  assert.match(completed, /^figmaIngestionComplete\s*\) \{[\s\S]{0,500}?clearFigmaFirstImportRecord\(projectId, \(\) => operationCurrent\(\) && isFigmaScopeCurrent\(\),\s*getFigmaCompletelyReadFileKeys\(figmaScanResult\.scopeEntries\)\);/);
+  const unblock = 'figmaPackageTransferBlocks.delete(projectId);';
+  assert.equal(completed.split(unblock).length, 2, 'only one path can clear the transfer block');
+  assert.match(completed, /renderRows = prepareFigmaPackageRenders\([^\n]+\);\s*if \(renderRows === null\) \{\s*figmaPackageError = FIGMA_PACKAGE_TRANSFER_ERROR;[^}]*\} else \{\s*figmaPackageTransferBlocks\.delete\(projectId\);/);
   assert.equal((MAIN.match(/clearFigmaFirstImportRecord\(/g) || []).length, 3, 'its definition and two tails (a poll, a package scan)');
   // The downloads end the job's wait however they end (round 4d).
   assert.match(MAIN, /downloads = await downloadFigmaAssetsForIngest\([\s\S]*?\} finally \{\s*\/\/ Round 4d[\s\S]*?job\.downloadsPending = false;\s*\}/);

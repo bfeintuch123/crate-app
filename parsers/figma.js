@@ -341,7 +341,8 @@ function isFigmaReaderSummary(result, job) {
   if (job.nodes) {
     return result.envelope === 'nodes' && Array.isArray(result.foundIds) && Array.isArray(result.absentIds);
   }
-  if (!Array.isArray(result.imageNodeIds) || !record(result.nodeNames) || !record(result.scope)) return false;
+  if (!Array.isArray(result.imageNodeIds) || !Array.isArray(result.exportNodeIds) ||
+      !record(result.nodeNames) || !record(result.scope)) return false;
   const { scopeMode, lockStatus } = result.scope;
   return job.currentPage
     ? scopeMode === 'current-page' && (lockStatus === 'locked' || lockStatus === 'unresolved')
@@ -1567,12 +1568,13 @@ class FigmaParser extends BaseParser {
     return figmaLookupBatches(ids, 500, 4000);
   }
 
-  _imageEndpoint(fileKey, batch) {
+  _imageEndpoint(fileKey, batch, version = null) {
     // Keep simple numeric pairs in their existing wire form. Instance IDs
     // and any query delimiters are encoded individually, never as a list.
     const ids = batch.map(id => /^\d+:\d+$/.test(id) ? id : encodeURIComponent(id)).join(',');
     if (ids.length > 4000) throw new Error('Figma render ID too long');
-    return '/images/' + fileKey + '?ids=' + ids + '&format=png&scale=2';
+    return '/images/' + fileKey + '?ids=' + ids + '&format=png&scale=2' +
+      (version ? '&version=' + encodeURIComponent(version) : '');
   }
 
   _figmaExtractionResult({ assets = [], errors = [], warnings = [], scope }) {
@@ -2774,7 +2776,7 @@ class FigmaParser extends BaseParser {
       // Nothing to scope to: the same unresolved result, without a read.
       const scope = this._resolveScopeRoot(null, scopeEntry);
       delete scope.rootNode;
-      return { scope, version: null, imageRefs: [], refNames: {}, imageNodeIds: [], nodeNames: {}, missingNodeIds: [], remoteIds: [] };
+      return { scope, version: null, imageRefs: [], refNames: {}, imageNodeIds: [], exportNodeIds: [], nodeNames: {}, missingNodeIds: [], remoteIds: [] };
     }
     const knownPageId = requestedPageId ||
       FigmaParser.normalizeNodeId(scopeEntry.knownPageId) ||
@@ -3107,7 +3109,7 @@ class FigmaParser extends BaseParser {
         ...(readDispatch ? { dispatchGate: readDispatch.gate } : {}),
       });
       const result = await this._extractAssetsFromSummary(fileKey, documentSummary, apiBudget, token, signal,
-        readDispatch ? readDispatch.gate : null);
+        readDispatch ? readDispatch.gate : null, options.deferRenders);
       // The summary goes back to the caller (main keeps it for reuse); it is
       // never part of a scan result.
       if (result.scope && result.scope.fileFetchStatus === 'success' && !documentSummary.lookupFailure) {
@@ -3123,7 +3125,7 @@ class FigmaParser extends BaseParser {
   // The step after a document read: the image map (or the render fallback)
   // for the refs in a document summary.  Also run alone on a kept summary
   // when a package scan reuses a completed read (D3).
-  async _extractAssetsFromSummary(fileKey, documentSummary, apiBudget, token, signal = null, dispatchGate = null) {
+  async _extractAssetsFromSummary(fileKey, documentSummary, apiBudget, token, signal = null, dispatchGate = null, deferRenders = false) {
     const followUpBudget = createFigmaFollowUpBudget(apiBudget);
     const requestOptions = signal ? { signal } : {};
     // PR-7 round 10 (Astra r10 F1, F2; Sol S10-1): an automatic read's image
@@ -3294,72 +3296,48 @@ class FigmaParser extends BaseParser {
       }
     }
 
-    if (assets.length > 0) {
-      const dedupedAssets = this.deduplicateFigmaAssets(assets);
-      console.log(
-        `[crate][figma] extractAssetsFromFileKey identifierPresent=${!!fileKey}: image-fill pipeline counts ` +
-        `resolved=${assets.length} deduped=${dedupedAssets.length} passed_to_ingestion=${dedupedAssets.length}`
-      );
-      console.log(`[crate][figma] extractAssetsFromFileKey identifierPresent=${!!fileKey}: fallback rendered-node path used=no`);
-      return this._figmaExtractionResult({
-        assets: dedupedAssets,
-        errors,
-        warnings,
-        scope: {
-          scopeMode: scope.scopeMode,
-          lockStatus: scope.lockStatus,
-          lockedPageId: scope.lockedPageId,
-          lockedPageName: scope.lockedPageName,
-          statusReason: scope.statusReason,
-          warning: scope.warning,
-          fileFetchStatus: 'success',
-          assetFetchStatus: assetFetchFailed ? 'failed' : 'success',
-          assetFetchFailureReason: assetFetchFailed ? (assetFetchFailureReason || 'incomplete') : null,
-          retryAfterMs
-        }
+    // A placed image and a deliberate export are separate assets. A plain
+    // placement must not also become a rendering. Preserve the legacy
+    // fallback for documents without usable refs in standalone extraction.
+    const imageNodeIds = (assets.length || (deferRenders && imageRefs.size))
+      ? documentSummary.exportNodeIds : documentSummary.imageNodeIds;
+    const nodeNames = documentSummary.nodeNames || {};
+    const renderVersion = normalizeFigmaChangeToken({ source: 'meta', version: documentSummary.version })?.version;
+    const addRender = (nodeId, url) => {
+      const rawLayerName = typeof nodeNames[nodeId] === 'string' && nodeNames[nodeId].trim()
+        ? nodeNames[nodeId].trim()
+        : nodeId;
+      assets.push({
+        url,
+        nodeId,
+        renderVersion,
+        name: this.buildFigmaAssetName(rawLayerName, `${fileKey}\0${nodeId}`),
+        figmaLayerName: rawLayerName,
+        format: 'png',
+        fileKey,
+        figmaFileKey: fileKey,
+        figmaAssetKey: nodeId,
+        figmaPageId: scope.lockedPageId,
+        figmaPageName: scope.lockedPageName,
+        source: 'figma-auto'
       });
+    };
+    if (!assets.length && !imageNodeIds.length && scope.scopeMode === 'current-page' && !assetFetchFailed) {
+      scope.statusReason = FIGMA_SCOPE_REASONS.ZERO_IMAGE_REFS;
+      scope.warning = scope.warning || currentPageScopeWarning(scope.statusReason);
+      warnings.push(redactFigmaParserText(scope.warning));
     }
 
-    // Fallback path: node render exports (legacy behavior)
-    const imageNodeIds = Array.isArray(documentSummary.imageNodeIds) ? documentSummary.imageNodeIds.slice() : [];
-    const nodeNames = documentSummary.nodeNames && typeof documentSummary.nodeNames === 'object'
-      ? documentSummary.nodeNames
-      : {};
-    if (imageNodeIds.length === 0) {
-      // A failed or partial image map is not "no exportable assets".
-      if (scope.scopeMode === 'current-page' && !assetFetchFailed) {
-        scope.statusReason = FIGMA_SCOPE_REASONS.ZERO_IMAGE_REFS;
-        scope.warning = scope.warning || currentPageScopeWarning(scope.statusReason);
-        warnings.push(redactFigmaParserText(scope.warning));
-      }
-      return this._figmaExtractionResult({
-        assets: [],
-        errors,
-        warnings,
-        scope: {
-          scopeMode: scope.scopeMode,
-          lockStatus: scope.lockStatus,
-          lockedPageId: scope.lockedPageId,
-          lockedPageName: scope.lockedPageName,
-          statusReason: scope.statusReason,
-          warning: scope.warning,
-          fileFetchStatus: 'success',
-          assetFetchStatus: assetFetchFailed ? 'failed' : 'success',
-          assetFetchFailureReason: assetFetchFailed ? (assetFetchFailureReason || 'incomplete') : null,
-          retryAfterMs
-        }
-      });
+    // Main can commit node identities without a signed URL. Package obtains
+    // pinned URLs only after scope, exclusions and cache verification.
+    if (deferRenders) {
+      for (const id of imageNodeIds) addRender(id, null);
     }
-
-    console.log(`[crate][figma] extractAssetsFromFileKey identifierPresent=${!!fileKey}: fallback rendered-node path used=yes`);
-
-    // Request image exports (bounded by count and encoded length)
-    const batches = this._imageBatches(imageNodeIds);
-
+    const batches = deferRenders ? [] : this._imageBatches(imageNodeIds);
     for (const batch of batches) {
       try {
         const imagesData = await this._fetchAPI(
-          this._imageEndpoint(fileKey, batch),
+          this._imageEndpoint(fileKey, batch, renderVersion),
           token,
           followUpBudget,
           requestOptions
@@ -3378,22 +3356,7 @@ class FigmaParser extends BaseParser {
             }
             if (url) {
               resolvedBatchNodeIds.add(nodeId);
-              const rawLayerName = typeof nodeNames[nodeId] === 'string' && nodeNames[nodeId].trim()
-                ? nodeNames[nodeId].trim()
-                : nodeId;
-              assets.push({
-                url,
-                nodeId,
-                name: this.buildFigmaAssetName(rawLayerName, `${fileKey}\0${nodeId}`),
-                figmaLayerName: rawLayerName,
-                format: 'png',
-                fileKey,
-                figmaFileKey: fileKey,
-                figmaAssetKey: nodeId,
-                figmaPageId: scope.lockedPageId,
-                figmaPageName: scope.lockedPageName,
-                source: 'figma-auto'
-              });
+              addRender(nodeId, url);
             }
           }
         }
@@ -3414,13 +3377,13 @@ class FigmaParser extends BaseParser {
       }
     }
 
-    const dedupedFallbackAssets = this.deduplicateFigmaAssets(assets);
+    const dedupedAssets = this.deduplicateFigmaAssets(assets);
     console.log(
-      `[crate][figma] extractAssetsFromFileKey identifierPresent=${!!fileKey}: fallback pipeline counts ` +
-      `resolved=${assets.length} deduped=${dedupedFallbackAssets.length} passed_to_ingestion=${dedupedFallbackAssets.length}`
+      `[crate][figma] extractAssetsFromFileKey identifierPresent=${!!fileKey}: combined inventory counts ` +
+      `resolved=${assets.length} deduped=${dedupedAssets.length} passed_to_ingestion=${dedupedAssets.length}`
     );
     return this._figmaExtractionResult({
-      assets: dedupedFallbackAssets,
+      assets: dedupedAssets,
       errors,
       warnings,
       scope: {
@@ -3501,7 +3464,12 @@ class FigmaParser extends BaseParser {
       if (typeof fileKey !== 'string' || !fileKey) continue;
       const entry = byFile.get(fileKey) || { refs: new Set(), nodes: new Set() };
       if (typeof asset.imageRef === 'string' && asset.imageRef) entry.refs.add(asset.imageRef);
-      else if (typeof asset.nodeId === 'string' && asset.nodeId) entry.nodes.add(asset.nodeId);
+      else if (typeof asset.nodeId === 'string' && asset.nodeId) {
+        const version = asset.renderVersion || null;
+        if (entry.nodes.size && entry.version !== version) throw new Error('Conflicting Figma render versions');
+        entry.version = version;
+        entry.nodes.add(asset.nodeId);
+      }
       byFile.set(fileKey, entry);
     }
     // #384 fix c1 (MF-1): see _fetchAPI's `refresh`.
@@ -3526,8 +3494,12 @@ class FigmaParser extends BaseParser {
       for (let batchIndex = 0; batchIndex < nodeBatches.length; batchIndex++) {
         const batch = nodeBatches[batchIndex];
         try {
-          const data = await this._fetchAPI(this._imageEndpoint(fileKey, batch), token, budget, requestOptions);
+          const data = await this._fetchAPI(this._imageEndpoint(fileKey, batch, wanted.version), token, budget, requestOptions);
           const images = (data && data.images) || {};
+          const requested = new Set(batch);
+          if (Object.keys(images).some(id => !requested.has(id))) {
+            throw new Error('Figma returned an unexpected render ID');
+          }
           for (const id of batch) if (typeof images[id] === 'string' && images[id]) fresh.nodes[id] = images[id];
         } catch (error) {
           if (isFigmaRefreshRejection(error)) throw error;
@@ -3548,7 +3520,7 @@ class FigmaParser extends BaseParser {
 
   // D3: the image map and render step on a summary kept from a completed
   // read of the same version.  Any failure leaves the file INCOMPLETE.
-  async _extractAssetsFromKeptSummary(fileKey, scopeEntry, summary, token, signal = null, apiBudget = null, dispatchGate = null) {
+  async _extractAssetsFromKeptSummary(fileKey, scopeEntry, summary, token, signal = null, apiBudget = null, dispatchGate = null, deferRenders = false) {
     const readBudget = createByteBudget(
       FIGMA_NETWORK_LIMITS.apiOperationBytes,
       FIGMA_NETWORK_LIMITS.apiOperationTimeoutMs
@@ -3557,7 +3529,7 @@ class FigmaParser extends BaseParser {
     let result;
     try {
       result = await this._extractAssetsFromSummary(fileKey, structuredClone(summary), readBudget, token, signal,
-        readDispatch ? readDispatch.gate : null);
+        readDispatch ? readDispatch.gate : null, deferRenders);
       delete result.documentSummary;
     } catch (error) {
       result = this._figmaFileReadFailureResult(scopeEntry, error);
@@ -3578,8 +3550,9 @@ class FigmaParser extends BaseParser {
     // PR-7 round 10: an automatic poll's read is decided request by request
     // when each is sent (main's read gate).
     const dispatchGate = typeof options.readDispatchGate === 'function' ? options.readDispatchGate : null;
+    const deferRenders = options.deferLinkedRenders && !!scopeEntry?.primaryKey;
     if (typeof options.readFile !== 'function') {
-      return this.extractAssetsFromFileKey(fileKey, scopeEntry, apiBudget, { token, signal: options.signal || null, dispatchGate });
+      return this.extractAssetsFromFileKey(fileKey, scopeEntry, apiBudget, { token, signal: options.signal || null, dispatchGate, deferRenders });
     }
     const endpoint = `/files/${fileKey}`;
     const run = async (signal, onProgress = null) => {
@@ -3587,7 +3560,9 @@ class FigmaParser extends BaseParser {
         FIGMA_NETWORK_LIMITS.apiOperationBytes,
         FIGMA_NETWORK_LIMITS.apiOperationTimeoutMs
       );
-      const extractResult = await this.extractAssetsFromFileKey(fileKey, scopeEntry, readBudget, { token, signal, onProgress, dispatchGate });
+      const extractResult = await this.extractAssetsFromFileKey(fileKey, scopeEntry, readBudget, {
+        token, signal, onProgress, dispatchGate, deferRenders,
+      });
       return { extractResult, rateLimit: figmaReadRateLimitFacts(readBudget) };
     };
     let outcome;
@@ -3872,7 +3847,7 @@ class FigmaParser extends BaseParser {
           : null;
         const extractResult = reuseSummary
           ? await this._extractAssetsFromKeptSummary(file.key, scopeEntry, reuseSummary, token, options.signal || null, apiBudget,
-            typeof options.readDispatchGate === 'function' ? options.readDispatchGate : null)
+            typeof options.readDispatchGate === 'function' ? options.readDispatchGate : null, options.deferLinkedRenders && !!candidatePrimaryKey)
           : await this._readTrackedFileForScan(file.key, scopeEntry, apiBudget, token, options, normalizeFigmaChangeToken(file.changeToken));
         // PR-7 round 10: a background read whose next request the budget
         // could not afford when it was to be sent (and that met no wait)
