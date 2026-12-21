@@ -16059,7 +16059,12 @@ function createFigmaLaneReadFile(owner, options = {}) {
     });
     // Only a versioned read can help a later click. Don't leave a
     // click-private transfer running or report it as still in progress.
-    return joinFigmaRead(owner, identity, keptRun, fresh ? { deadlineAt: joinOptions.deadlineAt } : joinOptions);
+    const read = joinFigmaRead(owner, identity, keptRun, fresh ? { deadlineAt: joinOptions.deadlineAt } : joinOptions);
+    if (!fresh || !primaryKey) return read;
+    // A later Package click cannot reuse this linked document. Let the
+    // current click wait for it under the read lane's original deadline.
+    owner.privateReadDeadlineAt = joinOptions.deadlineAt;
+    return read.finally(() => { owner.privateReadDeadlineAt = null; });
   };
 }
 
@@ -39196,8 +39201,8 @@ function hasActivePackageInputMutation(projectId, { preScan = false, pendingRevi
   return runningSaveScans.has(projectId);
 }
 
-// A Figma read on the read lane is never counted: only a commit, which is
-// short, holds the package drain.
+// Background Figma reads only hold the drain during their short commit.
+// A Package click's own read is part of its pre-scan (scanInFlight).
 function hasInFlightPackageInputScan(projectId, pendingReviewDeckKeys = null) {
   return scanInFlight.has(projectId) ||
     hasInFlightAssetBaselineScan(projectId) ||
@@ -39206,8 +39211,10 @@ function hasInFlightPackageInputScan(projectId, pendingReviewDeckKeys = null) {
 }
 
 async function waitForPackageInputScans(projectId, timeoutMs = PACKAGE_SCAN_WAIT_TIMEOUT_MS, review = null) {
-  const scanWaitStart = Date.now();
-  while (hasInFlightPackageInputScan(projectId, review?.pendingReviewDeckKeys) || review?.figmaPending?.()) {
+  let deadlineAt = Date.now() + timeoutMs;
+  let privateOwner = null;
+  while (hasInFlightPackageInputScan(projectId, review?.pendingReviewDeckKeys) || review?.figmaPending?.() ||
+      (privateOwner && (figmaPostScanHandoffs.has(projectId) || figmaHydrationRuns.has(projectId)))) {
     // Review can report an existing refusal without waiting for cleanup.
     // A pre-scan still settling retains precedence, even after its deadline.
     if (review && !scanInFlight.has(projectId)) {
@@ -39228,7 +39235,18 @@ async function waitForPackageInputScans(projectId, timeoutMs = PACKAGE_SCAN_WAIT
         return false;
       }
     }
-    const remaining = timeoutMs - (Date.now() - scanWaitStart);
+    const now = Date.now();
+    if (timeoutMs > 0 && scanInFlight.has(projectId)) {
+      const owner = figmaPrePackageReadOwners.get(projectId);
+      if (owner && !owner.closed && Number.isSafeInteger(owner.privateReadDeadlineAt)) {
+        if (now >= owner.privateReadDeadlineAt || (privateOwner && privateOwner !== owner)) return false;
+        privateOwner = owner;
+        // Only this non-reusable read gets its own budget. Leave the normal
+        // bounded wait for its commit, asset selection and downloads.
+        deadlineAt = now + timeoutMs;
+      }
+    }
+    const remaining = deadlineAt - now;
     if (remaining <= 0) return false;
     await new Promise(resolve => setTimeout(resolve, Math.min(200, remaining)));
   }
@@ -43815,6 +43833,10 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
     if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(id, preScanProofToken);
     const figmaReadBytes = getFigmaPrePackageReadProgress(id);
     if (figmaReadBytes !== null) return figmaStillReadingResult(figmaReadBytes);
+    // Report Figma progress only when its downloads are the last wait.
+    if (!hasInFlightPackageInputScan(id) && (figmaPostScanHandoffs.has(id) || figmaHydrationRuns.has(id))) {
+      return figmaStillReadingResult(0);
+    }
     return createPackageReviewErrorResult(id, 'package_scan_in_flight', {
       failurePhase: 'package-input-scan-wait',
       phaseElapsedMs: Math.max(0, Date.now() - scanWaitStartedAt),

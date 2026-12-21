@@ -670,6 +670,111 @@ for (const scenario of ['photo', 'pause', 'exports', 'read timeout', 'read failu
   });
 }
 
+// A timestamp-only read belongs to this click. A retry would read the whole
+// document again, even if the user just reviewed exactly the same artwork.
+for (const scenario of ['review', 'mixed', 'photo', 'whole', 'changed', 'failed', 'paused', 'deadline', 'versioned',
+  'render failure', 'render timeout']) {
+  test(`P0 slow Figma document during Package: ${scenario}`, async t => {
+    t.after(() => clearRequestState());
+    const api = exportFixture();
+    api.timestampOnly = scenario !== 'versioned';
+    if (scenario === 'photo') api.pages[0].images.length = 0;
+    const photo = api.add(1, 'Photo');
+    const refs = scenario === 'photo' ? [photo] : [photo, '41:1', '41:2'];
+    const id = await create(api, scenario === 'whole' ? 0 : 1);
+    await include(id);
+    await hydrate(id);
+    await idle(id);
+    const output = fs.mkdtempSync(path.join(h.TEST_HOME, 'slow-confirm-'));
+    t.after(() => fs.rmSync(output, { recursive: true, force: true }));
+    const review = () => callIpcRaw('projects:prepare-package-review', id);
+    const old = scenario === 'review' ? null : await review();
+    if (old) assert.ok(old.token, old.error);
+    if (scenario === 'changed') {
+      const bytes = png('New logo', 8);
+      api.assets.set('41:1', { name: 'Logo', bytes, hash: sha(bytes) });
+    }
+    const needsRender = ['changed', 'review', 'render failure', 'render timeout'].includes(scenario);
+    if (needsRender || scenario === 'versioned') api.advance();
+    const start = api.requests.length;
+    const read = gate(), render = gate();
+    let reading = false, rendering = false, result;
+    api.intercept = async request => {
+      if (request.kind === 'page' || request.kind === 'full') {
+        reading = true;
+        await read.promise;
+        if (scenario === 'failed') return 500;
+      }
+      if (request.kind === 'render') {
+        rendering = true;
+        await render.promise;
+        if (scenario === 'render failure') return 500;
+      }
+      return 200;
+    };
+    const scan = preScan(id);
+    const confirm = () => callIpcRaw('projects:package', id, output, old.token);
+    let pending;
+    try {
+      await waitFor(() => reading, 'fresh read did not start');
+      elapsed += 12000; // renderer starts Review or confirms its existing token
+      pending = (old ? confirm() : review()).then(value => { result = value; });
+      await new Promise(resolve => setImmediate(resolve));
+      elapsed += scenario === 'deadline' ? 109000 : 33000;
+      // Cross a wait poll with the document still reading, beyond 12 + 30 s.
+      await new Promise(resolve => setTimeout(resolve, 300));
+      if (scenario === 'versioned' || scenario === 'deadline') {
+        await waitFor(() => !!result, 'wait exceeded its deadline');
+        assert.equal(result.error, 'figma_still_reading');
+      } else {
+        assert.equal(result, undefined, 'returned before the private read settled');
+        if (scenario === 'paused') await callIpcRaw('projects:pause', id);
+        read.release();
+        if (needsRender) {
+          await waitFor(() => rendering, 'new artwork was not requested');
+          await new Promise(resolve => setTimeout(resolve, 300));
+          assert.equal(result, undefined, 'returned before the render settled');
+        }
+        if (scenario === 'render timeout') {
+          elapsed += 31000;
+          await waitFor(() => !!result, 'render wait exceeded its deadline');
+          assert.equal(result.error, 'figma_still_reading');
+        } else render.release();
+        await pending;
+      }
+    } finally {
+      read.release();
+      render.release();
+      await scan;
+      await pending;
+      await idle(id);
+      api.intercept = null;
+    }
+    assert.equal(api.requests.slice(start).filter(r => ['page', 'full'].includes(r.kind)).length, 1);
+    if (scenario === 'review') {
+      assert.ok(result.token, result.error);
+      exact(result.files.map(f => f.name), names(api, refs), 'slow Review');
+      await callIpcRaw('projects:package-review-closed', id, result.token);
+    } else if (scenario === 'changed') {
+      assert.equal(result.error, 'package_review_changed');
+      assert.ok(result.review?.token);
+      await callIpcRaw('projects:package-review-closed', id, result.review.token);
+    } else if (scenario === 'failed' || scenario === 'render failure') {
+      assert.match(result.error, /could not securely retrieve all Figma assets/i);
+    } else if (scenario === 'paused') {
+      assert.equal(result.error, 'stale_activation');
+    } else if (!['deadline', 'versioned', 'render timeout'].includes(scenario)) {
+      assert.equal(result.success, true, result.error);
+      assert.equal(fs.readdirSync(output).length, 1);
+      checkPackageFiles(result.folderPath, api, refs);
+    }
+    if (!result.success) assert.deepEqual(fs.readdirSync(output), []);
+    if (old) assert.equal((await confirm()).error, 'package_review_replayed');
+    if (scenario === 'render failure') await hydrate(id);
+    if (needsRender) await checkPackage(id, api, refs);
+  });
+}
+
 test('P0 pending renders preserve the Existing Assets choice before Package', async () => {
   const api = exportFixture();
   const photo = api.add(1, 'Photo');
@@ -884,17 +989,20 @@ async function checkPackage(id, api, refs) {
   const output = fs.mkdtempSync(path.join(h.TEST_HOME, 'package-'));
   try {
     const { names: reviewed, folder } = await reviewNames(id, output);
-    const expected = names(api, refs);
-    exact(reviewed, expected, 'review inventory');
-    const files = fs.readdirSync(folder, { recursive: true, withFileTypes: true })
-      .filter(entry => entry.isFile() && entry.name !== 'crate-provenance.json');
-    exact(files.map(entry => entry.name), expected, 'package inventory');
-    const hashes = new Map(refs.map(ref => [api.assets.get(ref).name + '.png', api.assets.get(ref).hash]));
-    for (const entry of files) {
-      assert.equal(sha(fs.readFileSync(path.join(entry.parentPath, entry.name))), hashes.get(entry.name), entry.name);
-    }
+    exact(reviewed, names(api, refs), 'review inventory');
+    checkPackageFiles(folder, api, refs);
   } finally {
     fs.rmSync(output, { recursive: true, force: true });
+  }
+}
+
+function checkPackageFiles(folder, api, refs) {
+  const files = fs.readdirSync(folder, { recursive: true, withFileTypes: true })
+    .filter(entry => entry.isFile() && entry.name !== 'crate-provenance.json');
+  exact(files.map(entry => entry.name), names(api, refs), 'package inventory');
+  const hashes = new Map(refs.map(ref => [api.assets.get(ref).name + '.png', api.assets.get(ref).hash]));
+  for (const entry of files) {
+    assert.equal(sha(fs.readFileSync(path.join(entry.parentPath, entry.name))), hashes.get(entry.name), entry.name);
   }
 }
 
