@@ -22,6 +22,21 @@ try {
     if (filename === main) source += `
       globalThis.__figmaReliability = {
         scheduler: figmaRequestScheduler,
+        pendingScan: id => figmaPendingCommits.get(id)?.scanResult?.scopeEntries,
+        forgetSummaries: forgetFigmaDocumentSummaries,
+        clearRequestState: clearFigmaRequestState,
+        reconnectDuringDiscovery(id, onChange) {
+          const checks = figmaPackageAssetChecks;
+          const remove = checks.delete;
+          checks.delete = function (key) {
+            const deleted = remove.call(this, key);
+            if (key === id && deleted) {
+              delete checks.delete;
+              queueMicrotask(() => { advanceFigmaConnectionGeneration(); onChange(); });
+            }
+            return deleted;
+          };
+        },
         resetUsage: () => store.set('usage', { ...store.get('usage'), packagesThisMonth: 0 }),
         stateStore: () => getFigmaScanStateStore(),
         projectStore: () => store,
@@ -36,7 +51,8 @@ try {
 } finally {
   Module.prototype._compile = compile;
 }
-const { busy, scheduler, resetUsage, stateStore, projectStore } = globalThis.__figmaReliability;
+const { busy, scheduler, pendingScan, forgetSummaries, clearRequestState, reconnectDuringDiscovery,
+  resetUsage, stateStore, projectStore } = globalThis.__figmaReliability;
 delete globalThis.__figmaReliability;
 const { FigmaParser, configureFigmaStreamReaderLauncher } = require('../parsers/figma');
 const { startFigmaStreamWorkerProcess } = require('../parsers/figma-stream-worker');
@@ -75,7 +91,7 @@ let elapsed = 0;
 test.before(() => {
   configureFigmaStreamReaderLauncher(launchReader);
   assert.equal(h.sfi().backend(), h.SFI_BACKEND);
-  // Advance only for server cooldowns. Timers, IPC and performance.now stay real.
+  // Advance for server cooldowns and Package deadlines. Timers, IPC and performance.now stay real.
   Date.now = () => now() + elapsed;
 });
 test.afterEach(async () => h.resetSfiState());
@@ -203,10 +219,16 @@ function fixture(large = false) {
     } else if (url.hostname === 'api.figma.com') {
       if (url.pathname === base + '/meta') {
         request.kind = 'meta';
-        payload = { file: { name: doc.name, version: doc.version, last_touched_at: modified } };
+        payload = { file: api.timestampOnly ? { name: doc.name, last_touched_at: '2026-01-01T00:00:00Z' }
+          : { name: doc.name, version: doc.version, last_touched_at: modified } };
       } else if (url.pathname === base && !url.searchParams.has('geometry')) {
         const depth = url.searchParams.get('depth');
         request.kind = depth === '1' ? 'depth' : ids ? 'page' : 'full';
+        if (api.timestampOnly && depth === '1') {
+          delete doc.version;
+          doc.lastModified = '2026-01-01T00:00:00Z';
+        }
+        if (api.documentVersion !== undefined) doc.version = api.documentVersion;
         const children = depth === '1' ? canvases.map(({ id, name, type }) => ({ id, name, type }))
           : ids ? canvases.filter(p => p.id === ids) : canvases;
         payload = { ...doc, document: { id: '0:0', type: 'DOCUMENT', name: 'Document', children } };
@@ -223,6 +245,7 @@ function fixture(large = false) {
           [ref, `https://cdn.figma.test/${ref}.png`])) } };
       } else if (url.pathname === `/v1/images/${key}` && ids && api.render) {
         request.kind = 'render';
+        request.renderVersion = url.searchParams.get('version');
         payload = { images: api.render(ids.split(',')) };
       }
     }
@@ -241,7 +264,8 @@ function fixture(large = false) {
       body: Readable.from([bytes]), buffer: async () => bytes,
     };
   }
-  const api = { pages, assets, requests, unexpected, expected, fetch, add, edit, remove, clear, advance() { version++; } };
+  const api = { pages, assets, requests, unexpected, expected, fetch, add, edit, remove, clear,
+    advance() { version++; }, rewind() { version--; } };
   return api;
 }
 
@@ -260,6 +284,1216 @@ function exportFixture() {
     images.push({ id, name, type: 'VECTOR', exportSettings: [{ format: 'PNG' }] });
   }
   return api;
+}
+
+function addExport(api, node, name = node.name) {
+  node.exportSettings = [{ format: 'PNG' }];
+  const bytes = png(name, 8);
+  api.assets.set(node.id, { name, bytes, hash: sha(bytes) });
+  return node.id;
+}
+
+for (const n of [1, 0]) {
+  const scope = n ? page : full;
+  for (const history of ['together', 'logo-first', 'photos-first', 'watcher', 'package']) {
+    test(`Completeness mixed ${scope} ${history} includes every marked export and one copy per photo`, async () => {
+      const api = exportFixture();
+      const nodes = api.pages[0].images;
+      const later = history === 'together' ? [] : nodes.splice(history === 'logo-first' ? 1 : 0);
+      let photo = history === 'logo-first' ? null : api.add(1, 'Photo');
+      const id = await create(api, n);
+      await include(id);
+      if (later.length) {
+        await hydrate(id);
+        nodes.unshift(...later);
+        photo ||= api.add(1, 'Photo');
+        api.advance();
+        if (history === 'watcher') {
+          scheduler.resetBudget();
+          scheduler.fire();
+          await waitFor(() => !scheduler.entry(id).running, 'poll did not settle');
+        } else if (history !== 'package') {
+          assert.ok((await manual(id)).success);
+        }
+        await idle(id);
+      }
+      const expected = [photo, '41:1', '41:2'];
+      if (!['watcher', 'package'].includes(history)) {
+        exact(stored(id).files.map(f => f.figmaAssetIdentity), expected, 'scan inventory');
+      }
+      await hydrate(id);
+      await idle(id);
+      inventory(id, api, expected, { n });
+      assert.equal(await status(id), 'ready');
+      await checkPackage(id, api, expected);
+      checkScope(id, n, api);
+    });
+  }
+
+  test(`Completeness ${scope} marks a parent frame independently and keeps component originals scoped`, async () => {
+    const api = fixture();
+    const parent = api.pages[0].canvas.children[2];
+    parent.name = 'Poster';
+    const component = api.pages[4].canvas.children[3];
+    const poster = addExport(api, parent);
+    const badge = addExport(api, component);
+    parent.children.push({ ...parent.children[0], id: '10:8' });
+    api.render = ids => Object.fromEntries(ids.map(node => [node, `https://cdn.figma.test/${node}.png`]));
+    const id = await create(api, n);
+    await include(id);
+    await hydrate(id);
+    const wanted = [poster, ...(n ? [] : [badge])];
+    exact(api.requests.filter(r => r.kind === 'render').flatMap(r => r.ids.split(',')), wanted, 'only explicit in-scope exports');
+    await checkPackage(id, api, [...api.expected(n), ...wanted]);
+  });
+}
+
+async function legacyPhotoInventory(n) {
+  const api = exportFixture();
+  const photo = api.add(1, 'Photo');
+  const id = await create(api, n);
+  const state = stateStore();
+  const [row] = state.listFigmaScanState(id);
+  // Simulate the exact pre-upgrade state. Only the placed image was
+  // discovered, and the inventory was recorded as complete.
+  delete row.exportsInventoried;
+  row.manifest.items = [['r', photo]];
+  state.putFigmaScanState(row);
+  h.sfi().mutate(id, project => {
+    delete project.figmaExportBaselineEstablished;
+    project.files = project.files.filter(file => file.figmaImageRef);
+  });
+  forgetSummaries(id);
+  return { api, photo, id, state };
+}
+
+for (const n of [1, 0]) {
+  const scope = n ? page : full;
+  for (const via of ['scan', 'package', 'restart']) {
+    test(`Completeness ${scope} rechecks a legacy photo inventory and honors Exclude existing assets via ${via}`, async () => {
+      const { api, photo, id, state } = await legacyPhotoInventory(n);
+      if (via === 'restart') state.deleteFigmaScanStateForProject(id);
+      assert.ok((await callIpc('projects:set-existing-assets-decision', id, 'skip')).success);
+      const start = api.requests.length;
+      if (via === 'scan') {
+        assert.ok((await manual(id)).success);
+        await idle(id);
+      }
+      await hydrate(id);
+      assert.ok(api.requests.slice(start).some(r => r.kind === (n ? 'page' : 'full')));
+      const upgraded = stored(id);
+      assert.equal(upgraded.files.length, 3);
+      assert.ok(upgraded.files.every(file => file.assetOrigin === 'existing' && upgraded.excludedAssetKeys.includes(file.fileId)));
+      assert.ok(!api.requests.slice(start).some(r => ['render', 'cdn'].includes(r.kind)));
+      assert.ok(state.listFigmaScanState(id)[0].exportsInventoried);
+      // A later addition, even after a restart of the memory store, is Added.
+      if (via === 'restart') state.deleteFigmaScanStateForProject(id);
+      assert.equal(api.remove(1), photo);
+      const next = { id: '41:3', name: 'New', type: 'VECTOR' };
+      api.pages[0].images.push(next);
+      const added = addExport(api, next);
+      await hydrate(id);
+      await checkPackage(id, api, [added]);
+      exact(downloads(api.requests.slice(start)), [added], 'old exports stayed excluded');
+    });
+  }
+
+  for (const first of ['scan', 'package']) {
+    test(`Completeness ${scope} upgrade retry after failed ${first} keeps later exports Added`, async () => {
+      const { api, photo, id, state } = await legacyPhotoInventory(n);
+      assert.ok((await callIpc('projects:set-existing-assets-decision', id, 'skip')).success);
+      const start = api.requests.length;
+      // The document succeeds, but its image map does not. Even a second
+      // failed attempt using that summary must not finish the upgrade.
+      if (first === 'scan') {
+        api.omitted = photo;
+        await manual(id);
+      } else {
+        api.intercept = r => r.kind === 'images' ? 500 : 200;
+        assert.ok((await preScan(id)).error);
+      }
+      await idle(id);
+      assert.ok(api.requests.slice(start).some(r => r.kind === (n ? 'page' : 'full')));
+      const retryAt = api.requests.length;
+      assert.ok((await preScan(id)).error);
+      await idle(id);
+      assert.ok(!stored(id).figmaExportBaselineEstablished);
+      const failedRecord = state.listFigmaScanState(id);
+      assert.equal(failedRecord[0].assetsComplete, false);
+
+      api.omitted = null;
+      api.intercept = null;
+      await hydrate(id);
+      await idle(id);
+      assert.deepEqual(api.requests.slice(retryAt).map(r => r.kind), ['meta', 'images', 'meta', 'images']);
+      assert.deepEqual(state.listFigmaScanState(id), failedRecord, 'reuse never records a document read');
+      const upgraded = stored(id);
+      exact(upgraded.files.map(f => f.figmaAssetIdentity), [photo, '41:1', '41:2'], 'upgraded inventory');
+      assert.ok(upgraded.files.every(f => f.assetOrigin === 'existing' && upgraded.excludedAssetKeys.includes(f.fileId)));
+
+      // Exercise both the next direct Package and a Scan Now after loss
+      // of in-memory evidence, as on restart of the fallback store.
+      const next = { id: '41:3', name: 'New', type: 'VECTOR' };
+      api.pages[0].images.push(next);
+      const added = addExport(api, next);
+      api.advance();
+      if (first === 'package') {
+        forgetSummaries(id);
+        state.deleteFigmaScanStateForProject(id);
+        assert.ok((await manual(id)).success);
+        await idle(id);
+      }
+      await hydrate(id);
+      const current = stored(id);
+      const row = current.files.find(f => f.figmaNodeId === added);
+      assert.equal(row?.assetOrigin, 'added');
+      assert.ok(!current.excludedAssetKeys.includes(row.fileId));
+      assert.equal(upgraded.figmaExportBaselineEstablished, true);
+      await checkPackage(id, api, [added]);
+      exact(downloads(api.requests.slice(start)), [added], 'only the new export was downloaded');
+    });
+  }
+
+  test(`Completeness ${scope} upgrade retry with a complete manifest and no new document read`, async () => {
+    const api = exportFixture();
+    api.add(1, 'Photo');
+    const id = await create(api, n);
+    assert.ok((await callIpc('projects:set-existing-assets-decision', id, 'skip')).success);
+    // The file's combined inventory was saved before the project upgrade finished.
+    h.sfi().mutate(id, project => { delete project.figmaExportBaselineEstablished; });
+    const before = api.requests.length;
+    await hydrate(id);
+    assert.deepEqual(api.requests.slice(before).map(r => r.kind), ['meta']);
+    const node = { id: '41:3', name: 'New', type: 'VECTOR' };
+    api.pages[0].images.push(node);
+    const added = addExport(api, node);
+    api.advance();
+    await hydrate(id);
+    await checkPackage(id, api, [added]);
+    exact(downloads(api.requests.slice(before)), [added], 'old exports stayed excluded');
+  });
+
+  test(`Completeness ${scope} removing the last photo cannot turn old excluded exports into additions`, async () => {
+    const api = exportFixture();
+    api.add(1, 'Photo');
+    const id = await create(api, n);
+    assert.ok((await callIpc('projects:set-existing-assets-decision', id, 'skip')).success);
+    api.remove(1);
+    assert.ok((await manual(id)).success);
+    await idle(id);
+    await hydrate(id);
+    const project = stored(id);
+    assert.equal(project.files.length, 2);
+    assert.ok(project.files.every(file => file.assetOrigin === 'existing' && project.excludedAssetKeys.includes(file.fileId)));
+    assert.deepEqual(downloads(api.requests), []);
+    assert.ok(!api.requests.some(r => r.kind === 'render'));
+  });
+
+  test(`Completeness ${scope} removing an export setting keeps only the original placement`, async () => {
+    const api = exportFixture();
+    const nodes = api.pages[0].images;
+    nodes.pop();
+    const id = await create(api, n);
+    await include(id);
+    await hydrate(id);
+    const start = api.requests.length;
+    const photo = api.add(1, 'Photo');
+    const previous = nodes.shift();
+    nodes[0].id = previous.id;
+    api.advance();
+    await hydrate(id);
+    await idle(id);
+    inventory(id, api, [photo], { n });
+    assert.ok(!api.requests.slice(start).some(r => r.kind === 'render'));
+    await checkPackage(id, api, [photo]);
+  });
+}
+
+test('Completeness a transformed photo marked for export includes distinct original and rendered bytes', async () => {
+  const api = exportFixture();
+  const nodes = api.pages[0].images;
+  nodes.length = 0;
+  const photo = api.add(1, 'Photograph');
+  nodes[0].opacity = 0.5;
+  const transformed = addExport(api, nodes[0], 'Transformed photo');
+  const id = await create(api, 1);
+  await include(id);
+  await hydrate(id);
+  const output = fs.mkdtempSync(path.join(h.TEST_HOME, 'dual-'));
+  try {
+    const { names, folder } = await reviewNames(id, output);
+    assert.equal(names.length, 2);
+    const files = fs.readdirSync(folder, { recursive: true, withFileTypes: true })
+      .filter(e => e.isFile() && e.name !== 'crate-provenance.json');
+    exact(files.map(e => sha(fs.readFileSync(path.join(e.parentPath, e.name)))),
+      [photo, transformed].map(ref => api.assets.get(ref).hash), 'original and rendered photo');
+    assert.equal(new Set(files.map(e => e.name)).size, 2);
+  } finally {
+    fs.rmSync(output, { recursive: true, force: true });
+  }
+});
+
+test('Completeness a photo and 100 exports have no eager renders and one included-only batch', async () => {
+  const api = exportFixture();
+  const nodes = api.pages[0].images;
+  nodes.length = 0;
+  const expected = [api.add(1, 'Photo')];
+  for (let i = 0; i < 100; i++) {
+    const node = { id: '75:' + i, type: 'VECTOR', name: 'Logo ' + i };
+    nodes.push(node);
+    expected.push(addExport(api, node));
+  }
+  const id = await create(api, 1);
+  inventory(id, api, expected, { deferred: true, n: 1 });
+  assert.ok(!api.requests.some(r => ['render', 'cdn'].includes(r.kind)));
+  await include(id);
+  const excluded = expected.pop();
+  await callIpc('projects:remove-file', id, stored(id).files.find(f => f.figmaNodeId === excluded).fileId);
+  await hydrate(id);
+  const requests = api.requests.filter(r => r.kind === 'render');
+  assert.equal(requests.length, 1);
+  exact(requests[0].ids.split(','), expected.slice(1), 'render batch');
+  exact(downloads(api.requests), expected, 'included downloads');
+  const start = api.requests.length;
+  await hydrate(id);
+  assert.deepEqual(api.requests.slice(start).map(r => r.kind), ['meta']);
+  await checkPackage(id, api, expected);
+});
+
+for (const damage of ['extra', 'missing', 'rate-limited']) {
+  test(`Completeness a ${damage} deferred render result cannot authorize a partial package`, async () => {
+    const api = exportFixture();
+    const photo = api.add(1, 'Photo');
+    const id = await create(api, 1);
+    await include(id);
+    const render = api.render;
+    api.render = ids => {
+      const images = render(ids);
+      if (damage === 'missing') delete images['41:1'];
+      if (damage === 'extra') images['91:8'] = 'https://cdn.figma.test/91:8.png';
+      return images;
+    };
+    if (damage === 'rate-limited') api.intercept = r => r.kind === 'render' ? 429 : 200;
+    const failure = await preScan(id);
+    if (damage === 'rate-limited') elapsed += 31000;
+    assert.ok(failure.error);
+    await idle(id);
+    assert.notEqual(await status(id), 'ready');
+    assert.ok(!(await callIpcRaw('projects:prepare-package-review', id)).token);
+    assert.ok(!downloads(api.requests).includes('91:8'));
+    api.intercept = null;
+    api.render = render;
+    await hydrate(id);
+    await checkPackage(id, api, ['41:1', '41:2', photo]);
+    assert.equal(await status(id), 'ready');
+  });
+}
+
+// After the renderer's 12 s race, Review can arrive during the same click's
+// pre-scan. Hold the document response and advance the clock for deadlines.
+// Timestamp-only metadata forces a fresh read on every click.
+for (const scenario of ['photo', 'pause', 'exports', 'read timeout', 'read failure', 'render timeout', 'render failure']) {
+  test(`P0 slow Figma pre-scan hands off to Review: ${scenario}`, async t => {
+    t.after(() => clearRequestState());
+    const api = exportFixture();
+    const photosOnly = scenario === 'photo' || scenario === 'pause';
+    if (photosOnly) api.pages[0].images.length = 0;
+    api.timestampOnly = scenario !== 'read timeout';
+    const photo = api.add(1, 'Photo');
+    const refs = photosOnly ? [photo] : [photo, '41:1', '41:2'];
+    const id = await create(api, 1);
+    await include(id);
+    await hydrate(id);
+    await idle(id);
+    api.advance();
+    const holdRead = gate(), holdRender = gate();
+    let reading = false, rendering = false;
+    api.intercept = async request => {
+      if (request.kind === 'page') {
+        reading = true;
+        await holdRead.promise;
+        if (scenario === 'read failure') return 500;
+      }
+      if (request.kind === 'render') {
+        rendering = true;
+        await holdRender.promise;
+        if (scenario === 'render failure') return 500;
+      }
+      return 200;
+    };
+    const scan = preScan(id);
+    let review;
+    try {
+      await waitFor(() => reading, 'document read never started');
+      elapsed += 12000;
+      const pending = callIpcRaw('projects:prepare-package-review', id).then(result => (review = result));
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(review, undefined, 'Review returned before the read settled');
+      if (scenario === 'pause') {
+        await callIpcRaw('projects:pause', id);
+        holdRead.release();
+        await pending;
+        assert.equal(stored(id).status, 'paused');
+        assert.equal(review.token, undefined);
+        assert.equal(review.error, 'package_review_changed');
+        return;
+      }
+      if (scenario !== 'read timeout') holdRead.release();
+      if (!photosOnly && !scenario.startsWith('read')) {
+        await waitFor(() => rendering, 'render never started');
+        // Cross one scan-wait poll with the render still pending.
+        await new Promise(resolve => setTimeout(resolve, 300));
+        assert.equal(review, undefined, 'Review must wait for the pending render');
+      }
+      if (scenario.endsWith('timeout')) elapsed += 31000;
+      else holdRender.release();
+      await pending;
+      if (scenario.endsWith('timeout')) {
+        assert.equal(review.token, undefined);
+        assert.equal(review.error, 'figma_still_reading');
+        assert.equal(review.diagnostics.figmaReadMegabytes, 0);
+      } else if (scenario.endsWith('failure')) {
+        assert.equal(review.token, undefined);
+        assert.match(review.error, /could not securely retrieve all Figma assets/i);
+      } else {
+        assert.ok(review.token, review.error);
+        exact(review.files.map(file => file.name), names(api, refs), 'same-click review');
+      }
+    } finally {
+      holdRead.release();
+      holdRender.release();
+      await scan;
+      await idle(id);
+      api.intercept = null;
+      if (review?.token) await callIpcRaw('projects:package-review-closed', id, review.token);
+    }
+    if (scenario.endsWith('failure')) await hydrate(id);
+    await checkPackage(id, api, refs);
+  });
+}
+
+// A timestamp-only read belongs to this click. A retry would read the whole
+// document again, even if the user just reviewed exactly the same artwork.
+for (const scenario of ['review', 'mixed', 'photo', 'whole', 'changed', 'failed', 'paused', 'deadline', 'versioned',
+  'render failure', 'render timeout']) {
+  test(`P0 slow Figma document during Package: ${scenario}`, async t => {
+    t.after(() => clearRequestState());
+    const api = exportFixture();
+    api.timestampOnly = scenario !== 'versioned';
+    if (scenario === 'photo') api.pages[0].images.length = 0;
+    const photo = api.add(1, 'Photo');
+    const refs = scenario === 'photo' ? [photo] : [photo, '41:1', '41:2'];
+    const id = await create(api, scenario === 'whole' ? 0 : 1);
+    await include(id);
+    await hydrate(id);
+    await idle(id);
+    const output = fs.mkdtempSync(path.join(h.TEST_HOME, 'slow-confirm-'));
+    t.after(() => fs.rmSync(output, { recursive: true, force: true }));
+    const review = () => callIpcRaw('projects:prepare-package-review', id);
+    const old = scenario === 'review' ? null : await review();
+    if (old) assert.ok(old.token, old.error);
+    if (scenario === 'changed') {
+      const bytes = png('New logo', 8);
+      api.assets.set('41:1', { name: 'Logo', bytes, hash: sha(bytes) });
+    }
+    const needsRender = ['changed', 'review', 'render failure', 'render timeout'].includes(scenario);
+    if (needsRender || scenario === 'versioned') api.advance();
+    const start = api.requests.length;
+    const read = gate(), render = gate();
+    let reading = false, rendering = false, result;
+    api.intercept = async request => {
+      if (request.kind === 'page' || request.kind === 'full') {
+        reading = true;
+        await read.promise;
+        if (scenario === 'failed') return 500;
+      }
+      if (request.kind === 'render') {
+        rendering = true;
+        await render.promise;
+        if (scenario === 'render failure') return 500;
+      }
+      return 200;
+    };
+    const scan = preScan(id);
+    const confirm = () => callIpcRaw('projects:package', id, output, old.token);
+    let pending;
+    try {
+      await waitFor(() => reading, 'fresh read did not start');
+      elapsed += 12000; // renderer starts Review or confirms its existing token
+      pending = (old ? confirm() : review()).then(value => { result = value; });
+      await new Promise(resolve => setImmediate(resolve));
+      elapsed += scenario === 'deadline' ? 109000 : 33000;
+      // Cross a wait poll with the document still reading, beyond 12 + 30 s.
+      await new Promise(resolve => setTimeout(resolve, 300));
+      if (scenario === 'versioned' || scenario === 'deadline') {
+        await waitFor(() => !!result, 'wait exceeded its deadline');
+        assert.equal(result.error, 'figma_still_reading');
+      } else {
+        assert.equal(result, undefined, 'returned before the private read settled');
+        if (scenario === 'paused') await callIpcRaw('projects:pause', id);
+        read.release();
+        if (needsRender) {
+          await waitFor(() => rendering, 'new artwork was not requested');
+          await new Promise(resolve => setTimeout(resolve, 300));
+          assert.equal(result, undefined, 'returned before the render settled');
+        }
+        if (scenario === 'render timeout') {
+          elapsed += 31000;
+          await waitFor(() => !!result, 'render wait exceeded its deadline');
+          assert.equal(result.error, 'figma_still_reading');
+        } else render.release();
+        await pending;
+      }
+    } finally {
+      read.release();
+      render.release();
+      await scan;
+      await pending;
+      await idle(id);
+      api.intercept = null;
+    }
+    assert.equal(api.requests.slice(start).filter(r => ['page', 'full'].includes(r.kind)).length, 1);
+    if (scenario === 'review') {
+      assert.ok(result.token, result.error);
+      exact(result.files.map(f => f.name), names(api, refs), 'slow Review');
+      await callIpcRaw('projects:package-review-closed', id, result.token);
+    } else if (scenario === 'changed') {
+      assert.equal(result.error, 'package_review_changed');
+      assert.ok(result.review?.token);
+      await callIpcRaw('projects:package-review-closed', id, result.review.token);
+    } else if (scenario === 'failed' || scenario === 'render failure') {
+      assert.match(result.error, /could not securely retrieve all Figma assets/i);
+    } else if (scenario === 'paused') {
+      assert.equal(result.error, 'stale_activation');
+    } else if (!['deadline', 'versioned', 'render timeout'].includes(scenario)) {
+      assert.equal(result.success, true, result.error);
+      assert.equal(fs.readdirSync(output).length, 1);
+      checkPackageFiles(result.folderPath, api, refs);
+    }
+    if (!result.success) assert.deepEqual(fs.readdirSync(output), []);
+    if (old) assert.equal((await confirm()).error, 'package_review_replayed');
+    if (scenario === 'render failure') await hydrate(id);
+    if (needsRender) await checkPackage(id, api, refs);
+  });
+}
+
+test('P0 pending renders preserve the Existing Assets choice before Package', async () => {
+  const api = exportFixture();
+  const photo = api.add(1, 'Photo');
+  const id = await create(api, 1);
+  assert.equal(stored(id).assetBaseline.status, 'decision-required');
+  await hydrate(id);
+  const review = await callIpcRaw('projects:prepare-package-review', id);
+  assert.equal(review.error, 'asset_baseline_decision_required');
+  assert.equal(review.token, undefined);
+  assert.ok(!api.requests.some(r => r.kind === 'render'));
+  await include(id);
+  await hydrate(id);
+  await checkPackage(id, api, [photo, '41:1', '41:2']);
+});
+
+// Confirmation does its own pre-scan. An obsolete status can invalidate
+// the reviewed selection here even if the opening click succeeded.
+async function confirmAfterPoll(t, id, api, expected) {
+  const output = fs.mkdtempSync(path.join(h.TEST_HOME, 'render-overlap-'));
+  t.after(() => fs.rmSync(output, { recursive: true, force: true }));
+  const review = await callIpcRaw('projects:prepare-package-review', id, output);
+  assert.ok(review.token, review.error);
+  exact(review.files.map(file => file.name), names(api, expected), 'review inventory');
+  await hydrate(id);
+  const packaged = await callIpcRaw('projects:package', id, output, review.token);
+  assert.equal(packaged.success, true, packaged.error);
+  checkPackageFiles(packaged.folderPath, api, expected);
+}
+
+// The saved row and the poll's own metadata have separate lifetimes. Exercise
+// a poll decided before Package writes a new row, and one started afterwards
+// when a successful summary retry intentionally left the failed row in place.
+for (const n of [1, 0]) {
+  test(`P0 incomplete scan during Package: ${n ? page : full} fresh download failure`, async t => {
+    const api = fixture();
+    const id = await baseline(api, n);
+    const added = api.add(1, 'New photo');
+    api.advance();
+    api.intercept = request => request.kind === 'cdn' && request.ref === added ? 500 : 200;
+    assert.match((await preScan(id)).error, /could not securely retrieve/i);
+    await idle(id);
+    // The download failed before a new scan record could be saved.
+    assert.equal(stored(id).files.some(row => row.figmaAssetIdentity === added), false);
+    api.intercept = null;
+    await poll(id, api, 'waiting');
+    assert.equal((await callIpcRaw('projects:prepare-package-review', id)).token, undefined);
+    await hydrate(id);
+    await confirmAfterPoll(t, id, api, api.expected(n));
+  });
+
+  for (const { scenario, retry, limited, photoOnly, rateLimited, manualFirst, edit } of [
+    { scenario: 'image retry', retry: true },
+    { scenario: 'image retry 429', retry: true, rateLimited: true },
+    { scenario: 'image retry 429 limited seat', retry: true, rateLimited: true, limited: true },
+    { scenario: 'image retry 429 after Scan Now', retry: true, rateLimited: true, manualFirst: true },
+    { scenario: 'image retry 429 with edit', retry: true, rateLimited: true, edit: true },
+    { scenario: 'upgrade' },
+    { scenario: 'limited seat', limited: true },
+    { scenario: 'limited seat photo only', limited: true, photoOnly: true },
+  ]) {
+    test(`P0 incomplete scan during Package: ${n ? page : full} ${scenario}`, async t => {
+      t.after(() => clearRequestState());
+      const { api, photo, id, state } = await legacyPhotoInventory(n);
+      await include(id);
+      await idle(id);
+      if (scenario !== 'upgrade') {
+        const failure = rateLimited ? 429 : 500;
+        api.intercept = request => request.kind === 'images' ? failure : 200;
+        if (manualFirst) assert.equal((await manual(id)).rateLimited, true);
+        else assert.ok((await preScan(id)).error);
+        await idle(id);
+        const [row] = state.listFigmaScanState(id);
+        assert.equal(row.assetFetchStatus, 'failed');
+        if (rateLimited) {
+          assert.equal(row.assetFetchFailureReason, 'rate-limited');
+          const requests = api.requests.length;
+          assert.ok((await preScan(id)).error);
+          // Scan Now can leave an included photo with an existing CDN
+          // URL. No API request or export download is allowed in the wait.
+          const duringWait = api.requests.slice(requests);
+          if (manualFirst && !n) {
+            assert.deepEqual(duringWait.map(r => [r.kind, r.ref]), [['cdn', photo]]);
+          } else {
+            assert.deepEqual(duringWait, []);
+          }
+          elapsed += 31000;
+        }
+      }
+      if (limited) {
+        projectStore().set('figmaRequestState', { rateLimitType: 'low' });
+        if (retry) {
+          // Until recovery the saved failure is still current.
+          await poll(id, api, 'waiting');
+          assert.equal((await callIpcRaw('projects:prepare-package-review', id)).token, undefined);
+        } else {
+          if (photoOnly) api.pages[0].images.splice(0, 2);
+          api.advance();
+        }
+      }
+      const before = state.listFigmaScanState(id);
+      const start = api.requests.length;
+      const meta = gate(), images = gate(), logo = gate();
+      let checking = false, mapping = false, downloading = false;
+      api.intercept = async request => {
+        if (request.kind === 'meta' && !checking && !retry) {
+          checking = true;
+          await meta.promise;
+        }
+        if (request.kind === 'images') {
+          mapping = true;
+          if (!retry) await images.promise;
+        }
+        if (request.kind === 'cdn' && request.ref === '41:1') {
+          downloading = true;
+          await logo.promise;
+        }
+        return 200;
+      };
+      const tick = () => {
+        scheduler.resetBudget();
+        scheduler.fire();
+        assert.equal(scheduler.entry(id).running, true);
+      };
+      let attempt;
+      try {
+        if (!retry) {
+          tick();
+          await waitFor(() => checking, 'no background metadata request');
+        }
+        attempt = preScan(id);
+        if (!retry) {
+          await waitFor(() => mapping, 'no Package image map');
+          meta.release();
+          await waitFor(() => pendingScan(id), 'poll did not wait for Package');
+          const [entry] = pendingScan(id);
+          assert.equal(entry.readDecision, limited ? 'low-seat' : 'background-version-only');
+          assert.equal(entry.assetFetchStatus, limited ? 'failed' : 'not-attempted');
+          images.release();
+        } else {
+          await waitFor(() => downloading, 'no Package render after retry');
+          assert.deepEqual(state.listFigmaScanState(id), before, 'summary reuse leaves the scan record unchanged');
+          if (edit) {
+            const bytes = png('Updated logo', 8);
+            api.assets.set('41:1', { name: 'Logo', bytes, hash: sha(bytes) });
+            api.advance();
+          }
+          tick();
+        }
+        await waitFor(() => !scheduler.entry(id).running && !pendingScan(id), 'poll did not commit');
+      } finally {
+        meta.release();
+        images.release();
+        logo.release();
+        api.intercept = null;
+      }
+      const result = await attempt;
+      await idle(id);
+      assert.equal(result.figmaImport, undefined);
+      const requests = api.requests.slice(start);
+      assert.equal(requests.filter(r => r.kind === 'meta').length, 2);
+      assert.equal(requests.filter(r => r.kind === 'page' || r.kind === 'full').length, retry ? 0 : 1);
+      assert.equal(requests.filter(r => r.kind === 'images').length, 1);
+      if (edit) {
+        assert.match(result.error, /could not securely retrieve/i);
+        assert.equal(stored(id).figmaSession.trackedFiles[0].failureCategory, 'figma-changed');
+        assert.equal((await callIpcRaw('projects:prepare-package-review', id)).token, undefined);
+        await hydrate(id);
+      } else {
+        assert.equal(result.error, undefined);
+        if (retry) await poll(id, api); // The old failure is still stored at the next tick.
+      }
+      await confirmAfterPoll(t, id, api, photoOnly ? [photo] : [photo, '41:1', '41:2']);
+      checkScope(id, n, api);
+    });
+  }
+}
+
+// A failed photo download throws before the scan is saved. The retry reuses
+// the document it already has and saves no scan either, so the stored row
+// still names the older version while Package finishes the newer one.
+for (const n of [1, 0]) {
+  for (const { scenario, early, limited, photoOnly, change, reply } of [
+    { scenario: 'checks during and after' },
+    { scenario: 'check started before the retry', early: true },
+    { scenario: 'limited seat', limited: true },
+    { scenario: 'limited seat check started before the retry', limited: true, early: true },
+    { scenario: 'photo only', photoOnly: true },
+    { scenario: 'photo only check started before the retry', photoOnly: true, early: true },
+    { scenario: 'photo only limited seat', photoOnly: true, limited: true },
+    { scenario: 'photo only limited seat check started before the retry', photoOnly: true, limited: true, early: true },
+    { scenario: 'edit', change: 'edit' },
+    { scenario: 'edit on a limited seat', change: 'edit', limited: true },
+    { scenario: 'older version again', change: 'rewind' },
+    { scenario: 'rejected login', reply: 401 },
+    { scenario: 'rate limit', reply: 429 },
+  ]) {
+    test(`P0 Package retry after a failed photo: ${n ? page : full} ${scenario}`, async t => {
+      t.after(() => clearRequestState());
+      const api = exportFixture();
+      if (photoOnly) api.pages[0].images.length = 0;
+      const photo = api.add(1, 'Photo');
+      const id = await create(api, n);
+      await include(id);
+      await hydrate(id);
+      const saved = stateStore().listFigmaScanState(id);
+      assert.equal(saved[0].assetsComplete, true);
+
+      const added = api.add(1, 'New photo');
+      const expected = [photo, added, ...(photoOnly ? [] : ['41:1', '41:2'])];
+      api.advance();
+      api.intercept = request => request.kind === 'cdn' && request.ref === added ? 500 : 200;
+      // Two failures in a row must both leave the project blocked.
+      for (let i = 0; i < 2; i++) {
+        assert.match((await preScan(id)).error, /could not securely retrieve/i);
+        await idle(id);
+        assert.equal((await callIpcRaw('projects:prepare-package-review', id)).token, undefined);
+        await poll(id, api, 'waiting');
+      }
+      assert.deepEqual(stateStore().listFigmaScanState(id), saved, 'a failed photo saves no scan');
+      if (limited) projectStore().set('figmaRequestState', { rateLimitType: 'low' });
+
+      const meta = gate(), picture = gate(), logo = gate();
+      let checking = false, fetching = false, rendering = false, answer = 200;
+      api.intercept = async request => {
+        if (request.kind === 'meta' && early && !checking) {
+          checking = true;
+          await meta.promise;
+        }
+        if (request.kind === 'cdn' && request.ref === added) {
+          fetching = true;
+          await picture.promise;
+        }
+        if (request.kind === 'cdn' && request.ref === '41:1') {
+          rendering = true;
+          await logo.promise;
+        }
+        return request.kind === 'meta' ? answer : 200;
+      };
+      const start = api.requests.length;
+      const tick = () => {
+        scheduler.resetBudget();
+        scheduler.fire();
+        assert.equal(scheduler.entry(id).running, true);
+      };
+      const landed = () => waitFor(() => !scheduler.entry(id)?.running && !pendingScan(id), 'check did not land');
+      let attempt;
+      try {
+        if (early) {
+          tick();
+          await waitFor(() => checking, 'no background version check');
+        }
+        attempt = preScan(id);
+        await waitFor(() => fetching, 'the retry never requested the photo');
+        if (early) {
+          meta.release();
+          await waitFor(() => pendingScan(id), 'the check did not wait for Package');
+        }
+        picture.release();
+        if (photoOnly) await attempt;
+        else await waitFor(() => rendering, 'the retry never requested the logo');
+        if (change === 'edit') {
+          const bytes = png('Updated logo', 8);
+          api.assets.set('41:1', { name: 'Logo', bytes, hash: sha(bytes) });
+          api.advance();
+        } else if (change) api.rewind();
+        if (reply) answer = reply;
+        if (!early) tick();
+        await landed();
+        if (!early && !change && !reply) {
+          tick(); // The same row is still stored at the next check.
+          await landed();
+        }
+      } finally {
+        meta.release();
+        picture.release();
+        logo.release();
+      }
+      const result = await attempt;
+      await idle(id);
+      const documents = api.requests.slice(start).filter(r => r.kind === 'page' || r.kind === 'full');
+      assert.equal(documents.length, 0, 'the retry reuses the document');
+      assert.deepEqual(stateStore().listFigmaScanState(id), saved, 'reuse never saves a document read');
+      const blocked = async () => {
+        assert.equal((await callIpcRaw('projects:prepare-package-review', id)).token, undefined);
+        assert.notEqual(await status(id), 'ready');
+      };
+      if (reply === 401) {
+        // The login ended, so the click stops. Only a reconnect recovers.
+        assert.equal(result.figmaImport?.outcome, 'stopped');
+        await blocked();
+        return;
+      }
+      assert.equal(result.figmaImport, undefined);
+      if (change) {
+        assert.match(result.error, /could not securely retrieve/i);
+        assert.equal(stored(id).figmaSession.trackedFiles[0].failureCategory, 'figma-changed');
+        await blocked();
+        api.intercept = null;
+        await hydrate(id);
+      } else if (reply === 429) {
+        const before = api.requests.length;
+        assert.ok((await preScan(id)).error);
+        assert.equal(api.requests.length, before, 'nothing is sent during the wait');
+        await blocked();
+        elapsed += 31000;
+        api.intercept = null;
+        await hydrate(id);
+      } else {
+        assert.equal(result.error, undefined);
+        assert.equal(await status(id), 'ready', 'the check that landed during the retry');
+        api.intercept = null;
+        await poll(id, api); // the next ordinary check
+      }
+      await confirmAfterPoll(t, id, api, expected);
+      checkScope(id, n, api);
+    });
+  }
+}
+
+// Package's own version check can fail or name no version. The document it
+// then reads does, but the saved row has nothing for a later check to match.
+for (const n of [1, 0]) {
+  for (const { scenario, early, limited, photoOnly, unversioned, change } of [
+    { scenario: 'checks during and after' },
+    { scenario: 'metadata names no version', unversioned: true },
+    { scenario: 'check started before the click', early: true },
+    { scenario: 'limited seat', limited: true },
+    { scenario: 'limited seat check started before the click', limited: true, early: true },
+    { scenario: 'photo only', photoOnly: true },
+    { scenario: 'photo only limited seat', photoOnly: true, limited: true },
+    { scenario: 'photo only limited seat check started before the click', photoOnly: true, limited: true, early: true },
+    { scenario: 'edit', change: 'edit' },
+    { scenario: 'edit on a limited seat', change: 'edit', limited: true },
+    { scenario: 'older version again', change: 'rewind' },
+  ]) {
+    test(`P0 Package without a version check: ${n ? page : full} ${scenario}`, async t => {
+      t.after(() => clearRequestState());
+      const api = exportFixture();
+      if (photoOnly) api.pages[0].images.length = 0;
+      const photo = api.add(1, 'Photo');
+      const id = await create(api, n);
+      await include(id);
+      await hydrate(id);
+      const added = api.add(1, 'New photo');
+      const expected = [photo, added, ...(photoOnly ? [] : ['41:1', '41:2'])];
+      api.advance();
+      if (limited) projectStore().set('figmaRequestState', { rateLimitType: 'low' });
+
+      const meta = gate(), picture = gate(), logo = gate();
+      let checking = false, asked = false, fetching = false, rendering = false;
+      api.intercept = async request => {
+        if (request.kind === 'meta' && early && !checking) {
+          checking = true;
+          await meta.promise;
+        } else if (request.kind === 'meta' && !asked) {
+          asked = true;
+          api.timestampOnly = false;
+          return unversioned ? 200 : 500;
+        }
+        if (request.kind === 'cdn' && request.ref === added) {
+          fetching = true;
+          await picture.promise;
+        }
+        if (request.kind === 'cdn' && request.ref === '41:1') {
+          rendering = true;
+          await logo.promise;
+        }
+        return 200;
+      };
+      const tick = () => {
+        scheduler.resetBudget();
+        scheduler.fire();
+        assert.equal(scheduler.entry(id).running, true);
+      };
+      const landed = () => waitFor(() => !scheduler.entry(id)?.running && !pendingScan(id), 'check did not land');
+      let attempt;
+      try {
+        if (early) {
+          tick();
+          await waitFor(() => checking, 'no background version check');
+        }
+        api.timestampOnly = unversioned === true;
+        attempt = preScan(id);
+        await waitFor(() => fetching, 'Package never requested the photo');
+        if (early) {
+          meta.release();
+          await waitFor(() => pendingScan(id), 'the check did not wait for Package');
+        }
+        picture.release();
+        if (photoOnly) await attempt;
+        else await waitFor(() => rendering, 'Package never requested the logo');
+        const token = stateStore().listFigmaScanState(id)[0].changeToken;
+        assert.equal(token?.version ?? null, null, 'the saved scan names no version');
+        if (change === 'edit') {
+          const bytes = png('Updated logo', 8);
+          api.assets.set('41:1', { name: 'Logo', bytes, hash: sha(bytes) });
+          api.advance();
+        } else if (change) {
+          // The older version never had the new photo.
+          api.rewind();
+          api.pages[0].images.pop();
+          expected.splice(1, 1);
+        }
+        if (!early) tick();
+        await landed();
+        if (!change) {
+          tick();
+          await landed();
+        }
+      } finally {
+        meta.release();
+        picture.release();
+        logo.release();
+      }
+      const result = await attempt;
+      await idle(id);
+      if (change) {
+        assert.match(result.error, /could not securely retrieve/i);
+        assert.equal((await callIpcRaw('projects:prepare-package-review', id)).token, undefined);
+        assert.equal(await status(id), 'waiting');
+        api.intercept = null;
+        await hydrate(id);
+      } else {
+        assert.equal(result.error, undefined);
+        assert.equal(result.figmaImport, undefined);
+        assert.equal(await status(id), 'ready');
+        api.intercept = null;
+      }
+      await confirmAfterPoll(t, id, api, expected);
+      checkScope(id, n, api);
+    });
+  }
+
+  for (const answered of ['during the retry', 'after the retry']) {
+    test(`P0 a check that saw the version before an edit posts no note: ${n ? page : full} answered ${answered}`, async t => {
+      t.after(() => clearRequestState());
+      const api = exportFixture();
+      api.pages[0].images.length = 0;
+      const photo = api.add(1, 'Photo');
+      const id = await create(api, n);
+      await include(id);
+      await hydrate(id);
+      projectStore().set('figmaRequestState', { rateLimitType: 'low' });
+      const meta = gate(), picture = gate();
+      let checking = false, added, failing = true, fetching = false;
+      api.intercept = async request => {
+        if (request.kind === 'meta' && !checking) {
+          checking = true;
+          await meta.promise;
+        }
+        if (request.kind !== 'cdn' || request.ref !== added) return 200;
+        if (failing) return 500;
+        fetching = true;
+        await picture.promise;
+        return 200;
+      };
+      scheduler.resetBudget();
+      scheduler.fire();
+      await waitFor(() => checking, 'no background version check');
+      try {
+        added = api.add(1, 'New photo');
+        api.advance();
+        assert.ok((await preScan(id)).error);
+        failing = false;
+        const retry = preScan(id);
+        await waitFor(() => fetching, 'the retry never requested the photo');
+        if (answered === 'during the retry') {
+          meta.release();
+          await waitFor(() => pendingScan(id), 'the check did not wait for Package');
+        }
+        picture.release();
+        assert.equal((await retry).error, undefined);
+      } finally {
+        meta.release();
+        picture.release();
+      }
+      await waitFor(() => !scheduler.entry(id)?.running && !pendingScan(id), 'check did not land');
+      await idle(id);
+      assert.equal(stored(id).figmaSession.trackedFiles[0].warning ?? null, null);
+      assert.equal(await status(id), 'ready');
+      api.intercept = null;
+      await poll(id, api);
+      await confirmAfterPoll(t, id, api, [photo, added]);
+    });
+  }
+}
+
+for (const n of [1, 0]) {
+  test(`P0 a verified Package retry stays with its project and file: ${n ? page : full}`, async () => {
+    const api = exportFixture();
+    const photo = api.add(1, 'Photo');
+    const other = await create(api, n);
+    await include(other);
+    await hydrate(other);
+    const id = await create(api, n);
+    await include(id);
+    await hydrate(id);
+    // Crate watches one project at a time.
+    const watch = async (next, previous) => {
+      await callIpcRaw('projects:pause', previous);
+      await callIpcRaw('projects:start-watching', next);
+      await waitFor(() => scheduler.has(next), 'the project did not resume');
+      await idle(next);
+    };
+    const added = api.add(1, 'New photo');
+    api.advance();
+    api.intercept = request => request.kind === 'cdn' && request.ref === added ? 500 : 200;
+    assert.ok((await preScan(id)).error);
+    await idle(id);
+    api.intercept = null;
+    await hydrate(id);
+    await poll(id, api);
+    // The same link in another project still has the older artwork.
+    await watch(other, id);
+    await poll(other, api, 'waiting');
+    await watch(id, other);
+    await poll(id, api);
+    // An excluded photo stays out. It is still captured, so nothing changed.
+    await callIpc('projects:remove-file', id, stored(id).files.find(row => row.figmaAssetIdentity === added).path);
+    await poll(id, api);
+    await hydrate(id);
+    await checkPackage(id, api, [photo, '41:1', '41:2']);
+  });
+}
+
+// The opening click has released the scan slot but has no Review token yet.
+// Hold an actual PNG response there and run the production scheduler callback.
+for (const scenario of ['older check', 'older check whole', 'unchanged', 'edit', 'edit whole', 'edit after progress', 'pause']) {
+  test(`P0 background check during Package render: ${scenario}`, async t => {
+    t.after(() => clearRequestState());
+    const api = exportFixture();
+    const photo = api.add(1, 'Photo');
+    const id = await create(api, scenario.endsWith('whole') ? 0 : 1);
+    await include(id);
+    await idle(id);
+    const older = scenario.startsWith('older');
+    const changed = scenario.startsWith('edit');
+    const progress = scenario === 'edit after progress';
+    // Both old and new observations can carry the same deferral.
+    if (older || progress) projectStore().set('figmaRequestState', { rateLimitType: 'low' });
+    const edit = () => {
+      const bytes = png('Updated logo', 8);
+      api.assets.set('41:1', { name: 'Logo', bytes, hash: sha(bytes) });
+      api.advance();
+    };
+    const meta = gate(), pngResponse = gate();
+    let checking = false, downloading = false;
+    api.intercept = async request => {
+      if (request.kind === 'meta' && !checking) {
+        checking = true;
+        if (older) await meta.promise;
+        if (progress) elapsed += 11000; // exhaust only the first relay slice
+      }
+      if (request.kind === 'cdn' && request.ref === '41:1') {
+        downloading = true;
+        await pngResponse.promise;
+      }
+      return 200;
+    };
+    const poll = () => {
+      scheduler.resetBudget();
+      scheduler.fire();
+      assert.equal(scheduler.entry(id).running, true);
+    };
+    let attempt;
+    try {
+      if (older) {
+        poll();
+        await waitFor(() => checking, 'old metadata request never started');
+        edit(); // Package reads the newer revision before the response arrives.
+      }
+      if (progress) {
+        const first = await preScan(id);
+        assert.equal(first.figmaImport?.outcome, 'running');
+        assert.equal(first.figmaImport.phase, 'hydrating');
+      }
+      attempt = preScan(id);
+      await waitFor(() => downloading, 'Package never requested the logo');
+      if (scenario === 'pause') {
+        await callIpcRaw('projects:pause', id);
+      } else {
+        const start = api.requests.length;
+        if (changed) edit();
+        if (older) meta.release();
+        else poll();
+        await waitFor(() => !scheduler.entry(id).running, 'version check did not finish');
+        assert.deepEqual(api.requests.slice(start).map(r => r.kind), older ? [] : ['meta']);
+      }
+    } finally {
+      meta.release();
+      pngResponse.release();
+      api.intercept = null;
+    }
+    const result = await attempt;
+    await idle(id);
+    if (scenario === 'pause') {
+      assert.equal(result.figmaImport?.outcome, 'stopped');
+      assert.equal(stored(id).status, 'paused');
+      return;
+    }
+    // A stopped result would dismiss the click before the renderer asks for Review.
+    assert.equal(result.figmaImport, undefined);
+    if (changed) {
+      assert.match(result.error, /could not securely retrieve all Figma assets/i);
+      const review = await callIpcRaw('projects:prepare-package-review', id);
+      assert.equal(review.token, undefined);
+      assert.equal(review.error, result.error);
+      assert.equal(stored(id).figmaSession.trackedFiles[0].failureCategory, 'figma-changed');
+      await hydrate(id);
+    } else {
+      assert.equal(result.error, undefined);
+    }
+    await confirmAfterPoll(t, id, api, [photo, '41:1', '41:2']);
+  });
+}
+
+// A response can arrive after the renderer got progress but before its next
+// poll. Check the IPC gates directly, including a Review from before the edit.
+for (const [code, late] of [[401, false], [401, true], [500, true], ['missing', true], [429, true]]) {
+  test(`P0 rejected render ${code} ${late ? 'after progress' : 'during Package'} blocks Review and output until retry`, async t => {
+    t.after(() => clearRequestState());
+    const api = exportFixture();
+    const photo = api.add(1, 'Photo');
+    const id = await create(api, 1);
+    await include(id);
+    await hydrate(id);
+    const output = fs.mkdtempSync(path.join(h.TEST_HOME, 'failed-render-'));
+    const old = await callIpcRaw('projects:prepare-package-review', id, output);
+    assert.ok(old.token);
+    const original = api.render;
+    const hold = gate();
+    let requested = false;
+    try {
+      api.advance();
+      if (code === 'missing') api.render = ids => ({ ...original(ids), '41:1': null });
+      api.intercept = async request => {
+        // Spend the relay's time budget before hydration. Keep the render
+        // pending until the real relay timer has returned progress.
+        if (late && request.kind === 'meta') elapsed += 11000;
+        if (request.kind !== 'render') return 200;
+        requested = true;
+        if (late) await hold.promise;
+        return code === 'missing' ? 200 : code;
+      };
+      const result = await preScan(id);
+      if (late) {
+        assert.equal(result.figmaImport?.outcome, 'running');
+        assert.equal(result.figmaImport.phase, 'hydrating');
+        await waitFor(() => requested, 'render request never began');
+        assert.ok(h.sfi().maps().transferBlocks.has(id), 'still blocked during the render');
+        const pending = await callIpcRaw('projects:prepare-package-review', id, output);
+        assert.equal(pending.token, undefined);
+        assert.ok(pending.error);
+        hold.release();
+      }
+      await idle(id);
+      assert.ok(requested);
+      if (code === 401 || code === 429) {
+        assert.equal(stored(id).figmaSession.trackedFiles[0].lockStatus, 'unresolved');
+      }
+      const packaged = await callIpcRaw('projects:package', id, output, old.token);
+      const review = await callIpcRaw('projects:prepare-package-review', id, output);
+      assert.equal(review.token, undefined);
+      assert.ok(review.error);
+      assert.equal(packaged.error, review.error);
+      assert.deepEqual(fs.readdirSync(output), []);
+      if (!late) assert.equal(result.error, review.error);
+      if (code === 'missing') assert.equal(review.error, 'figma_assets_unavailable');
+      else assert.match(review.error, /could not securely retrieve all Figma assets/i);
+      assert.notEqual(await status(id), 'ready');
+      if (late && (code === 401 || code === 429)) {
+        forgetSummaries(id);
+        assert.ok(h.sfi().maps().transferBlocks.delete(id));
+        const afterReset = await callIpcRaw('projects:prepare-package-review', id, output);
+        assert.equal(afterReset.token, undefined);
+        assert.equal(afterReset.error, review.error, 'the saved lock must still block Review');
+      }
+    } finally {
+      hold.release();
+      if (code === 429) elapsed += 31000;
+      api.intercept = null;
+      api.render = original;
+      await callIpcRaw('projects:package-review-closed', id, old.token);
+      fs.rmSync(output, { recursive: true, force: true });
+    }
+    await hydrate(id);
+    await idle(id);
+    await checkPackage(id, api, [photo, '41:1', '41:2']);
+    assert.equal(await status(id), 'ready');
+  });
+}
+
+for (const fault of ['scan-state', 'reused-summary']) {
+  test(`Completeness a moved photo stays out even if retirement is deferred by ${fault}`, async () => {
+    const api = fixture();
+    if (fault === 'scan-state') api.timestampOnly = true;
+    const id = await baseline(api, 1);
+    const [first, other] = api.pages;
+    other.images.push(first.images.pop());
+    other.refs.push(first.refs.pop());
+    api.advance();
+    const state = stateStore();
+    const write = state.putFigmaScanState;
+    if (fault === 'reused-summary') {
+      api.omitted = first.refs[0];
+      await manual(id);
+      await idle(id);
+      api.omitted = null;
+    }
+    try {
+      if (fault === 'scan-state') state.putFigmaScanState = () => false;
+      await hydrate(id);
+    } finally {
+      state.putFigmaScanState = write;
+    }
+    await checkPackage(id, api, api.expected(1));
+  });
 }
 
 function connect(api) {
@@ -307,7 +1541,7 @@ function checkScope(id, n, api) {
   assert.equal(busy(id), false);
 }
 
-async function poll(id, api) {
+async function poll(id, api, expectedStatus = 'ready') {
   const start = api.requests.length;
   // A synthetic early timer fire has had no minute to refill its buckets.
   scheduler.resetBudget();
@@ -315,7 +1549,7 @@ async function poll(id, api) {
   assert.equal(scheduler.entry(id).running, true);
   await waitFor(() => !scheduler.entry(id).running, 'watcher poll did not settle');
   assert.deepEqual(api.requests.slice(start).map(r => r.kind), ['meta']);
-  assert.equal(await status(id), 'ready');
+  assert.equal(await status(id), expectedStatus);
 }
 
 async function include(id) {
@@ -358,17 +1592,20 @@ async function checkPackage(id, api, refs) {
   const output = fs.mkdtempSync(path.join(h.TEST_HOME, 'package-'));
   try {
     const { names: reviewed, folder } = await reviewNames(id, output);
-    const expected = names(api, refs);
-    exact(reviewed, expected, 'review inventory');
-    const files = fs.readdirSync(folder, { recursive: true, withFileTypes: true })
-      .filter(entry => entry.isFile() && entry.name !== 'crate-provenance.json');
-    exact(files.map(entry => entry.name), expected, 'package inventory');
-    const hashes = new Map(refs.map(ref => [api.assets.get(ref).name + '.png', api.assets.get(ref).hash]));
-    for (const entry of files) {
-      assert.equal(sha(fs.readFileSync(path.join(entry.parentPath, entry.name))), hashes.get(entry.name), entry.name);
-    }
+    exact(reviewed, names(api, refs), 'review inventory');
+    checkPackageFiles(folder, api, refs);
   } finally {
     fs.rmSync(output, { recursive: true, force: true });
+  }
+}
+
+function checkPackageFiles(folder, api, refs) {
+  const files = fs.readdirSync(folder, { recursive: true, withFileTypes: true })
+    .filter(entry => entry.isFile() && entry.name !== 'crate-provenance.json');
+  exact(files.map(entry => entry.name), names(api, refs), 'package inventory');
+  const hashes = new Map(refs.map(ref => [api.assets.get(ref).name + '.png', api.assets.get(ref).hash]));
+  for (const entry of files) {
+    assert.equal(sha(fs.readFileSync(path.join(entry.parentPath, entry.name))), hashes.get(entry.name), entry.name);
   }
 }
 
@@ -427,30 +1664,358 @@ async function baseline(api, n) {
 }
 
 for (const n of [0, 1]) {
+  for (const depth of [false, true]) {
+    test(`Completeness timestamp-only ${depth ? 'depth' : 'metadata'} rechecks placements in ${n ? page : full}`, async t => {
+      const api = fixture();
+      api.timestampOnly = true;
+      if (depth) {
+        t.after(() => clearRequestState());
+        api.intercept = r => r.kind === 'meta' ? 403 : 200;
+      }
+      const id = await baseline(api, n);
+      const start = api.requests.length;
+      const [first, second] = api.pages;
+      second.images.push(first.images.pop());
+      second.refs.push(first.refs.pop());
+      api.edit(); // replace, remove and add with the same metadata timestamp
+      await hydrate(id);
+      const requests = api.requests.slice(start);
+      assert.equal(requests[0].kind, depth ? 'depth' : 'meta');
+      checkRead(requests, n);
+      await checkPackage(id, api, api.expected(n));
+    });
+
+    test(`P0 timestamp-only ${depth ? 'depth' : 'metadata'} requires a fresh ${n ? page : full} document`, async t => {
+      const api = exportFixture();
+      api.timestampOnly = true;
+      if (depth) {
+        t.after(() => clearRequestState());
+        api.intercept = r => r.kind === 'meta' ? 403 : 200;
+      }
+      const id = await create(api, n);
+      await include(id);
+      await hydrate(id);
+      const start = api.requests.length;
+      const bytes = png('Updated logo', 8);
+      api.assets.set('41:1', { name: 'Logo', bytes, hash: sha(bytes) });
+      const moved = api.pages[0].images.pop();
+      api.pages[1].canvas.children.push(moved);
+      // Entire File still sees the moved icon.
+      api.render = ids => Object.fromEntries(ids.map(node => [node, `https://cdn.figma.test/${node}.png`]));
+      api.advance();
+      await hydrate(id);
+      assert.equal(api.requests[start].kind, depth ? 'depth' : 'meta');
+      assert.ok(api.requests.slice(start).some(r => r.kind === (n ? 'page' : 'full')));
+      await checkPackage(id, api, n ? ['41:1'] : ['41:1', '41:2']);
+      api.documentVersion = null;
+      assert.ok((await preScan(id)).error, 'no document version, no authorization');
+      assert.ok(!(await callIpcRaw('projects:prepare-package-review', id)).token);
+    });
+  }
+}
+
+test('P0 reconnect during local discovery discards the previous connection’s render checks', async () => {
+  const api = exportFixture();
+  const id = await create(api, 1);
+  await include(id);
+  await hydrate(id);
+  const start = api.requests.length;
+  let changedAt;
+  reconnectDuringDiscovery(id, () => { changedAt = api.requests.length; });
+  await hydrate(id);
+  assert.equal(changedAt, start);
+  exact(downloads(api.requests.slice(start)), ['41:1', '41:2'], 'new connection reverified both exports');
+  await checkPackage(id, api, ['41:1', '41:2']);
+});
+
+test('P0 account refresh invalidates both Review and previously verified exports', async () => {
+  const api = exportFixture();
+  const id = await create(api, 1);
+  await include(id);
+  await hydrate(id);
+  await idle(id);
+  const start = api.requests.length;
+  h.bumpAccountGeneration();
+  await idle(id);
+  assert.ok(!(await callIpcRaw('projects:prepare-package-review', id)).token);
+  await hydrate(id);
+  exact(downloads(api.requests.slice(start)), ['41:1', '41:2'], 'new account generation reverified both exports');
+  await checkPackage(id, api, ['41:1', '41:2']);
+});
+
+test('P0 a partial transfer blocks Review and the retry fetches just the failed export', async () => {
+  const api = exportFixture();
+  const id = await create(api, 1);
+  await include(id);
+  await hydrate(id);
+  api.advance();
+  api.intercept = r => r.kind === 'cdn' && r.ref === '41:1' ? 403 : 200;
+  assert.ok((await preScan(id)).error);
+  await idle(id);
+  assert.ok(!(await callIpcRaw('projects:prepare-package-review', id)).token);
+  api.intercept = null;
+  const start = api.requests.length;
+  await hydrate(id);
+  assert.deepEqual(downloads(api.requests.slice(start)), ['41:1']);
+  await checkPackage(id, api, ['41:1', '41:2']);
+});
+
+test('P0 Scan Now preserves verified bytes but never authorizes Review', async () => {
+  const api = exportFixture();
+  const id = await create(api, 1);
+  await include(id);
+  await hydrate(id);
+  const photo = api.add(1, 'Photo');
+  api.advance();
+  await hydrate(id);
+  assert.equal((await manual(id)).success, true);
+  await idle(id);
+  assert.ok(!(await callIpcRaw('projects:prepare-package-review', id)).token);
+  const start = api.requests.length;
+  await hydrate(id);
+  assert.deepEqual(api.requests.slice(start).map(r => r.kind), ['meta']);
+  await checkPackage(id, api, ['41:1', '41:2', photo]);
+});
+
+for (const n of [0, 1]) {
+  test(`P0 Scan Now defers a new export until Package refreshes the changed version (${n ? page : full})`, async () => {
+    const api = exportFixture();
+    const icon = api.pages[0].images.pop();
+    const id = await create(api, n);
+    await include(id);
+    await hydrate(id);
+    const start = api.requests.length;
+    api.pages[0].images.push(icon);
+    api.advance();
+    assert.equal((await manual(id)).success, true);
+    await idle(id);
+    assert.ok(!api.requests.slice(start).some(r => r.kind === 'render' || r.kind === 'cdn'));
+    assert.ok(stored(id).files.find(f => f.figmaNodeId === '41:2').figmaBytesDeferred);
+    const after = api.requests.length;
+    await hydrate(id);
+    exact(downloads(api.requests.slice(after)), ['41:1', '41:2'], 'changed revision');
+    assert.deepEqual(api.requests.slice(after).filter(r => r.kind === 'render').map(r => r.ids), ['41:1,41:2']);
+    const again = api.requests.length;
+    await hydrate(id);
+    assert.deepEqual(api.requests.slice(again).map(r => r.kind), ['meta']);
+    await checkPackage(id, api, ['41:1', '41:2']);
+  });
+}
+
+test('P0 a changed mixed page refreshes only included exports and never falls back to stale bytes', async () => {
+  const api = exportFixture();
+  const id = await create(api, 1);
+  await include(id);
+  await hydrate(id);
+  const [logo, icon] = ['41:1', '41:2'].map(node => stored(id).files.find(f => f.figmaNodeId === node));
+  await callIpc('projects:remove-file', id, icon.fileId);
+  const photo = api.add(1, 'Photo');
+  const bytes = png('Revised mixed page logo', 8);
+  api.pages[0].images[0].name = 'New Logo';
+  api.assets.set(logo.figmaNodeId, { name: 'New Logo', bytes, hash: sha(bytes) });
+  api.advance();
+  const start = api.requests.length;
+  api.intercept = request => request.kind === 'cdn' && request.ref === logo.figmaNodeId ? 403 : 200;
+  const failure = await preScan(id);
+  assert.ok(failure.error);
+  assert.equal(sha(fs.readFileSync(logo.path)), sha(png('Logo', 8)), 'failed refresh preserves last good file');
+  const review = await callIpcRaw('projects:prepare-package-review', id);
+  assert.ok(review.error && !review.token);
+  api.intercept = null;
+  await hydrate(id);
+  await idle(id);
+  assert.ok(stored(id).excludedAssetKeys.includes(icon.fileId));
+  assert.ok(!fs.existsSync(logo.path), 'unreferenced prior artwork was cleaned up');
+  const renders = api.requests.slice(start).filter(r => r.kind === 'render');
+  assert.deepEqual(renders.map(r => r.ids), ['41:1', '41:1']);
+  assert.ok(renders.every(r => r.renderVersion === String(r.version)));
+  assert.doesNotMatch(JSON.stringify(stored(id)), /cdn\.figma\.test|renderCheck|renderUrl/);
+  await checkPackage(id, api, [logo.figmaNodeId, photo]);
+});
+
+test('P0 a legacy path exclusion made during a render refresh survives the download', async () => {
+  const api = exportFixture();
+  const id = await create(api, 1);
+  await include(id);
+  await hydrate(id);
+  const logo = project => project.files.find(f => f.figmaAssetIdentity === '41:1');
+  h.sfi().mutate(id, project => {
+    delete logo(project).fileId;
+    delete logo(project).figmaNodeId;
+  });
+  const oldPath = logo(stored(id)).path;
+  const bytes = png('Revised Logo', 8);
+  api.assets.set('41:1', { name: 'Logo', bytes, hash: sha(bytes) });
+  api.advance();
+  api.intercept = async request => {
+    if (request.kind === 'cdn' && request.ref === '41:1') {
+      await callIpc('projects:remove-file', id, oldPath);
+    }
+  };
+  await hydrate(id);
+  await idle(id);
+  const project = stored(id);
+  assert.ok(project.excludedAssetKeys.includes(logo(project).path));
+  await checkPackage(id, api, ['41:2']);
+});
+
+test('P0 missing or inconsistent document versions cannot authorize cached artwork', async () => {
+  const api = exportFixture();
+  const id = await create(api, 1);
+  await include(id);
+  await hydrate(id);
+  const photo = api.add(1, 'Photo');
+  api.advance();
+  const start = api.requests.length;
+  for (const version of [null, 'other']) {
+    api.documentVersion = version;
+    assert.ok((await preScan(id)).error);
+    assert.ok(!(await callIpcRaw('projects:prepare-package-review', id)).token);
+  }
+  assert.equal(api.requests.slice(start).some(r => r.kind === 'render'), false);
+  delete api.documentVersion;
+  await hydrate(id);
+  await checkPackage(id, api, ['41:1', '41:2', photo]);
+});
+
+test('P0 a cache change while a sibling render downloads cannot be committed as verified', async () => {
+  const api = exportFixture();
+  const id = await create(api, 1);
+  await include(id);
+  await hydrate(id);
+  await idle(id);
+  const original = stored(id).files.find(f => f.figmaNodeId === '41:1');
+  const bytes = png('Revised Logo', 8);
+  api.assets.set('41:1', { name: 'Logo', bytes, hash: sha(bytes) });
+  api.advance();
+  const dir = cache(id);
+  const before = new Set(fs.readdirSync(dir));
+  let replaced = false;
+  api.intercept = async request => {
+    if (request.kind !== 'cdn' || request.ref !== '41:2') return;
+    const next = () => fs.readdirSync(dir).find(name => name.endsWith('.png') && !before.has(name));
+    await waitFor(() => !!next(), 'first render did not reach the cache');
+    fs.writeFileSync(path.join(dir, next()), png('Unverified', 16));
+    replaced = true;
+  };
+  const failure = await preScan(id);
+  assert.ok(replaced && failure.error);
+  assert.equal(stored(id).files.find(f => f.figmaNodeId === '41:1').path, original.path);
+  assert.ok(!(await callIpcRaw('projects:prepare-package-review', id)).token);
+  api.intercept = null;
+  await hydrate(id);
+  await checkPackage(id, api, ['41:1', '41:2']);
+});
+
+test('P0 an edited cache file cannot be substituted after the render has been checked', async () => {
+  const api = exportFixture();
+  const id = await create(api, 1);
+  await include(id);
+  await hydrate(id);
+  const review = await callIpcRaw('projects:prepare-package-review', id);
+  assert.ok(review.token);
+  const output = fs.mkdtempSync(path.join(h.TEST_HOME, 'package-'));
+  try {
+    const row = stored(id).files.find(f => f.figmaNodeId === '41:1');
+    fs.writeFileSync(row.path, png('Unverified', 16));
+    const result = await callIpcRaw('projects:package', id, output, review.token);
+    assert.ok(result.error && !result.success);
+    assert.deepEqual(fs.readdirSync(output), []);
+    assert.ok(!(await callIpcRaw('projects:prepare-package-review', id)).token);
+  } finally {
+    await callIpcRaw('projects:package-review-closed', id, review.token);
+    fs.rmSync(output, { recursive: true, force: true });
+  }
+});
+
+for (const downloaded of [false, true]) {
+  test(`P0 Current Page excludes moved artwork beside a new photo (${downloaded ? 'cached' : 'deferred'})`, async () => {
+    const api = exportFixture();
+    const id = await create(api, 1);
+    await include(id);
+    if (downloaded) await hydrate(id);
+    const before = api.requests.length;
+    const logo = api.pages[0].images.shift();
+    api.pages[1].canvas.children.push(logo);
+    // Figma can still render this ID, but only on the other page.
+    api.render = ids => Object.fromEntries(ids.map(node => [node, `https://cdn.figma.test/${node}.png`]));
+    const photo = api.add(1, 'Photo');
+    api.advance();
+    if (downloaded) {
+      assert.equal((await manual(id)).success, true);
+      await idle(id);
+      // Simulate a cold Package scan with only the saved manifest.
+      forgetSummaries(id);
+    }
+    const start = api.requests.length;
+    await hydrate(id);
+    if (downloaded) assert.ok(api.requests.slice(start).some(r => r.kind === 'page'));
+    await checkPackage(id, api, ['41:2', photo]);
+    assert.ok(!api.requests.slice(before).some(r => r.kind === 'render' && r.ids.split(',').includes(logo.id)));
+    assert.ok(!downloads(api.requests.slice(before)).includes(logo.id));
+    checkScope(id, 1, api);
+  });
+}
+
+for (const n of [0, 1]) {
+  test(`P0 ${n ? page : full} refreshes edited artwork under the same node ID`, async () => {
+    const api = exportFixture();
+    const id = await create(api, n);
+    await include(id);
+    await hydrate(id);
+    const logo = api.pages[0].images[0];
+    const original = stored(id).files.find(f => f.figmaNodeId === logo.id);
+    const start = api.requests.length;
+    const bytes = png('New artwork', 8);
+    if (n) logo.name = 'UpdatedLogo';
+    api.assets.set(logo.id, { name: logo.name, bytes, hash: sha(bytes) });
+    api.advance();
+    if (n) {
+      assert.equal((await manual(id)).success, true);
+      await idle(id);
+    }
+    await hydrate(id);
+    await idle(id);
+    inventory(id, api, ['41:1', '41:2'], { n });
+    const updated = stored(id).files.find(f => f.figmaNodeId === logo.id);
+    assert.equal(updated.fileId, original.fileId);
+    const renders = api.requests.slice(start).filter(r => r.kind === 'render');
+    assert.ok(renders.length > 0 && renders.every(r => r.renderVersion === String(r.version)));
+    const count = downloads(api.requests).length;
+    await hydrate(id);
+    assert.equal(downloads(api.requests).length, count, 'unchanged revision reused verified artwork');
+    await checkPackage(id, api, ['41:1', '41:2']);
+  });
+
   test(`B1 ${n ? page : full} keeps exports when fills take over and retires confirmed removals`, async () => {
     const api = exportFixture();
     const exports = ['41:1', '41:2'];
     const id = await create(api, n);
     const renders = () => api.requests.filter(r => r.kind === 'render').map(r => r.ids);
-    assert.deepEqual(renders(), [exports.join(',')]);
+    assert.deepEqual(renders(), [], 'discovery requires no render request');
     inventory(id, api, exports, { deferred: true, n });
     await include(id);
     await hydrate(id);
     inventory(id, api, exports, { n });
     const paths = stored(id).files.map(row => row.path);
     const rendered = renders();
+    assert.deepEqual(rendered, [exports.join(',')]);
 
-    // Scan Now sees only the new fill. Both export-marked vectors still exist.
+    // Scan Now sees the new fill and both exports without rendering.
     const photo = api.add(1, 'Photo');
     api.advance();
     assert.equal((await manual(id)).success, true);
     await idle(id);
     inventory(id, api, [...exports, photo], { n });
+    assert.deepEqual(renders(), rendered, 'ordinary fill scans still skip the render endpoint');
+    const stale = await callIpcRaw('projects:prepare-package-review', id);
+    assert.ok(stale.error && !stale.token, 'direct Review cannot authorize an older revision');
+    await hydrate(id);
     await checkPackage(id, api, [...exports, photo]);
     await callIpc('projects:start-watching', id);
     await idle(id);
 
-    // Pre-package must still retire a removed fill while renders are skipped.
+    // Pre-package must still retire a removed fill while checking known exports.
     const second = api.add(1, 'Second photo');
     api.advance();
     await hydrate(id);
@@ -461,15 +2026,15 @@ for (const n of [0, 1]) {
     await idle(id);
     inventory(id, api, [...exports, photo], { n });
     exact(await reviewNames(id), names(api, [...exports, photo]), 'review after fill removal');
-    assert.deepEqual(renders(), rendered, 'fill scans skipped the render endpoint');
-    exact(downloads(api.requests), [...exports, photo, second], 'no export downloaded again');
+    assert.deepEqual(renders().slice(rendered.length), Array(3).fill(exports.join(',')), 'one render batch per changed revision');
+    exact(downloads(api.requests), [...exports, photo, ...exports, second, ...exports, ...exports], 'only renders refreshed');
     for (const file of paths) assert.ok(fs.existsSync(file), 'original render cache file survived');
 
-    // Removing the last fill makes the export inventory authoritative again.
+    // Removing the last fill still needs no new render during Scan Now.
     assert.equal(api.remove(1), photo);
     assert.equal((await manual(id)).success, true);
     await idle(id);
-    assert.equal(renders().at(-1), exports.join(','));
+    assert.equal(renders().length, rendered.length + 3);
     inventory(id, api, exports, { n });
     for (const remaining of [['41:1'], []]) {
       api.pages[0].images.pop();
@@ -478,7 +2043,7 @@ for (const n of [0, 1]) {
       await idle(id);
       inventory(id, api, remaining, { n });
     }
-    assert.deepEqual(renders().slice(rendered.length), ['41:1,41:2', '41:1']);
+    assert.deepEqual(renders().slice(rendered.length + 3), ['41:1']);
     checkScope(id, n, api);
   });
 
@@ -861,15 +2426,15 @@ test('Current Page keeps the same lock across sibling-only changes and a rename,
     assert.match(entry.statusReason, /requested-(page|node)-not-found/);
     assert.equal(await status(id), 'blocked');
     assert.match((await preScan(id)).error, /could not securely retrieve all Figma assets/i);
-    // An empty review may still be issued. The transfer block applies to
-    // Package itself, and no asset may appear in that review.
+    // Refuse the empty Review itself, before a token can be issued.
     const review = await callIpcRaw('projects:prepare-package-review', id);
+    assert.equal(review.token, undefined);
+    assert.match(review.error, /could not securely retrieve all Figma assets/i);
     assert.deepEqual(review.files || [], []);
     const output = path.join(h.TEST_HOME, 'blocked-output');
     const packaged = await callIpcRaw('projects:package', id, output, review.token);
-    assert.match(packaged.error, /could not securely retrieve all Figma assets/i);
+    assert.equal(packaged.error, 'package_review_required');
     assert.equal(fs.existsSync(output), false);
-    if (review.token) await callIpcRaw('projects:package-review-closed', id, review.token);
     assert.ok(api.requests.slice(start).every(r => r.kind === 'meta' || (r.kind === 'page' && r.ids === '1:1')));
     inventory(id, api, refs, { n: 1 });
     assert.deepEqual(api.unexpected, []);

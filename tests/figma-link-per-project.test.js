@@ -8316,6 +8316,8 @@ test('fix 6 (Astra r5 High 3): a resume that receives only a 429 keeps the inter
 });
 
 test('fix 6 (Astra r5 High 1): a late render never replaces the bytes of a newer authoritative package scan', async () => {
+  // Seed the synthetic connection when running this case in isolation.
+  if (!testFigmaIdentity) await cleanupProjectsAndTimers();
   storedFigmaToken = null;
   const project = await createLinkedFigmaProject('Synthetic render ordering');
   const render = { ...laneAsset('stable-render'), nodeId: '2:1' };
@@ -8333,20 +8335,32 @@ test('fix 6 (Astra r5 High 1): a late render never replaces the bytes of a newer
   const hold = new Promise(resolve => { release = resolve; });
   let started = false;
   fetchHandler = async rawUrl => {
-    const older = String(rawUrl) === oldUrl;
-    assert.ok(older || String(rawUrl) === newUrl, 'expected a render download');
-    if (older) {
-      started = true;
-      await hold;
-    }
-    return { ok: true, status: 200, buffer: async () => Buffer.from(older ? 'old' : 'newer render'), json: async () => ({}) };
+    assert.equal(String(rawUrl), oldUrl);
+    started = true;
+    await hold;
+    return { ok: true, status: 200, buffer: async () => Buffer.from('old'), json: async () => ({}) };
   };
   const poll = callIpc('figma:scan-project', project.id);
   try {
     await waitForCondition(() => started, 'the older render request is in flight', 3000);
-    nextFigmaScanResult = figmaScanResult([{ ...render, url: newUrl }], [entry]);
+    // The newer scan must actually prove the node belongs to the locked
+    // page at the revision it renders, even with an older download in flight.
+    useRealFigmaAutoTrackScan = true;
+    const requests = [];
+    fetchHandler = metaAndDocument(requests, {
+      '/v1/files/FIG22': () => figmaApiResponse(200, {
+        version: '7', document: { id: '0:0', type: 'DOCUMENT', children: [
+          { id: '1:1', type: 'CANVAS', name: 'Page One', children: [
+            { id: render.nodeId, type: 'VECTOR', name: 'Logo', exportSettings: [{ format: 'PNG' }] },
+          ] },
+        ] },
+      }),
+      '/v1/images/FIG22?ids=2:1&format=png&scale=2&version=7': () => figmaApiResponse(200, { images: { [render.nodeId]: newUrl } }),
+      '/newer-render.png': () => ({ ok: true, status: 200, buffer: async () => Buffer.from('newer render') }),
+    });
     const newer = await callIpc('projects:pre-package-scan', project.id);
     assert.equal(newer.error, undefined);
+    assert.equal(requests.filter(url => url === '/newer-render.png').length, 1);
     const current = await projectById(project.id);
     const row = current.files.find(f => f.figmaAssetIdentity === render.nodeId);
     assert.ok(row, 'the newer scan persisted the render');

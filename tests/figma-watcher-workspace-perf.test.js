@@ -791,6 +791,9 @@ test('Phase 2C Round 2: hydration lookup short-circuits with zero selection/stat
   const context = {
     Array, Set, Map, Promise, Error,
     FIGMA_LOGICAL_FILE_ID_PREFIX: 'figma-asset:',
+    getFigmaAssetDedupKey: file => file.figmaAssetDedupKey,
+    figmaPackageAssetChecks: new Map(),
+    figmaTrackedFileMatchesKey: (entry, key) => entry.key === key,
     isFigmaHydrationAssetSettledForPackage: p => !!p && !['decision-required', 'awaiting-first-scan'].includes(p.assetBaseline?.status),
     createAssetReviewExclusionContext: p => ({ excluded: new Set(p.excludedAssetKeys || []) }),
     isAssetReviewFileExcluded: (_p, file, ctx) => ctx.excluded.has(file.fileId || file.path),
@@ -809,6 +812,7 @@ test('Phase 2C Round 2: hydration lookup short-circuits with zero selection/stat
   vm.runInContext([
     extractTopLevelFunction('isLogicalFigmaAssetFile'),
     extractTopLevelFunction('isDeferredFigmaAssetFile'),
+    extractTopLevelFunction('linkedFigmaRenderId'),
     extractTopLevelFunction('hasPotentialIncludedDeferredFigmaRows'),
     extractTopLevelFunction('findIncludedFigmaRowsNeedingHydration'),
   ].join('\n'), context);
@@ -823,6 +827,13 @@ test('Phase 2C Round 2: hydration lookup short-circuits with zero selection/stat
   // 1. Non-Figma project -> 0 selection calls, 0 stat calls.
   const nonFigma = { id: 'p-local', assetBaseline: settled, files: [{ path: '/a/doc.psd', source: 'lsof' }], excludedAssetKeys: [] };
   assert.deepEqual(await lookupHydrationRows(nonFigma), []);
+  assert.equal(selectionCalls, 0);
+
+  // A previously seen export must wait for the scoped document, even if included.
+  const render = { ...makeDeferred('41:1'), figmaNodeId: '41:1' };
+  assert.deepEqual(await lookupHydrationRows({
+    id: 'p-render', assetBaseline: settled, files: [render], figmaSession: { trackedFiles: [{ key: 'FIG1' }] },
+  }), []);
   assert.equal(selectionCalls, 0);
 
   // 2. Already-hydrated Figma project (including a legacy row whose cache file is missing on disk) -> 0 selection calls, 0 stat calls.
@@ -866,6 +877,9 @@ test('Phase 2C Round 2: hydration lookup short-circuits with zero selection/stat
   assert.equal(selectionCalls, 1);
   assert.equal(statCalls, 0);
   assert.deepEqual(needed.map(f => f.fileId), [incDeferred.fileId]);
+  context.figmaPackageAssetChecks.set(mixed.id, new Map([[incDeferred.figmaAssetDedupKey, { absentPlacement: true }]]));
+  assert.deepEqual(await lookupHydrationRows(mixed), [], 'a confirmed off-page placement cannot be hydrated');
+  assert.equal(statCalls, 0);
 });
 
 test('active watcher duplicate checks use exact paths and never survive replacement, rollback or deletion', t => {

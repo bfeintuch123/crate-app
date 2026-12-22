@@ -666,6 +666,7 @@ function summarizeFigmaDocument(slimRoot, scopeEntry = null, limits = FIGMA_READ
     imageRefs: [],
     refNames: {},
     imageNodeIds: [],
+    exportNodeIds: [],
     nodeNames: {},
     missingNodeIds: [],
     remoteIds: collectRemoteComponentIds(slimRoot.components),
@@ -678,7 +679,7 @@ function summarizeFigmaDocument(slimRoot, scopeEntry = null, limits = FIGMA_READ
 
   const imageRefs = new Set();
   const out = { parser: walker, imageRefs, refNames: summary.refNames,
-    nodeIds: summary.imageNodeIds, nodeNames: summary.nodeNames };
+    nodeIds: summary.imageNodeIds, exportNodeIds: summary.exportNodeIds, nodeNames: summary.nodeNames };
   if (index) {
     const missing = new Set();
     const onPage = index.collectScope(scopedRoot, { ...out, missing }, requestedNodeId);

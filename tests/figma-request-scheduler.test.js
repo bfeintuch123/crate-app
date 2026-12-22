@@ -3654,10 +3654,21 @@ function schedulerCases() {
         learnPolicy({ seat: 'high', plans: { [key]: 'pro', [peer]: 'pro' } });
         const initialRequests = [`/v1/files/${key}/meta`, `/v1/files/${key}`];
         const followUp = recovery === 'Tier 1 render'
-          ? `/v1/images/${key}?ids=2:1&format=png&scale=2`
+          ? `/v1/images/${key}?ids=2:1&format=png&scale=2&version=${api.version}`
           : `/v1/files/${key}/images`;
+        // Scan Now records exports without sending a render request.
+        // Exercise the actual deferred lookup under the same dispatch gate.
+        const resolveDeferred = async () => {
+          if (recovery !== 'Tier 1 render') return;
+          assert.deepEqual(apiOnly(requests), initialRequests);
+          const { FigmaParser } = require('../parsers/figma');
+          await new FigmaParser().refreshFigmaAssetUrls([
+            { figmaFileKey: key, nodeId: '2:1', renderVersion: api.version },
+          ], 'synthetic-figma-token');
+        };
         await withFrozenClock(async () => {
           await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
+          await resolveDeferred();
           assert.deepEqual(apiOnly(requests), [...initialRequests, followUp], 'the no-wait control needs the follow-up');
         });
 
@@ -3666,9 +3677,13 @@ function schedulerCases() {
         startWait = true;
         await withFrozenClock(async () => {
           await metadataTestHooks.runFigmaPollWithTrigger(projectId, activationToken, 'manual');
+          await resolveDeferred();
           assert.equal(learnedWait, Date.now() + 120000, 'the wait arrived after the document started');
           assert.deepEqual(apiOnly(requests), initialRequests, 'the next API send must stop at the live wait');
-          assert.equal(metadataTestHooks.getFigmaRateLimitRetryAt(projectId), learnedWait);
+          // An inventory-only scan has no refused send to record locally.
+          // The project must still inherit the exact plan deadline.
+          const project = storeInstance.data.projects.find(item => item.id === projectId);
+          assert.equal(metadataTestHooks.getFigmaRateLimitRetryAt(projectId, project), learnedWait);
         }, 20 * MINUTE);
       });
     });
@@ -4881,13 +4896,23 @@ function schedulerCases() {
         api.version = String(Number(api.version) + 1);
         const rowsBefore = JSON.stringify(metadataTestHooks.figmaScanStateRowsForTest(projectId));
         const timingsBefore = metadataTestHooks.figmaPrePackageRecordTimingsForTest().length;
+        // One click follows the same bounded progress replies as the
+        // renderer. Never retry errors or accept a stopped import.
+        const scanForClick = async () => {
+          let result;
+          do {
+            result = await callIpcRaw('projects:pre-package-scan', projectId);
+            assert.ok(result && !result.error, result?.error);
+          } while (['started', 'running'].includes(result.figmaImport?.outcome));
+          assert.equal(result.figmaImport, undefined);
+        };
         requests.length = 0;
-        await callIpcRaw('projects:pre-package-scan', projectId);
+        await scanForClick();
         assert.ok(tier1For(requests, key).length >= 1, `the first click read the changed version: ${JSON.stringify(apiOnly(requests))}`);
         assert.notEqual(JSON.stringify(metadataTestHooks.figmaScanStateRowsForTest(projectId)), rowsBefore, 'the read was recorded (P-3)');
         assert.equal(metadataTestHooks.figmaPrePackageRecordTimingsForTest().length, timingsBefore + 1, 'in one record turn (T-SPD reads its duration)');
         requests.length = 0;
-        await callIpcRaw('projects:pre-package-scan', projectId);
+        await scanForClick();
         assert.deepEqual(tier1For(requests, key), [], `the second click reads no document: ${JSON.stringify(apiOnly(requests))}`);
         // Quick Package control (#385): no Figma send, no row written.
         const rowsNow = JSON.stringify(metadataTestHooks.figmaScanStateRowsForTest(projectId));
