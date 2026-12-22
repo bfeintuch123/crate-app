@@ -2,7 +2,7 @@
 const { test } = require('node:test');
 const assert = require('./bounded-assert');
 const path = require('node:path');
-const { AccountSession, parseCallback } = require('../account-session');
+const { AccountSession, OFFLINE_ALLOWANCE_MS, parseCallback } = require('../account-session');
 const { loadAccountConfig, CALLBACK, CALLBACK_SCHEME } = require('../account-config');
 const identity = { id: '12345678-1234-1234-1234-123456789abc', email: 'pilot@example.test', name: 'Pilot', methods: ['google'], verified: true };
 const config = loadAccountConfig({ CRATE_ACCOUNT_PROVIDER_URL: 'https://project.supabase.co', CRATE_ACCOUNT_WEB_ORIGIN: 'https://accounts.example.test', CRATE_ACCOUNT_CLIENT_ID: 'test-client', CRATE_ACCOUNT_PUBLIC_KEY: 'sb_publishable_synthetic_test_key_123' });
@@ -82,14 +82,87 @@ test('account access requires verified tokens; cancellation and cached identity 
   assert.equal(f.session.snapshot().state,'offline');
   assert.equal(f.session.snapshot().canUseWorkspace,false);
 });
-test('a transient outage can retain only a still-valid verified session; expiry and logout lock immediately', async t => {
+test('an outage keeps a verified account working for the offline allowance only; logout locks immediately', async t => {
   const f = fixture(t); await login(f);
   assert.equal(f.session.snapshot().canUseWorkspace,true);
   f.provider.refresh = async () => { throw {kind:'offline'}; };
   await f.session.refresh();
   assert.equal(f.session.snapshot().canUseWorkspace,true);
   f.session.now = () => f.session.accessExpiresAt + 1;
+  assert.equal(f.session.snapshot().canUseWorkspace,true);
+  const checked = f.saved().verifiedAt;
+  f.session.now = () => checked + OFFLINE_ALLOWANCE_MS;
   assert.equal(f.session.snapshot().canUseWorkspace,false);
+  f.session.now = () => checked + 1;
+  assert.equal(f.session.snapshot().canUseWorkspace,true);
   await f.session.logout();
   assert.equal(f.session.snapshot().canUseWorkspace,false);
+});
+// The next launch: a new session that has only what the last one saved.
+function relaunch(t, f, at) {
+  const session = new AccountSession({ config, provider: f.provider, credentials: f.credentials, openExternal: async () => {}, now: () => at });
+  t.after(() => session.shutdown());
+  return session;
+}
+const DAY = 24 * 60 * 60 * 1000;
+test('starting without internet opens the workspace within seven days of the last online check', async t => {
+  const f = fixture(t); await login(f); const checked = f.saved().verifiedAt;
+  assert.equal(OFFLINE_ALLOWANCE_MS, 7 * DAY);
+  f.provider.refresh = async () => { throw {kind:'offline'}; };
+  for (const [at, allowed, message] of [
+    [checked + 60000, true, /within 7 days/], [checked + 6.5 * DAY, true, /within 1 day /],
+    [checked + 7 * DAY, false, /Connect to the internet to verify/], [checked + 400 * DAY, false, /Connect to the internet to verify/],
+    // A clock set back does not buy time; one corrected by a few minutes costs none.
+    [checked - DAY, false, /Connect to the internet to verify/], [checked - 60000, true, /within 7 days/],
+  ]) {
+    const session = relaunch(t, f, at), seen = [];
+    session.on('change', snapshot => seen.push([snapshot.state, snapshot.canUseWorkspace]));
+    await session.restore();
+    assert.deepEqual(seen, [['checking', false], ['offline', allowed]]);
+    assert.match(session.snapshot().message, message);
+  }
+  // Offline time is never extended by being offline.
+  assert.equal(f.saved().verifiedAt, checked);
+  // Back online: a completed check starts a new allowance.
+  f.provider.refresh = async () => f.tokens;
+  const online = relaunch(t, f, checked + 3 * DAY); await online.restore();
+  assert.equal(online.snapshot().state, 'signed_in'); assert.equal(f.saved().verifiedAt, checked + 3 * DAY);
+});
+test('a refusal, an answer that cannot be trusted, or a sign-in saved without a check time gets no offline time', async t => {
+  const refused = fixture(t); await login(refused);
+  refused.provider.refresh = async () => { throw {kind:'expired'}; };
+  await refused.session.refresh();
+  assert.equal(refused.session.snapshot().canUseWorkspace, false); assert.equal(refused.saved(), null);
+
+  const suspicious = fixture(t); await login(suspicious); const checked = suspicious.saved().verifiedAt;
+  suspicious.session.now = () => checked + DAY;
+  suspicious.provider.me = async () => ({ ...identity, id: '87654321-1234-1234-1234-123456789abc' });
+  await suspicious.session.refresh();
+  assert.equal(suspicious.session.snapshot().canUseWorkspace, false);
+  // Going offline afterwards does not hide it; a good check does.
+  suspicious.provider.refresh = async () => { throw {kind:'offline'}; };
+  await suspicious.session.refresh(); assert.equal(suspicious.session.snapshot().canUseWorkspace, false);
+  suspicious.provider.refresh = async () => suspicious.tokens; suspicious.provider.me = async () => identity;
+  suspicious.provider.validate = async () => ({ subject: identity.id, expiresAt: checked + 2 * DAY });
+  await suspicious.session.refresh(); assert.equal(suspicious.session.snapshot().state, 'signed_in');
+
+  for (const verifiedAt of [undefined, null, '1', NaN, Infinity]) {
+    const old = fixture(t); await login(old); old.credentials.write({ ...old.saved(), verifiedAt });
+    old.provider.refresh = async () => { throw {kind:'offline'}; };
+    const session = relaunch(t, old, Date.now()); await session.restore();
+    assert.equal(session.snapshot().canUseWorkspace, false, String(verifiedAt));
+  }
+});
+test('waking after the session expired does not interrupt work, and canceling a new sign-in offline returns to it', async t => {
+  const f = fixture(t); await login(f); const checked = f.saved().verifiedAt, seen = [];
+  f.session.on('change', snapshot => seen.push([snapshot.state, snapshot.canUseWorkspace]));
+  f.session.now = () => checked + DAY;
+  assert.equal(f.session.canUseWorkspace(), true, 'before any timer or check has run');
+  f.provider.validate = async () => ({ subject: identity.id, expiresAt: checked + 2 * DAY });
+  await f.session.refresh(); assert.deepEqual(seen, [['signed_in', true]]);
+  f.provider.refresh = async () => { throw {kind:'offline'}; };
+  f.session.now = () => checked + 3 * DAY;
+  await f.session.begin(); assert.equal(f.session.snapshot().canUseWorkspace, false);
+  f.session.cancel(); assert.equal(f.session.snapshot().canUseWorkspace, true);
+  assert.ok(f.session.refreshTimer.hasRef() === false && f.session.refreshTimer._destroyed !== true, 'and Crate keeps trying to reconnect');
 });

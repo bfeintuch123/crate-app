@@ -1,6 +1,7 @@
 const {test}=require('node:test'),assert=require('./bounded-assert'),fs=require('node:fs'),vm=require('node:vm');
 const root=require('node:path').resolve(__dirname,'..');
 const { CALLBACK } = require(root+'/account-config');
+const { OFFLINE_ALLOWANCE_MS } = require(root+'/account-session');
 function gate(){let resolve;const promise=new Promise(r=>resolve=r);return{resolve,promise};}
 const A='11111111-1111-4111-8111-111111111111', B='22222222-2222-4222-8222-222222222222';
 const ident=id=>({id,email:(id===A?'a':'b')+'@example.test',verified:true,methods:['google']});
@@ -34,12 +35,13 @@ test('regression: old access expiry must not replace completed logout with offli
 });
 
 test('old expiry is inert while waiting; cancel rearms only a still-valid session',async()=>{
+ const over=OFFLINE_ALLOWANCE_MS;
  for(const expired of [false,true]) {
   const f=fixture();await f.session.begin();await f.session.callback(f.cb(A));const oldExpiry=f.session.accessTimer;
-  await f.session.begin();f.tick(expired?101:50);oldExpiry.fn();assert.equal(f.session.snapshot().state,'waiting');
+  await f.session.begin();f.tick(expired?over:50);oldExpiry.fn();assert.equal(f.session.snapshot().state,'waiting');
   f.session.cancel();assert.equal(f.session.snapshot().canUseWorkspace,!expired);
   if(expired) assert.equal(f.session.accessTimer,null);
-  else {const rearmed=f.session.accessTimer;assert.notEqual(rearmed,oldExpiry);assert.equal(f.isScheduled(rearmed),true);f.tick(101);rearmed.fn();assert.equal(f.session.snapshot().canUseWorkspace,false);assert.match(f.session.snapshot().message,/needs to be checked/);}
+  else {const rearmed=f.session.accessTimer;assert.notEqual(rearmed,oldExpiry);assert.equal(f.isScheduled(rearmed),true);f.tick(101);rearmed.fn();assert.equal(f.session.snapshot().canUseWorkspace,true);assert.match(f.session.snapshot().message,/keep working offline/);f.tick(over);rearmed.fn();assert.equal(f.session.snapshot().canUseWorkspace,false);assert.match(f.session.snapshot().message,/needs to be checked/);}
   f.session.shutdown();
  }
 });
@@ -63,7 +65,9 @@ test('verification exclusion is independent of the display label',async()=>{
 test('rotation followed by backend outage retains expiry for the old verified access token',async()=>{
  const f=fixture();await f.session.begin();await f.session.callback(f.cb(A));const expiry=f.session.accessTimer;
  f.provider.me=async()=>{throw {kind:'offline'};};await f.session.refresh();assert.equal(f.session.snapshot().canUseWorkspace,true);
- f.tick(101);expiry.fn();assert.equal(f.session.snapshot().canUseWorkspace,false);assert.match(f.session.snapshot().message,/needs to be checked/);f.session.shutdown();
+ // The interrupted check is not a completed one: the allowance still runs from the sign-in.
+ assert.equal(f.saved().verifiedAt,0);f.tick(OFFLINE_ALLOWANCE_MS-1);expiry.fn();assert.equal(f.session.snapshot().canUseWorkspace,true);
+ f.tick(OFFLINE_ALLOWANCE_MS);expiry.fn();assert.equal(f.session.snapshot().canUseWorkspace,false);assert.match(f.session.snapshot().message,/needs to be checked/);f.session.shutdown();
 });
 
 for (const phase of ['waiting', 'exchange', 'validate', 'me']) {
@@ -120,7 +124,7 @@ for (const phase of ['waiting', 'exchange', 'validate', 'me']) {
 test('cancel does not schedule renewal or grant access for expired or signed-out sessions', async () => {
  for (const state of ['expired', 'signed_out']) {
   const f = fixture(); let calls = 0;
-  if (state === 'expired') { await f.session.begin(); await f.session.callback(f.cb(A)); f.tick(101); }
+  if (state === 'expired') { await f.session.begin(); await f.session.callback(f.cb(A)); f.tick(OFFLINE_ALLOWANCE_MS); }
   await f.session.begin(); f.session.cancel();
   f.provider.refresh = async () => { calls++; return f.tokens(A); };
   assert.equal(f.session.snapshot().canUseWorkspace, false);

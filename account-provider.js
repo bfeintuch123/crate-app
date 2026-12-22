@@ -19,7 +19,8 @@ function createAccountProvider(config, fetch = globalThis.fetch) {
   async function validate(tokens, { nonce, subject } = {}) {
     if (tokens.token_type?.toLowerCase() !== 'bearer' || typeof tokens.refresh_token !== 'string' || !tokens.refresh_token || tokens.refresh_token.length > 16384) throw authError('invalid_response');
     const { createRemoteJWKSet, jwtVerify, customFetch } = await import('jose');
-    keys ||= createRemoteJWKSet(new URL(`${config.issuer}/.well-known/jwks.json`), { timeoutDuration: 15000, [customFetch]: fetch });
+    keys ||= createRemoteJWKSet(new URL(`${config.issuer}/.well-known/jwks.json`), { timeoutDuration: 15000,
+      [customFetch]: (...args) => fetch(...args).catch(() => { throw authError('offline'); }) });
     const options = { issuer: config.issuer, algorithms: ['RS256', 'ES256'], requiredClaims: ['exp','iat','sub'] };
     const { payload } = await jwtVerify(tokens.access_token, keys, { ...options, audience: 'authenticated' });
     if (payload.client_id !== config.clientId || !payload.session_id || (subject && payload.sub !== subject)) throw authError('invalid_response');

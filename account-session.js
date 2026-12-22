@@ -3,6 +3,12 @@ const crypto = require('node:crypto');
 const { EventEmitter } = require('node:events');
 const { CALLBACK } = require('./account-config');
 const ATTEMPT_MS = 10 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+// How long a verified account keeps its workspace, counted from its last
+// successful online check, while the server cannot be reached.
+const OFFLINE_ALLOWANCE_MS = 7 * DAY_MS;
+// A clock corrected by a few minutes after a check is not a clock set back.
+const CLOCK_TOLERANCE_MS = 5 * 60 * 1000;
 const random = () => crypto.randomBytes(32).toString('base64url');
 function parseCallback(input) {
   if (typeof input !== 'string' || input.length > 8192 || !input.startsWith(`${CALLBACK}?`)) throw Error('invalid_callback');
@@ -25,16 +31,34 @@ class AccountSession extends EventEmitter {
     this.generation = 0; this.pending = null; this.record = null; this.accessToken = null; this.refreshing = null;
     this.accessExpiresAt = 0; this.accessTimer = null; this.verifyingAttempt = null;
     this.revision = 0;
+    // Set by any answer that is neither a success nor an outage. Only a new
+    // successful check clears it, so such an account gets no offline time.
+    this.untrustedAnswer = false;
     this.status = { revision: 0, state: config ? 'signed_out' : 'unconfigured', identity: null, message: '' };
   }
-  canUseWorkspace() { return !!(this.accessToken && this.record && this.now() < this.accessExpiresAt && ['signed_in', 'offline'].includes(this.status.state)); }
+  hasCurrentToken() { return !!(this.accessToken && this.record && this.now() < this.accessExpiresAt); }
+  // When the offline allowance ends, or 0 without one. A refused or signed-out
+  // account has no record, and a record saved by an older version has no check time.
+  offlineUntil() {
+    const verifiedAt = this.record?.verifiedAt;
+    if (this.untrustedAnswer || !Number.isSafeInteger(verifiedAt) || this.now() < verifiedAt - CLOCK_TOLERANCE_MS) return 0;
+    return verifiedAt + OFFLINE_ALLOWANCE_MS;
+  }
+  isWithinOfflineAllowance() { return this.now() < this.offlineUntil(); }
+  canUseWorkspace() { return ['signed_in', 'offline'].includes(this.status.state) && (this.hasCurrentToken() || this.isWithinOfflineAllowance()); }
+  offlineMessage() {
+    if (this.hasCurrentToken()) return 'Account could not be checked online. Your verified session is still valid.';
+    if (!this.isWithinOfflineAllowance()) return 'Connect to the internet to verify your account and continue.';
+    const days = Math.ceil(Math.min(this.offlineUntil() - this.now(), OFFLINE_ALLOWANCE_MS) / DAY_MS);
+    return `You can keep working offline. Connect to the internet within ${days === 1 ? '1 day' : `${days} days`} to check your account.`;
+  }
   snapshot() { return { ...structuredClone(this.status), canUseWorkspace: this.canUseWorkspace() }; }
   authorizeUntil(expiresAt) {
     this.accessExpiresAt = expiresAt; clearTimeout(this.accessTimer);
     const generation = this.generation, accessToken = this.accessToken;
     this.accessTimer = setTimeout(() => {
       if (generation !== this.generation || accessToken !== this.accessToken || expiresAt !== this.accessExpiresAt || this.pending || this.verifyingAttempt) return;
-      if (this.accessToken && this.record && this.now() >= expiresAt) this.publish('offline', 'Your session needs to be checked. Connect to the internet to continue.');
+      if (this.accessToken && this.record && this.now() >= expiresAt) this.publish('offline', this.isWithinOfflineAllowance() ? this.offlineMessage() : 'Your session needs to be checked. Connect to the internet to continue.');
     }, Math.max(1, expiresAt - this.now())); this.accessTimer.unref?.();
   }
   publish(state, message = '', identity = this.status.identity) { this.status = { revision: ++this.revision, state, identity, message }; this.emit('change', this.snapshot()); return this.snapshot(); }
@@ -60,7 +84,7 @@ class AccountSession extends EventEmitter {
     if (this.record && this.accessToken && this.now() < this.accessExpiresAt) {
       this.authorizeUntil(this.accessExpiresAt);
       this.schedule(this.accessExpiresAt);
-    }
+    } else if (this.isWithinOfflineAllowance()) this.schedule(this.now());
     return this.publish(this.record ? 'offline' : 'signed_out', 'Sign-in canceled.');
   }
   async callback(input) {
@@ -81,8 +105,8 @@ class AccountSession extends EventEmitter {
       const identity = sanitizeIdentity(await this.provider.me(tokens.access_token));
       if (generation !== this.generation) return this.snapshot();
       if (identity.id !== verified.subject) throw Error('identity_mismatch');
-      const record = { refreshToken: tokens.refresh_token, identity };
-      this.credentials.write(record); this.record = record; this.accessToken = tokens.access_token;
+      const record = { refreshToken: tokens.refresh_token, identity, verifiedAt: this.now() };
+      this.credentials.write(record); this.record = record; this.accessToken = tokens.access_token; this.untrustedAnswer = false;
       this.authorizeUntil(verified.expiresAt); this.schedule(verified.expiresAt); return this.publish('signed_in', '', identity);
     } catch (_) { if (generation === this.generation) this.publish('error', 'Sign-in could not be verified or saved securely. Start again.'); return this.snapshot(); }
     finally { if (this.verifyingAttempt === attempt) this.verifyingAttempt = null; }
@@ -113,13 +137,14 @@ class AccountSession extends EventEmitter {
         const verified = await this.provider.validate(tokens, { subject: old.identity.id });
         if (!isCurrent()) return this.snapshot();
         // Save rotation before the independent backend request; an outage must not lose it.
-        const rotated = { refreshToken: tokens.refresh_token, identity: old.identity };
+        // The last completed check still counts until this one completes.
+        const rotated = { refreshToken: tokens.refresh_token, identity: old.identity, ...(old.verifiedAt !== undefined && { verifiedAt: old.verifiedAt }) };
         this.credentials.write(rotated); this.record = rotated; expectedRecord = rotated;
         const identity = sanitizeIdentity(await this.provider.me(tokens.access_token));
         if (!isCurrent()) return this.snapshot();
         if (identity.id !== verified.subject) throw Error('identity_mismatch');
-        this.record = { ...rotated, identity }; expectedRecord = this.record; this.credentials.write(this.record);
-        this.accessToken = tokens.access_token; this.authorizeUntil(verified.expiresAt);
+        this.record = { ...rotated, identity, verifiedAt: this.now() }; expectedRecord = this.record; this.credentials.write(this.record);
+        this.untrustedAnswer = false; this.accessToken = tokens.access_token; this.authorizeUntil(verified.expiresAt);
         this.schedule(verified.expiresAt); this.publish('signed_in', '', identity);
       } catch (error) {
         if (!isCurrent()) return this.snapshot();
@@ -127,7 +152,10 @@ class AccountSession extends EventEmitter {
           this.record = null; this.accessToken = null;
           try { this.credentials.clear(); } catch (_) { this.publish('error', 'Sign-in expired and saved credentials could not be removed.', null); return this.snapshot(); }
           this.publish('expired', 'Sign in again to reconnect your account.', null);
-        } else { this.publish('offline', this.canUseWorkspace() ? 'Account could not be checked online. Your verified session is still valid.' : 'Connect to the internet to verify your account and continue.'); this.schedule(this.now() + 120000); }
+        } else {
+          if (error.kind !== 'offline') this.untrustedAnswer = true;
+          this.publish('offline', this.offlineMessage()); this.schedule(this.now() + 120000);
+        }
       }
       return this.snapshot();
     })();
@@ -146,4 +174,4 @@ class AccountSession extends EventEmitter {
   async manage() { if (!this.config || !this.status.identity) return this.snapshot(); const url = new URL('/account', this.config.origin); url.searchParams.set('desktop_account', this.status.identity.id); try { await this.openExternal(url.href); } catch (_) { this.publish(this.status.state, 'Account page could not open. Try again.'); } return this.snapshot(); }
   shutdown() { clearTimeout(this.accessTimer); this.invalidate(); this.accessToken = null; this.record = null; }
 }
-module.exports = { AccountSession, parseCallback, sanitizeIdentity };
+module.exports = { AccountSession, OFFLINE_ALLOWANCE_MS, parseCallback, sanitizeIdentity };
