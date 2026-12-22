@@ -1053,6 +1053,89 @@ test('conflicting duplicate PID identities never exclude PID 42 in either order 
   }
 });
 
+test('startWatching initial scan looks up the stored row only for a linkable document under an active exclusion', async () => {
+  const snippet = extractBetween(
+    '      // Native libproc inventory first (shared 500 ms snapshot); /bin/ps otherwise.',
+    '        if (snapshotResult) sendProjectFileStateToRenderer(projectId, activationToken);'
+  );
+  const desktop = name => `${HOME}/Desktop/${name}`;
+  const images = Array.from({ length: 200 }, (_, n) => desktop(`image-${n}.png`));
+  const kept = desktop('kept.ai');
+  const excluded = desktop('excluded.ai');
+  const photoshop = desktop('photo.psd');
+  // The documents sit at the end, so finding one walks every row before it.
+  const rows = [...images, photoshop, kept, excluded].map(file => ({ path: file, source: 'manual-browse' }));
+  const open = [...images.slice(-40), photoshop, kept, excluded];
+
+  async function run(exclusionActive) {
+    let lookups = 0;
+    const linkScans = [];
+    const staged = [];
+    const snapshotDesignFiles = [];
+    const project = { id: 'proj-1', files: rows.map(row => ({ ...row })), pendingFiles: [] };
+    const context = {
+      path,
+      os: { homedir: () => HOME },
+      // Every document that reaches the linked-file scan is checked here first.
+      fs: { existsSync: file => { linkScans.push(file); return false; } },
+      canUseNativeProcessWatcher: () => true,
+      canUseHardenedProcessFallback: () => true,
+      isActiveWatchingProject: () => true,
+      getFreshActiveWatchingProject: () => project,
+      initialWatcherOperation: { current: () => true },
+      getNativeOpenFileExtensions: () => ['.png'],
+      getNormalizedPathSet: files => new Set((files || []).map(f => f.path)),
+      isExclusionRuleActive: () => exclusionActive,
+      getWorkingSourceMembership: () => ({ excluded }),
+      isUnretainedExcludedScanSource: (membership, row) => row?.path === membership.excluded,
+      isScanOnSaveEmbeddedPsdFile: () => false,
+      newProjectAtActivation: false,
+      deduplicateFiles: files => files,
+      normalizeTrackedFilePath: file => { lookups++; return String(file || ''); },
+      stageLiveObservedFile: (_project, entry) => { staged.push(entry.path); return { changed: false }; },
+      buildAutoCaptureFileEntry: (filePath, source, extra) => ({ path: filePath, source, ...extra }),
+      LIVE_CAPTURE_STATES: { PENDING: 'pending' },
+      LIVE_CAPTURE_DECISIONS: { DIRECT_ADD: 'direct-add', PENDING_CANDIDATE: 'pending-candidate' },
+      snapshotDesignFiles,
+      mutateProject: (_id, fn) => fn(project),
+      nativeWatcherBridge: {
+        getNativeRunningDesignApps: async (keywords, timeoutMs) =>
+          queryRealBridge(keywords, timeoutMs, [{ pid: 42, name: FIGMA_AGENT_APPS_CMD }]),
+        pollNativeOpenFilesPartial: async () => ({
+          retryPids: [], lsofText: 'p42\n' + open.map(file => `tREG\nn${file}\n`).join(''),
+        }),
+      },
+    };
+    vm.createContext(context);
+    vm.runInContext([
+      extractTopLevelConst('SCAN_ON_OPEN_EXTENSIONS', ']);'),
+      extractTopLevelConst('DESIGN_FILE_EXTENSIONS', ']);'),
+      extractTopLevelConst('PRIMARY_DESIGN_EXTENSIONS', ']);'),
+      processEligibilityDefinitions(),
+      `async function runInitialSnapshot(projectId, activationToken) {
+        ${snippet}
+          }
+        }
+      }`,
+    ].join('\n'), context);
+    await context.runInitialSnapshot('proj-1', 1);
+    assert.deepEqual(staged, [], 'every open file is already in the project');
+    assert.deepEqual(project.files, rows);
+    return { lookups, linkScans, snapshotDesignFiles };
+  }
+
+  const plain = await run(false);
+  assert.deepEqual(plain.linkScans, [kept, excluded]);
+  assert.equal(plain.lookups, open.length, 'one lookup per open file, none per stored row');
+
+  const ruled = await run(true);
+  assert.deepEqual(ruled.linkScans, [kept], 'an excluded document stays out of the linked-file scan');
+  assert.ok(ruled.lookups <= open.length + 2 * rows.length, `only the two documents walk the rows: ${ruled.lookups}`);
+  // The scan-on-open queue does not depend on either condition.
+  assert.deepEqual(plain.snapshotDesignFiles, [photoshop, kept, excluded]);
+  assert.deepEqual(ruled.snapshotDesignFiles, plain.snapshotDesignFiles);
+});
+
 test('pollLsofForProjectCore B2 regression: retained native editors (FigmaAgent - Helper, trailing-space path, & fallback-name PID) keep figma appFamily and per-PID provenance', async () => {
   const h = createFullLsofHarness({ useNative: true });
   const fileA = `${HOME}/Desktop/screen-a.fig`;

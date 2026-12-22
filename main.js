@@ -35615,7 +35615,11 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
             }
 
             if (sourceAcceptedBefore) {
-              const acceptedRow = project.files.find(row => !isScanOnSaveEmbeddedPsdFile(row) && normalizeTrackedFilePath(row.path) === normalizedFilePath);
+              // Finding the row resolves project paths one by one. Only a linkable
+              // document in a project with an active exclusion needs it.
+              const acceptedRow = snapshotMembership && LINKABLE_EXTS_SNAPSHOT.has(ext)
+                ? project.files.find(row => !isScanOnSaveEmbeddedPsdFile(row) && normalizeTrackedFilePath(row.path) === normalizedFilePath)
+                : null;
               if (LINKABLE_EXTS_SNAPSHOT.has(ext) && !(snapshotMembership && isUnretainedExcludedScanSource(snapshotMembership, acceptedRow))) {
                 linkableForParse.push({
                   path: filePath,
