@@ -251,23 +251,26 @@ function openMissing(t, excludes) {
   });
 }
 
-test('live links: a missing file that comes back during a file read is matched in the same check', async t => {
-  const { watcher, document, other, missing, alias, added } = openMissing(t, true);
-  const found = path.join(path.dirname(missing), 'found.png');
-  fs.writeFileSync(found, 'back again');
-  const realLstat = fs.lstatSync;
-  let reads = 0;
-  // The excluded image makes each new link's contents be read.
-  t.mock.method(fs, 'lstatSync', (file, options) => {
-    if (file === added && reads++ === 0) fs.symlinkSync(found, missing);
-    return realLstat(file, options);
+for (const others of [1, 0]) {
+  test(`live links: a missing file that comes back during a file read is matched in the same check (${others + 1} links)`, async t => {
+    const { watcher, document, other, missing, alias, added } = openMissing(t, true);
+    const found = path.join(path.dirname(missing), 'found.png');
+    fs.writeFileSync(found, 'back again');
+    const { link } = reported('indesign', document, false);
+    const links = [added, found].slice(1 - others);
+    const realLstat = fs.lstatSync;
+    let reads = 0;
+    // The excluded image makes each new link's contents be read.
+    t.mock.method(fs, 'lstatSync', (file, options) => {
+      if (file === links[0] && reads++ === 0) fs.symlinkSync(found, missing);
+      return realLstat(file, options);
+    });
+    await watcher.liveLinks(links.map(link));
+    assert.ok(reads > 0);
+    assert.deepEqual(watcher.project().files.map(file => file.path), [document, alias, other, ...links.slice(0, others)]);
+    assert.deepEqual(watcher.project().pendingFiles, []);
   });
-  const { link } = reported('indesign', document, false);
-  await watcher.liveLinks([link(added), link(found)]);
-  assert.ok(reads > 0);
-  assert.deepEqual(watcher.project().files.map(file => file.path), [document, alias, other, added]);
-  assert.deepEqual(watcher.project().pendingFiles, []);
-});
+}
 
 test('live links: a missing file that comes back between two checks is matched in the next one', async t => {
   const { watcher, document, other, missing, alias, added } = openMissing(t, false);
@@ -293,4 +296,79 @@ test('live links: a lookup that fails once is tried again before a link is match
   assert.ok(calls >= 2);
   assert.deepEqual(watcher.project().files.map(file => file.path), [document, alias, other]);
   assert.deepEqual(watcher.project().pendingFiles, []);
+});
+
+// A check that has looked a missing file up twice keeps the answer until it
+// saves. These bring the file back during the check. What is stored must match
+// a check where the file was there all along: the next one would not repair it.
+function lookups(t, file, onLookup) {
+  const realpath = fs.realpathSync.native;
+  let count = 0;
+  t.mock.method(fs.realpathSync, 'native', (asked, ...args) => {
+    if (asked !== file) return realpath(asked, ...args);
+    try { return realpath(asked, ...args); } finally { onLookup(++count); }
+  });
+  return () => count;
+}
+
+for (const app of ['indesign', 'illustrator']) {
+  for (const modified of [false, true]) {
+    test(`live links: a missing ${app} file that comes back during a check is not added twice (${modified ? 'unsaved' : 'saved'})`, async t => {
+      // The link is looked up afresh each time, and always before the save.
+      const checkTwice = async returnsAt => {
+        const { watcher, document, missing, alias, target } = open(t, ({ folder, write, row }) => {
+          const document = write(app === 'indesign' ? 'layout.indd' : 'art.ai');
+          const missing = path.join(folder, 'links', 'mount.png');
+          const alias = path.join(folder, 'alias.png');
+          fs.symlinkSync(missing, alias);
+          return { document, missing, alias, target: write('links/target.png'), files: [row(document), row(alias)] };
+        });
+        if (app === 'illustrator') watcher.illustratorDocuments({ before: [], after: [document] });
+        const { document: opened, link } = reported(app, document, modified);
+        const back = () => fs.symlinkSync(target, missing);
+        if (!returnsAt) back();
+        const count = lookups(t, target, n => { if (n === returnsAt) back(); });
+        const records = [opened, { ...link(target), forcePending: modified }];
+        await watcher.liveLinks(records);
+        const looked = count();
+        for (let check = 0; check < 2; check++) {
+          const project = watcher.project();
+          assert.deepEqual(project.files.map(file => file.path), [document, alias], `back at lookup ${returnsAt}`);
+          assert.deepEqual(project.pendingFiles.map(file => file.path), [], `back at lookup ${returnsAt}`);
+          await watcher.liveLinks(records);
+        }
+        t.mock.restoreAll();
+        assert.equal(watcher.counts().errors, 0);
+        return looked;
+      };
+      const all = await checkTwice(0);
+      assert.ok(all > 1);
+      for (let n = 1; n <= all; n++) await checkTwice(n);
+    });
+  }
+}
+
+test('live links: a missing file that comes back during a check does not cost another file its place', async t => {
+  for (const failures of [1, 2]) {
+    const { watcher, document, missing, alias, other, added } = open(t, ({ folder, write, row }) => {
+      const document = write('layout.indd');
+      const missing = path.join(folder, 'links', 'photo.png');
+      const alias = path.join(folder, 'Logo.png');
+      fs.symlinkSync(missing, alias);
+      // Only a case-sensitive volume can hold both names.
+      const other = path.join(folder, 'logo.png');
+      const separate = !fs.lstatSync(other, { throwIfNoEntry: false });
+      if (separate) fs.writeFileSync(other, 'another file');
+      return { document, missing, alias, other: separate && other, added: write('links/added.png'),
+        files: [document, alias, ...(separate ? [other] : [])].map(file => row(file)) };
+    });
+    if (!other) return t.skip('this volume ignores upper and lower case');
+    const { link } = reported('indesign', document, false);
+    const count = lookups(t, alias, n => { if (n === failures) fs.writeFileSync(missing, 'back again'); });
+    await watcher.liveLinks([link(added)]);
+    assert.ok(count() > failures);
+    t.mock.restoreAll();
+    assert.deepEqual(watcher.project().files.map(file => file.path), [document, alias, other, added]);
+    assert.deepEqual(watcher.project().pendingFiles, []);
+  }
 });

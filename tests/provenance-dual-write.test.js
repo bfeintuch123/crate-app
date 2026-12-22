@@ -30438,6 +30438,41 @@ test('active watch retries a failed lookup in the same poll and preserves the ac
     assert.deepEqual(state.pendingFiles.map(f => f.path), [unrelated]);
   }));
 
+for (const channel of ['inventory', 'spotlight']) for (const failures of [1, 2]) {
+  // A poll that looked a missing file up twice keeps the answer until it saves.
+  test('active watch matches a file that comes back after ' + failures + ' failed lookups in a ' + channel + ' poll', () =>
+    withActiveWatchTestStore('File comes back', ['alias.png'], async ({ db, id, rows, token, write }) => {
+      const alias = rows[0].path;
+      const target = write('Desktop/known', 'target.png');
+      const mount = path.join(path.dirname(alias), 'mount.png');
+      fs.unlinkSync(alias);
+      fs.symlinkSync(mount, alias);
+      const handles = [];
+      const poll = installActiveWatchInventory(id, token, handles);
+      await poll.inventory(); // Establish that a design application is running.
+      const unrelated = write('Desktop/known', 'new.png');
+      handles.push(target, unrelated);
+      const realpath = fs.realpathSync.native;
+      let failed = 0;
+      try {
+        fs.realpathSync.native = (file, ...args) => {
+          try { return realpath(file, ...args); } catch (error) {
+            if (file === alias && ++failed === failures) fs.symlinkSync(target, mount);
+            throw error;
+          }
+        };
+        // Later polls skip a stored path by its spelling, so the first must be right.
+        for (let i = 0; i < 2; i++) {
+          await poll[channel]();
+          const state = db.getProjectById(id);
+          assert.deepEqual(state.files.map(f => f.path), [alias]);
+          assert.deepEqual(state.pendingFiles.map(f => f.path), [unrelated]);
+        }
+      } finally { fs.realpathSync.native = realpath; }
+      assert.equal(failed, failures);
+    }));
+}
+
 test('active watch resolves linked rows once per observer write even with acceptance history', () =>
   withActiveWatchTestStore('Linked paths', Array.from({ length: 49 }, (_, i) => i + '.png'),
     async ({ db, id, token, rows, write }) => {
