@@ -54,13 +54,16 @@ const reported = (app, document, modified) => ({
 
 const LINKS = 30;
 const ROWS = 200;
-for (const [name, app, inProject, modified, ext, excluded] of [
+for (const [name, app, inProject, modified, ext, excluded, missing = 0] of [
   ['links already in the project', 'indesign', true, false, '.png', 0],
   ['Illustrator links already in the project', 'illustrator', true, false, '.png', 0],
   ['new links of a saved document', 'indesign', false, false, '.png', 0],
   ['new links of an unsaved document', 'indesign', false, true, '.png', 0],
   ['placed Photoshop files', 'indesign', true, false, '.psd', 0],
   ['a project with excluded images', 'indesign', true, false, '.png', 20],
+  ['a project with missing files', 'indesign', true, false, '.png', 0, 160],
+  ['an Illustrator project with missing files', 'illustrator', true, false, '.png', 0, 160],
+  ['new links in a project with missing files', 'indesign', false, false, '.png', 0, 160],
 ]) {
   test(`live links: ${name} do not look up the whole project once per link`, async t => {
     const { watcher, document, links, rows } = open(t, ({ write, row }) => {
@@ -68,6 +71,7 @@ for (const [name, app, inProject, modified, ext, excluded] of [
       const images = Array.from({ length: ROWS }, (_, n) => write(`${n}${n < LINKS ? ext : '.png'}`));
       const links = inProject ? images.slice(0, LINKS)
         : Array.from({ length: LINKS }, (_, n) => write(`links/new-${n}.png`));
+      for (const image of images.slice(ROWS - missing)) fs.unlinkSync(image);
       return { document, links, rows: [document, ...images], files: [document, ...images].map(file => row(file)),
         project: { excludedAssetKeys: images.slice(ROWS - excluded) } };
     });
@@ -232,4 +236,45 @@ test('live links: an Illustrator document open before Watch stays out when its a
   const project = state.watcher.project();
   assert.deepEqual(project.files.map(file => file.path), [state.alias, state.added]);
   assert.deepEqual(project.pendingFiles, []);
+});
+
+// The project's row is an alias to a file that is missing when a check starts.
+function openMissing(t, excludes) {
+  return open(t, ({ folder, write, row }) => {
+    const document = write('layout.indd');
+    const other = write('other.png');
+    const missing = path.join(folder, 'links', 'missing.png');
+    const alias = path.join(folder, 'alias.png');
+    fs.symlinkSync(missing, alias);
+    return { document, other, missing, alias, added: write('links/added.png'),
+      files: [row(document), row(alias), row(other)], project: { excludedAssetKeys: excludes ? [other] : [] } };
+  });
+}
+
+test('live links: a missing file that comes back during a file read is matched in the same check', async t => {
+  const { watcher, document, other, missing, alias, added } = openMissing(t, true);
+  const found = path.join(path.dirname(missing), 'found.png');
+  fs.writeFileSync(found, 'back again');
+  const realLstat = fs.lstatSync;
+  let reads = 0;
+  // The excluded image makes each new link's contents be read.
+  t.mock.method(fs, 'lstatSync', (file, options) => {
+    if (file === added && reads++ === 0) fs.symlinkSync(found, missing);
+    return realLstat(file, options);
+  });
+  const { link } = reported('indesign', document, false);
+  await watcher.liveLinks([link(added), link(found)]);
+  assert.ok(reads > 0);
+  assert.deepEqual(watcher.project().files.map(file => file.path), [document, alias, other, added]);
+  assert.deepEqual(watcher.project().pendingFiles, []);
+});
+
+test('live links: a missing file that comes back between two checks is matched in the next one', async t => {
+  const { watcher, document, other, missing, alias, added } = openMissing(t, false);
+  const { link } = reported('indesign', document, false);
+  await watcher.liveLinks([link(added)]);
+  fs.writeFileSync(missing, 'back again');
+  await watcher.liveLinks([link(added), link(missing)]);
+  assert.deepEqual(watcher.project().files.map(file => file.path), [document, alias, other, added]);
+  assert.deepEqual(watcher.project().pendingFiles, []);
 });

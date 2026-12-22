@@ -1082,7 +1082,9 @@ function normalizeTrackedFilePath(filePath, watcherPaths = null) {
   const memo = normalizeTrackedFilePath.turnMemo;
   if (memo && memo.has(filePath)) return memo.get(filePath);
   // Only the synchronous watcher passes supply this map. Keep the exact raw
-  // spelling as the key, and retry failed lookups (a volume may reappear).
+  // spelling as the key. A failed lookup is kept too, or every link would look
+  // up every missing file again. Like the others it is dropped after a file
+  // read and gone by the next pass, which sees a volume that came back.
   // Array.map also calls this function directly, with an index as argument 2.
   const paths = watcherPaths instanceof Map ? watcherPaths : null;
   if (paths?.has(filePath)) return paths.get(filePath);
@@ -1096,10 +1098,10 @@ function normalizeTrackedFilePath(filePath, watcherPaths = null) {
   let normalized;
   try {
     normalized = fs.realpathSync.native(resolvedPath).replace(/\/+$/, '').toLowerCase();
-    if (paths) paths.set(filePath, normalized);
   } catch (e) {
     normalized = resolvedPath.toLowerCase();
   }
+  if (paths) paths.set(filePath, normalized);
   if (memo) memo.set(filePath, normalized);
   return normalized;
 }

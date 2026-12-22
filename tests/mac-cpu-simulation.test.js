@@ -251,6 +251,21 @@ test('real watcher polls exercise the SQLite cache and still see new assets afte
   assert.equal(fs.existsSync(dir), false);
 });
 
+test('missing project files do not add lookups to the open-file and Spotlight checks', async () => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'crate-cpu-missing-')));
+  try {
+    const fixture = createFixture(root, 128);
+    for (const file of fixture.files.slice(32)) fs.unlinkSync(file.path);
+    const watcher = openWatcher(localSource, fixture, path.join(root, 'db'));
+    try {
+      const { inventory, spotlight } = await watcher.verifyChanges(1);
+      for (const change of [inventory, spotlight]) {
+        assert.ok(change.realpaths <= fixture.files.length + 32, String(change.realpaths));
+      }
+    } finally { watcher.close(); }
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 test('the compressed change replay honors a real coordinator backoff and rejects duplicate input', async () => {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'crate-cpu-backoff-')));
   try {
