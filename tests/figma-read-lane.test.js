@@ -745,6 +745,32 @@ test('a Package read without a version never joins or adopts an earlier timestam
   assert.equal(freshPackageSummaries.get('K\0K').version, '8');
 });
 
+test('a Package click notes the version of the document it read or joined, whatever is kept later', async () => {
+  const { lane } = loadLane();
+  const changeToken = { ...TOKEN_V7, source: 'depth1' };
+  const version = '8'; // the file changed after its version was read
+  const summary = { ...LOCKED_SUMMARY, version };
+  const scan = lane.openFigmaReadOwner('P1', 'session');
+  const click = lane.openFigmaReadOwner('P1', 'pre-package');
+  const packageDecisions = new Map([['K\0K', {}], ['K\0ALT', {}], ['K\0FAIL', {}], ['K\0TIME', {}]]);
+  const gate = deferred();
+  const first = laneRead(lane, scan, { changeToken, summary, gate: gate.promise });
+  const joined = laneRead(lane, click, { changeToken, options: { packageDecisions } });
+  await settleTurns();
+  gate.resolve();
+  await Promise.all([first.promise, joined.promise]);
+  assert.deepEqual([first.runs(), joined.runs()], [1, 0], 'one shared read');
+  await laneRead(lane, click, { fileKey: 'ALT', changeToken, summary: { ...summary, version: '9' }, options: { packageDecisions } }).promise;
+  await laneRead(lane, click, { fileKey: 'FAIL', changeToken, summary: null, options: { packageDecisions } }).promise;
+  await laneRead(lane, click, { fileKey: 'TIME', changeToken: { source: 'depth1', touchedAt: TOKEN_V7.touchedAt }, summary,
+    options: { packageDecisions, freshPackageSummaries: new Map() } }).promise;
+  // Another scan's later read under the same version replaces the kept one.
+  await laneRead(lane, scan, { changeToken, summary: { ...summary, version: '10' } }).promise;
+  assert.equal(lane.getReusableFigmaDocumentSummary('P1', { primaryKey: 'K', scopeKey: 'scope:current-page', fileKey: 'K',
+    changeToken, scopeMode: 'current-page' }).version, '10');
+  assert.deepEqual([...packageDecisions.values()].map(decision => decision.documentVersion), [version, '9', undefined, version]);
+});
+
 test('a timestamp-only Package timeout stops a transfer that no other click can use', async () => {
   const { lane } = loadLane();
   const owner = lane.openFigmaReadOwner('P1', 'pre-package');
