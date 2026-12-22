@@ -80,10 +80,15 @@ const EXCEPTED_FINDINGS = Object.freeze([
       '@electron/universal',
       'dmg-builder',
       'electron-builder-squirrel-windows',
-      'minimatch',
       'plist',
       'semver',
     ]),
+    // npm lists minimatch here only when it reuses a cached calculation:
+    // app-builder-lib declares minimatch ^10.2.5, package.json overrides it to
+    // 11.0.9, and npm 10 forgets the override when it recalculates. The same
+    // lockfile therefore gives both forms, depending on the npm cache. If the
+    // minimatch entry itself becomes high or critical, other rules fail.
+    optionalVia: Object.freeze(['minimatch']),
   }),
 ]);
 const EXCEPTED_NAMES = Object.freeze(EXCEPTED_FINDINGS.map(item => item.name));
@@ -305,8 +310,8 @@ function advisoryMatches(item) {
     item.range === EXCEPTION_ADVISORY.range;
 }
 
-// Rule d (report side): each excepted entry has exactly its expected via and
-// nodes. For the advisory's own package, the pinned advisory fields are source,
+// Rule d (report side): each excepted entry has exactly its expected via, with
+// or without its optional via, and exactly its expected nodes. For the advisory's own package, the pinned advisory fields are source,
 // name, dependency, url, severity and range; title, cwe and cvss are not compared.
 function exceptedEntryFailures(report) {
   const failures = [];
@@ -320,9 +325,18 @@ function exceptedEntryFailures(report) {
           `${EXCEPTION_ADVISORY.name}: via must be exactly one advisory ${EXCEPTION_ADVISORY.id} (${EXCEPTION_ADVISORY.url}, severity high, range ${EXCEPTION_ADVISORY.range}).`
         ));
       }
-    } else if (!entry.via.every(item => typeof item === 'string') ||
-        !isDeepStrictEqual([...entry.via].sort(), [...expected.via].sort())) {
-      failures.push(failure('via', `${expected.name}: via is not exactly [${expected.via.join(', ')}].`));
+    } else {
+      const optional = expected.optionalVia || [];
+      const required = entry.via.filter(item => !optional.includes(item));
+      if (!entry.via.every(item => typeof item === 'string') ||
+          new Set(entry.via).size !== entry.via.length ||
+          !isDeepStrictEqual(required.sort(), [...expected.via].sort())) {
+        failures.push(failure(
+          'via',
+          `${expected.name}: via is not exactly [${expected.via.join(', ')}]` +
+            `${optional.length > 0 ? `, with or without [${optional.join(', ')}]` : ''}.`
+        ));
+      }
     }
     if (!isDeepStrictEqual(entry.nodes, [expected.lockPath])) {
       failures.push(failure('nodes', `${expected.name}: nodes is not exactly [${expected.lockPath}].`));

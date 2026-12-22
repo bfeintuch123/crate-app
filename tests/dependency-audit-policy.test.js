@@ -31,6 +31,13 @@ const REAL_REPORT_TEXT = fs.readFileSync(
   'utf8'
 );
 const REAL_REPORT = JSON.parse(REAL_REPORT_TEXT);
+// The same audit of the same lockfile on the same day, with an empty npm cache
+// (`--cache <new directory>`). npm then leaves minimatch out of app-builder-lib
+// and rates three build packages moderate instead of low.
+const EMPTY_CACHE_REPORT = JSON.parse(fs.readFileSync(
+  path.join(__dirname, 'fixtures', 'dependency-audit', 'audit-report-2026-12-22-empty-cache.json'),
+  'utf8'
+));
 const LIVE_LOCKFILE = JSON.parse(fs.readFileSync(path.join(ROOT, 'package-lock.json'), 'utf8'));
 const LIVE_MANIFEST = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
 const BEFORE_EXPIRY = new Date('2026-12-22T12:00:00Z');
@@ -166,6 +173,16 @@ test('the committed real report and lockfile pass under the temporary exception 
   assert.match(text, /^Findings below high \(not gating\): moderate 1, low 4, info 0\.$/mu);
 });
 
+test('the report npm gives with an empty cache passes under the same exception', () => {
+  const minimatchIsListed = report => report.vulnerabilities['app-builder-lib'].via.includes('minimatch');
+  assert.equal(minimatchIsListed(REAL_REPORT), true);
+  assert.equal(minimatchIsListed(EMPTY_CACHE_REPORT), false);
+  const result = evaluate({ report: EMPTY_CACHE_REPORT });
+  assertPassed(result, true);
+  assert.match(formatResult(result).output.join('\n'), /^Findings below high \(not gating\): moderate 4, low 1, info 0\.$/mu);
+  assertRejected(evaluate({ report: EMPTY_CACHE_REPORT, now: new Date('2027-01-22T00:00:00Z') }), 'expiry', 'after expiry');
+});
+
 test('the exception constants are the exact approved set', () => {
   assert.equal(EXCEPTION_EXPIRES_AT, '2027-01-21T23:59:59Z');
   assert.deepEqual(clone(EXCEPTION_ADVISORY), {
@@ -183,6 +200,10 @@ test('the exception constants are the exact approved set', () => {
     ['@electron/universal', 'node_modules/@electron/universal', '3.0.6'],
     ['app-builder-lib', 'node_modules/app-builder-lib', '26.15.7'],
   ]);
+  assert.deepEqual(
+    EXCEPTED_FINDINGS.filter(item => item.optionalVia).map(item => [item.name, [...item.optionalVia]]),
+    [['app-builder-lib', ['minimatch']]]
+  );
   for (const item of EXCEPTED_FINDINGS) {
     // Full SHA-512 SRI strings, written out in the script and equal to the lockfile.
     assert.match(item.integrity, /^sha512-[A-Za-z0-9+/]{86}==$/u, item.name);
@@ -195,7 +216,8 @@ test('the exception constants are the exact approved set', () => {
     assert.equal(source.includes(`integrity: '${item.integrity}',`), true, item.name);
   }
   assert.equal(Object.isFrozen(EXCEPTED_FINDINGS), true);
-  assert.equal(EXCEPTED_FINDINGS.every(item => Object.isFrozen(item) && Object.isFrozen(item.via)), true);
+  assert.equal(EXCEPTED_FINDINGS.every(item => Object.isFrozen(item) && Object.isFrozen(item.via) &&
+    Object.isFrozen(item.optionalVia)), true);
 });
 
 test('the installed plist has no binary property-list parser, the only code the advisory covers', () => {
@@ -534,10 +556,27 @@ test('each excepted entry rejects an extra, different, duplicated or missing via
       via.push(clone(via[0]));
     }), rule, `${expected.name} duplicated via`);
     if (expected.via.length > 1) {
-      assertRejected(withReport(report => {
-        report.vulnerabilities[expected.name].via = expected.via.slice(1);
-      }), rule, `${expected.name} missing via member`);
+      for (const member of expected.via) {
+        assertRejected(withReport(report => {
+          const entry = report.vulnerabilities[expected.name];
+          entry.via = entry.via.filter(item => item !== member);
+        }), rule, `${expected.name} without ${member}`);
+      }
     }
+  }
+  // The one optional member: may be absent, may not be repeated, and does not
+  // let a high or critical finding of its own through.
+  const minimatchVia = mutate => withReport(report => mutate(report.vulnerabilities['app-builder-lib'], report));
+  assertPassed(minimatchVia(entry => { entry.via = entry.via.filter(item => item !== 'minimatch'); }), true, 'without minimatch');
+  assertRejected(minimatchVia(entry => { entry.via.push('minimatch'); }), 'via', 'minimatch twice');
+  for (const severity of ['high', 'critical']) {
+    const result = minimatchVia((entry, report) => {
+      report.vulnerabilities.minimatch.severity = severity;
+      report.vulnerabilities.minimatch.via[0].severity = severity;
+      recount(report);
+    });
+    assertRejected(result, 'advisory-severity', `${severity} minimatch`);
+    assertRejected(result, severity === 'high' ? 'high-set' : 'critical', `${severity} minimatch`);
   }
   // Order alone does not matter.
   assertPassed(withReport(report => { report.vulnerabilities['app-builder-lib'].via.reverse(); }), true, 'reordered');
