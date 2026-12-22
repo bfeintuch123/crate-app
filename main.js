@@ -4441,9 +4441,12 @@ const FIGMA_BACKGROUND_ROW_DECISIONS = new Set([
 // `verifiedRow(primaryKey, scopeKey, readSequence)` is what Package last
 // verified, before this pass started if it gives its own read number
 // (getFigmaPackageVerifiedRow). Only a background pass compares with it.
+// `savedRowRead(primaryKey, scopeKey)` is the number of the read that wrote
+// the saved row.
 function createFigmaReadDecider({
   projectId, scanTrackedFiles, trigger, rateLimitType, now = Date.now(), tier1Mode = () => 'open',
-  keepsVersionNote = () => false, background = false, verifiedRow = () => null, readSequence = null,
+  keepsVersionNote = () => false, background = false, verifiedRow = () => null, savedRowRead = () => 0,
+  readSequence = null,
 }) {
   const decisions = new Map();
   const trackedByPrimaryKey = new Map();
@@ -4548,6 +4551,7 @@ function createFigmaReadDecider({
     const decision = { primaryKey, scopeKey, changeToken: normalizeFigmaChangeTokenForState(changeToken) };
     const savedRow = readFigmaScanStateRow(projectId, primaryKey, scopeKey, decision);
     decision.rowUpdatedAt = savedRow ? savedRow.updatedAt : null;
+    decision.rowRead = savedRowRead(primaryKey, scopeKey);
     const row = (background && verifiedRow(primaryKey, scopeKey, readSequence)) || savedRow;
     decisions.set(`${primaryKey}\0${fileKey}`, decision);
     // Manual Scan Now and a save's own pass always read every candidate.
@@ -4596,17 +4600,27 @@ function createFigmaReadDecider({
     return resolvedDecision;
   };
   // A background check that started before Package finished can land after it.
-  // It was decided from the saved row. Compare the version it saw again, now
-  // with what Package verified, but only to confirm that the file is unchanged.
-  // It may have seen an older version, which is not a new edit.
+  // It was decided from the row saved before that. Compare the version it saw
+  // again, now with what Package read. A check that started after that read saw
+  // a newer answer, so any difference is an edit, even the older saved version
+  // again. One that started before it may have seen the file before the edit
+  // Package read, so it can only confirm that the file is unchanged.
   const recompare = (entry) => {
     const tracked = entry && background && FIGMA_BACKGROUND_ROW_DECISIONS.has(entry.readDecision)
       ? trackedByPrimaryKey.get(entry.primaryKey)
       : null;
-    const row = tracked ? verifiedRow(entry.primaryKey, getFigmaScopeKey(tracked)) : null;
-    if (!row || row.resolvedKey !== entry.fileKey || !normalizeFigmaChangeTokenForState(entry.changeToken)) return entry;
+    if (!tracked || !normalizeFigmaChangeTokenForState(entry.changeToken)) return entry;
+    const key = [entry.primaryKey, getFigmaScopeKey(tracked)];
+    // Package saves the row of a document it read only after the photos.
+    const rowRead = savedRowRead(...key);
+    const savedSince = rowRead < readSequence &&
+      rowRead !== decisions.get(`${entry.primaryKey}\0${entry.fileKey}`)?.rowRead;
+    const olderRow = verifiedRow(...key, readSequence) ||
+      (savedSince ? readFigmaScanStateRow(projectId, ...key) : null);
+    const row = olderRow || verifiedRow(...key);
+    if (!row || row.resolvedKey !== entry.fileKey) return entry;
     const { reason, scopeEntry } = decideResolved(tracked, row, entry.changeToken, tier1Mode(entry.fileKey));
-    if (reason !== 'unchanged') return entry;
+    if (!olderRow && reason !== 'unchanged') return entry;
     return {
       ...entry,
       repeatsStoredFailure: false,
@@ -16382,7 +16396,10 @@ function dropStaleFigmaImportItems(projectId, job, items) {
 function applyFigmaReadOrder(projectId, outcome) {
   if (!outcome || outcome.kind !== 'scan') return 'apply';
   if (outcome.recompareEntry && Array.isArray(outcome.scanResult?.scopeEntries)) {
-    outcome.scanResult.scopeEntries = outcome.scanResult.scopeEntries.map(outcome.recompareEntry);
+    // While Package runs, a held check has nothing to compare with yet, and
+    // the rules below can take its entry out. Start again from what it saw.
+    outcome.seenEntries ||= outcome.scanResult.scopeEntries;
+    outcome.scanResult.scopeEntries = outcome.seenEntries.map(outcome.recompareEntry);
   }
   const superseded = getSupersededFigmaPrimaryKeys(projectId, outcome);
   if (superseded.size === 0) return 'apply';
@@ -20810,6 +20827,7 @@ async function readFigmaScanOutcome({
       keepsVersionNote,
       background,
       verifiedRow: (...key) => getFigmaPackageVerifiedRow(projectId, ...key),
+      savedRowRead: (...key) => figmaRowReadSequences.get(JSON.stringify([projectId, ...key])) || 0,
       readSequence,
     });
     let readingReported = false;
