@@ -47,7 +47,14 @@ function loadWatcher(source, home, db, observation, counters, timers) {
   }
   const fixtureFs = {
     existsSync: file => fs.existsSync(inside(file)),
-    statSync: file => fs.statSync(inside(file)),
+    constants: fs.constants,
+    accessSync: (file, mode) => fs.accessSync(inside(file), mode),
+    statSync: (file, options) => fs.statSync(inside(file), options),
+    lstatSync: (file, options) => fs.lstatSync(inside(file), options),
+    openSync: (file, flags) => fs.openSync(inside(file), flags),
+    fstatSync: (fd, options) => fs.fstatSync(fd, options),
+    readSync: (...args) => fs.readSync(...args),
+    closeSync: fd => fs.closeSync(fd),
     realpathSync: { native(file) {
       if (++counters.realpaths % 128 === 0) observation.checkpoint();
       return fs.realpathSync.native(inside(file));
@@ -89,6 +96,14 @@ function loadWatcher(source, home, db, observation, counters, timers) {
       inventory: () => pollLsofForProject(id, token),
       liveApp: () => pollPsForProject(id, token),
       spotlight: () => pollLastUsedForProject(id, token),
+      liveLinks: records => applyLiveAppEvidenceRefresh(id, records, token),
+      illustratorDocuments: ({ before, after }) => illustratorActivationScopes.set(id, {
+        activationToken: token, revision: 0, status: 'ready',
+        baselineDocumentPaths: new Set(before.map(file => normalizeTrackedFilePath(file))),
+        admittedDocumentPaths: new Set(after.map(file => normalizeTrackedFilePath(file))),
+        allowedLinkedPaths: new Set(), excludedLinkedPaths: new Set(),
+      }),
+      sourceKey: file => getAssetBaselineSourceRecoveryRouteKey(getProjectByIdFast(id), file),
       intervals: { inventory: LSOF_POLL_MS, liveApp: PS_POLL_INTERVAL_MS, spotlight: LAST_USED_POLL_MS },
       coordinator: () => getWatcherCoordinator(id).snapshot(id),
       startTimers(monitor) {
@@ -279,7 +294,10 @@ function openWatcher(source, fixture, directory, timers = globalThis) {
     db.upsertProject(original);
     return changes;
   }
-  return { sample, verifyChanges, startTimers: watch.startTimers, counts: () => ({ ...counters }), close() {
+  return { sample, verifyChanges, liveLinks: watch.liveLinks, sourceKey: watch.sourceKey,
+    illustratorDocuments: watch.illustratorDocuments, project: () => read(id),
+    update: project => db.upsertProject(project), revision: () => db.getProjectRevisionById(id),
+    startTimers: watch.startTimers, counts: () => ({ ...counters }), close() {
     try { watch.dispose(); } finally { db.close(); }
   } };
 }

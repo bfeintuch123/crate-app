@@ -424,7 +424,7 @@ test('The trusted-result mutateProject callers in main.js are exactly the 22 aud
     'projects:pre-package-scan',
   ];
   assert.deepEqual(callers, audited);
-  assert.deepEqual(pathUsers, ['pollLsofForProjectCore', 'pollLastUsedForProjectCore']);
+  assert.deepEqual(pathUsers, ['pollLsofForProjectCore', 'applyLiveAppEvidenceRefresh', 'pollLastUsedForProjectCore']);
   // Cross-check against the bare literal count, so a caller the scope walk
   // above misnames still changes the count.
   assert.equal(mainSource.split('{ persistIfChanged: true, trustResultChanged: true').length - 1, audited.length);
