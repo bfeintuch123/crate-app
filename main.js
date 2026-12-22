@@ -4201,7 +4201,20 @@ function withFigmaScanStateTransaction(fn) {
     : fn();
 }
 
+// The version of the document each saved row was read from. The row names only
+// what its version check answered, and the file can change between a fallback
+// and the document. In memory only, so after a restart it is unknown.
+const figmaRowDocumentVersions = new Map(); // JSON [projectId, primaryKey, scopeKey] -> { updatedAt, version }
+
+function getFigmaRowDocumentVersion(row) {
+  const read = row && figmaRowDocumentVersions.get(JSON.stringify([row.projectId, row.primaryKey, row.scopeKey]));
+  return read && read.updatedAt === row.updatedAt ? read.version : undefined;
+}
+
 function purgeFigmaScanStateForProject(projectId) {
+  for (const key of [...figmaRowDocumentVersions.keys()]) {
+    if (JSON.parse(key)[0] === projectId) figmaRowDocumentVersions.delete(key);
+  }
   try {
     return getFigmaScanStateStore().deleteFigmaScanStateForProject(projectId);
   } catch (error) {
@@ -4211,6 +4224,7 @@ function purgeFigmaScanStateForProject(projectId) {
 }
 
 function purgeAllFigmaScanState() {
+  figmaRowDocumentVersions.clear();
   try {
     return getFigmaScanStateStore().deleteAllFigmaScanState();
   } catch (error) {
@@ -4235,6 +4249,10 @@ function normalizeFigmaChangeTokenForState(value) {
   const version = clean(value.version);
   const touchedAt = clean(value.touchedAt);
   return source && (version || touchedAt) ? { source, version, touchedAt } : null;
+}
+
+function normalizeFigmaDocumentVersion(version) {
+  return normalizeFigmaChangeTokenForState({ source: 'meta', version })?.version || null;
 }
 
 // Tokens compare only within the same source; a change in either part counts.
@@ -4774,6 +4792,8 @@ function recordFigmaScanStateAfterRead({
     try {
       if (stateStore.putFigmaScanState(row) === false) continue;
       written++;
+      figmaRowDocumentVersions.set(JSON.stringify([projectId, primaryKey, decision.scopeKey]),
+        { updatedAt: row.updatedAt, version: normalizeFigmaDocumentVersion(decision.documentVersion) });
       if (Number.isSafeInteger(readSequence) && typeof figmaRowReadSequences !== 'undefined') {
         figmaRowReadSequences.set(JSON.stringify([projectId, primaryKey, decision.scopeKey]), readSequence);
       }
@@ -16098,13 +16118,14 @@ async function joinFigmaRead(owner, {
 // never handed to the scan.
 function createFigmaLaneReadFile(owner, options = {}) {
   // SFI (#385): a staged first import holds its summaries until its release.
-  // `decisions` (by primary and file key) gets the version of each document
-  // this scan or Package click read, also of a read it only joined.
-  const { heldSummaries = null, freshPackageSummaries = null, decisions = null, ...joinOptions } = options || {};
+  // By primary and file key, also for a read it only joined: `decisions` gets
+  // the version of each document this scan or Package click read, `documents`
+  // (a click's own) the document itself.
+  const { heldSummaries = null, documents = null, decisions = null, ...joinOptions } = options || {};
   return ({ fileKey, primaryKey, scopeEntry, changeToken, run }) => {
     // A timestamp cannot distinguish two edits. Never join a previous
     // unversioned read or substitute a kept summary for this Package click.
-    const fresh = freshPackageSummaries && !normalizeFigmaChangeTokenForState(changeToken)?.version;
+    const fresh = documents && !normalizeFigmaChangeTokenForState(changeToken)?.version;
     const identity = {
       primaryKey: primaryKey || fileKey,
       scopeKey: getFigmaScopeKey(scopeEntry),
@@ -16114,33 +16135,25 @@ function createFigmaLaneReadFile(owner, options = {}) {
     const fence = { scopeRevision: getFigmaScopeRevision(owner.projectId), connectionGeneration: figmaConnectionGeneration };
     const keptRun = (signal, onProgress) => Promise.resolve(run(signal, onProgress)).then((outcome) => {
       const extractResult = outcome && outcome.extractResult;
-      if (extractResult && extractResult.documentSummary) {
-        outcome.documentVersion = extractResult.documentSummary.version;
-        if (fresh) {
-          freshPackageSummaries.set(identity.primaryKey + '\0' + fileKey, extractResult.documentSummary);
-        } else if (Array.isArray(heldSummaries)) {
-          heldSummaries.push({
-            identity,
-            changeToken: normalizeFigmaChangeTokenForState(changeToken),
-            fence,
-            summary: extractResult.documentSummary,
-          });
-        } else {
-          rememberFigmaDocumentSummary(owner.projectId, identity, normalizeFigmaChangeTokenForState(changeToken), fence,
-            extractResult.documentSummary);
-        }
+      const document = (extractResult && extractResult.documentSummary) || null;
+      if (document) {
+        const token = normalizeFigmaChangeTokenForState(changeToken);
+        if (Array.isArray(heldSummaries)) heldSummaries.push({ identity, changeToken: token, fence, summary: document });
+        else if (!fresh) rememberFigmaDocumentSummary(owner.projectId, identity, token, fence, document);
         delete extractResult.documentSummary;
       }
-      return outcome;
+      return { outcome, document };
     });
     // Only a versioned read can help a later click. Don't leave a
     // click-private transfer running or report it as still in progress.
-    const joined = joinFigmaRead(owner, identity, keptRun, fresh ? { deadlineAt: joinOptions.deadlineAt } : joinOptions);
-    const decision = decisions?.get(identity.primaryKey + '\0' + fileKey);
-    const read = !decision ? joined : joined.then((outcome) => {
-      decision.documentVersion = outcome?.documentVersion;
-      return outcome;
-    });
+    const read = joinFigmaRead(owner, identity, keptRun, fresh ? { deadlineAt: joinOptions.deadlineAt } : joinOptions)
+      .then(({ outcome, document }) => {
+        const key = identity.primaryKey + '\0' + fileKey;
+        const decision = decisions?.get(key);
+        if (decision) decision.documentVersion = document?.version;
+        if (document) documents?.set(key, document);
+        return outcome;
+      });
     if (!fresh || !primaryKey) return read;
     // A later Package click cannot reuse this linked document. Let the
     // current click wait for it under the read lane's original deadline.
@@ -16189,7 +16202,11 @@ function getReusableFigmaDocumentSummary(projectId, {
   if (record.scopeRevision !== getFigmaScopeRevision(projectId) || record.connectionGeneration !== figmaConnectionGeneration) return null;
   if (!figmaChangeTokensMatch(record.changeToken, changeToken)) return null;
   // A repeated timestamp cannot prove membership, even for an empty page.
-  if (!normalizeFigmaChangeTokenForState(changeToken)?.version) return null;
+  const { source, version } = normalizeFigmaChangeTokenForState(changeToken);
+  if (!version) return null;
+  // The file can change between a fallback and the document. If the fallback
+  // then names the older version again, this is not the document it means.
+  if (source === 'depth1' && normalizeFigmaDocumentVersion(record.summary.version) !== version) return null;
   if (scopeMode === FIGMA_SCOPE_CURRENT_PAGE && record.summary.scope.lockStatus !== 'locked') return null;
   return record.summary;
 }
@@ -16208,7 +16225,7 @@ const figmaVerifiedReads = new Map(); // JSON [projectId, primaryKey, scopeKey] 
 // it gets the document. The kept summary may be another scan's by now.
 function getFigmaVersionToRemember(changeToken, documentVersion) {
   if (changeToken?.source === 'meta' && changeToken.version) return null;
-  return normalizeFigmaChangeTokenForState({ source: 'meta', version: documentVersion })?.version || null;
+  return normalizeFigmaDocumentVersion(documentVersion);
 }
 
 // A scan's row was just saved, with its document and photos complete. Its read
@@ -16254,14 +16271,6 @@ function getFigmaVerifiedRow(projectId, primaryKey, scopeKey, readSequence = nul
   const verified = figmaVerifiedReads.get(key);
   if (!verified || verified.readSequence !== figmaWrittenReadSequences.get(key)) return null;
   return readSequence === null || verified.readSequence < readSequence ? verified.row : null;
-}
-
-// The version of the document a saved import came from, for a click that
-// reuses the import and reads none. The kept summary may be of a later one,
-// so only the last reader's own record of this file and version can tell.
-function getFigmaVerifiedDocumentVersion(projectId, { primaryKey, scopeKey, fileKey, changeToken }) {
-  const row = getFigmaVerifiedRow(projectId, primaryKey, scopeKey);
-  return row?.resolvedKey === fileKey && figmaChangeTokensMatch(row.changeToken, changeToken) ? row.documentVersion : null;
 }
 
 function forgetFigmaVerifiedReads(projectId) {
@@ -19473,17 +19482,15 @@ function figmaProjectCacheDirPath(projectId) {
 // live one, both completion flags are set, it has a manifest, and every
 // manifest asset has its row in the project with its cache file verified on
 // disk.  Returns the stored scope entry to report, or null.
-function getCompleteFigmaImportDecision(projectId, { primaryKey, scopeKey, fileKey, changeToken, requireRenderScope = false }) {
+function getCompleteFigmaImportDecision(projectId, { primaryKey, scopeKey, fileKey, changeToken }) {
   const row = readFigmaScanStateRow(projectId, primaryKey, scopeKey);
   if (!row?.exportsInventoried || row.documentComplete !== true || row.assetsComplete !== true || !row.manifest) return null;
   if ((row.resolvedKey || primaryKey) !== fileKey) return null;
-  if (!normalizeFigmaChangeTokenForState(changeToken)?.version ||
-      !figmaChangeTokensMatch(row.changeToken, changeToken)) return null;
-  // A render also needs the reader's page and document version for the
-  // pinned request. The on-disk manifest contains only identities.
-  if (requireRenderScope && !getReusableFigmaDocumentSummary(projectId, {
-    primaryKey, scopeKey, fileKey, changeToken, scopeMode: row.scopeMode,
-  })) return null;
+  const token = normalizeFigmaChangeTokenForState(changeToken);
+  if (!token?.version || !figmaChangeTokensMatch(row.changeToken, token)) return null;
+  // A fallback can name an older version again than the import's document.
+  const imported = getFigmaRowDocumentVersion(row);
+  if (token.source === 'depth1' && imported !== undefined && imported !== token.version) return null;
   const project = getProjectByIdFast(projectId);
   if (!project) return null;
   const rowsByKey = new Map();
@@ -23831,7 +23838,9 @@ function rememberFigmaRenderBytes(projectId, dedupKey, binding, stamp) {
 
 // Verify included nodes against the same scoped inventory used at discovery.
 // A plain placement is not evidence that a previous export is still marked.
-function prepareFigmaPackageRenders(project, scan, decisions, freshPackageSummaries) {
+// `documents` are the click's own: another scan can replace the kept one. The
+// caller checks the link, scope, connection and account in this same turn.
+function prepareFigmaPackageRenders(project, scan, decisions, documents) {
   const checks = new Map();
   const rows = [];
   const inventories = new Map();
@@ -23878,10 +23887,8 @@ function prepareFigmaPackageRenders(project, scan, decisions, freshPackageSummar
       const primaryKey = entry.primaryKey || fileKey;
       const decision = decisions.get(primaryKey + '\0' + fileKey);
       if (!decision) return null;
-      const summary = decision.changeToken?.version
-        ? getReusableFigmaDocumentSummary(project.id, { ...decision, primaryKey, fileKey, scopeMode })
-        : freshPackageSummaries.get(primaryKey + '\0' + fileKey);
-      const version = normalizeFigmaChangeTokenForState({ source: 'meta', version: summary?.version })?.version;
+      const summary = documents.get(primaryKey + '\0' + fileKey);
+      const version = normalizeFigmaDocumentVersion(summary?.version);
       if (!version || (decision.changeToken?.version && decision.changeToken.version !== version) ||
           !Array.isArray(summary.exportNodeIds) || summary.scope.scopeMode !== scopeMode ||
           (scopeMode === FIGMA_SCOPE_CURRENT_PAGE && (summary.scope.lockStatus !== 'locked' ||
@@ -38474,7 +38481,7 @@ end if`;
         // Route B r2 (C6, P-2): what the inline decider saw for each
         // candidate, as the poll decider records it.
         const prePackageDecisions = new Map();
-        const freshPackageSummaries = new Map();
+        const prePackageDocuments = new Map();
         const renderFiles = new Set((latestProject.files || [])
           .filter(file => linkedFigmaRenderId(latestProject, file)).map(file => file.figmaFileKey));
         // Route B r2 (C7 rule 3): a token known to lack /meta goes straight to
@@ -38522,14 +38529,24 @@ end if`;
               const row = readFigmaScanStateRow(projectId, recordKey, scopeKey, decision);
               decision.rowUpdatedAt = row ? row.updatedAt : null;
               prePackageDecisions.set(recordKey + '\0' + fileKey, decision);
-              // For a reused import. A document reused or read below replaces it.
-              decision.documentVersion = getFigmaVerifiedDocumentVersion(projectId, { ...decision, fileKey });
-              const complete = getCompleteFigmaImportDecision(projectId, {
+              const document = getReusableFigmaDocumentSummary(projectId, {
                 primaryKey: recordKey, scopeKey, fileKey, changeToken,
-                requireRenderScope: renderFiles.has(fileKey),
+                scopeMode: scopeEntry.scopeMode === FIGMA_SCOPE_ENTIRE_FILE ? FIGMA_SCOPE_ENTIRE_FILE : FIGMA_SCOPE_CURRENT_PAGE,
+              });
+              // A render also needs the reader's page and document version for the
+              // pinned request. The import's manifest contains only identities.
+              // The document must be the import's own, or its exports would not
+              // belong to the photos.
+              const imported = getFigmaRowDocumentVersion(row);
+              const importDocument = document &&
+                (imported === undefined || imported === normalizeFigmaDocumentVersion(document.version)) ? document : null;
+              const complete = (importDocument || !renderFiles.has(fileKey)) && getCompleteFigmaImportDecision(projectId, {
+                primaryKey: recordKey, scopeKey, fileKey, changeToken,
               });
               if (complete) {
                 decision.manifest = complete.manifest;
+                decision.documentVersion = imported;
+                if (importDocument) prePackageDocuments.set(recordKey + '\0' + fileKey, importDocument);
                 return complete;
               }
               // During a server cooldown the package's read is not sent: it
@@ -38538,18 +38555,13 @@ end if`;
                 projectId, trigger: 'pre-package', request, readDecider: prePackageDecider,
               });
               if (limited) return limited;
-              const reuseSummary = getReusableFigmaDocumentSummary(projectId, {
-                primaryKey: primaryKey || fileKey,
-                scopeKey: getFigmaScopeKey(scopeEntry),
-                fileKey,
-                changeToken,
-                scopeMode: scopeEntry.scopeMode === FIGMA_SCOPE_ENTIRE_FILE ? FIGMA_SCOPE_ENTIRE_FILE : FIGMA_SCOPE_CURRENT_PAGE,
-              });
-              decision.documentVersion = reuseSummary?.version;
-              return reuseSummary ? { reason: 'reused', reuseSummary } : null;
+              if (!document) return null;
+              decision.documentVersion = document.version;
+              prePackageDocuments.set(recordKey + '\0' + fileKey, document);
+              return { reason: 'reused', reuseSummary: document };
             },
             readFile: createFigmaLaneReadFile(prePackageReadOwner, {
-              freshPackageSummaries,
+              documents: prePackageDocuments,
               decisions: prePackageDecisions,
               deadlineAt: Date.now() + FIGMA_PREPACKAGE_READ_WAIT_MS,
               keepOnTimeout: true,
@@ -38754,7 +38766,7 @@ end if`;
           // Keep the block through a pending render. An outstanding Existing
           // Assets decision must still be presented before hydration starts.
           const renderProject = getProjectByIdFast(projectId);
-          renderRows = prepareFigmaPackageRenders(renderProject, figmaScanResult, prePackageDecisions, freshPackageSummaries);
+          renderRows = prepareFigmaPackageRenders(renderProject, figmaScanResult, prePackageDecisions, prePackageDocuments);
           if (renderRows === null) {
             figmaPackageError = FIGMA_PACKAGE_TRANSFER_ERROR;
             forgetFigmaDocumentSummaries(projectId);
