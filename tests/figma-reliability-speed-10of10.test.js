@@ -1264,6 +1264,140 @@ for (const n of [1, 0]) {
   }
 }
 
+// Start Watching makes one check whether or not Package is running. Hold it
+// where it reads the stored login, so that it starts after Package has read
+// the document and asks Figma for the version while the photos download. The
+// saved row still names the older version then.
+for (const n of [1, 0]) {
+  for (const { scenario, change, retry, unfinished, unversioned, photoOnly, limited, scheduled, early } of [
+    { scenario: 'older version again', change: 'rewind' },
+    { scenario: 'older version again on a retry', change: 'rewind', retry: true },
+    { scenario: 'older version again after an unfinished scan', change: 'rewind', unfinished: true },
+    { scenario: 'older version again without a version check', change: 'rewind', unversioned: true },
+    { scenario: 'older version again on a limited seat', change: 'rewind', limited: true },
+    { scenario: 'older version again, photo only', change: 'rewind', photoOnly: true },
+    { scenario: 'older version again, photo only limited seat', change: 'rewind', photoOnly: true, limited: true },
+    { scenario: 'older version again, scheduled check', change: 'rewind', scheduled: true },
+    { scenario: 'newer version', change: 'edit' },
+    { scenario: 'no edit' },
+    { scenario: 'no edit on a retry', retry: true },
+    { scenario: 'no edit on a limited seat', limited: true },
+    // These asked before the edit that Package then reads.
+    { scenario: 'check started before the edit', early: true },
+    { scenario: 'check started before the edit, photo only limited seat', early: true, photoOnly: true, limited: true },
+  ]) {
+    test(`P0 check while Package downloads photos: ${n ? page : full} ${scenario}`, async t => {
+      const held = gate(), picture = gate();
+      t.after(() => {
+        h.setTokenLookup(null);
+        clearRequestState();
+      });
+      const api = exportFixture();
+      if (photoOnly) api.pages[0].images.length = 0;
+      const photo = api.add(1, 'Photo');
+      const id = await create(api, n);
+      await include(id);
+      await hydrate(id);
+      if (unfinished) {
+        api.advance();
+        api.intercept = request => request.kind === 'images' ? 500 : 200;
+        await manual(id);
+        await idle(id);
+        assert.equal(stateStore().listFigmaScanState(id)[0].assetsComplete, false);
+      }
+      const exports = photoOnly ? [] : ['41:1', '41:2'];
+      if (limited) projectStore().set('figmaRequestState', { rateLimitType: 'low' });
+
+      let failing = retry === true, asked = false, fetching = false, waiting = false, added;
+      api.intercept = async request => {
+        if (request.kind === 'meta' && early && !waiting) {
+          waiting = true;
+          await held.promise;
+        }
+        if (request.kind === 'meta' && unversioned && !asked) {
+          asked = true;
+          return 500;
+        }
+        if (request.kind === 'cdn' && request.ref === added) {
+          if (failing) return 500;
+          fetching = true;
+          await picture.promise;
+        }
+        return 200;
+      };
+      // Only the check's own lookup waits. Package's come after it.
+      h.setTokenLookup(async () => {
+        if (!early && !waiting) {
+          waiting = true;
+          await held.promise;
+        }
+        return h.getStoredToken();
+      });
+      const check = async () => {
+        const starting = scheduled ? null : callIpc('projects:start-watching', id);
+        if (scheduled) {
+          scheduler.resetBudget();
+          scheduler.fire();
+        }
+        await waitFor(() => waiting, 'no background check');
+        await starting;
+      };
+      let attempt, result, start;
+      try {
+        if (early) await check();
+        added = api.add(1, 'New photo');
+        api.advance();
+        if (!early) await check();
+        if (failing) assert.match((await preScan(id)).error, /could not securely retrieve/i);
+        failing = false;
+        start = api.requests.length;
+        attempt = preScan(id);
+        await waitFor(() => fetching, 'Package never requested the photo');
+        if (change === 'edit') api.advance();
+        else if (change) {
+          // The older version never had the new photo.
+          api.rewind();
+          api.pages[0].images.pop();
+          api.pages[0].refs.pop();
+        }
+        held.release();
+        await waitFor(() => pendingScan(id), 'the check did not wait for Package');
+        picture.release();
+        result = await attempt;
+        await waitFor(() => !scheduler.entry(id)?.running && !pendingScan(id), 'check did not land');
+      } finally {
+        held.release();
+        picture.release();
+      }
+      await idle(id);
+      const requests = api.requests.slice(start);
+      assert.equal(requests.filter(r => r.kind === 'page' || r.kind === 'full').length, retry ? 0 : 1,
+        'the check reads no document');
+      assert.equal(result.figmaImport, undefined);
+      const entry = stored(id).figmaSession.trackedFiles[0];
+      if (change) {
+        assert.equal(await status(id), 'waiting');
+        assert.match(entry.warning, /^Figma file updated\. Use Scan Now in Settings to read it/);
+        if (!photoOnly) {
+          assert.match(result.error, /could not securely retrieve/i);
+          assert.equal((await callIpcRaw('projects:prepare-package-review', id)).token, undefined);
+        }
+        api.intercept = null;
+        await hydrate(id);
+      } else {
+        assert.equal(result.error, undefined);
+        assert.equal(await status(id), 'ready');
+        assert.equal(entry.warning ?? null, null);
+        api.intercept = null;
+      }
+      await waitFor(() => scheduler.has(id), 'the project did not resume');
+      await poll(id, api);
+      await confirmAfterPoll(t, id, api, [photo, ...(change === 'rewind' ? [] : [added]), ...exports]);
+      checkScope(id, n, api);
+    });
+  }
+}
+
 for (const n of [1, 0]) {
   test(`P0 a verified Package retry stays with its project and file: ${n ? page : full}`, async () => {
     const api = exportFixture();
