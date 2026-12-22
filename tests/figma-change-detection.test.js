@@ -200,6 +200,9 @@ function loadMainStateRules() {
       'FIGMA_MANIFEST_MAX_ITEMS', 'FIGMA_BACKGROUND_ROW_DECISIONS'].map(constant),
     'const figmaWrittenReadSequences = new Map();',
     'const figmaPackageVerifiedReads = new Map();',
+    'const figmaDocumentSummaries = new Map();',
+    'const figmaConnectionGeneration = 0;',
+    'const getFigmaScopeRevision = () => 0;',
     source.slice(memoryAdapterStart, memoryAdapterEnd),
     ...[
       'getFigmaScanStateStore', 'getFigmaScopeKey', 'normalizeFigmaChangeTokenForState', 'figmaChangeTokensMatch', 'figmaRowMatchesToken',
@@ -209,13 +212,14 @@ function loadMainStateRules() {
       'normalizeFigmaFetchFailureReason', 'getFigmaTrackedFileScanStatus', 'figmaDeferredScopeEntry',
       'getFigmaFailureCategory', 'normalizeFigmaScanManifest',
       'rememberFigmaPackageVerifiedReads', 'getFigmaPackageVerifiedRow',
+      'rememberFigmaDocumentSummary', 'getReusableFigmaDocumentSummary',
       // #384 fix c1 (R4): the status keeps a refused version check waiting.
       'hasFigmaVersionRefusal',
     ].map(name => extractTopLevelFunction(source, name)),
     'globalThis.rules = { createFigmaReadDecider, recordFigmaScanStateAfterRead, clearFigmaAssetsCompleteForFileKeys, '
       + 'getFigmaScanStateStore, figmaChangeTokensMatch, getFigmaTrackedFileScanStatus, getFigmaScopeKey, getFigmaFailureCategory, '
       + 'readFigmaScanStateRow, normalizeFigmaScanManifest, rememberFigmaPackageVerifiedReads, getFigmaPackageVerifiedRow, '
-      + 'figmaWrittenReadSequences };',
+      + 'rememberFigmaDocumentSummary, figmaWrittenReadSequences };',
   ].join('\n');
   const context = {
     store: undefined,
@@ -955,42 +959,43 @@ test('Package compares by the document version when its own version check gave n
   }
 });
 
-test('a background check compares only the version with a row the fallback named', () => {
-  const fallback = { ...TOKEN, source: 'depth1' };
-  const other = { ...TOKEN, touchedAt: '2026-12-01T10:00:03Z' };
-  for (const rateLimitType of [null, 'low']) {
-    const check = (rules, token) => see(checker(rules, { rateLimitType }), token);
-    const edited = rateLimitType ? 'low-seat' : 'scan-now-only';
-    const saved = loadMainStateRules();
-    completeRead(saved, { token: fallback });
-    // A kept document that the fallback verified again on a retry.
-    const verified = loadMainStateRules();
-    completeRead(verified, { token: { ...fallback, version: '41' } });
-    verifyPackage(verified, { token: fallback });
-    for (const rules of [saved, verified]) {
-      for (const token of [TOKEN, other]) assert.equal(check(rules, token).reason, 'unchanged', 'Figma dates the two differently');
-      for (const token of [{ ...TOKEN, version: '43' }, { ...TOKEN, version: '41' }, { ...TOKEN, version: null }]) {
-        const changed = check(rules, token);
-        assert.equal(changed.reason, edited, String(token.version));
-        assert.match(changed.scopeEntry.warning, /^Figma file updated\./, String(token.version));
+test('after a 404 Package compares by the version of the document it kept, not the fallback', () => {
+  const fallback = { source: 'depth1', version: '43', touchedAt: VERIFIED.touchedAt };
+  const verify = (readDecision, { version = '43', kept = fallback, token = fallback } = {}) => {
+    const rules = loadMainStateRules();
+    completeRead(rules);
+    rules.rememberFigmaDocumentSummary('P1', { primaryKey: 'KEY1', scopeKey: rules.getFigmaScopeKey(TRACKED[0]), fileKey: 'KEY1' },
+      kept, { scopeRevision: 0, connectionGeneration: 0 }, { version, scope: { lockStatus: 'locked' } });
+    verifyPackage(rules, { token, entry: { readDecision } });
+    return rules;
+  };
+  for (const readDecision of ['read', 'reused', 'reused-complete']) {
+    for (const rateLimitType of [null, 'low']) {
+      const check = (rules, token) => see(checker(rules, { rateLimitType }), token);
+      const edited = rateLimitType ? 'low-seat' : 'scan-now-only';
+      const rules = verify(readDecision);
+      assert.equal(check(rules, VERIFIED).reason, 'unchanged', readDecision);
+      assert.equal(check(rules, { ...VERIFIED, touchedAt: '2026-12-01T12:00:00Z' }).reason, 'unchanged', 'only the version is known');
+      // The file changed after the fallback, before Package read the document.
+      const later = verify(readDecision, { version: '44' });
+      assert.equal(check(later, { ...VERIFIED, version: '44' }).reason, 'unchanged', readDecision);
+      for (const [other, token] of [
+        [rules, { ...VERIFIED, version: '42' }], [rules, { ...VERIFIED, version: '44' }],
+        [rules, { ...VERIFIED, version: null }], [later, VERIFIED],
+        // No document version to compare with.
+        [verify(readDecision, { version: null }), VERIFIED],
+        [verify(readDecision, { kept: { ...fallback, version: '41' } }), VERIFIED],
+      ]) {
+        const changed = check(other, token);
+        assert.equal(changed.reason, edited, `${readDecision} ${token.version}`);
+        assert.match(changed.scopeEntry.warning, /^Figma file updated\./);
       }
-      assert.equal(check(rules, { ...fallback, touchedAt: other.touchedAt }).reason, edited, 'one source still compares both parts');
     }
-    // A fallback that named only a time leaves nothing to compare.
-    const timed = loadMainStateRules();
-    completeRead(timed, { token: { ...fallback, version: null } });
-    for (const token of [TOKEN, { ...TOKEN, version: null }]) assert.equal(check(timed, token).reason, edited);
-    // An unfinished read keeps its own status. It was not edited.
-    const unfinished = loadMainStateRules();
-    completeRead(unfinished, { token: fallback, assetFetchStatus: 'failed' });
-    assert.equal(check(unfinished, TOKEN).reason, 'background-version-only');
-    assert.equal(check(unfinished, { ...TOKEN, version: '43' }).reason, edited);
   }
-  // Passes that may read a document still read it.
-  const rules = loadMainStateRules();
-  completeRead(rules, { token: fallback });
-  for (const trigger of ['manual', 'link-change', 'timer', 'initial']) {
-    assert.equal(see(checker(rules, { background: false, trigger, now: T0 + 3_600_000 }), TOKEN), null, trigger);
+  // /meta answered, so the saved row names the version, as before.
+  for (const readDecision of ['read', 'reused-complete']) {
+    const rules = verify(readDecision, { kept: VERIFIED, token: VERIFIED });
+    assert.equal(rules.getFigmaPackageVerifiedRow('P1', 'KEY1', rules.getFigmaScopeKey(TRACKED[0])), null, readDecision);
   }
 });
 

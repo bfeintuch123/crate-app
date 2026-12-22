@@ -1099,7 +1099,7 @@ for (const n of [1, 0]) {
 // Package's own version check can fail or name no version. The document it
 // then reads does, but the saved row has nothing for a later check to match.
 // After one 404 the fallback request names the version instead, unless it
-// fails too.
+// fails too. A saved row from the fallback matches no later check either.
 for (const n of [1, 0]) {
   for (const { scenario, early, limited, photoOnly, unversioned, missing, fallback = 200, change } of [
     { scenario: 'checks during and after' },
@@ -1227,17 +1227,21 @@ for (const n of [1, 0]) {
 
   // The file can also be edited around that 404, or not at all.
   for (const limited of [false, true]) {
-    for (const { scenario, edit, unversioned, stops, after = 'ready' } of [
+    for (const { scenario, edit, photoOnly, again, rewind, unversioned, stops, after = 'ready' } of [
       { scenario: 'no edit' },
+      { scenario: 'no edit, a second click with a 404', again: true },
       { scenario: 'edit before the fallback', edit: 'meta' },
       { scenario: 'edit before the document', edit: 'depth', stops: true, after: 'waiting' },
+      { scenario: 'edit before the document, photo only', edit: 'depth', photoOnly: true },
+      { scenario: 'edit before the document, photo only, then the older version', edit: 'depth', photoOnly: true, rewind: true, after: 'waiting' },
       { scenario: 'edit after Package', edit: 'later', after: 'waiting' },
       { scenario: 'next check names no version', unversioned: true, after: 'waiting' },
     ]) {
       test(`P0 one 404 on Package's version check: ${n ? page : full} ${scenario}${limited ? ' on a limited seat' : ''}`, async t => {
         t.after(() => clearRequestState());
         const api = exportFixture();
-        const expected = [api.add(1, 'Photo'), '41:1', '41:2'];
+        if (photoOnly) api.pages[0].images.length = 0;
+        const expected = [api.add(1, 'Photo'), ...(photoOnly ? [] : ['41:1', '41:2'])];
         const id = await create(api, n);
         await include(id);
         await hydrate(id);
@@ -1263,15 +1267,30 @@ for (const n of [1, 0]) {
         assert.equal(result.figmaImport, undefined);
         if (stops) assert.match(result.error, /could not securely retrieve/i);
         else assert.equal(result.error, undefined);
+        if (again) {
+          asked = false;
+          const second = api.requests.length;
+          assert.equal((await preScan(id)).error, undefined);
+          await idle(id);
+          assert.deepEqual(api.requests.slice(second).map(r => r.kind), ['meta', 'depth'], 'no second document read');
+        }
         api.intercept = null;
         if (edit === 'later') change();
+        if (rewind) {
+          // The older version never had the new photo.
+          api.rewind();
+          api.pages[0].images.pop();
+          api.pages[0].refs.pop();
+          expected.shift();
+        }
         api.timestampOnly = unversioned === true;
         await poll(id, api, after); // one metadata request, nothing else
         api.timestampOnly = false;
         if (after === 'waiting') {
           assert.match(stored(id).figmaSession.trackedFiles[0].warning,
             /^Figma file updated\. Use Scan Now in Settings to read it/);
-          assert.equal((await callIpcRaw('projects:prepare-package-review', id)).token, undefined);
+          // A photo-only Review still opens after an edit, but scans again.
+          if (!photoOnly) assert.equal((await callIpcRaw('projects:prepare-package-review', id)).token, undefined);
           await hydrate(id);
         } else {
           assert.equal(stored(id).figmaSession.trackedFiles[0].warning ?? null, null);

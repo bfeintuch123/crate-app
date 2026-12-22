@@ -4231,17 +4231,14 @@ function figmaChangeTokensMatch(left, right) {
   return !!(a && b && a.source === b.source && a.version === b.version && a.touchedAt === b.touchedAt);
 }
 
-// For a background check, which reads no document. A row can name a version
-// from the file itself: Package read it after its own version check gave none
-// (getFigmaPackageVerifiedRow), or /meta answered 404 once and depth=1 gave it.
-// Figma defines `version` alike in both answers, as the file's version number,
-// but dates them differently. So only the version can be compared, and without
-// one on each side the file counts as changed.
+// Package can verify a document after its own version check gave no version.
+// That row (getFigmaPackageVerifiedRow) names the document's version, and
+// only a version can be compared with it.
 function figmaRowMatchesToken(row, changeToken) {
   const live = normalizeFigmaChangeTokenForState(changeToken);
-  const saved = normalizeFigmaChangeTokenForState(row.changeToken);
-  const version = row.documentVersion || (saved && live && saved.source !== live.source ? saved.version : null);
-  return version && live?.version ? version === live.version : figmaChangeTokensMatch(saved, live);
+  return row.documentVersion && live?.version
+    ? row.documentVersion === live.version
+    : figmaChangeTokensMatch(row.changeToken, live);
 }
 
 function normalizeFigmaScanStateRow(row) {
@@ -4460,12 +4457,10 @@ function createFigmaReadDecider({
   // What to do for a tracked file whose resolved candidate has this token.
   // Returns null (read) or { reason, scopeEntry } (skip or defer).
   const decideResolved = (tracked, row, resolvedToken, mode = 'open') => {
-    // Changed only when a token says so; with no token there is no evidence
-    // of a change. A pass that may read compares within one source only.
-    const matches = !!row && (background
-      ? figmaRowMatchesToken(row, resolvedToken)
-      : figmaChangeTokensMatch(row.changeToken, resolvedToken));
-    const changed = !!(row && normalizeFigmaChangeTokenForState(resolvedToken) && !matches);
+    // Changed only when a token from the same source says so; with no token
+    // there is no evidence of a change.
+    const changed = !!(row && normalizeFigmaChangeTokenForState(resolvedToken) &&
+      !figmaRowMatchesToken(row, resolvedToken));
     // A refusal is remembered first: its honest too-large status stays.
     // A refusal time in the future (a clock change) cannot extend the wait.
     if (row && Number.isSafeInteger(row.refusedAt) && row.refusedAt <= now && now - row.refusedAt < FIGMA_REFUSAL_COOLDOWN_MS) {
@@ -4489,7 +4484,7 @@ function createFigmaReadDecider({
       const fewReads = lowSeat
         ? '; your Figma seat allows only a few full reads'
         : (mode === 'capped' ? "; this file's Figma plan allows only a few full reads a month" : '');
-      if (readRow && readRow.documentComplete && readRow.assetsComplete && matches) {
+      if (readRow && readRow.documentComplete && readRow.assetsComplete && figmaRowMatchesToken(readRow, resolvedToken)) {
         return { reason: 'unchanged', scopeEntry: figmaStoredScopeEntryFromRow(readRow) };
       }
       // An unchanged, unfinished file keeps its honest status, unless its only
@@ -16178,23 +16173,29 @@ function getReusableFigmaDocumentSummary(projectId, {
 
 // A Package click can verify a version its saved scan row does not name. A
 // retry from a kept summary saves no row. A document read whose own version
-// check failed, or named no version, saves a row without one. Keep what was
-// verified, in memory only, so a background check compares with that. It
-// never skips a read.
+// check failed, or named no version, saves a row without one. After a 404 on
+// /meta the depth=1 fallback names it, and a row from that source never matches
+// a background check, which asks only /meta. Keep what was verified, in memory
+// only, so a background check compares with that. It never skips a read.
 const figmaPackageVerifiedReads = new Map(); // JSON [projectId, primaryKey, scopeKey] -> { readSequence, row }
 
 // Called once the document, its photos and the render inventory are verified.
-// A document read whose version check gave a version needs no record: its
-// saved row names it. `freshSummaries` holds the documents read without one.
+// A document read whose /meta gave a version needs no record: its saved row
+// names it. Without one, the document's own version counts, not the fallback's:
+// the file can change between the two. `freshSummaries` holds the documents
+// read with no version; the others are kept for a later click.
 function rememberFigmaPackageVerifiedReads(projectId, scopeEntries, decisions, readSequence, freshSummaries) {
   for (const entry of scopeEntries || []) {
     if (entry?.fileFetchStatus !== 'success' || entry.assetFetchStatus !== 'success') continue;
     const key = entry.primaryKey + '\0' + entry.fileKey;
     const decision = decisions.get(key);
     if (!decision) continue;
-    const documentVersion = entry.readDecision === 'read' && !decision.changeToken?.version
-      ? normalizeFigmaChangeTokenForState({ source: 'meta', version: freshSummaries.get(key)?.version })?.version
-      : null;
+    const document = decision.changeToken?.version
+      ? decision.changeToken.source === 'depth1' && getReusableFigmaDocumentSummary(projectId, {
+        ...decision, primaryKey: entry.primaryKey, fileKey: entry.fileKey, scopeMode: entry.scopeMode,
+      })
+      : entry.readDecision === 'read' && freshSummaries.get(key);
+    const documentVersion = normalizeFigmaChangeTokenForState({ source: 'meta', version: document?.version })?.version;
     if (!documentVersion && (entry.readDecision !== 'reused' || !decision.changeToken)) continue;
     const row = normalizeFigmaScanStateRow({
       ...entry,
