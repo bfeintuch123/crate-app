@@ -790,6 +790,108 @@ test('P0 pending renders preserve the Existing Assets choice before Package', as
   await checkPackage(id, api, [photo, '41:1', '41:2']);
 });
 
+// The opening click has released the scan slot but has no Review token yet.
+// Hold an actual PNG response there and run the production scheduler callback.
+for (const scenario of ['older check', 'older check whole', 'unchanged', 'edit', 'edit whole', 'edit after progress', 'pause']) {
+  test(`P0 background check during Package render: ${scenario}`, async t => {
+    t.after(() => clearRequestState());
+    const api = exportFixture();
+    const photo = api.add(1, 'Photo');
+    const id = await create(api, scenario.endsWith('whole') ? 0 : 1);
+    await include(id);
+    await idle(id);
+    const older = scenario.startsWith('older');
+    const changed = scenario.startsWith('edit');
+    const progress = scenario === 'edit after progress';
+    // Both old and new observations can carry the same deferral.
+    if (older || progress) projectStore().set('figmaRequestState', { rateLimitType: 'low' });
+    const edit = () => {
+      const bytes = png('Updated logo', 8);
+      api.assets.set('41:1', { name: 'Logo', bytes, hash: sha(bytes) });
+      api.advance();
+    };
+    const meta = gate(), pngResponse = gate();
+    let checking = false, downloading = false;
+    api.intercept = async request => {
+      if (request.kind === 'meta' && !checking) {
+        checking = true;
+        if (older) await meta.promise;
+        if (progress) elapsed += 11000; // exhaust only the first relay slice
+      }
+      if (request.kind === 'cdn' && request.ref === '41:1') {
+        downloading = true;
+        await pngResponse.promise;
+      }
+      return 200;
+    };
+    const poll = () => {
+      scheduler.resetBudget();
+      scheduler.fire();
+      assert.equal(scheduler.entry(id).running, true);
+    };
+    let attempt;
+    try {
+      if (older) {
+        poll();
+        await waitFor(() => checking, 'old metadata request never started');
+        edit(); // Package reads the newer revision before the response arrives.
+      }
+      if (progress) {
+        const first = await preScan(id);
+        assert.equal(first.figmaImport?.outcome, 'running');
+        assert.equal(first.figmaImport.phase, 'hydrating');
+      }
+      attempt = preScan(id);
+      await waitFor(() => downloading, 'Package never requested the logo');
+      if (scenario === 'pause') {
+        await callIpcRaw('projects:pause', id);
+      } else {
+        const start = api.requests.length;
+        if (changed) edit();
+        if (older) meta.release();
+        else poll();
+        await waitFor(() => !scheduler.entry(id).running, 'version check did not finish');
+        assert.deepEqual(api.requests.slice(start).map(r => r.kind), older ? [] : ['meta']);
+      }
+    } finally {
+      meta.release();
+      pngResponse.release();
+      api.intercept = null;
+    }
+    const result = await attempt;
+    await idle(id);
+    if (scenario === 'pause') {
+      assert.equal(result.figmaImport?.outcome, 'stopped');
+      assert.equal(stored(id).status, 'paused');
+      return;
+    }
+    // A stopped result would dismiss the click before the renderer asks for Review.
+    assert.equal(result.figmaImport, undefined);
+    if (changed) {
+      assert.match(result.error, /could not securely retrieve all Figma assets/i);
+      const review = await callIpcRaw('projects:prepare-package-review', id);
+      assert.equal(review.token, undefined);
+      assert.equal(review.error, result.error);
+      assert.equal(stored(id).figmaSession.trackedFiles[0].failureCategory, 'figma-changed');
+      await hydrate(id);
+    } else {
+      assert.equal(result.error, undefined);
+    }
+    // Confirmation does its own pre-scan. A stale change warning would make
+    // even an unchanged reviewed selection fail that second check.
+    const expected = [photo, '41:1', '41:2'];
+    const output = fs.mkdtempSync(path.join(h.TEST_HOME, 'render-overlap-'));
+    t.after(() => fs.rmSync(output, { recursive: true, force: true }));
+    const review = await callIpcRaw('projects:prepare-package-review', id, output);
+    assert.ok(review.token, review.error);
+    exact(review.files.map(file => file.name), names(api, expected), 'review inventory');
+    await hydrate(id);
+    const packaged = await callIpcRaw('projects:package', id, output, review.token);
+    assert.equal(packaged.success, true, packaged.error);
+    checkPackageFiles(packaged.folderPath, api, expected);
+  });
+}
+
 // A response can arrive after the renderer got progress but before its next
 // poll. Check the IPC gates directly, including a Review from before the edit.
 for (const [code, late] of [[401, false], [401, true], [500, true], ['missing', true], [429, true]]) {

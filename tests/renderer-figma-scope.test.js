@@ -5134,6 +5134,28 @@ test('Package Review recovery uses the persisted Figma failure category without 
   );
 });
 
+test('opening Package shows a retry when a background check invalidates a pending render', async () => {
+  const { document, elements } = createInteractiveRendererDom();
+  const project = { id: 'render-change', name: 'Campaign', status: 'watching', files: [] };
+  const error = 'Crate could not securely retrieve all Figma assets. No package was written. Try again.';
+  let scans = 0;
+  const renderer = loadRendererHelpers(document, { crate: {
+    preScanSession: async () => ++scans === 1
+      ? { figmaImport: { outcome: 'running', phase: 'hydrating', done: 0, total: 2 } }
+      : { error },
+    preparePackageReview: async () => ({ error }),
+    getProjects: async () => [{ ...project, figmaSession: { trackedFiles: [{ failureCategory: 'figma-changed' }] } }],
+  } }, { setTimeout: (...args) => setTimeout(...args).unref() });
+  renderer.testProject = project;
+  vm.runInContext('state.projects = [testProject]; state.selectedProjectId = testProject.id;', renderer);
+  assert.equal(await renderer.showPackageModal(), false);
+  assert.equal(scans, 2);
+  assert.equal(elements['modal-package'].classList.contains('hidden'), false);
+  assert.equal(elements['modal-package-review-message'].textContent,
+    'The Figma file changed. Try packaging again to read the latest version.');
+  assert.equal(elements['btn-confirm-package'].disabled, true);
+});
+
 test('first Package Now failure uses the refreshed Figma category recovery copy', async () => {
   const transferError = 'Crate could not securely retrieve all Figma assets. No package was written. Try again.';
   const cases = [

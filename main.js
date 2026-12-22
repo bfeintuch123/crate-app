@@ -16334,9 +16334,15 @@ function applyFigmaReadOrder(projectId, outcome) {
       // (figmaStoredScopeEntryFromRow).
       // #384 fix c3/c4 (P2): and for route B r2's C6 'scan-now-only', which
       // also only repeats stored state: one decided before the newer write
-      // never replaces its warning, status or lock.  Every other unread
-      // entry (a 'low-seat' deferral, a refusal cooldown's notice) keeps its
-      // note without its stored lock, as before.
+      // never replaces its warning, status or lock.
+    } else if (entry.readDecision === 'low-seat' && observationSuperseded.has(entry.primaryKey) &&
+        entry.fileFetchStatus !== 'failed' && entry.assetFetchStatus !== 'failed' &&
+        figmaPackageAssetChecks.has(projectId)) {
+      // Package already verified a newer inventory. Replaying this older
+      // "file updated" deferral would revoke its checks and change the
+      // reviewed selection on confirmation. Live seat and quota notices
+      // are handled separately and still land.
+      continue;
     } else {
       const withoutLock = { ...entry };
       for (const field of FIGMA_LOCK_FIELDS) delete withoutLock[field];
@@ -21095,7 +21101,13 @@ function commitFigmaImportJob(projectId, outcome, isCurrent) {
     outcome.headDone = true;
     if (scanResult.scopeEntries?.some(entry => entry && (entry.readDecision === 'read' || entry.readDeferredReason ||
         entry.fileFetchStatus === 'failed' || entry.assetFetchStatus === 'failed'))) {
+      const checks = figmaPackageAssetChecks.get(projectId);
       figmaPackageAssetChecks.delete(projectId);
+      // Only interrupt the download bound to the checks we just revoked.
+      // The pre-scan's transfer block stays in place through the retry.
+      if (checks && figmaHydrationRuns.get(projectId)?.renderChecks === checks) {
+        cancelFigmaHydrationRun(projectId, 'render-invalidated');
+      }
     }
     noteFigmaReadWritten(projectId, outcome.readKeys, outcome.readSequence, outcome.readKeySequences);
     ensureProjectFigmaSession(projectId);
@@ -24422,7 +24434,7 @@ function startOrJoinFigmaHydration(projectId, rowsNeeded) {
         try { run.operation.close(); } catch (_) {}
         run.operation = null;
       }
-      if (figmaScanProgressState.has(projectId)) {
+      if (!figmaHydrationRuns.has(projectId) && figmaScanProgressState.has(projectId)) {
         emitFigmaScanProgress(projectId, { phase: 'idle' });
       }
       run.finished.resolve(outcome);
@@ -24479,7 +24491,12 @@ async function continuePackageThroughFigmaHydration(projectId, { deadlineAt = nu
     if (!clickCurrent()) return FIGMA_FIRST_IMPORT_CLICK_STOPPED;
     if (!outcome) return { figmaImport: figmaHydrationStatusResult(run, 'running') };
     if (outcome.kind === 'hydrated') return null;
-    if (outcome.kind === 'cancelled') return FIGMA_FIRST_IMPORT_CLICK_STOPPED;
+    // A newer observation needs Review's retry message. Only a deliberate
+    // stop or a stale click should silently dismiss Package.
+    if (outcome.kind === 'cancelled') {
+      if (outcome.reason === 'render-invalidated') return { error: FIGMA_PACKAGE_TRANSFER_ERROR };
+      return FIGMA_FIRST_IMPORT_CLICK_STOPPED;
+    }
     if (outcome.kind === 'unavailable') {
       return figmaAssetsUnavailablePackageBlocked(projectId, outcome.unavailableAssets || []);
     }
