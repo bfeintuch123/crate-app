@@ -8,13 +8,12 @@
 //    so a no-op status poll no longer discards an in-flight Existing Assets
 //    result. Read-normalization invalidation, real-change invalidation and the
 //    whole-list fallback (invalidate before fn) are unchanged.
-// 2. Package: the package handler's per-file lease check, and only that check,
-//    reads a captured text status from the store's in-memory status column
-//    instead of parsing every stored project, so a package's per-file checks
-//    cost a fixed number of full reads. Every other check, the final check
-//    before publication, and non-text statuses keep the full read and its
-//    load-time cleanup. Account, Watch generation, activation token and
-//    Illustrator scope are still checked on every call.
+// 2. Lease checks: a captured text status is compared with the store's
+//    in-memory status column instead of parsing every stored project. Only
+//    current(true), the final check before publication, and non-text statuses
+//    read the stored project and run its load-time cleanup. Account, Watch
+//    generation, activation token and Illustrator scope are still checked on
+//    every call.
 
 const test = require('node:test');
 const assert = require('./bounded-assert');
