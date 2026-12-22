@@ -97,6 +97,13 @@ function loadWatcher(source, home, db, observation, counters, timers) {
       liveApp: () => pollPsForProject(id, token),
       spotlight: () => pollLastUsedForProject(id, token),
       liveLinks: records => applyLiveAppEvidenceRefresh(id, records, token),
+      illustratorDocuments: ({ before, after }) => illustratorActivationScopes.set(id, {
+        activationToken: token, revision: 0, status: 'ready',
+        baselineDocumentPaths: new Set(before.map(file => normalizeTrackedFilePath(file))),
+        admittedDocumentPaths: new Set(after.map(file => normalizeTrackedFilePath(file))),
+        allowedLinkedPaths: new Set(), excludedLinkedPaths: new Set(),
+      }),
+      sourceKey: file => getAssetBaselineSourceRecoveryRouteKey(getProjectByIdFast(id), file),
       intervals: { inventory: LSOF_POLL_MS, liveApp: PS_POLL_INTERVAL_MS, spotlight: LAST_USED_POLL_MS },
       coordinator: () => getWatcherCoordinator(id).snapshot(id),
       startTimers(monitor) {
@@ -287,7 +294,8 @@ function openWatcher(source, fixture, directory, timers = globalThis) {
     db.upsertProject(original);
     return changes;
   }
-  return { sample, verifyChanges, liveLinks: watch.liveLinks, project: () => read(id),
+  return { sample, verifyChanges, liveLinks: watch.liveLinks, sourceKey: watch.sourceKey,
+    illustratorDocuments: watch.illustratorDocuments, project: () => read(id),
     update: project => db.upsertProject(project), revision: () => db.getProjectRevisionById(id),
     startTimers: watch.startTimers, counts: () => ({ ...counters }), close() {
     try { watch.dispose(); } finally { db.close(); }

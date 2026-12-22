@@ -1475,8 +1475,9 @@ function inspectWatcherBatch(project, { entries, watcherPaths, isTracked, exclus
         isAutoCaptureExcludedPath(fileEntry.path, [], observation.outputPaths)) continue;
     let inspected = false;
     const onRead = () => { inspected = true; };
-    const excluded = isAssetReviewFileExcluded(project, fileEntry, exclusions, onRead);
+    // Found before this link's reads. Whoever uses the answer checks the row.
     const sourceFile = storedRowAt?.(normalizedPath) || fileEntry;
+    const excluded = isAssetReviewFileExcluded(project, fileEntry, exclusions, onRead);
     const identity = getExplicitWorkingFileIdentity(project, sourceFile, onRead);
     if (inspected) readAny = true;
     // An answer from the shared list may have needed no read of its own.
@@ -3660,6 +3661,8 @@ function stageLiveObservedFile(project, fileEntry, observation = {}, stageIndex 
         (classification.evidence?.savedEvidence || classification.evidence?.filesystemSaved ||
          classification.evidence?.parserConfirmed || observation.reason === 'chokidar-add')) {
       noteWorkingFileChoiceAdmission(project, stagedFile, observation.reason || observation.appFamily);
+      // For a new working file, that can read the documents already here.
+      if (isWorkingSourceFile(stagedFile)) watcherPaths?.clear();
     }
     project.files.push(stagedFile);
     project.files = deduplicateFiles(project.files, undefined, watcherPaths);
@@ -27762,6 +27765,8 @@ async function applyLiveAppEvidenceRefresh(projectId, liveEvidenceRecords = [], 
     const previouslyAccepted = getNormalizedPathSet(proj.files, watcherPaths);
     const liveMembership = hasWorkingSourceSelectionState(proj) && candidates.some(({ evidence }) => evidence.relationshipSourcePath)
       ? getWorkingSourceMembership(proj) : null;
+    // That read the selected documents, and media whose contents it compares.
+    if (liveMembership) watcherPaths.clear();
     const outputPaths = getKnownPackageOutputPaths();
     let stageIndex = null;
     const getStageIndex = () => (stageIndex ||= createLiveObservedFileStageIndex(proj, outputPaths, watcherPaths));
@@ -27787,6 +27792,9 @@ async function applyLiveAppEvidenceRefresh(projectId, liveEvidenceRecords = [], 
     let batch = inspectTogether(entries);
 
     for (const [position, { evidence, ext, fileEntry, owners: batchOwners = [] }] of entries.entries()) {
+      // Read the group's files before looking up anything for this link, so no
+      // answer below, such as its Illustrator scope, is older than those reads.
+      if (batch.entries.length > 1) batch.checks ||= inspectWatcherBatch(proj, batch);
       // A link reported for a document the owner excluded (and that no
       // included file retains) is never admitted directly; record which
       // documents reported it for every live link, new or existing.

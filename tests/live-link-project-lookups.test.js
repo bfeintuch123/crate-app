@@ -7,6 +7,7 @@ const assert = require('./bounded-assert');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { createHash } = require('node:crypto');
 const { openWatcher } = require('../scripts/mac-cpu/watch');
 
 const source = file => fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
@@ -152,4 +153,83 @@ test('live links: links are checked against the rows left after stored duplicate
   const { link } = reported('indesign', document, false);
   await watcher.liveLinks([link(fresh), link(copy)]);
   assert.deepEqual(watcher.project().files.map(file => file.path), [document, kept, fresh, copy]);
+});
+
+// A document replaced by another one makes Crate read both documents, once
+// before the links are matched and again when a new document is added.
+// While it reads the current one, the project's alias is pointed elsewhere.
+function openReplaced(t, ext) {
+  const opened = open(t, ({ folder, write, row }) => {
+    const replaced = write('old.indd');
+    const current = write('current.indd');
+    const original = write(`links/original${ext}`);
+    const moved = write(`links/moved${ext}`);
+    const alias = path.join(folder, `alias${ext}`);
+    fs.symlinkSync(original, alias);
+    return { replaced, current, moved, alias, files: [row(replaced), row(current), row(alias)] };
+  });
+  const { watcher, replaced, current } = opened;
+  const hash = text => createHash('sha256').update(text).digest('hex');
+  const [from, to, pair] = [watcher.sourceKey({ path: replaced }), watcher.sourceKey({ path: current }), hash('pair')];
+  watcher.update({
+    ...watcher.project(),
+    workingSourceSelections: { [from]: { state: 'excluded', reason: 'continuation-replaced', pairIdentity: pair, revision: 1 } },
+    workingSourceContinuations: { version: 1, pairs: { [pair]: {
+      version: 1, revision: 1, evidenceIdentity: hash('evidence'), classification: 'owner-selected',
+      predecessorKey: from, predecessorIdentity: hash('from'), successorKey: to, successorIdentity: hash('to'),
+      decision: { authority: 'owner-choice', choice: 'replace', successorSelectionRevision: 1, predecessorSelectionRevision: 1 },
+    } } },
+  });
+  return moveAliasDuringRead(t, opened, current);
+}
+
+function moveAliasDuringRead(t, opened, document) {
+  const realLstat = fs.lstatSync;
+  const state = { ...opened, reads: 0 };
+  t.mock.method(fs, 'lstatSync', (file, options) => {
+    if (file === document && state.reads++ === 0) {
+      fs.unlinkSync(opened.alias);
+      fs.symlinkSync(opened.moved, opened.alias);
+    }
+    return realLstat(file, options);
+  });
+  return state;
+}
+
+for (const modified of [false, true]) {
+  test(`live links: a link moved while the ${modified ? 'unsaved' : 'saved'} project's documents are read is not added twice`, async t => {
+    const state = openReplaced(t, '.png');
+    const { link } = reported('indesign', state.current, modified);
+    const result = await state.watcher.liveLinks([link(state.moved)]);
+    assert.ok(state.reads > 0);
+    assert.equal(result.stagedCount, 0);
+    const project = state.watcher.project();
+    assert.deepEqual(project.files.map(file => file.path), [state.replaced, state.current, state.alias]);
+    assert.deepEqual(project.pendingFiles, []);
+  });
+}
+
+test('live links: a new document that the project already has through a moved alias is stored once', async t => {
+  const state = openReplaced(t, '.indd');
+  await state.watcher.liveLinks([reported('indesign', state.moved, false).document]);
+  assert.ok(state.reads > 0);
+  assert.deepEqual(state.watcher.project().files.map(file => file.path), [state.replaced, state.current, state.alias]);
+});
+
+test('live links: an Illustrator document open before Watch stays out when its alias moves during the reads', async t => {
+  const opened = open(t, ({ folder, write, row }) => {
+    const earlier = write('links/earlier.ai');
+    const moved = write('links/moved.ai');
+    const added = write('added.ai');
+    const alias = path.join(folder, 'alias.ai');
+    fs.symlinkSync(earlier, alias);
+    return { earlier, moved, added, alias, files: [row(alias)] };
+  });
+  opened.watcher.illustratorDocuments({ before: [opened.earlier], after: [opened.added] });
+  const state = moveAliasDuringRead(t, opened, opened.added);
+  await state.watcher.liveLinks([state.earlier, state.added].map(file => reported('illustrator', file, false).document));
+  assert.ok(state.reads > 0);
+  const project = state.watcher.project();
+  assert.deepEqual(project.files.map(file => file.path), [state.alias, state.added]);
+  assert.deepEqual(project.pendingFiles, []);
 });
