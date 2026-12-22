@@ -278,3 +278,19 @@ test('live links: a missing file that comes back between two checks is matched i
   assert.deepEqual(watcher.project().files.map(file => file.path), [document, alias, other, added]);
   assert.deepEqual(watcher.project().pendingFiles, []);
 });
+
+test('live links: a lookup that fails once is tried again before a link is matched', async t => {
+  const { watcher, document, other, missing, alias } = openMissing(t, false);
+  fs.writeFileSync(missing, 'there all along');
+  const { link } = reported('indesign', document, false);
+  const realpath = fs.realpathSync.native;
+  let calls = 0;
+  t.mock.method(fs.realpathSync, 'native', (file, ...args) => {
+    if (file === alias && ++calls === 1) throw Object.assign(new Error('momentary'), { code: 'ENOENT' });
+    return realpath(file, ...args);
+  });
+  await watcher.liveLinks([link(missing)]);
+  assert.ok(calls >= 2);
+  assert.deepEqual(watcher.project().files.map(file => file.path), [document, alias, other]);
+  assert.deepEqual(watcher.project().pendingFiles, []);
+});

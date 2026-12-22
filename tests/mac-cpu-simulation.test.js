@@ -259,8 +259,9 @@ test('missing project files do not add lookups to the open-file and Spotlight ch
     const watcher = openWatcher(localSource, fixture, path.join(root, 'db'));
     try {
       const { inventory, spotlight } = await watcher.verifyChanges(1);
+      // One pass over the paths, and a second look at each missing one.
       for (const change of [inventory, spotlight]) {
-        assert.ok(change.realpaths <= fixture.files.length + 32, String(change.realpaths));
+        assert.ok(change.realpaths <= 128 + 96 + 32, String(change.realpaths));
       }
     } finally { watcher.close(); }
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
