@@ -1694,10 +1694,11 @@ for (const n of [1, 0]) {
   }
 
   // Only the file whose version check failed needs it, and each keeps its own.
-  for (const { scenario, edit, fails } of [
+  for (const { scenario, edit, fails, newer } of [
     { scenario: 'edit the file that got the 404', edit: 'a' },
     { scenario: 'edit the other file', edit: 'b' },
     { scenario: 'the other file does not finish', fails: true },
+    { scenario: 'saved while a newer Scan Now has read an edit', newer: true },
   ]) {
     test(`P0 one 404 on Scan Now beside a second file: ${n ? page : full} ${scenario}`, async t => {
       t.after(() => clearRequestState());
@@ -1731,7 +1732,50 @@ for (const n of [1, 0]) {
         return first ? 404 : 200;
       };
       if (fails) b.intercept = ({ kind }) => kind === 'cdn' ? 500 : 200;
+      let review;
+      if (newer) {
+        // Review needs both files read once, by an ordinary Scan Now.
+        asked = true;
+        assert.equal((await manual(id)).success, true);
+        await idle(id);
+        await hydrate(id);
+        review = await callIpcRaw('projects:prepare-package-review', id);
+        asked = false;
+      }
       assert.equal((await manual(id)).success, true);
+      if (newer) {
+        assert.ok(pendingScan(id), 'the first result did not wait for Review');
+        assert.equal(versionRecord(id), undefined);
+        const slow = gate();
+        a.intercept = ({ kind }) => {
+          if (kind === 'depth') { // after its reply, before the document
+            a.add(1, 'Later photo');
+            a.advance();
+          }
+          return kind === 'meta' ? 404 : 200;
+        };
+        // It keeps the edited document while it still reads the other file.
+        b.intercept = async ({ kind }) => {
+          if (kind === (n ? 'page' : 'full')) await slow.promise;
+          return kind === 'meta' ? 404 : 200;
+        };
+        const scan = manual(id);
+        try {
+          await waitFor(() => keptDocument(id)?.summary.version === '3', 'the newer Scan Now kept no document');
+          await callIpcRaw('projects:package-review-closed', id, review.token);
+          await waitFor(() => !pendingScan(id), 'the first result was not saved');
+          assert.equal(versionRecord(id), '2');
+        } finally {
+          slow.release();
+        }
+        await scan;
+        await idle(id);
+        a.intercept = b.intercept = null;
+        // The first saved its row after the newer one had looked at it.
+        assert.equal(stored(id).files.length, 3, 'the newer Scan Now added the later photo');
+        assert.deepEqual(await statuses(), ['waiting', 'ready']);
+        return;
+      }
       await idle(id);
       if (fails) {
         assert.equal(versionRecord(id), undefined);
