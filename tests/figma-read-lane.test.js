@@ -69,6 +69,7 @@ const LANE_FUNCTIONS = [
   'clearFigmaWrittenReadSequences', 'figmaOutcomeCarriesRead', 'figmaOutcomeReplacesHeld',
   'invalidatePackageReviewForProject', 'invalidateAllPackageReviews',
   'figmaChangeTokenKey', 'rememberFigmaDocumentSummary', 'getReusableFigmaDocumentSummary', 'forgetFigmaDocumentSummaries',
+  'getFigmaPackageVerifiedRow', 'forgetFigmaPackageVerifiedReads',
   'normalizeFigmaChangeTokenForState', 'figmaChangeTokensMatch',
   'getFigmaPrePackageReadProgress', 'figmaStillReadingResult',
   'applyFigmaNoticeOutcome', 'commitFigmaImportJob', 'figmaNoticeFromOutcome', 'applyHeldFigmaNotice',
@@ -190,6 +191,7 @@ function loadLane({ now = () => Date.now() } = {}) {
     'let figmaReadSequence = 0;',
     'const figmaDocumentSummaries = new Map();',
     'const figmaPackageAssetChecks = new Map();',
+    'const figmaPackageVerifiedReads = new Map();',
     'const figmaVerifiedRenderBytes = new Map();',
     extractConstant('FIGMA_LOCK_FIELDS'),
     extractConstant('FIGMA_STORED_ROW_READ_DECISIONS'),
@@ -205,7 +207,7 @@ function loadLane({ now = () => Date.now() } = {}) {
     ...LANE_FUNCTIONS.map(extractTopLevelFunction),
     extractIpcHandler('projects:package-review-closed'),
     `globalThis.lane = { ${LANE_FUNCTIONS.join(', ')}, figmaReadRegistry, figmaReadOwners, figmaPendingCommits,
-      figmaCommitInProgress, figmaCommitRetryTimers, packageReviewPreparing, figmaDocumentSummaries, figmaPackageAssetChecks, figmaVerifiedRenderBytes, figmaPrePackageReadOwners,
+      figmaCommitInProgress, figmaCommitRetryTimers, packageReviewPreparing, figmaDocumentSummaries, figmaPackageAssetChecks, figmaPackageVerifiedReads, figmaVerifiedRenderBytes, figmaPrePackageReadOwners,
       figmaPendingNotices, figmaRowReadSequences, figmaWrittenReadSequences, figmaRateLimitBackoffSetAt };`,
   ].join('\n');
   vm.createContext(context);
@@ -813,14 +815,22 @@ test('kept summaries are forgotten with the project\'s reads (link, scope, conne
   lane.figmaPackageAssetChecks.set('P2', new Map());
   lane.figmaVerifiedRenderBytes.set('1', { projectId: 'P1' });
   lane.figmaVerifiedRenderBytes.set('2', { projectId: 'P2' });
+  const verified = [['P1', 'K', 's'], ['P2', 'K', 's']].map(key => JSON.stringify(key));
+  for (const key of verified) lane.figmaPackageVerifiedReads.set(key, { readSequence: 1, row: {} });
   assert.equal(lane.figmaDocumentSummaries.size, 2);
   lane.closeFigmaReadOwners('P1', ['session']);
   assert.equal(lane.figmaDocumentSummaries.size, 2, 'stopping a project\'s polling keeps them');
+  assert.deepEqual([...lane.figmaPackageVerifiedReads.keys()], verified);
   lane.closeFigmaReadOwners('P1');
   assert.equal(lane.figmaDocumentSummaries.size, 1);
   assert.deepEqual([...lane.figmaPackageAssetChecks.keys()], ['P2']);
   assert.deepEqual([...lane.figmaVerifiedRenderBytes.keys()], ['2']);
+  assert.deepEqual([...lane.figmaPackageVerifiedReads.keys()], [verified[1]]);
   lane.closeFigmaReadOwners(null);
+  assert.equal(lane.figmaPackageVerifiedReads.size, 0);
+  // Deleting a captured row leaves its file incomplete in both records.
+  assert.match(extractIpcHandler('projects:remove-file'),
+    /clearFigmaAssetsCompleteForFileKeys\(projectId, \[removedFigmaFileKey\]\);\s*forgetFigmaPackageVerifiedReads\(projectId\);/);
   assert.equal(lane.figmaDocumentSummaries.size, 0);
   assert.equal(lane.figmaPackageAssetChecks.size, 0);
   assert.equal(lane.figmaVerifiedRenderBytes.size, 0);
@@ -1987,6 +1997,39 @@ test('a superseded scan row cannot replay a failure, but a new observation and l
   assert.deepEqual(apply('low-seat', 7, 6, 'P1', scope, notice), []);
   assert.deepEqual(apply('version-not-checked', 7, 6, 'P1', scope, notice), []);
   assert.equal(apply('low-seat', 9, 6, 'P1', scope, notice)[0].readDeferredReason, 'low-seat');
+});
+
+test('a check compared again with a verified Package read still obeys read order', () => {
+  const { lane } = loadLane();
+  const scope = 'scope:current-page', id = JSON.stringify(['P1', 'K', scope]);
+  const verified = { lockStatus: 'locked', lockedPageId: '1:2', fileFetchStatus: 'success', assetFetchStatus: 'success' };
+  const row = { changeToken: 'v2' };
+  lane.figmaPackageVerifiedReads.set(id, { readSequence: 8, row });
+  assert.equal(lane.getFigmaPackageVerifiedRow('P1', 'K', scope), null, 'nothing was written yet');
+  lane.noteFigmaReadWritten('P1', [['K', scope]], 8);
+  function apply(pollSequence, live) {
+    const outcome = {
+      kind: 'scan', readSequence: pollSequence, readKeys: [['K', scope]], readKeySequences: { [`K\0${scope}`]: 6 },
+      recompareEntry: (entry) => {
+        const current = lane.getFigmaPackageVerifiedRow('P1', 'K', scope);
+        if (!current) return entry;
+        return current.changeToken === live
+          ? { ...entry, ...verified, readDeferredReason: null, readDecision: 'unchanged' }
+          : entry;
+      },
+      scanResult: { scopeEntries: [{ primaryKey: 'K', readDecision: 'low-seat', readDeferredReason: 'low-seat' }] },
+    };
+    assert.equal(lane.applyFigmaReadOrder('P1', outcome), 'apply');
+    return plain(outcome.scanResult.scopeEntries);
+  }
+  assert.deepEqual(apply(7, 'v2'), [], 'it started before Package and saw nothing new');
+  assert.equal(apply(9, 'v2')[0].readDecision, 'unchanged');
+  assert.equal(apply(9, 'v2')[0].lockedPageId, '1:2');
+  assert.equal(apply(9, 'v3')[0].readDeferredReason, 'low-seat', 'a real change still lands');
+  // The next read or click takes over, whether or not it finishes.
+  lane.noteFigmaReadWritten('P1', [['K', scope]], 10);
+  assert.equal(lane.getFigmaPackageVerifiedRow('P1', 'K', scope), null);
+  assert.equal(apply(11, 'v2')[0].readDeferredReason, 'low-seat');
 });
 
 test('structural round (Astra r4 Medium): a delayed no-version poll leaves the newer write\'s result standing', async () => {

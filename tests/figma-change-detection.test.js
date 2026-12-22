@@ -197,7 +197,9 @@ function loadMainStateRules() {
     ...['FIGMA_SCAN_STATE_MIN_PACE_MS', 'FIGMA_SCAN_STATE_MAX_PACE_MS', 'FIGMA_SCAN_STATE_NO_VERSION_BACKOFF_MS',
       'FIGMA_FETCH_STATUS_VALUES', 'FIGMA_TOO_LARGE_FAILURE_REASONS', 'FIGMA_BUSY_FAILURE_REASONS',
       'FIGMA_SCOPE_FAILURE_STATUS_REASONS', 'FIGMA_REFUSAL_COOLDOWN_MS', 'FIGMA_REFUSAL_REASONS',
-      'FIGMA_MANIFEST_MAX_ITEMS'].map(constant),
+      'FIGMA_MANIFEST_MAX_ITEMS', 'FIGMA_BACKGROUND_ROW_DECISIONS'].map(constant),
+    'const figmaWrittenReadSequences = new Map();',
+    'const figmaPackageVerifiedReads = new Map();',
     source.slice(memoryAdapterStart, memoryAdapterEnd),
     ...[
       'getFigmaScanStateStore', 'getFigmaScopeKey', 'normalizeFigmaChangeTokenForState', 'figmaChangeTokensMatch',
@@ -206,12 +208,14 @@ function loadMainStateRules() {
       'clearFigmaAssetsCompleteForFileKeys', 'figmaScopeRank', 'normalizeFigmaFetchStatus',
       'normalizeFigmaFetchFailureReason', 'getFigmaTrackedFileScanStatus', 'figmaDeferredScopeEntry',
       'getFigmaFailureCategory', 'normalizeFigmaScanManifest',
+      'rememberFigmaPackageVerifiedReads', 'getFigmaPackageVerifiedRow',
       // #384 fix c1 (R4): the status keeps a refused version check waiting.
       'hasFigmaVersionRefusal',
     ].map(name => extractTopLevelFunction(source, name)),
     'globalThis.rules = { createFigmaReadDecider, recordFigmaScanStateAfterRead, clearFigmaAssetsCompleteForFileKeys, '
       + 'getFigmaScanStateStore, figmaChangeTokensMatch, getFigmaTrackedFileScanStatus, getFigmaScopeKey, getFigmaFailureCategory, '
-      + 'readFigmaScanStateRow, normalizeFigmaScanManifest };',
+      + 'readFigmaScanStateRow, normalizeFigmaScanManifest, rememberFigmaPackageVerifiedReads, getFigmaPackageVerifiedRow, '
+      + 'figmaWrittenReadSequences };',
   ].join('\n');
   const context = {
     store: undefined,
@@ -849,4 +853,115 @@ test('a completed read stores its manifest of ids only; anything unreadable stor
   assert.equal(rules.normalizeFigmaScanManifest({ items: Array.from({ length: 1_500_001 }, () => ['r', 'a']) }), null, 'over the item cap');
   assert.equal(rules.normalizeFigmaScanManifest({ items: 'r:a' }), null);
   assert.equal(rules.normalizeFigmaScanManifest(null), null);
+});
+
+// ---------- Background checks and the version Package verified ----------
+
+// Package at 43, from a kept document. The saved row stays at 42.
+const VERIFIED = { ...TOKEN, version: '43', touchedAt: '2026-12-01T11:00:00Z' };
+function verifyPackage(rules, { fileKey = 'KEY1', token = VERIFIED, sequence = 5, entry = {}, projectId = 'P1' } = {}) {
+  const scopeKey = rules.getFigmaScopeKey(TRACKED[0]);
+  rules.figmaWrittenReadSequences.set(JSON.stringify([projectId, 'KEY1', scopeKey]), sequence);
+  rules.rememberFigmaPackageVerifiedReads(projectId, [{
+    fileKey, primaryKey: 'KEY1', readDecision: 'reused', scopeMode: 'current-page',
+    lockStatus: 'locked', lockedPageId: '1:9', lockedPageName: 'Page Nine',
+    fileFetchStatus: 'success', assetFetchStatus: 'success', ...entry,
+  }], new Map([['KEY1\0' + fileKey, { scopeKey, changeToken: token }]]), sequence);
+}
+const checker = (rules, { tracked = TRACKED, projectId = 'P1', ...options } = {}) => rules.createFigmaReadDecider({
+  projectId, scanTrackedFiles: tracked, trigger: 'timer', background: true, now: T0 + 60_000,
+  verifiedRow: (primaryKey, scopeKey) => rules.getFigmaPackageVerifiedRow(projectId, primaryKey, scopeKey), ...options,
+});
+const see = (decider, changeToken, extra = {}) => decider.decide({ fileKey: 'KEY1', primaryKey: 'KEY1', changeToken, ...extra });
+
+test('a background check compares with the version Package verified, in both directions', () => {
+  const rules = loadMainStateRules();
+  completeRead(rules);
+  assert.equal(see(checker(rules), VERIFIED).reason, 'scan-now-only', 'the saved row alone calls it changed');
+  verifyPackage(rules);
+  const same = see(checker(rules), VERIFIED);
+  assert.equal(same.reason, 'unchanged');
+  assert.equal(same.scopeEntry.lockedPageId, '1:9', 'the page Package verified');
+  assert.equal(same.scopeEntry.readDeferredReason, undefined);
+  for (const [token, name] of [[{ ...VERIFIED, version: '44' }, 'a new edit'], [TOKEN, 'the saved version again']]) {
+    for (const [rateLimitType, reason] of [[null, 'scan-now-only'], ['low', 'low-seat']]) {
+      const changed = see(checker(rules, { rateLimitType }), token);
+      assert.equal(changed.reason, reason, name);
+      assert.equal(changed.scopeEntry.readDeferredReason, 'low-seat', name);
+      assert.equal(changed.scopeEntry.repeatsStoredFailure, false, name);
+      assert.match(changed.scopeEntry.warning, /^Figma file updated\./, name);
+    }
+  }
+  // Nothing was saved, and no pass that may read a document consults it.
+  assert.equal(rules.readFigmaScanStateRow('P1', 'KEY1', rules.getFigmaScopeKey(TRACKED[0])).changeToken.version, '42');
+  for (const trigger of ['manual', 'link-change', 'timer', 'initial']) {
+    const decider = checker(rules, { background: false, trigger, now: T0 + 3_600_000 });
+    assert.equal(see(decider, VERIFIED), null, `${trigger} still reads`);
+  }
+});
+
+test('only a finished, current Package read of that project and scope is compared', () => {
+  const scope = [{ ...TRACKED[0], scopeMode: 'entire-file' }];
+  for (const [name, options, using = {}] of [
+    ['the photos did not finish', { entry: { assetFetchStatus: 'failed' } }],
+    ['the document did not finish', { entry: { fileFetchStatus: 'failed' } }],
+    ['no version was seen', { token: null }],
+    ['a document read, which saves its own row', { entry: { readDecision: 'read' } }],
+    ['another project', { projectId: 'P2' }],
+    ['another scope', {}, { tracked: scope }],
+  ]) {
+    const rules = loadMainStateRules();
+    completeRead(rules);
+    verifyPackage(rules, options);
+    assert.notEqual(see(checker(rules, using), VERIFIED).reason, 'unchanged', name);
+  }
+  const rules = loadMainStateRules();
+  completeRead(rules);
+  verifyPackage(rules);
+  // A later read, or a later click that has not finished, took a new number.
+  rules.figmaWrittenReadSequences.set(JSON.stringify(['P1', 'KEY1', rules.getFigmaScopeKey(TRACKED[0])]), 6);
+  assert.equal(see(checker(rules), VERIFIED).reason, 'scan-now-only');
+});
+
+test('a fallback key Package verified replaces the key the saved row resolved', () => {
+  const rules = loadMainStateRules();
+  completeRead(rules);
+  verifyPackage(rules, { fileKey: 'KEY2' });
+  const tracked = [{ ...TRACKED[0], candidateSource: 'primary' }, { ...TRACKED[0], key: 'KEY2', candidateSource: 'fallback' }];
+  const decider = checker(rules, { tracked });
+  const allChangeTokens = { KEY1: { ...TOKEN, version: '50' }, KEY2: VERIFIED };
+  assert.equal(see(decider, allChangeTokens.KEY1, { allChangeTokens }).omit, true);
+  assert.equal(see(decider, VERIFIED, { fileKey: 'KEY2', allChangeTokens }).reason, 'unchanged');
+});
+
+test('a check decided before Package finished is compared again when it lands', () => {
+  const rules = loadMainStateRules();
+  completeRead(rules);
+  const decider = checker(rules, { rateLimitType: 'low' });
+  const early = (changeToken) => {
+    const { reason, scopeEntry } = see(decider, changeToken);
+    return { ...scopeEntry, fileKey: 'KEY1', primaryKey: 'KEY1', changeToken, readDecision: reason };
+  };
+  const [same, edited] = [VERIFIED, { ...VERIFIED, version: '44' }].map(early);
+  assert.equal(same.readDecision, 'low-seat');
+  assert.equal(decider.recompare(same), same, 'Package has verified nothing yet');
+  verifyPackage(rules);
+  const again = decider.recompare(same);
+  assert.equal(again.readDecision, 'unchanged');
+  assert.equal(again.readDeferredReason, null);
+  assert.equal(again.warning, null);
+  assert.equal(again.lockedPageId, '1:9');
+  const change = decider.recompare(edited);
+  assert.equal(change.readDecision, 'low-seat');
+  assert.equal(change.readDeferredReason, 'low-seat');
+  // Live answers, reads and other keys are left as they are.
+  for (const extra of [
+    { readDecision: 'version-not-checked' }, { readDecision: 'version-check-refused' }, { readDecision: 'read' },
+    { readDecision: 'rate-limit-policy' }, { readDecision: undefined }, { fileKey: 'KEY2' }, { changeToken: null },
+  ]) {
+    const entry = { ...same, ...extra };
+    assert.equal(decider.recompare(entry), entry, JSON.stringify(extra));
+  }
+  const reader = checker(rules, { background: false });
+  assert.equal(reader.recompare(same), same, 'only a background pass');
 });

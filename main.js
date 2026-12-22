@@ -4418,14 +4418,21 @@ function hasFigmaCompletedReadRow(projectId, entry) {
   return !!(row && Number.isSafeInteger(row.lastReadEndedAt));
 }
 
+// What a background pass can answer by comparing a live version with a row.
+const FIGMA_BACKGROUND_ROW_DECISIONS = new Set([
+  'unchanged', 'background-version-only', 'refused-cooldown', 'scan-now-only', 'low-seat',
+]);
+
 // `tier1Mode(fileKey)` is 'open', 'capped' or 'unknown' (PR-7; see
 // getFigmaTier1Mode).  Without one, every file is 'open' (PR-2 rules).
 // Route B r2 (C1): `background` is a pass Crate started by itself (a
 // scheduler tick, an initial poll, a save's poll that carries no intent).
 // It reads nothing: every file takes the branch a capped seat takes.
+// `verifiedRow(primaryKey, scopeKey)` is what Package last verified
+// (getFigmaPackageVerifiedRow). Only a background pass compares with it.
 function createFigmaReadDecider({
   projectId, scanTrackedFiles, trigger, rateLimitType, now = Date.now(), tier1Mode = () => 'open',
-  keepsVersionNote = () => false, background = false,
+  keepsVersionNote = () => false, background = false, verifiedRow = () => null,
 }) {
   const decisions = new Map();
   const trackedByPrimaryKey = new Map();
@@ -4528,8 +4535,9 @@ function createFigmaReadDecider({
     if (!tracked) return background ? { omit: true, reason: 'background-version-only' } : null;
     const scopeKey = getFigmaScopeKey(tracked);
     const decision = { primaryKey, scopeKey, changeToken: normalizeFigmaChangeTokenForState(changeToken) };
-    const row = readFigmaScanStateRow(projectId, primaryKey, scopeKey, decision);
-    decision.rowUpdatedAt = row ? row.updatedAt : null;
+    const savedRow = readFigmaScanStateRow(projectId, primaryKey, scopeKey, decision);
+    decision.rowUpdatedAt = savedRow ? savedRow.updatedAt : null;
+    const row = (background && verifiedRow(primaryKey, scopeKey)) || savedRow;
     decisions.set(`${primaryKey}\0${fileKey}`, decision);
     // Manual Scan Now and a save's own pass always read every candidate.
     // Route B r2 (C5): a save's poll whose intent a click already took runs
@@ -4575,6 +4583,24 @@ function createFigmaReadDecider({
     }
     if (fileKey !== resolvedKey) return { omit: true, reason: resolvedDecision.reason };
     return resolvedDecision;
+  };
+  // A background check that started before a Package click can land after it.
+  // Compare the version it saw again, now with what Package verified.
+  const recompare = (entry) => {
+    const tracked = entry && background && FIGMA_BACKGROUND_ROW_DECISIONS.has(entry.readDecision)
+      ? trackedByPrimaryKey.get(entry.primaryKey)
+      : null;
+    const row = tracked ? verifiedRow(entry.primaryKey, getFigmaScopeKey(tracked)) : null;
+    if (!row || row.resolvedKey !== entry.fileKey || !normalizeFigmaChangeTokenForState(entry.changeToken)) return entry;
+    const { reason, scopeEntry } = decideResolved(tracked, row, entry.changeToken, tier1Mode(entry.fileKey));
+    return {
+      ...entry,
+      repeatsStoredFailure: false,
+      readDeferredReason: null,
+      readDeferredUntil: null,
+      ...scopeEntry,
+      readDecision: reason,
+    };
   };
   // PR-7: a timer read the shared request budget cannot afford now waits
   // until `until`.  The file shows what it would while paced: "changed" if
@@ -4629,7 +4655,7 @@ function createFigmaReadDecider({
       }),
     };
   };
-  return { decide, deferForBudget, failForRateLimit, decisions };
+  return { decide, recompare, deferForBudget, failForRateLimit, decisions };
 }
 
 // Records what a read established.  A write applies only if the row is
@@ -16117,14 +16143,59 @@ function getReusableFigmaDocumentSummary(projectId, {
   return record.summary;
 }
 
+// A Package retry can finish from a kept summary. That is not a document
+// read, so it saves no scan row and the saved one can name an older version.
+// Keep the row a read would have saved, in memory only, so a background
+// check compares with the version Package verified. It never skips a read.
+const figmaPackageVerifiedReads = new Map(); // JSON [projectId, primaryKey, scopeKey] -> { readSequence, row }
+
+// Called once the document, its photos and the render inventory are verified.
+// A file whose document was read has its own saved row and needs no record.
+function rememberFigmaPackageVerifiedReads(projectId, scopeEntries, decisions, readSequence) {
+  for (const entry of scopeEntries || []) {
+    if (entry?.readDecision !== 'reused') continue;
+    if (entry.fileFetchStatus !== 'success' || entry.assetFetchStatus !== 'success') continue;
+    const decision = decisions.get(entry.primaryKey + '\0' + entry.fileKey);
+    if (!decision?.changeToken) continue;
+    const row = normalizeFigmaScanStateRow({
+      ...entry,
+      projectId,
+      scopeKey: decision.scopeKey,
+      changeToken: decision.changeToken,
+      resolvedKey: entry.fileKey,
+      documentComplete: true,
+      assetsComplete: true,
+      exportsInventoried: true,
+      lastReadEndedAt: Date.now(),
+    });
+    if (row) figmaPackageVerifiedReads.set(JSON.stringify([projectId, row.primaryKey, row.scopeKey]), { readSequence, row });
+  }
+}
+
+// Valid only while that click is still the file's last written result. A
+// later read, or a later click that fails, leaves only the saved row.
+function getFigmaPackageVerifiedRow(projectId, primaryKey, scopeKey) {
+  const key = JSON.stringify([projectId, primaryKey, scopeKey]);
+  const verified = figmaPackageVerifiedReads.get(key);
+  return verified && verified.readSequence === figmaWrittenReadSequences.get(key) ? verified.row : null;
+}
+
+function forgetFigmaPackageVerifiedReads(projectId) {
+  for (const key of [...figmaPackageVerifiedReads.keys()]) {
+    if (JSON.parse(key)[0] === projectId) figmaPackageVerifiedReads.delete(key);
+  }
+}
+
 function forgetFigmaDocumentSummaries(projectId = null) {
   if (projectId === null) {
     figmaDocumentSummaries.clear();
     figmaPackageAssetChecks.clear();
+    figmaPackageVerifiedReads.clear();
     figmaVerifiedRenderBytes.clear();
     return;
   }
   figmaPackageAssetChecks.delete(projectId);
+  forgetFigmaPackageVerifiedReads(projectId);
   for (const [key, verified] of figmaVerifiedRenderBytes) {
     if (verified.projectId === projectId) figmaVerifiedRenderBytes.delete(key);
   }
@@ -16286,6 +16357,9 @@ function dropStaleFigmaImportItems(projectId, job, items) {
 // with nothing else to say (the whole result is then stale, as before).
 function applyFigmaReadOrder(projectId, outcome) {
   if (!outcome || outcome.kind !== 'scan') return 'apply';
+  if (outcome.recompareEntry && Array.isArray(outcome.scanResult?.scopeEntries)) {
+    outcome.scanResult.scopeEntries = outcome.scanResult.scopeEntries.map(outcome.recompareEntry);
+  }
   const superseded = getSupersededFigmaPrimaryKeys(projectId, outcome);
   if (superseded.size === 0) return 'apply';
   // Fix round 4 (Astra R3): files for which a newer write supersedes this
@@ -20711,6 +20785,7 @@ async function readFigmaScanOutcome({
       tier1Mode: (fileKey) => getFigmaTier1Mode(fileKey),
       keepsVersionNote,
       background,
+      verifiedRow: (primaryKey, scopeKey) => getFigmaPackageVerifiedRow(projectId, primaryKey, scopeKey),
     });
     let readingReported = false;
 
@@ -20918,6 +20993,7 @@ async function readFigmaScanOutcome({
       },
       assetsFound,
       decisions: readDecider.decisions,
+      recompareEntry: background ? readDecider.recompare : null,
       // PR-7 round 9 (Astra r9 A4): the candidates whose own /meta answered
       // in this automatic poll.  A wait another file's request met keeps
       // these results: each one ends its own file's version refusal.
@@ -36690,7 +36766,10 @@ registerTrustedIpcHandler('projects:remove-file', async (event, projectId, fileI
     return project.files;
   });
     // Same transaction: a removed Figma asset leaves its file incomplete.
-    if (removedFigmaFileKey) clearFigmaAssetsCompleteForFileKeys(projectId, [removedFigmaFileKey]);
+    if (removedFigmaFileKey) {
+      clearFigmaAssetsCompleteForFileKeys(projectId, [removedFigmaFileKey]);
+      forgetFigmaPackageVerifiedReads(projectId);
+    }
     return mutated;
   });
   if (result && changed) {
@@ -38546,6 +38625,9 @@ end if`;
             forgetFigmaDocumentSummaries(projectId);
           } else if (!renderRows.length || !isFigmaHydrationAssetSettledForPackage(renderProject)) {
             figmaPackageTransferBlocks.delete(projectId);
+          }
+          if (renderRows) {
+            rememberFigmaPackageVerifiedReads(projectId, figmaScanResult.scopeEntries, prePackageDecisions, prePackageReadSequence);
           }
           const clearedRateLimit = clearFigmaRateLimitState(projectId);
           if (clearedRateLimit) sendToRenderer('project:updated', { projectId });
