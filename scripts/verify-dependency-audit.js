@@ -4,8 +4,12 @@
 //
 // CI runs this script instead of `npm audit --audit-level=high`. It runs
 // `npm audit --json` itself and fails on any high or critical finding, except
-// the exact set of six dev-only findings caused by GHSA-fc5q-39xc-vjpf
-// (picomatch ReDoS through crafted extglob patterns, no patched release). The
+// the exact set of four dev-only findings caused by GHSA-rwwr-mcmf-whxp
+// (uncontrolled recursion in plist's binary property-list parser). Fixed plist
+// releases start at 5.0.1, but the installed app-builder-lib pins plist 3.1.0
+// and the signing and universal-binary packages require plist ^3, so there is
+// no compatible release to move to. The installed plist 3.1.0 has no binary
+// parser, and these packages run only while Crate is built and signed. The
 // exception expires at EXCEPTION_EXPIRES_AT and stops applying as soon as the
 // pinned advisory fields, the affected report entries or lockfile entries, or
 // their runtime reachability change. Report and lockfile structures it does
@@ -29,57 +33,41 @@ const SEVERITIES = Object.freeze(['info', 'low', 'moderate', 'high', 'critical']
 const REPORT_KEYS = Object.freeze(['auditReportVersion', 'metadata', 'vulnerabilities']);
 
 const EXCEPTION_ADVISORY = Object.freeze({
-  id: 'GHSA-fc5q-39xc-vjpf',
-  source: 1247710,
-  name: 'picomatch',
-  dependency: 'picomatch',
-  url: 'https://github.com/advisories/GHSA-fc5q-39xc-vjpf',
+  id: 'GHSA-rwwr-mcmf-whxp',
+  source: 1253785,
+  name: 'plist',
+  dependency: 'plist',
+  url: 'https://github.com/advisories/GHSA-rwwr-mcmf-whxp',
   severity: 'high',
-  range: '<=4.0.7',
+  range: '<5.0.1',
 });
-const EXCEPTION_EXPIRES_AT = '2026-11-20T23:59:59Z';
+const EXCEPTION_EXPIRES_AT = '2027-01-21T23:59:59Z';
 const EXCEPTION_EXPIRES_AT_MS = Date.parse(EXCEPTION_EXPIRES_AT);
 
 const EXCEPTED_FINDINGS = Object.freeze([
   Object.freeze({
-    name: 'picomatch',
-    lockPath: 'node_modules/tinyglobby/node_modules/picomatch',
-    version: '4.0.5',
-    resolved: 'https://registry.npmjs.org/picomatch/-/picomatch-4.0.5.tgz',
-    integrity: 'sha512-RvwwcruNjI1ncT5xRakeyS9Lf8lcItv34KD+aif+VH9kduAyfYBipGh12274xtenIPZ119/R9BdTBa8gAwSh0A==',
+    name: 'plist',
+    lockPath: 'node_modules/plist',
+    version: '3.1.0',
+    resolved: 'https://registry.npmjs.org/plist/-/plist-3.1.0.tgz',
+    integrity: 'sha512-uysumyrvkUX0rX/dEVqt8gC3sTBzd4zoWfLeS29nb53imdaXVvLINYXTI2GNqzaMuvacNx4uJQ8+b3zXR0pkgQ==',
     via: Object.freeze([EXCEPTION_ADVISORY]),
   }),
   Object.freeze({
-    name: 'fdir',
-    lockPath: 'node_modules/tinyglobby/node_modules/fdir',
-    version: '6.5.0',
-    resolved: 'https://registry.npmjs.org/fdir/-/fdir-6.5.0.tgz',
-    integrity: 'sha512-tIbYtZbucOs0BRGqPJkshJUYdL+SDH7dVM8gjy+ERp3WAUjLEFJE+02kanyHtwjWOnwrKYBiwAmM0p4kLJAnXg==',
-    via: Object.freeze(['picomatch']),
+    name: '@electron/osx-sign',
+    lockPath: 'node_modules/@electron/osx-sign',
+    version: '1.3.3',
+    resolved: 'https://registry.npmjs.org/@electron/osx-sign/-/osx-sign-1.3.3.tgz',
+    integrity: 'sha512-KZ8mhXvWv2rIEgMbWZ4y33bDHyUKMXnx4M0sTyPNK/vcB81ImdeY9Ggdqy0SWbMDgmbqyQ+phgejh6V3R2QuSg==',
+    via: Object.freeze(['plist']),
   }),
   Object.freeze({
-    name: 'tinyglobby',
-    lockPath: 'node_modules/tinyglobby',
-    version: '0.2.17',
-    resolved: 'https://registry.npmjs.org/tinyglobby/-/tinyglobby-0.2.17.tgz',
-    integrity: 'sha512-wXR/dYpcqKmfWpEdZjiKJOwCNFndD0DMnrW/cYjVGttEkBfVgcLFHoNrlj47mjOVic9yyNu65alsgF4NQyTa2g==',
-    via: Object.freeze(['fdir', 'picomatch']),
-  }),
-  Object.freeze({
-    name: 'node-gyp',
-    lockPath: 'node_modules/node-gyp',
-    version: '12.4.0',
-    resolved: 'https://registry.npmjs.org/node-gyp/-/node-gyp-12.4.0.tgz',
-    integrity: 'sha512-OMcPNvqTCFUnNaBlmdgq+lfNqY7gTiSmNRDjY3uAXRyudeKZEZxu3CLtjMQrx4zZxCX2b/mpNqTtwuCJgXhHkw==',
-    via: Object.freeze(['tinyglobby']),
-  }),
-  Object.freeze({
-    name: '@electron/rebuild',
-    lockPath: 'node_modules/@electron/rebuild',
-    version: '4.2.0',
-    resolved: 'https://registry.npmjs.org/@electron/rebuild/-/rebuild-4.2.0.tgz',
-    integrity: 'sha512-RKL/O+jGoXJMxrx/5771y1n0xTKmFuOYGO3gMmwypBM6rsH0kou0mswwdXA2JrhIkE4xyC7v9vGk0n6NPzgOxQ==',
-    via: Object.freeze(['node-gyp']),
+    name: '@electron/universal',
+    lockPath: 'node_modules/@electron/universal',
+    version: '3.0.6',
+    resolved: 'https://registry.npmjs.org/@electron/universal/-/universal-3.0.6.tgz',
+    integrity: 'sha512-MonS1kfkZdSEkLZI0pdR/TCx8ecxwRSFm7sORfwIkDI9UaIbHnk4Mgeqq+Ob9qDQRV8LZ9+hHCmimpA9BRcNxw==',
+    via: Object.freeze(['plist']),
   }),
   Object.freeze({
     name: 'app-builder-lib',
@@ -87,7 +75,20 @@ const EXCEPTED_FINDINGS = Object.freeze([
     version: '26.15.7',
     resolved: 'https://registry.npmjs.org/app-builder-lib/-/app-builder-lib-26.15.7.tgz',
     integrity: 'sha512-C7APoYISPExUmrEntNhDpz9Tccb4uWuEDfLaC0WPPc7/pwzz0WZGznCz/ycPfkkzw6tKOalceD8g6TgHmVz1QA==',
-    via: Object.freeze(['@electron/rebuild', 'dmg-builder', 'electron-builder-squirrel-windows', 'minimatch']),
+    via: Object.freeze([
+      '@electron/osx-sign',
+      '@electron/universal',
+      'dmg-builder',
+      'electron-builder-squirrel-windows',
+      'plist',
+      'semver',
+    ]),
+    // npm lists minimatch here only when it reuses a cached calculation:
+    // app-builder-lib declares minimatch ^10.2.5, package.json overrides it to
+    // 11.0.9, and npm 10 forgets the override when it recalculates. The same
+    // lockfile therefore gives both forms, depending on the npm cache. If the
+    // minimatch entry itself becomes high or critical, other rules fail.
+    optionalVia: Object.freeze(['minimatch']),
   }),
 ]);
 const EXCEPTED_NAMES = Object.freeze(EXCEPTED_FINDINGS.map(item => item.name));
@@ -241,7 +242,7 @@ function reportStructureFailures(report) {
 // maximum over its advisories. An advisory object counts with its own
 // severity; a string via is a metavuln that carries the severity of one
 // advisory of the named entry, so it is at most that entry's severity (and may
-// be lower: the real report has moderate dmg-builder via high
+// be lower: the real report has low dmg-builder via high
 // app-builder-lib). Hence: own advisories <= entry severity <=
 // max(own advisories, named entries). Every entry must also lead, through
 // string vias, to an entry with an advisory object; cycles cannot justify
@@ -309,24 +310,33 @@ function advisoryMatches(item) {
     item.range === EXCEPTION_ADVISORY.range;
 }
 
-// Rule d (report side): each excepted entry has exactly its expected via and
-// nodes. For picomatch the pinned advisory fields are source, name,
-// dependency, url, severity and range; title, cwe and cvss are not compared.
+// Rule d (report side): each excepted entry has exactly its expected via, with
+// or without its optional via, and exactly its expected nodes. For the advisory's own package, the pinned advisory fields are source,
+// name, dependency, url, severity and range; title, cwe and cvss are not compared.
 function exceptedEntryFailures(report) {
   const failures = [];
   for (const expected of EXCEPTED_FINDINGS) {
     const entry = report.vulnerabilities[expected.name];
     if (!entry || entry.severity !== 'high') continue; // reported by the high-set rule
-    if (expected.name === 'picomatch') {
+    if (expected.name === EXCEPTION_ADVISORY.name) {
       if (entry.via.length !== 1 || !advisoryMatches(entry.via[0])) {
         failures.push(failure(
           'advisory',
-          `picomatch: via must be exactly one advisory ${EXCEPTION_ADVISORY.id} (${EXCEPTION_ADVISORY.url}, severity high, range ${EXCEPTION_ADVISORY.range}).`
+          `${EXCEPTION_ADVISORY.name}: via must be exactly one advisory ${EXCEPTION_ADVISORY.id} (${EXCEPTION_ADVISORY.url}, severity high, range ${EXCEPTION_ADVISORY.range}).`
         ));
       }
-    } else if (!entry.via.every(item => typeof item === 'string') ||
-        !isDeepStrictEqual([...entry.via].sort(), [...expected.via].sort())) {
-      failures.push(failure('via', `${expected.name}: via is not exactly [${expected.via.join(', ')}].`));
+    } else {
+      const optional = expected.optionalVia || [];
+      const required = entry.via.filter(item => !optional.includes(item));
+      if (!entry.via.every(item => typeof item === 'string') ||
+          new Set(entry.via).size !== entry.via.length ||
+          !isDeepStrictEqual(required.sort(), [...expected.via].sort())) {
+        failures.push(failure(
+          'via',
+          `${expected.name}: via is not exactly [${expected.via.join(', ')}]` +
+            `${optional.length > 0 ? `, with or without [${optional.join(', ')}]` : ''}.`
+        ));
+      }
     }
     if (!isDeepStrictEqual(entry.nodes, [expected.lockPath])) {
       failures.push(failure('nodes', `${expected.name}: nodes is not exactly [${expected.lockPath}].`));
@@ -448,7 +458,7 @@ function parseRegistryTarballName(resolved) {
   return null;
 }
 
-// Which of the six packages an entry is, by any of: install path, name field,
+// Which of the excepted packages an entry is, by any of: install path, name field,
 // registry-style tarball path on any host and scheme, or an expected integrity
 // value anywhere in its integrity string.
 function identifiedNames(lockPath, entry) {
@@ -600,7 +610,7 @@ function evaluateDependencyAudit({ report, lockfile, manifest, now }) {
   }
   failures.push(...countFailures(report).filter(item => item.rule !== 'critical'));
 
-  // Any high or critical advisory other than the pinned picomatch advisory
+  // Any high or critical advisory other than the pinned plist advisory
   // fails, whatever the severity of the entry that lists it.
   for (const { entryName, item } of advisories) {
     if (severityRank(item.severity) >= severityRank('high') &&
@@ -615,7 +625,7 @@ function evaluateDependencyAudit({ report, lockfile, manifest, now }) {
     return { ok: true, usedException: false, failures: [], counts };
   }
 
-  // Rule c: the high set is exactly the six excepted findings.
+  // Rule c: the high set is exactly the excepted findings.
   const extra = highNames.filter(name => !EXCEPTED_NAMES.includes(name));
   const missing = EXCEPTED_NAMES.filter(name => !highNames.includes(name));
   if (extra.length > 0) {
