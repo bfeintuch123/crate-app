@@ -1311,6 +1311,8 @@ for (const n of [1, 0]) {
     ['reconnect', reconnect],
     ['link change', relink],
     ['account change', h.bumpAccountGeneration, /^Sign in to Crate/], // ends the whole click
+    ['pause', id => callIpcRaw('projects:pause', id), null],
+    ['deletion', id => callIpcRaw('projects:delete', id), null],
   ]) {
     test(`P0 one 404 on Package's version check: ${n ? page : full} ${scenario} as the scan is saved`, async t => {
       const store = stateStore(), put = store.putFigmaScanState;
@@ -1337,11 +1339,18 @@ for (const n of [1, 0]) {
         change(id);
         return result;
       };
-      const { error } = await preScan(id).catch(({ message }) => ({ error: message }));
+      const result = await preScan(id).catch(({ message }) => ({ error: message }));
       await idle(id);
       assert.equal(changed, true);
-      assert.match(error, stopped);
+      if (stopped) assert.match(result.error, stopped);
+      else assert.equal(result, null);
       assert.equal(versionRecord(id), undefined);
+      if (scenario === 'deletion') return;
+      if (scenario === 'pause') {
+        await callIpcRaw('projects:start-watching', id);
+        await waitFor(() => scheduler.has(id), 'the project did not resume');
+        await idle(id);
+      }
       await hydrate(id);
       await confirmAfterPoll(t, id, api, [photo]);
       checkScope(id, n, api);
