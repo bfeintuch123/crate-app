@@ -16273,12 +16273,8 @@ function dropStaleFigmaImportItems(projectId, job, items) {
 // Applies read order to a scan outcome, in place, before each of its writes:
 // - a file this outcome READ, which a newer read has written since, is taken
 //   out (its scope entry, its assets, its manifest, its labels, its row);
-// - a file it did not read (a stored or deferred entry) keeps its status
-//   but not its stored lock, which is older than the newer write's; and
-//   when a newer write supersedes this poll's own observation of the file,
-//   an entry that only repeats stored state ('unchanged',
-//   'no-version-backoff', 'scan-now-only') is left out entirely (#384 fix
-//   c3/c4, P2), so that write's warning, status and lock all stand;
+// - a file it did not read loses its old lock. Keep current observations
+//   separate from a stored result that a newer read already superseded;
 // - auth, rate-limit and seat results, notices, and every other file stay.
 // Returns 'drop' only when the outcome read files and all of them are stale,
 // with nothing else to say (the whole result is then stale, as before).
@@ -16322,26 +16318,22 @@ function applyFigmaReadOrder(projectId, outcome) {
       // poll's own observation; a delayed poll that observed before a newer
       // package read never puts its old lock and success back.
       kept.push(entry);
-    } else if ((FIGMA_STORED_ROW_READ_DECISIONS.has(entry.readDecision) || entry.readDecision === 'scan-now-only') &&
-        observationSuperseded.has(entry.primaryKey)) {
-      // An unchanged entry only repeats the stored row's result.  When a
-      // newer write supersedes this poll's own observation, the entry is left
-      // out entirely, so that write's status, failure reason, warning and lock
-      // all stand (fix round 4b: stripping only the lock let the old success
-      // overwrite a newer failed read).  The poll itself still lands.
-      // Structural round (Astra r4 Medium): the same rule for the other
-      // decision that repeats the stored row whole, `no-version-backoff`
-      // (figmaStoredScopeEntryFromRow).
-      // #384 fix c3/c4 (P2): and for route B r2's C6 'scan-now-only', which
-      // also only repeats stored state: one decided before the newer write
-      // never replaces its warning, status or lock.
-    } else if (entry.readDecision === 'low-seat' && observationSuperseded.has(entry.primaryKey) &&
-        entry.fileFetchStatus !== 'failed' && entry.assetFetchStatus !== 'failed' &&
-        figmaPackageAssetChecks.has(projectId)) {
-      // Package already verified a newer inventory. Replaying this older
-      // "file updated" deferral would revoke its checks and change the
-      // reviewed selection on confirmation. Live seat and quota notices
-      // are handled separately and still land.
+    } else if (entry.readDecision === 'background-version-only' || entry.readDecision === 'version-check-refused') {
+      // This is only the unfinished row's status. Even a later poll can
+      // repeat an old failure: a successful Package retry from a kept
+      // summary supersedes the row without recording a new document read.
+      continue;
+    } else if (observationSuperseded.has(entry.primaryKey) &&
+        (FIGMA_STORED_ROW_READ_DECISIONS.has(entry.readDecision) || entry.readDecision === 'scan-now-only')) {
+      // The poll's own observation also predates the newer write. Leave
+      // that write's status, warning and lock intact.
+      continue;
+    } else if (observationSuperseded.has(entry.primaryKey) &&
+        (entry.readDecision === 'low-seat' || entry.readDecision === 'version-not-checked') &&
+        (figmaPackageAssetChecks.has(projectId) || entry.fileFetchStatus === 'failed' || entry.assetFetchStatus === 'failed')) {
+      // An obsolete deferral must neither revoke Package checks nor replay
+      // a copied failure, even in a photo-only project. Keep ordinary seat
+      // notes when neither applies, and always keep live auth and quota results.
       continue;
     } else {
       const withoutLock = { ...entry };

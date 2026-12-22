@@ -1940,6 +1940,47 @@ test('structural round (Astra r4 H2): a job drops a superseded file\'s downloads
     /if \(Array\.isArray\(outcome\.importItems\)\) outcome\.importItems = dropStaleFigmaImportItems\(projectId, outcome, outcome\.importItems\);/);
 });
 
+test('a superseded scan row cannot replay a failure, but a new observation and live errors still land', () => {
+  const { lane } = loadLane();
+  const scope = 'scope:current-page';
+  lane.noteFigmaReadWritten('P1', [['K', scope]], 8);
+  function apply(readDecision, pollSequence, rowSequence, projectId = 'P1', scopeKey = scope, fields = {}) {
+    const outcome = {
+      kind: 'scan', readSequence: pollSequence, readKeys: [['K', scopeKey], ['J', scopeKey]],
+      readKeySequences: { [`K\0${scopeKey}`]: rowSequence },
+      scanResult: { scopeEntries: [
+        { primaryKey: 'K', readDecision, assetFetchStatus: 'failed', lockedPageId: '1:2', ...fields },
+        { primaryKey: 'J', readDecision: 'read', assetFetchStatus: 'failed' },
+      ] },
+    };
+    assert.equal(lane.applyFigmaReadOrder(projectId, outcome), 'apply');
+    const entries = plain(outcome.scanResult.scopeEntries);
+    assert.deepEqual(entries.pop(), { primaryKey: 'J', readDecision: 'read', assetFetchStatus: 'failed' });
+    return entries;
+  }
+  for (const decision of ['background-version-only', 'version-check-refused']) {
+    // The stored result (7) predates Package (8), even when the poll (9) does not.
+    assert.deepEqual(apply(decision, 9, 7), []);
+    assert.equal(apply(decision, 9, 8)[0].assetFetchStatus, 'failed');
+    assert.equal(apply(decision, 9, 7, 'P2').length, 1);
+    assert.equal(apply(decision, 9, 7, 'P1', 'scope:entire-file').length, 1);
+  }
+  for (const decision of ['low-seat', 'scan-now-only', 'version-not-checked']) {
+    assert.deepEqual(apply(decision, 7, 6), []);
+    const [current] = apply(decision, 9, 6);
+    assert.equal(current.readDecision, decision);
+    assert.equal(current.assetFetchStatus, 'failed');
+    assert.equal(current.lockedPageId, undefined);
+  }
+  const notice = { assetFetchStatus: 'not-attempted', readDeferredReason: 'low-seat' };
+  assert.equal(apply('low-seat', 7, 6, 'P1', scope, notice)[0].readDeferredReason, 'low-seat');
+  assert.deepEqual(apply('low-seat', 7, 6, 'P1', scope, { ...notice, fileFetchStatus: 'failed' }), []);
+  lane.figmaPackageAssetChecks.set('P1', new Map());
+  assert.deepEqual(apply('low-seat', 7, 6, 'P1', scope, notice), []);
+  assert.deepEqual(apply('version-not-checked', 7, 6, 'P1', scope, notice), []);
+  assert.equal(apply('low-seat', 9, 6, 'P1', scope, notice)[0].readDeferredReason, 'low-seat');
+});
+
 test('structural round (Astra r4 Medium): a delayed no-version poll leaves the newer write\'s result standing', async () => {
   const { lane, world } = loadLane();
   lane.noteFigmaReadWritten('P1', [['K', 'scope:current-page']], 8);

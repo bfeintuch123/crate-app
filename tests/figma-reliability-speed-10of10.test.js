@@ -22,6 +22,7 @@ try {
     if (filename === main) source += `
       globalThis.__figmaReliability = {
         scheduler: figmaRequestScheduler,
+        pendingScan: id => figmaPendingCommits.get(id)?.scanResult?.scopeEntries,
         forgetSummaries: forgetFigmaDocumentSummaries,
         clearRequestState: clearFigmaRequestState,
         reconnectDuringDiscovery(id, onChange) {
@@ -50,7 +51,7 @@ try {
 } finally {
   Module.prototype._compile = compile;
 }
-const { busy, scheduler, forgetSummaries, clearRequestState, reconnectDuringDiscovery,
+const { busy, scheduler, pendingScan, forgetSummaries, clearRequestState, reconnectDuringDiscovery,
   resetUsage, stateStore, projectStore } = globalThis.__figmaReliability;
 delete globalThis.__figmaReliability;
 const { FigmaParser, configureFigmaStreamReaderLauncher } = require('../parsers/figma');
@@ -790,6 +791,110 @@ test('P0 pending renders preserve the Existing Assets choice before Package', as
   await checkPackage(id, api, [photo, '41:1', '41:2']);
 });
 
+// Confirmation does its own pre-scan. An obsolete status can invalidate
+// the reviewed selection here even if the opening click succeeded.
+async function confirmAfterPoll(t, id, api, expected) {
+  const output = fs.mkdtempSync(path.join(h.TEST_HOME, 'render-overlap-'));
+  t.after(() => fs.rmSync(output, { recursive: true, force: true }));
+  const review = await callIpcRaw('projects:prepare-package-review', id, output);
+  assert.ok(review.token, review.error);
+  exact(review.files.map(file => file.name), names(api, expected), 'review inventory');
+  await hydrate(id);
+  const packaged = await callIpcRaw('projects:package', id, output, review.token);
+  assert.equal(packaged.success, true, packaged.error);
+  checkPackageFiles(packaged.folderPath, api, expected);
+}
+
+// The saved row and the poll's own metadata have separate lifetimes. Exercise
+// a poll decided before Package writes a new row, and one started afterwards
+// when a successful summary retry intentionally left the failed row in place.
+for (const n of [1, 0]) {
+  for (const scenario of ['image retry', 'upgrade', 'limited seat', 'limited seat photo only']) {
+    test(`P0 incomplete scan during Package: ${n ? page : full} ${scenario}`, async t => {
+      t.after(() => clearRequestState());
+      const { api, photo, id, state } = await legacyPhotoInventory(n);
+      await include(id);
+      await idle(id);
+      const retry = scenario === 'image retry';
+      const limited = scenario.startsWith('limited seat');
+      const photoOnly = scenario.endsWith('photo only');
+      if (scenario !== 'upgrade') {
+        api.intercept = request => request.kind === 'images' ? 500 : 200;
+        assert.ok((await preScan(id)).error);
+        await idle(id);
+        assert.equal(state.listFigmaScanState(id)[0].assetFetchStatus, 'failed');
+      }
+      if (limited) {
+        projectStore().set('figmaRequestState', { rateLimitType: 'low' });
+        if (photoOnly) api.pages[0].images.splice(0, 2);
+        api.advance();
+      }
+      const before = state.listFigmaScanState(id);
+      const start = api.requests.length;
+      const meta = gate(), images = gate(), logo = gate();
+      let checking = false, mapping = false, downloading = false;
+      api.intercept = async request => {
+        if (request.kind === 'meta' && !checking && !retry) {
+          checking = true;
+          await meta.promise;
+        }
+        if (request.kind === 'images') {
+          mapping = true;
+          if (!retry) await images.promise;
+        }
+        if (request.kind === 'cdn' && request.ref === '41:1') {
+          downloading = true;
+          await logo.promise;
+        }
+        return 200;
+      };
+      const tick = () => {
+        scheduler.resetBudget();
+        scheduler.fire();
+        assert.equal(scheduler.entry(id).running, true);
+      };
+      let attempt;
+      try {
+        if (!retry) {
+          tick();
+          await waitFor(() => checking, 'no background metadata request');
+        }
+        attempt = preScan(id);
+        if (!retry) {
+          await waitFor(() => mapping, 'no Package image map');
+          meta.release();
+          await waitFor(() => pendingScan(id), 'poll did not wait for Package');
+          const [entry] = pendingScan(id);
+          assert.equal(entry.readDecision, limited ? 'low-seat' : 'background-version-only');
+          assert.equal(entry.assetFetchStatus, limited ? 'failed' : 'not-attempted');
+          images.release();
+        } else {
+          await waitFor(() => downloading, 'no Package render after retry');
+          assert.deepEqual(state.listFigmaScanState(id), before, 'summary reuse leaves the scan record unchanged');
+          tick();
+        }
+        await waitFor(() => !scheduler.entry(id).running && !pendingScan(id), 'poll did not commit');
+      } finally {
+        meta.release();
+        images.release();
+        logo.release();
+        api.intercept = null;
+      }
+      const result = await attempt;
+      await idle(id);
+      assert.equal(result.error, undefined);
+      assert.equal(result.figmaImport, undefined);
+      const requests = api.requests.slice(start);
+      assert.equal(requests.filter(r => r.kind === 'meta').length, 2);
+      assert.equal(requests.filter(r => r.kind === 'page' || r.kind === 'full').length, retry ? 0 : 1);
+      assert.equal(requests.filter(r => r.kind === 'images').length, 1);
+      if (retry) await poll(id, api); // The old failure is still stored at the next tick.
+      await confirmAfterPoll(t, id, api, photoOnly ? [photo] : [photo, '41:1', '41:2']);
+      checkScope(id, n, api);
+    });
+  }
+}
+
 // The opening click has released the scan slot but has no Review token yet.
 // Hold an actual PNG response there and run the production scheduler callback.
 for (const scenario of ['older check', 'older check whole', 'unchanged', 'edit', 'edit whole', 'edit after progress', 'pause']) {
@@ -877,18 +982,7 @@ for (const scenario of ['older check', 'older check whole', 'unchanged', 'edit',
     } else {
       assert.equal(result.error, undefined);
     }
-    // Confirmation does its own pre-scan. A stale change warning would make
-    // even an unchanged reviewed selection fail that second check.
-    const expected = [photo, '41:1', '41:2'];
-    const output = fs.mkdtempSync(path.join(h.TEST_HOME, 'render-overlap-'));
-    t.after(() => fs.rmSync(output, { recursive: true, force: true }));
-    const review = await callIpcRaw('projects:prepare-package-review', id, output);
-    assert.ok(review.token, review.error);
-    exact(review.files.map(file => file.name), names(api, expected), 'review inventory');
-    await hydrate(id);
-    const packaged = await callIpcRaw('projects:package', id, output, review.token);
-    assert.equal(packaged.success, true, packaged.error);
-    checkPackageFiles(packaged.folderPath, api, expected);
+    await confirmAfterPoll(t, id, api, [photo, '41:1', '41:2']);
   });
 }
 
