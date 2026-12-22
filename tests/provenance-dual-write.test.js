@@ -30439,7 +30439,7 @@ test('active watch retries a failed lookup in the same poll and preserves the ac
   }));
 
 for (const channel of ['inventory', 'spotlight']) for (const failures of [1, 2]) {
-  // A poll that looked a missing file up twice keeps the answer until it saves.
+  // A missing file is looked for again every time, first with a plain check.
   test('active watch matches a file that comes back after ' + failures + ' failed lookups in a ' + channel + ' poll', () =>
     withActiveWatchTestStore('File comes back', ['alias.png'], async ({ db, id, rows, token, write }) => {
       const alias = rows[0].path;
@@ -30452,14 +30452,17 @@ for (const channel of ['inventory', 'spotlight']) for (const failures of [1, 2])
       await poll.inventory(); // Establish that a design application is running.
       const unrelated = write('Desktop/known', 'new.png');
       handles.push(target, unrelated);
-      const realpath = fs.realpathSync.native;
+      const { realpathSync: { native: realpath }, statSync } = fs;
       let failed = 0;
+      const miss = file => { if (file === alias && ++failed === failures) fs.symlinkSync(target, mount); };
       try {
         fs.realpathSync.native = (file, ...args) => {
-          try { return realpath(file, ...args); } catch (error) {
-            if (file === alias && ++failed === failures) fs.symlinkSync(target, mount);
-            throw error;
-          }
+          try { return realpath(file, ...args); } catch (error) { miss(file); throw error; }
+        };
+        fs.statSync = (file, options) => {
+          const stat = statSync(file, options);
+          if (!stat) miss(file);
+          return stat;
         };
         // Later polls skip a stored path by its spelling, so the first must be right.
         for (let i = 0; i < 2; i++) {
@@ -30468,7 +30471,7 @@ for (const channel of ['inventory', 'spotlight']) for (const failures of [1, 2])
           assert.deepEqual(state.files.map(f => f.path), [alias]);
           assert.deepEqual(state.pendingFiles.map(f => f.path), [unrelated]);
         }
-      } finally { fs.realpathSync.native = realpath; }
+      } finally { fs.realpathSync.native = realpath; fs.statSync = statSync; }
       assert.equal(failed, failures);
     }));
 }

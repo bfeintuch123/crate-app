@@ -7,6 +7,7 @@ const assert = require('./bounded-assert');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const vm = require('node:vm');
 const { createHash } = require('node:crypto');
 const { openWatcher } = require('../scripts/mac-cpu/watch');
 
@@ -101,33 +102,37 @@ for (const [name, app, inProject, modified, ext, excluded, missing = 0] of [
 
 // These report links without their document: a reported document makes an
 // earlier step read and store the project before the links are matched.
-test('live links: a link moved during a file read is matched by where it points now', async t => {
-  const { watcher, document, alias, moved, excluded, checked } = open(t, ({ folder, write, row }) => {
-    const document = write('layout.indd');
-    const original = write('links/original.png');
-    const alias = path.join(folder, 'alias.png');
-    fs.symlinkSync(original, alias);
-    const excluded = write('excluded.png');
-    return { document, alias, excluded, moved: write('links/moved.png'), checked: write('links/checked.png'),
-      files: [row(document), row(alias), row(excluded)], project: { excludedAssetKeys: [excluded] } };
+// One link is checked by itself, several together: each drops old lookups its own way.
+for (const others of [1, 0]) {
+  test(`live links: a link moved during a file read is matched by where it points now (${others + 1} links)`, async t => {
+    const { watcher, document, alias, moved, excluded, checked } = open(t, ({ folder, write, row }) => {
+      const document = write('layout.indd');
+      const original = write('links/original.png');
+      const alias = path.join(folder, 'alias.png');
+      fs.symlinkSync(original, alias);
+      const excluded = write('excluded.png');
+      return { document, alias, excluded, moved: write('links/moved.png'), checked: write('links/checked.png'),
+        files: [row(document), row(alias), row(excluded)], project: { excludedAssetKeys: [excluded] } };
+    });
+    const { link } = reported('indesign', document, false);
+    const links = [checked, moved].slice(1 - others);
+    const realLstat = fs.lstatSync;
+    let reads = 0;
+    // An excluded image makes each new link's contents be read. Repoint the
+    // project's alias at that moment, after its old target was looked up.
+    t.mock.method(fs, 'lstatSync', (file, options) => {
+      if (file === links[0] && reads++ === 0) {
+        fs.unlinkSync(alias);
+        fs.symlinkSync(moved, alias);
+      }
+      return realLstat(file, options);
+    });
+    await watcher.liveLinks(links.map(link));
+    assert.ok(reads > 0);
+    assert.deepEqual(watcher.project().files.map(file => file.path), [document, alias, excluded, ...links.slice(0, others)],
+      'the alias already is the moved file');
   });
-  const { link } = reported('indesign', document, false);
-  const realLstat = fs.lstatSync;
-  let reads = 0;
-  // An excluded image makes each new link's contents be read. Repoint the
-  // project's alias at that moment, after its old target was looked up.
-  t.mock.method(fs, 'lstatSync', (file, options) => {
-    if (file === checked && reads++ === 0) {
-      fs.unlinkSync(alias);
-      fs.symlinkSync(moved, alias);
-    }
-    return realLstat(file, options);
-  });
-  await watcher.liveLinks([link(checked), link(moved)]);
-  assert.ok(reads > 0);
-  assert.deepEqual(watcher.project().files.map(file => file.path), [document, alias, excluded, checked],
-    'the alias already is the moved file');
-});
+}
 
 test('live links: a copy of an excluded image stays out while that image is in the project', async t => {
   const same = 'the same picture';
@@ -298,19 +303,21 @@ test('live links: a lookup that fails once is tried again before a link is match
   assert.deepEqual(watcher.project().pendingFiles, []);
 });
 
-// A check that has looked a missing file up twice keeps the answer until it
-// saves. These bring the file back during the check. What is stored must match
-// a check where the file was there all along: the next one would not repair it.
-function lookups(t, file, onLookup) {
-  const realpath = fs.realpathSync.native;
+// Calls `onLook` after each look at a file. A look is a full lookup or, for a
+// file that was missing earlier in the check, first a plain check.
+function looks(t, file, onLook = () => {}) {
+  const { realpathSync: { native: realpath }, statSync } = fs;
   let count = 0;
-  t.mock.method(fs.realpathSync, 'native', (asked, ...args) => {
-    if (asked !== file) return realpath(asked, ...args);
-    try { return realpath(asked, ...args); } finally { onLookup(++count); }
-  });
+  const look = run => { try { return run(); } finally { onLook(++count); } };
+  t.mock.method(fs.realpathSync, 'native', (asked, ...args) =>
+    asked === file ? look(() => realpath(asked, ...args)) : realpath(asked, ...args));
+  t.mock.method(fs, 'statSync', (asked, options) =>
+    asked === file && options?.throwIfNoEntry === false ? look(() => statSync(asked, options)) : statSync(asked, options));
   return () => count;
 }
 
+// These bring a missing file back during a check. What is stored must match a
+// check where the file was there all along: the next one would not repair it.
 for (const app of ['indesign', 'illustrator']) {
   for (const modified of [false, true]) {
     test(`live links: a missing ${app} file that comes back during a check is not added twice (${modified ? 'unsaved' : 'saved'})`, async t => {
@@ -327,7 +334,7 @@ for (const app of ['indesign', 'illustrator']) {
         const { document: opened, link } = reported(app, document, modified);
         const back = () => fs.symlinkSync(target, missing);
         if (!returnsAt) back();
-        const count = lookups(t, target, n => { if (n === returnsAt) back(); });
+        const count = looks(t, target, n => { if (n === returnsAt) back(); });
         const records = [opened, { ...link(target), forcePending: modified }];
         await watcher.liveLinks(records);
         const looked = count();
@@ -364,11 +371,155 @@ test('live links: a missing file that comes back during a check does not cost an
     });
     if (!other) return t.skip('this volume ignores upper and lower case');
     const { link } = reported('indesign', document, false);
-    const count = lookups(t, alias, n => { if (n === failures) fs.writeFileSync(missing, 'back again'); });
+    const count = looks(t, alias, n => { if (n === failures) fs.writeFileSync(missing, 'back again'); });
     await watcher.liveLinks([link(added)]);
     assert.ok(count() > failures);
     t.mock.restoreAll();
     assert.deepEqual(watcher.project().files.map(file => file.path), [document, alias, other, added]);
     assert.deepEqual(watcher.project().pendingFiles, []);
   }
+});
+
+test('live links: a missing file that comes back and vanishes again does not cost another file its place', async t => {
+  const { watcher, document, missing, alias, other, first, second } = open(t, ({ folder, write, row }) => {
+    const document = write('layout.indd');
+    const missing = path.join(folder, 'links', 'photo.png');
+    const alias = path.join(folder, 'Logo.png');
+    fs.symlinkSync(missing, alias);
+    // Only a case-sensitive volume can hold both names.
+    const other = path.join(folder, 'logo.png');
+    const separate = !fs.lstatSync(other, { throwIfNoEntry: false });
+    if (separate) fs.writeFileSync(other, 'another file');
+    return { document, missing, alias, other: separate && other, first: write('links/first.png'), second: write('links/second.png'),
+      files: [document, alias, ...(separate ? [other] : [])].map(file => row(file)) };
+  });
+  if (!other) return t.skip('this volume ignores upper and lower case');
+  const { link } = reported('indesign', document, false);
+  let back = false, gone = false;
+  looks(t, alias, n => { if (n === 2) { fs.writeFileSync(missing, 'back again'); back = true; } });
+  looks(t, second, () => { if (back && !gone) { fs.unlinkSync(missing); gone = true; } });
+  await watcher.liveLinks([link(first), link(second)]);
+  t.mock.restoreAll();
+  assert.ok(gone);
+  fs.writeFileSync(missing, 'back for good');
+  for (let check = 0; check < 2; check++) {
+    assert.deepEqual(watcher.project().files.map(file => file.path), [document, alias, other, first, second]);
+    assert.deepEqual(watcher.project().pendingFiles, []);
+    await watcher.liveLinks([link(first), link(second)]);
+  }
+});
+
+// Two project files sit in a folder that is replaced during the check. Before,
+// the first is missing and the second leads to x. After, the first leads to
+// `returned` and the second to y. The replacement comes with the check's last
+// look at a new file, when every row has been looked up.
+async function replaceFolder(t, { kind, ext, returned, reports, project }) {
+  const setUp = () => {
+    const state = open(t, ({ folder, write, row }) => {
+      const [before, after, current, next] = ['before', 'after', 'current', 'next'].map(name => path.join(folder, name));
+      for (const dir of [before, after]) fs.mkdirSync(dir);
+      const [x, y] = [write(`x${ext}`), write(`y${ext}`)];
+      fs.symlinkSync(x, path.join(before, `second${ext}`));
+      fs.symlinkSync(returned === 'x' ? x : write(returned + ext), path.join(after, `first${ext}`));
+      fs.symlinkSync(y, path.join(after, `second${ext}`));
+      fs.symlinkSync(before, current);
+      fs.symlinkSync(after, next);
+      const rows = [path.join(current, `first${ext}`), path.join(current, `second${ext}`)];
+      const document = write('layout.indd'); // The new file counts because it is next to this one.
+      const other = path.join(folder, `other-name${ext}`);
+      fs.symlinkSync(rows[1], other);
+      return { rows, document, other, current, next, added: write('added.png'),
+        files: [document, ...rows].map(file => row(file)), project: project?.(rows) };
+    });
+    const { watcher, added, other } = state;
+    const files = reports ? [other, added] : [added];
+    const { link } = reported('indesign', null, true);
+    const check = kind === 'live link'
+      ? () => watcher.liveLinks(files.map(file => ({ ...link(file), forcePending: true, evidenceReason: 'app-live-evidence' })))
+      : () => watcher[kind]();
+    return { ...state, check, async start() {
+      watcher.openPaths.length = 0;
+      if (kind === 'spotlight') await watcher.inventory(); // Establish that a design application is running.
+      watcher.openPaths.push(...files);
+    } };
+  };
+  const still = setUp();
+  await still.start();
+  const total = looks(t, still.added);
+  await still.check();
+  const last = total();
+  t.mock.restoreAll();
+  assert.deepEqual(still.watcher.project().pendingFiles.map(file => file.path), [still.added]);
+
+  const state = setUp();
+  await state.start();
+  let replaced = false;
+  looks(t, state.added, n => {
+    if (n === last) { fs.renameSync(state.next, state.current); replaced = true; }
+  });
+  await state.check();
+  t.mock.restoreAll();
+  assert.ok(replaced);
+  for (let check = 0; check < 2; check++) {
+    const stored = state.watcher.project();
+    assert.deepEqual(stored.files.map(file => file.path), [state.document, ...state.rows]);
+    assert.deepEqual(stored.pendingFiles.map(file => file.path), [state.added]);
+    if (project) assert.deepEqual(stored.workingSourceRelationshipHolds, project(state.rows).workingSourceRelationshipHolds);
+    await state.check();
+  }
+  assert.equal(state.watcher.counts().errors, 0);
+}
+
+for (const kind of ['inventory', 'spotlight', 'live link']) {
+  test(`${kind} check: a folder replaced during the check does not cost a file its place`, t =>
+    replaceFolder(t, { kind, ext: '.png', returned: 'x' }));
+
+  test(`${kind} check: a folder replaced during the check does not cost a Photoshop file its hold`, t =>
+    replaceFolder(t, { kind, ext: '.psd', returned: 'x', project: rows => ({
+      workingSourceRelationshipHolds: [{ reason: 'psd-extraction-receipt-unverified', sourcePath: rows[1] }] }) }));
+
+  test(`${kind} check: a folder replaced during the check does not add a file it already has`, t =>
+    replaceFolder(t, { kind, ext: '.png', returned: 'z', reports: true }));
+}
+
+test('a file that was missing is always looked for again, and gets the answer of a full lookup', t => {
+  const text = source('main.js');
+  const start = text.indexOf('function normalizeTrackedFilePath(');
+  const load = () => vm.runInNewContext(`(${text.slice(start, text.indexOf('\n}\n', start) + 2)})`, { fs, path, Map });
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'crate-missing-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const at = name => path.join(root, name);
+  fs.mkdirSync(at('real'));
+  fs.writeFileSync(at('real/file.png'), 'file');
+  const [normalize, fresh] = [load(), load()];
+  const remembered = new Map();
+  const names = { missing: 'Folder/file.png', alias: 'Alias.png', loop: 'Loop.png' };
+  fs.symlinkSync(at('target.png'), at(names.alias));
+  fs.symlinkSync(at(names.loop), at(names.loop));
+  const full = t.mock.method(fs.realpathSync, 'native');
+  const check = (expected, step) => {
+    for (const [kind, name] of Object.entries(names)) {
+      for (let look = 0; look < 2; look++) {
+        const answer = normalize(at(name), remembered);
+        assert.equal(answer, fresh(at(name)), `${kind} ${step}`);
+        assert.equal(answer, at(expected[kind] || name).toLowerCase(), `${kind} ${step}`);
+      }
+    }
+  };
+  check({}, 'missing');
+  // The folder's place is taken by a file, which is a different error.
+  fs.writeFileSync(at('Folder'), 'not a folder');
+  fs.writeFileSync(at('target.png'), 'back');
+  check({ alias: 'target.png' }, 'after the alias came back');
+  fs.unlinkSync(at('Folder'));
+  check({ alias: 'target.png' }, 'missing again');
+  fs.symlinkSync(at('real'), at('Folder'));
+  fs.unlinkSync(at(names.loop));
+  fs.symlinkSync(at('real/file.png'), at(names.loop));
+  check({ missing: 'real/file.png', alias: 'target.png', loop: 'real/file.png' }, 'all back');
+
+  // While a file stays missing, only the first look is a full lookup.
+  const before = full.mock.callCount();
+  for (let look = 0; look < 5; look++) normalize(at('gone.png'), remembered);
+  assert.equal(full.mock.callCount() - before, 1);
 });

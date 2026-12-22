@@ -1087,6 +1087,14 @@ function normalizeTrackedFilePath(filePath, watcherPaths = null) {
   const paths = watcherPaths instanceof Map ? watcherPaths : null;
   const known = paths?.get(filePath);
   if (typeof known === 'string') return known;
+  // Never trust an old failure: a volume may reappear, and an alias that came
+  // back matches a different row. Look again every time, but first with a plain
+  // check, which says "still missing" about ten times faster than a failed lookup.
+  if (known) {
+    try {
+      if (fs.statSync(known.resolvedPath, { throwIfNoEntry: false }) === undefined) return known.missing;
+    } catch (e) {} // Not simply missing, such as no permission: look it up in full.
+  }
 
   const resolvedPath = path.resolve(filePath.trim()).replace(/\/+$/, '');
 
@@ -1100,13 +1108,7 @@ function normalizeTrackedFilePath(filePath, watcherPaths = null) {
     if (paths) paths.set(filePath, normalized);
   } catch (e) {
     normalized = resolvedPath.toLowerCase();
-    // One failure can be momentary: note it as null and look again next time.
-    // Keep the second, or every link looks up every missing file again. Only
-    // mutateProject supplies `missing`: it checks each kept failure once more
-    // before it saves. A file read drops both kinds.
-    const keep = known === null && !!paths?.missing;
-    if (paths) paths.set(filePath, keep ? normalized : null);
-    if (keep) paths.missing.set(filePath, normalized);
+    if (paths) paths.set(filePath, { resolvedPath, missing: normalized });
   }
   if (memo) memo.set(filePath, normalized);
   return normalized;
@@ -14328,37 +14330,14 @@ function mutateProject(projectId, fn, { persistIfChanged = false, trustResultCha
   if (persistIfChanged && !trustResultChanged) {
     try { before = JSON.stringify(project); } catch (_) { before = null; }
   }
-  let result = null;
-  let resultChanged = false;
-  let normalizes = false;
-  const applyChange = () => {
-    result = canUseSingleProjectPath ? fn(project) : fn(project, projects);
-    resultChanged = !!(result && result.changed === true);
-    normalizes = !persistIfChanged || !trustResultChanged || resultChanged;
-    if (!normalizes) return;
+  const result = canUseSingleProjectPath ? fn(project) : fn(project, projects);
+  const resultChanged = !!(result && result.changed === true);
+  if (!persistIfChanged || !trustResultChanged || resultChanged) {
     // Rebuild session scope and output exclusions from the mutated rows.
-    // Only path lookups survive from the observer's staging pass.
+    // Only successful path lookups survive from the observer's staging pass.
     const context = packageStageContext || watcherPaths
       ? createLiveObservedFileStageContext(project, undefined, watcherPaths) : null;
     normalizeAutoCaptureProjectState(project, context);
-  };
-  // An observer may keep the answer for a missing file, but never save on an
-  // old one: an alias whose target came back matches a different row, so rows
-  // could be dropped or repeated for good. Look at each of them once more. If
-  // any answer changed, drop this copy and start again from the stored project,
-  // this time looking up every missing file whenever it is asked for.
-  const missing = canUseSingleProjectPath && watcherPaths ? (watcherPaths.missing = new Map()) : null;
-  applyChange();
-  if (missing) {
-    watcherPaths.missing = null;
-    if ([...missing].some(([filePath, answer]) => normalizeTrackedFilePath(filePath) !== answer)) {
-      for (const filePath of missing.keys()) watcherPaths.delete(filePath);
-      project = store.getProjectById(projectId);
-      if (!project) return null;
-      applyChange();
-    }
-  }
-  if (normalizes) {
     normalizeProjectAssetReviewState(project);
     safelyEnsureProjectProvenance(project);
     retireRemovedPsdReceiptHolds(project, heldPsdMembers);
