@@ -160,7 +160,7 @@ function discovery(file) {
   const context = vm.createContext({
     ...main, project, projectId: project.id, SCAN_ON_OPEN_EXTENSIONS: new Set(main.set('SCAN_ON_OPEN_EXTENSIONS')),
     fs: { constants: fs.constants, promises: { access: noop }, existsSync: current },
-    getProjects: () => [project], mutateProject: (_, change) => change(project),
+    getProjects: () => [project], getProjectByIdFast: () => project, mutateProject: (_, change) => change(project),
     isBoundWatchingActivationCurrent: current, isAcceptedProjectFilePath: current,
     isScanOnSaveEmbeddedPsdFile: () => false, hasWorkingSourceSelectionState: () => false,
     getWorkingSourceMembership: () => null, isUnretainedExcludedScanSource: () => false,

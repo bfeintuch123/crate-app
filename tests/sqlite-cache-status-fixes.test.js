@@ -642,31 +642,56 @@ test('Phase 2C: commitHydratedFigmaAssetChunk keeps the trusted-result contract 
 });
 
 // ---------------------------------------------------------------------------
-// 2. Package: status lookup instead of a per-file whole-store parse
+// 2. Lease checks: status lookup instead of a whole-store parse per check
 // ---------------------------------------------------------------------------
 
-test('Package activation guard in main.js: only the per-file check opts into the status lookup', () => {
+test('Package activation guard in main.js: per-file checks use the status lookup, the guard around publication reads the stored project', () => {
   const handler = sliceMain("registerTrustedIpcHandler('projects:package',", '// The destination chooser is a sheet');
   assert.ok(handler.includes('packageActivation = captureProjectOperation(id);'));
   assert.ok(handler.includes('const isPackageActivationCurrent = () => packageActivation.current(true);'));
-  assert.ok(handler.includes('const abortStalePackage = async () => packageActivation.currentForPackageFileCheck()'));
+  assert.ok(handler.includes('const abortStalePackage = async () => packageActivation.current()\n'));
   assert.ok(handler.includes('const staleResult = await abortStalePackage(); if (staleResult) return staleResult;'));
   assert.ok(handler.includes('if (!isPackageActivationCurrent()) throw new PackageReviewChangedError();\n    reviewedPackageSources.assertCurrent();'),
     'the final publication guard keeps the full lease comparison');
-  assert.equal(mainSource.split('currentForPackageFileCheck()').length - 1, 2,
-    'the opt-in is defined once and called only by the package per-file check');
+  assert.equal(mainSource.split('.current(true)').length - 1, 1,
+    'only the package guard asks for the stored record');
+});
+
+test('main.js looks one project up by id, never by parsing every project', () => {
+  // getProjects() parses and normalizes every stored project. The one lookup
+  // left is getProjectByIdFast's own fallback for a store without per-project reads.
+  const lookups = mainSource.match(/getProjects\(\)\s*\.find\(\(?(\w+)\)? =>[^\n]*?\b\1\.id === [^\n]*/g) || [];
+  assert.deepEqual(lookups, ['getProjects().find(item => item && item.id === projectId) || null;']);
+});
+
+test('SQLite: a single-project lookup returns the same record as the whole-store read, and only that project is parsed', t => {
+  const store = openSqliteStore(t);
+  store.upsertProject(syntheticProject());
+  store.upsertProject({ id: 'proj-other', name: 'Other', status: 'paused', files: [existingFile(9)], syntheticNeedsNormalization: true });
+  const { ctx } = createHarness(store);
+  const counts = countStoreReads(store);
+  assert.deepEqual(ctx.getProjectByIdFast(PROJECT_ID), store.get('projects').find(project => project.id === PROJECT_ID));
+  counts.reset();
+  assert.equal(ctx.getProjectByIdFast('proj-other').syntheticNeedsNormalization, undefined, 'cleaned before it is returned');
+  assert.equal(store.getProjectById('proj-other').syntheticNeedsNormalization, undefined, 'and the cleanup is stored');
+  assert.equal(ctx.getProjectByIdFast('missing'), null);
+  assert.equal(ctx.getProjectByIdFast(undefined), null);
+  assert.equal(counts.fullReads, 0);
+  const copy = ctx.getProjectByIdFast(PROJECT_ID);
+  copy.name = 'changed by a caller';
+  assert.notEqual(ctx.getProjectByIdFast(PROJECT_ID).name, copy.name, 'each lookup is a private copy');
 });
 
 // The package handler's lease use, file loop and publication step: one
-// per-file check before each file and one after the last (the opt-in), then
-// the final full check before publication. `beforePublish` runs in the window
+// per-file check before each file and one after the last (status lookups), then
+// the final check of the stored project before publication. `beforePublish` runs in the window
 // where the handler awaits its second manifest build; a stale lease there ends
 // the package as stale_activation.
 async function runSyntheticPackage(ctx, fileCount, beforeFile = null, beforePublish = null) {
   const operation = ctx.captureProjectOperation(PROJECT_ID);
   if (!operation) return { error: 'not_found', staged: 0, published: [] };
   const isPackageActivationCurrent = () => operation.current(true);
-  const abortStalePackage = async () => (operation.currentForPackageFileCheck() ? null : 'stale_activation');
+  const abortStalePackage = async () => (operation.current() ? null : 'stale_activation');
   const staged = [];
   const published = [];
   try {
@@ -699,7 +724,7 @@ function createPackageHarness(t, project = syntheticProject()) {
   return { store, counts, ...harness };
 }
 
-test('SQLite package: a 2,000-file package costs a fixed number of whole-store reads, and still checks every file', async t => {
+test('SQLite package: a 2,000-file package never reads the whole store, parses its project twice, and still checks every file', async t => {
   const results = {};
   for (const fileCount of [20, 2000]) {
     const { counts, ctx } = createPackageHarness(t);
@@ -709,10 +734,9 @@ test('SQLite package: a 2,000-file package costs a fixed number of whole-store r
     assert.equal(result.published.length, fileCount);
     results[fileCount] = { ...counts };
     assert.equal(counts.statusLookups, fileCount + 1, 'one status lookup per per-file check: no check is skipped or deferred');
-    assert.equal(counts.projectParses, 0, 'lease checks parse no project JSON');
+    assert.equal(counts.projectParses, 2, 'this one project is parsed to capture the lease and for the final check before publication');
   }
-  assert.equal(results[2000].fullReads, results[20].fullReads, 'whole-store reads do not grow with the file count');
-  assert.equal(results[2000].fullReads, 2, 'two whole-store reads: capturing the lease and the final check before publication');
+  assert.deepEqual([results[20].fullReads, results[2000].fullReads], [0, 0], 'no whole-store read, whatever the file count');
 });
 
 test('Non-SQLite package: lease checks still read the whole store per file (unchanged)', async () => {
@@ -852,7 +876,7 @@ test('SQLite package: a missing status that becomes null is stale at the per-fil
   }
 });
 
-test('SQLite package: missing, null and other non-text statuses stay current while unchanged, through full reads', async t => {
+test('SQLite package: missing, null and other non-text statuses stay current while unchanged, through stored-project reads', async t => {
   const FILES = 20;
   for (const [name, project] of Object.entries({
     missing: projectWithoutStatus(),
@@ -865,11 +889,12 @@ test('SQLite package: missing, null and other non-text statuses stay current whi
     assert.equal(result.success, true, name);
     assert.equal(result.published.length, FILES, name);
     assert.equal(counts.statusLookups, 0, `${name}: no status lookups`);
-    assert.equal(counts.fullReads, 1 + FILES + 2, `${name}: one whole-store read per check, as before`);
+    assert.equal(counts.projectParses, 1 + FILES + 2, `${name}: one read of this project to capture the lease and one per check`);
+    assert.equal(counts.fullReads, 0, `${name}: no whole-store read`);
   }
 });
 
-test('SQLite lease: every check except the per-file package check keeps the full read and load-time cleanup', t => {
+test('SQLite lease: for a text status every check is one status lookup; only current(true) reads the stored project', t => {
   const { store, counts, ctx } = createPackageHarness(t);
   const plantNormalization = () => store.upsertProject({ ...store.getProjectById(PROJECT_ID), syntheticNeedsNormalization: true });
   const planted = () => store.getProjectById(PROJECT_ID).syntheticNeedsNormalization === true;
@@ -877,34 +902,41 @@ test('SQLite lease: every check except the per-file package check keeps the full
   t.after(() => operation.close());
   for (const [name, check] of Object.entries({
     'current()': () => operation.current(),
-    'current(true), the final check before publication': () => operation.current(true),
     'currentIgnoringScope()': () => operation.currentIgnoringScope(),
     'adoptScope()': () => operation.adoptScope(ctx.illustratorActivationScopes.get(PROJECT_ID)),
   })) {
     plantNormalization();
     counts.reset();
     assert.equal(check(), true, name);
-    assert.equal(counts.fullReads, 1, `${name}: reads the whole store`);
-    assert.equal(counts.statusLookups, 0, `${name}: does not use the status lookup`);
-    assert.equal(planted(), false, `${name}: load-time cleanup ran and was written back`);
+    assert.deepEqual([counts.fullReads, counts.projectParses], [0, 0], `${name}: parses no project`);
+    assert.ok(counts.statusLookups >= 1, `${name}: uses the status lookup`);
+    // A check returns no record, so it cleans none. Every read that returns
+    // one still does, before its caller sees it.
+    assert.equal(planted(), true, `${name}: reads no stored record, so no cleanup`);
+    assert.equal(ctx.getProjectByIdFast(PROJECT_ID).syntheticNeedsNormalization, undefined, `${name}: the next single-project read is clean`);
+    assert.equal(planted(), false, `${name}: and that read wrote the cleanup back`);
+    plantNormalization();
+    ctx.mutateProject(PROJECT_ID, project => {
+      assert.equal(project.syntheticNeedsNormalization, undefined, `${name}: a write starts from a clean record`);
+    });
+    assert.equal(planted(), false, `${name}: and stores it clean`);
   }
 
-  // The opt-in, for a captured text status, reads only the status lookup.
   plantNormalization();
   counts.reset();
-  assert.equal(operation.currentForPackageFileCheck(), true);
-  assert.deepEqual([counts.fullReads, counts.statusLookups], [0, 1], 'per-file check: one status lookup, no whole-store read');
-  assert.equal(planted(), true, 'per-file check: reads no stored record, so no cleanup');
+  assert.equal(operation.current(true), true);
+  assert.deepEqual([counts.fullReads, counts.projectParses, counts.statusLookups], [0, 1, 0], 'final package check: one read of this project');
+  assert.equal(planted(), false, 'final package check: load-time cleanup ran and was written back');
 
-  // For a non-text status, the opt-in is ignored: full read and cleanup.
+  // For a non-text status the lookup is not used: stored-project read and cleanup.
   const nonText = createPackageHarness(t, projectWithoutStatus());
   const nonTextOperation = nonText.ctx.captureProjectOperation(PROJECT_ID);
   t.after(() => nonTextOperation.close());
   nonText.store.upsertProject({ ...nonText.store.getProjectById(PROJECT_ID), syntheticNeedsNormalization: true });
   nonText.counts.reset();
-  assert.equal(nonTextOperation.currentForPackageFileCheck(), true);
-  assert.deepEqual([nonText.counts.fullReads, nonText.counts.statusLookups], [1, 0], 'non-text per-file check: one whole-store read');
-  assert.equal(nonText.store.getProjectById(PROJECT_ID).syntheticNeedsNormalization, undefined, 'non-text per-file check: cleanup ran');
+  assert.equal(nonTextOperation.current(), true);
+  assert.deepEqual([nonText.counts.fullReads, nonText.counts.projectParses, nonText.counts.statusLookups], [0, 1, 0], 'non-text check: one read of this project');
+  assert.equal(nonText.store.getProjectById(PROJECT_ID).syntheticNeedsNormalization, undefined, 'non-text check: cleanup ran');
 });
 
 test('SQLite package: a rolled-back status write does not stop the package, and unrelated writes do not either', async t => {

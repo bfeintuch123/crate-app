@@ -20,6 +20,7 @@ replaceOnce('  captureProjectOperation,\n  runScanOnOpen',
   '  stageLiveObservedFileForTest(projectId, fileEntry, observation) { let staged = null; mutateProject(projectId, project => { staged = stageLiveObservedFile(project, fileEntry, observation); return staged; }); return staged; },\n' +
   '  mutateProjectForTest(projectId, fn) { return mutateProject(projectId, fn); },\n' +
   '  getProjectsForTest() { return getProjects(); },\n' +
+  '  getAssetReviewExclusionKeyForTest(file) { return getAssetReviewExclusionKey(file); },\n' +
   '  rejectPendingFilesForTest(projectId, targets) { return mutateProject(projectId, project => targets.map(target => rejectPendingFileInProject(project, target))); },\n' +
   '  selectProjectFilesForPackagingForTest(projectId) { return selectProjectFilesForPackaging(getProjects().find(project => project.id === projectId)); },\n' +
   '  getWorkingSourceVerificationForTest(project, file) { return getWorkingSourceVerification(project, file); },\n' +
@@ -71,6 +72,39 @@ function excludedCases() {
     const { addedAt, captureSessionId, ...rest } = file || {};
     return rest;
   };
+
+  excludedTest('Package Review work does not grow with the number of excluded images, and excluded bytes stay out under any name', { timeout: 30000 }, async () => {
+    const COUNT = 40;
+    const reviewWith = async excludedCount => {
+      const f = await fixture(`Exclusion cost ${excludedCount}`);
+      const stored = f.current();
+      const images = Array.from({ length: COUNT }, (_, index) => {
+        const name = `Image ${index}.png`;
+        fs.writeFileSync(desk(name), `synthetic image ${index}`);
+        return { fileId: name, path: desk(name), name, ext: '.png', projectRole: 'asset', source: 'manual-browse', addedAt: Date.now() };
+      });
+      // The same bytes as the first excluded image, under another name.
+      fs.copyFileSync(desk('Image 0.png'), desk('Copy of image 0.png'));
+      images.push({ ...images[0], fileId: 'copy', path: desk('Copy of image 0.png'), name: 'Copy of image 0.png' });
+      stored.files.push(...images);
+      stored.excludedAssetKeys = images.slice(0, excludedCount).map(file => metadataTestHooks.getAssetReviewExclusionKeyForTest(file));
+      roundTripFakeStore();
+      const lstatSync = fs.lstatSync;
+      let lookups = 0;
+      fs.lstatSync = function countedLstat(...args) { lookups += 1; return lstatSync.apply(this, args); };
+      let review;
+      try { review = await callIpcRaw('projects:prepare-package-review', f.id); } finally { fs.lstatSync = lstatSync; }
+      assert.equal(review.error, undefined);
+      assert.equal(review.materializable, true);
+      return { lookups, names: review.files.map(file => file.name).sort() };
+    };
+    const one = await reviewWith(1);
+    const half = await reviewWith(COUNT / 2);
+    const kept = from => ['Original.ai', ...Array.from({ length: COUNT - from }, (_, index) => `Image ${index + from}.png`)].sort();
+    assert.deepEqual(one.names, kept(1), 'the excluded image and its copy are both out');
+    assert.deepEqual(half.names, kept(COUNT / 2));
+    assert.ok(half.lookups <= one.lookups, `20 excluded images: ${half.lookups} file lookups, 1 excluded: ${one.lookups}`);
+  });
 
   excludedTest('a plain asset excluded from Needs Review is remembered, stays out of packages and the watcher, and Include equals accept', { timeout: 30000 }, async () => {
     const row = pendingRow('Texture.png');
