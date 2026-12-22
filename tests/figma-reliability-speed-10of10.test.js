@@ -1098,8 +1098,10 @@ for (const n of [1, 0]) {
 
 // Package's own version check can fail or name no version. The document it
 // then reads does, but the saved row has nothing for a later check to match.
+// After one 404 the fallback request names the version instead, unless it
+// fails too.
 for (const n of [1, 0]) {
-  for (const { scenario, early, limited, photoOnly, unversioned, change } of [
+  for (const { scenario, early, limited, photoOnly, unversioned, missing, fallback = 200, change } of [
     { scenario: 'checks during and after' },
     { scenario: 'metadata names no version', unversioned: true },
     { scenario: 'check started before the click', early: true },
@@ -1111,6 +1113,17 @@ for (const n of [1, 0]) {
     { scenario: 'edit', change: 'edit' },
     { scenario: 'edit on a limited seat', change: 'edit', limited: true },
     { scenario: 'older version again', change: 'rewind' },
+    { scenario: 'one 404', missing: true },
+    { scenario: 'one 404 on a limited seat', missing: true, limited: true },
+    { scenario: 'one 404, photo only', missing: true, photoOnly: true },
+    { scenario: 'one 404, photo only limited seat', missing: true, photoOnly: true, limited: true },
+    { scenario: 'one 404, edit', missing: true, change: 'edit' },
+    { scenario: 'one 404, edit on a limited seat', missing: true, change: 'edit', limited: true },
+    { scenario: 'one 404, older version again', missing: true, change: 'rewind' },
+    { scenario: 'one 404 and no fallback', missing: true, fallback: 500 },
+    { scenario: 'one 404 and no fallback on a limited seat', missing: true, fallback: 500, limited: true },
+    { scenario: 'one 404 and no fallback, edit', missing: true, fallback: 500, change: 'edit' },
+    { scenario: 'one 404 and no fallback, edit on a limited seat', missing: true, fallback: 500, change: 'edit', limited: true },
   ]) {
     test(`P0 Package without a version check: ${n ? page : full} ${scenario}`, async t => {
       t.after(() => clearRequestState());
@@ -1134,8 +1147,9 @@ for (const n of [1, 0]) {
         } else if (request.kind === 'meta' && !asked) {
           asked = true;
           api.timestampOnly = false;
-          return unversioned ? 200 : 500;
+          return missing ? 404 : unversioned ? 200 : 500;
         }
+        if (request.kind === 'depth') return fallback;
         if (request.kind === 'cdn' && request.ref === added) {
           fetching = true;
           await picture.promise;
@@ -1169,7 +1183,8 @@ for (const n of [1, 0]) {
         if (photoOnly) await attempt;
         else await waitFor(() => rendering, 'Package never requested the logo');
         const token = stateStore().listFigmaScanState(id)[0].changeToken;
-        assert.equal(token?.version ?? null, null, 'the saved scan names no version');
+        assert.deepEqual([token?.source, token?.version ?? null],
+          missing && fallback === 200 ? ['depth1', '3'] : [unversioned ? 'meta' : undefined, null], 'the saved scan');
         if (change === 'edit') {
           const bytes = png('Updated logo', 8);
           api.assets.set('41:1', { name: 'Logo', bytes, hash: sha(bytes) });
@@ -1208,6 +1223,63 @@ for (const n of [1, 0]) {
       await confirmAfterPoll(t, id, api, expected);
       checkScope(id, n, api);
     });
+  }
+
+  // The file can also be edited around that 404, or not at all.
+  for (const limited of [false, true]) {
+    for (const { scenario, edit, unversioned, stops, after = 'ready' } of [
+      { scenario: 'no edit' },
+      { scenario: 'edit before the fallback', edit: 'meta' },
+      { scenario: 'edit before the document', edit: 'depth', stops: true, after: 'waiting' },
+      { scenario: 'edit after Package', edit: 'later', after: 'waiting' },
+      { scenario: 'next check names no version', unversioned: true, after: 'waiting' },
+    ]) {
+      test(`P0 one 404 on Package's version check: ${n ? page : full} ${scenario}${limited ? ' on a limited seat' : ''}`, async t => {
+        t.after(() => clearRequestState());
+        const api = exportFixture();
+        const expected = [api.add(1, 'Photo'), '41:1', '41:2'];
+        const id = await create(api, n);
+        await include(id);
+        await hydrate(id);
+        if (limited) projectStore().set('figmaRequestState', { rateLimitType: 'low' });
+        const change = () => {
+          expected.unshift(api.add(1, 'New photo'));
+          api.advance();
+        };
+        let asked = false;
+        // The reply was captured before this, so an edit here comes after it.
+        api.intercept = request => {
+          const first = request.kind === 'meta' && !asked;
+          asked ||= first;
+          if (request.kind === edit && (first || edit === 'depth')) change();
+          return first ? 404 : 200;
+        };
+        const start = api.requests.length;
+        const result = await preScan(id);
+        await idle(id);
+        const kinds = api.requests.slice(start).map(r => r.kind);
+        assert.deepEqual(kinds.slice(0, 3), ['meta', 'depth', n ? 'page' : 'full']);
+        assert.equal(kinds.filter(kind => ['depth', 'page', 'full'].includes(kind)).length, 2, 'one document read');
+        assert.equal(result.figmaImport, undefined);
+        if (stops) assert.match(result.error, /could not securely retrieve/i);
+        else assert.equal(result.error, undefined);
+        api.intercept = null;
+        if (edit === 'later') change();
+        api.timestampOnly = unversioned === true;
+        await poll(id, api, after); // one metadata request, nothing else
+        api.timestampOnly = false;
+        if (after === 'waiting') {
+          assert.match(stored(id).figmaSession.trackedFiles[0].warning,
+            /^Figma file updated\. Use Scan Now in Settings to read it/);
+          assert.equal((await callIpcRaw('projects:prepare-package-review', id)).token, undefined);
+          await hydrate(id);
+        } else {
+          assert.equal(stored(id).figmaSession.trackedFiles[0].warning ?? null, null);
+        }
+        await confirmAfterPoll(t, id, api, expected);
+        checkScope(id, n, api);
+      });
+    }
   }
 
   for (const answered of ['during the retry', 'after the retry']) {

@@ -4231,14 +4231,17 @@ function figmaChangeTokensMatch(left, right) {
   return !!(a && b && a.source === b.source && a.version === b.version && a.touchedAt === b.touchedAt);
 }
 
-// Package can verify a document after its own version check gave no version.
-// That row (getFigmaPackageVerifiedRow) names the document's version, and
-// only a version can be compared with it.
+// For a background check, which reads no document. A row can name a version
+// from the file itself: Package read it after its own version check gave none
+// (getFigmaPackageVerifiedRow), or /meta answered 404 once and depth=1 gave it.
+// Figma defines `version` alike in both answers, as the file's version number,
+// but dates them differently. So only the version can be compared, and without
+// one on each side the file counts as changed.
 function figmaRowMatchesToken(row, changeToken) {
   const live = normalizeFigmaChangeTokenForState(changeToken);
-  return row.documentVersion && live?.version
-    ? row.documentVersion === live.version
-    : figmaChangeTokensMatch(row.changeToken, live);
+  const saved = normalizeFigmaChangeTokenForState(row.changeToken);
+  const version = row.documentVersion || (saved && live && saved.source !== live.source ? saved.version : null);
+  return version && live?.version ? version === live.version : figmaChangeTokensMatch(saved, live);
 }
 
 function normalizeFigmaScanStateRow(row) {
@@ -4457,10 +4460,12 @@ function createFigmaReadDecider({
   // What to do for a tracked file whose resolved candidate has this token.
   // Returns null (read) or { reason, scopeEntry } (skip or defer).
   const decideResolved = (tracked, row, resolvedToken, mode = 'open') => {
-    // Changed only when a token from the same source says so; with no token
-    // there is no evidence of a change.
-    const changed = !!(row && normalizeFigmaChangeTokenForState(resolvedToken) &&
-      !figmaRowMatchesToken(row, resolvedToken));
+    // Changed only when a token says so; with no token there is no evidence
+    // of a change. A pass that may read compares within one source only.
+    const matches = !!row && (background
+      ? figmaRowMatchesToken(row, resolvedToken)
+      : figmaChangeTokensMatch(row.changeToken, resolvedToken));
+    const changed = !!(row && normalizeFigmaChangeTokenForState(resolvedToken) && !matches);
     // A refusal is remembered first: its honest too-large status stays.
     // A refusal time in the future (a clock change) cannot extend the wait.
     if (row && Number.isSafeInteger(row.refusedAt) && row.refusedAt <= now && now - row.refusedAt < FIGMA_REFUSAL_COOLDOWN_MS) {
@@ -4484,7 +4489,7 @@ function createFigmaReadDecider({
       const fewReads = lowSeat
         ? '; your Figma seat allows only a few full reads'
         : (mode === 'capped' ? "; this file's Figma plan allows only a few full reads a month" : '');
-      if (readRow && readRow.documentComplete && readRow.assetsComplete && figmaRowMatchesToken(readRow, resolvedToken)) {
+      if (readRow && readRow.documentComplete && readRow.assetsComplete && matches) {
         return { reason: 'unchanged', scopeEntry: figmaStoredScopeEntryFromRow(readRow) };
       }
       // An unchanged, unfinished file keeps its honest status, unless its only

@@ -955,6 +955,45 @@ test('Package compares by the document version when its own version check gave n
   }
 });
 
+test('a background check compares only the version with a row the fallback named', () => {
+  const fallback = { ...TOKEN, source: 'depth1' };
+  const other = { ...TOKEN, touchedAt: '2026-12-01T10:00:03Z' };
+  for (const rateLimitType of [null, 'low']) {
+    const check = (rules, token) => see(checker(rules, { rateLimitType }), token);
+    const edited = rateLimitType ? 'low-seat' : 'scan-now-only';
+    const saved = loadMainStateRules();
+    completeRead(saved, { token: fallback });
+    // A kept document that the fallback verified again on a retry.
+    const verified = loadMainStateRules();
+    completeRead(verified, { token: { ...fallback, version: '41' } });
+    verifyPackage(verified, { token: fallback });
+    for (const rules of [saved, verified]) {
+      for (const token of [TOKEN, other]) assert.equal(check(rules, token).reason, 'unchanged', 'Figma dates the two differently');
+      for (const token of [{ ...TOKEN, version: '43' }, { ...TOKEN, version: '41' }, { ...TOKEN, version: null }]) {
+        const changed = check(rules, token);
+        assert.equal(changed.reason, edited, String(token.version));
+        assert.match(changed.scopeEntry.warning, /^Figma file updated\./, String(token.version));
+      }
+      assert.equal(check(rules, { ...fallback, touchedAt: other.touchedAt }).reason, edited, 'one source still compares both parts');
+    }
+    // A fallback that named only a time leaves nothing to compare.
+    const timed = loadMainStateRules();
+    completeRead(timed, { token: { ...fallback, version: null } });
+    for (const token of [TOKEN, { ...TOKEN, version: null }]) assert.equal(check(timed, token).reason, edited);
+    // An unfinished read keeps its own status. It was not edited.
+    const unfinished = loadMainStateRules();
+    completeRead(unfinished, { token: fallback, assetFetchStatus: 'failed' });
+    assert.equal(check(unfinished, TOKEN).reason, 'background-version-only');
+    assert.equal(check(unfinished, { ...TOKEN, version: '43' }).reason, edited);
+  }
+  // Passes that may read a document still read it.
+  const rules = loadMainStateRules();
+  completeRead(rules, { token: fallback });
+  for (const trigger of ['manual', 'link-change', 'timer', 'initial']) {
+    assert.equal(see(checker(rules, { background: false, trigger, now: T0 + 3_600_000 }), TOKEN), null, trigger);
+  }
+});
+
 test('a fallback key Package verified replaces the key the saved row resolved', () => {
   const rules = loadMainStateRules();
   completeRead(rules);
