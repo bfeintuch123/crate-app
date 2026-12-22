@@ -171,6 +171,7 @@ function loadLane({ now = () => Date.now() } = {}) {
     refreshExistingFigmaAssetMetadata: () => false,
     sendProjectFileStateToRenderer: projectId => calls.push(['event', 'file-state', projectId]),
     getProjects: () => [],
+    getProjectByIdFast: () => null,
     sanitizeFigmaRendererIssues: issues => issues || [],
     sanitizeFigmaRendererIssue: (issue, fallback) => issue || fallback,
     figmaScanTimestamps: new Map(),
@@ -1223,6 +1224,7 @@ function loadCompleteImportDecision() {
     os: { homedir: () => '/Users/test' },
     readFigmaScanStateRow: () => world.row,
     getProjects: () => world.projects,
+    getProjectByIdFast: id => world.projects.find(project => project.id === id) || null,
     // A verified cache file: its size; 'unsafe' throws (a link, wrong owner, outside the folder).
     getVerifiedCacheFileStatSync: (filePath, root) => {
       const entry = world.verified.get(filePath);

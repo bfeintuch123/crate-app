@@ -7056,7 +7056,7 @@ function createWorkingSourceAttemptId() {
 }
 
 function beginWorkingSourceScan(projectId, filePath, parentCurrent, attempt = null, excludedPreparation = null) {
-  const project = getProjects().find(item => item.id === projectId);
+  const project = getProjectByIdFast(projectId);
   const file = project?.files?.find(row => !isScanOnSaveEmbeddedPsdFile(row) &&
     normalizeTrackedFilePath(row.path) === normalizeTrackedFilePath(filePath));
   if (!file || !parentCurrent()) return null;
@@ -7079,7 +7079,7 @@ function beginWorkingSourceScan(projectId, filePath, parentCurrent, attempt = nu
   const current = (read = null) => {
     if (!parentCurrent(read)) return false;
     const checkRead = read && !preparingExcluded ? projectCheckReadFor(read, projectId) : null;
-    return ownsReceipt(checkRead ? checkRead.project : getProjects().find(item => item.id === projectId));
+    return ownsReceipt(checkRead ? checkRead.project : getProjectByIdFast(projectId));
   };
   const reserved = mutateProject(projectId, latest => {
     if (!parentCurrent() || isWorkingSourceReceiptWriteBlocked(latest, file)) return false;
@@ -7164,7 +7164,7 @@ function publishWorkingSourceScan(scan, result) {
     return true;
   });
   if (written) {
-    const project = getProjects().find(item => item.id === scan.projectId);
+    const project = getProjectByIdFast(scan.projectId);
     if (hasWorkingSourceSelectionState(project) || JSON.stringify(scan.previousReviewFacts) !==
         JSON.stringify(getDormantWorkingSourceReviewFacts(project?.workingSourceVerification?.[scan.key]))) {
       invalidatePackageReviewForProject(scan.projectId);
@@ -7213,7 +7213,7 @@ function retireInterruptedWorkingSourceScan(scan, ownerCurrent) {
     const record = project?.workingSourceVerification?.[scan.key];
     return record?.attempt === scan.attempt && record.status === 'failed' && record.reason === reason;
   };
-  const read = () => getProjects().find(item => item.id === scan.projectId);
+  const read = () => getProjectByIdFast(scan.projectId);
   const finish = () => {
     invalidatePackageReviewForProject(scan.projectId);
     sendToRenderer('project:updated', { projectId: scan.projectId });
@@ -7651,7 +7651,7 @@ async function readFileBytesWithinBudget(filePath, maxBytes, expectedIdentity = 
 async function refreshLegacyPsdExternalLinkProofForPath(projectId, filePath, isCurrent, { verifyContent = false } = {}) {
   try {
     if (isCurrent && !isCurrent()) return { outcome: 'transient' };
-    const project = getProjects().find(item => item.id === projectId);
+    const project = getProjectByIdFast(projectId);
     const targetPath = normalizeTrackedFilePath(filePath);
     const row = project?.files?.find(item => !isScanOnSaveEmbeddedPsdFile(item) && normalizeTrackedFilePath(item.path) === targetPath);
     if (!project || !row || !isEligibleLegacyIncludedPsdProofTarget(project, row)) return { outcome: 'not-needed' };
@@ -7739,7 +7739,7 @@ async function refreshLegacyPsdExternalLinkProofForPath(projectId, filePath, isC
       }
       return { outcome: 'transient' };
     }
-    const latestProject = getProjects().find(item => item.id === projectId);
+    const latestProject = getProjectByIdFast(projectId);
     const latestRow = latestProject?.files?.find(item => !isScanOnSaveEmbeddedPsdFile(item) && normalizeTrackedFilePath(item.path) === targetPath);
     const latestProof = latestProject && latestRow ? getPsdExternalLinkProof(latestProject, latestRow) : null;
     if (latestProof?.status === 'current' &&
@@ -7783,7 +7783,7 @@ async function refreshProofDependentLegacyPsdsForReview(
   invocationProofEntries = null
 ) {
   if (!operation?.current()) return { transient: true };
-  const project = getProjects().find(item => item.id === projectId);
+  const project = getProjectByIdFast(projectId);
   if (!project || hasWorkingSourceSelectionState(project)) return { transient: false };
   const targets = getProofDependentLegacyPsdFiles(project, { requireActiveHiddenOwner: true });
   for (const file of targets) {
@@ -7897,7 +7897,7 @@ function areProofDependentLegacyPsdsConsistentForReview(project, proofSources, v
 async function refreshWorkingSourceVerification(projectId, { statOnly = false } = {}) {
   const operation = captureProjectOperation(projectId);
   try {
-    const project = getProjects().find(item => item.id === projectId);
+    const project = getProjectByIdFast(projectId);
     if (!project) return;
     const hasCurrentPsdLinkProof = (project.files || []).some(file =>
       ['.psd', '.psb'].includes(path.extname(file?.path || '').toLowerCase()) && getPsdExternalLinkProof(project, file)?.status === 'current');
@@ -7971,11 +7971,11 @@ async function verifyRestoredWorkingSource(projectId, file, attempt, operation, 
     const key = getAssetBaselineSourceRecoveryRouteKey({ id: projectId }, file);
     const current = (read = null) => {
       const checkRead = read ? projectCheckReadFor(read, projectId) : null;
-      const project = checkRead ? checkRead.project : getProjects().find(item => item.id === projectId);
+      const project = checkRead ? checkRead.project : getProjectByIdFast(projectId);
       return !!operation?.current(read) && !!project &&
         project.workingSourceVerification?.[key]?.attempt === attempt;
     };
-    if (!current() || isWorkingSourceReceiptWriteBlocked(getProjects().find(item => item.id === projectId), file)) return;
+    if (!current() || isWorkingSourceReceiptWriteBlocked(getProjectByIdFast(projectId), file)) return;
     if (file.virtual === true || !SCAN_ON_OPEN_EXTENSIONS.has(path.extname(file.path || '').toLowerCase())) {
       const scan = beginWorkingSourceScan(projectId, file.path, current, attempt, excludedPreparation);
       if (file.virtual === true) {
@@ -8010,7 +8010,7 @@ async function verifyRestoredWorkingSource(projectId, file, attempt, operation, 
     const scanOptions = { addFilesScan: true, allowPausedBaseline: true, workingSourceAttempt: attempt,
       excludedWorkingSourcePreparation: excludedPreparation,
       verifySelectedSource: selectedInDesignRetry && path.extname(file.path || '').toLowerCase() === '.indd' };
-    const latest = getProjects().find(item => item.id === projectId);
+    const latest = getProjectByIdFast(projectId);
     let report;
     if (typeof excludedPreparation === 'function' && excludedPreparation(latest, file) === true &&
         getWorkingSourceSelection(latest, file).state === 'excluded') {
@@ -8024,7 +8024,7 @@ async function verifyRestoredWorkingSource(projectId, file, attempt, operation, 
       report = await runBoundedScanOnOpenQueue(projectId, [file.path], operation.activationToken ?? null, scanOperation, scanOptions);
     }
     if (!current()) return;
-    const record = getProjects().find(item => item.id === projectId)?.workingSourceVerification?.[key];
+    const record = getProjectByIdFast(projectId)?.workingSourceVerification?.[key];
     if (report.cancelled || report.outcomes.some(item => !item.success)) {
       mutateProject(projectId, project => {
         if (!current() || isWorkingSourceReceiptWriteBlocked(project, file)) return false;
@@ -8143,7 +8143,7 @@ async function setWorkingSourceSelection(projectId, visualIdentity, request) {
       if (activationToken && operation.current()) await trackRunningSaveScan(projectId,
         runScanOnSavePresentation(projectId, result.file.path, activationToken, operation)).catch(() => null);
     }
-    const project = getProjects().find(item => item.id === projectId);
+    const project = getProjectByIdFast(projectId);
     const currentFile = project && resolveProjectOwnedFileVisualRecord(projectId, visualIdentity, project);
     if (!currentFile) return { success: false, error: 'working_source_not_found' };
     return { success: true, selection: getWorkingSourceSelection(project, currentFile),
@@ -8525,7 +8525,7 @@ async function recoverInvalidInDesignReceipt(projectId, source, operation) {
       return record;
     });
   } catch (_) {
-    const latest = getProjects().find(p => p.id === projectId);
+    const latest = getProjectByIdFast(projectId);
     const stored = latest?.workingSourceRecovery?.records?.[key];
     if (preparedReservation && validState(latest?.workingSourceRecovery) && encode(stored) === encode(preparedReservation) &&
         stored.originalHash === digest(latest.workingSourceVerification?.[key]) && stored.originalHash === digest(stored.original)) reservation = stored;
@@ -8545,7 +8545,7 @@ async function recoverInvalidInDesignReceipt(projectId, source, operation) {
       getExplicitWorkingFileIdentity(project, canonical(project)) === reservation.identity && !hasWorkingFileDirtyHold(project, source);
     } catch (_) { return false; }
   };
-  const current = () => bound(getProjects().find(p => p.id === projectId), false);
+  const current = () => bound(getProjectByIdFast(projectId), false);
   try {
     const staged = await collectInDesignRecoveryReceipt(projectId, source, { ...operation, current }, reservation.identity);
     if (!current()) throw new Error('working_source_recovery_stale');
@@ -8585,7 +8585,7 @@ async function recoverInvalidInDesignReceipt(projectId, source, operation) {
     invalidatePackageReviewForProject(projectId); sendToRenderer('project:updated', { projectId });
     return { success: true };
   } catch (_) {
-    const latest = getProjects().find(p => p.id === projectId);
+    const latest = getProjectByIdFast(projectId);
     if (replacementHash && digest(latest?.workingSourceVerification?.[key]) === replacementHash &&
         validState(latest?.workingSourceRecovery) && !Object.hasOwn(latest.workingSourceRecovery.records,key) &&
         getWorkingSourceRecoveryGuardKeys(latest)?.has(key) &&
@@ -8617,7 +8617,7 @@ async function resolveWorkingFileChoice(projectId, request) {
   if (!operation) return { success: false, error: 'working_file_choice_stale' };
   workingFileChoiceOperations.add(projectId);
   try {
-    const project = getProjects().find(item => item.id === projectId);
+    const project = getProjectByIdFast(projectId);
     if (request.choice === 'recover') {
       if (request.id !== 'recovery' || !getWorkingFileChoiceObligations(project).invalid ||
           request.revision !== getWorkingFileChoiceRecoveryRevision(project)) return { success: false, error: 'working_file_choice_stale' };
@@ -8647,7 +8647,7 @@ async function resolveWorkingFileChoice(projectId, request) {
         if (path.extname(source.path || '').toLowerCase() !== '.indd') return { success: false, error: 'working_source_verification_invalid' };
         const recovered = await recoverInvalidInDesignReceipt(projectId, source, operation);
         if (!recovered.success) return recovered;
-        const ready = getWorkingFileChoicePresentation(getProjects().find(item => item.id === projectId)).choices.find(item => item.id === request.id)?.ready === true;
+        const ready = getWorkingFileChoicePresentation(getProjectByIdFast(projectId)).choices.find(item => item.id === request.id)?.ready === true;
         return { success: ready, error: ready ? undefined : 'continuation_verification_required' };
       }
       // Disk verification cannot erase a retained dirty app observation. The
@@ -8678,7 +8678,7 @@ async function resolveWorkingFileChoice(projectId, request) {
       await verifyRestoredWorkingSource(projectId, source, attempt, operation, null, true);
       if (!operation.current()) return { success: false, error: 'working_file_choice_stale' };
       sendToRenderer('project:updated', { projectId });
-      const ready = getWorkingFileChoicePresentation(getProjects().find(item => item.id === projectId)).choices.find(item => item.id === request.id)?.ready === true;
+      const ready = getWorkingFileChoicePresentation(getProjectByIdFast(projectId)).choices.find(item => item.id === request.id)?.ready === true;
       return { success: ready, error: ready ? undefined : 'continuation_verification_required' };
     }
     const receipt = getWorkingSourceVerification(project, source);
@@ -8686,7 +8686,7 @@ async function resolveWorkingFileChoice(projectId, request) {
     if (!sourceIdentity || receipt?.sourceFingerprint !== await getBoundedWorkingSourceContinuationDigest(source.path, operation, sourceIdentity)) {
       return { success: false, error: 'continuation_verification_required' };
     }
-    const latest = getProjects().find(item => item.id === projectId);
+    const latest = getProjectByIdFast(projectId);
     if (!operation.current() || !getWorkingFileChoicePresentation(latest).choices.some(item => item.id === request.id && item.revision === request.revision && item.ready)) {
       return { success: false, error: 'working_file_choice_stale' };
     }
@@ -8875,7 +8875,7 @@ async function refreshWorkingSourceLocators(projectId, observedPaths = null, par
   const captured = captureProjectOperation(projectId);
   const operation = captured && { ...captured, current: () => captured.current() && (!parentCurrent || parentCurrent()) };
   try {
-    const project = getProjects().find(item => item.id === projectId);
+    const project = getProjectByIdFast(projectId);
     if (!project || !operation?.current()) return;
     const beforeSignature = getPackageSelectionInputSignature(project);
     const state = project.workingSourceLocators;
@@ -9075,7 +9075,7 @@ async function reverifyOutputEvidenceSources(projectId, keys, parentCurrent = nu
   let started = false;
   try {
     for (const key of keys) {
-      const project = getProjects().find(item => item.id === projectId);
+      const project = getProjectByIdFast(projectId);
       if (!project || !operation?.current()) return;
       const file = (project.files || []).find(row => isWorkingSourceFile(row) && getAssetBaselineSourceRecoveryRouteKey(project, row) === key);
       if (!file || workingSourceScanLeases.has(projectId + ':' + key) || !isOutputEvidenceVerificationTarget(project, file)) continue;
@@ -9267,7 +9267,7 @@ async function resolveWorkingSourceContinuation(projectId, request) {
       b.revision === request.successorSelectionRevision && a.revision < Number.MAX_SAFE_INTEGER && b.revision < Number.MAX_SAFE_INTEGER ? current : null;
   };
   try {
-    let project = getProjects().find(item => item.id === projectId), current = boundPair(project);
+    let project = getProjectByIdFast(projectId), current = boundPair(project);
     if (!current) return { success: false, error: 'continuation_stale' };
     if (request.choice === 'replace') {
       if ([current.predecessor, current.successor].some(file => isWorkingSourceReceiptWriteBlocked(project, file))) {
@@ -9284,19 +9284,19 @@ async function resolveWorkingSourceContinuation(projectId, request) {
       };
       // Prepare ordinary verification without changing either source's intent.
       for (const role of ['successor', 'predecessor']) {
-        project = getProjects().find(item => item.id === projectId); current = boundPair(project);
+        project = getProjectByIdFast(projectId); current = boundPair(project);
         if (!current) return { success: false, error: 'continuation_stale' };
         const file = current[role];
         if (role === 'predecessor' && !getWorkingSourceMembership(project).facts.get(getTrackedFileDedupKey(file))?.includedAsDependency) continue;
         const record = getWorkingSourceVerification(project, file);
         if (!['scanned', 'no-extractor'].includes(record?.status) || record?.provider === 'psd-ordinary' || !isWorkingSourceDiskIdentityCurrent(file, record)) {
-          const scan = beginWorkingSourceScan(projectId, file.path, () => !!boundPair(getProjects().find(item => item.id === projectId)), null, excludedPreparation);
+          const scan = beginWorkingSourceScan(projectId, file.path, () => !!boundPair(getProjectByIdFast(projectId)), null, excludedPreparation);
           if (!scan) return { success: false, error: 'continuation_verification_required' };
           await verifyRestoredWorkingSource(projectId, file, scan.attempt, operation, excludedPreparation);
         }
       }
     }
-    project = getProjects().find(item => item.id === projectId); current = boundPair(project);
+    project = getProjectByIdFast(projectId); current = boundPair(project);
     if (!current) return { success: false, error: 'continuation_stale' };
     if (request.choice === 'replace' && current.successorAdmission !== 'accepted') return { success: false, error: 'continuation_stale' };
     const inputSignature = getPackageSelectionInputSignature(project);
@@ -9388,7 +9388,7 @@ async function resolveWorkingSourceContinuation(projectId, request) {
     syncAcceptedSourceWatchSubscriptions(projectId);
     reconcileProjectAssetBaselineScanSources(projectId, { allowPaused: true });
     sendToRenderer('project:updated', { projectId });
-    return { success: true, projectId: committedProjectId, decision, semanticCounts: getWorkingSourceMembership(getProjects().find(item => item.id === projectId)).counts };
+    return { success: true, projectId: committedProjectId, decision, semanticCounts: getWorkingSourceMembership(getProjectByIdFast(projectId)).counts };
   } catch (_) { return committedDecision ? { success: true, projectId: committedProjectId, decision: committedDecision } :
     { success: false, error: 'continuation_verification_required' }; }
   finally { operation?.close(); }
@@ -10763,6 +10763,11 @@ function getExistingAssetReviewFiles(project) {
 }
 
 const assetContentFingerprintCache = new Map();
+// One small entry (a file identity and its hash) per media file or embedded
+// link. The limit has to exceed the number of media files in a large project:
+// this cache drops its oldest entry, so a pass over more files than it holds
+// misses on every file and rereads and rehashes all of them on the main thread.
+const ASSET_CONTENT_FINGERPRINT_CACHE_LIMIT = 16384;
 function getAssetReviewContentFingerprint(file, onRead = null) {
   if (!file || inferProjectFileRole(file) !== 'asset' || isDeferredFigmaAssetFile(file)) return null;
   if (!file.embedded && !EMBEDDED_MEDIA_EXTENSIONS.has(path.extname(file.path || file.name || '').toLowerCase())) return null;
@@ -10777,8 +10782,7 @@ function getAssetReviewContentFingerprint(file, onRead = null) {
       const match = findEmbeddedPsdLinkedFileMatch(file, parsed?.linkedFiles || []);
       if (!match) return null;
       const value = match.linkedFile.resourceFingerprint.contentFingerprint;
-      if (assetContentFingerprintCache.size >= 256) assetContentFingerprintCache.delete(assetContentFingerprintCache.keys().next().value);
-      assetContentFingerprintCache.set(key, value);
+      rememberAssetContentFingerprint(key, value);
       return value;
     } catch (_) { return null; }
   }
@@ -10788,8 +10792,7 @@ function getAssetReviewContentFingerprint(file, onRead = null) {
     const key = JSON.stringify(fingerprint);
     if (assetContentFingerprintCache.has(key)) return assetContentFingerprintCache.get(key);
     const value = getStablePackageReviewSourceContentFingerprint(file.path, fingerprint, MAX_PARSE_FILE_SIZE);
-    if (assetContentFingerprintCache.size >= 256) assetContentFingerprintCache.delete(assetContentFingerprintCache.keys().next().value);
-    assetContentFingerprintCache.set(key, value);
+    rememberAssetContentFingerprint(key, value);
     return value;
   } catch (_) { return null; }
 }
@@ -10809,7 +10812,7 @@ const ASSET_REVIEW_CONTENT_FINGERPRINT_PRIME_LIMIT = 256;
 
 function rememberAssetContentFingerprint(key, value) {
   if (assetContentFingerprintCache.has(key)) return;
-  if (assetContentFingerprintCache.size >= 256) assetContentFingerprintCache.delete(assetContentFingerprintCache.keys().next().value);
+  if (assetContentFingerprintCache.size >= ASSET_CONTENT_FINGERPRINT_CACHE_LIMIT) assetContentFingerprintCache.delete(assetContentFingerprintCache.keys().next().value);
   assetContentFingerprintCache.set(key, value);
 }
 
@@ -11000,7 +11003,7 @@ function hasRequiredAssetBaselineWork(state) {
 }
 
 function beginProjectAssetBaselineScan(projectId, sourcePath, activationToken = null, { allowPaused = false, baselineReservation = null } = {}) {
-  const project = getProjects().find(item => item.id === projectId);
+  const project = getProjectByIdFast(projectId);
   if (!project || (project.status !== 'watching' && !(allowPaused && project.status === 'paused'))) return null;
   if (activationToken !== null && !isActiveWatchingProject(projectId, activationToken)) return null;
   if (!project.assetBaseline || project.assetBaseline.status !== 'awaiting-first-scan') return null;
@@ -11084,7 +11087,7 @@ async function finalizeProjectAssetBaselineScan(scan, isCurrent) {
     const failedSourceKeys = new Set(
       [...state.requiredSourceKeys].filter(key => !state.completedSourceKeys.has(key))
     );
-    const currentProject = getProjects().find(project => project.id === scan.projectId);
+    const currentProject = getProjectByIdFast(scan.projectId);
     const recoveryRecords = currentProject
       ? (await Promise.all(
           (currentProject.files || [])
@@ -11124,7 +11127,7 @@ async function finalizeProjectAssetBaselineScan(scan, isCurrent) {
     state.startedAt,
     { allowPaused: scan.allowPaused, isCurrent: canFinalize }
   );
-  const current = getProjects().find(item => item.id === scan.projectId);
+  const current = getProjectByIdFast(scan.projectId);
   if (canFinalize() && (result || !current || !current.assetBaseline || current.assetBaseline.status !== 'awaiting-first-scan')) {
     assetBaselineScans.delete(scan.projectId);
   }
@@ -11133,7 +11136,7 @@ async function finalizeProjectAssetBaselineScan(scan, isCurrent) {
 const MANUAL_ADD_SCAN_CONCURRENCY = 4;
 
 function ensureProjectAssetBaselineScanState(projectId, sourcePaths = []) {
-  const project = getProjects().find(item => item.id === projectId);
+  const project = getProjectByIdFast(projectId);
   if (!project || project.assetBaseline?.status !== 'awaiting-first-scan') return null;
 
   let state = assetBaselineScans.get(projectId);
@@ -11160,7 +11163,7 @@ function ensureProjectAssetBaselineScanState(projectId, sourcePaths = []) {
 }
 
 function reserveProjectAssetBaselineScanQueue(projectId, sourcePaths) {
-  const project = getProjects().find(item => item.id === projectId);
+  const project = getProjectByIdFast(projectId);
   const membership = project && hasWorkingSourceSelectionState(project) ? getWorkingSourceMembership(project) : null;
   const uniquePaths = [...new Map(
     (Array.isArray(sourcePaths) ? sourcePaths : [])
@@ -11296,7 +11299,7 @@ async function runBoundedScanOnOpenQueue(projectId, sourcePaths, activationToken
 
 function reconcileProjectAssetBaselineScanSources(projectId, { allowPaused = true } = {}) {
   const state = assetBaselineScans.get(projectId);
-  const project = getProjects().find(item => item.id === projectId);
+  const project = getProjectByIdFast(projectId);
   if (!project || project.assetBaseline?.status !== 'awaiting-first-scan') return;
   const acceptedKeys = new Set(getProjectAssetBaselineSourcePaths(project).map(normalizeTrackedFilePath).filter(Boolean));
   if (!state) {
@@ -11328,7 +11331,7 @@ function reconcileProjectAssetBaselineScanSources(projectId, { allowPaused = tru
   // observations as a newly accepted Existing Assets baseline.
   if (acceptedKeys.size === 0 && hasWorkingSourceSelectionState(project)) return;
   const result = establishProjectAssetBaseline(projectId, null, null, state.startedAt, { allowPaused });
-  const current = getProjects().find(item => item.id === projectId);
+  const current = getProjectByIdFast(projectId);
   if (result || !current || current.assetBaseline?.status !== 'awaiting-first-scan') {
     assetBaselineScans.delete(projectId);
   }
@@ -11368,7 +11371,7 @@ async function isFailedRequiredAssetBaselineSource(project, file, { receipt = fa
       return !stat.isSymbolicLink() && getAssetBaselineSourcePhysicalIdentityHash(candidate, stat) === record.physicalIdentityHash;
     } catch (_) { return false; } })()
   );
-  if (!current(getProjects().find(item => item.id === project.id))) return false;
+  if (!current(getProjectByIdFast(project.id))) return false;
   return receipt ? current : true;
 }
 
@@ -14240,7 +14243,7 @@ function buildPackageProvenanceManifest(project, packageInfo, packageResult) {
 function isDiagnosticManifestDestinationSafe(destFolder, relativePath = path.join(DIAGNOSTICS_FOLDER_NAME, PROVENANCE_MANIFEST_FILENAME)) { const filePath = path.join(destFolder, relativePath), directoryPath = path.dirname(filePath), lstat = target => { try { return fs.lstatSync(target); } catch (error) { if (error && error.code === 'ENOENT') return null; throw error; } }, directory = lstat(directoryPath); if (directory && (directory.isSymbolicLink() || !directory.isDirectory())) return false; const file = directory && lstat(filePath); return !file || (!file.isSymbolicLink() && file.isFile()); } async function writePackageProvenanceManifest(projectId, packageInfo, packageResult, targetProject = null, fatal = false, writeDestFolder = null, relativePath = path.join(DIAGNOSTICS_FOLDER_NAME, PROVENANCE_MANIFEST_FILENAME), materializeFile = null) {
   try {
     const destination = writeDestFolder || packageInfo.destFolder;
-    if (!isDiagnosticManifestDestinationSafe(destination, relativePath)) throw new Error('Unsafe diagnostic manifest destination'); const project = targetProject || getProjects().find(p => p.id === projectId) || null;
+    if (!isDiagnosticManifestDestinationSafe(destination, relativePath)) throw new Error('Unsafe diagnostic manifest destination'); const project = targetProject || getProjectByIdFast(projectId);
     const manifest = buildPackageProvenanceManifest(project, packageInfo, packageResult);
     const data = `${JSON.stringify(manifest, null, 2)}\n`;
     if (typeof materializeFile === 'function') await materializeFile(relativePath, data);
@@ -15553,7 +15556,7 @@ function captureAccountCurrent() {
 }
 
 function captureProjectOperation(projectId) {
-  const project = getProjects().find(item => item && item.id === projectId);
+  const project = getProjectByIdFast(projectId);
   if (!project) return null;
   const assertAccountCurrent = captureAccountAuthorization();
   const status = project.status;
@@ -15563,12 +15566,15 @@ function captureProjectOperation(projectId) {
     : null;
   let scopeRevision = illustratorActivationScopes.get(projectId)?.revision;
   let open = true;
-  // Only the package handler's per-file check opts into the status lookup
-  // below (currentForPackageFileCheck), and only for a captured text status.
-  // Every other check, and that one for a missing, null or other non-text
-  // status or on a non-SQLite store, reads and normalizes the whole store.
+  // Checks run per file, per event and per callback, so on the SQLite store a
+  // captured text status is compared through the status lookup below, which
+  // parses nothing. A missing, null or other non-text status, a non-SQLite
+  // store, and current(true), the package handler's guard around publication,
+  // read and normalize the stored project instead. The lookup returns no
+  // record, so it runs no load-time cleanup: getProjects, getProjectByIdFast
+  // and mutateProject each run it on whatever they return.
   const canUseStatusLookup = typeof status === 'string';
-  const baseCurrent = (read = null, useStatusLookup = false) => {
+  const baseCurrent = (read = null) => {
     if (!open) return false;
     try {
       assertAccountCurrent();
@@ -15578,7 +15584,7 @@ function captureProjectOperation(projectId) {
       return false;
     }
     const checkRead = read ? projectCheckReadFor(read, projectId) : null;
-    if (useStatusLookup && canUseStatusLookup && !checkRead &&
+    if (canUseStatusLookup && read !== true && !checkRead &&
         typeof store?.getProjectStatusById === 'function') {
       // The SQLite store keeps each project's status column in memory, in step
       // with every write and rollback. Against a captured text status, the
@@ -15593,7 +15599,7 @@ function captureProjectOperation(projectId) {
       return latestStatus === status &&
         watchingActivationSequence === generation && currentToken === activationToken;
     }
-    const latest = checkRead ? checkRead.project : getProjects().find(item => item && item.id === projectId);
+    const latest = checkRead ? checkRead.project : getProjectByIdFast(projectId);
     const currentToken = latest?.status === 'watching'
       ? watchingActivationTokens.get(projectId) ?? null
       : null;
@@ -15607,16 +15613,9 @@ function captureProjectOperation(projectId) {
       return baseCurrent(read) && (activationToken === null ||
         illustratorActivationScopes.get(projectId)?.revision === scopeRevision);
     },
-    // current(), for the package handler's per-file check only: a package
-    // checks once per file, so this may use the status lookup above.
-    currentForPackageFileCheck() {
-      return baseCurrent(null, true) && (activationToken === null ||
-        illustratorActivationScopes.get(projectId)?.revision === scopeRevision);
-    },
     // Account, status, generation and activation only. Used to retire an owned
     // pending receipt as a non-success, and to keep an "Assets need save" notice
     // clickable while its scope gains links; never to publish results.
-    // A wrapper, so no caller can pass the per-file opt-in through.
     currentIgnoringScope: (read = null) => baseCurrent(read),
     adoptScope(scope) {
       if (activationToken === null) return baseCurrent();
@@ -19485,9 +19484,7 @@ function getCompleteFigmaImportDecision(projectId, { primaryKey, scopeKey, fileK
   if (requireRenderScope && !getReusableFigmaDocumentSummary(projectId, {
     primaryKey, scopeKey, fileKey, changeToken, scopeMode: row.scopeMode,
   })) return null;
-  const project = typeof getProjectByIdFast === 'function'
-    ? getProjectByIdFast(projectId)
-    : getProjects().find(item => item.id === projectId);
+  const project = getProjectByIdFast(projectId);
   if (!project) return null;
   const rowsByKey = new Map();
   for (const file of project.files || []) {
@@ -21394,9 +21391,7 @@ function commitFigmaImportJob(projectId, outcome, isCurrent) {
   if (outcome.scopeStateResult) {
     sendToRenderer('project:updated', { projectId });
   }
-  const activeProject = typeof getProjectByIdFast === 'function'
-    ? getProjectByIdFast(projectId)
-    : getProjects().find(item => item.id === projectId);
+  const activeProject = getProjectByIdFast(projectId);
   const activeWarnings = (((activeProject || {}).figmaSession || {}).warnings) || [];
 
   if (!hasAssets) {
@@ -31599,7 +31594,7 @@ async function extractPsdAssets(psdFilePath, projectId, isCurrent = () => true, 
         // A folder that cannot be listed holds no cached file: every name is absent.
         let listing = null;
         const listNames = () => { try { return new Set(fs.readdirSync(extractDir).map(entry => entry.toLowerCase())); } catch (_) { return new Set(); } };
-        return getChosenMissingPsdOutputs(getProjects().find(project => project.id === projectId), psdFilePath, extractDir,
+        return getChosenMissingPsdOutputs(getProjectByIdFast(projectId), psdFilePath, extractDir,
           name => (listing ??= listNames()).has(name));
       };
       const promoted = workerResult.transaction.promote(reservation);
@@ -31619,7 +31614,7 @@ async function extractPsdAssets(psdFilePath, projectId, isCurrent = () => true, 
       const directoryIdentity = captureCacheDirectoryIdentity(extractDir, 'psd-extract-directory');
       options.onOwnedPsdOutputs?.(invocationFiles);
       const usedEmbeddedNames = new Set(fs.readdirSync(extractDir).map(name => name.toLowerCase()));
-      const project = getProjects().find(project => project.id === projectId);
+      const project = getProjectByIdFast(projectId);
       const priorEmbeddedRows = [...(project?.files || []), ...(project?.pendingFiles || [])]
         .filter(row => row.source === 'psd-embedded');
       // An output name that belongs to another file's row is never handed to
@@ -32615,7 +32610,7 @@ async function captureExistingPresentationMediaBaseline(
 ) {
   const ext = path.extname(presentationPath).toLowerCase();
   if (!baselineScan || (ext !== '.pptx' && ext !== '.key')) return;
-  const project = getProjects().find(item => item.id === projectId);
+  const project = getProjectByIdFast(projectId);
   if (!project || !isCurrent() || !isAcceptedProjectFilePath(project, presentationPath)) return;
 
   const tempDir = ensurePresentationAssetsDir(projectId);
@@ -32790,7 +32785,7 @@ async function preparePsdBaselineAcceptance(projectId, filePath, baselineScan, v
   owner.psdOutputReceipts ||= new Map();
   const receipts = owner.psdOutputReceipts;
   const outputOwners = new Map(ownedOutputs.map(stage => [stage.extractPath, stage]));
-  const sourceRow = getProjects().find(project => project.id === projectId)?.files
+  const sourceRow = getProjectByIdFast(projectId)?.files
     .find(row => normalizeTrackedFilePath(row.path) === normalizeTrackedFilePath(filePath));
   const sourceRowSnapshot = JSON.stringify(sourceRow);
   const source = await readPsdBaselineSnapshot(filePath, isCurrent);
@@ -32934,7 +32929,7 @@ function reconcilePsdEmbeddedMembership(project, isStaleEntry) {
 }
 
 async function prepareWorkingPsdReconciliation(projectId, filePath, assets, linkedInventory, isCurrent) {
-  const project = getProjects().find(item => item.id === projectId);
+  const project = getProjectByIdFast(projectId);
   const parent = normalizeTrackedFilePath(filePath);
   const before = JSON.stringify([project.files, project.pendingFiles || []]);
   const graphInput = getPackageSelectionInputSignature(project);
@@ -33310,7 +33305,7 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
           adoptScope: scope => operation.adoptScope(scope) && lease.current(),
           currentIgnoringScope: () => operation.currentIgnoringScope?.() === true },
         { ...options, workingSourceLease: lease, addFilesAttempt: ['.psd', '.psb'].includes(path.extname(filePath).toLowerCase()) &&
-          hasWorkingSourceSelectionState(getProjects().find(project => project.id === projectId)) ? lease : undefined,
+          hasWorkingSourceSelectionState(getProjectByIdFast(projectId)) ? lease : undefined,
           addFilesScanLease: lease }),
         { parentCurrent: operation.current, timeoutMs: ADD_FILES_SCAN_TIMEOUT_MS });
       if (outcome.timedOut) failWorkingSourceScan(outcome.lease.workingSourceScan, operation, 'scan-timeout');
@@ -33330,7 +33325,7 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
   // verification attempt, including engagement that occurs during this scan.
   const checkedProject = read => {
     const checkRead = read ? projectCheckReadFor(read, projectId) : null;
-    return checkRead ? checkRead.project : getProjects().find(project => project.id === projectId);
+    return checkRead ? checkRead.project : getProjectByIdFast(projectId);
   };
   const isCurrent = (read = null) => parentCurrent(read) &&
     (!baselineObserverOnly || !hasWorkingSourceSelectionState(checkedProject(read))) &&
@@ -33339,7 +33334,7 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
     (!baselineScan || (!baselineScan.cancelled && assetBaselineScans.get(projectId) === baselineScan.state));
   const ext = path.extname(filePath).toLowerCase();
   if (!SCAN_ON_OPEN_EXTENSIONS.has(ext)) { if (ownsOperation) operation?.close(); return; }
-  const currentProject = getProjects().find(p => p.id === projectId);
+  const currentProject = getProjectByIdFast(projectId);
   if (!currentProject || !isCurrent() || !isAcceptedProjectFilePath(currentProject, filePath)) {
     if (ownsOperation) operation?.close();
     return;
@@ -33561,7 +33556,7 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
     scanEvidence.unresolved.push({ reason: providerNote });
   }
   if (providerNote) scanEvidence.notes.push(providerNote);
-  const latestProject = getProjects().find(item => item.id === projectId);
+  const latestProject = getProjectByIdFast(projectId);
   if (!latestProject || !isAcceptedProjectFilePath(latestProject, filePath)) return;
 
   // Filter to existing files on disk with design-relevant extensions
@@ -33834,10 +33829,10 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
       });
       if (psdTransaction) {
         if (!psdRowsAccepted) throw new Error('add_files_parser_cancelled');
-        psdTransaction.accept(getProjects().find(proj => proj.id === projectId));
+        psdTransaction.accept(getProjectByIdFast(projectId));
       }
       if (psdRowsAccepted) {
-        const acceptedProject = getProjects().find(proj => proj.id === projectId);
+        const acceptedProject = getProjectByIdFast(projectId);
         retainReferencedPsdOutputs(baselinePsdOutputs, acceptedProject);
         acceptance?.remember(acceptedProject);
       }
@@ -33854,7 +33849,7 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
   if (!workingScan && !psdTransaction && !await recheckValidatedSource()) throw new Error('asset_baseline_source_changed');
   if (psdTransaction) {
     psdTransaction.check();
-    const acceptedProject = getProjects().find(proj => proj.id === projectId);
+    const acceptedProject = getProjectByIdFast(projectId);
     if (!acceptedProject || !isAcceptedProjectFilePath(acceptedProject, filePath)) throw new Error('add_files_parser_cancelled');
   }
   if (workingScan) {
@@ -33946,7 +33941,7 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
       try {
         if (psdTransaction) await psdTransaction.finish();
         if (!baselineScan && operation?.current()) {
-          retainReferencedPsdOutputs(baselinePsdOutputs, getProjects().find(project => project.id === projectId));
+          retainReferencedPsdOutputs(baselinePsdOutputs, getProjectByIdFast(projectId));
         }
         finishBaselinePsdOutputs(baselinePsdOutputs, projectId, isCurrent);
       } catch (error) {
@@ -34050,7 +34045,7 @@ function scheduleScanOnSaveIllustrator(projectId, filePath, activationToken = nu
 function scheduleScanOnSave(projectId, psdFilePath, activationToken = null, operation = null) {
   const isCurrent = () => isBoundWatchingActivationCurrent(projectId, activationToken) && (!operation || !!operation.current());
   if (isCurrent()) {
-    const project = getProjects().find(p => p.id === projectId);
+    const project = getProjectByIdFast(projectId);
     const psdRow = project?.files?.find(row => !isScanOnSaveEmbeddedPsdFile(row) &&
       normalizeTrackedFilePath(row.path) === normalizeTrackedFilePath(psdFilePath));
     const priorProof = psdRow && !hasWorkingSourceSelectionState(project) ? getPsdExternalLinkProof(project, psdRow) : null;
@@ -34069,7 +34064,7 @@ async function runScanOnSave(projectId, psdFilePath, activationToken = null, ope
   let priorSelectionRevision = null;
   try {
     if (!isCurrent()) return;
-    const currentProject = getProjects().find(p => p.id === projectId);
+    const currentProject = getProjectByIdFast(projectId);
     if (!currentProject || !isAcceptedProjectFilePath(currentProject, psdFilePath)) return;
 
     // Engaged PSD saves refresh through the same fenced route as Restore.
@@ -34362,7 +34357,7 @@ async function runScanOnSavePresentation(projectId, presentationPath, activation
 
   async function extract(ext) {
     const base = path.basename(presentationPath, ext);
-    const currentProject = getProjects().find(p => p.id === projectId);
+    const currentProject = getProjectByIdFast(projectId);
     if (!currentProject || !isAcceptedProjectFilePath(currentProject, presentationPath)) return;
     if (isExclusionRuleActive(currentProject) && isUnretainedExcludedScanSource(getWorkingSourceMembership(currentProject),
       currentProject.files.find(file => normalizeTrackedFilePath(file.path) === normalizeTrackedFilePath(presentationPath)))) return;
@@ -34612,9 +34607,9 @@ async function runScanOnSavePresentation(projectId, presentationPath, activation
     }
 
     const mediaState = { presentationPath, rowFingerprints, deckFingerprints, deckContentFingerprints, complete: !deckIncomplete && !displayScanFailed };
-    if (choiceCapture && (newEntries.length === 0 || !getSupersededPresentationChoiceRows(getProjects().find(item => item.id === projectId), mediaState).length)) return;
+    if (choiceCapture && (newEntries.length === 0 || !getSupersededPresentationChoiceRows(getProjectByIdFast(projectId), mediaState).length)) return;
     if (newEntries.length === 0) {
-      const current = getProjects().find(proj => proj.id === projectId);
+      const current = getProjectByIdFast(projectId);
       const attribute = isCurrent() && !displayScanFailed && current && displayAttribution.next(current);
       if (isCurrent() && current && (attribute || applyPresentationMediaOwnership(structuredClone(current), mediaState, new Set()))) {
         const result = mutateProject(projectId, proj => {
@@ -34662,7 +34657,7 @@ async function runScanOnSavePresentation(projectId, presentationPath, activation
       return changed ? { files: proj.files, pendingFiles: proj.pendingFiles || [] } : null;
     });
 
-    const saved = getProjects().find(item => item.id === projectId);
+    const saved = getProjectByIdFast(projectId);
     // Preserve only files referenced by the accepted saved result, including pending rows.
     const referenced = new Set([...(saved?.files || []), ...(saved?.pendingFiles || [])].map(file => file.path));
     removeOwnedDirectCacheFiles(invocationFiles.filter(record => !referenced.has(record.filePath)));
@@ -35088,7 +35083,7 @@ function deliverExistingAssetsNotificationReview() {
 
 function notifyExistingAssetsDecision(projectId) {
   try {
-    const project = getProjects().find(item => item.id === projectId);
+    const project = getProjectByIdFast(projectId);
     if (!project || project.assetBaseline?.status !== 'decision-required' ||
         !isExistingAssetsDecisionPresentable(project) ||
         !getExistingAssetReviewFiles(project).length || !accountSession?.canUseWorkspace() ||
@@ -35097,7 +35092,7 @@ function notifyExistingAssetsDecision(projectId) {
     const operation = captureProjectOperation(projectId);
     const establishedAt = project.assetBaseline.establishedAt;
     const entry = { projectId, establishedAt, notification: null, clicked: false, isCurrent: () => {
-      const current = getProjects().find(item => item.id === projectId);
+      const current = getProjectByIdFast(projectId);
       return existingAssetsNotifications.get(projectId) === entry && operation?.current() &&
         existingAssetsNotificationsEnabled() && current?.assetBaseline?.status === 'decision-required' &&
         // Correction 1 (F1, Neon): a click opens only a choice main presents.
@@ -35261,7 +35256,7 @@ function scheduleNeedsSaveNotificationSync(projectId) {
 
 function syncNeedsSaveNotification(projectId) {
   try {
-    const project = getProjects().find(item => item.id === projectId);
+    const project = getProjectByIdFast(projectId);
     if (!project) {
       closeNeedsSaveNotifications(projectId);
       return false;
@@ -35327,7 +35322,7 @@ function syncNeedsSaveNotification(projectId) {
     // the notice stays bound to the watch activation, and the scoped-row check
     // below decides whether there is still something to review.
     const entry = { projectId, notification: null, clicked: false, isCurrent: () => {
-      const current = getProjects().find(item => item.id === projectId);
+      const current = getProjectByIdFast(projectId);
       return needsSaveNotifications.get(projectId) === entry && operation.currentIgnoringScope() &&
         !!accountSession?.canUseWorkspace() && needsSaveNotificationsEnabled() &&
         current?.status === 'watching' && getNeedsSaveLinkedRows(current).length > 0;
@@ -35539,7 +35534,7 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
   // The new-project lsof guard keeps today's result from a value taken
   // before Figma can import anything, and Figma does not complete its asset
   // baseline until the snapshot has settled.
-  const activatedProject = getProjects().find(project => project.id === projectId);
+  const activatedProject = getProjectByIdFast(projectId);
   const newProjectAtActivation = !!activatedProject &&
     (!Array.isArray(activatedProject.files) || activatedProject.files.length === 0);
   openFigmaInitialSnapshotGate(projectId, activationToken);
@@ -36310,7 +36305,7 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
   startLsofPolling(projectId, activationToken); // begin lsof polling for linked assets
   startPsPolling(projectId, activationToken);    // begin live app evidence refresh
   startLastUsedPolling(projectId, activationToken); // begin real-time kMDItemLastUsedDate polling (v2.3.3)
-  return getIllustratorScopedProjectView(getProjects().find(project => project.id === projectId) || null);
+  return getIllustratorScopedProjectView(getProjectByIdFast(projectId));
 }
 
 function stopWatching(projectId, { invalidateActivation = true } = {}) {
@@ -36635,7 +36630,7 @@ registerTrustedIpcHandler('projects:create', async (event, name, projectType = '
 // A blank replacement preserves the current link; removal must be explicit.
 registerTrustedIpcHandler('projects:set-figma-link', async (event, projectId, payload = {}) => {
   const assertAccountCurrent = captureAccountAuthorization();
-  const project = getProjects().find(p => p.id === projectId);
+  const project = getProjectByIdFast(projectId);
   if (!project) return { success: false, error: 'project_not_found' };
 
   const rawUrl = typeof payload.url === 'string' ? payload.url.trim() : '';
@@ -36744,7 +36739,7 @@ registerTrustedIpcHandler('projects:set-figma-link', async (event, projectId, pa
       const handoff = figmaFirstImportIntents.get(projectId) || null;
       let pollStarted = false;
       if (figmaPollingRestartAfterScopeUpdate.delete(projectId)) {
-        const latestProject = getProjects().find((candidate) => candidate.id === projectId);
+        const latestProject = getProjectByIdFast(projectId);
         if (latestProject?.status === 'watching' && projectHasFigmaTrackedFiles(latestProject)) {
           const activationToken = getActiveWatchingActivationToken(projectId);
           if (activationToken !== null) {
@@ -36818,7 +36813,7 @@ registerTrustedIpcHandler('projects:resolve-working-source-continuation', async 
 
 registerTrustedIpcHandler('projects:remove-file', async (event, projectId, fileIdOrPath) => {
   const assertAccountCurrent = captureAccountAuthorization();
-  const currentProject = getProjects().find(project => project.id === projectId);
+  const currentProject = getProjectByIdFast(projectId);
   const currentFile = currentProject && currentProject.files.find(file => (
     matchesProjectFileIdentity(currentProject.id, file, fileIdOrPath)
   ));
@@ -36913,7 +36908,7 @@ registerTrustedIpcHandler('projects:remove-file', async (event, projectId, fileI
     invalidatePackageReviewForProject(projectId);
     sendToRenderer('project:updated', { projectId });
   }
-  const project = getProjects().find(item => item.id === projectId);
+  const project = getProjectByIdFast(projectId);
   return project ? getIllustratorScopedProjectView(project).files : [];
 });
 
@@ -36968,7 +36963,7 @@ registerTrustedIpcHandler('projects:accept-pending', async (event, projectId, fi
     sendProjectFileStateToRenderer(projectId, operation.activationToken);
 
     if (acceptedSourceForScan && SCAN_ON_OPEN_EXTENSIONS.has((acceptedSourceForScan.ext || path.extname(acceptedSourceForScan.path || '')).toLowerCase())) {
-      const scanProject = getProjects().find(item => item.id === projectId);
+      const scanProject = getProjectByIdFast(projectId);
       const baselineSources = scanProject?.assetBaseline?.status === 'awaiting-first-scan'
         ? getProjectAssetBaselineSourcePaths(scanProject)
         : [acceptedSourceForScan.path];
@@ -36985,7 +36980,7 @@ registerTrustedIpcHandler('projects:accept-pending', async (event, projectId, fi
       if (!operation.current()) return null;
     }
 
-    const view = getIllustratorScopedProjectView(getProjects().find(item => item.id === projectId));
+    const view = getIllustratorScopedProjectView(getProjectByIdFast(projectId));
     return operation.current() && view ? { files: view.files, pendingFiles: view.pendingFiles } : null;
   } finally { operation.close(); }
 });
@@ -37023,7 +37018,7 @@ registerTrustedIpcHandler('projects:reject-pending', (event, projectId, filePath
 
   sendProjectFileStateToRenderer(projectId);
 
-  const project = getProjects().find(item => item.id === projectId);
+  const project = getProjectByIdFast(projectId);
   return project ? getIllustratorScopedProjectView(project).pendingFiles : [];
 });
 
@@ -37186,7 +37181,7 @@ registerTrustedIpcHandler('projects:add-files', async (event, projectId, request
     if ((revisedScope && !operation.adoptScope(revisedScope)) || !operation.current()) return null;
     sendProjectFileStateToRenderer(projectId, operation.activationToken);
 
-    const updatedProject = getProjects().find(project => project.id === projectId);
+    const updatedProject = getProjectByIdFast(projectId);
     const establishBaseline = updatedProject?.assetBaseline?.status === 'awaiting-first-scan';
     const eligibleSources = getProjectAssetBaselineSourcePaths(updatedProject);
     const newSourceKeys = new Set(newSourcePaths.map(normalizeTrackedFilePath));
@@ -37216,7 +37211,7 @@ registerTrustedIpcHandler('projects:add-files', async (event, projectId, request
       if (scanReport.cancelled || !operation.current()) return null;
       const failedScans = scanReport.outcomes.filter(outcome => outcome && !outcome.success);
       if (failedScans.length > 0) {
-        const view = getIllustratorScopedProjectView(getProjects().find(project => project.id === projectId));
+        const view = getIllustratorScopedProjectView(getProjectByIdFast(projectId));
         const admittedKeys = new Set((result || []).map(getTrackedFileDedupKey).filter(Boolean));
         return {
           success: false,
@@ -37230,7 +37225,7 @@ registerTrustedIpcHandler('projects:add-files', async (event, projectId, request
         };
       }
     }
-    return getIllustratorScopedProjectView(getProjects().find(project => project.id === projectId)).files;
+    return getIllustratorScopedProjectView(getProjectByIdFast(projectId)).files;
   } finally {
     releasePickerLease();
     operation.close();
@@ -38794,7 +38789,7 @@ end if`;
   if (!operationCurrent()) return null;
   project.files = deduplicateFiles(project.files);
   clearFileVisualProjectCache(projectId);
-  const finalProject = getProjects().find(item => item.id === projectId);
+  const finalProject = getProjectByIdFast(projectId);
   incompletePackageScans.delete(projectId);
   packageScanDiagnosticState.set(projectId, {
     ...scanMetrics,
@@ -38829,7 +38824,7 @@ end if`;
     // row or running the merge. Retain it only while the same operation owns
     // this account/project view; never adopt another account's membership.
     if (operationCurrent() && ordinaryPsdOutputBatches.length) {
-      const current = getProjects().find(project => project.id === projectId);
+      const current = getProjectByIdFast(projectId);
       for (const outputs of ordinaryPsdOutputBatches) {
         retainReferencedPsdOutputs(outputs, current);
       }
@@ -38871,7 +38866,7 @@ end if`;
     }
     if (postHydration === FIGMA_FIRST_IMPORT_CLICK_STOPPED) return figmaFirstImportClickStoppedResult();
     if (postHydration) return postHydration;
-    const refreshedProject = getProjects().find(item => item.id === projectId);
+    const refreshedProject = getProjectByIdFast(projectId);
     if (refreshedProject) {
       preScanReturnResult.files = getIllustratorScopedProjectView(refreshedProject).files;
     }
@@ -39928,13 +39923,15 @@ function bindEmbeddedPsdPackageReviewResources(files, entries, summaries = null)
 const PACKAGE_PRESENTATION_EXTENSIONS = new Set(['.key', '.pptx']);
 
 function getSkippedExistingPresentationMediaSuppression(project) {
-  const fingerprints = getIndividualAssetContentExclusions(project);
+  const exclusionContext = createAssetReviewExclusionContext(project);
+  // A copy: the loop below adds to it, and the context's own set decides exclusion.
+  const fingerprints = new Set(getIndividualAssetContentExclusions(project, exclusionContext));
   const nameBases = new Set();
   const occurrences = normalizePresentationMediaOccurrences(
     project && project.assetBaseline && project.assetBaseline.presentationMediaOccurrences
   );
   for (const file of project?.files || []) {
-    if (!file || inferProjectFileRole(file) !== 'asset' || !isAssetReviewFileExcluded(project, file) ||
+    if (!file || inferProjectFileRole(file) !== 'asset' || !isAssetReviewFileExcluded(project, file, exclusionContext) ||
         (project.assetBaseline?.decision === 'skip' && file.assetOrigin === 'existing')) continue;
     const ext = path.extname(file.path || file.name || '').toLowerCase();
     if (!EMBEDDED_MEDIA_EXTENSIONS.has(ext)) continue;
@@ -39953,7 +39950,7 @@ function getSkippedExistingPresentationMediaSuppression(project) {
       !file ||
       file.assetOrigin !== 'existing' ||
       file.projectRole !== 'asset' ||
-      !isAssetReviewFileExcluded(project, file)
+      !isAssetReviewFileExcluded(project, file, exclusionContext)
     ) continue;
     const ext = path.extname(file.path || file.name || '').toLowerCase();
     if (!EMBEDDED_MEDIA_EXTENSIONS.has(ext)) continue;
@@ -41239,7 +41236,7 @@ async function buildAuthoritativePackagePlan(
 // operation or a timed-out wait returns null.
 async function captureChoiceChangedPresentations(projectId, operation, pendingReviewDeckKeys = null) {
   try {
-    const latest = getProjects().find(item => item.id === projectId);
+    const latest = getProjectByIdFast(projectId);
     const membership = latest && hasWorkingSourceSelectionState(latest) ? getWorkingSourceMembership(latest) : null;
     const excludedKeys = new Set(latest?.excludedAssetKeys || []);
     const decks = (latest?.files || []).filter(file => ['.pptx', '.key'].includes(path.extname(file.path || '').toLowerCase()) &&
@@ -41473,7 +41470,7 @@ async function buildCanonicalPackageReviewManifest(projectId, {
   }
   try {
   for (let attempt = 0; attempt < 4; attempt++) {
-    let project = getProjects().find(item => item && item.id === projectId);
+    let project = getProjectByIdFast(projectId);
     if (!project) return { error: 'not_found' };
     if (projectHasUnresolvedLocalAssetBaseline(project)) {
       return { error: 'asset_baseline_scan_incomplete' };
@@ -41494,7 +41491,7 @@ async function buildCanonicalPackageReviewManifest(projectId, {
         retainedProofEntries
       );
       if (proofRefresh?.transient) continue;
-      project = getProjects().find(item => item && item.id === projectId);
+      project = getProjectByIdFast(projectId);
       if (!project) return { error: 'not_found' };
     }
     const summaries = typeof primePsdReview === 'function'
@@ -41506,7 +41503,7 @@ async function buildCanonicalPackageReviewManifest(projectId, {
     if (!inputSignature) return { error: 'package_review_unavailable' };
 
     const selected = await selectProjectFilesForPackaging(project);
-    const currentProject = getProjects().find(item => item && item.id === projectId);
+    const currentProject = getProjectByIdFast(projectId);
     if (!currentProject) return { error: 'not_found' };
     if (inputSignature !== getPackageSelectionInputSignature(currentProject)) continue;
     if (packageSettingsKey !== JSON.stringify(getRelevantPackageReviewSettings())) continue;
@@ -41581,8 +41578,9 @@ async function buildCanonicalPackageReviewManifest(projectId, {
       entryStatuses: entryStatuses.map((status, index) => unavailableOutputs.has(index) ? 'unavailable' : status),
       reviewedInputSignature, reviewedSettingsKey: packageSettingsKey, materializable: false,
     };
+    const exclusionContext = createAssetReviewExclusionContext(currentProject);
     const excludedRequired = files.map(file => inferProjectFileRole(file) === 'asset' &&
-      isAssetReviewFileExcluded(currentProject, file) &&
+      isAssetReviewFileExcluded(currentProject, file, exclusionContext) &&
       !membership.facts.get(getTrackedFileDedupKey(file))?.includedAsDependency);
     if (excludedRequired.some(Boolean)) return {
       project: currentProject, files, entries, proofSources,
@@ -41631,7 +41629,7 @@ async function buildCanonicalPackageReviewManifest(projectId, {
       reviewedInputSignature, reviewedSettingsKey: packageSettingsKey, materializable: false,
       packageMessage: 'A presentation changed while Crate was not capturing it, and Crate could not list its new media. Open Package Review again; Crate lists them so you can choose Include or Exclude for each.',
     };
-    const finalProject = getProjects().find(item => item && item.id === projectId);
+    const finalProject = getProjectByIdFast(projectId);
     if (!finalProject || inputSignature !== getPackageSelectionInputSignature(finalProject)) continue;
     if (packageSettingsKey !== JSON.stringify(getRelevantPackageReviewSettings())) continue;
     const finalEntries = files.map(getPackageReviewManifestEntry);
@@ -41790,13 +41788,17 @@ async function issuePackageReviewSnapshot(projectId, manifest, destinationBindin
   currentPackageReviewTokenByProject.set(projectId, token);
   const inputSignature = manifest.reviewedInputSignature;
   const settingsKey = manifest.reviewedSettingsKey;
-  const membership = getWorkingSourceMembership(manifest.project, manifest.files);
+  // One list of excluded images for the whole response. Without it every file
+  // builds its own from every excluded file. The check after the await below
+  // starts from the disk again.
+  const exclusionContext = createAssetReviewExclusionContext(manifest.project);
+  const membership = getWorkingSourceMembership(manifest.project, manifest.files, { exclusionContext });
   const diskInput = captureWorkingSourcePresentationDiskInput(manifest.files, membership);
   const attribution = getCurrentWorkingFileAttribution(manifest.project);
   const presentations = await Promise.all(
-    manifest.files.map(file => createRendererFilePresentation(manifest.project, file, membership, attribution))
+    manifest.files.map(file => createRendererFilePresentation(manifest.project, file, membership, attribution, { exclusionContext }))
   );
-  const currentProject = getProjects().find(item => item.id === projectId);
+  const currentProject = getProjectByIdFast(projectId);
   const diskCurrent = currentProject && diskInput === captureWorkingSourcePresentationDiskInput(manifest.files,
     getWorkingSourceMembership(currentProject, manifest.files)) && manifest.entries.every((entry, index) =>
       packageReviewFingerprintsMatch(entry.sourceFingerprint, getPackageReviewManifestEntry(manifest.files[index]).sourceFingerprint)) &&
@@ -41863,13 +41865,17 @@ async function createUnavailablePackageReview(projectId, manifest) {
   invalidatePackageReviewForProject(projectId);
   const inputSignature = manifest.reviewedInputSignature;
   const settingsKey = manifest.reviewedSettingsKey;
-  const membership = getWorkingSourceMembership(manifest.project, manifest.files);
+  // One list of excluded images for the whole response. Without it every file
+  // builds its own from every excluded file. The check after the await below
+  // starts from the disk again.
+  const exclusionContext = createAssetReviewExclusionContext(manifest.project);
+  const membership = getWorkingSourceMembership(manifest.project, manifest.files, { exclusionContext });
   const diskInput = captureWorkingSourcePresentationDiskInput(manifest.files, membership);
   const attribution = getCurrentWorkingFileAttribution(manifest.project);
   const presentations = await Promise.all(
-    manifest.files.map(file => createRendererFilePresentation(manifest.project, file, membership, attribution))
+    manifest.files.map(file => createRendererFilePresentation(manifest.project, file, membership, attribution, { exclusionContext }))
   );
-  const currentProject = getProjects().find(item => item.id === projectId);
+  const currentProject = getProjectByIdFast(projectId);
   const diskCurrent = currentProject && diskInput === captureWorkingSourcePresentationDiskInput(manifest.files,
     getWorkingSourceMembership(currentProject, manifest.files)) && manifest.entries.every((entry, index) =>
       packageReviewFingerprintsMatch(entry.sourceFingerprint, getPackageReviewManifestEntry(manifest.files[index]).sourceFingerprint)) &&
@@ -44200,7 +44206,7 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
     packageWrites = createPackageWriteTransaction(stagingFolder);
     // The per-file check. The final check before publication, below, keeps
     // the full isPackageActivationCurrent comparison.
-    const abortStalePackage = async () => packageActivation.currentForPackageFileCheck()
+    const abortStalePackage = async () => packageActivation.current()
       ? null
       : await failPackage('stale_activation');
     if (
@@ -44398,7 +44404,7 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
           throw new PackageReviewChangedError();
         }
         if (input.selectedInPackageReview !== false &&
-            isFontPathAssetExcluded(getProjects().find(project => project.id === id), input.sourcePath)) {
+            isFontPathAssetExcluded(getProjectByIdFast(id), input.sourcePath)) {
           throw new PackageReviewChangedError();
         }
         const { buffer, mode } = readGatedFontForPackaging(input, layoutMode);
@@ -45106,7 +45112,7 @@ registerTrustedIpcHandler('figma:scan-project', async (event, projectId) => {
 
 // Get Figma assets count for a specific project
 registerTrustedIpcHandler('figma:project-assets', async (event, projectId) => {
-  const project = getIllustratorScopedProjectView(getProjects().find(p => p.id === projectId));
+  const project = getIllustratorScopedProjectView(getProjectByIdFast(projectId));
   if (!project) {
     return { count: 0, assets: [] };
   }
