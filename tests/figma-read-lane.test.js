@@ -607,9 +607,9 @@ test('a held result older than the last written read of its file is dropped, nev
     /isFigmaCommitFenceCurrent\(pending\) \|\| applyFigmaReadOrder\(projectId, pending\) === 'drop'/);
   assert.match(extractTopLevelFunction('commitFigmaImportJob'), /noteFigmaReadWritten\(projectId, outcome\.readKeys, outcome\.readSequence, outcome\.readKeySequences\)/);
   const prePackage = MAIN.slice(MAIN.indexOf("registerTrustedIpcHandler('projects:pre-package-scan'"));
-  assert.match(prePackage, /const prePackageReadSequence = nextFigmaReadSequence\(\);/);
-  // PR-4 (Neon R2-M1): a fresh number at the merge.
-  assert.match(prePackage, /mergeFigmaScopeEntriesIntoSession\(projectId, figmaScanResult\.scopeEntries \|\| \[\]\);[\s\S]{0,400}?noteFigmaReadWritten\(projectId, getFigmaReadOrderKeys\(scanTrackedFiles\), nextFigmaReadSequence\(\)\);/);
+  // PR-4 (Neon R2-M1): a fresh number at the merge, shared with the record.
+  assert.match(prePackage, /mergeFigmaScopeEntriesIntoSession\(projectId, figmaScanResult\.scopeEntries \|\| \[\]\);\s*const prePackageReadSequence = nextFigmaReadSequence\(\);\s*noteFigmaReadWritten\(projectId, getFigmaReadOrderKeys\(scanTrackedFiles\), prePackageReadSequence\);/);
+  assert.match(prePackage, /recordFigmaPrePackageReadState\(\{[^}]*readSequence: prePackageReadSequence,/);
 });
 
 test('a held read is replaced only by a newer read or a rejected token, never by a deferral (Fable M1)', async () => {
@@ -1967,10 +1967,18 @@ test('a superseded scan row cannot replay a failure, but a new observation and l
   }
   for (const decision of ['low-seat', 'scan-now-only', 'version-not-checked']) {
     assert.deepEqual(apply(decision, 7, 6), []);
+    assert.deepEqual(apply(decision, 7, 8), [], 'a late poll cannot borrow the newer row number');
     const [current] = apply(decision, 9, 6);
     assert.equal(current.readDecision, decision);
     assert.equal(current.assetFetchStatus, 'failed');
     assert.equal(current.lockedPageId, undefined);
+  }
+  for (const decision of ['low-seat', 'scan-now-only']) {
+    const repeated = { repeatsStoredFailure: true, assetFetchFailureReason: 'rate-limited' };
+    assert.deepEqual(apply(decision, 9, 6, 'P1', scope, repeated), []);
+    assert.equal(apply(decision, 9, 8, 'P1', scope, repeated).length, 1, 'the latest failure still applies');
+    assert.equal(apply(decision, 9, 6, 'P1', scope, { ...repeated, repeatsStoredFailure: false }).length, 1,
+      'a fresh change still applies even if the saved failure was a rate limit');
   }
   const notice = { assetFetchStatus: 'not-attempted', readDeferredReason: 'low-seat' };
   assert.equal(apply('low-seat', 7, 6, 'P1', scope, notice)[0].readDeferredReason, 'low-seat');

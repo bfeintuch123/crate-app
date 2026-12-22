@@ -809,25 +809,71 @@ async function confirmAfterPoll(t, id, api, expected) {
 // a poll decided before Package writes a new row, and one started afterwards
 // when a successful summary retry intentionally left the failed row in place.
 for (const n of [1, 0]) {
-  for (const scenario of ['image retry', 'upgrade', 'limited seat', 'limited seat photo only']) {
+  test(`P0 incomplete scan during Package: ${n ? page : full} fresh download failure`, async t => {
+    const api = fixture();
+    const id = await baseline(api, n);
+    const added = api.add(1, 'New photo');
+    api.advance();
+    api.intercept = request => request.kind === 'cdn' && request.ref === added ? 500 : 200;
+    assert.match((await preScan(id)).error, /could not securely retrieve/i);
+    await idle(id);
+    // The download failed before a new scan record could be saved.
+    assert.equal(stored(id).files.some(row => row.figmaAssetIdentity === added), false);
+    api.intercept = null;
+    await poll(id, api, 'waiting');
+    assert.equal((await callIpcRaw('projects:prepare-package-review', id)).token, undefined);
+    await hydrate(id);
+    await confirmAfterPoll(t, id, api, api.expected(n));
+  });
+
+  for (const { scenario, retry, limited, photoOnly, rateLimited, manualFirst, edit } of [
+    { scenario: 'image retry', retry: true },
+    { scenario: 'image retry 429', retry: true, rateLimited: true },
+    { scenario: 'image retry 429 limited seat', retry: true, rateLimited: true, limited: true },
+    { scenario: 'image retry 429 after Scan Now', retry: true, rateLimited: true, manualFirst: true },
+    { scenario: 'image retry 429 with edit', retry: true, rateLimited: true, edit: true },
+    { scenario: 'upgrade' },
+    { scenario: 'limited seat', limited: true },
+    { scenario: 'limited seat photo only', limited: true, photoOnly: true },
+  ]) {
     test(`P0 incomplete scan during Package: ${n ? page : full} ${scenario}`, async t => {
       t.after(() => clearRequestState());
       const { api, photo, id, state } = await legacyPhotoInventory(n);
       await include(id);
       await idle(id);
-      const retry = scenario === 'image retry';
-      const limited = scenario.startsWith('limited seat');
-      const photoOnly = scenario.endsWith('photo only');
       if (scenario !== 'upgrade') {
-        api.intercept = request => request.kind === 'images' ? 500 : 200;
-        assert.ok((await preScan(id)).error);
+        const failure = rateLimited ? 429 : 500;
+        api.intercept = request => request.kind === 'images' ? failure : 200;
+        if (manualFirst) assert.equal((await manual(id)).rateLimited, true);
+        else assert.ok((await preScan(id)).error);
         await idle(id);
-        assert.equal(state.listFigmaScanState(id)[0].assetFetchStatus, 'failed');
+        const [row] = state.listFigmaScanState(id);
+        assert.equal(row.assetFetchStatus, 'failed');
+        if (rateLimited) {
+          assert.equal(row.assetFetchFailureReason, 'rate-limited');
+          const requests = api.requests.length;
+          assert.ok((await preScan(id)).error);
+          // Scan Now can leave an included photo with an existing CDN
+          // URL. No API request or export download is allowed in the wait.
+          const duringWait = api.requests.slice(requests);
+          if (manualFirst && !n) {
+            assert.deepEqual(duringWait.map(r => [r.kind, r.ref]), [['cdn', photo]]);
+          } else {
+            assert.deepEqual(duringWait, []);
+          }
+          elapsed += 31000;
+        }
       }
       if (limited) {
         projectStore().set('figmaRequestState', { rateLimitType: 'low' });
-        if (photoOnly) api.pages[0].images.splice(0, 2);
-        api.advance();
+        if (retry) {
+          // Until recovery the saved failure is still current.
+          await poll(id, api, 'waiting');
+          assert.equal((await callIpcRaw('projects:prepare-package-review', id)).token, undefined);
+        } else {
+          if (photoOnly) api.pages[0].images.splice(0, 2);
+          api.advance();
+        }
       }
       const before = state.listFigmaScanState(id);
       const start = api.requests.length;
@@ -871,6 +917,11 @@ for (const n of [1, 0]) {
         } else {
           await waitFor(() => downloading, 'no Package render after retry');
           assert.deepEqual(state.listFigmaScanState(id), before, 'summary reuse leaves the scan record unchanged');
+          if (edit) {
+            const bytes = png('Updated logo', 8);
+            api.assets.set('41:1', { name: 'Logo', bytes, hash: sha(bytes) });
+            api.advance();
+          }
           tick();
         }
         await waitFor(() => !scheduler.entry(id).running && !pendingScan(id), 'poll did not commit');
@@ -882,13 +933,20 @@ for (const n of [1, 0]) {
       }
       const result = await attempt;
       await idle(id);
-      assert.equal(result.error, undefined);
       assert.equal(result.figmaImport, undefined);
       const requests = api.requests.slice(start);
       assert.equal(requests.filter(r => r.kind === 'meta').length, 2);
       assert.equal(requests.filter(r => r.kind === 'page' || r.kind === 'full').length, retry ? 0 : 1);
       assert.equal(requests.filter(r => r.kind === 'images').length, 1);
-      if (retry) await poll(id, api); // The old failure is still stored at the next tick.
+      if (edit) {
+        assert.match(result.error, /could not securely retrieve/i);
+        assert.equal(stored(id).figmaSession.trackedFiles[0].failureCategory, 'figma-changed');
+        assert.equal((await callIpcRaw('projects:prepare-package-review', id)).token, undefined);
+        await hydrate(id);
+      } else {
+        assert.equal(result.error, undefined);
+        if (retry) await poll(id, api); // The old failure is still stored at the next tick.
+      }
       await confirmAfterPoll(t, id, api, photoOnly ? [photo] : [photo, '41:1', '41:2']);
       checkScope(id, n, api);
     });
@@ -1134,7 +1192,7 @@ function checkScope(id, n, api) {
   assert.equal(busy(id), false);
 }
 
-async function poll(id, api) {
+async function poll(id, api, expectedStatus = 'ready') {
   const start = api.requests.length;
   // A synthetic early timer fire has had no minute to refill its buckets.
   scheduler.resetBudget();
@@ -1142,7 +1200,7 @@ async function poll(id, api) {
   assert.equal(scheduler.entry(id).running, true);
   await waitFor(() => !scheduler.entry(id).running, 'watcher poll did not settle');
   assert.deepEqual(api.requests.slice(start).map(r => r.kind), ['meta']);
-  assert.equal(await status(id), 'ready');
+  assert.equal(await status(id), expectedStatus);
 }
 
 async function include(id) {

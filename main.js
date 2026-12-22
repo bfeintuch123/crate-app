@@ -4477,6 +4477,10 @@ function createFigmaReadDecider({
       return {
         reason: lowSeat || mode === 'capped' ? 'low-seat' : 'scan-now-only',
         scopeEntry: figmaDeferredScopeEntry(tracked, readRow, {
+          // The same deferral can mean a new edit or just an old failure
+          // (including an expired image-map 429). Only the latter is a replay.
+          repeatsStoredFailure: !changed &&
+            (readRow?.fileFetchStatus === 'failed' || readRow?.assetFetchStatus === 'failed'),
           readDeferredReason: 'low-seat',
           readDeferredUntil: null,
           warning: readRow && changed
@@ -16212,7 +16216,9 @@ function getFigmaReadOrderKeys(scanTrackedFiles) {
 // (a package scan's) supersedes it.
 function figmaKeyReadSequence(readKeySequences, primaryKey, scopeKey, readSequence) {
   const own = readKeySequences && readKeySequences[`${primaryKey}\0${scopeKey}`];
-  return Number.isSafeInteger(own) ? own : readSequence;
+  // The row number is collected after the poll. A concurrent Package
+  // write must not make an older observation look as new as that write.
+  return Number.isSafeInteger(own) ? Math.min(own, readSequence) : readSequence;
 }
 
 function isFigmaReadSuperseded(projectId, readKeys, readSequence, readKeySequences = null) {
@@ -16318,7 +16324,8 @@ function applyFigmaReadOrder(projectId, outcome) {
       // poll's own observation; a delayed poll that observed before a newer
       // package read never puts its old lock and success back.
       kept.push(entry);
-    } else if (entry.readDecision === 'background-version-only' || entry.readDecision === 'version-check-refused') {
+    } else if (entry.repeatsStoredFailure === true ||
+        entry.readDecision === 'background-version-only' || entry.readDecision === 'version-check-refused') {
       // This is only the unfinished row's status. Even a later poll can
       // repeat an old failure: a successful Package retry from a kept
       // summary supersedes the row without recording a new document read.
@@ -38254,7 +38261,6 @@ end if`;
         const prePackageToken = await parser.getStoredToken();
         if (!prePackageFencesCurrent()) throw new Error('Figma connection changed during Package');
         const prePackageReadOwner = openFigmaReadOwner(projectId, 'pre-package');
-        const prePackageReadSequence = nextFigmaReadSequence();
         // Route B r2 (C6, P-2): what the inline decider saw for each
         // candidate, as the poll decider records it.
         const prePackageDecisions = new Map();
@@ -38378,12 +38384,12 @@ end if`;
           markFigmaFilesReadByIdentity(packageReadKeys);
           markFigmaProjectFirstScan(projectId, packageReadKeys);
         }
+        // Give the session and its scan record one fresh number at merge
+        // so a poll started during the scan cannot overwrite either. A
+        // summary retry advances only the session, superseding the old row.
         mergeFigmaScopeEntriesIntoSession(projectId, figmaScanResult.scopeEntries || []);
-        // Anything read before this pass may no longer overwrite what it wrote.
-        // A fresh number at the merge (Neon R2-M1): a session read that began
-        // while this scan waited on its version check cannot overwrite it.
-        void prePackageReadSequence;
-        noteFigmaReadWritten(projectId, getFigmaReadOrderKeys(scanTrackedFiles), nextFigmaReadSequence());
+        const prePackageReadSequence = nextFigmaReadSequence();
+        noteFigmaReadWritten(projectId, getFigmaReadOrderKeys(scanTrackedFiles), prePackageReadSequence);
         const candidateDiagnostics = summarizeFigmaCandidateDiagnosticsForLog(figmaScanResult.candidateDiagnostics);
         const retryAfterMs = getFigmaScanRetryAfterMs(figmaScanResult);
         const isRateLimited = figmaScanResult.rateLimited === true ||
