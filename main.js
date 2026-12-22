@@ -4244,9 +4244,9 @@ function figmaChangeTokensMatch(left, right) {
   return !!(a && b && a.source === b.source && a.version === b.version && a.touchedAt === b.touchedAt);
 }
 
-// Package can verify a document after its own version check gave no version.
-// That row (getFigmaPackageVerifiedRow) names the document's version, and
-// only a version can be compared with it.
+// Crate can read a document whole after its own version check gave no version.
+// That row (getFigmaVerifiedRow) names the document's version, and only a
+// version can be compared with it.
 function figmaRowMatchesToken(row, changeToken) {
   const live = normalizeFigmaChangeTokenForState(changeToken);
   return row.documentVersion && live?.version
@@ -4451,9 +4451,9 @@ const FIGMA_BACKGROUND_ROW_DECISIONS = new Set([
 // Route B r2 (C1): `background` is a pass Crate started by itself (a
 // scheduler tick, an initial poll, a save's poll that carries no intent).
 // It reads nothing: every file takes the branch a capped seat takes.
-// `verifiedRow(primaryKey, scopeKey, readSequence)` is what Package last
-// verified, before this pass started if it gives its own read number
-// (getFigmaPackageVerifiedRow). Only a background pass compares with it.
+// `verifiedRow(primaryKey, scopeKey, readSequence)` is what Package or a scan
+// last verified, before this pass started if it gives its own read number
+// (getFigmaVerifiedRow). Only a background pass compares with it.
 // `savedRowRead(primaryKey, scopeKey)` is the number of the read that wrote
 // the saved row.
 function createFigmaReadDecider({
@@ -4701,7 +4701,8 @@ function createFigmaReadDecider({
 
 // Records what a read established.  A write applies only if the row is
 // unchanged since this scan decided to read it (callers check the live
-// watch/scope fence first).
+// watch/scope fence first).  `rememberVersion` is for a scan: its result ends
+// here.  Package has its renders to verify first, and remembers its own.
 function recordFigmaScanStateAfterRead({
   projectId,
   scopeEntries,
@@ -4709,6 +4710,7 @@ function recordFigmaScanStateAfterRead({
   ingestionComplete,
   manifests = null,
   readSequence = null,
+  rememberVersion = false,
   now = Date.now(),
 }) {
   const byPrimaryKey = new Map();
@@ -4775,6 +4777,7 @@ function recordFigmaScanStateAfterRead({
       if (Number.isSafeInteger(readSequence) && typeof figmaRowReadSequences !== 'undefined') {
         figmaRowReadSequences.set(JSON.stringify([projectId, primaryKey, decision.scopeKey]), readSequence);
       }
+      if (rememberVersion && assetsComplete) rememberFigmaScanVerifiedRead(row, decision.documentVersion, readSequence);
     } catch (error) {
       console.warn('[crate][figma] scan state write failed:', sanitizeFigmaRendererIssue(error));
     }
@@ -16096,9 +16099,9 @@ async function joinFigmaRead(owner, {
 // never handed to the scan.
 function createFigmaLaneReadFile(owner, options = {}) {
   // SFI (#385): a staged first import holds its summaries until its release.
-  // `packageDecisions` (by primary and file key) gets the version of each
-  // document this Package click read, also of a read it only joined.
-  const { heldSummaries = null, freshPackageSummaries = null, packageDecisions = null, ...joinOptions } = options || {};
+  // `decisions` (by primary and file key) gets the version of each document
+  // this scan or Package click read, also of a read it only joined.
+  const { heldSummaries = null, freshPackageSummaries = null, decisions = null, ...joinOptions } = options || {};
   return ({ fileKey, primaryKey, scopeEntry, changeToken, run }) => {
     // A timestamp cannot distinguish two edits. Never join a previous
     // unversioned read or substitute a kept summary for this Package click.
@@ -16134,7 +16137,7 @@ function createFigmaLaneReadFile(owner, options = {}) {
     // Only a versioned read can help a later click. Don't leave a
     // click-private transfer running or report it as still in progress.
     const joined = joinFigmaRead(owner, identity, keptRun, fresh ? { deadlineAt: joinOptions.deadlineAt } : joinOptions);
-    const decision = packageDecisions?.get(identity.primaryKey + '\0' + fileKey);
+    const decision = decisions?.get(identity.primaryKey + '\0' + fileKey);
     const read = !decision ? joined : joined.then((outcome) => {
       decision.documentVersion = outcome?.documentVersion;
       return outcome;
@@ -16192,28 +16195,40 @@ function getReusableFigmaDocumentSummary(projectId, {
   return record.summary;
 }
 
-// A Package click can verify a version its saved scan row does not name. A
-// retry from a kept summary saves no row. A document read whose own version
-// check failed, or named no version, saves a row without one. After a 404 on
-// /meta the depth=1 fallback names it, and a row from that source never matches
-// a background check, which asks only /meta. Keep what was verified, in memory
-// only, so a background check compares with that. It never skips a read.
-const figmaPackageVerifiedReads = new Map(); // JSON [projectId, primaryKey, scopeKey] -> { readSequence, row }
+// Package or a scan can verify a version its saved scan row does not name. A
+// Package retry from a kept summary saves no row. A document read whose own
+// version check failed, or named no version, saves a row without one. After a
+// 404 on /meta the depth=1 fallback names it, and a row from that source never
+// matches a background check, which asks only /meta. Keep what was verified, in
+// memory only, so a background check compares with that. It never skips a read.
+const figmaVerifiedReads = new Map(); // JSON [projectId, primaryKey, scopeKey] -> { readSequence, row }
 
-// Called once the document, its photos and the render inventory are verified.
 // A document read whose /meta gave a version needs no record: its saved row
 // names it. Without one, the document's own version counts, not the fallback's:
-// the file can change between the two. The click notes it on its decision when
+// the file can change between the two. The reader notes it on its decision when
 // it gets the document. The kept summary may be another scan's by now.
+function getFigmaVersionToRemember(changeToken, documentVersion) {
+  if (changeToken?.source === 'meta' && changeToken.version) return null;
+  return normalizeFigmaChangeTokenForState({ source: 'meta', version: documentVersion })?.version || null;
+}
+
+// A scan's row was just saved, with its document and photos complete. Its read
+// number is older than its document, so a newer click may have answered since.
+function rememberFigmaScanVerifiedRead(row, readVersion, readSequence) {
+  const key = JSON.stringify([row.projectId, row.primaryKey, row.scopeKey]);
+  const documentVersion = getFigmaVersionToRemember(row.changeToken, readVersion);
+  if (!documentVersion || figmaWrittenReadSequences.get(key) !== readSequence) return;
+  figmaVerifiedReads.set(key, { readSequence, row: { ...row, manifest: null, documentVersion } });
+}
+
+// Called once the document, its photos and the render inventory are verified.
 function rememberFigmaPackageVerifiedReads(projectId, scopeEntries, decisions, readSequence) {
   for (const entry of scopeEntries || []) {
     if (entry?.fileFetchStatus !== 'success' || entry.assetFetchStatus !== 'success') continue;
     const key = entry.primaryKey + '\0' + entry.fileKey;
     const decision = decisions.get(key);
     if (!decision) continue;
-    const documentVersion = decision.changeToken?.source === 'meta' && decision.changeToken.version
-      ? null
-      : normalizeFigmaChangeTokenForState({ source: 'meta', version: decision.documentVersion })?.version;
+    const documentVersion = getFigmaVersionToRemember(decision.changeToken, decision.documentVersion);
     if (!documentVersion && (entry.readDecision !== 'reused' || !decision.changeToken)) continue;
     const row = normalizeFigmaScanStateRow({
       ...entry,
@@ -16228,31 +16243,31 @@ function rememberFigmaPackageVerifiedReads(projectId, scopeEntries, decisions, r
     });
     if (!row) continue;
     if (documentVersion) row.documentVersion = documentVersion;
-    figmaPackageVerifiedReads.set(JSON.stringify([projectId, row.primaryKey, row.scopeKey]), { readSequence, row });
+    figmaVerifiedReads.set(JSON.stringify([projectId, row.primaryKey, row.scopeKey]), { readSequence, row });
   }
 }
 
-// Valid only while that click is still the file's last written result. A
+// Valid only while that read is still the file's last written result. A
 // later read, or a later click that fails, leaves only the saved row. With a
 // pass's own read number, only what was verified before that pass started.
-function getFigmaPackageVerifiedRow(projectId, primaryKey, scopeKey, readSequence = null) {
+function getFigmaVerifiedRow(projectId, primaryKey, scopeKey, readSequence = null) {
   const key = JSON.stringify([projectId, primaryKey, scopeKey]);
-  const verified = figmaPackageVerifiedReads.get(key);
+  const verified = figmaVerifiedReads.get(key);
   if (!verified || verified.readSequence !== figmaWrittenReadSequences.get(key)) return null;
   return readSequence === null || verified.readSequence < readSequence ? verified.row : null;
 }
 
 // The version of the document a saved import came from, for a click that
 // reuses the import and reads none. The kept summary may be of a later one,
-// so only the last click's own record of this file and version can tell.
-function getFigmaPackageDocumentVersion(projectId, { primaryKey, scopeKey, fileKey, changeToken }) {
-  const row = getFigmaPackageVerifiedRow(projectId, primaryKey, scopeKey);
+// so only the last reader's own record of this file and version can tell.
+function getFigmaVerifiedDocumentVersion(projectId, { primaryKey, scopeKey, fileKey, changeToken }) {
+  const row = getFigmaVerifiedRow(projectId, primaryKey, scopeKey);
   return row?.resolvedKey === fileKey && figmaChangeTokensMatch(row.changeToken, changeToken) ? row.documentVersion : null;
 }
 
-function forgetFigmaPackageVerifiedReads(projectId) {
-  for (const key of [...figmaPackageVerifiedReads.keys()]) {
-    if (JSON.parse(key)[0] === projectId) figmaPackageVerifiedReads.delete(key);
+function forgetFigmaVerifiedReads(projectId) {
+  for (const key of [...figmaVerifiedReads.keys()]) {
+    if (JSON.parse(key)[0] === projectId) figmaVerifiedReads.delete(key);
   }
 }
 
@@ -16260,12 +16275,12 @@ function forgetFigmaDocumentSummaries(projectId = null) {
   if (projectId === null) {
     figmaDocumentSummaries.clear();
     figmaPackageAssetChecks.clear();
-    figmaPackageVerifiedReads.clear();
+    figmaVerifiedReads.clear();
     figmaVerifiedRenderBytes.clear();
     return;
   }
   figmaPackageAssetChecks.delete(projectId);
-  forgetFigmaPackageVerifiedReads(projectId);
+  forgetFigmaVerifiedReads(projectId);
   for (const [key, verified] of figmaVerifiedRenderBytes) {
     if (verified.projectId === projectId) figmaVerifiedRenderBytes.delete(key);
   }
@@ -20858,7 +20873,7 @@ async function readFigmaScanOutcome({
       tier1Mode: (fileKey) => getFigmaTier1Mode(fileKey),
       keepsVersionNote,
       background,
-      verifiedRow: (...key) => getFigmaPackageVerifiedRow(projectId, ...key),
+      verifiedRow: (...key) => getFigmaVerifiedRow(projectId, ...key),
       savedRowRead: (...key) => figmaRowReadSequences.get(JSON.stringify([projectId, ...key])) || 0,
       readSequence,
     });
@@ -20933,7 +20948,10 @@ async function readFigmaScanOutcome({
       ...(readDispatchGate ? { readDispatchGate } : {}),
       token,
       signal: readOwner.signal,
-      readFile: createFigmaLaneReadFile(readOwner, firstImportRun ? { heldSummaries: firstImportRun.heldSummaries } : {}),
+      readFile: createFigmaLaneReadFile(readOwner, {
+        decisions: readDecider.decisions,
+        ...(firstImportRun ? { heldSummaries: firstImportRun.heldSummaries } : {}),
+      }),
     }).finally(() => {
       figmaRequestScheduler.release(readHolds);
     });
@@ -21342,6 +21360,7 @@ function commitFigmaImportJob(projectId, outcome, isCurrent) {
     ingestionComplete: ingestionComplete && !isRateLimited,
     manifests: outcome.manifests || null,
     readSequence: outcome.readSequence,
+    rememberVersion: true,
   });
   if (outcome.canEstablishFigmaBaseline && ingestionComplete) {
     // PR-5.3 (merged): waits for the initial snapshot of this watch session.
@@ -23525,6 +23544,7 @@ function applyFigmaFirstImportEffects(run, outcome, fence) {
       ingestionComplete: complete,
       manifests: job.manifests || null,
       readSequence: job.readSequence,
+      rememberVersion: true,
     });
     if (complete && watching && job.retirementScopes && !getSupersededFigmaPrimaryKeys(projectId, job).size) {
       retireMissingFigmaAutoRows(projectId, job.retirementScopes, written,
@@ -36884,7 +36904,7 @@ registerTrustedIpcHandler('projects:remove-file', async (event, projectId, fileI
     // Same transaction: a removed Figma asset leaves its file incomplete.
     if (removedFigmaFileKey) {
       clearFigmaAssetsCompleteForFileKeys(projectId, [removedFigmaFileKey]);
-      forgetFigmaPackageVerifiedReads(projectId);
+      forgetFigmaVerifiedReads(projectId);
     }
     return mutated;
   });
@@ -38508,7 +38528,7 @@ end if`;
               decision.rowUpdatedAt = row ? row.updatedAt : null;
               prePackageDecisions.set(recordKey + '\0' + fileKey, decision);
               // For a reused import. A document reused or read below replaces it.
-              decision.documentVersion = getFigmaPackageDocumentVersion(projectId, { ...decision, fileKey });
+              decision.documentVersion = getFigmaVerifiedDocumentVersion(projectId, { ...decision, fileKey });
               const complete = getCompleteFigmaImportDecision(projectId, {
                 primaryKey: recordKey, scopeKey, fileKey, changeToken,
                 requireRenderScope: renderFiles.has(fileKey),
@@ -38535,7 +38555,7 @@ end if`;
             },
             readFile: createFigmaLaneReadFile(prePackageReadOwner, {
               freshPackageSummaries,
-              packageDecisions: prePackageDecisions,
+              decisions: prePackageDecisions,
               deadlineAt: Date.now() + FIGMA_PREPACKAGE_READ_WAIT_MS,
               keepOnTimeout: true,
               onTimeout: (bytes) => {

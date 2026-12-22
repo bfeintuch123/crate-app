@@ -25,7 +25,7 @@ try {
         pendingScan: id => figmaPendingCommits.get(id)?.scanResult?.scopeEntries,
         forgetSummaries: forgetFigmaDocumentSummaries,
         keptDocument: id => [...figmaDocumentSummaries].find(([key]) => JSON.parse(key)[0] === id)?.[1],
-        packageRecord: id => [...figmaPackageVerifiedReads.keys()].find(key => JSON.parse(key)[0] === id),
+        versionRecord: id => [...figmaVerifiedReads].find(([key]) => JSON.parse(key)[0] === id)?.[1].row.documentVersion,
         clearRequestState: clearFigmaRequestState,
         reconnect: () => advanceFigmaConnectionGeneration(),
         relink: id => advanceFigmaScopeRevision(id),
@@ -55,7 +55,7 @@ try {
 } finally {
   Module.prototype._compile = compile;
 }
-const { busy, scheduler, pendingScan, forgetSummaries, keptDocument, packageRecord, clearRequestState, reconnect, relink,
+const { busy, scheduler, pendingScan, forgetSummaries, keptDocument, versionRecord, clearRequestState, reconnect, relink,
   reconnectDuringDiscovery, resetUsage, stateStore, projectStore } = globalThis.__figmaReliability;
 delete globalThis.__figmaReliability;
 const { FigmaParser, configureFigmaStreamReaderLauncher } = require('../parsers/figma');
@@ -1341,7 +1341,7 @@ for (const n of [1, 0]) {
       await idle(id);
       assert.equal(changed, true);
       assert.match(error, stopped);
-      assert.equal(packageRecord(id), undefined);
+      assert.equal(versionRecord(id), undefined);
       await hydrate(id);
       await confirmAfterPoll(t, id, api, [photo]);
       checkScope(id, n, api);
@@ -1430,6 +1430,412 @@ for (const n of [1, 0]) {
       else assert.equal(warning ?? null, null);
       await hydrate(id);
       await confirmAfterPoll(t, id, api, [photo, added, ...(edit ? [api.expected().at(-1)] : [])]);
+      checkScope(id, n, api);
+    });
+  }
+
+  // Scan Now's version check can get that 404 too, or the file can be edited
+  // around it. Its saved result then stands for the document it read.
+  for (const limited of [false, true]) {
+    for (const { scenario, edit, rewind, again, fallback = 200, after = 'ready' } of [
+      { scenario: 'no edit' },
+      { scenario: 'no edit, then Package with a 404', again: true },
+      { scenario: 'no edit and no fallback', fallback: 500 },
+      { scenario: 'edit before the fallback', edit: 'meta' },
+      { scenario: 'edit before the fallback, then the older version', edit: 'meta', rewind: true, after: 'waiting' },
+      { scenario: 'edit before the document', edit: 'depth' },
+      { scenario: 'edit before the document, then the older version', edit: 'depth', rewind: true, after: 'waiting' },
+      { scenario: 'edit before the document, then the older version and Package with a 404',
+        edit: 'depth', rewind: true, again: true, after: 'waiting' },
+      { scenario: 'edit before the document and no fallback, then the older version',
+        edit: 'depth', fallback: 500, rewind: true, after: 'waiting' },
+      { scenario: 'edit during the download', edit: 'cdn', after: 'waiting' },
+      { scenario: 'edit while the result waits', edit: 'wait', after: 'waiting' },
+      { scenario: 'edit after it', edit: 'later', after: 'waiting' },
+      { scenario: 'edit after it, then Package with a 404', edit: 'later', again: true },
+    ]) {
+      test(`P0 one 404 on Scan Now's version check: ${n ? page : full} ${scenario}${limited ? ' on a limited seat' : ''}`, async t => {
+        t.after(() => clearRequestState());
+        const api = exportFixture();
+        api.pages[0].images.length = 0;
+        const expected = [api.add(1, 'Photo')];
+        const id = await create(api, n);
+        await include(id);
+        await hydrate(id);
+        if (limited) projectStore().set('figmaRequestState', { rateLimitType: 'low' });
+        // An open Review holds Scan Now's result back.
+        const review = edit === 'wait' && await callIpcRaw('projects:prepare-package-review', id);
+        expected.push(api.add(1, 'New photo'));
+        api.advance();
+        let edited = false;
+        const change = () => {
+          edited = true;
+          expected.push(api.add(1, 'Later photo'));
+          api.advance();
+        };
+        const missOnce = () => {
+          const seen = new Set();
+          // The reply was captured before this, so an edit here comes after it.
+          api.intercept = ({ kind }) => {
+            const first = !seen.has(kind);
+            seen.add(kind);
+            if (first && kind === edit && !edited) change();
+            return kind === 'meta' && first ? 404 : kind === 'depth' ? fallback : 200;
+          };
+        };
+        missOnce();
+        const start = api.requests.length;
+        const scan = manual(id);
+        if (review) {
+          await waitFor(() => pendingScan(id), 'the result did not wait for Review');
+          assert.equal(versionRecord(id), undefined, 'nothing is saved yet');
+          change();
+          await callIpcRaw('projects:package-review-closed', id, review.token);
+        }
+        assert.equal((await scan).success, true);
+        await idle(id);
+        const kinds = api.requests.slice(start).map(r => r.kind);
+        assert.deepEqual(kinds.slice(0, 3), ['meta', 'depth', n ? 'page' : 'full']);
+        assert.equal(kinds.filter(kind => ['depth', 'page', 'full'].includes(kind)).length, 2, 'one document read');
+        api.intercept = null;
+        if (edit === 'later') change();
+        if (rewind) {
+          // The older version never had the later photo.
+          api.rewind();
+          api.pages[0].images.pop();
+          api.pages[0].refs.pop();
+          expected.pop();
+        }
+        if (again) {
+          missOnce();
+          const second = api.requests.length;
+          assert.equal((await preScan(id)).error, undefined);
+          await idle(id);
+          if (!edit || rewind) assert.deepEqual(api.requests.slice(second).map(r => r.kind), ['meta', 'depth'], 'it reuses the import');
+          api.intercept = null;
+        }
+        await poll(id, api, after); // one metadata request, nothing else
+        const { warning } = stored(id).figmaSession.trackedFiles[0];
+        if (after === 'waiting') {
+          assert.match(warning, /^Figma file updated\. Use Scan Now in Settings to read it/);
+          await hydrate(id);
+        } else {
+          assert.equal(warning ?? null, null);
+        }
+        await confirmAfterPoll(t, id, api, expected);
+        checkScope(id, n, api);
+      });
+    }
+  }
+
+  // A result that is never saved whole stands for nothing.
+  for (const { scenario, change, resume, keeps, fails } of [
+    { scenario: 'reconnect', change: reconnect },
+    { scenario: 'link change', change: relink },
+    { scenario: 'scope change', change: id => setLink(id, n ? 0 : 1), resume: id => setLink(id, n) },
+    { scenario: 'deletion', change: id => callIpcRaw('projects:delete', id) },
+    // These two stop the scan. What was saved before still counts.
+    { scenario: 'account change', change: h.bumpAccountGeneration, keeps: true },
+    { scenario: 'pause', change: id => callIpcRaw('projects:pause', id), resume: id => callIpcRaw('projects:start-watching', id), keeps: true },
+    { scenario: 'failed download', fails: 'cdn' },
+    { scenario: 'rate limit', fails: 'images' },
+    { scenario: 'refused save', fails: 'save' },
+  ]) {
+    for (const waits of fails ? [false] : [false, true]) {
+      test(`P0 a 404 and Scan Now, not saved: ${n ? page : full} ${scenario}${waits ? ' while the result waits' : ''}`, async t => {
+        const store = stateStore(), put = store.putFigmaScanState, download = gate();
+        t.after(() => {
+          store.putFigmaScanState = put;
+          clearRequestState();
+        });
+        const api = exportFixture();
+        api.pages[0].images.length = 0;
+        const photo = api.add(1, 'Photo');
+        const id = await create(api, n);
+        await include(id);
+        await hydrate(id);
+        const missOnce = failing => {
+          let asked = false, fetching = false;
+          api.intercept = async ({ kind }) => {
+            const first = kind === 'meta' && !asked;
+            asked ||= first;
+            if (kind === 'cdn' && change && !waits) {
+              fetching = true;
+              await download.promise;
+            }
+            return first ? 404 : kind !== failing ? 200 : kind === 'images' ? 429 : 500;
+          };
+          return () => fetching;
+        };
+        // An earlier Scan Now was saved, so there is a version to lose.
+        missOnce();
+        assert.equal((await manual(id)).success, true);
+        await idle(id);
+        assert.equal(versionRecord(id), '2');
+        await poll(id, api);
+
+        const review = waits && await callIpcRaw('projects:prepare-package-review', id);
+        const added = api.add(1, 'New photo');
+        api.advance();
+        const fetching = missOnce(fails);
+        if (fails === 'save') {
+          store.putFigmaScanState = () => {
+            store.putFigmaScanState = put;
+            return false;
+          };
+        }
+        const scan = manual(id).catch(() => null);
+        try {
+          if (change) {
+            if (waits) await waitFor(() => pendingScan(id), 'the result did not wait for Review');
+            else await waitFor(fetching, 'Scan Now never requested the photo');
+            await change(id);
+            assert.equal(versionRecord(id), keeps ? '2' : undefined);
+            if (review) await callIpcRaw('projects:package-review-closed', id, review.token);
+          }
+        } finally {
+          download.release();
+        }
+        await scan;
+        await idle(id);
+        api.intercept = null;
+        if (change) assert.equal(versionRecord(id), keeps ? '2' : undefined);
+        if (scenario === 'deletion') return;
+        if (resume) await resume(id);
+        await waitFor(() => scheduler.has(id), 'the project did not resume');
+        await idle(id);
+        if (fails === 'images') elapsed += 31000; // the wait Figma asked for
+        if (!resume || keeps) {
+          // Neither this version nor, once its import began, the one before.
+          for (const turn of change ? [null] : [null, api.rewind, api.advance]) {
+            turn?.();
+            scheduler.resetBudget();
+            scheduler.fire();
+            await waitFor(() => !scheduler.entry(id).running, 'watcher poll did not settle');
+            assert.notEqual(await status(id), 'ready');
+          }
+        }
+        await hydrate(id);
+        await confirmAfterPoll(t, id, api, [photo, added]);
+        checkScope(id, n, api);
+      });
+    }
+  }
+
+  // Scan Now can also start after Package has its document, and then waits for
+  // Package. Its newer result counts, but only if its own row can be saved: not
+  // after Package has saved one for a document it read itself.
+  for (const { scenario, reuses, edit, after = 'waiting' } of [
+    { scenario: 'edit before Scan Now', edit: 'before' },
+    { scenario: 'edit while Scan Now waits', edit: 'waiting' },
+    { scenario: 'no edit while Package reuses its document', reuses: true, after: 'ready' },
+    { scenario: 'edit before Scan Now while Package reuses its document', reuses: true, edit: 'before', after: 'ready' },
+    { scenario: 'edit while Scan Now waits and Package reuses its document', reuses: true, edit: 'waiting' },
+  ]) {
+    test(`P0 a 404 on Package, then Scan Now during it: ${n ? page : full} ${scenario}`, async t => {
+      const picture = gate();
+      t.after(() => clearRequestState());
+      const api = exportFixture();
+      api.pages[0].images.length = 0;
+      const expected = [api.add(1, 'Photo')];
+      const id = await create(api, n);
+      await include(id);
+      await hydrate(id);
+      expected.push(api.add(1, 'New photo'));
+      api.advance();
+      const change = () => {
+        expected.push(api.add(1, 'Later photo'));
+        api.advance();
+      };
+      if (reuses) {
+        api.intercept = ({ kind }) => kind === 'meta' ? 404 : kind === 'cdn' ? 500 : 200;
+        assert.ok((await preScan(id)).error);
+        await idle(id);
+      }
+      let fetching = false;
+      api.intercept = async ({ kind }) => {
+        if (kind === 'meta') return 404;
+        if (kind === 'cdn' && !fetching) {
+          fetching = true;
+          await picture.promise;
+        }
+        return 200;
+      };
+      const attempt = preScan(id);
+      let scan;
+      try {
+        await waitFor(() => fetching, 'Package never requested the photo');
+        if (edit === 'before') change();
+        scan = manual(id);
+        await waitFor(() => pendingScan(id), 'the result did not wait for Package');
+        assert.equal(versionRecord(id), undefined, 'nothing is saved yet');
+        if (edit === 'waiting') change();
+      } finally {
+        picture.release();
+      }
+      assert.equal((await attempt).error, undefined);
+      await scan;
+      await idle(id);
+      api.intercept = null;
+      await poll(id, api, after);
+      if (after === 'waiting') await hydrate(id);
+      await confirmAfterPoll(t, id, api, expected);
+      checkScope(id, n, api);
+    });
+  }
+
+  // Only the file whose version check failed needs it, and each keeps its own.
+  for (const { scenario, edit, fails } of [
+    { scenario: 'edit the file that got the 404', edit: 'a' },
+    { scenario: 'edit the other file', edit: 'b' },
+    { scenario: 'the other file does not finish', fails: true },
+  ]) {
+    test(`P0 one 404 on Scan Now beside a second file: ${n ? page : full} ${scenario}`, async t => {
+      t.after(() => clearRequestState());
+      const a = exportFixture(), b = exportFixture(), other = 'DesignSuite33';
+      for (const api of [a, b]) {
+        api.pages[0].images.length = 0;
+        api.add(1, api === a ? 'Photo' : 'Other photo');
+      }
+      const id = await create(a, n);
+      await include(id);
+      await hydrate(id);
+      h.sfi().mutate(id, project => {
+        project.figmaTrackedFiles.push(JSON.parse(JSON.stringify(project.figmaTrackedFiles[0]).replaceAll(key, other)));
+        delete project.figmaSession; // rebuild the session from both locators
+      });
+      h.setFetchHandler((url, options) => {
+        const text = String(url);
+        const inB = text.includes(other) || b.assets.has(new URL(text).pathname.slice(1, -4));
+        return inB ? b.fetch(text.replace(other, key), options) : a.fetch(url, options);
+      });
+      const statuses = async () => {
+        scheduler.resetBudget();
+        scheduler.fire();
+        await waitFor(() => !scheduler.entry(id).running, 'watcher poll did not settle');
+        return (await callIpc('projects:get-asset-workspace', id)).trackedFigmaFiles.map(file => file.figmaScanStatus);
+      };
+      let asked = false;
+      a.intercept = ({ kind }) => {
+        const first = kind === 'meta' && !asked;
+        asked ||= first;
+        return first ? 404 : 200;
+      };
+      if (fails) b.intercept = ({ kind }) => kind === 'cdn' ? 500 : 200;
+      assert.equal((await manual(id)).success, true);
+      await idle(id);
+      if (fails) {
+        assert.equal(versionRecord(id), undefined);
+        assert.ok(!(await statuses()).includes('ready'));
+        return;
+      }
+      assert.deepEqual(await statuses(), ['ready', 'ready']);
+      const edited = edit === 'a' ? a : b;
+      edited.add(1, 'Later photo');
+      edited.advance();
+      assert.deepEqual(await statuses(), edit === 'a' ? ['waiting', 'ready'] : ['ready', 'waiting']);
+    });
+  }
+
+  // A project's first import is saved by its own release, not as a scan.
+  for (const { scenario, edit, rewind, after = 'ready' } of [
+    { scenario: 'no edit' },
+    { scenario: 'edit before the document', edit: 'depth' },
+    { scenario: 'edit before the document, then the older version', edit: 'depth', rewind: true, after: 'waiting' },
+    { scenario: 'edit during the import', edit: 'images', after: 'waiting' },
+    { scenario: 'edit after it', edit: 'later', after: 'waiting' },
+  ]) {
+    test(`P0 one 404 during the first import: ${n ? page : full} ${scenario}`, async t => {
+      const api = exportFixture();
+      api.pages[0].images.length = 0;
+      const expected = [api.add(1, 'Photo')];
+      let edited = false;
+      const change = () => {
+        edited = true;
+        expected.push(api.add(1, 'Later photo'));
+        api.advance();
+      };
+      let checked = false, asked = false;
+      api.intercept = ({ kind }) => {
+        if (!checked) { // saving the link looks the file up first
+          checked = true;
+          return 200;
+        }
+        if (kind === edit && !edited) change();
+        const first = kind === 'meta' && !asked;
+        asked ||= first;
+        return first ? 404 : 200;
+      };
+      const id = await create(api, n);
+      assert.deepEqual(api.requests.slice(1, 4).map(r => r.kind), ['meta', 'depth', n ? 'page' : 'full']);
+      api.intercept = null;
+      await include(id);
+      if (edit === 'later') change();
+      if (rewind) {
+        api.rewind();
+        api.pages[0].images.pop();
+        api.pages[0].refs.pop();
+        expected.pop();
+      }
+      await poll(id, api, after);
+      await hydrate(id);
+      await confirmAfterPoll(t, id, api, expected);
+      checkScope(id, n, api);
+    });
+  }
+
+  // That release can be refused, or lack a photo. Then it stands for nothing.
+  for (const [scenario, change] of [
+    ['reconnect', reconnect],
+    ['link change', relink],
+    ['account change', h.bumpAccountGeneration],
+    ['pause', id => callIpcRaw('projects:pause', id)],
+    ['deletion', id => callIpcRaw('projects:delete', id)],
+    ['missing photo'],
+    ['nothing wrong, on a limited seat'],
+  ]) {
+    test(`P0 a 404 during the first import by Scan Now: ${n ? page : full} ${scenario}`, async t => {
+      t.after(() => clearRequestState());
+      const map = gate(), api = exportFixture(), limited = scenario.endsWith('limited seat');
+      api.pages[0].images.length = 0;
+      const photos = [api.add(1, 'Photo'), api.add(1, 'Other photo')];
+      connect(api);
+      resetUsage();
+      // On a limited seat a new project waits for Scan Now.
+      projectStore().set('figmaRequestState', { rateLimitType: 'low' });
+      const { id } = await callIpc('projects:create', 'Campaign', 'branding', n ? page : full, link(n || 1));
+      await idle(id);
+      assert.notEqual(h.sfi().classify(id), 'established');
+      if (!limited) clearRequestState();
+      if (scenario === 'missing photo') api.omitted = photos[1];
+      let asked = false, reading = false;
+      api.intercept = async ({ kind }) => {
+        const first = kind === 'meta' && !asked;
+        asked ||= first;
+        if (kind === 'images') {
+          reading = true;
+          if (change) await map.promise;
+        }
+        return first ? 404 : 200;
+      };
+      const scan = manual(id).catch(() => null);
+      try {
+        await waitFor(() => reading, 'the import never requested its photos');
+        await change?.(id);
+      } finally {
+        map.release();
+      }
+      await scan;
+      await idle(id);
+      api.intercept = null;
+      if (!limited) {
+        assert.equal(versionRecord(id), undefined);
+        return;
+      }
+      await include(id);
+      await poll(id, api);
+      await hydrate(id);
+      await confirmAfterPoll(t, id, api, photos);
       checkScope(id, n, api);
     });
   }

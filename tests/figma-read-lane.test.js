@@ -69,7 +69,7 @@ const LANE_FUNCTIONS = [
   'clearFigmaWrittenReadSequences', 'figmaOutcomeCarriesRead', 'figmaOutcomeReplacesHeld',
   'invalidatePackageReviewForProject', 'invalidateAllPackageReviews',
   'figmaChangeTokenKey', 'rememberFigmaDocumentSummary', 'getReusableFigmaDocumentSummary', 'forgetFigmaDocumentSummaries',
-  'getFigmaPackageVerifiedRow', 'forgetFigmaPackageVerifiedReads',
+  'getFigmaVerifiedRow', 'forgetFigmaVerifiedReads',
   'normalizeFigmaChangeTokenForState', 'figmaChangeTokensMatch',
   'getFigmaPrePackageReadProgress', 'figmaStillReadingResult',
   'applyFigmaNoticeOutcome', 'commitFigmaImportJob', 'figmaNoticeFromOutcome', 'applyHeldFigmaNotice',
@@ -191,7 +191,7 @@ function loadLane({ now = () => Date.now() } = {}) {
     'let figmaReadSequence = 0;',
     'const figmaDocumentSummaries = new Map();',
     'const figmaPackageAssetChecks = new Map();',
-    'const figmaPackageVerifiedReads = new Map();',
+    'const figmaVerifiedReads = new Map();',
     'const figmaVerifiedRenderBytes = new Map();',
     extractConstant('FIGMA_LOCK_FIELDS'),
     extractConstant('FIGMA_STORED_ROW_READ_DECISIONS'),
@@ -207,7 +207,7 @@ function loadLane({ now = () => Date.now() } = {}) {
     ...LANE_FUNCTIONS.map(extractTopLevelFunction),
     extractIpcHandler('projects:package-review-closed'),
     `globalThis.lane = { ${LANE_FUNCTIONS.join(', ')}, figmaReadRegistry, figmaReadOwners, figmaPendingCommits,
-      figmaCommitInProgress, figmaCommitRetryTimers, packageReviewPreparing, figmaDocumentSummaries, figmaPackageAssetChecks, figmaPackageVerifiedReads, figmaVerifiedRenderBytes, figmaPrePackageReadOwners,
+      figmaCommitInProgress, figmaCommitRetryTimers, packageReviewPreparing, figmaDocumentSummaries, figmaPackageAssetChecks, figmaVerifiedReads, figmaVerifiedRenderBytes, figmaPrePackageReadOwners,
       figmaPendingNotices, figmaRowReadSequences, figmaWrittenReadSequences, figmaRateLimitBackoffSetAt };`,
   ].join('\n');
   vm.createContext(context);
@@ -752,23 +752,23 @@ test('a Package click notes the version of the document it read or joined, whate
   const summary = { ...LOCKED_SUMMARY, version };
   const scan = lane.openFigmaReadOwner('P1', 'session');
   const click = lane.openFigmaReadOwner('P1', 'pre-package');
-  const packageDecisions = new Map([['K\0K', {}], ['K\0ALT', {}], ['K\0FAIL', {}], ['K\0TIME', {}]]);
+  const decisions = new Map([['K\0K', {}], ['K\0ALT', {}], ['K\0FAIL', {}], ['K\0TIME', {}]]);
   const gate = deferred();
   const first = laneRead(lane, scan, { changeToken, summary, gate: gate.promise });
-  const joined = laneRead(lane, click, { changeToken, options: { packageDecisions } });
+  const joined = laneRead(lane, click, { changeToken, options: { decisions } });
   await settleTurns();
   gate.resolve();
   await Promise.all([first.promise, joined.promise]);
   assert.deepEqual([first.runs(), joined.runs()], [1, 0], 'one shared read');
-  await laneRead(lane, click, { fileKey: 'ALT', changeToken, summary: { ...summary, version: '9' }, options: { packageDecisions } }).promise;
-  await laneRead(lane, click, { fileKey: 'FAIL', changeToken, summary: null, options: { packageDecisions } }).promise;
+  await laneRead(lane, click, { fileKey: 'ALT', changeToken, summary: { ...summary, version: '9' }, options: { decisions } }).promise;
+  await laneRead(lane, click, { fileKey: 'FAIL', changeToken, summary: null, options: { decisions } }).promise;
   await laneRead(lane, click, { fileKey: 'TIME', changeToken: { source: 'depth1', touchedAt: TOKEN_V7.touchedAt }, summary,
-    options: { packageDecisions, freshPackageSummaries: new Map() } }).promise;
+    options: { decisions, freshPackageSummaries: new Map() } }).promise;
   // Another scan's later read under the same version replaces the kept one.
   await laneRead(lane, scan, { changeToken, summary: { ...summary, version: '10' } }).promise;
   assert.equal(lane.getReusableFigmaDocumentSummary('P1', { primaryKey: 'K', scopeKey: 'scope:current-page', fileKey: 'K',
     changeToken, scopeMode: 'current-page' }).version, '10');
-  assert.deepEqual([...packageDecisions.values()].map(decision => decision.documentVersion), [version, '9', undefined, version]);
+  assert.deepEqual([...decisions.values()].map(decision => decision.documentVersion), [version, '9', undefined, version]);
 });
 
 test('a timestamp-only Package timeout stops a transfer that no other click can use', async () => {
@@ -842,21 +842,21 @@ test('kept summaries are forgotten with the project\'s reads (link, scope, conne
   lane.figmaVerifiedRenderBytes.set('1', { projectId: 'P1' });
   lane.figmaVerifiedRenderBytes.set('2', { projectId: 'P2' });
   const verified = [['P1', 'K', 's'], ['P2', 'K', 's']].map(key => JSON.stringify(key));
-  for (const key of verified) lane.figmaPackageVerifiedReads.set(key, { readSequence: 1, row: {} });
+  for (const key of verified) lane.figmaVerifiedReads.set(key, { readSequence: 1, row: {} });
   assert.equal(lane.figmaDocumentSummaries.size, 2);
   lane.closeFigmaReadOwners('P1', ['session']);
   assert.equal(lane.figmaDocumentSummaries.size, 2, 'stopping a project\'s polling keeps them');
-  assert.deepEqual([...lane.figmaPackageVerifiedReads.keys()], verified);
+  assert.deepEqual([...lane.figmaVerifiedReads.keys()], verified);
   lane.closeFigmaReadOwners('P1');
   assert.equal(lane.figmaDocumentSummaries.size, 1);
   assert.deepEqual([...lane.figmaPackageAssetChecks.keys()], ['P2']);
   assert.deepEqual([...lane.figmaVerifiedRenderBytes.keys()], ['2']);
-  assert.deepEqual([...lane.figmaPackageVerifiedReads.keys()], [verified[1]]);
+  assert.deepEqual([...lane.figmaVerifiedReads.keys()], [verified[1]]);
   lane.closeFigmaReadOwners(null);
-  assert.equal(lane.figmaPackageVerifiedReads.size, 0);
+  assert.equal(lane.figmaVerifiedReads.size, 0);
   // Deleting a captured row leaves its file incomplete in both records.
   assert.match(extractIpcHandler('projects:remove-file'),
-    /clearFigmaAssetsCompleteForFileKeys\(projectId, \[removedFigmaFileKey\]\);\s*forgetFigmaPackageVerifiedReads\(projectId\);/);
+    /clearFigmaAssetsCompleteForFileKeys\(projectId, \[removedFigmaFileKey\]\);\s*forgetFigmaVerifiedReads\(projectId\);/);
   assert.equal(lane.figmaDocumentSummaries.size, 0);
   assert.equal(lane.figmaPackageAssetChecks.size, 0);
   assert.equal(lane.figmaVerifiedRenderBytes.size, 0);
@@ -2030,14 +2030,14 @@ test('a check compared again with a verified Package read still obeys read order
   const scope = 'scope:current-page', id = JSON.stringify(['P1', 'K', scope]);
   const verified = { lockStatus: 'locked', lockedPageId: '1:2', fileFetchStatus: 'success', assetFetchStatus: 'success' };
   const row = { changeToken: 'v2' };
-  lane.figmaPackageVerifiedReads.set(id, { readSequence: 8, row });
-  assert.equal(lane.getFigmaPackageVerifiedRow('P1', 'K', scope), null, 'nothing was written yet');
+  lane.figmaVerifiedReads.set(id, { readSequence: 8, row });
+  assert.equal(lane.getFigmaVerifiedRow('P1', 'K', scope), null, 'nothing was written yet');
   lane.noteFigmaReadWritten('P1', [['K', scope]], 8);
   function apply(pollSequence, live) {
     const outcome = {
       kind: 'scan', readSequence: pollSequence, readKeys: [['K', scope]], readKeySequences: { [`K\0${scope}`]: 6 },
       recompareEntry: (entry) => {
-        const current = lane.getFigmaPackageVerifiedRow('P1', 'K', scope);
+        const current = lane.getFigmaVerifiedRow('P1', 'K', scope);
         if (!current) return entry;
         return current.changeToken === live
           ? { ...entry, ...verified, readDeferredReason: null, readDecision: 'unchanged' }
@@ -2054,7 +2054,7 @@ test('a check compared again with a verified Package read still obeys read order
   assert.equal(apply(9, 'v3')[0].readDeferredReason, 'low-seat', 'a real change still lands');
   // The next read or click takes over, whether or not it finishes.
   lane.noteFigmaReadWritten('P1', [['K', scope]], 10);
-  assert.equal(lane.getFigmaPackageVerifiedRow('P1', 'K', scope), null);
+  assert.equal(lane.getFigmaVerifiedRow('P1', 'K', scope), null);
   assert.equal(apply(11, 'v2')[0].readDeferredReason, 'low-seat');
 });
 
