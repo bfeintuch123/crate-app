@@ -4090,7 +4090,8 @@ function schedulerCases() {
       const first = await callIpcRaw('projects:set-figma-link', projectId, { url, scopeMode: 'entire-file' });
       assert.equal(first && first.success, true, JSON.stringify(first));
       assert.ok(await waitFor(() => documentReadsOf(requests, linkKey) >= 1, 5000), `setup: the first save read: ${JSON.stringify(apiOnly(requests))}`);
-      assert.equal(metadataTestHooks.hasFigmaIdentityReadFile(linkKey), true, 'setup: this identity read the file');
+      // The request above has only been sent: the read is recorded once its answer is in.
+      assert.ok(await waitFor(() => metadataTestHooks.hasFigmaIdentityReadFile(linkKey), 5000), 'setup: this identity read the file');
       await r2Settle(50);
       const removed = await callIpcRaw('projects:set-figma-link', projectId, { action: 'remove' });
       assert.equal(removed && removed.success, true, JSON.stringify(removed));
