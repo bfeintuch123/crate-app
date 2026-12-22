@@ -966,14 +966,18 @@ test('a fallback key Package verified replaces the key the saved row resolved', 
   assert.equal(see(decider, VERIFIED, { fileKey: 'KEY2', allChangeTokens }).reason, 'unchanged');
 });
 
+// What the poll keeps of a check until it lands.
+const seen = (decider, changeToken) => {
+  const { reason, scopeEntry } = see(decider, changeToken);
+  return { ...scopeEntry, fileKey: 'KEY1', primaryKey: 'KEY1', changeToken, readDecision: reason };
+};
+
 test('a check decided before Package finished is compared again when it lands', () => {
   const rules = loadMainStateRules();
   completeRead(rules);
-  const decider = checker(rules, { rateLimitType: 'low' });
-  const early = (changeToken) => {
-    const { reason, scopeEntry } = see(decider, changeToken);
-    return { ...scopeEntry, fileKey: 'KEY1', primaryKey: 'KEY1', changeToken, readDecision: reason };
-  };
+  // It started before Package's read, number 5.
+  const decider = checker(rules, { rateLimitType: 'low', readSequence: 4 });
+  const early = changeToken => seen(decider, changeToken);
   const [same, edited] = [VERIFIED, { ...VERIFIED, version: '44' }].map(early);
   assert.equal(same.readDecision, 'low-seat');
   assert.equal(decider.recompare(same), same, 'Package has verified nothing yet');
@@ -1007,4 +1011,43 @@ test('a check decided before Package finished is compared again when it lands', 
     'a check that started afterwards did see it change');
   const reader = checker(rules, { background: false });
   assert.equal(reader.recompare(same), same, 'only a background pass');
+});
+
+test('a check that started after Package read the document reports any other version as an edit', () => {
+  for (const save of [false, true]) {
+    for (const [rateLimitType, reason] of [[null, 'scan-now-only'], ['low', 'low-seat']]) {
+      const rules = loadMainStateRules();
+      completeRead(rules);
+      const scopeKey = rules.getFigmaScopeKey(TRACKED[0]);
+      let rowRead = 2;
+      const options = { rateLimitType, savedRowRead: () => rowRead };
+      // Both checks saw their version while the photos of read 5 downloaded.
+      const [after, before] = [6, 4].map(readSequence => checker(rules, { ...options, readSequence }));
+      const answers = [TOKEN, VERIFIED, { ...VERIFIED, version: '44' }];
+      const [older, same, newer] = answers.map(token => seen(after, token));
+      const earlier = answers.map(token => seen(before, token));
+      assert.equal(older.readDecision, 'unchanged', 'the row saved before Package still names it');
+      for (const entry of [older, same, newer]) assert.equal(after.recompare(entry), entry, 'Package has not finished');
+      if (save) {
+        // A document read whose version check answered saves its own row.
+        completeRead(rules, { token: VERIFIED, now: T0 + 30_000 });
+        assert.equal(rules.readFigmaScanStateRow('P1', 'KEY1', scopeKey).changeToken.version, '43');
+        rowRead = 5;
+      } else verifyPackage(rules);
+      for (const entry of [older, newer]) {
+        const again = after.recompare(entry);
+        assert.equal(again.readDecision, reason);
+        assert.equal(again.readDeferredReason, 'low-seat');
+        assert.equal(again.repeatsStoredFailure, false);
+        assert.match(again.warning, /^Figma file updated\./);
+        assert.deepEqual(after.recompare(again), again, 'the same answer when it is judged twice');
+      }
+      const again = after.recompare(same);
+      assert.equal(again.readDecision, 'unchanged');
+      assert.equal(again.warning, null);
+      // The older check may have seen the file before the edit Package read.
+      for (const entry of [earlier[0], earlier[2]]) assert.equal(before.recompare(entry), entry);
+      assert.equal(before.recompare(earlier[1]).readDecision, save ? earlier[1].readDecision : 'unchanged');
+    }
+  }
 });
