@@ -1463,15 +1463,17 @@ for (const n of [1, 0]) {
   }
 
   // Two versions of the first page: `older`, and `newer` with one more photo
-  // and one more export. show() makes Figma answer with either, or with its
-  // older version again.
-  const versions = api => {
+  // and, unless `photoOnly`, one more export. show() makes Figma answer with
+  // either, or with its older version again.
+  const versions = (api, photoOnly) => {
     const { images, refs } = api.pages[0];
     const snapshot = () => ({ images: [...images], refs: [...refs] });
     const older = snapshot();
     const later = api.add(1, 'Later photo');
-    images.push({ id: '41:3', name: 'Extra', type: 'VECTOR' });
-    addExport(api, images.at(-1));
+    if (!photoOnly) {
+      images.push({ id: '41:3', name: 'Extra', type: 'VECTOR' });
+      addExport(api, images.at(-1));
+    }
     const newer = snapshot();
     let shown = newer;
     const show = next => {
@@ -1486,17 +1488,23 @@ for (const n of [1, 0]) {
   };
 
   // Scan Now reads the older version again while Package works on a newer one.
-  // Package must not list the exports of one and the photos of the other.
-  for (const again of [false, true]) {
-    test(`P0 Scan Now of an older version during Package after a 404: ${n ? page : full} ${again ? 'then a second 404' : 'then metadata answers'}`, async t => {
+  // Package must not list the exports of one and the photos of the other. With
+  // photos only it succeeds, and answers for the version it read itself.
+  for (const { scenario, again, photoOnly } of [
+    { scenario: 'then metadata answers' },
+    { scenario: 'then a second 404', again: true },
+    { scenario: 'photos only', photoOnly: true },
+  ]) {
+    test(`P0 Scan Now of an older version during Package after a 404: ${n ? page : full} ${scenario}`, async t => {
       const slow = gate(), picture = gate();
       t.after(() => clearRequestState());
       const api = exportFixture();
+      if (photoOnly) api.pages[0].images.length = 0;
       const photo = api.add(1, 'Photo');
       const id = await create(api, n);
       await include(id);
       await hydrate(id);
-      const { older, newer, show, later } = versions(api);
+      const { older, newer, show, later } = versions(api, photoOnly);
       const seen = {};
       api.intercept = async ({ kind }) => {
         const nth = seen[kind] = (seen[kind] || 0) + 1;
@@ -1523,6 +1531,17 @@ for (const n of [1, 0]) {
       const result = await attempt;
       await scan;
       await idle(id);
+      if (photoOnly) {
+        assert.equal(result.error, undefined);
+        api.intercept = null;
+        await poll(id, api, 'ready');
+        show(older); // not what Package read
+        await poll(id, api, 'waiting');
+        await hydrate(id);
+        await confirmAfterPoll(t, id, api, [photo]);
+        checkScope(id, n, api);
+        return;
+      }
       assert.match(result.error, /could not securely retrieve/i);
       assert.equal((await callIpcRaw('projects:prepare-package-review', id)).token, undefined);
       api.intercept = null;
@@ -1560,8 +1579,7 @@ for (const n of [1, 0]) {
       await include(id);
       await hydrate(id);
       if (limited) projectStore().set('figmaRequestState', { rateLimitType: 'low' });
-      const { older, newer, show, later } = versions(api);
-      if (!withExports) newer.images = newer.images.filter(node => node.id !== '41:3');
+      const { older, newer, show, later } = versions(api, !withExports);
       const document = n ? 'page' : 'full';
       api.intercept = ({ kind }) => {
         if (kind === 'depth') show(newer);
@@ -1736,8 +1754,7 @@ for (const n of [1, 0]) {
     const id = await create(api, n);
     await include(id);
     await hydrate(id);
-    const { older, newer, show } = versions(api);
-    newer.images = [];
+    const { older, newer, show } = versions(api, true);
     api.intercept = ({ kind }) => {
       if (kind === 'depth') show(newer);
       return kind === 'meta' ? 404 : 200;
@@ -2020,11 +2037,12 @@ for (const n of [1, 0]) {
   }
 
   // Only the file whose version check failed needs it, and each keeps its own.
-  for (const { scenario, edit, fails, newer } of [
+  for (const { scenario, edit, fails, newer, rewind } of [
     { scenario: 'edit the file that got the 404', edit: 'a' },
     { scenario: 'edit the other file', edit: 'b' },
     { scenario: 'the other file does not finish', fails: true },
     { scenario: 'saved while a newer Scan Now has read an edit', newer: true },
+    { scenario: 'saved while a newer Scan Now has read the older version', newer: true, rewind: true },
   ]) {
     test(`P0 one 404 on Scan Now beside a second file: ${n ? page : full} ${scenario}`, async t => {
       t.after(() => clearRequestState());
@@ -2068,29 +2086,32 @@ for (const n of [1, 0]) {
         review = await callIpcRaw('projects:prepare-package-review', id);
         asked = false;
       }
+      // One of the two results is of the edit, made after its fallback's reply
+      // and before its document. Both fallbacks name version 2.
+      const pages = newer && versions(a, true);
+      const reads = edited => ({ kind }) => {
+        if (kind === 'depth') pages.show(edited ? pages.newer : pages.older);
+        return kind === 'meta' ? 404 : 200;
+      };
+      if (rewind) a.intercept = reads(true);
       assert.equal((await manual(id)).success, true);
       if (newer) {
         assert.ok(pendingScan(id), 'the first result did not wait for Review');
         assert.equal(versionRecord(id), undefined);
-        const slow = gate();
-        a.intercept = ({ kind }) => {
-          if (kind === 'depth') { // after its reply, before the document
-            a.add(1, 'Later photo');
-            a.advance();
-          }
-          return kind === 'meta' ? 404 : 200;
-        };
-        // It keeps the edited document while it still reads the other file.
+        const slow = gate(), [first, second] = rewind ? ['3', '2'] : ['2', '3'];
+        if (rewind) pages.show(pages.older);
+        a.intercept = reads(!rewind);
+        // It keeps its own document while it still reads the other file.
         b.intercept = async ({ kind }) => {
           if (kind === (n ? 'page' : 'full')) await slow.promise;
           return kind === 'meta' ? 404 : 200;
         };
         const scan = manual(id);
         try {
-          await waitFor(() => keptDocument(id)?.summary.version === '3', 'the newer Scan Now kept no document');
+          await waitFor(() => keptDocument(id)?.summary.version === second, 'the newer Scan Now kept no document');
           await callIpcRaw('projects:package-review-closed', id, review.token);
           await waitFor(() => !pendingScan(id), 'the first result was not saved');
-          assert.equal(versionRecord(id), '2');
+          assert.equal(versionRecord(id), first);
         } finally {
           slow.release();
         }
@@ -2098,7 +2119,7 @@ for (const n of [1, 0]) {
         await idle(id);
         a.intercept = b.intercept = null;
         // The first saved its row after the newer one had looked at it.
-        assert.equal(stored(id).files.length, 3, 'the newer Scan Now added the later photo');
+        assert.equal(stored(id).files.length, 3, 'the later photo was added');
         assert.deepEqual(await statuses(), ['waiting', 'ready']);
         return;
       }
