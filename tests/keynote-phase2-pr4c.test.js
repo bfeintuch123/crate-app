@@ -987,9 +987,10 @@ for (const layout of ['grouped', 'flat']) {
         materializeBuffer: (file, data) => (f.writes.isDescriptorBound(file)
           ? f.writes.materializeBuffer(file, data) : f.writes.materializeDirectBuffer(file, data)) });
 
-      const snapshot = f.writes.captureTree();
+      const snapshot = await f.writes.captureTree();
       assert.deepEqual(plain(snapshot.filter(item => item.type === 'bundle').map(item => item.relativePath)), [f.relative]);
       await f.writes.verifyBundles();
+      await f.context.verifyPrivateStagedPackageBytes(f.destination.stagingFolder, snapshot);
       sources.assertCurrent();
       f.context.publishPrivatePackageDestination(f.destination, snapshot);
       f.writes.adoptPublishedRoot(f.destination.destFolder);
@@ -1048,7 +1049,7 @@ test('a copy that is altered before publication is refused, and cleanup spares f
   for (const layout of ['grouped', 'flat']) {
     const f = packageFixture(t, 'folder', { layout }), sources = await f.open(), final = f.writes.prepare(f.relative);
     await f.context.copyReviewedKeynoteBundle(sources.get(0), final, f.writes);
-    const snapshot = f.writes.captureTree(), copied = path.join(f.destination.stagingFolder, f.relative);
+    const snapshot = await f.writes.captureTree(), copied = path.join(f.destination.stagingFolder, f.relative);
     fs.writeFileSync(path.join(copied, 'Data', 'photo-1010.jpg'), Buffer.alloc(3000, 4));
     assert.throws(() => f.context.publishPrivatePackageDestination(f.destination, snapshot), error => error.code === 'package_review_changed');
     await assert.rejects(f.writes.verifyBundles(), error => error.code === 'package_output_changed');
@@ -1059,9 +1060,122 @@ test('a copy that is altered before publication is refused, and cleanup spares f
   const f = packageFixture(t, 'folder'), sources = await f.open(), final = f.writes.prepare(f.relative);
   await f.context.copyReviewedKeynoteBundle(sources.get(0), final, f.writes);
   fs.writeFileSync(path.join(final, 'Data', 'someone-else.txt'), 'keep');
-  assert.throws(() => f.writes.captureTree(), error => error.code === 'package_review_changed');
+  await assert.rejects(f.writes.captureTree(), error => error.code === 'package_review_changed');
   assert.equal(await f.writes.cleanup(), false, 'a foreign file is reported, not deleted');
   assert.equal(listTree(f.dir).filter(([name]) => name.endsWith('someone-else.txt')).length, 1);
+});
+
+// A staged package of ordinary files, as Package and Quick Package publish it.
+async function stagedFiles(t, { largeBytes = 0 } = {}) {
+  const f = packageFixture(t, 'folder'), film = f.writes.prepare(path.join('mov', 'Film.mov'));
+  await f.writes.materializeBuffer(film, Buffer.alloc(4096, 1), 0o600);
+  await f.writes.materializeBuffer(f.writes.prepare(path.join('png', 'Hero.png')), Buffer.alloc(3000, 2), 0o600);
+  // Sparse, and long enough to hash that one read of it could not go unnoticed.
+  if (largeBytes) fs.truncateSync(film, largeBytes);
+  const staging = f.destination.stagingFolder;
+  return { ...f, staging, film: path.join(staging, 'mov', 'Film.mov'), hero: path.join(staging, 'png', 'Hero.png') };
+}
+const isReviewChanged = error => error.code === 'package_review_changed';
+
+test('a large packaged file is read back twice without holding up the main process, and publishing reads none of it', async t => {
+  const largeBytes = 96 * 1024 * 1024, f = await stagedFiles(t, { largeBytes });
+  let turns = 0, running = true;
+  (function turn() { if (running) { turns += 1; setImmediate(turn); } })();
+  t.after(() => { running = false; });
+  const snapshot = await f.writes.captureTree(), captureTurns = turns;
+  await f.context.verifyPrivateStagedPackageBytes(f.staging, snapshot);
+  // One read of 1 MB per turn at most: a read that holds the loop has far fewer turns.
+  assert.ok(captureTurns >= 96, `the event loop ran between reads while capturing (${captureTurns} turns)`);
+  assert.ok(turns - captureTurns >= 96, `and while verifying (${turns - captureTurns} turns)`);
+  assert.equal(snapshot.find(item => item.relativePath === path.join('mov', 'Film.mov')).sha256,
+    crypto.createHash('sha256').update(fs.readFileSync(f.film)).digest('hex'));
+
+  const guarded = f.context.fs, readSync = guarded.readSync;
+  let syncReads = 0;
+  guarded.readSync = (...args) => { syncReads += 1; return readSync(...args); };
+  f.context.publishPrivatePackageDestination(f.destination, snapshot);
+  guarded.readSync = readSync;
+  assert.equal(syncReads, 0, 'the checks around the rename read no file contents');
+  assert.equal(fs.statSync(path.join(f.destination.destFolder, 'mov', 'Film.mov')).size, largeBytes);
+  f.writes.adoptPublishedRoot(f.destination.destFolder);
+  f.writes.dispose();
+  assert.deepEqual(f.leftovers(), []);
+});
+
+test('bytes that differ from the captured ones are refused even when every file attribute matches', async t => {
+  const f = await stagedFiles(t), snapshot = await f.writes.captureTree();
+  await f.context.verifyPrivateStagedPackageBytes(f.staging, snapshot);
+  fs.writeFileSync(f.film, Buffer.alloc(4096, 9));
+  // The snapshot is told the new attributes, so only the bytes can give it away.
+  snapshot.find(item => item.relativePath === path.join('mov', 'Film.mov')).stat =
+    f.context.serializePrivateStagedPackageStat(fs.lstatSync(f.film, { bigint: true }));
+  await assert.rejects(f.context.verifyPrivateStagedPackageBytes(f.staging, snapshot), isReviewChanged);
+  // A snapshot without a hash proves nothing about the bytes.
+  delete snapshot.find(item => item.relativePath === path.join('png', 'Hero.png')).sha256;
+  await assert.rejects(f.context.verifyPrivateStagedPackageBytes(f.staging, snapshot), isReviewChanged);
+  assert.equal(await f.writes.cleanup(), true);
+  assert.deepEqual(fs.readdirSync(f.output), []);
+});
+
+test('a packaged file or folder that is gone when it is read back is reported as a changed output', async t => {
+  for (const change of [
+    f => fs.renameSync(f.staging, f.staging + '-moved'),
+    f => fs.unlinkSync(f.film),
+    f => { fs.unlinkSync(f.film); fs.symlinkSync(f.file, f.film); },
+  ]) {
+    const f = await stagedFiles(t), snapshot = await f.writes.captureTree();
+    change(f);
+    await assert.rejects(f.context.verifyPrivateStagedPackageBytes(f.staging, snapshot), error => error.code === 'package_output_changed');
+    assert.deepEqual(fs.readdirSync(f.output), []);
+    f.writes.dispose();
+  }
+});
+
+test('any change to a packaged file after its bytes were verified stops publication', async t => {
+  const changes = {
+    'rewritten with the same size and times': f => {
+      const { atime, mtime } = fs.statSync(f.film);
+      fs.writeFileSync(f.film, Buffer.alloc(4096, 9));
+      fs.utimesSync(f.film, atime, mtime);
+    },
+    'replaced by another file': f => {
+      fs.writeFileSync(f.film + '.new', Buffer.alloc(4096, 1), { mode: 0o600 });
+      fs.renameSync(f.film + '.new', f.film);
+    },
+    'replaced by a link': f => { fs.unlinkSync(f.film); fs.symlinkSync(f.file, f.film); },
+    'given a second name': f => fs.linkSync(f.film, path.join(f.dir, 'second-name.mov')),
+    'made readable to others': f => fs.chmodSync(f.film, 0o644),
+    'removed': f => fs.unlinkSync(f.film),
+    'joined by an unknown file': f => fs.writeFileSync(path.join(f.staging, 'png', 'extra.png'), 'x', { mode: 0o600 }),
+  };
+  for (const [name, change] of Object.entries(changes)) {
+    const f = await stagedFiles(t), snapshot = await f.writes.captureTree();
+    await f.context.verifyPrivateStagedPackageBytes(f.staging, snapshot);
+    change(f);
+    assert.throws(() => f.context.publishPrivatePackageDestination(f.destination, snapshot), isReviewChanged, name);
+    assert.deepEqual(fs.readdirSync(f.output), [], name);
+    f.writes.dispose();
+  }
+});
+
+test('a packaged file that changes while it is read back is refused', async t => {
+  for (const step of ['capture', 'verify']) {
+    const f = await stagedFiles(t, { largeBytes: 32 * 1024 * 1024 });
+    const snapshot = step === 'verify' ? await f.writes.captureTree() : null;
+    const reading = step === 'verify' ? f.context.verifyPrivateStagedPackageBytes(f.staging, snapshot) : f.writes.captureTree();
+    // The walk is synchronous, so the reads have begun once this turn ends.
+    await new Promise(resolve => setImmediate(resolve));
+    fs.appendFileSync(f.film, 'late');
+    await assert.rejects(reading, isReviewChanged, step);
+    assert.equal(await f.writes.cleanup(), true, step);
+    assert.deepEqual(fs.readdirSync(f.output), []);
+  }
+  // A file already read is caught by the last look at the whole tree.
+  const f = await stagedFiles(t, { largeBytes: 32 * 1024 * 1024 }), capturing = f.writes.captureTree();
+  await new Promise(resolve => setImmediate(resolve));
+  fs.writeFileSync(path.join(f.staging, 'mov', 'late.mov'), 'x', { mode: 0o600 });
+  await assert.rejects(capturing, isReviewChanged);
+  f.writes.dispose();
 });
 
 test('a worker that dies while copying is cleaned up from the records it sent', async t => {

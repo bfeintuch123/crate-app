@@ -7340,7 +7340,8 @@ test('final verification cleans staging when the selected root moves outside its
       const fd = originalOpenSync.call(fs, candidatePath, ...args);
       if (stagingRoot && typeof candidatePath === 'string' && path.resolve(candidatePath) === path.resolve(stagingRoot)) {
         stagingRootOpenCount++;
-        if (stagingRootOpenCount === 2) finalRootFd = fd;
+        // Opened twice while the staged files are captured, then just before the rename.
+        if (stagingRootOpenCount === 3) finalRootFd = fd;
       }
       return fd;
     };
@@ -7466,7 +7467,8 @@ test('final verification locates and cleans staging after its parent is renamed'
       const fd = originalOpenSync.call(fs, candidatePath, ...args);
       if (stagingRoot && typeof candidatePath === 'string' && path.resolve(candidatePath) === path.resolve(stagingRoot)) {
         stagingRootOpenCount++;
-        if (stagingRootOpenCount === 2) finalRootFd = fd;
+        // Opened twice while the staged files are captured, then just before the rename.
+        if (stagingRootOpenCount === 3) finalRootFd = fd;
       }
       return fd;
     };

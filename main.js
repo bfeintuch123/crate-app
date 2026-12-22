@@ -42643,6 +42643,8 @@ function buildExpectedPrivateStagedPackageTree(intendedFiles, bundles) {
   return expected;
 }
 
+// Everything about a staged file except its bytes, which are read and hashed
+// by hashPrivateStagedPackageFile without holding up the main thread.
 function inspectPrivateStagedPackageFile(filePath, hardenMode) {
   const noFollow = Number.isInteger(fs.constants.O_NOFOLLOW) ? fs.constants.O_NOFOLLOW : 0;
   const nonBlock = Number.isInteger(fs.constants.O_NONBLOCK) ? fs.constants.O_NONBLOCK : 0;
@@ -42662,14 +42664,6 @@ function inspectPrivateStagedPackageFile(filePath, hardenMode) {
       throw new PackageReviewChangedError();
     }
 
-    const hash = crypto.createHash('sha256');
-    const buffer = Buffer.allocUnsafe(1024 * 1024);
-    while (true) {
-      const bytesRead = fs.readSync(fd, buffer, 0, buffer.length, null);
-      if (bytesRead === 0) break;
-      hash.update(buffer.subarray(0, bytesRead));
-    }
-
     const afterStat = fs.fstatSync(fd, { bigint: true });
     const pathStat = fs.lstatSync(filePath, { bigint: true });
     const stableStat = serializePrivateStagedPackageStat(beforeStat);
@@ -42682,9 +42676,44 @@ function inspectPrivateStagedPackageFile(filePath, hardenMode) {
     ) {
       throw new PackageReviewChangedError();
     }
-    return { stat: stableStat, sha256: hash.digest('hex') };
+    return { stat: stableStat };
   } finally {
     if (fd !== null) fs.closeSync(fd);
+  }
+}
+
+// The SHA-256 of a staged file that is, before and after the read, exactly the
+// one `expectedStat` describes. Each read is awaited, so a large file never
+// holds the main thread for longer than one chunk takes to hash.
+async function hashPrivateStagedPackageFile(filePath, expectedStat) {
+  const noFollow = Number.isInteger(fs.constants.O_NOFOLLOW) ? fs.constants.O_NOFOLLOW : 0;
+  const nonBlock = Number.isInteger(fs.constants.O_NONBLOCK) ? fs.constants.O_NONBLOCK : 0;
+  let handle = null;
+  try {
+    handle = await fs.promises.open(filePath, fs.constants.O_RDONLY | noFollow | nonBlock);
+    const isExpected = stat => packageReviewFingerprintsMatch(expectedStat, serializePrivateStagedPackageStat(stat));
+    if (!isExpected(await handle.stat({ bigint: true }))) throw new PackageReviewChangedError();
+    const hash = crypto.createHash('sha256');
+    const buffer = Buffer.allocUnsafe(1024 * 1024);
+    let size = 0n;
+    while (true) {
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
+      if (bytesRead === 0) break;
+      size += BigInt(bytesRead);
+      hash.update(buffer.subarray(0, bytesRead));
+    }
+    const afterStat = await handle.stat({ bigint: true });
+    if (!isExpected(afterStat) || size !== afterStat.size || !isExpected(fs.lstatSync(filePath, { bigint: true }))) {
+      throw new PackageReviewChangedError();
+    }
+    return hash.digest('hex');
+  } catch (error) {
+    // The staged file, or a folder above it, was moved, removed or swapped for
+    // a link while it was read back: the output changed, not the review.
+    if (['ENOENT', 'ENOTDIR', 'ELOOP'].includes(error?.code)) throw new PackageTransactionInvariantError();
+    throw error;
+  } finally {
+    if (handle) await handle.close().catch(() => {});
   }
 }
 
@@ -42786,11 +42815,32 @@ function inspectPrivateStagedPackageTree(stagingFolder, expected, hardenModes, b
   return entries.sort((left, right) => left.relativePath.localeCompare(right.relativePath));
 }
 
-function capturePrivateStagedPackageTree(stagingFolder, intendedFiles, bundles = new Map()) {
+async function capturePrivateStagedPackageTree(stagingFolder, intendedFiles, bundles = new Map()) {
   const expected = buildExpectedPrivateStagedPackageTree(intendedFiles, bundles);
-  return inspectPrivateStagedPackageTree(stagingFolder, expected, true, bundles);
+  const snapshot = inspectPrivateStagedPackageTree(stagingFolder, expected, true, bundles);
+  for (const entry of snapshot) {
+    if (entry.type === 'file') entry.sha256 = await hashPrivateStagedPackageFile(path.join(stagingFolder, entry.relativePath), entry.stat);
+  }
+  // Nothing may have been added, removed or replaced while the files were read.
+  assertPrivateStagedPackageTree(stagingFolder, snapshot);
+  return snapshot;
 }
 
+// Reads every staged file again and compares its bytes with the snapshot. Await
+// it just before publication: the checks around the rename are synchronous and
+// hold each file to the identity, size, mode and times it had here.
+async function verifyPrivateStagedPackageBytes(stagingFolder, snapshot) {
+  if (!Array.isArray(snapshot)) throw new PackageReviewChangedError();
+  for (const entry of snapshot) {
+    if (entry.type !== 'file') continue;
+    const sha256 = await hashPrivateStagedPackageFile(path.join(stagingFolder, entry.relativePath), entry.stat);
+    if (!entry.sha256 || sha256 !== entry.sha256) throw new PackageReviewChangedError();
+  }
+}
+
+// Synchronous, and reads no file contents: the tree must hold exactly the
+// snapshot's files and folders, each with the same identity, size, mode, link
+// count and nanosecond times. See verifyPrivateStagedPackageBytes for the bytes.
 function assertPrivateStagedPackageTree(stagingFolder, snapshot, options = {}) {
   if (!Array.isArray(snapshot)) throw new PackageReviewChangedError();
   const expected = new Map(snapshot.map(entry => [entry.relativePath, entry.type]));
@@ -42804,7 +42854,8 @@ function assertPrivateStagedPackageTree(stagingFolder, snapshot, options = {}) {
       actualRoot.stat.ctimeNs = snapshotRoot.stat.ctimeNs;
     }
   }
-  if (!packageReviewFingerprintsMatch(snapshot, actual)) throw new PackageReviewChangedError();
+  const reviewed = snapshot.map(({ sha256, ...entry }) => entry);
+  if (!packageReviewFingerprintsMatch(reviewed, actual)) throw new PackageReviewChangedError();
 }
 
 function getPackageTransactionIdentity(identity) {
@@ -43852,7 +43903,7 @@ function createPackageWriteTransaction(destFolder) {
     relativeFor(filePath) {
       return assertPhysicalDestination(filePath);
     },
-    captureTree() {
+    async captureTree() {
       finalizeGroups();
       assertRoot();
       const bundles = new Map([rootGroup, ...groups.values()].flatMap(group => [...group.ownedBundles]
@@ -44351,7 +44402,7 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
     }
     const materializeElapsedMs = Math.max(0, Date.now() - materializeStartedAt);
     const captureTreeStartedAt = Date.now();
-    const stagedTreeSnapshot = packageWrites.captureTree();
+    const stagedTreeSnapshot = await packageWrites.captureTree();
     const captureTreeElapsedMs = Math.max(0, Date.now() - captureTreeStartedAt);
     const manifest2StartedAt = Date.now();
     const finalManifest = await buildCanonicalPackageReviewManifest(id, {
@@ -44368,6 +44419,7 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
       throw new PackageReviewChangedError();
     }
     await packageWrites.verifyBundles();
+    await verifyPrivateStagedPackageBytes(stagingFolder, stagedTreeSnapshot);
     if (!isPackageActivationCurrent()) throw new PackageReviewChangedError();
     reviewedPackageSources.assertCurrent();
     if (!(manifest.proofSources || []).every(ps =>
@@ -44730,8 +44782,9 @@ registerTrustedIpcHandler('v2:package-file', async (event, filePath) => {
         },
       });
       assertAccountCurrent();
-      const tree = bundleWrites ? bundleWrites.captureTree() :
-        capturePrivateStagedPackageTree(destination.stagingFolder, result.files.map(file => path.relative(destination.stagingFolder, file.copied)));
+      const tree = bundleWrites ? await bundleWrites.captureTree() :
+        await capturePrivateStagedPackageTree(destination.stagingFolder, result.files.map(file => path.relative(destination.stagingFolder, file.copied)));
+      await verifyPrivateStagedPackageBytes(destination.stagingFolder, tree);
       assertAccountCurrent();
       publishPrivatePackageDestination(destination, tree);
       published = true;
