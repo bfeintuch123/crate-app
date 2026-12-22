@@ -1461,8 +1461,11 @@ function createLiveObservedFileStageContext(project, outputPaths = getKnownPacka
 // rows and review exclusions stay fixed throughout this synchronous write.
 // Do the disk checks together, then resolve project membership once after
 // the last read. A changed candidate or a different source still checks live.
-function inspectWatcherBatch(project, { entries, watcherPaths, isTracked }) {
+// `exclusions` shares one list of excluded contents across the batch, and
+// `storedRowAt` finds the row a reported link already has.
+function inspectWatcherBatch(project, { entries, watcherPaths, isTracked, exclusions = null, storedRowAt = null }) {
   const checks = new Map();
+  let readAny = false;
   for (const { fileEntry, observation, initialPath } of entries) {
     // The usual image-only batch has neither fingerprint nor identity I/O.
     if (!project.excludedAssetKeys?.length && !SCAN_ON_OPEN_EXTENSIONS.has(fileEntry.ext)) continue;
@@ -1472,11 +1475,14 @@ function inspectWatcherBatch(project, { entries, watcherPaths, isTracked }) {
         isAutoCaptureExcludedPath(fileEntry.path, [], observation.outputPaths)) continue;
     let inspected = false;
     const onRead = () => { inspected = true; };
-    const excluded = isAssetReviewFileExcluded(project, fileEntry, null, onRead);
-    const identity = getExplicitWorkingFileIdentity(project, fileEntry, onRead);
-    if (inspected) checks.set(fileEntry, { normalizedPath, excluded, identity });
+    const excluded = isAssetReviewFileExcluded(project, fileEntry, exclusions, onRead);
+    const sourceFile = storedRowAt?.(normalizedPath) || fileEntry;
+    const identity = getExplicitWorkingFileIdentity(project, sourceFile, onRead);
+    if (inspected) readAny = true;
+    // An answer from the shared list may have needed no read of its own.
+    if (inspected || exclusions) checks.set(fileEntry, { normalizedPath, excluded, sourceFile, identity });
   }
-  if (checks.size) watcherPaths.clear();
+  if (readAny) watcherPaths.clear();
   return checks;
 }
 
@@ -1655,10 +1661,10 @@ function isAutoCaptureExcludedPath(
   return false;
 }
 
-function isAcceptedProjectFilePath(project, filePath) {
-  const normalizedPath = normalizeTrackedFilePath(filePath);
+function isAcceptedProjectFilePath(project, filePath, watcherPaths = null) {
+  const normalizedPath = normalizeTrackedFilePath(filePath, watcherPaths);
   if (!normalizedPath) return false;
-  return getNormalizedPathSet(project && project.files).has(normalizedPath);
+  return getNormalizedPathSet(project && project.files, watcherPaths).has(normalizedPath);
 }
 
 function getFileCaptureSource(file) {
@@ -2648,7 +2654,7 @@ function normalizeLiveEvidence(project, fileEntry, observation = {}, normalizedP
     || evidence.filesystemSaved
     || evidence.projectScopedCloud;
   evidence.relationshipAccepted = relationshipSourcePath
-    ? isAcceptedProjectFilePath(project, relationshipSourcePath)
+    ? isAcceptedProjectFilePath(project, relationshipSourcePath, stageContext?.watcherPaths)
     : false;
   evidence.requiresSave = liveEvidence.requiresSave === true
     || observation.requiresSave === true
@@ -3138,7 +3144,7 @@ function recordLiveEvidence(project, fileEntry, classification, stageIndex = nul
     : [...(project.files || []), ...(project.pendingFiles || [])].find(file =>
       normalizeTrackedFilePath(file.path) === normalizedFilePath) || fileEntry;
   const routeKey = getAssetBaselineSourceRecoveryRouteKey(project, sourceFile);
-  const identity = sourceFile === fileEntry && checked?.normalizedPath === normalizedFilePath
+  const identity = checked?.sourceFile === sourceFile && checked.normalizedPath === normalizedFilePath
     ? checked.identity
     : withWatcherDiskCheck(index, onRead => getExplicitWorkingFileIdentity(project, sourceFile, onRead));
   const holds = project.workingFileDirtyHolds;
@@ -3569,7 +3575,8 @@ function classifyLiveObservedFile(project, fileEntry, observation = {}, stageInd
         evidenceSummary,
       };
     }
-    const pendingFile = (project.pendingFiles || []).find(file => getTrackedFileDedupKey(file) === candidateKey);
+    const pathOf = raw => normalizeTrackedFilePath(raw, index?.context?.watcherPaths);
+    const pendingFile = (project.pendingFiles || []).find(file => getTrackedFileDedupKey(file, pathOf) === candidateKey);
     return {
       decision: shouldUpdatePendingCandidate(pendingFile, { captureState, evidenceSummary })
         ? LIVE_CAPTURE_DECISIONS.UPDATE_PENDING
@@ -3614,6 +3621,9 @@ function stageLiveObservedFile(project, fileEntry, observation = {}, stageIndex 
   const classification = classifyLiveObservedFile(project, fileEntry, observation, index, checked);
   const normalizedPath = classification.normalizedPath;
   const evidenceChanged = recordLiveEvidence(project, fileEntry, classification, index, checked);
+  // Stored rows only: the candidate itself is always resolved fresh.
+  const watcherPaths = index?.context?.watcherPaths || null;
+  const pathOf = raw => normalizeTrackedFilePath(raw, watcherPaths);
 
   if (classification.decision === LIVE_CAPTURE_DECISIONS.DIRECT_ADD) {
     const stagedFile = stripLiveCaptureMetadata(fileEntry);
@@ -3642,8 +3652,8 @@ function stageLiveObservedFile(project, fileEntry, observation = {}, stageIndex 
       return { ...classification, changed: true, evidenceChanged, file: stagedFile };
     }
     project.pendingFiles = project.pendingFiles.filter(file => (
-      getTrackedFileDedupKey(file) !== candidateKey &&
-      normalizeTrackedFilePath(file && file.path) !== normalizedPath
+      getTrackedFileDedupKey(file, pathOf) !== candidateKey &&
+      pathOf(file && file.path) !== normalizedPath
     ));
     // Initial open-file snapshots establish context, not a newly saved source.
     if (!String(observation.reason || '').startsWith('initial-') &&
@@ -3652,7 +3662,7 @@ function stageLiveObservedFile(project, fileEntry, observation = {}, stageIndex 
       noteWorkingFileChoiceAdmission(project, stagedFile, observation.reason || observation.appFamily);
     }
     project.files.push(stagedFile);
-    project.files = deduplicateFiles(project.files);
+    project.files = deduplicateFiles(project.files, undefined, watcherPaths);
     return { ...classification, changed: true, evidenceChanged, file: stagedFile };
   }
 
@@ -3660,8 +3670,8 @@ function stageLiveObservedFile(project, fileEntry, observation = {}, stageIndex 
     if (!Array.isArray(project.pendingFiles)) project.pendingFiles = [];
     const candidateKey = getTrackedFileDedupKey(fileEntry);
     const idx = project.pendingFiles.findIndex(file => (
-      getTrackedFileDedupKey(file) === candidateKey ||
-      normalizeTrackedFilePath(file && file.path) === normalizedPath
+      getTrackedFileDedupKey(file, pathOf) === candidateKey ||
+      pathOf(file && file.path) === normalizedPath
     ));
     if (idx === -1) return { ...classification, changed: false, evidenceChanged, file: fileEntry };
     const nextFile = decorateLiveObservedFile({
@@ -3681,8 +3691,8 @@ function stageLiveObservedFile(project, fileEntry, observation = {}, stageIndex 
   ) {
     const candidateKey = getTrackedFileDedupKey(fileEntry);
     const idx = (project.pendingFiles || []).findIndex(file => (
-      getTrackedFileDedupKey(file) === candidateKey ||
-      normalizeTrackedFilePath(file && file.path) === normalizedPath
+      getTrackedFileDedupKey(file, pathOf) === candidateKey ||
+      pathOf(file && file.path) === normalizedPath
     ));
     const existingFile = idx === -1 ? null : project.pendingFiles[idx];
     if (existingFile && (
@@ -6422,10 +6432,10 @@ function noteDependencyOwner(row, ownerPath) {
   row.dependencyOwners = [...owners, ownerPath];
   return true;
 }
-function noteDependencyOwnerOnRows(rows, assetPath, ownerPath) {
+function noteDependencyOwnerOnRows(rows, assetPath, ownerPath, watcherPaths = null) {
   const key = normalizeTrackedFilePath(assetPath);
   let changed = false;
-  for (const row of rows || []) if (normalizeTrackedFilePath(row?.path) === key) changed = noteDependencyOwner(row, ownerPath) || changed;
+  for (const row of rows || []) if (normalizeTrackedFilePath(row?.path, watcherPaths) === key) changed = noteDependencyOwner(row, ownerPath) || changed;
   return changed;
 }
 // noteDependencyOwnerOnRows for many [assetPath, ownerPath] notes over one set
@@ -27717,6 +27727,11 @@ async function applyLiveAppEvidenceRefresh(projectId, liveEvidenceRecords = [], 
   }
   if (candidates.length === 0) return { changed: false, stagedCount: 0, skipped };
 
+  // Private to the synchronous mutation, like the lsof and Spotlight passes:
+  // the project's rows are resolved once, not several times per reported link.
+  // Every observed link is still resolved fresh.
+  const watcherPaths = new Map();
+  const pathOf = raw => normalizeTrackedFilePath(raw, watcherPaths);
   const result = mutateProject(projectId, (proj) => {
     if (proj.status !== 'watching' || !isBoundWatchingActivationCurrent(projectId, activationToken)) return null;
     let changed = false;
@@ -27726,12 +27741,34 @@ async function applyLiveAppEvidenceRefresh(projectId, liveEvidenceRecords = [], 
     const stagedByApp = new Map();
     const baselineSourcePaths = [];
     const newSavedSourcePaths = [];
-    const previouslyAccepted = getNormalizedPathSet(proj.files);
+    const previouslyAccepted = getNormalizedPathSet(proj.files, watcherPaths);
     const liveMembership = hasWorkingSourceSelectionState(proj) && candidates.some(({ evidence }) => evidence.relationshipSourcePath)
       ? getWorkingSourceMembership(proj) : null;
+    const outputPaths = getKnownPackageOutputPaths();
+    let stageIndex = null;
+    const getStageIndex = () => (stageIndex ||= createLiveObservedFileStageIndex(proj, outputPaths, watcherPaths));
+    const projectFilePaths = () => createIllustratorProjectFilePathSnapshot(proj.files, pathOf);
+    const entries = candidates.map(candidate => ({
+      ...candidate,
+      fileEntry: buildAutoCaptureFileEntry(candidate.evidence.filePath, candidate.evidence.source, { ext: candidate.ext }),
+    }));
+    // One round of disk checks for these links, before any is staged.
+    const inspectTogether = batchEntries => {
+      const paths = projectFilePaths();
+      let rowsByPath = null;
+      return {
+        watcherPaths,
+        entries: batchEntries.map(({ evidence, fileEntry }) => ({ fileEntry, observation: {
+          appFamily: evidence.appFamily, relationshipSourcePath: evidence.relationshipSourcePath,
+          liveEvidence: evidence, projectFilePaths: paths, outputPaths,
+        } })),
+        exclusions: createAssetReviewExclusionContext(proj),
+        storedRowAt: key => (rowsByPath ||= createLiveObservedFileStageIndex(proj, outputPaths, watcherPaths).firstFileByPath).get(key),
+      };
+    };
+    let batch = inspectTogether(entries);
 
-    for (const { evidence, ext, owners: batchOwners = [] } of candidates) {
-      const fileEntry = buildAutoCaptureFileEntry(evidence.filePath, evidence.source, { ext });
+    for (const [position, { evidence, ext, fileEntry, owners: batchOwners = [] }] of entries.entries()) {
       // A link reported for a document the owner excluded (and that no
       // included file retains) is never admitted directly; record which
       // documents reported it for every live link, new or existing.
@@ -27739,7 +27776,8 @@ async function applyLiveAppEvidenceRefresh(projectId, liveEvidenceRecords = [], 
       // Pending only when every reporting document is an excluded working file
       // that nothing included retains; any other reporter admits as usual.
       const liveOwnerExcluded = !!liveMembership && reportedOwners.length > 0 && reportedOwners.every(owner => {
-        const ownerRow = proj.files.find(row => !isScanOnSaveEmbeddedPsdFile(row) && normalizeTrackedFilePath(row.path) === normalizeTrackedFilePath(owner));
+        const ownerKey = pathOf(owner);
+        const ownerRow = proj.files.find(row => !isScanOnSaveEmbeddedPsdFile(row) && pathOf(row.path) === ownerKey);
         return isWorkingSourceFile(ownerRow) && isUnretainedExcludedScanSource(liveMembership, ownerRow);
       });
       for (const owner of reportedOwners) noteDependencyOwner(fileEntry, owner);
@@ -27747,6 +27785,7 @@ async function applyLiveAppEvidenceRefresh(projectId, liveEvidenceRecords = [], 
         evidence.forcePending !== false &&
         !(evidence.savedEvidence === true && evidence.documentModified !== true)
       );
+      const filesBefore = (proj.files || []).length;
       const staged = stageLiveObservedFile(proj, fileEntry, {
         forcePending: shouldForcePending,
         allowDirect: !liveOwnerExcluded && evidence.allowDirect === true,
@@ -27757,13 +27796,20 @@ async function applyLiveAppEvidenceRefresh(projectId, liveEvidenceRecords = [], 
         reason: evidence.evidenceReason || 'app-script-broad-observer',
         relationshipSourcePath: evidence.relationshipSourcePath,
         liveEvidence: evidence,
-      });
+        projectFilePaths: projectFilePaths(),
+      }, getStageIndex, batch);
+      stageIndex = updateLiveObservedFileStageIndex(stageIndex, proj, fileEntry, staged);
+      // Merging duplicate rows can drop an excluded one. Check the links that
+      // are left against the rows that are left.
+      if (staged.decision === LIVE_CAPTURE_DECISIONS.DIRECT_ADD && proj.files.length !== filesBefore + 1) {
+        batch = inspectTogether(entries.slice(position + 1));
+      }
       if (staged.evidenceChanged) {
         evidenceChanged = true;
         changed = true;
       }
       for (const owner of reportedOwners) {
-        if (noteDependencyOwnerOnRows([...proj.files, ...(proj.pendingFiles || [])], evidence.filePath, owner)) changed = true;
+        if (noteDependencyOwnerOnRows([...proj.files, ...(proj.pendingFiles || [])], evidence.filePath, owner, watcherPaths)) changed = true;
       }
       if (!staged.changed) continue;
       stagedCount++;
@@ -27807,7 +27853,7 @@ async function applyLiveAppEvidenceRefresh(projectId, liveEvidenceRecords = [], 
       files: proj.files,
       pendingFiles: proj.pendingFiles || [],
     };
-  }, { persistIfChanged: true, trustResultChanged: true });
+  }, { persistIfChanged: true, trustResultChanged: true, watcherPaths });
 
   if (!result || (result.stagedCount === 0 && result.evidenceChanged !== true)) {
     return { changed: false, stagedCount: 0, skipped };
