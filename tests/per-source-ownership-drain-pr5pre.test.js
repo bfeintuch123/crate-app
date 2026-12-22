@@ -56,7 +56,7 @@ function sourceFixture() {
   const c = drain({
     project, row, held, runBoundedAddFilesScan, ADD_FILES_SCAN_TIMEOUT_MS: 3000, MANUAL_ADD_SCAN_CONCURRENCY: 4,
     SCAN_ON_OPEN_EXTENSIONS: new Set(['.ai']), REGEX_SOURCE_EXTENSIONS: new Set(),
-    assetBaselineScans: new Map(), getProjects: () => [project],
+    assetBaselineScans: new Map(), getProjects: () => [project], getProjectByIdFast: () => project,
     mutateProject: (_id, write) => write(project), getAssetBaselineSourceRecoveryRouteKey: () => 'key',
     isWorkingSourceReceiptWriteBlocked: () => false, getWorkingSourceSelection: () => ({ state: 'selected', revision: 2 }),
     getWorkingSourceVerification: () => project.workingSourceVerification.key, createWorkingSourceAttemptId: () => String(++attempts),
@@ -210,6 +210,7 @@ function packageFixture(scans = null) {
     areProofDependentLegacyPsdsConsistentForReview: yes, createPackageReviewResponse: (_id, manifest) => manifest,
     createPackageReviewErrorResult: (_id, error) => ({ error }),
   });
+  include(c, 'createAssetReviewExclusionContext');
   include(c, 'buildCanonicalPackageReviewManifest');
   for (const name of ['projects:pre-package-scan', 'projects:prepare-package-review', 'projects:package']) {
     const start = main.indexOf("registerTrustedIpcHandler('" + name + "',");
