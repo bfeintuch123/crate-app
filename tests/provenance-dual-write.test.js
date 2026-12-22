@@ -30452,15 +30452,15 @@ for (const channel of ['inventory', 'spotlight']) for (const failures of [1, 2])
       await poll.inventory(); // Establish that a design application is running.
       const unrelated = write('Desktop/known', 'new.png');
       handles.push(target, unrelated);
-      const { realpathSync: { native: realpath }, statSync } = fs;
+      const { realpathSync: { native: realpath }, lstatSync } = fs;
       let failed = 0;
       const miss = file => { if (file === alias && ++failed === failures) fs.symlinkSync(target, mount); };
       try {
         fs.realpathSync.native = (file, ...args) => {
           try { return realpath(file, ...args); } catch (error) { miss(file); throw error; }
         };
-        fs.statSync = (file, options) => {
-          const stat = statSync(file, options);
+        fs.lstatSync = (file, options) => {
+          const stat = lstatSync(file, options);
           if (!stat) miss(file);
           return stat;
         };
@@ -30471,7 +30471,7 @@ for (const channel of ['inventory', 'spotlight']) for (const failures of [1, 2])
           assert.deepEqual(state.files.map(f => f.path), [alias]);
           assert.deepEqual(state.pendingFiles.map(f => f.path), [unrelated]);
         }
-      } finally { fs.realpathSync.native = realpath; fs.statSync = statSync; }
+      } finally { fs.realpathSync.native = realpath; fs.lstatSync = lstatSync; }
       assert.equal(failed, failures);
     }));
 }

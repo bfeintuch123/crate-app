@@ -13,7 +13,7 @@ const { openWatcher } = require('../scripts/mac-cpu/watch');
 
 const source = file => fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
 
-function open(t, build) {
+function open(t, build, read = source) {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'crate-live-links-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const home = path.join(root, 'home');
@@ -30,7 +30,7 @@ function open(t, build) {
     path: file, name: path.basename(file), ext: path.extname(file), source: origin, addedAt: 1,
   });
   const { files, project = {}, ...rest } = build({ folder, write, row });
-  const watcher = openWatcher(source, { home, files, added: [] }, path.join(root, 'store'));
+  const watcher = openWatcher(read, { home, files, added: [] }, path.join(root, 'store'));
   t.after(() => watcher.close());
   watcher.update({ ...watcher.project(), ...project });
   return { folder, watcher, ...rest };
@@ -303,16 +303,25 @@ test('live links: a lookup that fails once is tried again before a link is match
   assert.deepEqual(watcher.project().pendingFiles, []);
 });
 
-// Calls `onLook` after each look at a file. A look is a full lookup or, for a
-// file that was missing earlier in the check, first a plain check.
+// Calls `onLook` after each look at a file, with whether it was missing. A look
+// is a full lookup, or only a plain check for a file that is still missing.
 function looks(t, file, onLook = () => {}) {
-  const { realpathSync: { native: realpath }, statSync } = fs;
+  const { realpathSync: { native: realpath }, lstatSync } = fs;
   let count = 0;
-  const look = run => { try { return run(); } finally { onLook(++count); } };
-  t.mock.method(fs.realpathSync, 'native', (asked, ...args) =>
-    asked === file ? look(() => realpath(asked, ...args)) : realpath(asked, ...args));
-  t.mock.method(fs, 'statSync', (asked, options) =>
-    asked === file && options?.throwIfNoEntry === false ? look(() => statSync(asked, options)) : statSync(asked, options));
+  t.mock.method(fs.realpathSync, 'native', (asked, ...args) => {
+    if (asked !== file) return realpath(asked, ...args);
+    let missing = true;
+    try {
+      const found = realpath(asked, ...args);
+      missing = false;
+      return found;
+    } finally { onLook(++count, missing); }
+  });
+  t.mock.method(fs, 'lstatSync', (asked, options) => {
+    const stat = lstatSync(asked, options);
+    if (asked === file && options?.throwIfNoEntry === false && !stat) onLook(++count, true);
+    return stat;
+  });
   return () => count;
 }
 
@@ -482,6 +491,112 @@ for (const kind of ['inventory', 'spotlight', 'live link']) {
     replaceFolder(t, { kind, ext: '.png', returned: 'z', reports: true }));
 }
 
+// macOS follows a link to `part/../target` or `target/` even when that part of
+// it is a file. Linux refuses. Give Linux the macOS answer, so that both test it.
+function followLikeMacOS(t) {
+  if (process.platform === 'darwin') return;
+  const realpath = fs.realpathSync.native;
+  t.mock.method(fs.realpathSync, 'native', (asked, ...args) => {
+    try { return realpath(asked, ...args); } catch (error) {
+      let link;
+      if (error.code === 'ENOTDIR') try { link = fs.readlinkSync(asked); } catch {}
+      if (!link) throw error;
+      return realpath(path.resolve(path.dirname(asked), link), ...args);
+    }
+  });
+}
+
+// main.js without the plain check: each look at a missing file is a full lookup.
+function alwaysInFull(file) {
+  const text = source(file);
+  if (file !== 'main.js') return text;
+  const without = text.replace(/\n  if \(known\b.*\) \{\n(?: {4}.*\n)+  \}\n/, '\n');
+  assert.notEqual(without, text);
+  return without;
+}
+
+// One of the project's files is a link that cannot be followed when a check
+// starts. After look `after` at it, a file appears and macOS can follow the
+// link, while the system still reports an error for its path.
+async function linkComesBack(t, { kind, to, hold, after }, read) {
+  const ext = hold ? '.psd' : '.png';
+  const { watcher, document, alias, other, target, added, appear } = open(t, ({ folder, write, row }) => {
+    const document = write(kind === 'illustrator' ? 'art.ai' : 'layout.indd');
+    const [alias, part, target] = [path.join(folder, `Logo${ext}`), path.join(folder, 'part'), write(`target${ext}`)];
+    const link = () => fs.symlinkSync(to.replace('target', `target${ext}`), alias);
+    if (to !== 'target/') link();
+    // Only a case-sensitive volume can hold both names.
+    const other = hold && write(`logo${ext}`);
+    return { document, alias, other, target, added: write('added.png'),
+      appear: to === 'target/' ? link : () => fs.writeFileSync(part, 'a file, not a folder'),
+      files: [document, alias, ...(hold ? [other] : [])].map(file => row(file)),
+      project: hold ? { workingSourceRelationshipHolds: [{ reason: 'psd-extraction-receipt-unverified', sourcePath: other }] } : {} };
+  }, read);
+  const files = [hold ? added : target];
+  const live = kind === 'indesign' || kind === 'illustrator';
+  if (kind === 'illustrator') watcher.illustratorDocuments({ before: [], after: [document] });
+  watcher.openPaths.length = 0;
+  if (kind === 'spotlight') await watcher.inventory(); // Establish that a design application is running.
+  watcher.openPaths.push(...files);
+  const check = () => live ? watcher.liveLinks(files.map(reported(kind, document, false).link)) : watcher[kind]();
+  followLikeMacOS(t);
+  const count = looks(t, alias, n => { if (n === after) appear(); });
+  const stored = [];
+  let total;
+  for (let poll = 0; poll < 2; poll++) {
+    const result = await check();
+    total ??= count();
+    const project = watcher.project();
+    stored.push({ files: project.files.map(file => file.name), pending: project.pendingFiles.map(file => file.name),
+      holds: (project.workingSourceRelationshipHolds || []).map(({ sourcePath }) => path.basename(sourcePath)),
+      reasons: Object.values(project.liveEvidenceLedger?.candidates || {}).map(({ latest }) => latest.reason),
+      changed: result?.changed, staged: result?.stagedCount, revision: watcher.revision() });
+  }
+  let followed = false;
+  if (after) {
+    assert.throws(() => fs.statSync(alias), { code: 'ENOTDIR' });
+    try { followed = fs.realpathSync.native(alias) === target; } catch {}
+  }
+  t.mock.restoreAll();
+  assert.equal(watcher.counts().errors, 0);
+  return { stored, total, followed };
+}
+
+const ignoresCase = () => fs.existsSync(__filename.toUpperCase());
+for (const to of ['part/../target', 'target/']) {
+  for (const hold of [false, true]) {
+    test(`live links: a link to ${to} that macOS can follow again ${hold ? 'does not cost another file its place and hold' : 'is not added twice'}`, async t => {
+      if (hold && ignoresCase()) return t.skip('this volume ignores upper and lower case');
+      const when = { kind: 'indesign', to, hold, after: 1 };
+      const full = await linkComesBack(t, when, alwaysInFull);
+      const now = await linkComesBack(t, when);
+      t.diagnostic(`${process.platform} follows the link: ${now.followed}`);
+      assert.deepEqual(now.stored, full.stored);
+      if (process.platform !== 'darwin') assert.ok(now.followed);
+      if (!now.followed) return;
+      for (const { files, pending, holds } of now.stored) {
+        assert.deepEqual(files, hold ? ['layout.indd', 'Logo.psd', 'logo.psd', 'added.png'] : ['layout.indd', 'Logo.png']);
+        assert.deepEqual(pending, []);
+        assert.deepEqual(holds, hold ? ['logo.psd'] : []);
+      }
+    });
+  }
+}
+
+for (const kind of ['inventory', 'spotlight', 'indesign', 'illustrator']) {
+  test(`${kind} check: a link that macOS can follow again at any look is stored as after full lookups`, async t => {
+    if (ignoresCase()) return t.skip('this volume ignores upper and lower case');
+    const when = { kind, to: 'part/../target', hold: true };
+    const { total } = await linkComesBack(t, { ...when, after: 0 }, alwaysInFull);
+    assert.ok(total > 1);
+    for (let after = 1; after <= total; after++) {
+      const full = await linkComesBack(t, { ...when, after }, alwaysInFull);
+      const now = await linkComesBack(t, { ...when, after });
+      assert.deepEqual(now, full, `back after look ${after}`);
+    }
+  });
+}
+
 test('a file that was missing is always looked for again, and gets the answer of a full lookup', t => {
   const text = source('main.js');
   const start = text.indexOf('function normalizeTrackedFilePath(');
@@ -493,33 +608,50 @@ test('a file that was missing is always looked for again, and gets the answer of
   fs.writeFileSync(at('real/file.png'), 'file');
   const [normalize, fresh] = [load(), load()];
   const remembered = new Map();
-  const names = { missing: 'Folder/file.png', alias: 'Alias.png', loop: 'Loop.png' };
+  const names = { missing: 'Folder/file.png', alias: 'Alias.png', loop: 'Loop.png', climb: 'Climb.png', slash: 'Slash.png' };
   fs.symlinkSync(at('target.png'), at(names.alias));
   fs.symlinkSync(at(names.loop), at(names.loop));
+  fs.symlinkSync('part/../target.png', at(names.climb));
+  followLikeMacOS(t);
   const full = t.mock.method(fs.realpathSync, 'native');
+  const plain = t.mock.method(fs, 'lstatSync');
   const check = (expected, step) => {
     for (const [kind, name] of Object.entries(names)) {
       for (let look = 0; look < 2; look++) {
         const answer = normalize(at(name), remembered);
         assert.equal(answer, fresh(at(name)), `${kind} ${step}`);
+        // Whether macOS follows these two is up to macOS. Both answers must agree.
+        if (process.platform === 'darwin' && (kind === 'climb' || kind === 'slash')) continue;
         assert.equal(answer, at(expected[kind] || name).toLowerCase(), `${kind} ${step}`);
       }
     }
   };
   check({}, 'missing');
-  // The folder's place is taken by a file, which is a different error.
+  // Only a missing file gets a plain check. A link loop is a different error.
+  const checks = name => plain.mock.calls.filter(call => call.arguments[0] === at(name)).length;
+  assert.deepEqual([checks(names.missing), checks(names.loop)], [1, 0]);
+  // A file takes the place of a folder, which is a different error.
   fs.writeFileSync(at('Folder'), 'not a folder');
+  fs.writeFileSync(at('part'), 'not a folder');
   fs.writeFileSync(at('target.png'), 'back');
-  check({ alias: 'target.png' }, 'after the alias came back');
+  fs.symlinkSync('target.png/', at(names.slash));
+  const back = { alias: 'target.png', climb: 'target.png', slash: 'target.png' };
+  check(back, 'after the target came back');
+  assert.equal(checks(names.missing), 2, 'one plain check found the different error, and no more followed');
   fs.unlinkSync(at('Folder'));
-  check({ alias: 'target.png' }, 'missing again');
+  check(back, 'missing again');
   fs.symlinkSync(at('real'), at('Folder'));
   fs.unlinkSync(at(names.loop));
   fs.symlinkSync(at('real/file.png'), at(names.loop));
-  check({ missing: 'real/file.png', alias: 'target.png', loop: 'real/file.png' }, 'all back');
+  check({ ...back, missing: 'real/file.png', loop: 'real/file.png' }, 'all back');
 
   // While a file stays missing, only the first look is a full lookup.
   const before = full.mock.callCount();
   for (let look = 0; look < 5; look++) normalize(at('gone.png'), remembered);
   assert.equal(full.mock.callCount() - before, 1);
+
+  // Inside withRealpathTurnMemo the answer is noted there, as for any other file.
+  normalize.turnMemo = new Map();
+  assert.equal(normalize(at('gone.png'), remembered), at('gone.png').toLowerCase());
+  assert.ok(normalize.turnMemo.has(at('gone.png')));
 });

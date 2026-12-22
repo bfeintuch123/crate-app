@@ -1090,10 +1090,12 @@ function normalizeTrackedFilePath(filePath, watcherPaths = null) {
   // Never trust an old failure: a volume may reappear, and an alias that came
   // back matches a different row. Look again every time, but first with a plain
   // check, which says "still missing" about ten times faster than a failed lookup.
-  if (known) {
+  // Not statSync: it also says so when part of the path is a file instead of a
+  // folder, and macOS can still follow some links then.
+  if (known && !memo) {
     try {
-      if (fs.statSync(known.resolvedPath, { throwIfNoEntry: false }) === undefined) return known.missing;
-    } catch (e) {} // Not simply missing, such as no permission: look it up in full.
+      if (fs.lstatSync(known.resolvedPath, { throwIfNoEntry: false }) === undefined) return known.missing;
+    } catch (e) {} // Something else is wrong: look it up in full.
   }
 
   const resolvedPath = path.resolve(filePath.trim()).replace(/\/+$/, '');
@@ -1108,7 +1110,9 @@ function normalizeTrackedFilePath(filePath, watcherPaths = null) {
     if (paths) paths.set(filePath, normalized);
   } catch (e) {
     normalized = resolvedPath.toLowerCase();
-    if (paths) paths.set(filePath, { resolvedPath, missing: normalized });
+    // Any other error, such as no permission, stays a full lookup every time.
+    if (e.code === 'ENOENT') paths?.set(filePath, { resolvedPath, missing: normalized });
+    else paths?.delete(filePath);
   }
   if (memo) memo.set(filePath, normalized);
   return normalized;
@@ -14334,7 +14338,8 @@ function mutateProject(projectId, fn, { persistIfChanged = false, trustResultCha
   const resultChanged = !!(result && result.changed === true);
   if (!persistIfChanged || !trustResultChanged || resultChanged) {
     // Rebuild session scope and output exclusions from the mutated rows.
-    // Only successful path lookups survive from the observer's staging pass.
+    // Successful path lookups survive from the observer's staging pass. A
+    // missing file is looked for again.
     const context = packageStageContext || watcherPaths
       ? createLiveObservedFileStageContext(project, undefined, watcherPaths) : null;
     normalizeAutoCaptureProjectState(project, context);
