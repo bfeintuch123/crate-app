@@ -286,6 +286,7 @@ test('packaged-content policy accepts the required runtime and dependencies', ()
   const result = inspectAsarEntries([
     '/assets',
     '/renderer',
+    '/renderer/fonts',
     '/parsers',
     '/node_modules',
     '/node_modules/electron-store/index.js',
@@ -328,6 +329,32 @@ test('packaged-content policy rejects internal and sensitive workspace files', (
 test('packaged-content policy fails when a runtime file is absent', () => {
   const result = inspectAsarEntries(REQUIRED_ASAR_ENTRIES.filter(entry => entry !== '/preload.js'));
   assert.deepEqual(result.missingEntries, ['/preload.js']);
+});
+
+test('the window loads nothing from the web, and its bundled fonts are the packaged ones', () => {
+  const renderer = path.join(__dirname, '..', 'renderer');
+  const html = fs.readFileSync(path.join(renderer, 'index.html'), 'utf8');
+  const css = fs.readFileSync(path.join(renderer, 'styles.css'), 'utf8');
+  // A stylesheet that is slow to arrive holds back the first paint and app.js.
+  const loaded = [...html.matchAll(/<(?:link|script|img)\b[^>]*?\b(?:href|src)="([^"]*)"/g)].map(match => match[1]);
+  assert.ok(loaded.includes('styles.css') && loaded.includes('app.js'));
+  assert.deepEqual(loaded.filter(url => /^(?:[a-z]+:)?\/\//i.test(url)), []);
+  const policy = html.match(/http-equiv="Content-Security-Policy" content="([^"]*)"/)[1];
+  assert.doesNotMatch(policy, /https?:/);
+  assert.match(policy, /font-src 'self';/);
+
+  assert.doesNotMatch(css, /url\(\s*['"]?(?:https?:)?\/\//i);
+  const fonts = [...css.matchAll(/url\('(fonts\/[^']+)'\)/g)].map(match => match[1]).sort();
+  assert.equal(fonts.length, 4);
+  for (const font of fonts) {
+    assert.equal(fs.readFileSync(path.join(renderer, font)).toString('latin1', 0, 4), 'wOF2', font);
+  }
+  // The licence travels with the fonts, and nothing else is in the folder.
+  assert.deepEqual(fs.readdirSync(path.join(renderer, 'fonts')).sort(), ['OFL.txt', ...fonts.map(font => path.basename(font))].sort());
+  assert.deepEqual(REQUIRED_ASAR_ENTRIES.filter(entry => entry.startsWith('/renderer/fonts/')).sort(),
+    ['/renderer/fonts/OFL.txt', ...fonts.map(font => `/renderer/${font}`)].sort());
+  assert.deepEqual(inspectAsarEntries([...REQUIRED_ASAR_ENTRIES, '/renderer/fonts/extra.woff2', '/renderer/fonts/run.js']).disallowedEntries,
+    ['/renderer/fonts/extra.woff2', '/renderer/fonts/run.js']);
 });
 
 test('packaged-content policy rejects traversal-shaped entries', () => {
