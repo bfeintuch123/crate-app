@@ -695,6 +695,46 @@ test('Add Files: warmed content fingerprints equal the synchronous result, skip 
   }
 });
 
+test('Image hashes: repeat passes over a project larger than the old 256-entry limit reread nothing, except files that changed', t => {
+  const dir = makeDir(t, 'crate-fp-large-');
+  const COUNT = 700;
+  const rows = Array.from({ length: COUNT }, (_, index) => {
+    const file = path.join(dir, `Image ${index}.png`);
+    fs.writeFileSync(file, `synthetic image ${index}`);
+    return { path: file, name: path.basename(file), ext: '.png', source: 'manual-browse' };
+  });
+  const { api, counters } = createFingerprintHarness(openStore(t));
+  const pass = () => rows.map(row => api.getAssetReviewContentFingerprint(row));
+  const first = pass();
+  assert.deepEqual(first, rows.map((_, index) => contentFingerprintOf(`synthetic image ${index}`)));
+  assert.equal(counters.openSync, COUNT, 'the first pass reads each file once');
+  assert.deepEqual(pass(), first);
+  assert.deepEqual(pass(), first);
+  assert.equal(counters.openSync, COUNT, 'later passes read nothing');
+
+  // A larger cache never means an older answer: a changed file is read again.
+  rewriteSameSize(rows[3].path, 'Synthetic image 3');
+  fs.writeFileSync(rows[699].path, 'replaced');
+  const changed = pass();
+  assert.equal(changed[3], contentFingerprintOf('Synthetic image 3'));
+  assert.equal(changed[699], contentFingerprintOf('replaced'));
+  assert.equal(counters.openSync, COUNT + 2, 'only the two changed files are read');
+});
+
+test('Image hashes: the cache stays bounded and drops its oldest entry first', () => {
+  const { limit, cache, remember } = vm.runInNewContext([
+    'const assetContentFingerprintCache = new Map();',
+    sliceMain('const ASSET_CONTENT_FINGERPRINT_CACHE_LIMIT = ', 'function getAssetReviewContentFingerprint('),
+    extractTopLevel('rememberAssetContentFingerprint'),
+    '({ limit: ASSET_CONTENT_FINGERPRINT_CACHE_LIMIT, cache: assetContentFingerprintCache, remember: rememberAssetContentFingerprint })',
+  ].join('\n'));
+  assert.ok(limit >= 10000, 'holds every media file of a large project');
+  for (let index = 0; index <= limit; index += 1) remember(`file ${index}`, 'hash');
+  assert.equal(cache.size, limit);
+  assert.equal(cache.has('file 0'), false);
+  assert.equal(cache.has(`file ${limit}`), true);
+});
+
 test('Add Files: warming an operation that is already stale opens, caches and stores nothing', async t => {
   const store = openStore(t);
   const dir = makeDir(t, 'crate-pr1a-fp-cancel-');
@@ -783,7 +823,7 @@ test('Add Files: a persisted fingerprint is used only when its live stat equals 
   assert.deepEqual([...await wrongSize.api.primeAssetReviewContentFingerprints([image])], ['hashed']);
 });
 
-test('main.js PR 1A pins: Add Files warms then indexes pending rows; lease opt-in, UUID count and Watch-start snapshot unchanged', () => {
+test('main.js PR 1A pins: Add Files warms then indexes pending rows; package guard, UUID count and Watch-start snapshot unchanged', () => {
   const handler = sliceMain("registerTrustedIpcHandler('projects:add-files',", '// --- Session file scan');
   assert.ok(handler.includes('if (primeCandidates.length > 0) await primeAssetReviewContentFingerprints(primeCandidates, () => operation.current());'));
   assert.ok(handler.indexOf('await primeAssetReviewContentFingerprints(') < handler.indexOf('const result = mutateProject(projectId, (project) => {'),
@@ -792,7 +832,7 @@ test('main.js PR 1A pins: Add Files warms then indexes pending rows; lease opt-i
   assert.ok(handler.includes('const pendingFile = pendingByKey.get(key);'));
   assert.equal(handler.includes('(project.pendingFiles || []).find('), false);
   assert.equal(mainSource.split('crypto.randomUUID()').length - 1, 19);
-  assert.equal(mainSource.split('currentForPackageFileCheck()').length - 1, 2, 'no new status-lookup opt-in');
+  assert.equal(mainSource.split('.current(true)').length - 1, 1, 'the package guard is the only lease check that reads the stored project');
   assert.ok(mainSource.includes("reason: 'initial-snapshot-linked-regex',"), 'Watch-start linked-asset regex pass is kept');
   const prePackage = sliceMain("registerTrustedIpcHandler('projects:pre-package-scan',", '// Figma authoritative recovery pass for package-time scan.');
   assert.equal(prePackage.split('noteDependencyOwnersOnRows(').length - 1, 2);

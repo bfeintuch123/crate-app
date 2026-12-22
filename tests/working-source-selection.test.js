@@ -55,6 +55,7 @@ function fixture({ figmaScopeMode = 'entire-file' } = {}) {
     } },
     getAddFilesSourceIdentity: stat => ({ dev: stat.dev, ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs }),
     getProjects: () => realStore ? realStore.get('projects', []) : cloneStore ? structuredClone(projects) : projects,
+    getProjectByIdFast: id => context.getProjects().find(project => project.id === id) || null,
     getTrackedFileDedupKey: file => file.path.toLowerCase(),
     normalizeTrackedFilePath: filePath => typeof filePath === 'string' ? filePath.toLowerCase() : '',
     isProjectAssetBaselineSource: file => file?.projectRole === 'source',
