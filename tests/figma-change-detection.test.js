@@ -202,7 +202,7 @@ function loadMainStateRules() {
     'const figmaPackageVerifiedReads = new Map();',
     source.slice(memoryAdapterStart, memoryAdapterEnd),
     ...[
-      'getFigmaScanStateStore', 'getFigmaScopeKey', 'normalizeFigmaChangeTokenForState', 'figmaChangeTokensMatch',
+      'getFigmaScanStateStore', 'getFigmaScopeKey', 'normalizeFigmaChangeTokenForState', 'figmaChangeTokensMatch', 'figmaRowMatchesToken',
       'normalizeFigmaScanStateRow', 'readFigmaScanStateRow', 'figmaReadPaceMs', 'figmaStoredScopeEntryFromRow',
       'formatFigmaNextReadDelay', 'figmaRetryScopeEntry', 'createFigmaReadDecider', 'recordFigmaScanStateAfterRead',
       'clearFigmaAssetsCompleteForFileKeys', 'figmaScopeRank', 'normalizeFigmaFetchStatus',
@@ -859,18 +859,19 @@ test('a completed read stores its manifest of ids only; anything unreadable stor
 
 // Package at 43, from a kept document. The saved row stays at 42.
 const VERIFIED = { ...TOKEN, version: '43', touchedAt: '2026-12-01T11:00:00Z' };
-function verifyPackage(rules, { fileKey = 'KEY1', token = VERIFIED, sequence = 5, entry = {}, projectId = 'P1' } = {}) {
+function verifyPackage(rules, { fileKey = 'KEY1', token = VERIFIED, sequence = 5, entry = {}, projectId = 'P1', summary = null } = {}) {
   const scopeKey = rules.getFigmaScopeKey(TRACKED[0]);
   rules.figmaWrittenReadSequences.set(JSON.stringify([projectId, 'KEY1', scopeKey]), sequence);
   rules.rememberFigmaPackageVerifiedReads(projectId, [{
     fileKey, primaryKey: 'KEY1', readDecision: 'reused', scopeMode: 'current-page',
     lockStatus: 'locked', lockedPageId: '1:9', lockedPageName: 'Page Nine',
     fileFetchStatus: 'success', assetFetchStatus: 'success', ...entry,
-  }], new Map([['KEY1\0' + fileKey, { scopeKey, changeToken: token }]]), sequence);
+  }], new Map([['KEY1\0' + fileKey, { scopeKey, changeToken: token }]]), sequence,
+  new Map(summary ? [['KEY1\0' + fileKey, summary]] : []));
 }
 const checker = (rules, { tracked = TRACKED, projectId = 'P1', ...options } = {}) => rules.createFigmaReadDecider({
   projectId, scanTrackedFiles: tracked, trigger: 'timer', background: true, now: T0 + 60_000,
-  verifiedRow: (primaryKey, scopeKey) => rules.getFigmaPackageVerifiedRow(projectId, primaryKey, scopeKey), ...options,
+  verifiedRow: (...key) => rules.getFigmaPackageVerifiedRow(projectId, ...key), readSequence: 9, ...options,
 });
 const see = (decider, changeToken, extra = {}) => decider.decide({ fileKey: 'KEY1', primaryKey: 'KEY1', changeToken, ...extra });
 
@@ -923,6 +924,37 @@ test('only a finished, current Package read of that project and scope is compare
   assert.equal(see(checker(rules), VERIFIED).reason, 'scan-now-only');
 });
 
+test('Package compares by the document version when its own version check gave none', () => {
+  const timestamp = { source: 'meta', version: null, touchedAt: VERIFIED.touchedAt };
+  const read = { entry: { readDecision: 'read' }, summary: { version: '43' } };
+  for (const token of [null, timestamp]) {
+    const rules = loadMainStateRules();
+    completeRead(rules);
+    verifyPackage(rules, { ...read, token });
+    assert.equal(see(checker(rules), VERIFIED).reason, 'unchanged');
+    assert.equal(see(checker(rules), { ...VERIFIED, touchedAt: '2026-12-01T12:00:00Z' }).reason, 'unchanged',
+      'only the version is known');
+    for (const version of ['42', '44']) {
+      const changed = see(checker(rules), { ...VERIFIED, version });
+      assert.equal(changed.reason, 'scan-now-only', version);
+      assert.match(changed.scopeEntry.warning, /^Figma file updated\./, version);
+    }
+    // With no live version there is only the timestamp, as with a saved row.
+    assert.equal(see(checker(rules), timestamp).reason, token ? 'unchanged' : 'scan-now-only');
+    assert.equal(see(checker(rules), { ...timestamp, touchedAt: '2026-12-01T12:00:00Z' }).reason, 'scan-now-only');
+  }
+  for (const [name, options] of [
+    ['the document named no version', { ...read, token: null, summary: { version: null } }],
+    ['the document was not kept', { ...read, token: null, summary: null }],
+    ['the version check answered, so the saved row names it', { ...read }],
+  ]) {
+    const rules = loadMainStateRules();
+    completeRead(rules);
+    verifyPackage(rules, options);
+    assert.equal(rules.getFigmaPackageVerifiedRow('P1', 'KEY1', rules.getFigmaScopeKey(TRACKED[0])), null, name);
+  }
+});
+
 test('a fallback key Package verified replaces the key the saved row resolved', () => {
   const rules = loadMainStateRules();
   completeRead(rules);
@@ -951,9 +983,13 @@ test('a check decided before Package finished is compared again when it lands', 
   assert.equal(again.readDeferredReason, null);
   assert.equal(again.warning, null);
   assert.equal(again.lockedPageId, '1:9');
-  const change = decider.recompare(edited);
-  assert.equal(change.readDecision, 'low-seat');
-  assert.equal(change.readDeferredReason, 'low-seat');
+  assert.equal(edited.readDeferredReason, 'low-seat');
+  assert.equal(decider.recompare(edited), edited, 'a real edit keeps its own answer');
+  // One that saw the version before the edit never turns into a new notice.
+  for (const readDecision of ['unchanged', 'background-version-only', 'refused-cooldown']) {
+    const before = { ...early(TOKEN), readDecision };
+    assert.equal(decider.recompare(before), before, readDecision);
+  }
   // Live answers, reads and other keys are left as they are.
   for (const extra of [
     { readDecision: 'version-not-checked' }, { readDecision: 'version-check-refused' }, { readDecision: 'read' },
@@ -962,6 +998,13 @@ test('a check decided before Package finished is compared again when it lands', 
     const entry = { ...same, ...extra };
     assert.equal(decider.recompare(entry), entry, JSON.stringify(extra));
   }
+  // The same check, answered only after Package finished at read number 5.
+  const late = checker(rules, { rateLimitType: 'low', readSequence: 4 });
+  assert.equal(see(late, TOKEN).reason, 'unchanged', 'the version before the edit is not a new edit');
+  assert.equal(see(late, VERIFIED).reason, 'low-seat');
+  assert.equal(late.recompare({ ...same }).readDecision, 'unchanged');
+  assert.equal(see(checker(rules, { rateLimitType: 'low', readSequence: 6 }), TOKEN).reason, 'low-seat',
+    'a check that started afterwards did see it change');
   const reader = checker(rules, { background: false });
   assert.equal(reader.recompare(same), same, 'only a background pass');
 });

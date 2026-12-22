@@ -1096,6 +1096,174 @@ for (const n of [1, 0]) {
   }
 }
 
+// Package's own version check can fail or name no version. The document it
+// then reads does, but the saved row has nothing for a later check to match.
+for (const n of [1, 0]) {
+  for (const { scenario, early, limited, photoOnly, unversioned, change } of [
+    { scenario: 'checks during and after' },
+    { scenario: 'metadata names no version', unversioned: true },
+    { scenario: 'check started before the click', early: true },
+    { scenario: 'limited seat', limited: true },
+    { scenario: 'limited seat check started before the click', limited: true, early: true },
+    { scenario: 'photo only', photoOnly: true },
+    { scenario: 'photo only limited seat', photoOnly: true, limited: true },
+    { scenario: 'photo only limited seat check started before the click', photoOnly: true, limited: true, early: true },
+    { scenario: 'edit', change: 'edit' },
+    { scenario: 'edit on a limited seat', change: 'edit', limited: true },
+    { scenario: 'older version again', change: 'rewind' },
+  ]) {
+    test(`P0 Package without a version check: ${n ? page : full} ${scenario}`, async t => {
+      t.after(() => clearRequestState());
+      const api = exportFixture();
+      if (photoOnly) api.pages[0].images.length = 0;
+      const photo = api.add(1, 'Photo');
+      const id = await create(api, n);
+      await include(id);
+      await hydrate(id);
+      const added = api.add(1, 'New photo');
+      const expected = [photo, added, ...(photoOnly ? [] : ['41:1', '41:2'])];
+      api.advance();
+      if (limited) projectStore().set('figmaRequestState', { rateLimitType: 'low' });
+
+      const meta = gate(), picture = gate(), logo = gate();
+      let checking = false, asked = false, fetching = false, rendering = false;
+      api.intercept = async request => {
+        if (request.kind === 'meta' && early && !checking) {
+          checking = true;
+          await meta.promise;
+        } else if (request.kind === 'meta' && !asked) {
+          asked = true;
+          api.timestampOnly = false;
+          return unversioned ? 200 : 500;
+        }
+        if (request.kind === 'cdn' && request.ref === added) {
+          fetching = true;
+          await picture.promise;
+        }
+        if (request.kind === 'cdn' && request.ref === '41:1') {
+          rendering = true;
+          await logo.promise;
+        }
+        return 200;
+      };
+      const tick = () => {
+        scheduler.resetBudget();
+        scheduler.fire();
+        assert.equal(scheduler.entry(id).running, true);
+      };
+      const landed = () => waitFor(() => !scheduler.entry(id)?.running && !pendingScan(id), 'check did not land');
+      let attempt;
+      try {
+        if (early) {
+          tick();
+          await waitFor(() => checking, 'no background version check');
+        }
+        api.timestampOnly = unversioned === true;
+        attempt = preScan(id);
+        await waitFor(() => fetching, 'Package never requested the photo');
+        if (early) {
+          meta.release();
+          await waitFor(() => pendingScan(id), 'the check did not wait for Package');
+        }
+        picture.release();
+        if (photoOnly) await attempt;
+        else await waitFor(() => rendering, 'Package never requested the logo');
+        const token = stateStore().listFigmaScanState(id)[0].changeToken;
+        assert.equal(token?.version ?? null, null, 'the saved scan names no version');
+        if (change === 'edit') {
+          const bytes = png('Updated logo', 8);
+          api.assets.set('41:1', { name: 'Logo', bytes, hash: sha(bytes) });
+          api.advance();
+        } else if (change) {
+          // The older version never had the new photo.
+          api.rewind();
+          api.pages[0].images.pop();
+          expected.splice(1, 1);
+        }
+        if (!early) tick();
+        await landed();
+        if (!change) {
+          tick();
+          await landed();
+        }
+      } finally {
+        meta.release();
+        picture.release();
+        logo.release();
+      }
+      const result = await attempt;
+      await idle(id);
+      if (change) {
+        assert.match(result.error, /could not securely retrieve/i);
+        assert.equal((await callIpcRaw('projects:prepare-package-review', id)).token, undefined);
+        assert.equal(await status(id), 'waiting');
+        api.intercept = null;
+        await hydrate(id);
+      } else {
+        assert.equal(result.error, undefined);
+        assert.equal(result.figmaImport, undefined);
+        assert.equal(await status(id), 'ready');
+        api.intercept = null;
+      }
+      await confirmAfterPoll(t, id, api, expected);
+      checkScope(id, n, api);
+    });
+  }
+
+  for (const answered of ['during the retry', 'after the retry']) {
+    test(`P0 a check that saw the version before an edit posts no note: ${n ? page : full} answered ${answered}`, async t => {
+      t.after(() => clearRequestState());
+      const api = exportFixture();
+      api.pages[0].images.length = 0;
+      const photo = api.add(1, 'Photo');
+      const id = await create(api, n);
+      await include(id);
+      await hydrate(id);
+      projectStore().set('figmaRequestState', { rateLimitType: 'low' });
+      const meta = gate(), picture = gate();
+      let checking = false, added, failing = true, fetching = false;
+      api.intercept = async request => {
+        if (request.kind === 'meta' && !checking) {
+          checking = true;
+          await meta.promise;
+        }
+        if (request.kind !== 'cdn' || request.ref !== added) return 200;
+        if (failing) return 500;
+        fetching = true;
+        await picture.promise;
+        return 200;
+      };
+      scheduler.resetBudget();
+      scheduler.fire();
+      await waitFor(() => checking, 'no background version check');
+      try {
+        added = api.add(1, 'New photo');
+        api.advance();
+        assert.ok((await preScan(id)).error);
+        failing = false;
+        const retry = preScan(id);
+        await waitFor(() => fetching, 'the retry never requested the photo');
+        if (answered === 'during the retry') {
+          meta.release();
+          await waitFor(() => pendingScan(id), 'the check did not wait for Package');
+        }
+        picture.release();
+        assert.equal((await retry).error, undefined);
+      } finally {
+        meta.release();
+        picture.release();
+      }
+      await waitFor(() => !scheduler.entry(id)?.running && !pendingScan(id), 'check did not land');
+      await idle(id);
+      assert.equal(stored(id).figmaSession.trackedFiles[0].warning ?? null, null);
+      assert.equal(await status(id), 'ready');
+      api.intercept = null;
+      await poll(id, api);
+      await confirmAfterPoll(t, id, api, [photo, added]);
+    });
+  }
+}
+
 for (const n of [1, 0]) {
   test(`P0 a verified Package retry stays with its project and file: ${n ? page : full}`, async () => {
     const api = exportFixture();

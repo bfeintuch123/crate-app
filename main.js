@@ -4231,6 +4231,16 @@ function figmaChangeTokensMatch(left, right) {
   return !!(a && b && a.source === b.source && a.version === b.version && a.touchedAt === b.touchedAt);
 }
 
+// Package can verify a document after its own version check gave no version.
+// That row (getFigmaPackageVerifiedRow) names the document's version, and
+// only a version can be compared with it.
+function figmaRowMatchesToken(row, changeToken) {
+  const live = normalizeFigmaChangeTokenForState(changeToken);
+  return row.documentVersion && live?.version
+    ? row.documentVersion === live.version
+    : figmaChangeTokensMatch(row.changeToken, live);
+}
+
 function normalizeFigmaScanStateRow(row) {
   if (!row || typeof row !== 'object') return null;
   const projectId = typeof row.projectId === 'string' ? row.projectId : null;
@@ -4428,11 +4438,12 @@ const FIGMA_BACKGROUND_ROW_DECISIONS = new Set([
 // Route B r2 (C1): `background` is a pass Crate started by itself (a
 // scheduler tick, an initial poll, a save's poll that carries no intent).
 // It reads nothing: every file takes the branch a capped seat takes.
-// `verifiedRow(primaryKey, scopeKey)` is what Package last verified
+// `verifiedRow(primaryKey, scopeKey, readSequence)` is what Package last
+// verified, before this pass started if it gives its own read number
 // (getFigmaPackageVerifiedRow). Only a background pass compares with it.
 function createFigmaReadDecider({
   projectId, scanTrackedFiles, trigger, rateLimitType, now = Date.now(), tier1Mode = () => 'open',
-  keepsVersionNote = () => false, background = false, verifiedRow = () => null,
+  keepsVersionNote = () => false, background = false, verifiedRow = () => null, readSequence = null,
 }) {
   const decisions = new Map();
   const trackedByPrimaryKey = new Map();
@@ -4446,7 +4457,7 @@ function createFigmaReadDecider({
     // Changed only when a token from the same source says so; with no token
     // there is no evidence of a change.
     const changed = !!(row && normalizeFigmaChangeTokenForState(resolvedToken) &&
-      !figmaChangeTokensMatch(row.changeToken, resolvedToken));
+      !figmaRowMatchesToken(row, resolvedToken));
     // A refusal is remembered first: its honest too-large status stays.
     // A refusal time in the future (a clock change) cannot extend the wait.
     if (row && Number.isSafeInteger(row.refusedAt) && row.refusedAt <= now && now - row.refusedAt < FIGMA_REFUSAL_COOLDOWN_MS) {
@@ -4470,7 +4481,7 @@ function createFigmaReadDecider({
       const fewReads = lowSeat
         ? '; your Figma seat allows only a few full reads'
         : (mode === 'capped' ? "; this file's Figma plan allows only a few full reads a month" : '');
-      if (readRow && readRow.documentComplete && readRow.assetsComplete && figmaChangeTokensMatch(readRow.changeToken, resolvedToken)) {
+      if (readRow && readRow.documentComplete && readRow.assetsComplete && figmaRowMatchesToken(readRow, resolvedToken)) {
         return { reason: 'unchanged', scopeEntry: figmaStoredScopeEntryFromRow(readRow) };
       }
       // An unchanged, unfinished file keeps its honest status, unless its only
@@ -4537,7 +4548,7 @@ function createFigmaReadDecider({
     const decision = { primaryKey, scopeKey, changeToken: normalizeFigmaChangeTokenForState(changeToken) };
     const savedRow = readFigmaScanStateRow(projectId, primaryKey, scopeKey, decision);
     decision.rowUpdatedAt = savedRow ? savedRow.updatedAt : null;
-    const row = (background && verifiedRow(primaryKey, scopeKey)) || savedRow;
+    const row = (background && verifiedRow(primaryKey, scopeKey, readSequence)) || savedRow;
     decisions.set(`${primaryKey}\0${fileKey}`, decision);
     // Manual Scan Now and a save's own pass always read every candidate.
     // Route B r2 (C5): a save's poll whose intent a click already took runs
@@ -4584,8 +4595,10 @@ function createFigmaReadDecider({
     if (fileKey !== resolvedKey) return { omit: true, reason: resolvedDecision.reason };
     return resolvedDecision;
   };
-  // A background check that started before a Package click can land after it.
-  // Compare the version it saw again, now with what Package verified.
+  // A background check that started before Package finished can land after it.
+  // It was decided from the saved row. Compare the version it saw again, now
+  // with what Package verified, but only to confirm that the file is unchanged.
+  // It may have seen an older version, which is not a new edit.
   const recompare = (entry) => {
     const tracked = entry && background && FIGMA_BACKGROUND_ROW_DECISIONS.has(entry.readDecision)
       ? trackedByPrimaryKey.get(entry.primaryKey)
@@ -4593,6 +4606,7 @@ function createFigmaReadDecider({
     const row = tracked ? verifiedRow(entry.primaryKey, getFigmaScopeKey(tracked)) : null;
     if (!row || row.resolvedKey !== entry.fileKey || !normalizeFigmaChangeTokenForState(entry.changeToken)) return entry;
     const { reason, scopeEntry } = decideResolved(tracked, row, entry.changeToken, tier1Mode(entry.fileKey));
+    if (reason !== 'unchanged') return entry;
     return {
       ...entry,
       repeatsStoredFailure: false,
@@ -16143,20 +16157,26 @@ function getReusableFigmaDocumentSummary(projectId, {
   return record.summary;
 }
 
-// A Package retry can finish from a kept summary. That is not a document
-// read, so it saves no scan row and the saved one can name an older version.
-// Keep the row a read would have saved, in memory only, so a background
-// check compares with the version Package verified. It never skips a read.
+// A Package click can verify a version its saved scan row does not name. A
+// retry from a kept summary saves no row. A document read whose own version
+// check failed, or named no version, saves a row without one. Keep what was
+// verified, in memory only, so a background check compares with that. It
+// never skips a read.
 const figmaPackageVerifiedReads = new Map(); // JSON [projectId, primaryKey, scopeKey] -> { readSequence, row }
 
 // Called once the document, its photos and the render inventory are verified.
-// A file whose document was read has its own saved row and needs no record.
-function rememberFigmaPackageVerifiedReads(projectId, scopeEntries, decisions, readSequence) {
+// A document read whose version check gave a version needs no record: its
+// saved row names it. `freshSummaries` holds the documents read without one.
+function rememberFigmaPackageVerifiedReads(projectId, scopeEntries, decisions, readSequence, freshSummaries) {
   for (const entry of scopeEntries || []) {
-    if (entry?.readDecision !== 'reused') continue;
-    if (entry.fileFetchStatus !== 'success' || entry.assetFetchStatus !== 'success') continue;
-    const decision = decisions.get(entry.primaryKey + '\0' + entry.fileKey);
-    if (!decision?.changeToken) continue;
+    if (entry?.fileFetchStatus !== 'success' || entry.assetFetchStatus !== 'success') continue;
+    const key = entry.primaryKey + '\0' + entry.fileKey;
+    const decision = decisions.get(key);
+    if (!decision) continue;
+    const documentVersion = entry.readDecision === 'read' && !decision.changeToken?.version
+      ? normalizeFigmaChangeTokenForState({ source: 'meta', version: freshSummaries.get(key)?.version })?.version
+      : null;
+    if (!documentVersion && (entry.readDecision !== 'reused' || !decision.changeToken)) continue;
     const row = normalizeFigmaScanStateRow({
       ...entry,
       projectId,
@@ -16168,16 +16188,20 @@ function rememberFigmaPackageVerifiedReads(projectId, scopeEntries, decisions, r
       exportsInventoried: true,
       lastReadEndedAt: Date.now(),
     });
-    if (row) figmaPackageVerifiedReads.set(JSON.stringify([projectId, row.primaryKey, row.scopeKey]), { readSequence, row });
+    if (!row) continue;
+    if (documentVersion) row.documentVersion = documentVersion;
+    figmaPackageVerifiedReads.set(JSON.stringify([projectId, row.primaryKey, row.scopeKey]), { readSequence, row });
   }
 }
 
 // Valid only while that click is still the file's last written result. A
-// later read, or a later click that fails, leaves only the saved row.
-function getFigmaPackageVerifiedRow(projectId, primaryKey, scopeKey) {
+// later read, or a later click that fails, leaves only the saved row. With a
+// pass's own read number, only what was verified before that pass started.
+function getFigmaPackageVerifiedRow(projectId, primaryKey, scopeKey, readSequence = null) {
   const key = JSON.stringify([projectId, primaryKey, scopeKey]);
   const verified = figmaPackageVerifiedReads.get(key);
-  return verified && verified.readSequence === figmaWrittenReadSequences.get(key) ? verified.row : null;
+  if (!verified || verified.readSequence !== figmaWrittenReadSequences.get(key)) return null;
+  return readSequence === null || verified.readSequence < readSequence ? verified.row : null;
 }
 
 function forgetFigmaPackageVerifiedReads(projectId) {
@@ -20785,7 +20809,8 @@ async function readFigmaScanOutcome({
       tier1Mode: (fileKey) => getFigmaTier1Mode(fileKey),
       keepsVersionNote,
       background,
-      verifiedRow: (primaryKey, scopeKey) => getFigmaPackageVerifiedRow(projectId, primaryKey, scopeKey),
+      verifiedRow: (...key) => getFigmaPackageVerifiedRow(projectId, ...key),
+      readSequence,
     });
     let readingReported = false;
 
@@ -38627,7 +38652,8 @@ end if`;
             figmaPackageTransferBlocks.delete(projectId);
           }
           if (renderRows) {
-            rememberFigmaPackageVerifiedReads(projectId, figmaScanResult.scopeEntries, prePackageDecisions, prePackageReadSequence);
+            rememberFigmaPackageVerifiedReads(projectId, figmaScanResult.scopeEntries, prePackageDecisions,
+              prePackageReadSequence, freshPackageSummaries);
           }
           const clearedRateLimit = clearFigmaRateLimitState(projectId);
           if (clearedRateLimit) sendToRenderer('project:updated', { projectId });
