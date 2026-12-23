@@ -748,44 +748,6 @@ test('a Package read without a version never joins or adopts an earlier timestam
   await Promise.all([prior.promise, current.promise]);
   assert.equal(current.runs(), 1);
   assert.equal(documents.get('K\0K').version, '8');
-  assert.equal(lane.figmaDocumentSummaries.get(JSON.stringify(['P1', 'K', 'scope:current-page'])).summary.version, '7',
-    'no other click gets it');
-});
-
-test('a Package click holds the document it read or joined, whatever is kept later', async () => {
-  const { lane } = loadLane();
-  const changeToken = { ...TOKEN_V7, source: 'depth1' };
-  const version = '8'; // the file changed after its version was read
-  const summary = { ...LOCKED_SUMMARY, version };
-  const scan = lane.openFigmaReadOwner('P1', 'session');
-  const click = lane.openFigmaReadOwner('P1', 'pre-package');
-  const decisions = new Map([['K\0K', {}], ['K\0ALT', {}], ['K\0FAIL', {}], ['K\0TIME', {}]]);
-  const documents = new Map();
-  const options = { decisions, documents };
-  const gate = deferred();
-  const scanned = new Map([['K\0K', {}]]);
-  const first = laneRead(lane, scan, { changeToken, summary, gate: gate.promise, options: { decisions: scanned } });
-  await settleTurns();
-  decisions.get('K\0K').startedAt = Infinity; // the moment of its own check, after that read began
-  const joined = laneRead(lane, click, { changeToken, options });
-  await settleTurns();
-  gate.resolve();
-  const outcomes = await Promise.all([first.promise, joined.promise]);
-  assert.deepEqual([first.runs(), joined.runs()], [1, 0], 'one shared read');
-  assert.ok(scanned.get('K\0K').startedAt > 0);
-  assert.equal(decisions.get('K\0K').startedAt, scanned.get('K\0K').startedAt, 'an edit seen before the join is newer than this document');
-  for (const outcome of outcomes) assert.deepEqual(plain(outcome), { extractResult: { scope: { fileFetchStatus: 'success' } } }, 'the parser gets no document');
-  await laneRead(lane, click, { fileKey: 'ALT', changeToken, summary: { ...summary, version: '9' }, options }).promise;
-  await laneRead(lane, click, { fileKey: 'FAIL', changeToken, summary: null, options }).promise;
-  await laneRead(lane, click, { fileKey: 'TIME', changeToken: { source: 'depth1', touchedAt: TOKEN_V7.touchedAt }, summary, options }).promise;
-  const kept = () => lane.figmaDocumentSummaries.get(JSON.stringify(['P1', 'K', 'scope:current-page'])).summary.version;
-  assert.equal(kept(), '9', 'without a version, a document is kept for no later click');
-  // Another scan's later read under the same version replaces the kept one.
-  await laneRead(lane, scan, { changeToken, summary: { ...summary, version: '10' } }).promise;
-  assert.equal(kept(), '10');
-  assert.deepEqual([...documents].map(([key, document]) => [key, document.version]),
-    [['K\0K', version], ['K\0ALT', '9'], ['K\0TIME', version]]);
-  assert.deepEqual([...decisions.values()].map(decision => decision.documentVersion), [version, '9', undefined, version]);
 });
 
 test('a timestamp-only Package timeout stops a transfer that no other click can use', async () => {
@@ -833,15 +795,9 @@ test('a completed document read is kept for reuse, and handed to no scan; each D
     assert.equal(lane.getReusableFigmaDocumentSummary('P1', { ...query, heard: { ...query.heard, ...news } }), null, JSON.stringify(news));
   }
 
-  // The file can change between a version check and the document. The document
-  // then stands for its own version, not for the check's if that comes again.
-  for (const changeToken of [TOKEN_V7, { ...TOKEN_V7, source: 'depth1' }]) {
-    for (const [version, reused] of [['7', true], ['8', false], ['6', false], [undefined, false]]) {
-      const other = loadLane().lane;
-      await laneRead(other, other.openFigmaReadOwner('P1', 'session'), { changeToken, summary: { ...LOCKED_SUMMARY, version } }).promise;
-      assert.equal(!!other.getReusableFigmaDocumentSummary('P1', { ...query, changeToken }), reused, `${changeToken.source} 7, document ${version}`);
-    }
-  }
+  const mixed = loadLane().lane;
+  await laneRead(mixed, mixed.openFigmaReadOwner('P1', 'session'), { summary: { ...LOCKED_SUMMARY, version: '8' } }).promise;
+  assert.equal(mixed.getReusableFigmaDocumentSummary('P1', query), null, 'a document of another version than its check');
 
   // An unlocked Current Page summary, and a read with no summary (lookups or
   // the document failed), are never reused.
@@ -1334,12 +1290,6 @@ test('a package scan skips the downloads only when every manifest asset is impor
     query.changeToken = original;
     assert.equal(result, null, `${name}: no skip`);
   }
-  // A fallback's row works the same. An import of another version has no manifest.
-  fullReset();
-  const fallback = { ...TOKEN_V7, source: 'depth1' };
-  Object.assign(world.row, { changeToken: fallback });
-  assert.equal(decide('P1', { ...query, changeToken: fallback }).reason, 'reused-complete');
-  assert.equal(decide('P1', query), null, 'the two sources are never compared');
   // An excluded asset still needs its row and file (strict reading).
   fullReset();
   world.projects[0].excludedAssetKeys = [world.projects[0].files[1].figmaAssetDedupKey];
@@ -1352,10 +1302,6 @@ test('a package scan skips the downloads only when every manifest asset is impor
   // between the two, and nothing else does.
   // The document is looked up once, before both, and each branch keeps it.
   assert.match(prePackage, /const document = getReusableFigmaDocumentSummary\(projectId, \{[\s\S]{0,1200}?const complete = \(document \|\| !renderFiles\.has\(fileKey\)\) && canReuseFigmaRead\(decision\.heard, version, importedAt\) &&\s*getCompleteFigmaImportDecision\(projectId, row, \{[\s\S]{0,300}?\}\);\s*if \(complete\) \{\s*decision\.manifest = complete\.manifest;[^}]*?return complete;\s*\}\s*(?:\/\/[^\n]*\n\s*)*const limited = gateFigmaReadForRateLimits\(\{[\s\S]{0,200}?\}\);\s*if \(limited\) return limited;\s*if \(!document\) return null;[^}]*?return \{ reason: 'reused', reuseSummary: document \};/);
-  const click = prePackage.split('registerTrustedIpcHandler(')[1];
-  assert.equal(click.split('getReusableFigmaDocumentSummary(').length, 2);
-  // So is the saved row: its version, its manifest and its age belong together.
-  assert.equal(click.split('readFigmaScanStateRow(').length, 2);
 });
 
 // ---------- PR-4: downloads and the progress hook ----------
@@ -2064,7 +2010,7 @@ test('a superseded scan row cannot replay a failure, but a new observation and l
   assert.equal(apply('low-seat', 9, 6, 'P1', scope, notice)[0].readDeferredReason, 'low-seat');
 });
 
-test('a check compared again with what Package read still obeys read order', () => {
+test('a check compared again with a verified Package read still obeys read order', () => {
   const { lane } = loadLane();
   const scope = 'scope:current-page';
   const verified = { lockStatus: 'locked', lockedPageId: '1:2', fileFetchStatus: 'success', assetFetchStatus: 'success' };

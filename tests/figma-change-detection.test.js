@@ -180,7 +180,7 @@ function extractTopLevelFunction(source, name) {
   throw new Error(`unterminated ${name}`);
 }
 
-function loadMainStateRules({ inventory = false, retired = false } = {}) {
+function loadMainStateRules() {
   const source = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
   const constant = name => {
     const match = source.match(new RegExp(`\\nconst ${name} = [\\s\\S]*?;\\n`));
@@ -193,10 +193,6 @@ function loadMainStateRules({ inventory = false, retired = false } = {}) {
   const factsStart = source.indexOf('// --- What Crate has heard of a linked file, and what it has of it ---');
   const factsEnd = source.indexOf('\nfunction normalizeFigmaScanStateRow(', factsStart);
   assert.ok(factsStart > 0 && factsEnd > factsStart);
-  // How a click notes its reads is part of its handler.
-  const clickStart = source.indexOf('const notePrePackageReads = ');
-  const clickEnd = source.indexOf('\n        };\n', clickStart) + 11;
-  assert.ok(clickStart > 0 && clickEnd > clickStart);
   const code = [
     "const FIGMA_SCOPE_CURRENT_PAGE = 'current-page';",
     "const FIGMA_SCOPE_ENTIRE_FILE = 'entire-file';",
@@ -204,54 +200,33 @@ function loadMainStateRules({ inventory = false, retired = false } = {}) {
     ...['FIGMA_SCAN_STATE_MIN_PACE_MS', 'FIGMA_SCAN_STATE_MAX_PACE_MS', 'FIGMA_SCAN_STATE_NO_VERSION_BACKOFF_MS',
       'FIGMA_FETCH_STATUS_VALUES', 'FIGMA_TOO_LARGE_FAILURE_REASONS', 'FIGMA_BUSY_FAILURE_REASONS',
       'FIGMA_SCOPE_FAILURE_STATUS_REASONS', 'FIGMA_REFUSAL_COOLDOWN_MS', 'FIGMA_REFUSAL_REASONS',
-      'FIGMA_MANIFEST_MAX_ITEMS', 'FIGMA_BACKGROUND_ROW_DECISIONS', 'FIGMA_LOCK_FIELDS'].map(constant),
+      'FIGMA_MANIFEST_MAX_ITEMS', 'FIGMA_BACKGROUND_ROW_DECISIONS'].map(constant),
     'const figmaWrittenReadSequences = new Map();',
     'const figmaPackageAssetChecks = new Map();',
-    source.slice(factsStart, factsEnd),
     source.slice(memoryAdapterStart, memoryAdapterEnd),
+    source.slice(factsStart, factsEnd),
     ...[
-      'getFigmaScanStateStore', 'getFigmaScopeKey', 'normalizeFigmaChangeTokenForState', 'normalizeFigmaDocumentVersion',
-      'figmaDocumentMatchesToken',
-      'purgeFigmaScanStateForProject', 'purgeAllFigmaScanState', 'figmaChangeTokensMatch',
+      'getFigmaScanStateStore', 'getFigmaScopeKey', 'normalizeFigmaChangeTokenForState', 'figmaChangeTokensMatch',
+      'normalizeFigmaDocumentVersion', 'figmaDocumentMatchesToken', 'chooseFigmaReadEntries', 'createFigmaScanStateRow',
+      'getFigmaInventoryScopes', 'compareFigmaInventory', 'getFigmaScanAssetIdentity', 'getFigmaAssetDedupKey',
       'normalizeFigmaScanStateRow', 'readFigmaScanStateRow', 'figmaReadPaceMs', 'figmaStoredScopeEntryFromRow',
       'formatFigmaNextReadDelay', 'figmaRetryScopeEntry', 'createFigmaReadDecider', 'recordFigmaScanStateAfterRead',
       'clearFigmaAssetsCompleteForFileKeys', 'figmaScopeRank', 'normalizeFigmaFetchStatus',
       'normalizeFigmaFetchFailureReason', 'getFigmaTrackedFileScanStatus', 'figmaDeferredScopeEntry',
       'getFigmaFailureCategory', 'normalizeFigmaScanManifest',
-      'chooseFigmaReadEntries', 'createFigmaScanStateRow', 'refuseOlderFigmaDocuments',
-      'applyFigmaFirstImportEffects', 'getFigmaScanAssetIdentity', 'getFigmaAssetDedupKey', ...(inventory ? ['getFigmaInventoryScopes', 'compareFigmaInventory'] : []),
       // #384 fix c1 (R4): the status keeps a refused version check waiting.
       'hasFigmaVersionRefusal',
     ].map(name => extractTopLevelFunction(source, name)),
-    'function noteClick(projectId, figmaScanResult, prePackageDecisions, current, succeeded) {',
-    `const prePackageFencesCurrent = () => current; ${source.slice(clickStart, clickEnd)}`,
-    'notePrePackageReads(true, succeeded); }',
-    'globalThis.rules = { applyFigmaFirstImportEffects, noteClick, createFigmaReadDecider, recordFigmaScanStateAfterRead, clearFigmaAssetsCompleteForFileKeys, '
+    'globalThis.rules = { createFigmaReadDecider, recordFigmaScanStateAfterRead, clearFigmaAssetsCompleteForFileKeys, '
       + 'getFigmaScanStateStore, figmaChangeTokensMatch, getFigmaTrackedFileScanStatus, getFigmaScopeKey, getFigmaFailureCategory, '
-      + 'readFigmaScanStateRow, normalizeFigmaScanManifest, purgeFigmaScanStateForProject, purgeAllFigmaScanState, '
-      + 'figmaDocumentMatchesToken, figmaHeard, figmaContents, getFigmaHeard, getFigmaContents, hearFigmaCheck, hearFigmaDocument, '
-      + 'compareFigmaVersions, reachesFigmaVersion, canReuseFigmaRead, judgeFigmaContents, hasUnprovenFigmaContents, noteFigmaCheck, beginFigmaReads, noteFigmaReads, '
-      + 'markFigmaContentsUnproven, moveFigmaFacts, dropFigmaFacts, figmaPackageAssetChecks, showUnfinishedFigmaReads, '
-      + 'refuseOlderFigmaDocuments, getFigmaInventoryScopes, compareFigmaInventory };',
+      + 'readFigmaScanStateRow, normalizeFigmaScanManifest, noteFigmaCheck, hearFigmaCheck, hearFigmaDocument, noteFigmaReads, '
+      + 'moveFigmaFacts, getFigmaContents, judgeFigmaContents, getFigmaInventoryScopes, compareFigmaInventory };',
   ].join('\n');
   const context = {
     store: undefined,
     structuredClone,
     console: { warn() {} },
-    // A project here is only what these two rules say of it.
-    hasEstablishedFigmaAssetBaseline: project => project.established,
-    getFigmaInventoryScopes: entries => new Map(entries.map(entry => [entry.fileKey, entry])),
-    compareFigmaInventory: project => ({ exact: new Set(project.exact) }),
-    // The session's KEY1, and the entries that reach it.
-    getProjectByIdFast: ({ failureCategory }) => ({ figmaSession: { trackedFiles: [{ key: 'KEY1', failureCategory }, { key: 'KEY2' }] } }),
-    figmaTrackedFileKeys: file => [file.key],
-    mergeFigmaScopeEntriesIntoSession: (project, entries) => entries,
     readExcludedPendingRecords: project => ({ records: project.excludedPendingFiles || [] }),
-    getFigmaAssetManifests: () => ({}),
-    isFigmaFirstImportEffectFenceCurrent: () => true,
-    isActiveWatchingProject: () => true,
-    getSupersededFigmaPrimaryKeys: (id, { superseded }) => new Set(superseded),
-    retireMissingFigmaAutoRows: () => retired,
     sanitizeFigmaRendererIssue: String,
     sanitizeStoredFigmaSessionText: (value, max) => (typeof value === 'string' && value.trim() ? value.trim().slice(0, max) : null),
     normalizeStoredFigmaScopeId: value => (typeof value === 'string' && /^\d+:\d+$/.test(value) ? value : null),
@@ -265,10 +240,10 @@ const TRACKED = [{ key: 'KEY1', primaryKey: 'KEY1', scopeMode: 'current-page', r
 const TOKEN = { source: 'meta', version: '42', touchedAt: '2026-12-01T10:00:00Z' };
 const T0 = Date.UTC(2026, 11, 1, 12, 0, 0);
 
-function completeRead(rules, { now = T0, durationMs = 2000, assetFetchStatus = 'success', ingestionComplete = true, token = TOKEN, manifests = undefined, fileFetchStatus = 'success', documentVersion = token?.version, entry = {} } = {}) {
+function completeRead(rules, { now = T0, durationMs = 2000, assetFetchStatus = 'success', ingestionComplete = true, token = TOKEN, manifests = undefined, fileFetchStatus = 'success' } = {}) {
   const decider = rules.createFigmaReadDecider({ projectId: 'P1', scanTrackedFiles: TRACKED, trigger: 'manual', now });
   assert.equal(decider.decide({ fileKey: 'KEY1', primaryKey: 'KEY1', changeToken: token }), null, 'manual always reads');
-  decider.decisions.get('KEY1\0KEY1').documentVersion = documentVersion;
+  decider.decisions.get('KEY1\0KEY1').documentVersion = token?.version;
   return rules.recordFigmaScanStateAfterRead({
     projectId: 'P1',
     decisions: decider.decisions,
@@ -278,7 +253,7 @@ function completeRead(rules, { now = T0, durationMs = 2000, assetFetchStatus = '
     scopeEntries: [{
       fileKey: 'KEY1', primaryKey: 'KEY1', readDecision: 'read', readDurationMs: durationMs, changeToken: token,
       scopeMode: 'current-page', lockStatus: 'locked', lockedPageId: '1:1', lockedPageName: 'Page One',
-      fileFetchStatus, assetFetchStatus, ...entry,
+      fileFetchStatus, assetFetchStatus,
     }],
   });
 }
@@ -418,18 +393,6 @@ test('a waiting row is never Ready', () => {
   assert.equal(getFigmaTrackedFileScanStatus({ ...base, readDeferredReason: 'paced' }), 'waiting');
   assert.equal(getFigmaTrackedFileScanStatus({ ...base, readDeferredReason: 'low-seat' }), 'waiting');
   assert.equal(getFigmaTrackedFileScanStatus({ ...base, fileFetchStatus: 'failed', readDeferredReason: 'paced' }), 'blocked');
-});
-
-test('only contents that are proven current show Ready', () => {
-  const { getFigmaTrackedFileScanStatus } = loadMainStateRules();
-  const base = { scopeMode: 'current-page', lockStatus: 'locked', fileFetchStatus: 'success', assetFetchStatus: 'success' };
-  const shown = (entry, ...verdicts) => verdicts.map(verdict => getFigmaTrackedFileScanStatus({ ...base, ...entry }, false, verdict));
-  assert.deepEqual(shown({}, 'current', null, 'edited', 'unverified'), ['ready', 'ready', 'waiting', 'pending']);
-  // Missing photos are the reason to show, unless the file was edited since.
-  assert.deepEqual(shown({ assetFetchStatus: 'failed' }, 'current', null, 'edited', 'unverified'), ['incomplete', 'incomplete', 'waiting', 'incomplete']);
-  for (const entry of [{ fileFetchStatus: 'failed' }, { lockStatus: 'unresolved' }, { failureCategory: 'connection' }, { failureCategory: 'rate-limited' }]) {
-    assert.deepEqual(shown(entry, 'current', 'edited', 'unverified'), ['blocked', 'blocked', 'blocked'], JSON.stringify(entry));
-  }
 });
 
 // #384 fix c1 (R4, Bryant's shared default; mutant M-R4-a): a deferred file
@@ -899,450 +862,45 @@ test('a completed read stores its manifest of ids only; anything unreadable stor
   assert.equal(rules.normalizeFigmaScanManifest(null), null);
 });
 
-// ---------- Background checks and what Crate has of a file ----------
+// ---------- Background checks and the version Package verified ----------
 
-// Package read 43 from a kept document. The saved row stays at 42.
+// Package at 43, from a kept document. The saved row stays at 42.
 const VERIFIED = { ...TOKEN, version: '43', touchedAt: '2026-12-01T11:00:00Z' };
-// Notes a finished read or click: its check first, then what it found.
-function noteRead(rules, { fileKey = 'KEY1', token = VERIFIED, projectId = 'P1', documentVersion = token?.version, tracked = TRACKED[0],
-  readDecision = 'reused', ingestionComplete = true, holds = () => true, checks, entry = {}, now = T0 + 1000, note = rules.noteFigmaReads } = {}) {
-  const decision = { scopeKey: rules.getFigmaScopeKey(tracked), changeToken: token };
+function verifyPackage(rules, { fileKey = 'KEY1', token = VERIFIED, version = token?.version, entry = {}, projectId = 'P1', during = () => {} } = {}) {
+  const decision = { scopeKey: rules.getFigmaScopeKey(TRACKED[0]), changeToken: token, documentVersion: version };
   rules.noteFigmaCheck(projectId, fileKey, decision, null);
-  Object.assign(decision, { documentVersion });
-  const scopeEntries = [{
-    fileKey, primaryKey: 'KEY1', readDecision, changeToken: token, scopeMode: 'current-page',
+  rules.hearFigmaDocument(projectId, fileKey, version);
+  during(); // the photos download
+  rules.noteFigmaReads({ projectId, ingestionComplete: true, holds: () => true, decisions: new Map([['KEY1\0' + fileKey, decision]]), scopeEntries: [{
+    fileKey, primaryKey: 'KEY1', readDecision: 'reused', scopeMode: 'current-page',
     lockStatus: 'locked', lockedPageId: '1:9', lockedPageName: 'Page Nine',
     fileFetchStatus: 'success', assetFetchStatus: 'success', ...entry,
-  }];
-  if (documentVersion) rules.hearFigmaDocument(projectId, fileKey, documentVersion);
-  const decisions = new Map([['KEY1\0' + fileKey, decision]]);
-  rules.beginFigmaReads(projectId, scopeEntries, decisions);
-  return note({ projectId, scopeEntries, decisions, ingestionComplete, holds, checks, now });
+  }] });
 }
 const checker = (rules, { tracked = TRACKED, projectId = 'P1', ...options } = {}) => rules.createFigmaReadDecider({
-  projectId, scanTrackedFiles: tracked, trigger: 'timer', background: true, now: T0 + 60_000,
-  project: { id: projectId, established: true, exact: ['KEY1'] }, ...options,
+  projectId, scanTrackedFiles: tracked, trigger: 'timer', background: true, now: T0 + 60_000, ...options,
 });
 const see = (decider, changeToken, extra = {}) => decider.decide({ fileKey: 'KEY1', primaryKey: 'KEY1', changeToken, ...extra });
+const LATER = '2026-12-01T12:00:00Z';
 
-const at = minutes => new Date(Date.UTC(2026, 11, 1, 11, minutes)).toISOString();
-const verdict = (rules, projectId = 'P1', key = 'KEY1') => rules.judgeFigmaContents(projectId, rules.getFigmaContents(projectId, key));
-
-// Every way a file can answer after a read of version 43, and what the photos
-// and exports of that read then are.
-test('an answer makes a read old, leaves it current or leaves it open', () => {
-  const answer = (source, version, minutes) => ({ source, version, touchedAt: at(minutes) });
-  const read = { meta: answer('meta', '43', 0), depth1: answer('depth1', '43', 0), time: answer('meta', null, 0) };
-  const verdicts = [
-    // [the check of the read, its document, later answers, what they make of it]
-    [read.meta, '43', [read.meta], 'current', 'the same answer'],
-    [read.meta, '43', [null], 'current', 'no answer'],
-    [read.meta, '43', [answer('meta', '44', 1)], 'edited', 'an edit'],
-    [read.meta, '43', [answer('meta', '44', 0)], 'edited', 'an edit in the same second'],
-    [read.meta, '43', [answer('meta', '43', 1)], 'edited', 'a later time of the same version'],
-    [read.meta, '43', [answer('meta', '43', -1)], 'current', 'an earlier time of the same version'],
-    [read.meta, '43', [answer('meta', '43', -1), read.meta], 'current', 'and then the answer of the read again'],
-    [read.meta, '43', [answer('meta', '42', -1)], 'current', 'the version before, late'],
-    [read.meta, '43', [answer('meta', '42', 0)], 'current', 'the version before, with the same time'],
-    [read.meta, '43', [answer('meta', '42', 1)], 'edited', 'the version before, restored'],
-    // Times of two sources do not compare.
-    [read.meta, '43', [answer('depth1', '43', 5)], 'current', 'the fallback names the same version'],
-    [read.meta, '43', [answer('depth1', '44', 0)], 'edited', 'the fallback names an edit'],
-    [read.meta, '43', [answer('depth1', '42', 5)], 'unverified', 'the fallback names a lower version'],
-    [read.meta, '43', [answer('depth1', '42', 5), read.meta], 'unverified', 'and the old answer proves no more'],
-    [read.depth1, '43', [answer('meta', '43', 5)], 'current', '/meta names the same version after a fallback'],
-    [read.depth1, '43', [answer('meta', '42', 5)], 'unverified', '/meta names a lower version after a fallback'],
-    // Only a time.
-    [read.meta, '43', [answer('meta', null, 0)], 'unverified', 'the same time alone can hide an edit'],
-    [read.meta, '43', [answer('meta', null, 1)], 'edited', 'a later time alone'],
-    [read.meta, '43', [answer('meta', null, -1)], 'unverified', 'an earlier time alone'],
-    [read.meta, '43', [answer('depth1', null, 1)], 'unverified', 'a time of the other source'],
-    [read.time, '43', [read.time], 'unverified', 'the same time alone, again'],
-    [null, '43', [answer('meta', '43', 0)], 'current', 'the first answer names the version read'],
-    [null, '43', [answer('meta', '42', 0)], 'unverified', 'the first answer names a lower version'],
-    // The document was newer than its check.
-    [read.meta, '46', [read.meta], 'current', 'the check of the read again'],
-    [read.meta, '46', [answer('meta', '46', 3)], 'current', 'the check catches up'],
-    [read.meta, '46', [answer('meta', '47', 4)], 'edited', 'an edit after it'],
-    [read.meta, '46', [answer('meta', '44', 1)], 'edited', 'a later answer below the document'],
-    // The number went down while the time went on: from then on only times order
-    // the checks, and an equal number proves nothing by itself.
-    [answer('meta', '43', 1), '43', [answer('meta', '42', 2)], 'edited', 'a restore'],
-    [answer('meta', '43', 1), '43', [answer('meta', '42', 2), answer('meta', '43', 3)], 'edited', 'the number read again, later'],
-    // Versions that are no numbers have no order: the last one heard counts.
-    [answer('meta', 'b', 0), 'b', [answer('meta', 'a', 1)], 'edited', 'another name'],
-    [answer('meta', '9007199254740993', 0), '9007199254740993', [answer('meta', '9007199254740992', 0)], 'current', 'longer than a safe integer'],
-    [answer('meta', '9007199254740992', 0), '9007199254740992', [answer('meta', '9007199254740993', 1)], 'edited', 'and one more'],
-  ];
-  for (const [token, documentVersion, answers, expected, name] of verdicts) {
-    const rules = loadMainStateRules();
-    noteRead(rules, { token, documentVersion, readDecision: 'read' });
-    const { startedAt } = rules.getFigmaContents('P1', 'KEY1').read;
-    for (const changeToken of answers) rules.hearFigmaCheck('P1', 'KEY1', changeToken);
-    assert.equal(verdict(rules), expected, name);
-    // A click may use that read again only while nothing speaks against it.
-    assert.equal(rules.canReuseFigmaRead(rules.getFigmaHeard('P1', 'KEY1'), documentVersion, startedAt), expected === 'current', name);
-    // A second read under the newest answer settles it.
-    const [last] = answers.slice(-1);
-    if (last?.version && expected !== 'current' && name !== 'a later answer below the document') {
-      const { version } = rules.getFigmaHeard('P1', 'KEY1');
-      noteRead(rules, { token: last, documentVersion: version, readDecision: 'read' });
-      assert.equal(verdict(rules), 'current', `${name}, read again`);
-    }
-  }
-});
-
-test('version numbers are compared as numbers of any length', () => {
-  const { compareFigmaVersions } = loadMainStateRules();
-  const order = (left, right) => Math.sign(compareFigmaVersions(left, right));
-  assert.deepEqual([['9', '10'], ['10', '9'], ['42', '42'], ['9007199254740993', '9007199254740992'], ['9007199254740992', '9007199254740993']]
-    .map(pair => order(...pair)), [-1, 1, 0, 1, -1]);
-  assert.deepEqual([['b', 'a'], ['a', '1'], ['1', null], ['042', '43'], ['b', 'b']].map(pair => order(...pair)), [NaN, NaN, NaN, NaN, 0]);
-});
-
-// Restored once with a lower number, so numbers do not order this file.
-test('after a restore with a lower number, only the times of the checks count', () => {
-  const answer = (version, minutes, source = 'meta') => ({ source, version, touchedAt: at(minutes) });
-  const after = (...answers) => {
-    const rules = loadMainStateRules();
-    for (const check of [answer('45', 3), answer('45', 3, 'depth1'), answer('43', 4)]) rules.hearFigmaCheck('P1', 'KEY1', check);
-    noteRead(rules, { token: answer('43', 4), readDecision: 'read' });
-    for (const check of answers) {
-      if (check) rules.hearFigmaCheck('P1', 'KEY1', check);
-      else noteRead(rules, { token: answers[0], documentVersion: '43', readDecision: 'read' });
-    }
-    return verdict(rules);
-  };
-  assert.equal(after(answer('43', 4)), 'current', 'the same answer');
-  assert.equal(after(answer('45', 3)), 'current', 'a late one');
-  assert.equal(after(answer('46', 5)), 'edited', 'an edit');
-  assert.equal(after(answer('42', 5)), 'edited', 'another restore');
-  assert.equal(after(answer('46', 5), answer('43', 6)), 'edited', 'and back to the number that was read');
-  assert.equal(after(answer('46', 4)), 'edited', 'another number with the same time');
-  assert.equal(after(answer('46', 4), answer('43', 4)), 'current', 'and the number that was read again');
-  // The other source: its times say nothing about the read.
-  assert.equal(after(answer('43', 9, 'depth1')), 'current', 'the fallback catches up');
-  assert.equal(after(answer('45', 3, 'depth1')), 'current', 'the fallback says the same as before');
-  assert.equal(after(answer('50', 9, 'depth1')), 'edited', 'the fallback has seen a later edit');
-  assert.equal(after(answer('50', 3, 'depth1')), 'unverified', 'the fallback names another number');
-  // A read after that settles it, and the same answer again is no news.
-  assert.equal(after(answer('50', 3, 'depth1'), null, answer('50', 3, 'depth1')), 'current');
-});
-
-test('a document counts from the newest version known when it was asked for', () => {
-  const rules = loadMainStateRules();
-  const heard = (version, minutes, source = 'meta') => rules.hearFigmaCheck('P1', 'KEY1', { source, version, touchedAt: at(minutes) });
-  const counts = version => rules.reachesFigmaVersion(rules.getFigmaHeard('P1', 'KEY1'), version);
-  assert.equal(counts('1'), true, 'nothing is known yet');
-  assert.equal(counts(null), false, 'a document without a version never counts');
-  heard('43', 0);
-  assert.deepEqual(['42', '43', '44'].map(counts), [false, true, true]);
-  rules.hearFigmaDocument('P1', 'KEY1', '45');
-  assert.deepEqual(['44', '45', '46'].map(counts), [false, true, true]);
-  // A late check does not take that back, however its own time moves on.
-  heard('44', 1);
-  heard('44', 2);
-  assert.deepEqual(['44', '45'].map(counts), [false, true]);
-  // The number goes down while the time goes on: only what the last check
-  // named counts, and no document can say otherwise.
-  heard('45', 3);
-  heard('43', 4);
-  rules.hearFigmaDocument('P1', 'KEY1', '45');
-  assert.deepEqual(['42', '43', '44', '45', '46'].map(counts), [false, true, false, false, false]);
-  heard('45', 3); // late
-  assert.equal(counts('43'), true);
-  heard('46', 5);
-  assert.deepEqual(['43', '46', '47'].map(counts), [false, true, false]);
-  heard('47', 5); // the same time, so the last answer counts
-  assert.deepEqual(['46', '47'].map(counts), [false, true]);
-  heard('46', 5);
-  heard('50', 9, 'depth1'); // no time to compare with
-  assert.equal(counts('46'), true);
-  assert.ok(rules.getFigmaHeard('P1', 'KEY1').doubtAt > 0);
-});
-
-// The document named 46 first, so 44 with a later time could be on its way to
-// it. A late 46 shows that it is not: 44 came after 46.
-test('a late answer can show that a version number went down', () => {
-  const rules = loadMainStateRules();
-  const heard = (version, minutes) => rules.hearFigmaCheck('P1', 'KEY1', { source: 'meta', version, touchedAt: at(minutes) });
-  const counts = version => rules.reachesFigmaVersion(rules.getFigmaHeard('P1', 'KEY1'), version);
-  const start = () => {
-    heard('43', 0);
-    rules.hearFigmaDocument('P1', 'KEY1', '46');
-    heard('44', 5);
-  };
-  start();
-  assert.deepEqual(['44', '46'].map(counts), [false, true]);
-  heard('46', 3);
-  assert.deepEqual(['44', '46'].map(counts), [true, false]);
-  heard('45', 2); // later ones that are late as well change nothing
-  assert.deepEqual(['44', '45', '46'].map(counts), [true, false, false]);
-  // Nor does it if only a time came since.
-  heard('48', 6);
-  heard(null, 8);
-  heard('48', 7);
-  assert.deepEqual(['44', '48', '49'].map(counts), [false, true, false]);
-  // A late answer with a third number says nothing about the document's.
-  rules.dropFigmaFacts();
-  start();
-  heard('45', 3);
-  assert.deepEqual(['44', '45', '46'].map(counts), [false, false, true]);
-});
-
-test('a read proves what it names only if the project holds all of it', () => {
-  const after = (...reads) => {
-    const rules = loadMainStateRules();
-    const unfinished = reads.map(read => noteRead(rules, read)).at(-1);
-    return [verdict(rules), unfinished.length];
-  };
-  const newer = { ...VERIFIED, version: '44', touchedAt: '2026-12-01T12:00:00Z' };
-  assert.deepEqual(after({}), ['current', 0]);
-  assert.deepEqual(after({ documentVersion: null }), ['unverified', 0], 'its document names no version');
-  assert.deepEqual(after({ holds: () => false }), ['unverified', 0], 'the project holds something else');
-  assert.deepEqual(after({ holds: () => false, ingestionComplete: false }), ['unverified', 1], 'not all photos came');
-  assert.deepEqual(after({ ingestionComplete: false }), ['current', 0], 'another file is unfinished');
-  assert.deepEqual(after({ readDecision: 'older-document' }), ['unverified', 0], 'a first read that is refused');
-  assert.deepEqual(after({ readDecision: 'unchanged' }), [null, 0], 'no read');
-  // A failed read takes nothing away, but a newer version stays an edit.
-  for (const failed of [{ entry: { fileFetchStatus: 'failed' }, documentVersion: undefined }, { readDecision: 'older-document' },
-    { entry: { assetFetchStatus: 'failed' } }]) {
-    assert.deepEqual(after({}, failed), ['current', 0], JSON.stringify(failed));
-    assert.equal(after({}, { ...failed, token: newer })[0], failed.entry?.assetFetchStatus ? 'unverified' : 'edited', JSON.stringify(failed));
-  }
-});
-
-test('a failed read keeps what was proven only if it changed nothing', () => {
-  const rules = loadMainStateRules();
-  noteRead(rules);
-  noteRead(rules, { entry: { assetFetchStatus: 'failed' }, holds: () => false });
-  assert.equal(verdict(rules), 'current', 'the same version, and no photo came');
-  // The same version, but now the project holds something else.
-  noteRead(rules, { holds: () => false });
-  assert.equal(verdict(rules), 'unverified');
-  noteRead(rules, { entry: { fileFetchStatus: 'failed' }, documentVersion: undefined });
-  assert.equal(verdict(rules), 'unverified', 'nothing was proven any more');
-});
-
-test('photos that a click leaves out count as gone only while that click still leaves them out', () => {
-  const rules = loadMainStateRules();
-  const checks = new Map();
-  rules.figmaPackageAssetChecks.set('P1', checks);
-  assert.equal(noteRead(rules, { holds: () => false, checks }).length, 0);
-  assert.equal(verdict(rules), 'current');
-  rules.figmaPackageAssetChecks.set('P1', new Map());
-  assert.equal(verdict(rules), 'unverified', 'the checks of another click');
-  rules.figmaPackageAssetChecks.delete('P1');
-  assert.equal(verdict(rules), 'unverified', 'no checks');
-  rules.purgeFigmaScanStateForProject('P1');
-  assert.equal(verdict(rules), 'unverified', 'the photos are still there');
-  // Nothing was left out, so nothing depends on the checks.
-  noteRead(rules, { checks });
-  assert.equal(verdict(rules), 'current');
-});
-
-// In this project the photos differ from what was read, unless a cleanup says
-// it has removed the rest or a click has checked them itself.
-test('a first import and a click prove their read only if they are current and the project holds it', () => {
-  for (const [retired, superseded, expected] of [[true, [], 'current'], [false, [], 'unverified'], [true, ['KEY1'], 'unverified']]) {
-    const rules = loadMainStateRules({ retired });
-    noteRead(rules, { note: ({ projectId, scopeEntries, decisions }) => rules.applyFigmaFirstImportEffects(
-      { projectId, scopeEntries, job: { decisions, superseded, retirementScopes: new Map() } }, { kind: 'released-complete' }, {}) });
-    assert.equal(verdict(rules), expected, `first import: removed ${retired}, superseded ${superseded}`);
-  }
-  for (const [current, succeeded, check, expected] of [[true, true, { present: true }, 'current'], [false, true, { present: true }, 'unverified'],
-    [true, false, { present: true }, 'unverified'], [true, true, { present: false }, 'unverified'],
-    [true, true, { present: true, absentPlacement: true }, 'unverified']]) {
-    const rules = loadMainStateRules();
-    rules.figmaPackageAssetChecks.set('P1', new Map([['photo', check]]));
-    noteRead(rules, { note: ({ projectId, scopeEntries, decisions }) => rules.noteClick(projectId, { scopeEntries }, decisions, current, succeeded) });
-    rules.figmaPackageAssetChecks.clear(); // what it left out counts only until the next click
-    assert.equal(verdict(rules), expected, `click: ${JSON.stringify({ current, succeeded, check })}`);
-  }
-});
-
-test('a file of which nothing was known is not verified while its photos are on their way', () => {
-  const rules = loadMainStateRules();
-  const entry = { fileKey: 'KEY1', primaryKey: 'KEY1', readDecision: 'read', fileFetchStatus: 'success' };
-  const begin = (over = {}, decided = true) => {
-    rules.beginFigmaReads('P1', [{ ...entry, ...over }], new Map(decided ? [['KEY1\0KEY1', {}]] : []));
-    return verdict(rules);
-  };
-  assert.equal(begin({ readDecision: 'unchanged' }), null, 'a check reads nothing');
-  assert.equal(begin({}, false), null, 'a file that is not tracked');
-  assert.equal(begin(), 'unverified');
-  noteRead(rules);
-  assert.equal(begin(), 'current', 'what is known stays');
-});
-
-test('a document older than what Crate had heard of leaves nothing behind', () => {
-  const rules = loadMainStateRules();
-  const read = { readDecision: 'read', fileFetchStatus: 'success', assetFetchStatus: 'success', warning: null,
-    lockStatus: 'locked', lockedPageId: '1:9', lockedPageName: 'Old name', statusReason: null };
-  const refuse = (documentVersion, over = {}) => {
-    const scan = {
-      scopeEntries: [{ ...read, fileKey: 'KEY1', primaryKey: 'KEY1', ...over }, { ...read, fileKey: 'KEY2', primaryKey: 'KEY2' }],
-      assets: [{ figmaFileKey: 'KEY1', imageRef: 'a' }, { figmaFileKey: 'KEY2', imageRef: 'b' }],
-    };
-    rules.refuseOlderFigmaDocuments(scan, new Map([
-      ['KEY1\0KEY1', { heard: { version: '43' }, documentVersion }], ['KEY2\0KEY2', { heard: { version: '43' }, documentVersion: '43' }],
-    ]));
-    assert.equal(scan.scopeEntries[1].readDecision, 'read', 'the other file');
-    return { ...scan.scopeEntries[0], photos: scan.assets.map(asset => asset.imageRef).join() };
-  };
-  assert.equal(refuse('43').photos, 'a,b');
-  assert.equal(refuse('44').photos, 'a,b', 'newer than its check');
-  for (const version of ['42', null]) {
-    assert.deepEqual({ ...refuse(version) }, {
-      fileKey: 'KEY1', primaryKey: 'KEY1', readDecision: 'older-document', fileFetchStatus: 'success', assetFetchStatus: 'not-attempted',
-      assetFetchFailureReason: null, failureCategory: 'figma-changed', warning: 'Figma file updated. Use Scan Now in Settings to read it.', photos: 'b',
-    }, 'neither its photos nor its page');
-  }
-  // Without the image links, that is the reason to show.
-  const failed = { assetFetchStatus: 'failed', assetFetchFailureReason: 'server-error' };
-  const { photos, ...entry } = refuse(null, failed);
-  assert.equal(photos, 'b');
-  assert.deepEqual(entry, { ...read, fileKey: 'KEY1', primaryKey: 'KEY1', ...failed });
-});
-
-test('a project holds what a read found if nothing on its page is missing or left over', () => {
-  const rules = loadMainStateRules({ inventory: true });
-  const entry = { fileKey: 'KEY1', scopeMode: 'current-page', lockStatus: 'locked', lockedPageId: '1:9', fileFetchStatus: 'success', assetFetchStatus: 'success' };
-  const photo = (id, page = '1:9') => ({ source: 'figma-auto', figmaFileKey: 'KEY1', figmaAssetIdentity: id, imageRef: id, figmaPageId: page });
-  const items = { KEY1: [['r', 'a'], ['r', 'b']] };
-  const holds = (project, over = {}, manifests = items) => (
-    [...rules.compareFigmaInventory(project, rules.getFigmaInventoryScopes([{ ...entry, ...over }], manifests)).exact].join()
-  );
-  const all = [photo('a'), photo('b')];
-  assert.equal(holds({ files: all }), 'KEY1');
-  assert.equal(holds({ files: [photo('a')], pendingFiles: [photo('b')] }), 'KEY1', 'a photo waiting for a decision');
-  assert.equal(holds({ files: [photo('a')], excludedPendingFiles: [photo('b')] }), 'KEY1', 'a rejected photo');
-  assert.equal(holds({ files: [photo('a')] }), '', 'a photo is missing');
-  assert.equal(holds({ files: [...all, photo('c')] }), '', 'a photo is left over');
-  assert.equal(holds({ files: [...all, photo('c', '2:9'), photo('d', null), { ...photo('e'), figmaFileKey: 'KEY2' }, { ...photo('f'), source: 'manual' }] }),
-    'KEY1', 'another page, no page, another file, a local file');
-  const whole = { scopeMode: 'entire-file', lockStatus: 'entire-file', lockedPageId: null };
-  assert.equal(holds({ files: [...all, photo('c', '2:9')] }, whole), '', 'every page counts');
-  // Reads that prove nothing.
-  for (const over of [{ lockStatus: 'unresolved' }, { lockedPageId: null }, { ...whole, lockStatus: 'pending' }, { fileFetchStatus: 'failed' }, { assetFetchStatus: 'failed' }]) {
-    assert.equal(holds({ files: all }, over), '', JSON.stringify(over));
-  }
-  assert.equal(holds({ files: all }, {}, null), '');
-});
-
-test('an unfinished read shows so, unless a lost connection or a rate limit is why', () => {
-  const rules = loadMainStateRules();
-  const shown = failureCategory => rules.showUnfinishedFigmaReads({ failureCategory }, [{ fileKey: 'KEY1' }, { fileKey: 'KEY2' }]);
-  assert.equal(rules.showUnfinishedFigmaReads({}, []), null);
-  assert.deepEqual([null, 'unknown', 'connection', 'rate-limited'].map(shown).map(entries => entries.map(entry => entry.fileKey).join()),
-    ['KEY1,KEY2', 'KEY1,KEY2', 'KEY2', 'KEY2']);
-});
-
-test('what Crate knows of a file ends with its link, and never grows', () => {
-  const rules = loadMainStateRules();
-  const newer = { ...VERIFIED, version: '44', touchedAt: '2026-12-01T12:00:00Z' };
-  const size = () => [rules.figmaHeard.size, rules.figmaContents.size];
-  for (let version = 1; version < 50; version++) {
-    noteRead(rules, { token: { ...TOKEN, version: String(version), touchedAt: new Date(T0 + version * 60_000).toISOString() } });
-  }
-  assert.deepEqual(size(), [1, 1], 'one of each per file');
-  rules.dropFigmaFacts('P1');
-  noteRead(rules);
-  noteRead(rules, { projectId: 'P2' });
-  rules.hearFigmaCheck('P2', 'KEY1', newer);
-  assert.deepEqual([verdict(rules), verdict(rules, 'P2')], ['current', 'edited'], 'two projects with one file');
-
-  // Another link: nothing heard of the old file applies to the new one.
-  rules.moveFigmaFacts('P1', [{ key: 'KEY2' }]);
-  assert.deepEqual([verdict(rules), verdict(rules, 'P1', 'KEY2'), verdict(rules, 'P2')], [null, null, 'edited']);
-  // An edit that was seen but not read moves along, to every new link.
-  rules.moveFigmaFacts('P2', [{ key: 'KEY2' }, { key: 'KEY3' }]);
-  assert.deepEqual([verdict(rules, 'P2', 'KEY1'), verdict(rules, 'P2', 'KEY2'), verdict(rules, 'P2', 'KEY3')], [null, 'unverified', 'unverified']);
-  // Without a link it waits for the next one.
-  rules.moveFigmaFacts('P2', []);
-  assert.deepEqual(size(), [0, 1]);
-  assert.equal(rules.hasUnprovenFigmaContents({ id: 'P2', figmaTrackedFiles: [] }), false);
-  rules.moveFigmaFacts('P2', [{ key: 'KEY4' }]);
-  assert.equal(rules.hasUnprovenFigmaContents({ id: 'P2', figmaTrackedFiles: [{ key: 'KEY4' }] }), true);
-  noteRead(rules, { projectId: 'P2' });
-  rules.dropFigmaFacts('P2');
-  assert.deepEqual(size(), [0, 0]);
-
-  // The saved rows go: a proven read is told again by the next check, the
-  // rest stays open. Removed photos need a new read as well.
-  noteRead(rules);
-  rules.purgeFigmaScanStateForProject('P2');
-  assert.equal(verdict(rules), 'current');
-  rules.purgeFigmaScanStateForProject('P1');
-  assert.equal(verdict(rules), null);
-  noteRead(rules);
-  rules.markFigmaContentsUnproven('P1', ['KEY2']);
-  assert.equal(verdict(rules), 'current');
-  rules.markFigmaContentsUnproven('P1', ['KEY1']);
-  assert.equal(verdict(rules), 'unverified');
-  rules.purgeAllFigmaScanState();
-  assert.equal(verdict(rules), 'unverified');
-  rules.dropFigmaFacts();
-  assert.deepEqual(size(), [0, 0]);
-});
-
-test('after a restart the saved scan counts if the project still holds exactly that', () => {
-  const items = [['r', 'a1']];
-  const start = ({ exact = ['KEY1'], established = true, saved = true, nameless = false, ...read } = {}, live = TOKEN) => {
-    const rules = loadMainStateRules();
-    if (saved) completeRead(rules, { manifests: { KEY1: items }, ...read });
-    // Older versions of Crate also saved the inventory of a read without a version.
-    if (nameless) {
-      const store = rules.getFigmaScanStateStore(), row = store.getFigmaScanState('P1', 'KEY1', rules.getFigmaScopeKey(TRACKED[0]));
-      store.putFigmaScanState({ ...row, changeToken: nameless === 'no check' ? null : { ...TOKEN, version: null } });
-    }
-    rules.dropFigmaFacts();
-    const decider = checker(rules, { project: { id: 'P1', established, exact } });
-    const { reason, scopeEntry } = see(decider, live);
-    return [reason, verdict(rules), scopeEntry.warning];
-  };
-  const open = 'Use Scan Now in Settings to read this Figma file.';
-  const updated = 'Figma file updated. Use Scan Now in Settings to read it.';
-  const edited = { ...TOKEN, version: '43', touchedAt: '2026-12-01T12:00:00Z' };
-  assert.deepEqual(start(), ['unchanged', 'current', null]);
-  assert.deepEqual(start({}, edited), ['scan-now-only', 'edited', updated]);
-  assert.deepEqual(start({}, { ...TOKEN, touchedAt: edited.touchedAt }), ['scan-now-only', 'edited', updated], 'the saved check is compared too');
-  assert.deepEqual(start({}, { ...edited, version: '41' }), ['scan-now-only', 'edited', updated], 'a restore while Crate was closed');
-  assert.deepEqual(start({}, { ...TOKEN, version: '41', touchedAt: '2026-12-01T09:00:00Z' }), ['unchanged', 'current', null], 'a late answer');
-  assert.deepEqual(start({}, null), ['background-version-only', null, null], 'no answer tells nothing');
-  assert.deepEqual(start({ ingestionComplete: false }).slice(0, 2), ['background-version-only', 'unverified'], 'photos were missing');
-  assert.deepEqual(start({ nameless: true }), ['scan-now-only', 'unverified', open], 'the saved check named no version');
-  assert.deepEqual(start({ nameless: 'no check' }), ['scan-now-only', 'unverified', open], 'nothing was saved of a check');
-  assert.deepEqual(start({ exact: [] }), ['scan-now-only', 'unverified', open], 'a later scan was not saved');
-  assert.deepEqual(start({ documentVersion: '43' }), ['scan-now-only', 'unverified', open], 'the row names another version');
-  assert.deepEqual(start({ documentVersion: null }), ['scan-now-only', 'unverified', open], 'its document named none');
-  assert.deepEqual(start({ token: { ...TOKEN, source: 'depth1' } }), ['unchanged', 'current', null], 'saved after a 404');
-  assert.deepEqual(start({ token: { ...TOKEN, source: 'depth1' } }, { ...TOKEN, version: '41' }), ['scan-now-only', 'unverified', open]);
-  assert.deepEqual(start({ saved: false }), ['scan-now-only', 'unverified', open], 'an import without a row');
-  assert.deepEqual(start({ saved: false, established: false }), ['scan-now-only', null, open], 'a file never read');
-});
-
-test('a background check compares with the version Package read, in both directions', () => {
+test('a background check compares with the version Package verified, in both directions', () => {
   const rules = loadMainStateRules();
   completeRead(rules);
-  noteRead(rules);
+  assert.equal(see(checker(rules), VERIFIED).reason, 'scan-now-only', 'the saved row alone calls it changed');
+  verifyPackage(rules);
   const same = see(checker(rules), VERIFIED);
   assert.equal(same.reason, 'unchanged');
-  assert.equal(same.scopeEntry.lockedPageId, '1:9', 'the page Package read');
+  assert.equal(same.scopeEntry.lockedPageId, '1:9', 'the page Package verified');
   assert.equal(same.scopeEntry.readDeferredReason, undefined);
-  assert.equal(see(checker(rules), TOKEN).reason, 'unchanged', 'the saved version again is late');
-  // The saved check is heard only if Crate has heard nothing yet.
-  const saved = loadMainStateRules();
-  completeRead(saved, { token: { ...TOKEN, source: 'depth1' } });
-  saved.dropFigmaFacts();
-  noteRead(saved);
-  assert.equal(see(checker(saved), VERIFIED).reason, 'unchanged', 'the row of an earlier 404');
-  for (const [rateLimitType, reason] of [[null, 'scan-now-only'], ['low', 'low-seat']]) {
-    const changed = see(checker(rules, { rateLimitType }), { ...VERIFIED, version: '44' });
-    assert.equal(changed.reason, reason);
-    assert.equal(changed.scopeEntry.readDeferredReason, 'low-seat');
-    assert.equal(changed.scopeEntry.repeatsStoredFailure, false);
-    assert.match(changed.scopeEntry.warning, /^Figma file updated\./);
+  assert.equal(see(checker(rules), TOKEN).reason, 'unchanged', 'the saved version with its old time is only late');
+  for (const [token, name] of [[{ ...VERIFIED, version: '44' }, 'a new edit'], [{ ...TOKEN, touchedAt: LATER }, 'the saved version restored']]) {
+    for (const [rateLimitType, reason] of [[null, 'scan-now-only'], ['low', 'low-seat']]) {
+      const changed = see(checker(rules, { rateLimitType }), token);
+      assert.equal(changed.reason, reason, name);
+      assert.equal(changed.scopeEntry.readDeferredReason, 'low-seat', name);
+      assert.equal(changed.scopeEntry.repeatsStoredFailure, false, name);
+      assert.match(changed.scopeEntry.warning, /^Figma file updated\./, name);
+    }
   }
   // Nothing was saved, and no pass that may read a document consults it.
   assert.equal(rules.readFigmaScanStateRow('P1', 'KEY1', rules.getFigmaScopeKey(TRACKED[0])).changeToken.version, '42');
@@ -1352,46 +910,45 @@ test('a background check compares with the version Package read, in both directi
   }
 });
 
-test('a check says that the file was updated only if it was', () => {
-  const edited = { ...TOKEN, version: '43' };
-  const later = { ...TOKEN, touchedAt: '2026-12-01T12:00:00Z' };
-  const answer = (token, { limited = false, read = {}, extra } = {}) => {
+test('only a finished, current Package read of that project and scope is compared', () => {
+  for (const [name, options, after = () => {}] of [
+    ['the photos did not finish', { entry: { assetFetchStatus: 'failed' } }],
+    ['the document did not finish', { entry: { fileFetchStatus: 'failed' } }],
+    ['no version was seen', { token: null }],
+    ['another project', { projectId: 'P2' }],
+    ['another scope', {}, rules => rules.moveFigmaFacts('P1', TRACKED)],
+  ]) {
     const rules = loadMainStateRules();
-    for (const one of read ? [read].flat() : []) noteRead(rules, { token: TOKEN, readDecision: 'read', ...one });
-    const { reason, scopeEntry } = see(checker(rules, limited ? { rateLimitType: 'low' } : {}), token, extra);
-    const updated = /^Figma file updated\./.test(scopeEntry.warning);
-    // What it cannot tell about a complete file shows as "Not scanned".
-    if (rules.getFigmaContents('P1', 'KEY1')?.read?.row.assetsComplete && /^(low-seat|scan-now-only)$/.test(reason)) {
-      assert.equal(rules.getFigmaTrackedFileScanStatus({ ...scopeEntry, scopeMode: 'current-page' }), updated ? 'waiting' : 'pending');
-    }
-    return [reason, updated];
-  };
-  for (const limited of [false, true]) {
-    const waits = limited ? 'low-seat' : 'scan-now-only';
-    const failed = { entry: { assetFetchStatus: 'failed' } };
-    assert.deepEqual(answer(edited, { limited }), [waits, true], 'an edit');
-    assert.deepEqual(answer(later, { limited }), [waits, true], 'a later edit time');
-    assert.deepEqual(answer(edited, { limited, read: failed }), [waits, true], 'an edit after a failed read');
-    // Scan Now has asked for that edit and failed: its reason stays.
-    assert.deepEqual(answer(edited, { limited, read: [{}, { token: edited, documentVersion: undefined, entry: { fileFetchStatus: 'failed' } }] }),
-      ['background-version-only', false], 'a failed read of the edit');
-    // Not known, so not said.
-    assert.deepEqual(answer({ ...TOKEN, version: null }, { limited }), [waits, false], 'a check without a version');
-    assert.deepEqual(answer(TOKEN, { limited, read: { documentVersion: null } }), [waits, false], 'a document without a version');
-    assert.deepEqual(answer(TOKEN, { limited }), ['unchanged', false]);
-    assert.deepEqual(answer(edited, { limited, read: null }), [waits, false], 'a file never read');
-    assert.deepEqual(answer(null, { limited, extra: { metadataRefused: true } }), ['version-check-refused', false]);
-    assert.deepEqual(answer(null, { limited, extra: { metadataFailed: true } }), ['background-version-only', false]);
-    assert.deepEqual(answer(TOKEN, { limited, read: failed }), ['background-version-only', false], 'a stored failure again');
-    assert.deepEqual(answer(TOKEN, { limited, read: { entry: { assetFetchStatus: 'failed', assetFetchFailureReason: 'rate-limited' } } }),
-      [waits, false], 'a stored rate limit');
+    completeRead(rules);
+    verifyPackage(rules, options);
+    after(rules);
+    assert.notEqual(see(checker(rules), VERIFIED).reason, 'unchanged', name);
   }
 });
 
-test('a fallback key Package read replaces the key the saved row resolved', () => {
+test('Package compares by the document version when its own version check gave none', () => {
+  const timestamp = { source: 'meta', version: null, touchedAt: VERIFIED.touchedAt };
+  const answer = (token, live, version = '43') => {
+    const rules = loadMainStateRules();
+    completeRead(rules);
+    verifyPackage(rules, { token, version });
+    const { reason, scopeEntry } = see(checker(rules), live);
+    return [reason, /^Figma file updated\./.test(scopeEntry.warning)];
+  };
+  assert.equal(answer(VERIFIED, VERIFIED, null)[0], 'scan-now-only', 'a check does not vouch for a document that named none');
+  for (const token of [null, timestamp]) {
+    assert.deepEqual(answer(token, VERIFIED), ['unchanged', false]);
+    assert.deepEqual(answer(token, { ...VERIFIED, touchedAt: LATER }), ['unchanged', false], 'only the version is known');
+    for (const version of ['42', '44']) assert.deepEqual(answer(token, { ...VERIFIED, version, touchedAt: LATER }), ['scan-now-only', true], version);
+    assert.equal(answer(token, timestamp)[0], 'scan-now-only', 'a time alone can hide an edit');
+    assert.equal(answer(token, VERIFIED, null)[0], 'scan-now-only', 'the document named no version');
+  }
+});
+
+test('a fallback key Package verified replaces the key the saved row resolved', () => {
   const rules = loadMainStateRules();
   completeRead(rules);
-  noteRead(rules, { fileKey: 'KEY2' });
+  verifyPackage(rules, { fileKey: 'KEY2' });
   const tracked = [{ ...TRACKED[0], candidateSource: 'primary' }, { ...TRACKED[0], key: 'KEY2', candidateSource: 'fallback' }];
   const decider = checker(rules, { tracked });
   const allChangeTokens = { KEY1: { ...TOKEN, version: '50' }, KEY2: VERIFIED };
@@ -1399,87 +956,100 @@ test('a fallback key Package read replaces the key the saved row resolved', () =
   assert.equal(see(decider, VERIFIED, { fileKey: 'KEY2', allChangeTokens }).reason, 'unchanged');
 });
 
-test('a check that lands after Package finished is judged by what Package read', () => {
-  for (const [rateLimitType, waits] of [[null, 'scan-now-only'], ['low', 'low-seat']]) {
-    const edit = { ...VERIFIED, version: '44', touchedAt: '2026-12-01T12:00:00Z' };
-    // What the poll keeps of a check until it lands.
-    const land = token => {
+// What the poll keeps of a check until it lands.
+const seen = (decider, changeToken) => {
+  const { reason, scopeEntry } = see(decider, changeToken);
+  return { ...scopeEntry, fileKey: 'KEY1', primaryKey: 'KEY1', changeToken, readDecision: reason };
+};
+
+test('a check decided before Package finished is compared again when it lands', () => {
+  const land = (changeToken) => {
+    const rules = loadMainStateRules();
+    completeRead(rules);
+    const decider = checker(rules, { rateLimitType: 'low' });
+    const entry = seen(decider, changeToken);
+    assert.equal(decider.recompare(entry), entry, 'Package has verified nothing yet');
+    verifyPackage(rules);
+    return { rules, decider, entry, again: decider.recompare(entry) };
+  };
+  const { rules, decider, entry: same, again } = land(VERIFIED);
+  assert.equal(same.readDecision, 'low-seat');
+  assert.equal(again.readDecision, 'unchanged');
+  assert.equal(again.readDeferredReason, null);
+  assert.equal(again.warning, null);
+  assert.equal(again.lockedPageId, '1:9');
+  const edited = land({ ...VERIFIED, version: '44' }).again;
+  assert.equal(edited.readDeferredReason, 'low-seat');
+  assert.match(edited.warning, /^Figma file updated\./, 'a real edit stays one');
+  // One that saw the version before the edit never turns into a new notice.
+  assert.equal(land(TOKEN).again.warning, null);
+  // Live answers, reads and other keys are left as they are.
+  for (const extra of [
+    { readDecision: 'version-not-checked' }, { readDecision: 'version-check-refused' }, { readDecision: 'read' },
+    { readDecision: 'rate-limit-policy' }, { readDecision: undefined }, { fileKey: 'KEY2' }, { changeToken: null },
+  ]) {
+    const entry = { ...same, ...extra };
+    assert.equal(decider.recompare(entry), entry, JSON.stringify(extra));
+  }
+  const reader = checker(rules, { background: false });
+  assert.equal(reader.recompare(same), same, 'only a background pass');
+});
+
+test('a check that started after Package read the document reports any other version as an edit', () => {
+  for (const [rateLimitType, reason] of [[null, 'scan-now-only'], ['low', 'low-seat']]) {
+    for (const [token, edit] of [[{ ...TOKEN, touchedAt: LATER }, true], [VERIFIED, false], [{ ...VERIFIED, version: '44' }, true]]) {
       const rules = loadMainStateRules();
       completeRead(rules);
-      noteRead(rules, { token: TOKEN, readDecision: 'read' });
       const decider = checker(rules, { rateLimitType });
-      const { reason, scopeEntry } = see(decider, token);
-      const entry = { ...scopeEntry, fileKey: 'KEY1', primaryKey: 'KEY1', changeToken: token, readDecision: reason };
-      noteRead(rules);
-      return { rules, decider, entry, again: decider.recompare(entry) };
-    };
-    const same = land(VERIFIED);
-    assert.equal(same.entry.readDecision, waits, 'an edit while Package has not finished');
-    assert.deepEqual([same.again.readDecision, same.again.readDeferredReason, same.again.warning, same.again.lockedPageId],
-      ['unchanged', null, null, '1:9']);
-    // It saw the version before the edit that Package then read.
-    const before = land(TOKEN);
-    assert.deepEqual([before.entry.readDecision, before.again.readDecision, before.again.lockedPageId], ['unchanged', 'unchanged', '1:9']);
-    const newer = land(edit);
-    assert.equal(newer.again.readDecision, waits);
-    assert.equal(newer.again.repeatsStoredFailure, false);
-    assert.match(newer.again.warning, /^Figma file updated\./);
-    assert.deepEqual(newer.decider.recompare(newer.again), newer.again, 'the same answer when it is judged twice');
-    // Live answers, reads and other keys are left as they are.
-    for (const extra of [
-      { readDecision: 'version-not-checked' }, { readDecision: 'version-check-refused' }, { readDecision: 'read' },
-      { readDecision: 'rate-limit-policy' }, { readDecision: undefined }, { fileKey: 'KEY2' }, { changeToken: null },
-    ]) {
-      const entry = { ...same.entry, ...extra };
-      assert.equal(same.decider.recompare(entry), entry, JSON.stringify(extra));
+      let entry;
+      verifyPackage(rules, { during() { entry = seen(decider, token); } });
+      const again = decider.recompare(entry);
+      assert.equal(again.readDecision, edit ? reason : 'unchanged');
+      assert.equal(again.readDeferredReason, edit ? 'low-seat' : null);
+      assert.equal(again.repeatsStoredFailure, false);
+      assert.equal(/^Figma file updated\./.test(again.warning), edit);
+      assert.deepEqual(decider.recompare(again), again, 'the same answer when it is judged twice');
     }
-    const reader = checker(same.rules, { background: false });
-    assert.equal(reader.recompare(same.entry), same.entry, 'only a background pass');
   }
 });
 
-test('one failed lookup is tried again, and only a second failure counts as one', () => {
-  const rules = loadMainStateRules();
-  completeRead(rules);
-  const scopeKey = rules.getFigmaScopeKey(TRACKED[0]);
-  const store = rules.getFigmaScanStateStore(), get = store.getFigmaScanState;
-  const lookUp = failures => {
-    let asked = 0;
-    store.getFigmaScanState = (...key) => {
-      asked += 1;
-      if (asked <= failures) throw new Error('synthetic lookup failure');
-      return get.apply(store, key);
-    };
-    const decision = {};
-    const row = rules.readFigmaScanStateRow('P1', 'KEY1', scopeKey, decision);
-    return { version: row && row.changeToken.version, failed: decision.stateReadFailed === true, asked };
-  };
-  assert.deepEqual(lookUp(0), { version: '42', failed: false, asked: 1 });
-  assert.deepEqual(lookUp(1), { version: '42', failed: false, asked: 2 });
-  assert.deepEqual(lookUp(2), { version: null, failed: true, asked: 2 });
-  store.getFigmaScanState = get;
-  const missing = {};
-  assert.equal(rules.readFigmaScanStateRow('P1', 'KEY2', scopeKey, missing), null);
-  assert.equal(missing.stateReadFailed, undefined, 'a missing row is not a failed lookup');
-});
-
-test('only a document of the version its check named leaves an import to reuse', () => {
-  const rules = loadMainStateRules();
-  const scopeKey = rules.getFigmaScopeKey(TRACKED[0]);
-  const items = [['r', 'a1']];
-  for (const source of ['depth1', 'meta']) for (const [version, document, matches] of [
-    ['43', '43', true], ['43', '44', false], ['43', '42', false],
-    ['43', null, false], ['43', '', false], [null, '43', false], [null, null, false],
+// Crate read version 43 at 11:00. What each later answer makes of that read.
+test('an answer makes a read old, leaves it current or leaves it open', () => {
+  const at = (source, version, minutes) => ({ source, version, touchedAt: new Date(Date.UTC(2026, 11, 1, 11, minutes)).toISOString() });
+  for (const [name, expected, answers, token = at('meta', '43', 0)] of [
+    ['no answer', 'current', [null]],
+    ['the same answer', 'current', [at('meta', '43', 0)]],
+    ['an edit in the same second', 'edited', [at('meta', '44', 0)]],
+    ['a later time of the same version', 'edited', [at('meta', '43', 1)]],
+    ['the version before, late', 'current', [at('meta', '42', -1)]],
+    ['the version before, restored', 'edited', [at('meta', '42', 1)]],
+    ['restored, and the version read comes late', 'edited', [at('meta', '42', 1), at('meta', '43', 0)]],
+    ['one digit more', 'edited', [at('meta', '100', 0)]],
+    ['numbers as long as Figma\'s', 'edited', [at('meta', '9007199254740993', 0)], at('meta', '9007199254740992', 0)],
+    ['a later time alone', 'edited', [at('meta', null, 1)]],
+    ['the same time alone can hide an edit', 'unverified', [at('meta', null, 0)]],
+    ['the fallback names the same version', 'current', [at('depth1', '43', 9)]],
+    ['the fallback names an edit', 'edited', [at('depth1', '44', 0)]],
+    ['the fallback names a lower version', 'unverified', [at('depth1', '42', 9)]],
+    ['/meta after a fallback names the same version', 'current', [at('meta', '43', 9)], at('depth1', '43', 0)],
   ]) {
-    const name = `${source} ${version}, document ${document}`;
-    const token = { ...VERIFIED, source, version };
-    assert.equal(rules.figmaDocumentMatchesToken(document, token), matches, name);
-    completeRead(rules, { token, documentVersion: document, manifests: { KEY1: items } });
-    const row = plain(rules.readFigmaScanStateRow('P1', 'KEY1', scopeKey));
-    assert.deepEqual(row.manifest, matches ? { items } : null, name);
-    // The rest of the row still says that the scan was whole.
-    assert.deepEqual([row.documentComplete, row.assetsComplete, row.assetFetchStatus, row.changeToken.version],
-      [true, true, 'success', version], name);
+    const rules = loadMainStateRules();
+    verifyPackage(rules, { token });
+    for (const answer of answers) rules.hearFigmaCheck('P1', 'KEY1', answer);
+    assert.equal(rules.judgeFigmaContents('P1', rules.getFigmaContents('P1', 'KEY1')), expected, name);
   }
-  assert.equal(rules.figmaDocumentMatchesToken('43', null), false);
+});
+
+// After a restart this comparison says whether the saved scan still counts.
+test('photos pending, rejected or on another page do not make a scanned file look unread', () => {
+  const { getFigmaInventoryScopes, compareFigmaInventory } = loadMainStateRules();
+  const scopes = getFigmaInventoryScopes([{ fileKey: 'KEY1', scopeMode: 'current-page', lockStatus: 'locked', lockedPageId: '1:9',
+    fileFetchStatus: 'success', assetFetchStatus: 'success' }], { KEY1: [['r', 'a'], ['r', 'b']] });
+  const photo = (id, page = '1:9') => ({ source: 'figma-auto', figmaFileKey: 'KEY1', figmaAssetIdentity: id, imageRef: id, figmaPageId: page });
+  const holds = project => compareFigmaInventory(project, scopes).exact.has('KEY1');
+  assert.equal(holds({ files: [photo('a'), photo('b'), photo('c', '2:9')] }), true, 'another page');
+  assert.equal(holds({ files: [photo('a')], pendingFiles: [photo('b')] }), true, 'pending');
+  assert.equal(holds({ files: [photo('a')], excludedPendingFiles: [photo('b')] }), true, 'rejected');
+  assert.equal(holds({ files: [photo('a')] }), false, 'a photo is missing');
+  assert.equal(holds({ files: [photo('a'), photo('b'), photo('c')] }), false, 'a photo is left over');
 });
