@@ -42683,27 +42683,37 @@ function inspectPrivateStagedPackageFile(filePath, hardenMode) {
 }
 
 // The SHA-256 of a staged file that is, before and after the read, exactly the
-// one `expectedStat` describes. Each read is awaited, so a large file never
-// holds the main thread for longer than one chunk takes to hash.
-async function hashPrivateStagedPackageFile(filePath, expectedStat) {
+// one `expectedStat` describes. A file that fits in `buffer` is read at once,
+// because waiting for another thread takes longer than reading it. The reads of
+// a larger file are awaited, so it never holds the main thread for longer than
+// one buffer takes to hash.
+async function hashPrivateStagedPackageFile(filePath, expectedStat, buffer) {
   const noFollow = Number.isInteger(fs.constants.O_NOFOLLOW) ? fs.constants.O_NOFOLLOW : 0;
   const nonBlock = Number.isInteger(fs.constants.O_NONBLOCK) ? fs.constants.O_NONBLOCK : 0;
-  let handle = null;
+  let fd = null;
   try {
-    handle = await fs.promises.open(filePath, fs.constants.O_RDONLY | noFollow | nonBlock);
+    fd = fs.openSync(filePath, fs.constants.O_RDONLY | noFollow | nonBlock);
     const isExpected = stat => packageReviewFingerprintsMatch(expectedStat, serializePrivateStagedPackageStat(stat));
-    if (!isExpected(await handle.stat({ bigint: true }))) throw new PackageReviewChangedError();
+    if (!isExpected(fs.fstatSync(fd, { bigint: true }))) throw new PackageReviewChangedError();
+    const expectedSize = Number(expectedStat.size);
     const hash = crypto.createHash('sha256');
-    const buffer = Buffer.allocUnsafe(1024 * 1024);
-    let size = 0n;
+    let size = 0;
     while (true) {
-      const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
+      const bytesRead = expectedSize <= buffer.length
+        ? fs.readSync(fd, buffer, 0, buffer.length, null)
+        : await new Promise((resolve, reject) => {
+          fs.read(fd, buffer, 0, buffer.length, null, (error, count) => (error ? reject(error) : resolve(count)));
+        });
       if (bytesRead === 0) break;
-      size += BigInt(bytesRead);
+      size += bytesRead;
+      if (size > expectedSize) throw new PackageReviewChangedError();
       hash.update(buffer.subarray(0, bytesRead));
     }
-    const afterStat = await handle.stat({ bigint: true });
-    if (!isExpected(afterStat) || size !== afterStat.size || !isExpected(fs.lstatSync(filePath, { bigint: true }))) {
+    if (
+      size !== expectedSize ||
+      !isExpected(fs.fstatSync(fd, { bigint: true })) ||
+      !isExpected(fs.lstatSync(filePath, { bigint: true }))
+    ) {
       throw new PackageReviewChangedError();
     }
     return hash.digest('hex');
@@ -42713,7 +42723,21 @@ async function hashPrivateStagedPackageFile(filePath, expectedStat) {
     if (['ENOENT', 'ENOTDIR', 'ELOOP'].includes(error?.code)) throw new PackageTransactionInvariantError();
     throw error;
   } finally {
-    if (handle) await handle.close().catch(() => {});
+    if (fd !== null) fs.closeSync(fd);
+  }
+}
+
+// Calls `use` with every staged file's entry and SHA-256, and gives the rest of
+// Crate a turn after every few milliseconds of small files.
+async function hashPrivateStagedPackageFiles(stagingFolder, snapshot, use) {
+  const buffer = Buffer.allocUnsafe(1024 * 1024);
+  let turnStartedAt = Date.now();
+  for (const entry of snapshot) {
+    if (entry.type !== 'file') continue;
+    use(entry, await hashPrivateStagedPackageFile(path.join(stagingFolder, entry.relativePath), entry.stat, buffer));
+    if (Math.abs(Date.now() - turnStartedAt) < 8) continue;
+    await new Promise(resolve => setImmediate(resolve));
+    turnStartedAt = Date.now();
   }
 }
 
@@ -42818,9 +42842,7 @@ function inspectPrivateStagedPackageTree(stagingFolder, expected, hardenModes, b
 async function capturePrivateStagedPackageTree(stagingFolder, intendedFiles, bundles = new Map()) {
   const expected = buildExpectedPrivateStagedPackageTree(intendedFiles, bundles);
   const snapshot = inspectPrivateStagedPackageTree(stagingFolder, expected, true, bundles);
-  for (const entry of snapshot) {
-    if (entry.type === 'file') entry.sha256 = await hashPrivateStagedPackageFile(path.join(stagingFolder, entry.relativePath), entry.stat);
-  }
+  await hashPrivateStagedPackageFiles(stagingFolder, snapshot, (entry, sha256) => { entry.sha256 = sha256; });
   // Nothing may have been added, removed or replaced while the files were read.
   assertPrivateStagedPackageTree(stagingFolder, snapshot);
   return snapshot;
@@ -42831,11 +42853,9 @@ async function capturePrivateStagedPackageTree(stagingFolder, intendedFiles, bun
 // hold each file to the identity, size, mode and times it had here.
 async function verifyPrivateStagedPackageBytes(stagingFolder, snapshot) {
   if (!Array.isArray(snapshot)) throw new PackageReviewChangedError();
-  for (const entry of snapshot) {
-    if (entry.type !== 'file') continue;
-    const sha256 = await hashPrivateStagedPackageFile(path.join(stagingFolder, entry.relativePath), entry.stat);
+  await hashPrivateStagedPackageFiles(stagingFolder, snapshot, (entry, sha256) => {
     if (!entry.sha256 || sha256 !== entry.sha256) throw new PackageReviewChangedError();
-  }
+  });
 }
 
 // Synchronous, and reads no file contents: the tree must hold exactly the

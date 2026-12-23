@@ -1102,6 +1102,41 @@ test('a large packaged file is read back twice without holding up the main proce
   assert.deepEqual(f.leftovers(), []);
 });
 
+test('small packaged files are read back without waiting for another thread, in short turns', async t => {
+  const f = await stagedFiles(t), guarded = f.context.fs, readSync = guarded.readSync;
+  for (let n = 0; n < 40; n += 1) await f.writes.materializeBuffer(f.writes.prepare(path.join('png', `small-${n}.png`)), Buffer.alloc(2000, n), 0o600);
+  const waits = () => { throw new Error('a small file waited for another thread'); };
+  guarded.read = waits;
+  guarded.promises = { ...guarded.promises, open: waits };
+  // Every read takes 3 ms on this clock, so the turns do not depend on the machine.
+  let clock = 0, reads = 0, sinceTurn = 0, longest = 0, running = true;
+  guarded.readSync = (...args) => { clock += 3; reads += 1; sinceTurn += 1; longest = Math.max(longest, sinceTurn); return readSync(...args); };
+  f.context.Date = class extends Date { static now() { return clock; } };
+  (function turn() { if (running) { sinceTurn = 0; setImmediate(turn); } })();
+  t.after(() => { running = false; });
+  const snapshot = await f.writes.captureTree();
+  await f.context.verifyPrivateStagedPackageBytes(f.staging, snapshot);
+  assert.equal(reads, 2 * 2 * 42, 'every file is read to its end, twice');
+  assert.ok(longest <= 8, `the event loop ran between small files (${longest} reads in one turn)`);
+  for (const item of snapshot.filter(entry => entry.type === 'file')) {
+    assert.equal(item.sha256, crypto.createHash('sha256').update(fs.readFileSync(path.join(f.staging, item.relativePath))).digest('hex'));
+  }
+  f.writes.dispose();
+});
+
+test('a packaged file that keeps growing while it is read back is refused at once', async t => {
+  const f = await stagedFiles(t), guarded = f.context.fs, readSync = guarded.readSync;
+  let reads = 0;
+  guarded.readSync = (...args) => {
+    reads += 1;
+    if (reads <= 50) fs.appendFileSync(f.film, 'more');
+    return readSync(...args);
+  };
+  await assert.rejects(f.writes.captureTree(), isReviewChanged);
+  assert.ok(reads <= 2, `it stopped after ${reads} reads`);
+  f.writes.dispose();
+});
+
 test('bytes that differ from the captured ones are refused even when every file attribute matches', async t => {
   const f = await stagedFiles(t), snapshot = await f.writes.captureTree();
   await f.context.verifyPrivateStagedPackageBytes(f.staging, snapshot);
