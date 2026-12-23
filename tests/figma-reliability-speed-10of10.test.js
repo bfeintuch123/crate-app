@@ -24,7 +24,28 @@ try {
         scheduler: figmaRequestScheduler,
         pendingScan: id => figmaPendingCommits.get(id)?.scanResult?.scopeEntries,
         forgetSummaries: forgetFigmaDocumentSummaries,
+        forgetFacts: dropFigmaFacts,
+        // What a new process no longer knows. Only SQLite still has the scans.
+        restart() {
+          forgetFigmaDocumentSummaries();
+          clearFigmaWrittenReadSequences();
+          dropFigmaFacts();
+          figmaPackageTransferBlocks.clear();
+          figmaScanStateMemoryRows.clear();
+        },
+        keptDocument: id => [...figmaDocumentSummaries].find(([key]) => JSON.parse(key)[0] === id)?.[1],
+        factCount: () => figmaHeard.size + figmaContents.size,
         clearRequestState: clearFigmaRequestState,
+        onceReadNumbered(id, fn) {
+          const { set } = figmaWrittenReadSequences;
+          figmaWrittenReadSequences.set = function (key, ...args) {
+            if (JSON.parse(key)[0] === id) {
+              delete figmaWrittenReadSequences.set;
+              queueMicrotask(fn);
+            }
+            return set.call(this, key, ...args);
+          };
+        },
         reconnectDuringDiscovery(id, onChange) {
           const checks = figmaPackageAssetChecks;
           const remove = checks.delete;
@@ -51,8 +72,8 @@ try {
 } finally {
   Module.prototype._compile = compile;
 }
-const { busy, scheduler, pendingScan, forgetSummaries, clearRequestState, reconnectDuringDiscovery,
-  resetUsage, stateStore, projectStore } = globalThis.__figmaReliability;
+const { busy, scheduler, pendingScan, forgetSummaries, forgetFacts, restart, keptDocument, factCount, clearRequestState,
+  onceReadNumbered, reconnectDuringDiscovery, resetUsage, stateStore, projectStore } = globalThis.__figmaReliability;
 delete globalThis.__figmaReliability;
 const { FigmaParser, configureFigmaStreamReaderLauncher } = require('../parsers/figma');
 const { startFigmaStreamWorkerProcess } = require('../parsers/figma-stream-worker');
@@ -127,7 +148,7 @@ function fixture(large = false) {
   const pages = [];
   const requests = [];
   const unexpected = [];
-  let version = 1;
+  let version = 1, minutes = 1;
   const componentId = '9:1';
   const components = { [componentId]: { remote: false, name: 'Badge' } };
   function asset(name, side = 8) {
@@ -168,7 +189,7 @@ function fixture(large = false) {
   }
   function remove(n) {
     pages[n - 1].images.pop();
-    version++;
+    advance();
     return pages[n - 1].refs.pop();
   }
   function clear(n) {
@@ -176,7 +197,7 @@ function fixture(large = false) {
       p.canvas.children.splice(1); // keep the page and its TEXT node
       p.empty = true;
     }
-    version++;
+    advance();
   }
   function edit(consolidate = false) {
     const { images, refs } = pages[0];
@@ -196,8 +217,25 @@ function fixture(large = false) {
         }
       }
     }
-    version++;
+    advance();
     return [replacement, added];
+  }
+  function advance() {
+    version++;
+    minutes++;
+  }
+  // The number before this one: late, or with a later edit time a restore.
+  function rewind(restored = false) {
+    version--;
+    minutes += restored ? 1 : -1;
+  }
+  // The file in one state: its version, its edit time and what page 1 holds.
+  function snapshot() {
+    return { version, minutes, images: [...pages[0].images], refs: [...pages[0].refs] };
+  }
+  function show(state) {
+    ({ version, minutes } = state);
+    for (const list of ['images', 'refs']) pages[0][list].splice(0, Infinity, ...state[list]);
   }
   const countNodes = node => 1 + (node.children || []).reduce((total, child) => total + countNodes(child), 0);
 
@@ -207,8 +245,11 @@ function fixture(large = false) {
     const url = new URL(rawUrl);
     const base = `/v1/files/${key}`;
     const ids = url.searchParams.get('ids');
+    // `serve` can answer the version checks from another state than the rest.
+    const asks = url.pathname === base + '/meta' ? 'meta' : url.searchParams.get('depth') === '1' ? 'depth' : 'other';
+    if (api.serve) show(api.serve[asks] || api.serve.other);
     const canvases = pages.filter(p => !p.deleted).map(p => p.canvas);
-    const modified = new Date(Date.UTC(2026, 0, 1, 0, version)).toISOString();
+    const modified = new Date(Date.UTC(2026, 0, 1, 0, minutes)).toISOString();
     const doc = { name: 'Campaign', version: String(version), lastModified: modified, components };
     const request = { kind: '', ids, version, nodes: 0 };
     let payload;
@@ -265,7 +306,7 @@ function fixture(large = false) {
     };
   }
   const api = { pages, assets, requests, unexpected, expected, fetch, add, edit, remove, clear,
-    advance() { version++; }, rewind() { version--; } };
+    advance, rewind, snapshot, show };
   return api;
 }
 
@@ -364,6 +405,7 @@ async function legacyPhotoInventory(n) {
     project.files = project.files.filter(file => file.figmaImageRef);
   });
   forgetSummaries(id);
+  forgetFacts();
   return { api, photo, id, state };
 }
 
@@ -792,6 +834,28 @@ test('P0 pending renders preserve the Existing Assets choice before Package', as
   await checkPackage(id, api, [photo, '41:1', '41:2']);
 });
 
+// The version before the newest photo again, late or restored. Returns how
+// Figma catches up.
+function goBack(api, restored) {
+  const newest = api.snapshot();
+  api.rewind(restored);
+  api.pages[0].images.pop();
+  api.pages[0].refs.pop();
+  return () => api.show(newest);
+}
+
+// Fails the next lookups of the saved scan row.
+function failLookups(t) {
+  const store = stateStore(), get = store.getFigmaScanState;
+  let failures = 0;
+  store.getFigmaScanState = function (...key) {
+    if (failures-- > 0) throw new Error('synthetic lookup failure');
+    return get.apply(this, key);
+  };
+  t.after(() => { store.getFigmaScanState = get; });
+  return { fail(count) { failures = count; } };
+}
+
 // Confirmation does its own pre-scan. An obsolete status can invalidate
 // the reviewed selection here even if the opening click succeeded.
 async function confirmAfterPoll(t, id, api, expected) {
@@ -821,7 +885,7 @@ for (const n of [1, 0]) {
     // The download failed before a new scan record could be saved.
     assert.equal(stored(id).files.some(row => row.figmaAssetIdentity === added), false);
     api.intercept = null;
-    await poll(id, api, 'waiting');
+    await poll(id, api, 'incomplete');
     assert.equal((await callIpcRaw('projects:prepare-package-review', id)).token, undefined);
     await hydrate(id);
     await confirmAfterPoll(t, id, api, api.expected(n));
@@ -970,6 +1034,7 @@ for (const n of [1, 0]) {
     { scenario: 'edit', change: 'edit' },
     { scenario: 'edit on a limited seat', change: 'edit', limited: true },
     { scenario: 'older version again', change: 'rewind' },
+    { scenario: 'older version restored', change: 'restore' },
     { scenario: 'rejected login', reply: 401 },
     { scenario: 'rate limit', reply: 429 },
   ]) {
@@ -993,7 +1058,7 @@ for (const n of [1, 0]) {
         assert.match((await preScan(id)).error, /could not securely retrieve/i);
         await idle(id);
         assert.equal((await callIpcRaw('projects:prepare-package-review', id)).token, undefined);
-        await poll(id, api, 'waiting');
+        await poll(id, api, 'incomplete');
       }
       assert.deepEqual(stateStore().listFigmaScanState(id), saved, 'a failed photo saves no scan');
       if (limited) projectStore().set('figmaRequestState', { rateLimitType: 'low' });
@@ -1041,7 +1106,7 @@ for (const n of [1, 0]) {
           const bytes = png('Updated logo', 8);
           api.assets.set('41:1', { name: 'Logo', bytes, hash: sha(bytes) });
           api.advance();
-        } else if (change) api.rewind();
+        } else if (change) api.rewind(change === 'restore');
         if (reply) answer = reply;
         if (!early) tick();
         await landed();
@@ -1070,7 +1135,7 @@ for (const n of [1, 0]) {
         return;
       }
       assert.equal(result.figmaImport, undefined);
-      if (change) {
+      if (change && change !== 'rewind') { // an older answer is late, not an edit
         assert.match(result.error, /could not securely retrieve/i);
         assert.equal(stored(id).figmaSession.trackedFiles[0].failureCategory, 'figma-changed');
         await blocked();
@@ -1089,6 +1154,7 @@ for (const n of [1, 0]) {
         assert.equal(await status(id), 'ready', 'the check that landed during the retry');
         api.intercept = null;
         await poll(id, api); // the next ordinary check
+        if (change) api.advance(); // Figma catches up
       }
       await confirmAfterPoll(t, id, api, expected);
       checkScope(id, n, api);
@@ -1098,8 +1164,9 @@ for (const n of [1, 0]) {
 
 // Package's own version check can fail or name no version. The document it
 // then reads does, but the saved row has nothing for a later check to match.
+// After a 404 the fallback names it, which no later check matches either.
 for (const n of [1, 0]) {
-  for (const { scenario, early, limited, photoOnly, unversioned, change } of [
+  for (const { scenario, early, limited, photoOnly, unversioned, missing, change } of [
     { scenario: 'checks during and after' },
     { scenario: 'metadata names no version', unversioned: true },
     { scenario: 'check started before the click', early: true },
@@ -1111,6 +1178,7 @@ for (const n of [1, 0]) {
     { scenario: 'edit', change: 'edit' },
     { scenario: 'edit on a limited seat', change: 'edit', limited: true },
     { scenario: 'older version again', change: 'rewind' },
+    { scenario: 'one 404', missing: true },
   ]) {
     test(`P0 Package without a version check: ${n ? page : full} ${scenario}`, async t => {
       t.after(() => clearRequestState());
@@ -1126,7 +1194,7 @@ for (const n of [1, 0]) {
       if (limited) projectStore().set('figmaRequestState', { rateLimitType: 'low' });
 
       const meta = gate(), picture = gate(), logo = gate();
-      let checking = false, asked = false, fetching = false, rendering = false;
+      let checking = false, asked = false, fetching = false, rendering = false, catchUp;
       api.intercept = async request => {
         if (request.kind === 'meta' && early && !checking) {
           checking = true;
@@ -1134,7 +1202,7 @@ for (const n of [1, 0]) {
         } else if (request.kind === 'meta' && !asked) {
           asked = true;
           api.timestampOnly = false;
-          return unversioned ? 200 : 500;
+          return missing ? 404 : unversioned ? 200 : 500;
         }
         if (request.kind === 'cdn' && request.ref === added) {
           fetching = true;
@@ -1169,17 +1237,12 @@ for (const n of [1, 0]) {
         if (photoOnly) await attempt;
         else await waitFor(() => rendering, 'Package never requested the logo');
         const token = stateStore().listFigmaScanState(id)[0].changeToken;
-        assert.equal(token?.version ?? null, null, 'the saved scan names no version');
+        assert.equal(token?.version ?? null, missing ? '3' : null, 'the version of the saved scan');
         if (change === 'edit') {
           const bytes = png('Updated logo', 8);
           api.assets.set('41:1', { name: 'Logo', bytes, hash: sha(bytes) });
           api.advance();
-        } else if (change) {
-          // The older version never had the new photo.
-          api.rewind();
-          api.pages[0].images.pop();
-          expected.splice(1, 1);
-        }
+        } else if (change) catchUp = goBack(api);
         if (!early) tick();
         await landed();
         if (!change) {
@@ -1193,7 +1256,7 @@ for (const n of [1, 0]) {
       }
       const result = await attempt;
       await idle(id);
-      if (change) {
+      if (change === 'edit') {
         assert.match(result.error, /could not securely retrieve/i);
         assert.equal((await callIpcRaw('projects:prepare-package-review', id)).token, undefined);
         assert.equal(await status(id), 'waiting');
@@ -1204,6 +1267,7 @@ for (const n of [1, 0]) {
         assert.equal(result.figmaImport, undefined);
         assert.equal(await status(id), 'ready');
         api.intercept = null;
+        catchUp?.();
       }
       await confirmAfterPoll(t, id, api, expected);
       checkScope(id, n, api);
@@ -1278,6 +1342,8 @@ for (const n of [1, 0]) {
     { scenario: 'older version again, photo only', change: 'rewind', photoOnly: true },
     { scenario: 'older version again, photo only limited seat', change: 'rewind', photoOnly: true, limited: true },
     { scenario: 'older version again, scheduled check', change: 'rewind', scheduled: true },
+    { scenario: 'older version restored', change: 'restore' },
+    { scenario: 'older version restored, photo only', change: 'restore', photoOnly: true },
     { scenario: 'newer version', change: 'edit' },
     { scenario: 'no edit' },
     { scenario: 'no edit on a retry', retry: true },
@@ -1342,7 +1408,7 @@ for (const n of [1, 0]) {
         await waitFor(() => waiting, 'no background check');
         await starting;
       };
-      let attempt, result, start;
+      let attempt, result, start, catchUp;
       try {
         if (early) await check();
         added = api.add(1, 'New photo');
@@ -1354,12 +1420,7 @@ for (const n of [1, 0]) {
         attempt = preScan(id);
         await waitFor(() => fetching, 'Package never requested the photo');
         if (change === 'edit') api.advance();
-        else if (change) {
-          // The older version never had the new photo.
-          api.rewind();
-          api.pages[0].images.pop();
-          api.pages[0].refs.pop();
-        }
+        else if (change) catchUp = goBack(api, change === 'restore');
         held.release();
         await waitFor(() => pendingScan(id), 'the check did not wait for Package');
         picture.release();
@@ -1375,7 +1436,7 @@ for (const n of [1, 0]) {
         'the check reads no document');
       assert.equal(result.figmaImport, undefined);
       const entry = stored(id).figmaSession.trackedFiles[0];
-      if (change) {
+      if (change && change !== 'rewind') {
         assert.equal(await status(id), 'waiting');
         assert.match(entry.warning, /^Figma file updated\. Use Scan Now in Settings to read it/);
         if (!photoOnly) {
@@ -1389,10 +1450,11 @@ for (const n of [1, 0]) {
         assert.equal(await status(id), 'ready');
         assert.equal(entry.warning ?? null, null);
         api.intercept = null;
+        catchUp?.();
       }
       await waitFor(() => scheduler.has(id), 'the project did not resume');
       await poll(id, api);
-      await confirmAfterPoll(t, id, api, [photo, ...(change === 'rewind' ? [] : [added]), ...exports]);
+      await confirmAfterPoll(t, id, api, [photo, ...(change === 'restore' ? [] : [added]), ...exports]);
       checkScope(id, n, api);
     });
   }
@@ -1627,6 +1689,427 @@ for (const fault of ['scan-state', 'reused-summary']) {
       state.putFigmaScanState = write;
     }
     await checkPackage(id, api, api.expected(1));
+  });
+}
+
+// The cases below were reported while Crate learned to tell whether the photos
+// and exports it has are still current. Each runs as it was reported. The rules
+// for versions and times are in figma-change-detection.test.js. Current Page
+// Only stands for both scopes unless the scope decides.
+const packageRefused = 'Crate could not securely retrieve all Figma assets. No package was written. Try again.';
+const metaMissing = ({ kind }) => kind === 'meta' ? 404 : 200;
+const contentsOf = ({ refs, images }) => [...refs, ...images.filter(node => node.exportSettings).map(node => node.id)];
+const figmaPhotos = id => sorted(stored(id).files.map(file => file.figmaAssetIdentity));
+
+// An imported file, and the same file after an edit that adds a photo.
+async function importedFile({ n = 1, exports = false } = {}) {
+  const api = exportFixture();
+  if (!exports) api.pages[0].images.length = 0;
+  api.add(1, 'Photo');
+  const id = await create(api, n);
+  await include(id);
+  await hydrate(id);
+  return { api, id, before: api.snapshot(), after: editedFile(api, exports) };
+}
+
+// The file after one more edit. Figma still answers with the one before it.
+function editedFile(api, exports) {
+  const before = api.snapshot(), { images } = api.pages[0];
+  api.add(1, `Photo ${before.version + 1}`);
+  if (exports) {
+    images.push({ id: `42:${before.version}`, name: `Export ${before.version + 1}`, type: 'VECTOR' });
+    addExport(api, images.at(-1));
+  }
+  api.advance();
+  const after = api.snapshot();
+  api.show(before);
+  return after;
+}
+
+// Scan Now and Package save what they read on separate paths.
+async function read(id, by) {
+  const result = await (by === 'Package' ? preScan : manual)(id);
+  await idle(id);
+  return result;
+}
+
+// Review without a click of its own, as the window asks for it 12 s after one.
+async function reviewRefused(id) {
+  const review = await callIpcRaw('projects:prepare-package-review', id);
+  assert.equal(review.token, undefined, 'Review opened on contents that are not current');
+  assert.equal(review.error, packageRefused);
+}
+
+// Figma answers normally again: one click is enough for Review and the package.
+async function packaged(t, id, api, state) {
+  api.serve = api.intercept = null;
+  api.show(state);
+  await hydrate(id);
+  assert.equal(await status(id), 'ready');
+  await confirmAfterPoll(t, id, api, contentsOf(state));
+}
+
+// Package has its case above. The other two save their result on other paths.
+for (const by of ['Scan Now', 'a first import']) {
+  test(`P0 one 404 on the version check of ${by} is no edit`, async t => {
+    t.after(() => clearRequestState());
+    const api = exportFixture();
+    api.add(1, 'Photo');
+    let missing = by === 'a first import';
+    api.intercept = ({ kind }) => {
+      if (kind !== 'meta' || !missing) return 200;
+      missing = false;
+      return 404;
+    };
+    const id = await create(api, 1);
+    await include(id);
+    if (by === 'Scan Now') {
+      await hydrate(id);
+      missing = true;
+      await read(id, by);
+    }
+    assert.equal(missing, false);
+    await poll(id, api, 'ready');
+    await packaged(t, id, api, api.snapshot());
+  });
+}
+
+// Scan Now read another version while Package worked after a 404. The next one
+// hid its edit. The one before gave Package its list of exports, so this case
+// needs them, and Review must stay closed.
+for (const other of ['next', 'older']) {
+  test(`P0 Scan Now reads the ${other} version while Package works after a 404`, async t => {
+    const slow = gate(), picture = gate(), seen = {};
+    t.after(() => clearRequestState());
+    const { api, id, before, after } = await importedFile({ exports: other === 'older' });
+    if (other === 'next') api.show(after);
+    api.intercept = async ({ kind }) => {
+      const nth = seen[kind] = (seen[kind] || 0) + 1;
+      if (kind === 'depth' && nth === 1) await slow.promise; // Scan Now's
+      if (kind === 'depth' && nth === 2) api.show(after); // before Package's document
+      if (kind === 'cdn') await picture.promise;
+      return metaMissing({ kind });
+    };
+    const scan = manual(id);
+    await waitFor(() => seen.depth, 'Scan Now never asked');
+    const click = preScan(id);
+    await waitFor(() => seen.cdn, 'Package never requested the photo');
+    const kept = keptDocument(id), newest = other === 'next' ? editedFile(api) : after;
+    api.show(other === 'next' ? newest : before);
+    slow.release();
+    await waitFor(() => keptDocument(id) !== kept, 'Scan Now kept no document');
+    if (other === 'older') api.show(after);
+    picture.release();
+    const [{ error }] = await Promise.all([click, scan]);
+    await idle(id);
+    if (other === 'older') await reviewRefused(id);
+    assert.equal(error, other === 'older' ? packageRefused : undefined);
+    api.intercept = null;
+    api.show(newest);
+    await poll(id, api, 'waiting');
+    await reviewRefused(id);
+    await packaged(t, id, api, newest);
+  });
+}
+
+// An edit between the fallback's answer and the document: the import is newer
+// than its check. When Figma names the older version again, it is late.
+test('P0 a second 404 names the version before the import', async t => {
+  t.after(() => clearRequestState());
+  const { api, id, before, after } = await importedFile();
+  api.intercept = metaMissing;
+  api.serve = { depth: before, other: after };
+  await read(id, 'Scan Now');
+  api.serve = { other: before };
+  assert.equal((await read(id, 'Package')).error, packageRefused, 'Package took the import for the older version');
+  assert.deepEqual(figmaPhotos(id), sorted(after.refs), 'the older document removes nothing');
+  await packaged(t, id, api, after);
+});
+
+test('P0 a click after a stopped one still knows the version of the import', async t => {
+  t.after(() => clearRequestState());
+  const { api, id, before } = await importedFile();
+  api.intercept = metaMissing;
+  await read(id, 'Scan Now');
+  onceReadNumbered(id, () => callIpcRaw('projects:pause', id));
+  assert.equal(await preScan(id), null);
+  await callIpcRaw('projects:start-watching', id);
+  await waitFor(() => scheduler.has(id), 'the project did not resume');
+  await idle(id);
+  const start = api.requests.length;
+  await hydrate(id);
+  assert.deepEqual(api.requests.slice(start).map(r => r.kind), ['meta', 'depth'], 'it reuses the import');
+  api.intercept = null;
+  await poll(id, api, 'ready');
+  await packaged(t, id, api, before);
+});
+
+// The import is newer than its check, and a Scan Now during the click keeps the
+// older document. A failed lookup then hid that the two do not belong together.
+test('P0 a failed lookup does not mix an import with the document of another version', async t => {
+  const answer = gate(), lookups = failLookups(t);
+  const { api, id, before, after } = await importedFile({ exports: true });
+  api.serve = { meta: before, other: after };
+  await read(id, 'Scan Now');
+  api.serve = { other: before };
+  let asked = 0;
+  api.intercept = async ({ kind }) => {
+    if (kind !== 'meta') return 200;
+    asked += 1;
+    if (asked === 1) await answer.promise;
+    if (asked !== 2) lookups.fail(1); // Scan Now asks second
+    return 200;
+  };
+  const kept = keptDocument(id), click = preScan(id);
+  await waitFor(() => asked, 'Package never asked');
+  const scan = manual(id);
+  await waitFor(() => keptDocument(id) !== kept, 'Scan Now kept no document');
+  answer.release();
+  const { error } = await click;
+  await scan;
+  await idle(id);
+  await reviewRefused(id);
+  assert.equal(error, packageRefused);
+  await packaged(t, id, api, after);
+});
+
+// The saved scan names the version of its check, but its document was the next
+// one. After a restart nothing else tells (SQLite keeps the scan). With photos
+// only, no missing export tells either.
+for (const answers of [metaMissing, () => 200]) {
+  test(`P0 the older version again after a restart${answers === metaMissing ? ', with 404s' : ''}`, async t => {
+    t.after(() => clearRequestState());
+    const { api, id, before, after } = await importedFile();
+    api.intercept = answers;
+    api.serve = { meta: before, depth: before, other: after };
+    await read(id, 'Scan Now');
+    restart();
+    api.serve = { other: before };
+    await hydrate(id);
+    exact(await reviewNames(id), names(api, contentsOf(before)), 'review inventory');
+    await packaged(t, id, api, before);
+  });
+}
+
+// With photos only, no missing export keeps Review closed after an edit. Failed
+// lookups of the saved scan used to hide the edit as well.
+for (const failures of [0, 9]) {
+  test(`P0 no Review after an edit that only a check has seen${failures ? ', with failed lookups' : ''}`, async t => {
+    const lookups = failLookups(t);
+    const { api, id, after } = await importedFile();
+    await hydrate(id);
+    api.show(after);
+    lookups.fail(failures);
+    scheduler.resetBudget();
+    scheduler.fire();
+    await waitFor(() => !scheduler.entry(id).running, 'the check did not finish');
+    await reviewRefused(id);
+    assert.equal(await status(id), 'waiting');
+    lookups.fail(0);
+    await packaged(t, id, api, after);
+  });
+}
+
+// A1. The check has started before the click, and answers as the click ends.
+test('P0 a check sees an edit while the click that confirms Review ends', async t => {
+  const login = gate(), output = fs.mkdtempSync(path.join(h.TEST_HOME, 'confirm-'));
+  t.after(() => {
+    h.setTokenLookup(null);
+    fs.rmSync(output, { recursive: true, force: true });
+  });
+  const { api, id, after } = await importedFile();
+  const review = await callIpcRaw('projects:prepare-package-review', id, output);
+  let waiting = false;
+  h.setTokenLookup(async () => {
+    if (!waiting) {
+      waiting = true;
+      await login.promise;
+    }
+    return h.getStoredToken();
+  });
+  scheduler.resetBudget();
+  scheduler.fire();
+  await waitFor(() => waiting, 'the check did not start');
+  onceReadNumbered(id, () => {
+    api.show(after);
+    login.release();
+  });
+  await preScan(id);
+  await waitFor(() => !scheduler.entry(id).running, 'the check did not finish');
+  const result = await callIpcRaw('projects:package', id, output, review.token);
+  assert.equal(result.error, packageRefused, 'it packaged contents that an edit has replaced');
+  await callIpcRaw('projects:package-review-closed', id, review.token);
+  await idle(id);
+  assert.equal(await status(id), 'waiting');
+  await packaged(t, id, api, after);
+});
+
+// A2. Figma names an edit, but its document is still one from before it.
+for (const by of ['Package', 'Scan Now']) {
+  test(`P0 an older document settles no edit and removes nothing: ${by}`, async t => {
+    t.after(() => clearRequestState());
+    const { api, id, before, after } = await importedFile();
+    api.show(after);
+    await hydrate(id);
+    const newest = editedFile(api);
+    api.show(newest);
+    await poll(id, api, 'waiting');
+    api.serve = { meta: newest, other: before };
+    const { error } = await read(id, by);
+    await reviewRefused(id);
+    if (by === 'Package') assert.equal(error, packageRefused);
+    assert.equal(await status(id), 'waiting');
+    assert.deepEqual(figmaPhotos(id), sorted(after.refs));
+    await packaged(t, id, api, newest);
+  });
+}
+
+// A3. The import stood for the version of its check, although its document
+// named none and held the next one.
+test('P0 a document without a version leaves no import to reuse', async t => {
+  t.after(() => clearRequestState());
+  const { api, id, before, after } = await importedFile();
+  api.documentVersion = null;
+  api.serve = { meta: before, other: after };
+  await read(id, 'Scan Now');
+  delete api.documentVersion;
+  await packaged(t, id, api, before);
+});
+
+// A4. The project holds more than the saved scan says.
+test('P0 a scan that was not saved, a restart and the older version again', async t => {
+  const store = stateStore(), put = store.putFigmaScanState;
+  t.after(() => {
+    store.putFigmaScanState = put;
+    clearRequestState();
+  });
+  const { api, id, before, after } = await importedFile();
+  api.intercept = metaMissing;
+  await read(id, 'Scan Now');
+  api.intercept = null;
+  api.show(after);
+  store.putFigmaScanState = () => false;
+  await read(id, 'Scan Now');
+  store.putFigmaScanState = put;
+  restart();
+  api.show(before);
+  await poll(id, api, 'pending');
+  await reviewRefused(id);
+  await packaged(t, id, api, after);
+});
+
+// A5. The time comes again after the edit, and no answer names a version.
+test('P0 the same edit time twice, without a version', async t => {
+  const { api, id, after } = await importedFile();
+  api.timestampOnly = true;
+  await hydrate(id);
+  api.show(after);
+  await poll(id, api, 'pending');
+  await reviewRefused(id);
+  await packaged(t, id, api, after); // each click reads the file
+});
+
+// B1. The scan waits behind an open Review, and so does its failure.
+test('P0 a photo fails in a Scan Now behind an open Review', async t => {
+  t.after(() => clearRequestState());
+  const { api, id, after } = await importedFile();
+  const review = await callIpcRaw('projects:prepare-package-review', id);
+  api.show(after);
+  api.intercept = ({ kind }) => kind === 'cdn' ? 500 : 200;
+  await manual(id);
+  assert.ok(pendingScan(id), 'the scan did not wait');
+  scheduler.resetBudget();
+  scheduler.fire();
+  await waitFor(() => !scheduler.entry(id).running, 'watcher poll did not settle');
+  await callIpcRaw('projects:package-review-closed', id, review.token);
+  await idle(id);
+  await reviewRefused(id);
+  assert.equal(await status(id), 'incomplete');
+  await packaged(t, id, api, after);
+});
+
+// B2. In Entire File, the photos of the old file stay in the project.
+test('P0 Scan Now of a new link settles an edit seen in the old file', async t => {
+  t.after(() => clearRequestState());
+  const { api, id, after } = await importedFile({ n: 0 });
+  const other = exportFixture();
+  other.pages[0].images.length = 0;
+  other.add(1, 'Other photo');
+  api.show(after);
+  await poll(id, api, 'waiting');
+  h.setFetchHandler((url, options) => {
+    const text = String(url), mine = text.includes('DesignSuite33') || other.assets.has(path.basename(text, '.png'));
+    return mine ? other.fetch(text.replace('DesignSuite33', key), options) : api.fetch(url, options);
+  });
+  other.intercept = ({ kind }) => kind === 'full' ? 500 : 200;
+  const url = link(1, 'page-id').replace(key, 'DesignSuite33');
+  assert.equal((await callIpc('projects:set-figma-link', id, { action: 'replace', scopeMode: full, url })).success, true);
+  await idle(id);
+  await reviewRefused(id); // nothing has read the new file
+  other.intercept = null;
+  await read(id, 'Scan Now');
+  assert.equal(await status(id), 'ready');
+  assert.deepEqual(await reviewNames(id), ['Other photo.png', 'Photo.png']);
+});
+
+// The read worked, but the project could not be saved without the photo that an
+// edit replaced. After a restart, that is the first read Crate knows of.
+for (const by of ['Package', 'Scan Now', 'a first import']) {
+  test(`P0 a photo that ${by} fails to remove after a restart`, async t => {
+    const store = projectStore(), method = h.SFI_BACKEND === 'sqlite' ? 'upsertProject' : 'set', write = store[method];
+    t.after(() => {
+      store[method] = write;
+      clearRequestState();
+    });
+    const { api, id, after } = await importedFile();
+    const [replaced, ...refs] = after.refs, edited = { ...after, refs, images: after.images.slice(1) };
+    if (by === 'a first import') markProvisional(id);
+    restart();
+    api.show(edited);
+    let failed = 0;
+    store[method] = function (...args) {
+      const row = method === 'set' ? args[0] === 'projects' && args[1].find(project => project.id === id) : args[0];
+      if (row?.id === id && !row.files.some(file => file.figmaAssetIdentity === replaced)) {
+        failed++;
+        throw new Error('Synthetic project write failure');
+      }
+      return write.apply(this, args);
+    };
+    await read(id, by);
+    store[method] = write;
+    assert.equal(failed, 1, 'the project write was not reached');
+    assert.equal(await status(id), 'pending');
+    await reviewRefused(id);
+    await packaged(t, id, api, edited);
+  });
+}
+
+// The lower number was only ever named by the other source, so Crate cannot
+// tell a restore from a late answer. Setting the link again settles it.
+test('P0 a restore with a lower number after a 404 and a restart', async t => {
+  t.after(() => clearRequestState());
+  const { api, id, before, after } = await importedFile();
+  api.show(after);
+  api.intercept = metaMissing;
+  await read(id, 'Scan Now');
+  api.intercept = null;
+  restart();
+  const restored = { ...before, minutes: after.minutes + 5 };
+  api.show(restored);
+  await poll(id, api, 'pending');
+  await reviewRefused(id);
+  await setLink(id, 1);
+  await idle(id);
+  await packaged(t, id, api, restored);
+});
+
+for (const channel of ['projects:delete', 'projects:delete-all']) {
+  test(`P0 ${channel} leaves nothing of what Crate knew of the file`, async () => {
+    const { api, id } = await importedFile();
+    await poll(id, api);
+    assert.equal(factCount(), 2);
+    await callIpc(channel, id);
+    assert.equal(factCount(), 0);
   });
 }
 

@@ -3412,6 +3412,11 @@ function schedulerCases() {
         if (decision && decision.scopeEntry) {
           scan.scopeEntries = [{ ...decision.scopeEntry, fileKey, primaryKey: fileKey, readDecision: decision.reason }];
         } else {
+          // The document names the version that its check named.
+          await options.readFile({
+            fileKey, primaryKey: fileKey, scopeEntry: options.scopeEntries[0], changeToken,
+            run: async () => ({ extractResult: { documentSummary: { version: changeVersion } } }),
+          });
           scan.scopeEntries = [{ ...scan.scopeEntries[0], readDecision: 'read', changeToken, warning: readWarning }];
         }
         return scan;
