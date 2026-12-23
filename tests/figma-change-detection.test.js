@@ -1125,16 +1125,16 @@ test('one failed lookup is tried again, and only a second failure counts as one'
   assert.equal(missing.stateReadFailed, undefined, 'a missing row is not a failed lookup');
 });
 
-test('after a fallback, only a document of the version it named leaves an import to reuse', () => {
+test('only a document of the version its check named leaves an import to reuse', () => {
   const rules = loadMainStateRules();
   const scopeKey = rules.getFigmaScopeKey(TRACKED[0]);
   const items = [['r', 'a1']];
   for (const [source, version, document, matches] of [
     ['depth1', '43', '43', true], ['depth1', '43', '44', false], ['depth1', '43', '42', false],
     ['depth1', '43', undefined, false], ['depth1', '43', '', false], ['depth1', null, '43', false], ['depth1', null, undefined, false],
-    // The version /meta names is not compared.
-    ['meta', '43', '43', true], ['meta', '43', '44', true], ['meta', '43', undefined, true],
-    ['meta', null, '43', true], ['meta', null, undefined, true],
+    ['meta', '43', '43', true], ['meta', '43', '44', false], ['meta', '43', '42', false],
+    // The document of an unedited file can leave its version out, or /meta its own.
+    ['meta', '43', undefined, true], ['meta', null, '43', true], ['meta', null, undefined, true],
   ]) {
     const name = `${source} ${version}, document ${document}`;
     const token = { ...VERIFIED, source, version };

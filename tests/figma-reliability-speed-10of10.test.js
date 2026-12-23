@@ -1833,7 +1833,7 @@ for (const n of [1, 0]) {
   // Both tries of every lookup of the saved scan fail in turn, from a Scan Now
   // that reads the next version to the end of the click after it. The package
   // is of the version that click names, or there is none.
-  for (const missing of [true]) {
+  for (const missing of [false, true]) {
     test(`P0 every failed lookup in turn: ${n ? page : full} ${missing ? 'with' : 'without'} a 404`, async t => {
       const store = stateStore(), get = store.getFigmaScanState;
       t.after(() => {
@@ -1887,7 +1887,9 @@ for (const n of [1, 0]) {
     ...[false, true].flatMap(withExports => [
       { restarts: true, missing: true, exports: withExports },
       { restarts: true, missing: true, exports: withExports, unsaved: true },
+      { restarts: true, exports: withExports },
       { restarts: true, exports: withExports, unsaved: true },
+      { exports: withExports },
     ]),
   ]) {
     test(`P0 an import of the next version${restarts ? ' after a restart' : ''}: ${n ? page : full} ${missing ? 'with a 404' : 'without a 404'}${withExports ? ' and exports' : ''}${unsaved ? ', beside an unsaved Scan Now' : ''}`, async t => {
@@ -2605,8 +2607,8 @@ for (const n of [1, 0]) {
   }
 
   // Figma documents one version number for /meta and the document. If they were
-  // ever numbered apart, an unedited file must still be ready, and cost no
-  // document on every click.
+  // ever numbered apart, an unedited file would still be ready and package, but
+  // every click would read it again.
   test(`P0 a document with a version number of its own: ${n ? page : full}`, async t => {
     const api = exportFixture();
     api.pages[0].images.length = 0;
@@ -2619,7 +2621,7 @@ for (const n of [1, 0]) {
       await poll(id, api, 'ready');
       const start = api.requests.length;
       await hydrate(id);
-      assert.deepEqual(api.requests.slice(start).map(r => r.kind), ['meta']);
+      assert.deepEqual(api.requests.slice(start).map(r => r.kind).filter(kind => kind !== 'nodes'), ['meta', n ? 'page' : 'full', 'images']);
     }
     await confirmAfterPoll(t, id, api, [photo]);
     checkScope(id, n, api);

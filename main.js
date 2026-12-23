@@ -4262,12 +4262,13 @@ function figmaChangeTokensMatch(left, right) {
   return !!(a && b && a.source === b.source && a.version === b.version && a.touchedAt === b.touchedAt);
 }
 
-// A file can change between its version check and its document. After a fallback
-// the document must name the same version. With /meta they are not compared.
+// A file can change between its version check and its document, so the document
+// must name the same version. With /meta, either of them can leave it out.
 function figmaDocumentMatchesToken(documentVersion, changeToken) {
   const token = normalizeFigmaChangeTokenForState(changeToken);
   const version = normalizeFigmaDocumentVersion(documentVersion);
-  return token?.source === 'meta' || (!!version && version === token?.version);
+  if (token?.source === 'meta' && !(token.version && version)) return true;
+  return !!version && version === token?.version;
 }
 
 // Crate can read a document whole although its own version check named another
@@ -4802,7 +4803,7 @@ function recordFigmaScanStateAfterRead({
       refusedAt: entry.fileFetchStatus === 'failed' && FIGMA_REFUSAL_REASONS.has(entry.fileFetchFailureReason) ? now : null,
       // The ids of what this read found (PR-4), for a completed read only.
       // Package reuses them for the version the row names, also after a
-      // restart, so after a fallback a document of another one leaves none.
+      // restart, so a document of another version leaves none.
       manifest: documentComplete && manifests && typeof manifests === 'object' &&
           figmaDocumentMatchesToken(decision.documentVersion, changeToken)
         ? { items: Array.isArray(manifests[entry.fileKey]) ? manifests[entry.fileKey] : [] }
@@ -38612,8 +38613,8 @@ end if`;
                 getCompleteFigmaImportDecision(projectId, row, { primaryKey: recordKey, fileKey, changeToken });
               if (complete) {
                 decision.manifest = complete.manifest;
-                // After a restart only the row is left. A fallback leaves it an
-                // import only if its document was of the version it names.
+                // After a restart only the row is left. It has an import only if
+                // its document was of the version it names.
                 decision.documentVersion = imported === undefined ? row.changeToken.version : imported;
                 if (document) prePackageDocuments.set(recordKey + '\0' + fileKey, document);
                 return complete;
