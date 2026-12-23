@@ -70,7 +70,8 @@ const LANE_FUNCTIONS = [
   'invalidatePackageReviewForProject', 'invalidateAllPackageReviews',
   'figmaChangeTokenKey', 'rememberFigmaDocumentSummary', 'getReusableFigmaDocumentSummary', 'forgetFigmaDocumentSummaries',
   'getFigmaVerifiedRow', 'forgetFigmaVerifiedReads',
-  'normalizeFigmaChangeTokenForState', 'normalizeFigmaDocumentVersion', 'figmaChangeTokensMatch',
+  'noteFigmaConfirmedEdit', 'settleFigmaConfirmedEdit', 'settleFigmaConfirmedEditByScan',
+  'normalizeFigmaChangeTokenForState', 'normalizeFigmaDocumentVersion', 'figmaDocumentMatchesToken', 'figmaChangeTokensMatch',
   'getFigmaPrePackageReadProgress', 'figmaStillReadingResult',
   'applyFigmaNoticeOutcome', 'commitFigmaImportJob', 'figmaNoticeFromOutcome', 'applyHeldFigmaNotice',
   'figmaKeyReadSequence', 'scheduleFigmaCommitContinuation',
@@ -193,6 +194,7 @@ function loadLane({ now = () => Date.now() } = {}) {
     'const figmaDocumentSummaries = new Map();',
     'const figmaPackageAssetChecks = new Map();',
     'const figmaVerifiedReads = new Map();',
+    'const figmaConfirmedEdits = new Map();',
     'const figmaVerifiedRenderBytes = new Map();',
     extractConstant('FIGMA_LOCK_FIELDS'),
     extractConstant('FIGMA_STORED_ROW_READ_DECISIONS'),
@@ -208,7 +210,7 @@ function loadLane({ now = () => Date.now() } = {}) {
     ...LANE_FUNCTIONS.map(extractTopLevelFunction),
     extractIpcHandler('projects:package-review-closed'),
     `globalThis.lane = { ${LANE_FUNCTIONS.join(', ')}, figmaReadRegistry, figmaReadOwners, figmaPendingCommits,
-      figmaCommitInProgress, figmaCommitRetryTimers, packageReviewPreparing, figmaDocumentSummaries, figmaPackageAssetChecks, figmaVerifiedReads, figmaVerifiedRenderBytes, figmaPrePackageReadOwners,
+      figmaCommitInProgress, figmaCommitRetryTimers, packageReviewPreparing, figmaDocumentSummaries, figmaPackageAssetChecks, figmaVerifiedReads, figmaConfirmedEdits, figmaVerifiedRenderBytes, figmaPrePackageReadOwners,
       figmaPendingNotices, figmaRowReadSequences, figmaWrittenReadSequences, figmaRateLimitBackoffSetAt };`,
   ].join('\n');
   vm.createContext(context);
@@ -1234,12 +1236,10 @@ test('read numbers are cleared on a connection change and a link or scope change
 // ---------- PR-4: the D3 extension (skip the downloads) ----------
 
 function loadCompleteImportDecision() {
-  const world = { row: null, projects: [], verified: new Map(), imported: undefined };
+  const world = { row: null, projects: [], verified: new Map() };
   const context = {
     path, URL, Map, Set, JSON,
     os: { homedir: () => '/Users/test' },
-    readFigmaScanStateRow: () => world.row,
-    getFigmaRowDocumentVersion: row => (row === world.row ? world.imported : undefined),
     getProjects: () => world.projects,
     getProjectByIdFast: id => world.projects.find(project => project.id === id) || null,
     // A verified cache file: its size; 'unsafe' throws (a link, wrong owner, outside the folder).
@@ -1253,7 +1253,7 @@ function loadCompleteImportDecision() {
     'figmaStoredScopeEntryFromRow', 'figmaChangeTokensMatch', 'normalizeFigmaChangeTokenForState'];
   vm.createContext(context);
   vm.runInContext(`${names.map(extractTopLevelFunction).join('\n')}\nglobalThis.decide = getCompleteFigmaImportDecision;`, context);
-  return { decide: (...args) => plain(context.decide(...args)), world };
+  return { decide: (projectId, query) => plain(context.decide(projectId, world.row, query)), world };
 }
 
 test('a package scan skips the downloads only when every manifest asset is imported and verified, with both flags and the same version', () => {
@@ -1325,19 +1325,12 @@ test('a package scan skips the downloads only when every manifest asset is impor
     query.changeToken = original;
     assert.equal(result, null, `${name}: no skip`);
   }
-  // A fallback names one version of an import that may be of another. Unknown
-  // (after a restart) it is reused as before, and /meta is not compared here.
-  for (const [source, imported, reused] of [
-    ['depth1', '7', true], ['depth1', undefined, true], ['depth1', '8', false], ['depth1', '6', false], ['depth1', null, false],
-    ['meta', '7', true], ['meta', '8', true],
-  ]) {
-    fullReset();
-    const changeToken = { ...TOKEN_V7, source };
-    Object.assign(world.row, { changeToken });
-    world.imported = imported;
-    assert.equal(!!decide('P1', { ...query, changeToken }), reused, `${source} 7, import of ${imported}`);
-  }
-  world.imported = undefined;
+  // A fallback's row works the same. An import of another version has no manifest.
+  fullReset();
+  const fallback = { ...TOKEN_V7, source: 'depth1' };
+  Object.assign(world.row, { changeToken: fallback });
+  assert.equal(decide('P1', { ...query, changeToken: fallback }).reason, 'reused-complete');
+  assert.equal(decide('P1', query), null, 'the two sources are never compared');
   // An excluded asset still needs its row and file (strict reading).
   fullReset();
   world.projects[0].excludedAssetKeys = [world.projects[0].files[1].figmaAssetDedupKey];
@@ -1349,8 +1342,11 @@ test('a package scan skips the downloads only when every manifest asset is impor
   // #384 fix c3 (Neon/Fable): the pre-package wait gate (PR-7 P3) sits
   // between the two, and nothing else does.
   // The document is looked up once, before both, and each branch keeps it.
-  assert.match(prePackage, /const document = getReusableFigmaDocumentSummary\(projectId, \{[\s\S]{0,1200}?const complete = \(importDocument \|\| !renderFiles\.has\(fileKey\)\) && getCompleteFigmaImportDecision\(projectId, \{[\s\S]{0,300}?\}\);\s*if \(complete\) \{\s*decision\.manifest = complete\.manifest;[^}]*?return complete;\s*\}\s*(?:\/\/[^\n]*\n\s*)*const limited = gateFigmaReadForRateLimits\(\{[\s\S]{0,200}?\}\);\s*if \(limited\) return limited;\s*if \(!document\) return null;[^}]*?return \{ reason: 'reused', reuseSummary: document \};/);
-  assert.equal(prePackage.split("registerTrustedIpcHandler(")[1].split('getReusableFigmaDocumentSummary(').length, 2);
+  assert.match(prePackage, /const document = getReusableFigmaDocumentSummary\(projectId, \{[\s\S]{0,1200}?const complete = \(document \? [^;]{0,120}? : !renderFiles\.has\(fileKey\)\) &&\s*getCompleteFigmaImportDecision\(projectId, row, \{[\s\S]{0,300}?\}\);\s*if \(complete\) \{\s*decision\.manifest = complete\.manifest;[^}]*?return complete;\s*\}\s*(?:\/\/[^\n]*\n\s*)*const limited = gateFigmaReadForRateLimits\(\{[\s\S]{0,200}?\}\);\s*if \(limited\) return limited;\s*if \(!document\) return null;[^}]*?return \{ reason: 'reused', reuseSummary: document \};/);
+  const click = prePackage.split('registerTrustedIpcHandler(')[1];
+  assert.equal(click.split('getReusableFigmaDocumentSummary(').length, 2);
+  // So is the saved row: its version, its manifest and its age belong together.
+  assert.equal(click.split('readFigmaScanStateRow(').length, 2);
 });
 
 // ---------- PR-4: downloads and the progress hook ----------

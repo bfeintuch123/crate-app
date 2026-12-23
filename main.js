@@ -4262,14 +4262,21 @@ function figmaChangeTokensMatch(left, right) {
   return !!(a && b && a.source === b.source && a.version === b.version && a.touchedAt === b.touchedAt);
 }
 
-// Crate can read a document whole after its own version check gave no version.
-// That row (getFigmaVerifiedRow) names the document's version, and only a
-// version can be compared with it.
+// A file can change between its version check and its document. After a fallback
+// the document must name the same version. With /meta they are not compared.
+function figmaDocumentMatchesToken(documentVersion, changeToken) {
+  const token = normalizeFigmaChangeTokenForState(changeToken);
+  const version = normalizeFigmaDocumentVersion(documentVersion);
+  return token?.source === 'meta' || (!!version && version === token?.version);
+}
+
+// Crate can read a document whole although its own version check named another
+// version or none. That row (getFigmaVerifiedRow) also names the document's
+// version, and a check that names either saw no edit. A fallback's own version
+// never counts beside the document's: a background check asks only /meta.
 function figmaRowMatchesToken(row, changeToken) {
   const live = normalizeFigmaChangeTokenForState(changeToken);
-  return row.documentVersion && live?.version
-    ? row.documentVersion === live.version
-    : figmaChangeTokensMatch(row.changeToken, live);
+  return (!!live?.version && row.documentVersion === live.version) || figmaChangeTokensMatch(row.changeToken, live);
 }
 
 function normalizeFigmaScanStateRow(row) {
@@ -4330,8 +4337,9 @@ function normalizeFigmaScanManifest(value) {
 }
 
 function readFigmaScanStateRow(projectId, primaryKey, scopeKey, decision = null) {
+  const read = () => normalizeFigmaScanStateRow(getFigmaScanStateStore().getFigmaScanState(projectId, primaryKey, scopeKey));
   try {
-    return normalizeFigmaScanStateRow(getFigmaScanStateStore().getFigmaScanState(projectId, primaryKey, scopeKey));
+    try { return read(); } catch (_) { return read(); } // One failed lookup says nothing yet.
   } catch (error) {
     // A failed lookup is not evidence that the row was absent. In
     // particular two failed lookups must not pass a null/null comparison.
@@ -4473,11 +4481,11 @@ const FIGMA_BACKGROUND_ROW_DECISIONS = new Set([
 // last verified, before this pass started if it gives its own read number
 // (getFigmaVerifiedRow). Only a background pass compares with it.
 // `savedRowRead(primaryKey, scopeKey)` is the number of the read that wrote
-// the saved row.
+// the saved row, `lastRead` that of the file's last written read.
 function createFigmaReadDecider({
   projectId, scanTrackedFiles, trigger, rateLimitType, now = Date.now(), tier1Mode = () => 'open',
   keepsVersionNote = () => false, background = false, verifiedRow = () => null, savedRowRead = () => 0,
-  readSequence = null,
+  lastRead = () => null, readSequence = null,
 }) {
   const decisions = new Map();
   const trackedByPrimaryKey = new Map();
@@ -4533,6 +4541,7 @@ function createFigmaReadDecider({
           // (including an expired image-map 429). Only the latter is a replay.
           repeatsStoredFailure: !changed &&
             (readRow?.fileFetchStatus === 'failed' || readRow?.assetFetchStatus === 'failed'),
+          editConfirmed: !!(readRow && changed),
           readDeferredReason: 'low-seat',
           readDeferredUntil: null,
           warning: readRow && changed
@@ -4583,6 +4592,13 @@ function createFigmaReadDecider({
     const savedRow = readFigmaScanStateRow(projectId, primaryKey, scopeKey, decision);
     decision.rowUpdatedAt = savedRow ? savedRow.updatedAt : null;
     decision.rowRead = savedRowRead(primaryKey, scopeKey);
+    // After a restart nothing verified is left to compare with. A fallback's
+    // row still names its document's version if it kept its manifest, unless a
+    // later read could not be saved.
+    if (background && savedRow?.manifest && savedRow.changeToken?.source === 'depth1' &&
+        decision.rowRead === lastRead(primaryKey, scopeKey)) {
+      savedRow.documentVersion = savedRow.changeToken.version;
+    }
     const row = (background && verifiedRow(primaryKey, scopeKey, readSequence)) || savedRow;
     decisions.set(`${primaryKey}\0${fileKey}`, decision);
     // Manual Scan Now and a save's own pass always read every candidate.
@@ -4655,6 +4671,7 @@ function createFigmaReadDecider({
     return {
       ...entry,
       repeatsStoredFailure: false,
+      editConfirmed: false,
       readDeferredReason: null,
       readDeferredUntil: null,
       ...scopeEntry,
@@ -4759,12 +4776,13 @@ function recordFigmaScanStateAfterRead({
     const documentComplete = entry.fileFetchStatus === 'success';
     const assetsComplete = documentComplete && entry.assetFetchStatus === 'success' && ingestionComplete === true;
     const durationMs = Number.isSafeInteger(entry.readDurationMs) && entry.readDurationMs >= 0 ? entry.readDurationMs : null;
+    const changeToken = normalizeFigmaChangeTokenForState(entry.changeToken) || decision.changeToken;
     const row = normalizeFigmaScanStateRow({
       ...(existing || {}),
       projectId,
       primaryKey,
       scopeKey: decision.scopeKey,
-      changeToken: normalizeFigmaChangeTokenForState(entry.changeToken) || decision.changeToken,
+      changeToken,
       scopeMode: entry.scopeMode,
       lockStatus: entry.lockStatus,
       lockedPageId: entry.lockedPageId,
@@ -4783,7 +4801,10 @@ function recordFigmaScanStateAfterRead({
       lastReadEndedAt: now,
       refusedAt: entry.fileFetchStatus === 'failed' && FIGMA_REFUSAL_REASONS.has(entry.fileFetchFailureReason) ? now : null,
       // The ids of what this read found (PR-4), for a completed read only.
-      manifest: documentComplete && manifests && typeof manifests === 'object'
+      // Package reuses them for the version the row names, also after a
+      // restart, so after a fallback a document of another one leaves none.
+      manifest: documentComplete && manifests && typeof manifests === 'object' &&
+          figmaDocumentMatchesToken(decision.documentVersion, changeToken)
         ? { items: Array.isArray(manifests[entry.fileKey]) ? manifests[entry.fileKey] : [] }
         : null,
       updatedAt: Math.max(now, (existing && existing.updatedAt ? existing.updatedAt + 1 : 0)),
@@ -4792,6 +4813,7 @@ function recordFigmaScanStateAfterRead({
     try {
       if (stateStore.putFigmaScanState(row) === false) continue;
       written++;
+      decision.rowSaved = true;
       figmaRowDocumentVersions.set(JSON.stringify([projectId, primaryKey, decision.scopeKey]),
         { updatedAt: row.updatedAt, version: normalizeFigmaDocumentVersion(decision.documentVersion) });
       if (Number.isSafeInteger(readSequence) && typeof figmaRowReadSequences !== 'undefined') {
@@ -16202,11 +16224,10 @@ function getReusableFigmaDocumentSummary(projectId, {
   if (record.scopeRevision !== getFigmaScopeRevision(projectId) || record.connectionGeneration !== figmaConnectionGeneration) return null;
   if (!figmaChangeTokensMatch(record.changeToken, changeToken)) return null;
   // A repeated timestamp cannot prove membership, even for an empty page.
-  const { source, version } = normalizeFigmaChangeTokenForState(changeToken);
-  if (!version) return null;
-  // The file can change between a fallback and the document. If the fallback
-  // then names the older version again, this is not the document it means.
-  if (source === 'depth1' && normalizeFigmaDocumentVersion(record.summary.version) !== version) return null;
+  if (!normalizeFigmaChangeTokenForState(changeToken).version) return null;
+  // If the check then names the older version again, this is not the document
+  // it means.
+  if (!figmaDocumentMatchesToken(record.summary.version, changeToken)) return null;
   if (scopeMode === FIGMA_SCOPE_CURRENT_PAGE && record.summary.scope.lockStatus !== 'locked') return null;
   return record.summary;
 }
@@ -16219,13 +16240,13 @@ function getReusableFigmaDocumentSummary(projectId, {
 // memory only, so a background check compares with that. It never skips a read.
 const figmaVerifiedReads = new Map(); // JSON [projectId, primaryKey, scopeKey] -> { readSequence, row }
 
-// A document read whose /meta gave a version needs no record: its saved row
-// names it. Without one, the document's own version counts, not the fallback's:
-// the file can change between the two. The reader notes it on its decision when
-// it gets the document. The kept summary may be another scan's by now.
+// A document read whose /meta gave its version needs no record once its row is
+// saved: the row names it. Otherwise the document's own version counts, not the
+// check's: the file can change between the two. The reader notes it on its
+// decision when it gets the document. The kept summary may be another scan's by now.
 function getFigmaVersionToRemember(changeToken, documentVersion) {
-  if (changeToken?.source === 'meta' && changeToken.version) return null;
-  return normalizeFigmaDocumentVersion(documentVersion);
+  const version = normalizeFigmaDocumentVersion(documentVersion);
+  return changeToken?.source === 'meta' && changeToken.version === version ? null : version;
 }
 
 // A scan's row was just saved, with its document and photos complete. Its read
@@ -16245,7 +16266,9 @@ function rememberFigmaPackageVerifiedReads(projectId, scopeEntries, decisions, r
     const decision = decisions.get(key);
     if (!decision) continue;
     const documentVersion = getFigmaVersionToRemember(decision.changeToken, decision.documentVersion);
-    if (!documentVersion && (entry.readDecision !== 'reused' || !decision.changeToken)) continue;
+    // The saved row already says the same, unless Package reused a kept
+    // document or its row could not be saved.
+    if (!documentVersion && (!decision.changeToken || decision.rowSaved || entry.readDecision === 'reused-complete')) continue;
     const row = normalizeFigmaScanStateRow({
       ...entry,
       projectId,
@@ -16295,6 +16318,41 @@ function forgetFigmaDocumentSummaries(projectId = null) {
   for (const key of [...figmaDocumentSummaries.keys()]) {
     if (JSON.parse(key)[0] === projectId) figmaDocumentSummaries.delete(key);
   }
+}
+
+// A background check made Crate say that a file was updated, so the project may
+// still have the old photos and exports. Only a later read of every tracked file
+// settles that, however the project is paused or reconnected in between. In
+// memory only: after a restart, Review opens only from a Package click.
+const figmaConfirmedEdits = new Map(); // projectId -> read number of the newest such check
+
+// `held` is a read still waiting to be saved. An edit it has read is none.
+function noteFigmaConfirmedEdit(projectId, outcome, held = null) {
+  const unread = ({ primaryKey, fileKey, changeToken }) => {
+    const read = held?.scanResult.scopeEntries.find(entry => entry?.primaryKey === primaryKey && entry.fileKey === fileKey);
+    const documentVersion = held?.decisions?.get(`${primaryKey}\0${fileKey}`)?.documentVersion;
+    return read?.fileFetchStatus !== 'success' || read.assetFetchStatus !== 'success' ||
+      !figmaRowMatchesToken({ ...read, documentVersion }, changeToken);
+  };
+  if (!outcome.scanResult?.scopeEntries?.some(entry => entry?.editConfirmed && unread(entry))) return;
+  figmaConfirmedEdits.set(projectId, Math.max(figmaConfirmedEdits.get(projectId) || 0, outcome.readSequence));
+}
+
+function settleFigmaConfirmedEdit(projectId, readSequence) {
+  if (figmaConfirmedEdits.get(projectId) < readSequence) figmaConfirmedEdits.delete(projectId);
+}
+
+// The same for a scan. It can leave out the cleanup of photos the file no
+// longer has (a failed version check, a lost row); then only a Package click,
+// which checks every photo, settles the edit. `loaded` is the project as it is
+// now, if the caller has it.
+function settleFigmaConfirmedEditByScan(projectId, scan, assets, readSequence, loaded = null) {
+  const project = figmaConfirmedEdits.has(projectId) && (loaded || getProjectByIdFast(projectId));
+  if (!project || !didFigmaPrePackageScanSucceed(scan, project.figmaSession?.trackedFiles)) return;
+  const found = new Set((assets || []).map(asset => asset.dedupKey));
+  if ((project.files || []).some(file => file?.source === 'figma-auto' && !found.has(getFigmaAssetDedupKey(file)) &&
+      shouldIncludeFigmaAssetForPackaging(file, project))) return;
+  settleFigmaConfirmedEdit(projectId, readSequence);
 }
 
 // --- Figma commits (PR-3b-2) ---
@@ -16515,6 +16573,7 @@ function applyFigmaReadOrder(projectId, outcome) {
     } else {
       const withoutLock = { ...entry };
       for (const field of FIGMA_LOCK_FIELDS) delete withoutLock[field];
+      if (observationSuperseded.has(entry.primaryKey)) withoutLock.editConfirmed = false;
       kept.push(withoutLock);
     }
   }
@@ -16665,6 +16724,8 @@ function submitFigmaCommit(projectId, outcome) {
     // never dropped.
     const notice = figmaNoticeFromOutcome(outcome);
     if (notice) figmaPendingNotices.set(projectId, notice);
+    // A check is dropped, but not an edit it saw after that read.
+    noteFigmaConfirmedEdit(projectId, outcome, held);
   }
   return attemptFigmaCommit(projectId);
 }
@@ -16719,6 +16780,10 @@ async function attemptFigmaCommit(projectId) {
     releaseHeldFigmaNotice(projectId);
     return { skipped: true, reason: 'figma-commit-superseded' };
   }
+  // Also while a review holds this result: none opens again on the old
+  // contents. While Package reads, it has nothing to be compared with yet;
+  // the retry at the end of that click comes back here.
+  if (!scanInFlight.has(projectId)) noteFigmaConfirmedEdit(projectId, pending);
   if (isFigmaCommitBlockedByPackage(projectId)) {
     scheduleFigmaCommitReviewExpiryRetry(projectId);
     return { skipped: true, reason: 'package-active', commitPending: true };
@@ -19481,16 +19546,13 @@ function figmaProjectCacheDirPath(projectId) {
 // downloads only when ALL of these hold: the stored row's version is the
 // live one, both completion flags are set, it has a manifest, and every
 // manifest asset has its row in the project with its cache file verified on
-// disk.  Returns the stored scope entry to report, or null.
-function getCompleteFigmaImportDecision(projectId, { primaryKey, scopeKey, fileKey, changeToken }) {
-  const row = readFigmaScanStateRow(projectId, primaryKey, scopeKey);
+// disk.  Returns the stored scope entry to report, or null.  `row` is the
+// caller's one lookup: a second could answer for another document.
+function getCompleteFigmaImportDecision(projectId, row, { primaryKey, fileKey, changeToken }) {
   if (!row?.exportsInventoried || row.documentComplete !== true || row.assetsComplete !== true || !row.manifest) return null;
   if ((row.resolvedKey || primaryKey) !== fileKey) return null;
   const token = normalizeFigmaChangeTokenForState(changeToken);
   if (!token?.version || !figmaChangeTokensMatch(row.changeToken, token)) return null;
-  // A fallback can name an older version again than the import's document.
-  const imported = getFigmaRowDocumentVersion(row);
-  if (token.source === 'depth1' && imported !== undefined && imported !== token.version) return null;
   const project = getProjectByIdFast(projectId);
   if (!project) return null;
   const rowsByKey = new Map();
@@ -19589,9 +19651,9 @@ function getFigmaRetirementScopes(scan, trackedFiles, scopeMode, teamIds) {
 // Same synchronous turn as the fenced scan-state write. A lost compare and
 // swap, a storage failure, or a superseded read leaves the previous rows
 // alone. Never mutate the fallback store's live arrays before a write lands.
-function retireMissingFigmaAutoRows(projectId, scopes, written, isCurrent) {
+function retireMissingFigmaAutoRows(projectId, scopes, written, isCurrent, load = getProjectByIdFast) {
   if (!scopes || written !== scopes.size || !isCurrent()) return false;
-  const project = getProjectByIdFast(projectId);
+  const project = load(projectId);
   if (!project || !hasEstablishedFigmaAssetBaseline(project) || hasProvisionalFigmaImportRows(project)) return false;
   const missing = new Set();
   for (const scope of scopes.values()) for (const key of scope.keys) missing.add(key);
@@ -20879,6 +20941,7 @@ async function readFigmaScanOutcome({
       background,
       verifiedRow: (...key) => getFigmaVerifiedRow(projectId, ...key),
       savedRowRead: (...key) => figmaRowReadSequences.get(JSON.stringify([projectId, ...key])) || 0,
+      lastRead: (...key) => figmaWrittenReadSequences.get(JSON.stringify([projectId, ...key])) || 0,
       readSequence,
     });
     let readingReported = false;
@@ -21391,8 +21454,13 @@ function commitFigmaImportJob(projectId, outcome, isCurrent) {
   // and locally sniffed extensions on existing/legacy rows with zero network.
   const relabeled = relabelFigmaAutoRows(projectId, outcome.assetLabels, isCurrent);
   const metadataUpdated = !isRateLimited && refreshExistingFigmaAssetMetadata(projectId, outcome.assetMetadataUpdates, isCurrent);
+  let project = null; // Loading a large project takes a while, so it is done once.
   const retired = ingestionComplete && outcome.retirementScopes &&
-    retireMissingFigmaAutoRows(projectId, outcome.retirementScopes, written, isCurrent);
+    retireMissingFigmaAutoRows(projectId, outcome.retirementScopes, written, isCurrent, id => (project = getProjectByIdFast(id)));
+  // A check reads no file, so it settles nothing and never looks through the photos.
+  if (ingestionComplete && figmaOutcomeReadEveryFile(outcome)) {
+    settleFigmaConfirmedEditByScan(projectId, scanResult, outcome.assetMetadataUpdates, outcome.readSequence, retired ? null : project);
+  }
   if (relabeled || metadataUpdated || retired || addedCount > 0) sendProjectFileStateToRenderer(projectId, outcome.activationToken);
   if (addedCount > 0) console.log(`[crate][figma] Added ${addedCount} Figma assets to project ${projectId}`);
   if (outcome.scopeStateResult) {
@@ -23669,6 +23737,8 @@ function getFigmaFirstImportReviewRefusal(project, reviewWait = null) {
     }
     return blocked();
   }
+  // Such a check takes away the render checks of exports, but photos have none.
+  if (figmaConfirmedEdits.has(project.id) && projectLinksFigmaForImport(project)) return blocked();
   // The saved lock outlives the in-memory transfer result. A failed read
   // cannot turn an established Current Page import into an empty selection.
   if (hasEstablishedFigmaAssetBaseline(project) && projectHasFigmaTrackedFiles(project) &&
@@ -38535,18 +38605,17 @@ end if`;
               });
               // A render also needs the reader's page and document version for the
               // pinned request. The import's manifest contains only identities.
-              // The document must be the import's own, or its exports would not
-              // belong to the photos.
+              // A kept document is used alone unless the import is known to be of
+              // the same version: its exports might not belong to those photos.
               const imported = getFigmaRowDocumentVersion(row);
-              const importDocument = document &&
-                (imported === undefined || imported === normalizeFigmaDocumentVersion(document.version)) ? document : null;
-              const complete = (importDocument || !renderFiles.has(fileKey)) && getCompleteFigmaImportDecision(projectId, {
-                primaryKey: recordKey, scopeKey, fileKey, changeToken,
-              });
+              const complete = (document ? imported === normalizeFigmaDocumentVersion(document.version) : !renderFiles.has(fileKey)) &&
+                getCompleteFigmaImportDecision(projectId, row, { primaryKey: recordKey, fileKey, changeToken });
               if (complete) {
                 decision.manifest = complete.manifest;
-                decision.documentVersion = imported;
-                if (importDocument) prePackageDocuments.set(recordKey + '\0' + fileKey, importDocument);
+                // After a restart only the row is left. A fallback leaves it an
+                // import only if its document was of the version it names.
+                decision.documentVersion = imported === undefined ? row.changeToken.version : imported;
+                if (document) prePackageDocuments.set(recordKey + '\0' + fileKey, document);
                 return complete;
               }
               // During a server cooldown the package's read is not sent: it
@@ -38776,6 +38845,7 @@ end if`;
           if (renderRows) {
             rememberFigmaPackageVerifiedReads(projectId, figmaScanResult.scopeEntries, prePackageDecisions,
               prePackageReadSequence);
+            settleFigmaConfirmedEdit(projectId, prePackageReadSequence);
           }
           const clearedRateLimit = clearFigmaRateLimitState(projectId);
           if (clearedRateLimit) sendToRenderer('project:updated', { projectId });
@@ -44683,6 +44753,7 @@ registerTrustedIpcHandler('projects:delete', (event, id) => {
   figmaScopeUpdateIdleWaiters.delete(id);
   figmaPollingRestartAfterScopeUpdate.delete(id);
   figmaPackageTransferBlocks.delete(id);
+  figmaConfirmedEdits.delete(id);
   figmaPostScanHandoffs.delete(id);
   figmaStillReadingProgress.delete(id);
   let removed = null;
@@ -44743,6 +44814,7 @@ registerTrustedIpcHandler('projects:delete-all', () => {
   figmaManualScanInFlight.clear();
   figmaManualScanTokens.clear();
   figmaPackageTransferBlocks.clear();
+  figmaConfirmedEdits.clear();
   figmaPostScanHandoffs.clear();
   figmaStillReadingProgress.clear();
   figmaRescanAfterLinkChange.clear();
