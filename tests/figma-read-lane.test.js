@@ -69,8 +69,7 @@ const LANE_FUNCTIONS = [
   'clearFigmaWrittenReadSequences', 'figmaOutcomeCarriesRead', 'figmaOutcomeReplacesHeld',
   'invalidatePackageReviewForProject', 'invalidateAllPackageReviews',
   'figmaChangeTokenKey', 'rememberFigmaDocumentSummary', 'getReusableFigmaDocumentSummary', 'forgetFigmaDocumentSummaries',
-  'getFigmaPackageVerifiedRow', 'forgetFigmaPackageVerifiedReads',
-  'normalizeFigmaChangeTokenForState', 'figmaChangeTokensMatch',
+  'normalizeFigmaChangeTokenForState', 'normalizeFigmaDocumentVersion', 'figmaDocumentMatchesToken', 'figmaChangeTokensMatch',
   'getFigmaPrePackageReadProgress', 'figmaStillReadingResult',
   'applyFigmaNoticeOutcome', 'commitFigmaImportJob', 'figmaNoticeFromOutcome', 'applyHeldFigmaNotice',
   'figmaKeyReadSequence', 'scheduleFigmaCommitContinuation',
@@ -151,6 +150,11 @@ function loadLane({ now = () => Date.now() } = {}) {
     recordFigmaScanStateAfterRead: ({ projectId, manifests, ingestionComplete }) => (
       calls.push(['write:scan-state', projectId, { manifests, ingestionComplete }])
     ),
+    // What the tail notes of a read (tests/figma-change-detection.test.js).
+    getFigmaInventoryScopes: () => new Map(),
+    compareFigmaInventory: () => ({ exact: new Set() }),
+    createFigmaScanStateRow: () => null,
+    chooseFigmaReadEntries: (entries, accepts) => new Map((entries || []).filter(accepts).map(entry => [entry.primaryKey, entry])),
     completeFigmaAssetBaselineScan: projectId => calls.push(['write:baseline', projectId]),
     // Structural round: the tail's first-import record clear, recorded apart
     // from `calls` so the earlier write orders are unchanged.
@@ -192,7 +196,6 @@ function loadLane({ now = () => Date.now() } = {}) {
     'let figmaReadSequence = 0;',
     'const figmaDocumentSummaries = new Map();',
     'const figmaPackageAssetChecks = new Map();',
-    'const figmaPackageVerifiedReads = new Map();',
     'const figmaVerifiedRenderBytes = new Map();',
     extractConstant('FIGMA_LOCK_FIELDS'),
     extractConstant('FIGMA_STORED_ROW_READ_DECISIONS'),
@@ -206,9 +209,10 @@ function loadLane({ now = () => Date.now() } = {}) {
     'let packageReviewAuthorizationSequence = 0;',
     'const verifiedPsdProofHandoffs = new Map();',
     ...LANE_FUNCTIONS.map(extractTopLevelFunction),
+    MAIN.slice(MAIN.indexOf('// --- What Crate has heard of a linked file, and what it has of it ---'), MAIN.indexOf('\nfunction normalizeFigmaScanStateRow(')),
     extractIpcHandler('projects:package-review-closed'),
     `globalThis.lane = { ${LANE_FUNCTIONS.join(', ')}, figmaReadRegistry, figmaReadOwners, figmaPendingCommits,
-      figmaCommitInProgress, figmaCommitRetryTimers, packageReviewPreparing, figmaDocumentSummaries, figmaPackageAssetChecks, figmaPackageVerifiedReads, figmaVerifiedRenderBytes, figmaPrePackageReadOwners,
+      figmaCommitInProgress, figmaCommitRetryTimers, packageReviewPreparing, figmaDocumentSummaries, figmaPackageAssetChecks, figmaHeard, figmaContents, hearFigmaCheck, getFigmaHeard, figmaVerifiedRenderBytes, figmaPrePackageReadOwners,
       figmaPendingNotices, figmaRowReadSequences, figmaWrittenReadSequences, figmaRateLimitBackoffSetAt };`,
   ].join('\n');
   vm.createContext(context);
@@ -696,7 +700,7 @@ test('main invalidating the review retries the held result (Fable M3 case 3, als
 
 const TOKEN_V7 = { source: 'meta', version: '7', touchedAt: '2026-12-01T10:00:00Z' };
 const TOKEN_V8 = { source: 'meta', version: '8', touchedAt: '2026-12-01T10:05:00Z' };
-const LOCKED_SUMMARY = { scope: { scopeMode: 'current-page', lockStatus: 'locked', lockedPageId: '1:1' }, imageRefs: ['r'], refNames: {} };
+const LOCKED_SUMMARY = { version: '7', scope: { scopeMode: 'current-page', lockStatus: 'locked', lockedPageId: '1:1' }, imageRefs: ['r'], refNames: {} };
 
 function laneRead(lane, owner, { fileKey = 'K', changeToken = TOKEN_V7, scopeMode = 'current-page', summary = LOCKED_SUMMARY, gate = null, options = {} } = {}) {
   let runs = 0;
@@ -736,14 +740,14 @@ test('a Package read without a version never joins or adopts an earlier timestam
   const changeToken = { source: 'meta', touchedAt: TOKEN_V7.touchedAt };
   const prior = laneRead(lane, lane.openFigmaReadOwner('P1', 'session'),
     { changeToken, gate: gate.promise, summary: { ...LOCKED_SUMMARY, version: '7' } });
-  const freshPackageSummaries = new Map();
+  const documents = new Map();
   const current = laneRead(lane, lane.openFigmaReadOwner('P1', 'pre-package'),
-    { changeToken, options: { freshPackageSummaries }, summary: { ...LOCKED_SUMMARY, version: '8' } });
+    { changeToken, options: { documents }, summary: { ...LOCKED_SUMMARY, version: '8' } });
   await settleTurns();
   gate.resolve();
   await Promise.all([prior.promise, current.promise]);
   assert.equal(current.runs(), 1);
-  assert.equal(freshPackageSummaries.get('K\0K').version, '8');
+  assert.equal(documents.get('K\0K').version, '8');
 });
 
 test('a timestamp-only Package timeout stops a transfer that no other click can use', async () => {
@@ -753,7 +757,7 @@ test('a timestamp-only Package timeout stops a transfer that no other click can 
   const read = laneRead(lane, owner, {
     changeToken: { source: 'meta', touchedAt: TOKEN_V7.touchedAt },
     gate: new Promise(() => {}),
-    options: { freshPackageSummaries: new Map(), deadlineAt: Date.now() + 20,
+    options: { documents: new Map(), deadlineAt: Date.now() + 20,
       keepOnTimeout: true, onTimeout: () => { stillReading = true; } },
   });
   await assert.rejects(read.promise, error => error._crateFigmaLaneReason === 'timeout');
@@ -769,8 +773,10 @@ test('a completed document read is kept for reuse, and handed to no scan; each D
   const read = laneRead(lane, owner);
   const outcome = await read.promise;
   assert.equal(outcome.extractResult.documentSummary, undefined, 'the summary is not handed back to the scan');
-  const query = { primaryKey: 'K', scopeKey: 'scope:current-page', fileKey: 'K', changeToken: TOKEN_V7, scopeMode: 'current-page' };
-  assert.ok(lane.getReusableFigmaDocumentSummary('P1', query), 'all conditions hold');
+  const query = { primaryKey: 'K', scopeKey: 'scope:current-page', fileKey: 'K', changeToken: TOKEN_V7, scopeMode: 'current-page',
+    heard: lane.getFigmaHeard('P1', 'K') };
+  const kept = lane.getReusableFigmaDocumentSummary('P1', query);
+  assert.equal(kept?.version, '7', 'all conditions hold');
   // Negative case for each condition.
   assert.equal(lane.getReusableFigmaDocumentSummary('P1', { ...query, changeToken: TOKEN_V8 }), null, 'the live version changed');
   assert.equal(lane.getReusableFigmaDocumentSummary('P1', { ...query, changeToken: { ...TOKEN_V7, source: 'depth1' } }), null, 'another version source');
@@ -784,12 +790,20 @@ test('a completed document read is kept for reuse, and handed to no scan; each D
   assert.equal(lane.getReusableFigmaDocumentSummary('P1', query), null, 'the Figma connection changed');
   context.figmaConnectionGeneration = 0;
   assert.ok(lane.getReusableFigmaDocumentSummary('P1', query));
+  // An answer since then can call it into question, also under its own version.
+  for (const news of [{ editedAt: kept.startedAt + 1 }, { doubtAt: kept.startedAt + 1 }, { version: '8' }]) {
+    assert.equal(lane.getReusableFigmaDocumentSummary('P1', { ...query, heard: { ...query.heard, ...news } }), null, JSON.stringify(news));
+  }
+
+  const mixed = loadLane().lane;
+  await laneRead(mixed, mixed.openFigmaReadOwner('P1', 'session'), { summary: { ...LOCKED_SUMMARY, version: '8' } }).promise;
+  assert.equal(mixed.getReusableFigmaDocumentSummary('P1', query), null, 'a document of another version than its check');
 
   // An unlocked Current Page summary, and a read with no summary (lookups or
   // the document failed), are never reused.
   const unlocked = loadLane();
   await laneRead(unlocked.lane, unlocked.lane.openFigmaReadOwner('P1', 'session'), {
-    summary: { scope: { scopeMode: 'current-page', lockStatus: 'unresolved' } },
+    summary: { version: '7', scope: { scopeMode: 'current-page', lockStatus: 'unresolved' } },
   }).promise;
   assert.equal(unlocked.lane.getReusableFigmaDocumentSummary('P1', query), null, 'an unlocked page');
   const none = loadLane();
@@ -816,22 +830,17 @@ test('kept summaries are forgotten with the project\'s reads (link, scope, conne
   lane.figmaPackageAssetChecks.set('P2', new Map());
   lane.figmaVerifiedRenderBytes.set('1', { projectId: 'P1' });
   lane.figmaVerifiedRenderBytes.set('2', { projectId: 'P2' });
-  const verified = [['P1', 'K', 's'], ['P2', 'K', 's']].map(key => JSON.stringify(key));
-  for (const key of verified) lane.figmaPackageVerifiedReads.set(key, { readSequence: 1, row: {} });
   assert.equal(lane.figmaDocumentSummaries.size, 2);
   lane.closeFigmaReadOwners('P1', ['session']);
   assert.equal(lane.figmaDocumentSummaries.size, 2, 'stopping a project\'s polling keeps them');
-  assert.deepEqual([...lane.figmaPackageVerifiedReads.keys()], verified);
   lane.closeFigmaReadOwners('P1');
   assert.equal(lane.figmaDocumentSummaries.size, 1);
   assert.deepEqual([...lane.figmaPackageAssetChecks.keys()], ['P2']);
   assert.deepEqual([...lane.figmaVerifiedRenderBytes.keys()], ['2']);
-  assert.deepEqual([...lane.figmaPackageVerifiedReads.keys()], [verified[1]]);
   lane.closeFigmaReadOwners(null);
-  assert.equal(lane.figmaPackageVerifiedReads.size, 0);
-  // Deleting a captured row leaves its file incomplete in both records.
+  // Deleting a captured row leaves its file incomplete, saved or not.
   assert.match(extractIpcHandler('projects:remove-file'),
-    /clearFigmaAssetsCompleteForFileKeys\(projectId, \[removedFigmaFileKey\]\);\s*forgetFigmaPackageVerifiedReads\(projectId\);/);
+    /clearFigmaAssetsCompleteForFileKeys\(projectId, \[removedFigmaFileKey\]\);\s*markFigmaContentsUnproven\(projectId, \[removedFigmaFileKey\]\);/);
   assert.equal(lane.figmaDocumentSummaries.size, 0);
   assert.equal(lane.figmaPackageAssetChecks.size, 0);
   assert.equal(lane.figmaVerifiedRenderBytes.size, 0);
@@ -862,7 +871,7 @@ test('a package scan that stops waiting leaves the read running, reports its pro
   assert.equal(lane.figmaReadRegistry.size, 0);
   assert.equal(lane.figmaReadOwners.has('P1'), false, 'the keeper is closed when the read ends');
   assert.ok(lane.getReusableFigmaDocumentSummary('P1', {
-    primaryKey: 'K', scopeKey: 'scope:current-page', fileKey: 'K', changeToken: TOKEN_V7, scopeMode: 'current-page',
+    primaryKey: 'K', scopeKey: 'scope:current-page', fileKey: 'K', changeToken: TOKEN_V7, scopeMode: 'current-page', heard: lane.getFigmaHeard('P1', 'K'),
   }), 'the finished read is ready for the next package');
 
   // Without keepOnTimeout, the only owner stops the read (unchanged).
@@ -883,7 +892,7 @@ test('the package flow reports "still reading" instead of a bare in-flight error
   const prePackage = MAIN.slice(MAIN.indexOf("registerTrustedIpcHandler('projects:pre-package-scan'"));
   assert.match(prePackage, /keepOnTimeout: true,/);
   assert.match(prePackage, /\} else if \(figmaStillReadingBytes !== null\) \{\s*figmaPackageError = FIGMA_STILL_READING_ERROR;/);
-  assert.match(prePackage, /reuseSummary \? \{ reason: 'reused', reuseSummary \} : null/);
+  assert.match(prePackage, /return \{ reason: 'reused', reuseSummary: document \};/);
   const { lane } = loadLane();
   assert.equal(lane.getFigmaPrePackageReadProgress('P1'), null, 'no package scan waiting');
 });
@@ -1196,7 +1205,6 @@ function loadCompleteImportDecision() {
   const context = {
     path, URL, Map, Set, JSON,
     os: { homedir: () => '/Users/test' },
-    readFigmaScanStateRow: () => world.row,
     getProjects: () => world.projects,
     getProjectByIdFast: id => world.projects.find(project => project.id === id) || null,
     // A verified cache file: its size; 'unsafe' throws (a link, wrong owner, outside the folder).
@@ -1210,7 +1218,7 @@ function loadCompleteImportDecision() {
     'figmaStoredScopeEntryFromRow', 'figmaChangeTokensMatch', 'normalizeFigmaChangeTokenForState'];
   vm.createContext(context);
   vm.runInContext(`${names.map(extractTopLevelFunction).join('\n')}\nglobalThis.decide = getCompleteFigmaImportDecision;`, context);
-  return { decide: (...args) => plain(context.decide(...args)), world };
+  return { decide: (projectId, query) => plain(context.decide(projectId, world.row, query)), world };
 }
 
 test('a package scan skips the downloads only when every manifest asset is imported and verified, with both flags and the same version', () => {
@@ -1292,7 +1300,8 @@ test('a package scan skips the downloads only when every manifest asset is impor
   const prePackage = MAIN.slice(MAIN.indexOf("registerTrustedIpcHandler('projects:pre-package-scan'"));
   // #384 fix c3 (Neon/Fable): the pre-package wait gate (PR-7 P3) sits
   // between the two, and nothing else does.
-  assert.match(prePackage, /const complete = getCompleteFigmaImportDecision\(projectId, \{[\s\S]{0,300}?\}\);\s*if \(complete\) \{\s*decision\.manifest = complete\.manifest;\s*return complete;\s*\}\s*(?:\/\/[^\n]*\n\s*)*const limited = gateFigmaReadForRateLimits\(\{[\s\S]{0,200}?\}\);\s*if \(limited\) return limited;\s*const reuseSummary = getReusableFigmaDocumentSummary/);
+  // The document is looked up once, before both, and each branch keeps it.
+  assert.match(prePackage, /const document = getReusableFigmaDocumentSummary\(projectId, \{[\s\S]{0,1200}?const complete = \(document \|\| !renderFiles\.has\(fileKey\)\) && canReuseFigmaRead\(decision\.heard, version, importedAt\) &&\s*getCompleteFigmaImportDecision\(projectId, row, \{[\s\S]{0,300}?\}\);\s*if \(complete\) \{\s*decision\.manifest = complete\.manifest;[^}]*?return complete;\s*\}\s*(?:\/\/[^\n]*\n\s*)*const limited = gateFigmaReadForRateLimits\(\{[\s\S]{0,200}?\}\);\s*if \(limited\) return limited;\s*if \(!document\) return null;[^}]*?return \{ reason: 'reused', reuseSummary: document \};/);
 });
 
 // ---------- PR-4: downloads and the progress hook ----------
@@ -2003,22 +2012,16 @@ test('a superseded scan row cannot replay a failure, but a new observation and l
 
 test('a check compared again with a verified Package read still obeys read order', () => {
   const { lane } = loadLane();
-  const scope = 'scope:current-page', id = JSON.stringify(['P1', 'K', scope]);
+  const scope = 'scope:current-page';
   const verified = { lockStatus: 'locked', lockedPageId: '1:2', fileFetchStatus: 'success', assetFetchStatus: 'success' };
-  const row = { changeToken: 'v2' };
-  lane.figmaPackageVerifiedReads.set(id, { readSequence: 8, row });
-  assert.equal(lane.getFigmaPackageVerifiedRow('P1', 'K', scope), null, 'nothing was written yet');
+  let read = { changeToken: 'v2' };
   lane.noteFigmaReadWritten('P1', [['K', scope]], 8);
   function apply(pollSequence, live) {
     const outcome = {
       kind: 'scan', readSequence: pollSequence, readKeys: [['K', scope]], readKeySequences: { [`K\0${scope}`]: 6 },
-      recompareEntry: (entry) => {
-        const current = lane.getFigmaPackageVerifiedRow('P1', 'K', scope);
-        if (!current) return entry;
-        return current.changeToken === live
-          ? { ...entry, ...verified, readDeferredReason: null, readDecision: 'unchanged' }
-          : entry;
-      },
+      recompareEntry: entry => read?.changeToken === live
+        ? { ...entry, ...verified, readDeferredReason: null, readDecision: 'unchanged' }
+        : entry,
       scanResult: { scopeEntries: [{ primaryKey: 'K', readDecision: 'low-seat', readDeferredReason: 'low-seat' }] },
     };
     assert.equal(lane.applyFigmaReadOrder('P1', outcome), 'apply');
@@ -2028,9 +2031,9 @@ test('a check compared again with a verified Package read still obeys read order
   assert.equal(apply(9, 'v2')[0].readDecision, 'unchanged');
   assert.equal(apply(9, 'v2')[0].lockedPageId, '1:2');
   assert.equal(apply(9, 'v3')[0].readDeferredReason, 'low-seat', 'a real change still lands');
-  // The next read or click takes over, whether or not it finishes.
+  // The next read or click takes over.
   lane.noteFigmaReadWritten('P1', [['K', scope]], 10);
-  assert.equal(lane.getFigmaPackageVerifiedRow('P1', 'K', scope), null);
+  read = null;
   assert.equal(apply(11, 'v2')[0].readDeferredReason, 'low-seat');
 });
 
