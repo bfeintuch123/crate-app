@@ -74,22 +74,39 @@ function pageControls(call) {
   };
 }
 
-async function launch({ browser, rendererDir, bootstrapSource, width = 1100, height = 760, isolated = false }) {
+const browserProbes = new Set([
+  'controls', 'controls-reduced-motion', 'keyboard', 'in-flight', 'needs-save', 'virtual-list', 'remembered-record', 'font-rows',
+]);
+
+async function launch({ browser, rendererDir, bootstrapSource, width = 1100, height = 760, isolated = false, probe }) {
   const pinned = process.env.CRATE_UI_TEST_BROWSER_PIN === '1' && browser === process.env.CRATE_UI_TEST_BROWSER;
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
   // processExited: an actual exit/close of the spawned process was observed.
   // transportFailure: the CDP pipe (or the spawn) failed; the process may still be alive.
   let directory = null, child = null, nextId = 0, buffer = '', processExited = false, transportFailure = null, closed = false;
+  const tracing = browserProbes.has(probe) && Number.isInteger(width) && Number.isInteger(height);
+  const started = performance.now();
+  // The guard can stop the worker before cleanup. Emit each stage immediately,
+  // matching its process group to the guard without logging CDP traffic or paths.
+  function trace(event, code, signal) {
+    if (!tracing || !Number.isInteger(child?.pid)) return;
+    try {
+      const record = { probe, width, height, pgid: child.pid, ms: Math.round(performance.now() - started), event, code, signal };
+      fs.writeSync(2, `asset-controls-browser ${JSON.stringify(record)}\n`);
+    } catch (_) { /* Diagnostics must never change the test or its cleanup. */ }
+  }
   const pending = new Map();
   const rejectPending = error => {
     for (const { reject } of pending.values()) reject(error);
     pending.clear();
   };
   const failTransport = error => {
+    if (!transportFailure) trace('transport-error');
     transportFailure ||= error;
     rejectPending(transportFailure);
   };
-  const markExited = () => {
+  const markExited = (code, signal) => {
+    if (!processExited) trace('exit', code, signal);
     processExited = true;
     rejectPending(transportFailure || new Error('browser exited'));
   };
@@ -113,6 +130,7 @@ async function launch({ browser, rendererDir, bootstrapSource, width = 1100, hei
           await waitForExit(5000);
         }
         if (!processExited) {
+          trace('group-kill-requested');
           try { process.kill(-child.pid, 'SIGKILL'); }
           catch (error) { if (error.code !== 'ESRCH') errors.push(error); }
           if (!await waitForExit(5000)) errors.push(new Error(`browser process group ${child.pid} did not exit after SIGKILL`));
@@ -137,6 +155,7 @@ async function launch({ browser, rendererDir, bootstrapSource, width = 1100, hei
     child.stdio[3].write(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }) + '\0', error => {
       if (error) failTransport(error);
     });
+    if (method === 'Browser.close') trace('close-requested');
   });
   try {
     if (pinned) ciChrome.verifyIdentity(browser);
@@ -156,6 +175,7 @@ async function launch({ browser, rendererDir, bootstrapSource, width = 1100, hei
     });
     // A failed spawn (for example EACCES) is reported asynchronously; handle it
     // and any pipe error so the test fails cleanly instead of crashing Node.
+    child.once('spawn', () => trace('spawn'));
     child.on('error', error => failTransport(error));
     child.on('exit', markExited);
     child.on('close', markExited);
@@ -169,6 +189,7 @@ async function launch({ browser, rendererDir, bootstrapSource, width = 1100, hei
         const waiter = message.id !== undefined && pending.get(message.id);
         if (!waiter) continue;
         pending.delete(message.id);
+        if (waiter.method === 'Browser.close') trace(message.error ? 'close-rejected' : 'close-acknowledged');
         if (message.error) waiter.reject(new Error(`${waiter.method}: ${message.error.message}`));
         else waiter.resolve(message.result);
       }
@@ -190,7 +211,10 @@ async function launch({ browser, rendererDir, bootstrapSource, width = 1100, hei
       return result.result.value;
     }
     for (let attempt = 0; attempt < 200; attempt += 1) {
-      if (await evaluate('window.__pageReady === true && document.readyState === "complete"').catch(() => false)) break;
+      if (await evaluate('window.__pageReady === true && document.readyState === "complete"').catch(() => false)) {
+        trace('page-ready');
+        break;
+      }
       await sleep(50);
     }
     await call('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
