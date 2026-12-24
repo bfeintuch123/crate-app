@@ -42671,11 +42671,13 @@ async function copyReviewedPackageSource(
       if (typeof rememberDestination === 'function') {
         rememberDestination(finalPath, await destinationHandle.stat({ bigint: true }));
       }
+      const hash = crypto.createHash('sha256');
       const buffer = Buffer.allocUnsafe(1024 * 1024);
       let position = 0;
       while (true) {
         const { bytesRead } = await sourceHandle.read(buffer, 0, buffer.length, position);
         if (bytesRead === 0) break;
+        hash.update(buffer.subarray(0, bytesRead));
         let written = 0;
         while (written < bytesRead) {
           const result = await destinationHandle.write(buffer, written, bytesRead - written);
@@ -42683,6 +42685,7 @@ async function copyReviewedPackageSource(
         }
         position += bytesRead;
       }
+      if (rememberDestination) rememberDestination(finalPath, await destinationHandle.stat({ bigint: true }), hash.digest('hex'));
     } finally {
       await destinationHandle.close().catch(() => {});
     }
@@ -42880,7 +42883,7 @@ async function writeEmbeddedPsdAssetToPackage(
     const destinationHandle = await fs.promises.open(finalPath, 'wx', OWNER_ONLY_FILE_MODE);
     try {
       if (typeof rememberDestination === 'function') {
-        rememberDestination(finalPath, await destinationHandle.stat({ bigint: true }));
+        rememberDestination(finalPath, await destinationHandle.stat({ bigint: true }), crypto.createHash('sha256').update(data).digest('hex'));
       }
       await destinationHandle.writeFile(data);
     } finally {
@@ -43115,6 +43118,138 @@ function inspectPrivateStagedPackageFile(filePath, hardenMode) {
   }
 }
 
+// Everything about a staged file except its bytes, which are read and hashed
+// by hashPrivateStagedPackageFile without holding up the main thread.
+function inspectPrivateStagedPackageFileAttributes(filePath, hardenMode) {
+  const noFollow = Number.isInteger(fs.constants.O_NOFOLLOW) ? fs.constants.O_NOFOLLOW : 0;
+  const nonBlock = Number.isInteger(fs.constants.O_NONBLOCK) ? fs.constants.O_NONBLOCK : 0;
+  let fd = null;
+  try {
+    fd = fs.openSync(filePath, fs.constants.O_RDONLY | noFollow | nonBlock);
+    let beforeStat = fs.fstatSync(fd, { bigint: true });
+    if (
+      !beforeStat.isFile() ||
+      beforeStat.nlink !== 1n
+    ) {
+      throw new PackageReviewChangedError();
+    }
+    if (hardenMode) {
+      fs.fchmodSync(fd, OWNER_ONLY_FILE_MODE);
+      beforeStat = fs.fstatSync(fd, { bigint: true });
+    }
+    if ((beforeStat.mode & 0o7777n) !== BigInt(OWNER_ONLY_FILE_MODE)) {
+      throw new PackageReviewChangedError();
+    }
+
+    const afterStat = fs.fstatSync(fd, { bigint: true });
+    const pathStat = fs.lstatSync(filePath, { bigint: true });
+    const matches = stat => stat.isFile() && stat.dev === beforeStat.dev && stat.ino === beforeStat.ino &&
+      stat.mode === beforeStat.mode && stat.nlink === 1n && stat.size === beforeStat.size &&
+      stat.mtimeNs === beforeStat.mtimeNs && stat.ctimeNs === beforeStat.ctimeNs;
+    if (beforeStat.nlink !== 1n || !matches(afterStat) || !matches(pathStat)) throw new PackageReviewChangedError();
+    return { stat: serializePrivateStagedPackageStat(beforeStat) };
+  } finally {
+    if (fd !== null) fs.closeSync(fd);
+  }
+}
+
+// Read by position, so that a source descriptor keeps its offset.
+async function digestPackageDescriptor(fd, size, buffer = Buffer.allocUnsafe(1024 * 1024)) {
+  const hash = crypto.createHash('sha256');
+  const length = Number(size);
+  let offset = 0;
+  if (length <= buffer.length) {
+    while (true) {
+      const count = fs.readSync(fd, buffer, 0, buffer.length, offset);
+      if (!count) break;
+      offset += count;
+      if (offset > length) throw new PackageReviewChangedError();
+      hash.update(buffer.subarray(0, count));
+    }
+  } else {
+    // Read ahead by one chunk while hashing the previous one. Each turn
+    // still hashes at most one buffer and only one read can be outstanding.
+    const read = target => new Promise((resolve, reject) => {
+      fs.read(fd, target, 0, target.length, offset, (error, count) => error ? reject(error) : resolve(count));
+    });
+    let spare = Buffer.allocUnsafe(buffer.length);
+    let pending = read(buffer);
+    while (true) {
+      const count = await pending;
+      if (!count) break;
+      offset += count;
+      if (offset > length) throw new PackageReviewChangedError();
+      pending = read(spare);
+      hash.update(buffer.subarray(0, count));
+      [buffer, spare] = [spare, buffer];
+    }
+  }
+  if (offset !== length) throw new PackageReviewChangedError();
+  return hash.digest('hex');
+}
+
+// The SHA-256 of a staged file that is, before and after the read, exactly the
+// one `expectedStat` describes. A file that fits in `buffer` is read at once,
+// because waiting for another thread takes longer than reading it. The reads of
+// a larger file are awaited, so it never holds the main thread for longer than
+// one buffer takes to hash.
+async function hashPrivateStagedPackageFile(filePath, expectedStat, buffer) {
+  const noFollow = Number.isInteger(fs.constants.O_NOFOLLOW) ? fs.constants.O_NOFOLLOW : 0;
+  const nonBlock = Number.isInteger(fs.constants.O_NONBLOCK) ? fs.constants.O_NONBLOCK : 0;
+  let fd = null;
+  try {
+    fd = fs.openSync(filePath, fs.constants.O_RDONLY | noFollow | nonBlock);
+    const isExpected = stat => stat.isFile() && stat.nlink === 1n &&
+      expectedStat.dev === String(stat.dev) && expectedStat.ino === String(stat.ino) &&
+      expectedStat.mode === String(stat.mode) && expectedStat.nlink === String(stat.nlink) &&
+      expectedStat.size === String(stat.size) && expectedStat.mtimeNs === String(stat.mtimeNs) &&
+      expectedStat.ctimeNs === String(stat.ctimeNs);
+    if (!isExpected(fs.fstatSync(fd, { bigint: true }))) throw new PackageReviewChangedError();
+    const digest = await digestPackageDescriptor(fd, expectedStat.size, buffer);
+    if (
+      !isExpected(fs.fstatSync(fd, { bigint: true })) ||
+      !isExpected(fs.lstatSync(filePath, { bigint: true }))
+    ) {
+      throw new PackageReviewChangedError();
+    }
+    return digest;
+  } catch (error) {
+    if (['ENOENT', 'ENOTDIR', 'ELOOP'].includes(error?.code)) throw new PackageReviewChangedError();
+    throw error;
+  } finally {
+    if (fd !== null) fs.closeSync(fd);
+  }
+}
+
+// The order in which inspectPrivateStagedPackageTree visits files. A snapshot is
+// sorted by locale instead, which would read some files earlier than others.
+function comparePackageWalkOrder(left, right) {
+  const a = left.relativePath.split(path.sep), b = right.relativePath.split(path.sep);
+  const at = a.findIndex((name, index) => name !== b[index]);
+  return at === -1 ? 0 : (a[at] < b[at] ? -1 : 1);
+}
+
+// Calls `use` with every staged file's entry and SHA-256, and gives the rest of
+// Crate a turn after every few milliseconds of small files.
+async function hashPrivateStagedPackageFiles(stagingFolder, snapshot, use) {
+  const buffer = Buffer.allocUnsafe(1024 * 1024);
+  let turnStartedAt = Date.now();
+  for (const entry of snapshot.filter(item => item.type === 'file').sort(comparePackageWalkOrder)) {
+    try {
+      use(entry, await hashPrivateStagedPackageFile(path.join(stagingFolder, entry.relativePath), entry.stat, buffer));
+    } catch (error) {
+      const root = snapshot.find(item => item.relativePath === '');
+      if (root && !privatePackageDirectoryMatches(stagingFolder, { dev: BigInt(root.stat.dev), ino: BigInt(root.stat.ino) })) {
+        throw new PackageTransactionInvariantError();
+      }
+      throw error;
+    }
+    if (Math.abs(Date.now() - turnStartedAt) < 8) continue;
+    await new Promise(resolve => setImmediate(resolve));
+    turnStartedAt = Date.now();
+  }
+}
+
 // Every file and folder in a copied bundle must still be the one the worker wrote,
 // with unchanged size and times. The worker, not this process, reads its bytes.
 function inspectPrivateStagedPackageBundle(bundlePath, recorded) {
@@ -43130,7 +43265,7 @@ function inspectPrivateStagedPackageBundle(bundlePath, recorded) {
   return recorded;
 }
 
-function inspectPrivateStagedPackageTree(stagingFolder, expected, hardenModes, bundles) {
+function inspectPrivateStagedPackageTree(stagingFolder, expected, hardenModes, bundles, inspectFile = inspectPrivateStagedPackageFile, written = null) {
   const entries = [];
   const seen = new Set();
 
@@ -43141,6 +43276,10 @@ function inspectPrivateStagedPackageTree(stagingFolder, expected, hardenModes, b
 
     let stat = fs.lstatSync(absolutePath, { bigint: true });
     if (stat.isSymbolicLink()) throw new PackageReviewChangedError();
+    if (written && (expectedType === 'file' || written.has(relativePath))) {
+      const identity = written.get(relativePath);
+      if (identity?.dev !== stat.dev || identity.ino !== stat.ino) throw new PackageReviewChangedError();
+    }
     if (expectedType === 'bundle') {
       entries.push({
         relativePath, type: 'bundle', entries: inspectPrivateStagedPackageBundle(absolutePath, bundles.get(relativePath)),
@@ -43151,7 +43290,7 @@ function inspectPrivateStagedPackageTree(stagingFolder, expected, hardenModes, b
     if (actualType !== expectedType) throw new PackageReviewChangedError();
 
     if (actualType === 'file') {
-      const file = inspectPrivateStagedPackageFile(absolutePath, hardenModes);
+      const file = inspectFile(absolutePath, hardenModes);
       entries.push({ relativePath, type: 'file', ...file });
       return;
     }
@@ -43218,12 +43357,39 @@ function capturePrivateStagedPackageTree(stagingFolder, intendedFiles, bundles =
   return inspectPrivateStagedPackageTree(stagingFolder, expected, true, bundles);
 }
 
+// Package's capture: the attributes first, then the bytes in awaited steps. Each
+// file must hold what was written to it, so a change before its first read here
+// is refused as well.
+async function captureReviewedStagedPackageTree(stagingFolder, intendedFiles, bundles, written) {
+  const expected = buildExpectedPrivateStagedPackageTree(intendedFiles, bundles);
+  const snapshot = inspectPrivateStagedPackageTree(stagingFolder, expected, true, bundles,
+    inspectPrivateStagedPackageFileAttributes, written);
+  await hashPrivateStagedPackageFiles(stagingFolder, snapshot, (entry, sha256) => {
+    if (written.get(entry.relativePath)?.sha256 !== sha256) throw new PackageReviewChangedError();
+    entry.sha256 = sha256;
+  });
+  return snapshot;
+}
+
+async function verifyPrivateStagedPackageBytes(stagingFolder, snapshot) {
+  if (!Array.isArray(snapshot)) throw new PackageReviewChangedError();
+  await hashPrivateStagedPackageFiles(stagingFolder, snapshot, (entry, sha256) => {
+    if (!entry.sha256 || sha256 !== entry.sha256) throw new PackageReviewChangedError();
+  });
+}
+
+// Synchronous. With `attributesOnly` it reads no file contents: the tree must
+// hold exactly the snapshot's files and folders, each with the same identity,
+// size, mode, link count and nanosecond times. verifyPrivateStagedPackageBytes
+// checks the bytes.
 function assertPrivateStagedPackageTree(stagingFolder, snapshot, options = {}) {
   if (!Array.isArray(snapshot)) throw new PackageReviewChangedError();
   const expected = new Map(snapshot.map(entry => [entry.relativePath, entry.type]));
   if (expected.size !== snapshot.length) throw new PackageReviewChangedError();
   const bundles = new Map(snapshot.filter(entry => entry.type === 'bundle').map(entry => [entry.relativePath, entry.entries]));
-  const actual = inspectPrivateStagedPackageTree(stagingFolder, expected, false, bundles);
+  const attributesOnly = options.attributesOnly === true;
+  const actual = inspectPrivateStagedPackageTree(stagingFolder, expected, false, bundles,
+    attributesOnly ? inspectPrivateStagedPackageFileAttributes : undefined);
   if (options.allowRootRename === true) {
     const snapshotRoot = snapshot.find(entry => entry.relativePath === '' && entry.type === 'directory');
     const actualRoot = actual.find(entry => entry.relativePath === '' && entry.type === 'directory');
@@ -43231,7 +43397,8 @@ function assertPrivateStagedPackageTree(stagingFolder, snapshot, options = {}) {
       actualRoot.stat.ctimeNs = snapshotRoot.stat.ctimeNs;
     }
   }
-  if (!packageReviewFingerprintsMatch(snapshot, actual)) throw new PackageReviewChangedError();
+  const reviewed = attributesOnly ? snapshot.map(({ sha256, ...entry }) => entry) : snapshot;
+  if (!packageReviewFingerprintsMatch(reviewed, actual)) throw new PackageReviewChangedError();
 }
 
 function getPackageTransactionIdentity(identity) {
@@ -43381,6 +43548,7 @@ function createPackageTransactionWorkerSession(group) {
             return;
           }
         }
+        operation.hash.update(chunk);
         child.postMessage({ type: 'chunk', sequence: operation.sequence, data: chunk });
         operation.sourceOffset += chunkLength;
         armIdleTimer();
@@ -43503,7 +43671,8 @@ function createPackageTransactionWorkerSession(group) {
           ) return fail();
           group.ownedBundles.set(operation.leafName, message.entries);
         }
-        finishOperation(message, operation.type === 'cleanup');
+        const result = operation.hash ? { ...message, sha256: operation.hash.digest('hex') } : message;
+        finishOperation(result, operation.type === 'cleanup');
         return;
       }
       if (operation.type === 'release' && message.type === 'released') {
@@ -43549,6 +43718,7 @@ function createPackageTransactionWorkerSession(group) {
           dataInput,
           inputData,
           sourceLength,
+          hash: type === 'write' ? crypto.createHash('sha256') : null,
           sourceOffset: 0,
           sequence: 0,
           outputIdentity: null,
@@ -43821,6 +43991,50 @@ async function cleanupPrivatePackageDestination(destination) {
     !locatePrivatePackageStaging(destination);
 }
 
+class PackageEligibilityError extends Error {
+  constructor(result) {
+    super(result.error);
+    this.result = result;
+  }
+}
+
+function assertPublishedPackageLocation(destination) {
+  const finalStat = fs.lstatSync(destination.destFolder, { bigint: true });
+  const currentParent = fs.lstatSync(destination.outputParent, { bigint: true });
+  const currentRoot = fs.lstatSync(destination.outputRoot, { bigint: true });
+  if (
+    finalStat.isSymbolicLink() ||
+    !finalStat.isDirectory() ||
+    finalStat.dev !== destination.stagingStat.dev ||
+    finalStat.ino !== destination.stagingStat.ino ||
+    (finalStat.mode & 0o777n) !== BigInt(OWNER_ONLY_DIR_MODE) ||
+    lstatPackagePath(destination.stagingFolder) ||
+    currentParent.isSymbolicLink() ||
+    !currentParent.isDirectory() ||
+    currentParent.dev !== destination.outputParentStat.dev ||
+    currentParent.ino !== destination.outputParentStat.ino ||
+    realpathSync(destination.outputParent) !== destination.outputParentReal ||
+    currentRoot.isSymbolicLink() ||
+    !currentRoot.isDirectory() ||
+    currentRoot.dev !== destination.outputRootStat.dev ||
+    currentRoot.ino !== destination.outputRootStat.ino ||
+    realpathSync(destination.outputRoot) !== destination.outputRootReal ||
+    path.dirname(realpathSync(destination.destFolder)) !== destination.outputRootReal ||
+    path.dirname(destination.destFolder) !== destination.outputRoot
+  ) throw new PackageTransactionInvariantError();
+}
+
+function withdrawPublishedPackage(destination) {
+  try {
+    if (
+      privatePackageDirectoryMatches(destination.destFolder, destination.stagingStat) &&
+      !lstatPackagePath(destination.stagingFolder)
+    ) {
+      fs.renameSync(destination.destFolder, destination.stagingFolder);
+    }
+  } catch (_) {}
+}
+
 function publishPrivatePackageDestination(destination, stagedTreeSnapshot) {
   assertPrivatePackageDestinationCurrent(destination);
   assertPrivateStagedPackageTree(destination.stagingFolder, stagedTreeSnapshot);
@@ -43832,41 +44046,40 @@ function publishPrivatePackageDestination(destination, stagedTreeSnapshot) {
     throw new PackageTransactionInvariantError();
   }
   try {
-    const finalStat = fs.lstatSync(destination.destFolder, { bigint: true });
-    const currentParent = fs.lstatSync(destination.outputParent, { bigint: true });
-    const currentRoot = fs.lstatSync(destination.outputRoot, { bigint: true });
-    if (
-      finalStat.isSymbolicLink() ||
-      !finalStat.isDirectory() ||
-      finalStat.dev !== destination.stagingStat.dev ||
-      finalStat.ino !== destination.stagingStat.ino ||
-      (finalStat.mode & 0o777n) !== BigInt(OWNER_ONLY_DIR_MODE) ||
-      lstatPackagePath(destination.stagingFolder) ||
-      currentParent.isSymbolicLink() ||
-      !currentParent.isDirectory() ||
-      currentParent.dev !== destination.outputParentStat.dev ||
-      currentParent.ino !== destination.outputParentStat.ino ||
-      realpathSync(destination.outputParent) !== destination.outputParentReal ||
-      currentRoot.isSymbolicLink() ||
-      !currentRoot.isDirectory() ||
-      currentRoot.dev !== destination.outputRootStat.dev ||
-      currentRoot.ino !== destination.outputRootStat.ino ||
-      realpathSync(destination.outputRoot) !== destination.outputRootReal ||
-      path.dirname(realpathSync(destination.destFolder)) !== destination.outputRootReal ||
-      path.dirname(destination.destFolder) !== destination.outputRoot
-    ) throw new PackageTransactionInvariantError();
+    assertPublishedPackageLocation(destination);
     assertPrivateStagedPackageTree(destination.destFolder, stagedTreeSnapshot, { allowRootRename: true });
   } catch (error) {
-    try {
-      if (
-        privatePackageDirectoryMatches(destination.destFolder, destination.stagingStat) &&
-        !lstatPackagePath(destination.stagingFolder)
-      ) {
-        fs.renameSync(destination.destFolder, destination.stagingFolder);
-      }
-    } catch (_) {}
+    withdrawPublishedPackage(destination);
     if (error instanceof PackageTransactionInvariantError) throw error;
     if (error instanceof PackageReviewChangedError) throw error;
+    throw new PackageTransactionInvariantError();
+  }
+}
+
+// Package's publication. Nothing is awaited between the last checks and the
+// rename, and the destination is the last thing looked at. The renamed folder is
+// provisional until its bytes, and what may have changed while they were read,
+// are verified.
+async function publishReviewedPackageDestination(destination, stagedTreeSnapshot, checkInputs) {
+  checkInputs();
+  assertPrivatePackageDestinationCurrent(destination);
+  assertPrivateStagedPackageTree(destination.stagingFolder, stagedTreeSnapshot, { attributesOnly: true });
+  assertPrivatePackageDestinationCurrent(destination);
+  try {
+    fs.renameSync(destination.stagingFolder, destination.destFolder);
+  } catch (error) {
+    if (['EEXIST', 'ENOTEMPTY'].includes(error?.code)) throw new PackageDestinationOccupiedError();
+    throw new PackageTransactionInvariantError();
+  }
+  try {
+    assertPublishedPackageLocation(destination);
+    await verifyPrivateStagedPackageBytes(destination.destFolder, stagedTreeSnapshot);
+    assertPublishedPackageLocation(destination);
+    assertPrivateStagedPackageTree(destination.destFolder, stagedTreeSnapshot, { allowRootRename: true, attributesOnly: true });
+    checkInputs();
+  } catch (error) {
+    withdrawPublishedPackage(destination);
+    if (error instanceof PackageEligibilityError || error instanceof PackageReviewChangedError) throw error;
     throw new PackageTransactionInvariantError();
   }
 }
@@ -44209,10 +44422,9 @@ function createPackageWriteTransaction(destFolder) {
           PackageTransactionInvariantError,
         });
         if (clonedIdentity) {
-          group.ownedOutputs.set(path.basename(filePath), {
-            dev: clonedIdentity.dev,
-            ino: clonedIdentity.ino,
-          });
+          const record = { dev: clonedIdentity.dev, ino: clonedIdentity.ino };
+          group.ownedOutputs.set(path.basename(filePath), record);
+          record.sha256 = await digestPackageDescriptor(sourceFd, sourceSize);
           assertPhysicalDestination(filePath);
           return;
         }
@@ -44221,6 +44433,7 @@ function createPackageWriteTransaction(destFolder) {
       group.ownedOutputs.set(path.basename(filePath), {
         dev: BigInt(result.outputIdentity.dev),
         ino: BigInt(result.outputIdentity.ino),
+        sha256: result.sha256,
       });
       assertPhysicalDestination(filePath);
     },
@@ -44231,6 +44444,7 @@ function createPackageWriteTransaction(destFolder) {
       group.ownedOutputs.set(path.basename(filePath), {
         dev: BigInt(result.outputIdentity.dev),
         ino: BigInt(result.outputIdentity.ino),
+        sha256: result.sha256,
       });
       assertPhysicalDestination(filePath);
     },
@@ -44256,21 +44470,32 @@ function createPackageWriteTransaction(destFolder) {
       }
       await endRootSession();
     },
-    rememberOwned(filePath, knownIdentity = null) {
+    rememberOwned(filePath, knownIdentity = null, sha256 = null) {
       const relative = assertPhysicalDestination(filePath);
       const parts = relative.split(path.sep);
       const group = parts.length === 1 ? rootGroup : legacyGroups.get(parts[0]);
       if (!group) return;
       const stat = knownIdentity || fs.lstatSync(filePath, { bigint: true });
       if (stat.isSymbolicLink() || !stat.isFile()) throw new PackageTransactionInvariantError();
-      group.ownedOutputs.set(path.basename(filePath), { dev: stat.dev, ino: stat.ino });
+      group.ownedOutputs.set(path.basename(filePath), { dev: stat.dev, ino: stat.ino, sha256 });
     },
     async materializeDirectBuffer(filePath, data, mode = OWNER_ONLY_FILE_MODE) {
       assertPhysicalDestination(filePath);
       const destinationHandle = await fs.promises.open(filePath, 'wx', mode);
       try {
-        this.rememberOwned(filePath, await destinationHandle.stat({ bigint: true }));
-        await destinationHandle.writeFile(data);
+        const stat = await destinationHandle.stat({ bigint: true });
+        this.rememberOwned(filePath, stat);
+        const hash = crypto.createHash('sha256');
+        if (data?.[Symbol.asyncIterator]) {
+          for await (const chunk of data) {
+            hash.update(chunk);
+            await destinationHandle.writeFile(chunk);
+          }
+        } else {
+          hash.update(data);
+          await destinationHandle.writeFile(data);
+        }
+        this.rememberOwned(filePath, stat, hash.digest('hex'));
       } finally {
         await destinationHandle.close().catch(() => {});
       }
@@ -44285,6 +44510,17 @@ function createPackageWriteTransaction(destFolder) {
       const bundles = new Map([rootGroup, ...groups.values()].flatMap(group => [...group.ownedBundles]
         .map(([leafName, entries]) => [path.join(group.folderName || '', leafName), entries])));
       return capturePrivateStagedPackageTree(root, intended, bundles);
+    },
+    async captureReviewedTree() {
+      finalizeGroups();
+      assertRoot();
+      const bundles = new Map([rootGroup, ...groups.values()].flatMap(group => [...group.ownedBundles]
+        .map(([leafName, entries]) => [path.join(group.folderName || '', leafName), entries])));
+      const written = new Map();
+      for (const group of [rootGroup, ...groups.values(), ...legacyGroups.values()]) {
+        for (const [leaf, record] of group.ownedOutputs) written.set(path.join(group.folderName || '', leaf), record);
+      }
+      return captureReviewedStagedPackageTree(root, intended, bundles, written);
     },
     adoptPublishedRoot(publishedPath) {
       const nextRoot = path.resolve(publishedPath);
@@ -44375,55 +44611,59 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
     return { error: 'not_found' };
   }
   const isPackageActivationCurrent = () => packageActivation.current(true);
+  const assertReviewedSourcesCurrent = () => {
+    if (!isPackageActivationCurrent()) throw new PackageReviewChangedError();
+    reviewedPackageSources.assertCurrent();
+  };
   // Wait for in-flight pre-package and Figma scans to finish before selecting
   // package files. Large Figma pages can still be downloading when the user
   // clicks Package, and selecting too early yields a zero-file package.
   const scanWaitStartedAt = Date.now();
-  if (!await waitForPackageInputScans(id)) {
-    if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(id, preScanProofToken);
-    const figmaReadBytes = getFigmaPrePackageReadProgress(id);
-    if (figmaReadBytes !== null) return figmaStillReadingResult(figmaReadBytes);
-    // Report Figma progress only when its downloads are the last wait.
-    if (!hasInFlightPackageInputScan(id) && (figmaPostScanHandoffs.has(id) || figmaHydrationRuns.has(id))) {
+  // `atStart`: what is still running counts only then. A scan or an import that
+  // starts while the package is made does not stop it, unless it fails or
+  // changes what was reviewed.
+  const getPackageEligibilityError = ({ atStart, drained = true }) => {
+    if (!drained) {
+      const figmaReadBytes = getFigmaPrePackageReadProgress(id);
+      if (figmaReadBytes !== null) return figmaStillReadingResult(figmaReadBytes);
+      // Report Figma progress only when its downloads are the last wait.
+      if (!hasInFlightPackageInputScan(id) && (figmaPostScanHandoffs.has(id) || figmaHydrationRuns.has(id))) {
+        return figmaStillReadingResult(0);
+      }
+      return createPackageReviewErrorResult(id, 'package_scan_in_flight', {
+        failurePhase: 'package-input-scan-wait',
+        phaseElapsedMs: Math.max(0, Date.now() - scanWaitStartedAt),
+      });
+    }
+    if (incompletePackageScans.has(id)) {
+      clearVerifiedPsdProofHandoffsForProject(id);
+      return createPackageReviewErrorResult(id, 'package_scan_incomplete');
+    }
+    if (!isPackageActivationCurrent()) {
+      return { error: 'stale_activation' };
+    }
+    // Correction 1 (F5): the explicit package guard, the same predicate as
+    // prepare and issuance (an older valid token cannot package past it).
+    if (atStart && figmaHydrationRuns.has(id)) {
       return figmaStillReadingResult(0);
     }
-    return createPackageReviewErrorResult(id, 'package_scan_in_flight', {
-      failurePhase: 'package-input-scan-wait',
-      phaseElapsedMs: Math.max(0, Date.now() - scanWaitStartedAt),
-    });
-  }
-  if (incompletePackageScans.has(id)) {
-    clearVerifiedPsdProofHandoffsForProject(id);
-    return createPackageReviewErrorResult(id, 'package_scan_incomplete');
-  }
-  if (!isPackageActivationCurrent()) {
-    if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(id, preScanProofToken);
-    return { error: 'stale_activation' };
-  }
-  // Correction 1 (F5): the explicit package guard, the same predicate as
-  // prepare and issuance (an older valid token cannot package past it).
-  if (figmaHydrationRuns.has(id)) {
-    if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(id, preScanProofToken);
-    return figmaStillReadingResult(0);
-  }
-  const figmaFirstImportRefusal = getFigmaFirstImportReviewRefusal(getProjectByIdFast(id));
-  if (figmaFirstImportRefusal) {
-    if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(id, preScanProofToken);
-    return figmaFirstImportRefusal;
-  }
+    const figmaFirstImportRefusal = getFigmaFirstImportReviewRefusal(getProjectByIdFast(id));
+    if (figmaFirstImportRefusal) {
+      return figmaFirstImportRefusal;
+    }
 
-  const figmaPackageError = figmaPackageTransferBlocks.get(id);
-  if (figmaPackageError) {
-    if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(id, preScanProofToken);
-    if (figmaPackageError === FIGMA_STILL_READING_ERROR) return figmaStillReadingResult(figmaStillReadingProgress.get(id));
-    return { error: figmaPackageError };
-  }
+    const figmaPackageError = figmaPackageTransferBlocks.get(id);
+    if (figmaPackageError) {
+      if (figmaPackageError === FIGMA_STILL_READING_ERROR) return figmaStillReadingResult(figmaStillReadingProgress.get(id));
+      return { error: figmaPackageError };
+    }
 
-  // Check freemium limit
-  const limitResult = getPackageLimitResult();
-  if (limitResult) {
-    if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(id, preScanProofToken);
-    return limitResult;
+    return getPackageLimitResult();
+  };
+  const refusal = getPackageEligibilityError({ atStart: true, drained: await waitForPackageInputScans(id) });
+  if (refusal) {
+    if (preScanProofToken !== undefined && refusal.error !== 'package_scan_incomplete') consumeVerifiedPsdProofActionHandoff(id, preScanProofToken);
+    return refusal;
   }
 
   const packageStartedAt = Date.now();
@@ -44652,10 +44892,7 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
           resolveOutputPath: relativePath => packageWrites.prepare(relativePath),
           onBeforeMaterialize: packageWrites.assertRoot,
           onBeforeWrite: packageWrites.verify,
-          onAfterWrite: filePath => {
-            packageWrites.verify(filePath);
-            packageWrites.rememberOwned(filePath);
-          },
+          onAfterWrite: packageWrites.verify,
           materializeBuffer: (filePath, data, mode) => (
             packageWrites.isDescriptorBound(filePath)
               ? packageWrites.materializeBuffer(filePath, data, mode)
@@ -44778,7 +45015,7 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
     }
     const materializeElapsedMs = Math.max(0, Date.now() - materializeStartedAt);
     const captureTreeStartedAt = Date.now();
-    const stagedTreeSnapshot = packageWrites.captureTree();
+    const stagedTreeSnapshot = await packageWrites.captureReviewedTree();
     const captureTreeElapsedMs = Math.max(0, Date.now() - captureTreeStartedAt);
     const manifest2StartedAt = Date.now();
     const finalManifest = await buildCanonicalPackageReviewManifest(id, {
@@ -44786,6 +45023,11 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
       invocationProofEntries,
     });
     const manifest2ElapsedMs = Math.max(0, Date.now() - manifest2StartedAt);
+    const checkEligibility = () => {
+      const reason = getPackageEligibilityError({ atStart: false });
+      if (reason) throw new PackageEligibilityError(reason);
+    };
+    checkEligibility();
     if (
       finalManifest.error ||
       !finalManifest.materializable ||
@@ -44794,16 +45036,22 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
     ) {
       throw new PackageReviewChangedError();
     }
+    const checkInputs = () => {
+      const current = getProjectByIdFast(id);
+      if (!current || getPackageSelectionInputSignature(current, true) !== finalManifest.reviewedInputSignature ||
+          JSON.stringify(getRelevantPackageReviewSettings()) !== finalManifest.reviewedSettingsKey) throw new PackageReviewChangedError();
+      assertReviewedSourcesCurrent();
+      for (const source of [...(manifest.proofSources || []), ...(manifest.plan.fonts?.inputs || [])]) {
+        if (!packageReviewFingerprintsMatch(source.sourceFingerprint, getPackageReviewSourceFingerprint(source.sourcePath || source.path))) {
+          throw new PackageReviewChangedError();
+        }
+      }
+      checkEligibility();
+    };
     await packageWrites.verifyBundles();
-    if (!isPackageActivationCurrent()) throw new PackageReviewChangedError();
-    reviewedPackageSources.assertCurrent();
-    if (!(manifest.proofSources || []).every(ps =>
-      packageReviewFingerprintsMatch(ps.sourceFingerprint, getPackageReviewSourceFingerprint(ps.path)))) {
-      throw new PackageReviewChangedError();
-    }
     packageWrites.assertRoot();
     const publishStartedAt = Date.now();
-    publishPrivatePackageDestination(packageDestination, stagedTreeSnapshot);
+    await publishReviewedPackageDestination(packageDestination, stagedTreeSnapshot, checkInputs);
     const publishElapsedMs = Math.max(0, Date.now() - publishStartedAt);
     packageWrites.adoptPublishedRoot(packageDestination.destFolder);
     if ((process.versions && process.versions.electron) || process.env.CRATE_LOG_PACKAGE_TIMING === '1') {
@@ -44856,6 +45104,9 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
       errors
     };
   } catch (err) {
+    if (err instanceof PackageEligibilityError) {
+      return await cleanupStaging() ? err.result : { error: 'package_cleanup_failed' };
+    }
     if (err instanceof PackageDestinationOccupiedError) {
       if (!await cleanupStaging()) return { error: 'package_cleanup_failed' };
       if (!isPackageActivationCurrent()) return { error: 'stale_activation' };
