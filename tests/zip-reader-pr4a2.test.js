@@ -421,7 +421,7 @@ test('scan on save captures new presentation media in process and reports a dama
   const states = [], project = { id: 'p', files: [], pendingFiles: [] };
   const { context, calls } = loadMain({ extra: {
     captureProjectOperation: () => ({ current: () => true, close() {} }), isBoundWatchingActivationCurrent: () => true,
-    getProjects: () => [project], isAcceptedProjectFilePath: () => true, isExclusionRuleActive: () => false,
+    getProjects: () => [project], getProjectByIdFast: () => project, isAcceptedProjectFilePath: () => true, isExclusionRuleActive: () => false,
     ensurePresentationAssetsDir: () => cache, normalizeTrackedFilePath: file => file, tryHardenPresentationCacheFile: () => true, getWorkingSourceDiskIdentity: () => null,
     createWorkingMediaAttribution: () => ({ candidate() {}, used() {}, next() {}, publish() {} }),
     PRESENTATION_ASSET_FILE_MODE: 0o600, readOwnerOnlyCacheFileSync: file => fs.readFileSync(file), hardenPresentationCacheFileIfPresent() {},

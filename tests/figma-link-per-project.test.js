@@ -5539,6 +5539,7 @@ test('replacing the Figma link purges stored scan state so the new link is read'
     }
     if (endpoint === '/v1/files/FIG22') {
       return figmaApiResponse(200, {
+        version: '7',
         document: { id: '0:0', type: 'DOCUMENT', children: [{ id: '1:1', type: 'CANVAS', name: 'Page One', children: [] }] },
       });
     }
@@ -6291,7 +6292,7 @@ test('a low-seat timer deferral never replaces a held Scan Now read: its asset l
   }
 });
 
-test('a timer result decided before a package scan\'s own pass lands its note, never its stored lock (Fable L1; fix round 1)', async () => {
+test('a timer result decided before a package scan\'s own pass is decided again from what that pass read (Fable L1; fix round 1)', async () => {
   const project = await createConnectedFigmaProject('Figma Stale Order');
   const poller = await waitForFigmaPollTimer();
   const apiRequests = [];
@@ -6324,10 +6325,11 @@ test('a timer result decided before a package scan\'s own pass lands its note, n
     const after = await projectById(project.id);
     assert.equal(figmaAutoCount(after), 2, 'the package scan imported the new asset');
     const tracked = after.figmaSession.trackedFiles[0];
-    // Fix round 1 (Neon B1, Fable F1): read order never drops a seat note.
-    // The low-seat timer's note lands (the package scan wrote no row, so the
-    // next timer poll would say the same), but not its stored lock.
-    assert.equal(tracked.readDeferredReason, 'low-seat', 'the timer\'s note lands');
+    // The timer saw version 8 before the package scan had read it. By the time
+    // its result lands, the project holds version 8, so it asks for no Scan Now.
+    assert.equal(tracked.readDeferredReason ?? null, null, 'the file was read since');
+    assert.equal(tracked.warning ?? null, null);
+    assert.equal((await callIpc('projects:get-asset-workspace', project.id)).trackedFigmaFiles[0].figmaScanStatus, 'ready');
     assert.equal(tracked.lockStatus, 'locked');
     assert.equal(tracked.lockedPageId, '1:1', 'the lock the package scan wrote stays');
   } finally {

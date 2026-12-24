@@ -155,7 +155,7 @@ test('save debounce serializes a file, replaces one trailing save, drains and ca
   const c = {
     scanOnSaveTimers: timers, psdSaveScans, scanOnSavePresentationTimers: new Map(), scanOnSaveIllustratorTimers: new Map(),
     SAVE_SCAN_DEBOUNCE_MS: 2000, setTimeout: f => f, clearTimeout() {}, runningSaveScans: new Map(),
-    normalizeTrackedFilePath: s => s, isBoundWatchingActivationCurrent: () => true, getProjects: () => [],
+    normalizeTrackedFilePath: s => s, isBoundWatchingActivationCurrent: () => true, getProjects: () => [], getProjectByIdFast: () => null,
     runScanOnSave: (_id, file, _token, op) => { starts.push([file, op.n]); return new Promise(resolve => gates.push(resolve)); },
   };
   vm.runInNewContext(['scheduleOwnedSaveScan', 'scheduleScanOnSave', 'trackRunningSaveScan',
@@ -192,7 +192,7 @@ test('legacy saves normalize global CC links and fence both membership lists ins
     let selection = 4, engaged = false, active = true, watching = true, reached = false;
     const c = {
       fs, path, crypto, require: createRequire(mainPath), MAX_PARSE_FILE_SIZE: 200, normalizePsdExternalPath,
-      getProjects: () => [project], availablePsdEngine: () => null,
+      getProjects: () => [project], getProjectByIdFast: () => project, availablePsdEngine: () => null,
       isBoundWatchingActivationCurrent: () => watching, isAcceptedProjectFilePath: () => true,
       hasWorkingSourceSelectionState: () => engaged, normalizeTrackedFilePath: s => s,
       isEligibleLegacyIncludedPsdProofTarget: () => reached && race === 'baseline', getPsdExternalLinkProof: () => null,
@@ -246,7 +246,7 @@ test('package drain reconciles both overlapping Photoshop saves against the late
     scanOnSaveTimers: new Map(), psdSaveScans: new Map(), scanOnSavePresentationTimers: new Map(),
     scanOnSaveIllustratorTimers: new Map(), runningSaveScans: new Map(), SAVE_SCAN_DEBOUNCE_MS: 2000,
     setTimeout: f => f, clearTimeout() {}, store: { getProjectRevisionById: () => revision },
-    getProjects: () => [structuredClone(project)], isBoundWatchingActivationCurrent: () => true,
+    getProjects: () => [structuredClone(project)], getProjectByIdFast: () => structuredClone(project), isBoundWatchingActivationCurrent: () => true,
     isAcceptedProjectFilePath: (proj, file) => proj.files.some(row => row.path === file && !row.embedded),
     hasWorkingSourceSelectionState: () => false, getWorkingSourceSelection: () => ({ revision: 0 }),
     isEligibleLegacyIncludedPsdProofTarget: () => false, getPsdExternalLinkProof: () => null,
@@ -494,7 +494,7 @@ test('native proof refresh and pre-package extraction distinguish stable parse f
     fs.writeFileSync(file, synthetic({ psb: ext === '.psb' }));
     const invalidated = [], parseErrors = [];
     Object.assign(c, {
-      getProjects: () => [{ id: 'p', files: [{ path: file }] }],
+      getProjects: () => [{ id: 'p', files: [{ path: file }] }], getProjectByIdFast: () => ({ id: 'p', files: [{ path: file }] }),
       isEligibleLegacyIncludedPsdProofTarget: () => true,
       getWorkingSourceSelection: () => ({ revision: 4 }),
       getPsdExternalLinkProof: () => ({ status: 'current', attempt: 'prior', sourceIdentity: c.getWorkingSourceDiskIdentity({ path: file }) }),
@@ -642,7 +642,7 @@ test('ordinary extraction promotes only a bound native stage and leaves unrelate
   });
   const c = {
     fs, path, process, os: { tmpdir: () => dir }, crypto, setImmediate, Buffer, require: createRequire(mainPath),
-    normalizePsdExternalPath, getProjects: () => [{ id: 'p', files: [] }], readPsd: require('ag-psd').readPsd,
+    normalizePsdExternalPath, getProjects: () => [{ id: 'p', files: [] }], getProjectByIdFast: () => ({ id: 'p', files: [] }), readPsd: require('ag-psd').readPsd,
     getChosenMissingPsdOutputs: () => ({ chosen: new Map(), otherParentNames: [] }),
     MAX_PARSE_FILE_SIZE: 300 * 1024 * 1024, reserveUniqueName: name => name, notePsdOutputWritten() {},
     console: { error(...args) { throw new Error(args.join(' ')); } },
