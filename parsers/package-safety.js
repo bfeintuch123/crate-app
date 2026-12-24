@@ -307,7 +307,7 @@ function ensureSafePackageDirectory(destFolder) {
   return root;
 }
 
-function ensureSafeDestinationDirectory(root, realRoot, destDir) {
+function ensureSafeDestinationDirectory(root, realRoot, destDir, ownership) {
   const resolvedRoot = path.resolve(root);
   const resolvedDestDir = path.resolve(destDir);
   if (!isPathInsideDirectory(resolvedRoot, resolvedDestDir)) {
@@ -344,6 +344,7 @@ function ensureSafeDestinationDirectory(root, realRoot, destDir) {
       }
     } else {
       fs.mkdirSync(current);
+      ownership?.directory(current);
     }
 
     const currentStat = fs.lstatSync(current);
@@ -491,7 +492,7 @@ const PACKAGE_WRITER_MAX_COLLISION_REFRESHES = 4;
  * O_NOFOLLOW; copies use COPYFILE_EXCL. If another writer creates the
  * allocated name first, the directory is re-listed and allocation retried.
  */
-function createPackageDirectoryWriter(destFolder) {
+function createPackageDirectoryWriter(destFolder, ownership) {
   const root = ensureSafePackageDirectory(destFolder);
   const realRoot = realpathSync(root);
   const directories = new Map(); // resolved destDir -> { allocateName }
@@ -499,7 +500,7 @@ function createPackageDirectoryWriter(destFolder) {
   const getDirectoryState = (destDir, refresh) => {
     let state = directories.get(destDir);
     if (!state) {
-      ensureSafeDestinationDirectory(root, realRoot, destDir);
+      ensureSafeDestinationDirectory(root, realRoot, destDir, ownership);
     }
     if (!state || refresh) {
       // Names this writer already handed out stay reserved across a refresh.
@@ -575,14 +576,18 @@ function createPackageDirectoryWriter(destFolder) {
           0o666
         );
         try {
+          ownership?.writing(finalPath, fd, data);
           fs.writeFileSync(fd, data);
         } finally {
-          fs.closeSync(fd);
+          if (!ownership) fs.closeSync(fd);
         }
       });
     },
     copyFile(sourcePath, rawName, options = {}) {
       assertSafeCopySource(sourcePath);
+      if (ownership) {
+        return ownership.copy(sourcePath, create => withFreshName(rawName, options, create));
+      }
       const copyFlags = fs.constants.COPYFILE_EXCL | (fs.constants.COPYFILE_FICLONE || 0);
       return withFreshName(rawName, options, finalPath => {
         fs.copyFileSync(sourcePath, finalPath, copyFlags);
@@ -810,11 +815,12 @@ function isSameInode(targetPath, created) {
 
 // Removes only the files and folders this copy created; a folder that has since
 // gained other content is left in place.
-function removeCreatedBundleEntries(created) {
+function removeCreatedBundleEntries(created, removeFile = null) {
   for (const item of [...created].reverse()) {
     try {
       if (!isSameInode(item.path, item)) continue;
       if (item.directory) fs.rmdirSync(item.path);
+      else if (removeFile) removeFile(item.path, item);
       else fs.unlinkSync(item.path);
     } catch (error) {
       // Preserve the original copy failure while cleanup remains best effort.

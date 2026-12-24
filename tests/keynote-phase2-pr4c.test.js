@@ -994,7 +994,7 @@ for (const layout of ['grouped', 'flat']) {
       await f.writes.verifyBundles();
       await f.context.verifyPrivateStagedPackageBytes(f.destination.stagingFolder, snapshot);
       sources.assertCurrent();
-      f.context.publishPrivatePackageDestination(f.destination, snapshot);
+      await f.context.publishPrivatePackageDestination(f.destination, snapshot);
       f.writes.adoptPublishedRoot(f.destination.destFolder);
       f.writes.dispose();
       await sources.close();
@@ -1070,34 +1070,38 @@ test('a copy that is altered before publication is refused, and cleanup spares f
 // A staged package of ordinary files, as Package and Quick Package publish it.
 async function stagedFiles(t, { largeBytes = 0 } = {}) {
   const f = packageFixture(t, 'folder'), film = f.writes.prepare(path.join('mov', 'Film.mov'));
-  await f.writes.materializeBuffer(film, Buffer.alloc(4096, 1), 0o600);
+  await f.writes.materializeBuffer(film, Buffer.alloc(largeBytes || 4096, 1), 0o600);
   await f.writes.materializeBuffer(f.writes.prepare(path.join('png', 'Hero.png')), Buffer.alloc(3000, 2), 0o600);
-  // Sparse, and long enough to hash that one read of it could not go unnoticed.
-  if (largeBytes) fs.truncateSync(film, largeBytes);
   const staging = f.destination.stagingFolder;
   return { ...f, staging, film: path.join(staging, 'mov', 'Film.mov'), hero: path.join(staging, 'png', 'Hero.png') };
 }
 const isReviewChanged = error => error.code === 'package_review_changed';
 
-test('a large packaged file is read back twice without holding up the main process, and publishing reads none of it', async t => {
-  const largeBytes = 96 * 1024 * 1024, f = await stagedFiles(t, { largeBytes });
-  let turns = 0, running = true;
-  (function turn() { if (running) { turns += 1; setImmediate(turn); } })();
-  t.after(() => { running = false; });
-  const snapshot = await f.writes.captureTree(), captureTurns = turns;
+test('a large packaged file yields during capture, verification and publication', async t => {
+  const largeBytes = 8 * 1024 * 1024, f = await stagedFiles(t, { largeBytes });
+  const guarded = f.context.fs, read = guarded.read, readSync = guarded.readSync;
+  let pending = false, chunks = 0;
+  guarded.read = (fd, buffer, offset, length, position, done) => {
+    assert.equal(pending, false);
+    pending = true;
+    read(fd, buffer, offset, length, position, (error, count) => setImmediate(() => {
+      pending = false;
+      if (count) chunks++;
+      done(error, count);
+    }));
+  };
+  guarded.readSync = (fd, ...args) => {
+    assert.ok(fs.fstatSync(fd).size < largeBytes);
+    return readSync(fd, ...args);
+  };
+  const snapshot = await f.writes.captureTree();
+  assert.equal(chunks, 8);
   await f.context.verifyPrivateStagedPackageBytes(f.staging, snapshot);
-  // One read of 1 MB per turn at most: a read that holds the loop has far fewer turns.
-  assert.ok(captureTurns >= 96, `the event loop ran between reads while capturing (${captureTurns} turns)`);
-  assert.ok(turns - captureTurns >= 96, `and while verifying (${turns - captureTurns} turns)`);
+  assert.equal(chunks, 16);
   assert.equal(snapshot.find(item => item.relativePath === path.join('mov', 'Film.mov')).sha256,
     crypto.createHash('sha256').update(fs.readFileSync(f.film)).digest('hex'));
-
-  const guarded = f.context.fs, readSync = guarded.readSync;
-  let syncReads = 0;
-  guarded.readSync = (...args) => { syncReads += 1; return readSync(...args); };
-  f.context.publishPrivatePackageDestination(f.destination, snapshot);
-  guarded.readSync = readSync;
-  assert.equal(syncReads, 0, 'the checks around the rename read no file contents');
+  await f.context.publishPrivatePackageDestination(f.destination, snapshot);
+  assert.equal(chunks, 24);
   assert.equal(fs.statSync(path.join(f.destination.destFolder, 'mov', 'Film.mov')).size, largeBytes);
   f.writes.adoptPublishedRoot(f.destination.destFolder);
   f.writes.dispose();
@@ -1139,22 +1143,24 @@ test('a packaged file that keeps growing while it is read back is refused at onc
   f.writes.dispose();
 });
 
-test('the second read waits until any later write must change the file times', async t => {
-  const f = await stagedFiles(t), snapshot = await f.writes.captureTree(), waits = [];
-  const files = snapshot.filter(entry => entry.type === 'file');
-  const newest = Math.max(...files.map(entry => Number(BigInt(entry.stat.ctimeNs) / 1000000n)));
-  f.context.setTimeout = (done, ms) => { waits.push(ms); setImmediate(done); };
-  f.context.Date = class extends Date { static now() { return newest; } };
+test('a same-size write at rename is withdrawn even with identical file times', async t => {
+  const f = await stagedFiles(t), guarded = f.context.fs;
+  for (const method of ['lstatSync', 'fstatSync']) {
+    guarded[method] = (...args) => {
+      const stat = fs[method](...args);
+      if (stat?.isFile()) stat.ctimeNs = stat.mtimeNs = 1000000000n;
+      return stat;
+    };
+  }
+  const snapshot = await f.writes.captureTree();
   await f.context.verifyPrivateStagedPackageBytes(f.staging, snapshot);
-  assert.deepEqual(waits, [20], 'the clock of APFS and Linux moves on within 20 ms');
-  // HFS+ keeps whole seconds. The file cannot match this time, so it is refused after the wait.
-  files[0].stat = { ...files[0].stat, ctimeNs: `${Math.floor(newest / 1000)}000000000` };
-  f.context.Date = class extends Date { static now() { return Math.floor(newest / 1000) * 1000 + 100; } };
-  await assert.rejects(f.context.verifyPrivateStagedPackageBytes(f.staging, [files[0]]), isReviewChanged);
-  f.context.Date = class extends Date { static now() { return newest + 1000; } };
-  await f.context.verifyPrivateStagedPackageBytes(f.staging, [files[1]]);
-  assert.deepEqual(waits, [20, 900], 'and nothing waits once the times are old enough');
-  f.writes.dispose();
+  guarded.renameSync = (from, to) => {
+    fs.renameSync(from, to);
+    if (from === f.staging) fs.writeFileSync(path.join(to, 'mov', 'Film.mov'), Buffer.alloc(4096, 2));
+  };
+  await assert.rejects(f.context.publishPrivatePackageDestination(f.destination, snapshot), isReviewChanged);
+  assert.deepEqual(fs.readdirSync(f.output), []);
+  assert.equal(await f.writes.cleanup(), true);
 });
 
 test('bytes that differ from the captured ones are refused even when every file attribute matches', async t => {
@@ -1174,7 +1180,7 @@ test('bytes that differ from the captured ones are refused even when every file 
   assert.deepEqual(fs.readdirSync(f.output), []);
 });
 
-test('a packaged file or folder that is gone when it is read back is reported as a changed output', async t => {
+test('a missing staged file changes the review and a moved root changes the output', async t => {
   for (const change of [
     f => fs.renameSync(f.staging, f.staging + '-moved'),
     f => fs.unlinkSync(f.film),
@@ -1182,9 +1188,13 @@ test('a packaged file or folder that is gone when it is read back is reported as
   ]) {
     const f = await stagedFiles(t), snapshot = await f.writes.captureTree();
     change(f);
-    await assert.rejects(f.context.verifyPrivateStagedPackageBytes(f.staging, snapshot), error => error.code === 'package_output_changed');
+    const moved = !fs.existsSync(f.staging), link = !moved && fs.lstatSync(f.film, { throwIfNoEntry: false })?.isSymbolicLink();
+    await assert.rejects(f.context.verifyPrivateStagedPackageBytes(f.staging, snapshot),
+      error => error.code === (moved ? 'package_output_changed' : 'package_review_changed'));
     assert.deepEqual(fs.readdirSync(f.output), []);
-    f.writes.dispose();
+    assert.equal(await f.writes.cleanup(), !link);
+    if (link) assert.equal(fs.readlinkSync(f.film), f.file);
+    else assert.deepEqual(f.leftovers(), []);
   }
 });
 
@@ -1209,26 +1219,41 @@ test('any change to a packaged file after its bytes were verified stops publicat
     const f = await stagedFiles(t), snapshot = await f.writes.captureTree();
     await f.context.verifyPrivateStagedPackageBytes(f.staging, snapshot);
     change(f);
-    assert.throws(() => f.context.publishPrivatePackageDestination(f.destination, snapshot), isReviewChanged, name);
+    await assert.rejects(async () => f.context.publishPrivatePackageDestination(f.destination, snapshot), isReviewChanged, name);
     assert.deepEqual(fs.readdirSync(f.output), [], name);
     f.writes.dispose();
   }
 });
 
-test('a packaged file that changes while it is read back is refused', async t => {
-  for (const step of ['capture', 'verify']) {
-    const f = await stagedFiles(t, { largeBytes: 32 * 1024 * 1024 });
-    const snapshot = step === 'verify' ? await f.writes.captureTree() : null;
-    const reading = step === 'verify' ? f.context.verifyPrivateStagedPackageBytes(f.staging, snapshot) : f.writes.captureTree();
-    // The walk is synchronous, so the reads have begun once this turn ends.
-    await new Promise(resolve => setImmediate(resolve));
-    // The same length, so only the file's times can give it away.
-    const fd = fs.openSync(f.film, 'r+');
-    fs.writeSync(fd, 'late', 0);
-    fs.closeSync(fd);
-    await assert.rejects(reading, isReviewChanged, step);
-    assert.equal(await f.writes.cleanup(), true, step);
-    assert.deepEqual(fs.readdirSync(f.output), []);
+test('capture rejects a change before its first read and checks the open file and pathname separately after EOF', async t => {
+  for (const fault of ['before', 'fstatSync', 'lstatSync']) {
+    const f = await stagedFiles(t), guarded = f.context.fs;
+    let eof = false, injected = false;
+    // A missing final fstat must not inject the fault into the next file's initial fstat.
+    guarded.openSync = (...args) => { eof = false; return fs.openSync(...args); };
+    const read = guarded.readSync;
+    guarded.readSync = (...args) => {
+      if (fault === 'before' && !injected) {
+        fs.writeFileSync(f.film, Buffer.alloc(4096, 9));
+        injected = true;
+      }
+      const count = read(...args);
+      eof = count === 0;
+      return count;
+    };
+    for (const method of ['lstatSync', 'fstatSync']) {
+      guarded[method] = (...args) => {
+        const stat = fs[method](...args);
+        if (stat?.isFile()) {
+          stat.ctimeNs = stat.mtimeNs = 1000000000n;
+          if (eof && fault === method && !injected) { stat.ino += 1n; injected = true; }
+        }
+        return stat;
+      };
+    }
+    await assert.rejects(f.writes.captureTree(), isReviewChanged, fault);
+    assert.equal(injected, true);
+    assert.equal(await f.writes.cleanup(), true);
   }
 });
 

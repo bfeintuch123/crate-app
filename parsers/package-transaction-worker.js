@@ -138,6 +138,109 @@ function normalizeChunk(value) {
   return null;
 }
 
+function sanitizeAndUnlinkOwnedPath(childName, identity, options = {}) {
+  let stat;
+  try { stat = fs.lstatSync(childName, { bigint: true }); } catch (_) { return false; }
+  if (
+    stat.isSymbolicLink() ||
+    !stat.isFile() ||
+    stat.dev !== identity.dev ||
+    stat.ino !== identity.ino
+  ) return false;
+  let quarantineDirectory = null;
+  let quarantineIdentity = null;
+  let quarantinePath = null;
+  let fd = null;
+  try {
+    quarantineDirectory = fs.mkdtempSync(path.join(path.dirname(childName), '.crate-cleanup-'));
+    fs.chmodSync(quarantineDirectory, 0o700);
+    const quarantineStat = fs.lstatSync(quarantineDirectory, { bigint: true });
+    if (
+      quarantineStat.isSymbolicLink() ||
+      !quarantineStat.isDirectory() ||
+      (quarantineStat.mode & 0o777n) !== 0o700n
+    ) return false;
+    quarantineIdentity = { dev: quarantineStat.dev, ino: quarantineStat.ino };
+    quarantinePath = path.join(quarantineDirectory, 'owned-output');
+    options.beforeOwnedQuarantineRename?.({
+      childName,
+      quarantineDirectory,
+      quarantinePath,
+      identity,
+    });
+    if (
+      !exactDirectoryMatches(quarantineDirectory, quarantineIdentity) ||
+      !pathIsMissing(quarantinePath)
+    ) return false;
+    fs.renameSync(childName, quarantinePath);
+    if (!exactDirectoryMatches(quarantineDirectory, quarantineIdentity)) return false;
+    const quarantinedStat = fs.lstatSync(quarantinePath, { bigint: true });
+    if (
+      quarantinedStat.isSymbolicLink() ||
+      !quarantinedStat.isFile() ||
+      quarantinedStat.dev !== identity.dev ||
+      quarantinedStat.ino !== identity.ino
+    ) {
+      // A link restores a displaced regular file without replacing a new
+      // occupant. Leave the quarantine intact if restoration is impossible.
+      if (quarantinedStat.isFile()) {
+        fs.linkSync(quarantinePath, childName);
+        fs.unlinkSync(quarantinePath);
+        fs.rmdirSync(quarantineDirectory);
+      }
+      return false;
+    }
+    fd = fs.openSync(quarantinePath, fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW);
+    const openedStat = fs.fstatSync(fd, { bigint: true });
+    if (
+      !openedStat.isFile() ||
+      openedStat.dev !== identity.dev ||
+      openedStat.ino !== identity.ino
+    ) return false;
+    fs.ftruncateSync(fd, 0);
+    fs.fsyncSync(fd);
+  } catch (_) {
+    return false;
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch (_) {}
+    }
+  }
+  try {
+    options.beforeOwnedQuarantineUnlink?.({
+      childName,
+      quarantineDirectory,
+      quarantinePath,
+      identity,
+    });
+    if (!exactDirectoryMatches(quarantineDirectory, quarantineIdentity)) return false;
+    const finalStat = fs.lstatSync(quarantinePath, { bigint: true });
+    if (
+      !finalStat.isSymbolicLink() &&
+      finalStat.isFile() &&
+      finalStat.dev === identity.dev &&
+      finalStat.ino === identity.ino
+    ) {
+      // As on the original worker path, unlink is by name. A writer that
+      // finds this private directory could still swap the leaf after lstat.
+      fs.unlinkSync(quarantinePath);
+      options.beforeOwnedQuarantineDirectoryRemove?.({
+        childName,
+        quarantineDirectory,
+        quarantinePath,
+        identity,
+      });
+      if (
+        !exactDirectoryMatches(quarantineDirectory, quarantineIdentity) ||
+        fs.readdirSync(quarantineDirectory).length !== 0
+      ) return false;
+      fs.rmdirSync(quarantineDirectory);
+      return pathIsMissing(quarantineDirectory);
+    }
+  } catch (_) {}
+  return false;
+}
+
 function startPackageTransactionWorker(port = process.parentPort, options = {}) {
   if (!port || typeof port.on !== 'function' || typeof port.postMessage !== 'function') {
     throw new Error('package transaction worker requires a parent port');
@@ -185,97 +288,6 @@ function startPackageTransactionWorker(port = process.parentPort, options = {}) 
       return false;
     }
   };
-  const sanitizeAndUnlinkOwnedPath = (childName, identity) => {
-    let stat;
-    try { stat = fs.lstatSync(childName, { bigint: true }); } catch (_) { return false; }
-    if (
-      stat.isSymbolicLink() ||
-      !stat.isFile() ||
-      stat.dev !== identity.dev ||
-      stat.ino !== identity.ino
-    ) return false;
-    let quarantineDirectory = null;
-    let quarantineIdentity = null;
-    let quarantinePath = null;
-    let fd = null;
-    try {
-      quarantineDirectory = fs.mkdtempSync('.crate-cleanup-');
-      fs.chmodSync(quarantineDirectory, 0o700);
-      const quarantineStat = fs.lstatSync(quarantineDirectory, { bigint: true });
-      if (
-        quarantineStat.isSymbolicLink() ||
-        !quarantineStat.isDirectory() ||
-        (quarantineStat.mode & 0o777n) !== 0o700n
-      ) return false;
-      quarantineIdentity = { dev: quarantineStat.dev, ino: quarantineStat.ino };
-      quarantinePath = path.join(quarantineDirectory, 'owned-output');
-      options.beforeOwnedQuarantineRename?.({
-        childName,
-        quarantineDirectory,
-        quarantinePath,
-        identity,
-      });
-      if (
-        !exactDirectoryMatches(quarantineDirectory, quarantineIdentity) ||
-        !pathIsMissing(quarantinePath)
-      ) return false;
-      fs.renameSync(childName, quarantinePath);
-      if (!exactDirectoryMatches(quarantineDirectory, quarantineIdentity)) return false;
-      const quarantinedStat = fs.lstatSync(quarantinePath, { bigint: true });
-      if (
-        quarantinedStat.isSymbolicLink() ||
-        !quarantinedStat.isFile() ||
-        quarantinedStat.dev !== identity.dev ||
-        quarantinedStat.ino !== identity.ino
-      ) return false;
-      fd = fs.openSync(quarantinePath, fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW);
-      const openedStat = fs.fstatSync(fd, { bigint: true });
-      if (
-        !openedStat.isFile() ||
-        openedStat.dev !== identity.dev ||
-        openedStat.ino !== identity.ino
-      ) return false;
-      fs.ftruncateSync(fd, 0);
-      fs.fsyncSync(fd);
-    } catch (_) {
-      return false;
-    } finally {
-      if (fd !== null) {
-        try { fs.closeSync(fd); } catch (_) {}
-      }
-    }
-    try {
-      options.beforeOwnedQuarantineUnlink?.({
-        childName,
-        quarantineDirectory,
-        quarantinePath,
-        identity,
-      });
-      if (!exactDirectoryMatches(quarantineDirectory, quarantineIdentity)) return false;
-      const finalStat = fs.lstatSync(quarantinePath, { bigint: true });
-      if (
-        !finalStat.isSymbolicLink() &&
-        finalStat.isFile() &&
-        finalStat.dev === identity.dev &&
-        finalStat.ino === identity.ino
-      ) {
-        fs.unlinkSync(quarantinePath);
-        options.beforeOwnedQuarantineDirectoryRemove?.({
-          childName,
-          quarantineDirectory,
-          quarantinePath,
-          identity,
-        });
-        if (
-          !exactDirectoryMatches(quarantineDirectory, quarantineIdentity) ||
-          fs.readdirSync(quarantineDirectory).length !== 0
-        ) return false;
-        fs.rmdirSync(quarantineDirectory);
-        return pathIsMissing(quarantineDirectory);
-      }
-    } catch (_) {}
-    return false;
-  };
   const removeOwnedRecordsFromDirectory = records => {
     const recordsByLeaf = new Map();
     for (const record of records) {
@@ -287,7 +299,7 @@ function startPackageTransactionWorker(port = process.parentPort, options = {}) 
     for (const [leafName, identities] of recordsByLeaf) {
       let matchedOriginalLeaf = false;
       for (const identity of identities) {
-        if (sanitizeAndUnlinkOwnedPath(leafName, identity)) {
+        if (sanitizeAndUnlinkOwnedPath(leafName, identity, options)) {
           matchedOriginalLeaf = true;
           break;
         }
@@ -305,7 +317,7 @@ function startPackageTransactionWorker(port = process.parentPort, options = {}) 
       try { stat = fs.lstatSync(childName, { bigint: true }); } catch (_) { continue; }
       const identity = fallbackIdentities.get(`${stat.dev}\0${stat.ino}`);
       if (!identity) continue;
-      if (sanitizeAndUnlinkOwnedPath(childName, identity)) {
+      if (sanitizeAndUnlinkOwnedPath(childName, identity, options)) {
         fallbackIdentities.delete(`${identity.dev}\0${identity.ino}`);
       }
     }
@@ -333,7 +345,7 @@ function startPackageTransactionWorker(port = process.parentPort, options = {}) 
   const removeOwnedBundles = () => {
     if (bundleOperation) {
       try { bundleOperation.steps.return(); } catch (_) {} // closes open files
-      removeCreatedBundleEntries(bundleOperation.created);
+      removeCreatedBundleEntries(bundleOperation.created, sanitizeAndUnlinkOwnedPath);
       bundleOperation = null;
     }
     if (!transactionIdentity || ownedBundles.length === 0) return;
@@ -354,7 +366,7 @@ function startPackageTransactionWorker(port = process.parentPort, options = {}) 
         path: path.join(name, entry.relPath),
         directory: entry.kind === 'directory',
         ...parseIdentity(entry),
-      })));
+      })), sanitizeAndUnlinkOwnedPath);
     }
   };
   const resetOutput = () => {
@@ -800,4 +812,5 @@ module.exports = {
   MAX_CHUNK_BYTES,
   OWNERSHIP_ACK_TIMEOUT_MS,
   startPackageTransactionWorker,
+  sanitizeAndUnlinkOwnedPath,
 };

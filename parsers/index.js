@@ -260,10 +260,10 @@ async function packageMasterFile(filePath, outputDir, options = {}) {
       // One writer for every file this block writes: each destination folder is
       // listed once instead of once per file. Embedded media below is written by
       // the parser afterwards, with its own fresh listing.
-      const packageWriter = createPackageDirectoryWriter(outputRoot);
+      const packageWriter = createPackageDirectoryWriter(outputRoot, options.ownership);
       for (const asset of assets.filter(item => item.source === 'pptx-linked')) {
         if (!asset.exists) throw new Error('A linked presentation asset is unavailable.');
-        const copied = packageWriter.copyFile(asset.path, path.basename(asset.path));
+        const copied = await packageWriter.copyFile(asset.path, path.basename(asset.path));
         result.files.push({ original: asset.path, copied, source: asset.source });
         result.assetsCopied++;
         replacements[asset.path] = path.relative(outputRoot, copied).split(path.sep).map(encodeURIComponent).join('/');
@@ -274,7 +274,7 @@ async function packageMasterFile(filePath, outputDir, options = {}) {
       if (includeEmbedded && parser.extractToDirectory) {
         const failures = [];
         const extracted = await parser.extractToDirectory(filePath, outputRoot, assets,
-          { onExtractionError: failure => failures.push(failure) });
+          { ownership: options.ownership, onExtractionError: failure => failures.push(failure) });
         for (const item of extracted) {
           result.assetsCopied++;
           result.files.push({ original: `${filePath}!${item.originalZipPath}`, copied: item.extractedPath, source: 'embedded' });
@@ -284,7 +284,7 @@ async function packageMasterFile(filePath, outputDir, options = {}) {
       if (onProgress) onProgress({ stage: 'complete', current: result.assetsCopied, total: result.assetsFound, file: null });
       return result;
     } catch (error) {
-      removeCreatedPackageFiles(outputRoot, result.files.map(item => item.copied));
+      if (!options.ownership) removeCreatedPackageFiles(outputRoot, result.files.map(item => item.copied));
       throw error;
     }
   }
@@ -298,7 +298,7 @@ async function packageMasterFile(filePath, outputDir, options = {}) {
   // One writer for the master and every linked asset: each destination folder
   // is listed once instead of once per file. Embedded media below is written by
   // the parser afterwards, with its own fresh listing.
-  const packageWriter = createPackageDirectoryWriter(outputRoot);
+  const packageWriter = createPackageDirectoryWriter(outputRoot, options.ownership);
   let masterDestPath;
   if (bundle) {
     // Electron owns the private staging transaction and its crash cleanup.
@@ -313,7 +313,7 @@ async function packageMasterFile(filePath, outputDir, options = {}) {
       masterDestPath = bundleCopy.finalPath;
     }
   } else {
-    masterDestPath = packageWriter.copyFile(filePath, masterFileName, {
+    masterDestPath = await packageWriter.copyFile(filePath, masterFileName, {
       fallbackName: masterFileName || 'master-file'
     });
   }
@@ -383,7 +383,7 @@ async function packageMasterFile(filePath, outputDir, options = {}) {
 
     // Copy the file
     try {
-      const destPath = packageWriter.copyFile(asset.path, destName, {
+      const destPath = await packageWriter.copyFile(asset.path, destName, {
         preserveRelativePath,
         fallbackName: path.basename(asset.path) || 'asset'
       });
@@ -394,6 +394,7 @@ async function packageMasterFile(filePath, outputDir, options = {}) {
         source: asset.source
       });
     } catch (e) {
+      if (options.ownership && (options.ownership.failed || e.code === 'EMFILE')) throw e;
       if (!skipMissing || isParserAdmissionError(e)) throw e;
       console.error(`[packageMasterFile] Failed to copy ${asset.path}: ${e.message}`);
       result.assetsMissing.push({ path: asset.path, source: asset.source });
@@ -404,6 +405,7 @@ async function packageMasterFile(filePath, outputDir, options = {}) {
   if (includeEmbedded && parser.extractToDirectory && !archiveInspectionFailed) {
     try {
       const extracted = await parser.extractToDirectory(bundle ? masterDestPath : filePath, outputRoot, assets, {
+        ownership: options.ownership,
         // Record the exclusively created file before writing any private media.
         writeBundleMedia: bundle ? async (file, data) => {
           if (transaction) {
@@ -435,11 +437,8 @@ async function packageMasterFile(filePath, outputDir, options = {}) {
         });
       }
     } catch (e) {
-      if (bundle) throw e;
-      if (isParserAdmissionError(e)) {
-        removeCreatedPackageFiles(outputRoot, result.files.map(file => file.copied));
-        throw e;
-      }
+      if (bundle || (options.ownership && (options.ownership.failed || e.code === 'EMFILE'))) throw e;
+      if (isParserAdmissionError(e)) throw e;
       console.warn(`[packageMasterFile] Could not extract embedded media from ${path.basename(filePath)}.`);
     }
   }
@@ -461,7 +460,7 @@ async function packageMasterFile(filePath, outputDir, options = {}) {
   } catch (error) {
     bundleCopy?.cleanup();
     if (bundle) removeCreatedBundleEntries(standaloneMedia);
-    else removeCreatedPackageFiles(outputRoot, result.files.map(item => item.copied));
+    else if (!options.ownership) removeCreatedPackageFiles(outputRoot, result.files.map(item => item.copied));
     throw error;
   }
 }
