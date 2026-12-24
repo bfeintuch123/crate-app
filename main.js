@@ -4379,15 +4379,19 @@ function judgeFigmaContents(projectId, contents) {
 
 function hasUnprovenFigmaContents(project) {
   return (project?.figmaTrackedFiles || []).some(file => {
-    const contents = getFigmaContents(project.id, file?.key);
-    // Direct Review after a restart must not bypass the one-time check of
-    // a saved inventory from before versioned component lookups.
-    if (!contents && hasEstablishedFigmaAssetBaseline(project) &&
-        getProjectFigmaScopeMode(project) === FIGMA_SCOPE_CURRENT_PAGE) {
+    let contents = getFigmaContents(project.id, file?.key);
+    if (!contents && hasEstablishedFigmaAssetBaseline(project)) {
+      // Scan Now or Package may see an edit before the first background
+      // check after restart. Compare the saved inventory without changing
+      // the scan's status while its transfers are still in flight.
+      const page = getProjectFigmaScopeMode(project) === FIGMA_SCOPE_CURRENT_PAGE;
+      const heard = figmaTrackedFileKeys(file).some(key => getFigmaHeard(project.id, key) !== NO_FIGMA_NEWS);
+      if (!page && !heard) return false;
       const entry = project.figmaSession?.trackedFiles?.find(item => item.key === file.key);
       const lookup = {};
       const row = readFigmaScanStateRow(project.id, file.key, getFigmaScopeKey(entry || file), lookup);
-      if (lookup.stateReadFailed || (row?.lastReadEndedAt != null && !row.componentsVerified)) return true;
+      if (lookup.stateReadFailed || (page && row?.lastReadEndedAt != null && !row.componentsVerified)) return true;
+      if (heard) contents = savedFigmaContents(project, file.key, row);
     }
     return ['edited', 'unverified'].includes(judgeFigmaContents(project.id, contents));
   });
@@ -4423,7 +4427,7 @@ function noteFigmaCheck(projectId, fileKey, decision, row, emptyCheck = false) {
 // The first check after a restart. The saved row counts if the project still
 // holds exactly what that read found: a later scan may have added or removed
 // photos without its own row being saved. An import without a row is unproven.
-function adoptFigmaContents(project, primaryKey, row) {
+function savedFigmaContents(project, primaryKey, row) {
   let contents = UNPROVEN_FIGMA_CONTENTS;
   if (Number.isSafeInteger(row?.lastReadEndedAt)) {
     const read = {
@@ -4436,7 +4440,12 @@ function adoptFigmaContents(project, primaryKey, row) {
       getFigmaInventoryScopes([{ ...row, fileKey: read.fileKey }], { [read.fileKey]: row.manifest.items });
     contents = { read, proven: scopes?.size && compareFigmaInventory(project, scopes).exact.has(read.fileKey) ? read : null };
   } else if (!hasEstablishedFigmaAssetBaseline(project)) return null;
-  figmaContents.set(JSON.stringify([project.id, primaryKey]), contents);
+  return contents;
+}
+
+function adoptFigmaContents(project, primaryKey, row) {
+  const contents = savedFigmaContents(project, primaryKey, row);
+  if (contents) figmaContents.set(JSON.stringify([project.id, primaryKey]), contents);
   return contents;
 }
 
@@ -4476,9 +4485,11 @@ function noteFigmaReads({ projectId, scopeEntries, decisions, ingestionComplete,
       row: createFigmaScanStateRow({ projectId, entry, decision, assetsComplete: found && (ingestionComplete || held), now }),
     };
     if (found && !ingestionComplete && !held) unfinished.push({ ...entry, assetFetchStatus: 'failed', assetFetchFailureReason: 'incomplete' });
-    // What was proven stays so if this read got no document, or changed nothing.
-    const kept = entry.fileFetchStatus !== 'success' || ((held || !found) && read.version === before?.proven?.version)
-      ? before?.proven || null : null;
+    // Revision numbers are local to each file. A failed transfer from
+    // another prototype candidate cannot keep the previous file's proof.
+    const prior = before?.proven || null;
+    const sameDocument = prior && read.fileKey === prior.fileKey && read.version === prior.version;
+    const kept = entry.fileFetchStatus !== 'success' || (sameDocument && (held || !found)) ? prior : null;
     figmaContents.set(key, { read, proven: held && version ? read : kept });
   }
   return unfinished;

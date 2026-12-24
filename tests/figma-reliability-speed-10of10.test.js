@@ -1747,6 +1747,77 @@ reported('#517 a newer document counts while its image map is still pending', as
   return after;
 });
 
+for (const n of [1, 0]) {
+  reported(`#517 restart with a Review opened before Scan Now in ${n ? page : full}`, async ({ t, api, id, after }) => {
+    restart();
+    const out = fs.mkdtempSync(path.join(h.TEST_HOME, 'restart-confirm-'));
+    t.after(() => fs.rmSync(out, { recursive: true, force: true }));
+    const review = await callIpcRaw('projects:prepare-package-review', id, out);
+    assert.ok(review.token, review.error);
+    api.show(after);
+    const hold = holdMap(api);
+    const scan = manual(id);
+    try {
+      await waitFor(() => !api.intercept, 'image map did not start');
+      const result = await callIpcRaw('projects:package', id, out, review.token);
+      assert.equal(result.error, refusal);
+      assert.deepEqual(fs.readdirSync(out), []);
+    } finally {
+      await callIpcRaw('projects:package-review-closed', id, review.token);
+      hold.release();
+      await scan;
+      await idle(id);
+    }
+    return after;
+  }, { n });
+
+  const cases = ['edit', 'lagging check', 'empty check', 'paused Package', 'unchanged'];
+  if (h.SFI_BACKEND === 'sqlite') cases.push('lookup failure');
+  for (const scenario of cases) {
+    reported(`#517 restart before ${scenario} in ${n ? page : full}`, async ({ t, api, id, before, after }) => {
+      restart();
+      const paused = scenario === 'paused Package';
+      const document = paused || scenario === 'edit' || scenario === 'lagging check' ? after : before;
+      api.serve = { document, meta: scenario === 'lagging check' ? before : document };
+      if (scenario === 'empty check') api.rawMeta = {};
+      const hold = holdMap(api);
+      if (scenario === 'lookup failure') {
+        const lookups = failLookups(t), intercept = api.intercept;
+        api.intercept = request => {
+          if (request.kind === 'meta') lookups.fail(2); // The read and its immediate retry.
+          return intercept(request);
+        };
+      }
+      const scan = paused ? preScan(id) : manual(id);
+      try {
+        await waitFor(() => !api.intercept, 'image map did not start');
+        if (paused) await callIpcRaw('projects:pause', id);
+        else if (scenario === 'unchanged' && h.SFI_BACKEND === 'sqlite') {
+          assert.deepEqual(await reviewNames(id), ['Photo.png']);
+        } else {
+          // The fallback store loses its scan row at restart.
+          const review = await callIpcRaw('projects:prepare-package-review', id);
+          if (review.token) await callIpcRaw('projects:package-review-closed', id, review.token);
+          assert.equal(review.token, undefined);
+          assert.equal(review.error, refusal);
+        }
+      } finally {
+        hold.release();
+        await scan;
+        await idle(id);
+        delete api.rawMeta;
+      }
+      if (paused) {
+        assert.equal(stored(id).status, 'paused');
+        await refused(id);
+        await callIpcRaw('projects:start-watching', id);
+        await waitFor(() => scheduler.has(id), 'the project did not resume');
+      }
+      return document;
+    }, { n });
+  }
+}
+
 for (const fault of ['lookup failed', 'older component', 'newer component']) {
   test(`P0 #517 page with ${fault} cannot authorize stale artwork`, async () => {
     const api = fixture();
@@ -1838,6 +1909,17 @@ for (const n of [1, 0]) {
     await include(id);
     await hydrate(id);
     assert.deepEqual(await reviewNames(id), ['Canonical.png']);
+    // The route file is a different document even if its version matches.
+    // A failed image map must not transfer the primary's proof to the route.
+    assert.equal(primary.snapshot().version, alternate.snapshot().version);
+    primary.intercept = ({ kind }) => ['meta', 'depth', 'full', 'page'].includes(kind) ? 404 : 200;
+    alternate.intercept = ({ kind }) => kind === 'images' ? 500 : 200;
+    await read(id, manual);
+    const switched = stored(id).figmaSession.trackedFiles[0];
+    assert.equal(switched.resolvedKey, 'DesignSuite33');
+    assert.equal(switched.assetFetchStatus, 'failed');
+    await refused(id);
+    alternate.intercept = null;
     primary.advance();
     primary.intercept = ({ kind }) => ['full', 'page'].includes(kind) ? 404 : 200;
     await hydrate(id);
