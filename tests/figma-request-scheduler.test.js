@@ -4462,9 +4462,9 @@ function schedulerCases() {
         assert.equal(tier1For(requests, newKey).length, 0, 'nothing was read for the incomplete file inside the wait');
 
         // Quick Package still packages (no Figma send).
-        setStub('./parsers/index.js', () => ({ packageMasterFile: async (source, directory) => {
-          const copied = path.join(directory, path.basename(source));
-          fs.writeFileSync(copied, 'synthetic quick package output');
+        setStub('./parsers/index.js', () => ({ packageMasterFile: async (source, directory, { ownership }) => {
+          const writer = require('../parsers/package-safety').createPackageDirectoryWriter(directory, ownership);
+          const copied = writer.writeFile(path.basename(source), 'synthetic quick package output');
           return { masterFile: source, assetsFound: 0, assetsCopied: 0, assetsMissing: [], files: [{ original: source, copied, source: 'master' }] };
         } }));
         const quickSource = path.join(tmpRoot, 'MF5 Quick.ai');
