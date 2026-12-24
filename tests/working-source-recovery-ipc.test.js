@@ -90,7 +90,7 @@ function cases() {
           if (state.mode === 'rejected-partial') return {error:Object.assign(new Error('execution failed'),{stdout:snapshot().replace(/END.*$/, '')})};
           return {stdout:state.mode === 'closed' ? 'END\t0\t0\t0\t0' : snapshot()};
         };
-        return state.queryWait ? state.queryWait.promise.then(result) : result();
+        return state.queryWait ? state.queryWait.wait().then(result) : result();
       }
       if (isOsascriptInvocation(request, 'crate-indd-poll.applescript')) {
         const output=state.pollOutput ?? (state.observer ? (state.pollIncomplete ? snapshot().replace(/END.*$/, '') : snapshot()) : '');
@@ -157,31 +157,67 @@ function cases() {
       else assert.equal(f.stored().workingSourceRecoveryHistory.length,1);
     }finally{storeInstance.get=get;storeInstance.set=set;clearTrackedTimers();}
   });
-  for(const boundary of ['remove','duplicate','delete-receipt','corrupt-hold','cancel']) choiceTest(`staged recovery fencing ${boundary}`,async()=>{
-    const f=await inDesignRecoveryFixture(),source=f.stored().files.find(row=>row.path===f.target);
-    const key=metadataTestHooks.getAssetBaselineSourceRecoveryRouteKey(f.stored(),source);
-    metadataTestHooks.mutateProject(f.id,p=>{p.workingSourceVerification[key]={status:'scanned'};return true;});
-    roundTripFakeStore();const before=await f.card(),raw=JSON.stringify(f.stored().workingSourceVerification[key]);
-    f.state.mode='closed';let release;f.state.queryWait={promise:new Promise(resolve=>{release=resolve;})};
-    const originalNow=testAccountSession.now,queries=f.state.queries,pending=f.resolve(before,'retry').catch(error=>({success:false,error:error.message}));
-    try{
-      await waitForCondition(()=>f.state.queries>queries,'staging query did not start');
-      assert.equal(JSON.stringify(f.stored().workingSourceVerification[key]),raw);
-      assert.equal(metadataTestHooks.getWorkingSourceMembership(f.stored()).blocked,true);
-      const review=await callIpcRaw('projects:prepare-package-review',f.id);assert.notEqual(review.materializable,true);
-      if(boundary==='cancel') invalidateScanAccount('clock');
-      else if(boundary==='duplicate') f.stored().files.push({...source});
-      else metadataTestHooks.mutateProject(f.id,p=>{
-        if(boundary==='remove')p.files=p.files.filter(row=>row.path!==f.target);
-        if(boundary==='duplicate')p.files.push({...source});
-        if(boundary==='delete-receipt')delete p.workingSourceVerification[key];
-        if(boundary==='corrupt-hold')p.workingSourceRecovery.records[key].selectionRevision=999;
+  for (const boundary of ['remove', 'duplicate', 'delete-receipt', 'corrupt-hold', 'cancel']) choiceTest(`staged recovery fencing ${boundary}`, async t => {
+    const f = await inDesignRecoveryFixture(), source = f.stored().files.find(row => row.path === f.target);
+    const key = metadataTestHooks.getAssetBaselineSourceRecoveryRouteKey(f.stored(), source);
+    const receipt = { status: 'scanned' };
+    metadataTestHooks.mutateProject(f.id, p => { p.workingSourceVerification[key] = receipt; return true; });
+    roundTripFakeStore();
+    const before = await f.card(), originalNow = testAccountSession.now;
+    // Observe the real scan. A timeout and a stale retry have the same public recovery error.
+    const core = require(path.join(MAIN_UNDER_TEST_ROOT, 'parsers/working-source-recovery-core'));
+    const verify = t.mock.method(core, 'verifyInDesignRecovery');
+    const query = deferredScanBoundary();
+    f.state.mode = 'closed';
+    f.state.queryWait = query;
+    const retry = f.resolve(before, 'retry');
+    let review;
+    try {
+      const first = await Promise.race([query.started.then(() => 'query'), retry.then(() => 'retry')]);
+      assert.equal(first, 'query', 'retry finished before the staging query started');
+      const { status, attempt } = f.stored().workingSourceRecovery.records[key];
+      assert.equal(status, 'pending');
+      assert.deepEqual(f.stored().workingSourceVerification[key], receipt);
+      assert.equal(metadataTestHooks.getWorkingSourceMembership(f.stored()).blocked, true);
+
+      // Review waits for the retry. Change the project while the query is still held.
+      review = callIpcRaw('projects:prepare-package-review', f.id);
+      if (boundary === 'cancel') invalidateScanAccount('clock');
+      else if (boundary === 'duplicate') f.stored().files.push({ ...source });
+      else metadataTestHooks.mutateProject(f.id, p => {
+        if (boundary === 'remove') p.files = p.files.filter(row => row.path !== f.target);
+        if (boundary === 'delete-receipt') delete p.workingSourceVerification[key];
+        if (boundary === 'corrupt-hold') p.workingSourceRecovery.records[key].selectionRevision = 999;
         return true;
       });
-      release();assert.equal((await pending).success,false);
-      assert.ok(f.stored().workingSourceRecovery.records[key]);
-      if(boundary!=='delete-receipt')assert.equal(JSON.stringify(f.stored().workingSourceVerification[key]),raw);
-    }finally{release();await pending;testAccountSession.now=originalNow;await testAccountSession.restore();clearTrackedTimers();}
+      query.release();
+      if (boundary === 'cancel') {
+        const expired = /Sign in to Crate to use your workspace/;
+        await Promise.all([assert.rejects(retry, expired), assert.rejects(review, expired)]);
+      } else {
+        const [result, response] = await Promise.all([retry, review]);
+        assert.deepEqual(result, { success: false, error: 'working_source_recovery_required' });
+        assert.equal(response.error, 'working_file_choice_required');
+        assert.notEqual(response.materializable, true);
+      }
+      // Receipt and hold changes are checked at commit. The other changes invalidate the scan itself.
+      const commitCheck = boundary === 'delete-receipt' || boundary === 'corrupt-hold';
+      const scan = await verify.mock.calls[0].result;
+      assert.equal(scan.reason, commitCheck ? 'ordinary-scan-finished' : 'recovery-capability-stale');
+      roundTripFakeStore();
+      const stored = f.stored();
+      const hold = stored.workingSourceRecovery.records[key];
+      assert.ok(hold, 'retry must preserve the recovery hold');
+      assert.equal(hold.attempt, attempt);
+      assert.equal(metadataTestHooks.getWorkingSourceMembership(stored).blocked, true);
+      assert.deepEqual(stored.workingSourceVerification[key], boundary === 'delete-receipt' ? undefined : receipt);
+    } finally {
+      query.release();
+      await Promise.allSettled([retry, review]);
+      testAccountSession.now = originalNow;
+      await testAccountSession.restore();
+      clearTrackedTimers();
+    }
   });
   for (const existing of [false,true]) for (const kind of ['pending-reference','pending-unresolved','pending-output','pending-empty','unknown-field','future-version','nested-reference','unknown-domain']) choiceTest(`unsupported evidence ${kind} existing=${existing} preserves owner exit or prior hold without scanning`,async()=>{
     const f=await inDesignRecoveryFixture(),source=f.stored().files.find(row=>row.path===f.target),key=metadataTestHooks.getAssetBaselineSourceRecoveryRouteKey(f.stored(),source);
