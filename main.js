@@ -1082,10 +1082,21 @@ function normalizeTrackedFilePath(filePath, watcherPaths = null) {
   const memo = normalizeTrackedFilePath.turnMemo;
   if (memo && memo.has(filePath)) return memo.get(filePath);
   // Only the synchronous watcher passes supply this map. Keep the exact raw
-  // spelling as the key, and retry failed lookups (a volume may reappear).
-  // Array.map also calls this function directly, with an index as argument 2.
+  // spelling as the key. Array.map also calls this function directly, with an
+  // index as argument 2.
   const paths = watcherPaths instanceof Map ? watcherPaths : null;
-  if (paths?.has(filePath)) return paths.get(filePath);
+  const known = paths?.get(filePath);
+  if (typeof known === 'string') return known;
+  // Never trust an old failure: a volume may reappear, and an alias that came
+  // back matches a different row. Look again every time, but first with a plain
+  // check, which says "still missing" about ten times faster than a failed lookup.
+  // Not statSync: it also says so when part of the path is a file instead of a
+  // folder, and macOS can still follow some links then.
+  if (known && !memo) {
+    try {
+      if (fs.lstatSync(known.resolvedPath, { throwIfNoEntry: false }) === undefined) return known.missing;
+    } catch (e) {} // Something else is wrong: look it up in full.
+  }
 
   const resolvedPath = path.resolve(filePath.trim()).replace(/\/+$/, '');
 
@@ -1099,6 +1110,9 @@ function normalizeTrackedFilePath(filePath, watcherPaths = null) {
     if (paths) paths.set(filePath, normalized);
   } catch (e) {
     normalized = resolvedPath.toLowerCase();
+    // Any other error, such as no permission, stays a full lookup every time.
+    if (e.code === 'ENOENT') paths?.set(filePath, { resolvedPath, missing: normalized });
+    else paths?.delete(filePath);
   }
   if (memo) memo.set(filePath, normalized);
   return normalized;
@@ -14603,7 +14617,8 @@ function mutateProject(projectId, fn, { persistIfChanged = false, trustResultCha
   const resultChanged = !!(result && result.changed === true);
   if (!persistIfChanged || !trustResultChanged || resultChanged) {
     // Rebuild session scope and output exclusions from the mutated rows.
-    // Only successful path lookups survive from the observer's staging pass.
+    // Successful path lookups survive from the observer's staging pass. A
+    // missing file is looked for again.
     const context = packageStageContext || watcherPaths
       ? createLiveObservedFileStageContext(project, undefined, watcherPaths) : null;
     normalizeAutoCaptureProjectState(project, context);

@@ -295,6 +295,7 @@ function openWatcher(source, fixture, directory, timers = globalThis) {
     return changes;
   }
   return { sample, verifyChanges, liveLinks: watch.liveLinks, sourceKey: watch.sourceKey,
+    openPaths: paths, inventory: watch.inventory, spotlight: watch.spotlight,
     illustratorDocuments: watch.illustratorDocuments, project: () => read(id),
     update: project => db.upsertProject(project), revision: () => db.getProjectRevisionById(id),
     startTimers: watch.startTimers, counts: () => ({ ...counters }), close() {
