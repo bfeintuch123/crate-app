@@ -578,6 +578,7 @@ function createPackageDirectoryWriter(destFolder, ownership) {
         try {
           ownership?.writing(finalPath, fd, data);
           fs.writeFileSync(fd, data);
+          ownership?.complete(finalPath);
         } finally {
           if (!ownership) fs.closeSync(fd);
         }

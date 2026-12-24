@@ -1077,7 +1077,7 @@ async function stagedFiles(t, { largeBytes = 0 } = {}) {
 }
 const isReviewChanged = error => error.code === 'package_review_changed';
 
-test('a large packaged file yields during capture, verification and publication', async t => {
+test('a large packaged file yields during capture and publication', async t => {
   const largeBytes = 8 * 1024 * 1024, f = await stagedFiles(t, { largeBytes });
   const guarded = f.context.fs, read = guarded.read, readSync = guarded.readSync;
   let pending = false, chunks = 0;
@@ -1096,12 +1096,10 @@ test('a large packaged file yields during capture, verification and publication'
   };
   const snapshot = await f.writes.captureTree();
   assert.equal(chunks, 8);
-  await f.context.verifyPrivateStagedPackageBytes(f.staging, snapshot);
-  assert.equal(chunks, 16);
   assert.equal(snapshot.find(item => item.relativePath === path.join('mov', 'Film.mov')).sha256,
     crypto.createHash('sha256').update(fs.readFileSync(f.film)).digest('hex'));
   await f.context.publishPrivatePackageDestination(f.destination, snapshot);
-  assert.equal(chunks, 24);
+  assert.equal(chunks, 16);
   assert.equal(fs.statSync(path.join(f.destination.destFolder, 'mov', 'Film.mov')).size, largeBytes);
   f.writes.adoptPublishedRoot(f.destination.destFolder);
   f.writes.dispose();

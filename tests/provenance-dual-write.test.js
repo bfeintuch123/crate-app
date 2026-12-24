@@ -30701,11 +30701,11 @@ test('active watch rechecks later inventory handles that initially duplicate acc
   }));
 
 // Packages with `run`, and completes `change` while the staged copy of
-// `fileName`, larger than 1 MB, is read back for the second time. An
+// `fileName`, larger than 1 MB, is checked against its materialization digest. An
 // error thrown by `change` is the read's error.
-async function changeDuringSecondReadBack(outputDir, fileName, change, run) {
+async function changeDuringStagedReadBack(outputDir, fileName, change, run) {
   const { openSync, read } = fs, readBack = new Set();
-  let reads = 0, changed = false;
+  let changed = false;
   try {
     fs.openSync = (candidatePath, ...args) => {
       const fd = openSync.call(fs, candidatePath, ...args);
@@ -30714,7 +30714,7 @@ async function changeDuringSecondReadBack(outputDir, fileName, change, run) {
       return fd;
     };
     fs.read = (fd, ...args) => {
-      if (!readBack.delete(fd) || ++reads !== 2) return read.call(fs, fd, ...args);
+      if (!readBack.delete(fd) || changed) return read.call(fs, fd, ...args);
       Promise.resolve().then(change).finally(() => { changed = true; }).then(() => read.call(fs, fd, ...args), args.at(-1));
     };
     const result = await run();
@@ -30736,7 +30736,7 @@ test('an asset excluded while the package is read back is not published', async 
     await setProjectFiles(project.id, { files });
     const review = await callIpcRaw('projects:prepare-package-review', project.id);
     const usage = storeInstance.get('usage.packagesThisMonth');
-    const result = await changeDuringSecondReadBack(outputDir, 'Private.png',
+    const result = await changeDuringStagedReadBack(outputDir, 'Private.png',
       () => callIpcRaw('projects:remove-file', project.id, files[1].path),
       () => callIpcRaw('projects:package', project.id, outputDir, review.token));
     assert.equal(result.error, 'package_review_changed');
@@ -30755,7 +30755,7 @@ test('a Quick Package stopped while it is read back leaves none of its files beh
   fs.writeFileSync(linked, Buffer.alloc(1.5 * 1024 * 1024, 'linked'));
   fs.writeFileSync(master, require('node:zlib').gzipSync(`<PremiereData><FilePath>${linked}</FilePath></PremiereData>`));
   let staging = null;
-  const stopWith = stop => changeDuringSecondReadBack(desktop, 'photo.png', () => {
+  const stopWith = stop => changeDuringStagedReadBack(desktop, 'photo.png', () => {
     staging = findPrivateStagedPackageRoot(desktop);
     stop();
   }, () => callIpcRaw('v2:package-file', master));
@@ -30813,7 +30813,7 @@ test('Quick Package preserves a replacement before the parser returns or after t
           fs.writeFileSync(replacement, 'foreign');
         }
       };
-      const result = when !== 'during-read' ? await run() : await changeDuringSecondReadBack(desktop, 'photo.png', () => {
+      const result = when !== 'during-read' ? await run() : await changeDuringStagedReadBack(desktop, 'photo.png', () => {
         const original = fs.statSync(staged);
         fs.unlinkSync(staged);
         held = fs.fstatSync(originalFd).ino === original.ino;
@@ -30850,7 +30850,7 @@ test('a failed scan during Package still returns the scan refusal and consumes n
     setChildProcessHandler(request => bulkXattrPaths(request).length
       ? { error: Object.assign(new Error('xattr failed'), { code: 'EIO', stderr: 'abnormal failure' }) }
       : { stdout: Buffer.alloc(0) });
-    const result = await changeDuringSecondReadBack(out, 'Working.ai', async () => {
+    const result = await changeDuringStagedReadBack(out, 'Working.ai', async () => {
       assert.equal((await callIpcRaw('projects:pre-package-scan', project.id)).error, 'package_scan_incomplete');
     }, () => callIpcRaw('projects:package', project.id, out, review.token));
     assert.equal(result.error, 'package_scan_incomplete');
@@ -30859,5 +30859,46 @@ test('a failed scan during Package still returns the scan refusal and consumes n
     setChildProcessHandler(null);
     fs.rmSync(candidate, { force: true });
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Quick Package bounds open staging files and checks released files again during cleanup', async () => {
+  const dir = makeTempDir(), desktop = path.join(TEST_HOME, 'Desktop'), master = path.join(dir, 'Many.prproj');
+  const assets = Array.from({ length: 32 }, (_, i) => path.join(dir, 'Links', i + '.png'));
+  fs.mkdirSync(desktop, { recursive: true });
+  fs.mkdirSync(path.dirname(assets[0]));
+  for (const asset of assets) fs.writeFileSync(asset, 'original');
+  fs.writeFileSync(master, require('node:zlib').gzipSync(
+    '<PremiereData>' + assets.map(file => '<FilePath>' + file + '</FilePath>').join('') + '</PremiereData>'));
+  const { copyFileSync, openSync, closeSync } = fs, held = new Set();
+  const before = storeInstance.get('usage.packagesThisMonth');
+  let stage, peak = 0;
+  try {
+    fs.openSync = (file, ...args) => {
+      const fd = openSync(file, ...args);
+      if (stage && typeof file === 'string' && file.startsWith(stage + path.sep)) held.add(fd);
+      peak = Math.max(peak, held.size);
+      return fd;
+    };
+    fs.closeSync = fd => { held.delete(fd); return closeSync(fd); };
+    fs.copyFileSync = (source, dest, flags) => {
+      if (source === master) stage = path.dirname(dest);
+      copyFileSync(source, dest, flags);
+      if (source === assets.at(-1)) {
+        // Even with identical inode and birth time the bytes no longer prove ownership.
+        fs.writeFileSync(path.join(stage, 'Links', '0.png'), 'changed!');
+      }
+    };
+    const result = await callIpcRaw('v2:package-file', master);
+    assert.ok(peak > 0 && peak <= 8, 'staging descriptors stay bounded');
+    assert.equal(result.error, 'package_cleanup_failed');
+    assert.equal(held.size, 0);
+    assert.deepEqual(fs.readdirSync(path.join(stage, 'Links')), ['0.png']);
+    assert.equal(fs.readFileSync(path.join(stage, 'Links', '0.png'), 'utf8'), 'changed!');
+    assert.equal(storeInstance.get('usage.packagesThisMonth'), before);
+  } finally {
+    Object.assign(fs, { copyFileSync, openSync, closeSync });
+    if (stage) fs.rmSync(stage, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

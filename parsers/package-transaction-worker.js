@@ -340,12 +340,32 @@ function startPackageTransactionWorker(port = process.parentPort, options = {}) 
     }
     removeOwnedRecordsFromDirectory(ownedOutputs);
   };
-  // Deletes only what the copy created, each item by inode. Anything else found in
-  // the bundle stays, so the folder is not empty and cleanup reports failure.
+  // During a failed copy the parent can already have released earlier
+  // entries. Pin and check those against the worker's write digests before
+  // removing them here. The unfinished write still has a live parent pin.
+  const removeBundleFile = (file, record) => {
+    if (!record.sha256) return sanitizeAndUnlinkOwnedPath(file, record);
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    try {
+      const stat = fs.fstatSync(fd, { bigint: true });
+      if (!stat.isFile() || stat.nlink !== 1n || stat.dev !== record.dev ||
+          stat.ino !== record.ino || stat.size !== BigInt(record.size)) return false;
+      const hash = require('node:crypto').createHash('sha256');
+      const buffer = Buffer.allocUnsafe(Math.min(MAX_CHUNK_BYTES, record.size));
+      for (let offset = 0; offset < record.size;) {
+        const count = fs.readSync(fd, buffer, 0, Math.min(buffer.length, record.size - offset), offset);
+        if (!count) return false;
+        hash.update(buffer.subarray(0, count));
+        offset += count;
+      }
+      if (hash.digest('hex') !== record.sha256) return false;
+      return sanitizeAndUnlinkOwnedPath(file, record);
+    } finally { fs.closeSync(fd); }
+  };
   const removeOwnedBundles = () => {
     if (bundleOperation) {
       try { bundleOperation.steps.return(); } catch (_) {} // closes open files
-      removeCreatedBundleEntries(bundleOperation.created, sanitizeAndUnlinkOwnedPath);
+      removeCreatedBundleEntries(bundleOperation.created, removeBundleFile);
       bundleOperation = null;
     }
     if (!transactionIdentity || ownedBundles.length === 0) return;
@@ -357,7 +377,7 @@ function startPackageTransactionWorker(port = process.parentPort, options = {}) 
     } catch (_) {
       return;
     }
-    for (const { leafName, entries } of ownedBundles) {
+    for (const { leafName, entries, copiedHere } of ownedBundles) {
       const rootIdentity = parseIdentity(entries[0]);
       // The copy may have been renamed within this folder.
       const name = [leafName, ...names].find(candidate => exactDirectoryMatches(candidate, rootIdentity));
@@ -365,8 +385,9 @@ function startPackageTransactionWorker(port = process.parentPort, options = {}) 
       removeCreatedBundleEntries(entries.map(entry => ({
         path: path.join(name, entry.relPath),
         directory: entry.kind === 'directory',
+        sha256: copiedHere && entry.sha256, size: entry.size,
         ...parseIdentity(entry),
-      })), sanitizeAndUnlinkOwnedPath);
+      })), removeBundleFile);
     }
   };
   const resetOutput = () => {
@@ -596,7 +617,7 @@ function startPackageTransactionWorker(port = process.parentPort, options = {}) 
       }
       bundleOperation = null;
       state = 'idle';
-      if (operation.kind === 'copy') ownedBundles.push({ leafName: operation.leafName, entries: step.value });
+      if (operation.kind === 'copy') ownedBundles.push({ leafName: operation.leafName, entries: step.value, copiedHere: true });
       port.postMessage({
         type: 'complete',
         bytesWritten: `${operation.totalBytes}`,
