@@ -78,6 +78,7 @@ const {
   captureDirectoryBundleIdentity,
   isSafeBundleRelPath,
   isSameDirectoryBundleIdentity,
+  removeCreatedBundleEntries,
 } = require('./parsers/package-safety');
 const { summarizeDiagnosticPackageErrors } = require('./diagnostic-summary');
 const fontHandoff = require('./parsers/font-handoff');
@@ -43270,16 +43271,24 @@ async function capturePrivateStagedPackageTree(stagingFolder, intendedFiles, bun
   const expected = buildExpectedPrivateStagedPackageTree(intendedFiles, bundles);
   const snapshot = inspectPrivateStagedPackageTree(stagingFolder, expected, true, bundles);
   await hashPrivateStagedPackageFiles(stagingFolder, snapshot, (entry, sha256) => { entry.sha256 = sha256; });
-  // Nothing may have been added, removed or replaced while the files were read.
-  assertPrivateStagedPackageTree(stagingFolder, snapshot);
   return snapshot;
 }
 
-// Reads every staged file again and compares its bytes with the snapshot. Await
-// it just before publication: the checks around the rename are synchronous and
-// hold each file to the identity, size, mode and times it had here.
+// Reads every staged file again and compares its bytes with the snapshot. The
+// checks around the rename then hold each file to the identity, size, mode and
+// times it had here. Await it before the last look at what the user may change.
 async function verifyPrivateStagedPackageBytes(stagingFolder, snapshot) {
   if (!Array.isArray(snapshot)) throw new PackageReviewChangedError();
+  // A volume's clock moves in steps (10 ms at most, a whole second on HFS+), and
+  // a write within the same step leaves a file's times as they were. Read only
+  // once that step is over, so that any write from here on shows in the times.
+  const written = snapshot.flatMap(({ type, stat, entries }) => (type === 'bundle' ? entries : [stat]));
+  const settledAt = written.reduce((latest, { ctimeNs }) => {
+    const step = BigInt(ctimeNs) % 1000000000n === 0n ? 1000 : 20;
+    return Math.max(latest, Number(BigInt(ctimeNs) / 1000000n) + step);
+  }, 0);
+  const wait = Math.min(settledAt - Date.now(), 1000);
+  if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
   await hashPrivateStagedPackageFiles(stagingFolder, snapshot, (entry, sha256) => {
     if (!entry.sha256 || sha256 !== entry.sha256) throw new PackageReviewChangedError();
   });
@@ -43885,9 +43894,19 @@ function locatePrivatePackageStaging(destination) {
   return null;
 }
 
+// The files and folders an ordinary Quick Package wrote, by identity, so that
+// cleanup deletes exactly those and keeps anything that was put there since.
+function recordPrivatePackageFiles(destination, files) {
+  destination.created = [...buildExpectedPrivateStagedPackageTree(files, new Map()).keys()].filter(Boolean).sort().flatMap(relativePath => {
+    const stat = fs.lstatSync(path.join(destination.stagingFolder, relativePath), { bigint: true, throwIfNoEntry: false });
+    return stat ? [{ relativePath, dev: stat.dev, ino: stat.ino, directory: stat.isDirectory() }] : [];
+  });
+}
+
 async function cleanupPrivatePackageDestination(destination) {
   const stagingFolder = locatePrivatePackageStaging(destination);
   if (!stagingFolder) return false;
+  removeCreatedBundleEntries((destination.created || []).map(entry => ({ ...entry, path: path.join(stagingFolder, entry.relativePath) })));
   return await removePrivateStagedPackageTree(stagingFolder, destination.stagingStat) &&
     !locatePrivatePackageStaging(destination);
 }
@@ -44850,6 +44869,9 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
     const materializeElapsedMs = Math.max(0, Date.now() - materializeStartedAt);
     const captureTreeStartedAt = Date.now();
     const stagedTreeSnapshot = await packageWrites.captureTree();
+    // Before the final manifest: nothing may wait between that and the rename.
+    await verifyPrivateStagedPackageBytes(stagingFolder, stagedTreeSnapshot);
+    await packageWrites.verifyBundles();
     const captureTreeElapsedMs = Math.max(0, Date.now() - captureTreeStartedAt);
     const manifest2StartedAt = Date.now();
     const finalManifest = await buildCanonicalPackageReviewManifest(id, {
@@ -44865,8 +44887,6 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
     ) {
       throw new PackageReviewChangedError();
     }
-    await packageWrites.verifyBundles();
-    await verifyPrivateStagedPackageBytes(stagingFolder, stagedTreeSnapshot);
     if (!isPackageActivationCurrent()) throw new PackageReviewChangedError();
     reviewedPackageSources.assertCurrent();
     if (!(manifest.proofSources || []).every(ps =>
@@ -45230,9 +45250,11 @@ registerTrustedIpcHandler('v2:package-file', async (event, filePath) => {
           return bundleWrites;
         },
       });
+      const files = result.files.map(file => path.relative(destination.stagingFolder, file.copied));
+      if (!bundleWrites) recordPrivatePackageFiles(destination, files);
       assertAccountCurrent();
       const tree = bundleWrites ? await bundleWrites.captureTree() :
-        await capturePrivateStagedPackageTree(destination.stagingFolder, result.files.map(file => path.relative(destination.stagingFolder, file.copied)));
+        await capturePrivateStagedPackageTree(destination.stagingFolder, files);
       await verifyPrivateStagedPackageBytes(destination.stagingFolder, tree);
       assertAccountCurrent();
       publishPrivatePackageDestination(destination, tree);
@@ -45251,11 +45273,13 @@ registerTrustedIpcHandler('v2:package-file', async (event, filePath) => {
         files: result.files
       };
     } catch (err) {
-      if (bundleWrites && !published && !await bundleWrites.cleanup()) return { error: 'package_cleanup_failed' };
+      if (!published) {
+        const cleaned = await (bundleWrites ? bundleWrites.cleanup() : cleanupPrivatePackageDestination(destination));
+        if (!cleaned && (bundleWrites || destination.created)) return { error: 'package_cleanup_failed' };
+      }
       return { error: err.message };
     } finally {
       if (bundleWrites) bundleWrites.dispose();
-      else if (!published) await cleanupPrivatePackageDestination(destination);
     }
   } finally {
     packageInFlight = false;

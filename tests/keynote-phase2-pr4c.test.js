@@ -1111,7 +1111,7 @@ test('small packaged files are read back without waiting for another thread, in 
   guarded.read = waits;
   guarded.promises = { ...guarded.promises, open: waits };
   // Every read takes 3 ms on this clock, so the turns do not depend on the machine.
-  let clock = 0, reads = 0, sinceTurn = 0, longest = 0, running = true;
+  let clock = Date.now() + 1000, reads = 0, sinceTurn = 0, longest = 0, running = true;
   guarded.readSync = (...args) => { clock += 3; reads += 1; sinceTurn += 1; longest = Math.max(longest, sinceTurn); return readSync(...args); };
   f.context.Date = class extends Date { static now() { return clock; } };
   (function turn() { if (running) { sinceTurn = 0; setImmediate(turn); } })();
@@ -1139,6 +1139,24 @@ test('a packaged file that keeps growing while it is read back is refused at onc
   f.writes.dispose();
 });
 
+test('the second read waits until any later write must change the file times', async t => {
+  const f = await stagedFiles(t), snapshot = await f.writes.captureTree(), waits = [];
+  const files = snapshot.filter(entry => entry.type === 'file');
+  const newest = Math.max(...files.map(entry => Number(BigInt(entry.stat.ctimeNs) / 1000000n)));
+  f.context.setTimeout = (done, ms) => { waits.push(ms); setImmediate(done); };
+  f.context.Date = class extends Date { static now() { return newest; } };
+  await f.context.verifyPrivateStagedPackageBytes(f.staging, snapshot);
+  assert.deepEqual(waits, [20], 'the clock of APFS and Linux moves on within 20 ms');
+  // HFS+ keeps whole seconds. The file cannot match this time, so it is refused after the wait.
+  files[0].stat = { ...files[0].stat, ctimeNs: `${Math.floor(newest / 1000)}000000000` };
+  f.context.Date = class extends Date { static now() { return Math.floor(newest / 1000) * 1000 + 100; } };
+  await assert.rejects(f.context.verifyPrivateStagedPackageBytes(f.staging, [files[0]]), isReviewChanged);
+  f.context.Date = class extends Date { static now() { return newest + 1000; } };
+  await f.context.verifyPrivateStagedPackageBytes(f.staging, [files[1]]);
+  assert.deepEqual(waits, [20, 900], 'and nothing waits once the times are old enough');
+  f.writes.dispose();
+});
+
 test('bytes that differ from the captured ones are refused even when every file attribute matches', async t => {
   const f = await stagedFiles(t), snapshot = await f.writes.captureTree();
   await f.context.verifyPrivateStagedPackageBytes(f.staging, snapshot);
@@ -1148,8 +1166,10 @@ test('bytes that differ from the captured ones are refused even when every file 
     f.context.serializePrivateStagedPackageStat(fs.lstatSync(f.film, { bigint: true }));
   await assert.rejects(f.context.verifyPrivateStagedPackageBytes(f.staging, snapshot), isReviewChanged);
   // A snapshot without a hash proves nothing about the bytes.
-  delete snapshot.find(item => item.relativePath === path.join('png', 'Hero.png')).sha256;
-  await assert.rejects(f.context.verifyPrivateStagedPackageBytes(f.staging, snapshot), isReviewChanged);
+  const hero = snapshot.find(item => item.relativePath === path.join('png', 'Hero.png'));
+  await f.context.verifyPrivateStagedPackageBytes(f.staging, [hero]);
+  delete hero.sha256;
+  await assert.rejects(f.context.verifyPrivateStagedPackageBytes(f.staging, [hero]), isReviewChanged);
   assert.equal(await f.writes.cleanup(), true);
   assert.deepEqual(fs.readdirSync(f.output), []);
 });
@@ -1202,17 +1222,14 @@ test('a packaged file that changes while it is read back is refused', async t =>
     const reading = step === 'verify' ? f.context.verifyPrivateStagedPackageBytes(f.staging, snapshot) : f.writes.captureTree();
     // The walk is synchronous, so the reads have begun once this turn ends.
     await new Promise(resolve => setImmediate(resolve));
-    fs.appendFileSync(f.film, 'late');
+    // The same length, so only the file's times can give it away.
+    const fd = fs.openSync(f.film, 'r+');
+    fs.writeSync(fd, 'late', 0);
+    fs.closeSync(fd);
     await assert.rejects(reading, isReviewChanged, step);
     assert.equal(await f.writes.cleanup(), true, step);
     assert.deepEqual(fs.readdirSync(f.output), []);
   }
-  // A file already read is caught by the last look at the whole tree.
-  const f = await stagedFiles(t, { largeBytes: 32 * 1024 * 1024 }), capturing = f.writes.captureTree();
-  await new Promise(resolve => setImmediate(resolve));
-  fs.writeFileSync(path.join(f.staging, 'mov', 'late.mov'), 'x', { mode: 0o600 });
-  await assert.rejects(capturing, isReviewChanged);
-  f.writes.dispose();
 });
 
 test('a worker that dies while copying is cleaned up from the records it sent', async t => {

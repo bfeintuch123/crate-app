@@ -7340,8 +7340,7 @@ test('final verification cleans staging when the selected root moves outside its
       const fd = originalOpenSync.call(fs, candidatePath, ...args);
       if (stagingRoot && typeof candidatePath === 'string' && path.resolve(candidatePath) === path.resolve(stagingRoot)) {
         stagingRootOpenCount++;
-        // Opened twice while the staged files are captured, then just before the rename.
-        if (stagingRootOpenCount === 3) finalRootFd = fd;
+        if (stagingRootOpenCount === 2) finalRootFd = fd;
       }
       return fd;
     };
@@ -7467,8 +7466,7 @@ test('final verification locates and cleans staging after its parent is renamed'
       const fd = originalOpenSync.call(fs, candidatePath, ...args);
       if (stagingRoot && typeof candidatePath === 'string' && path.resolve(candidatePath) === path.resolve(stagingRoot)) {
         stagingRootOpenCount++;
-        // Opened twice while the staged files are captured, then just before the rename.
-        if (stagingRootOpenCount === 3) finalRootFd = fd;
+        if (stagingRootOpenCount === 2) finalRootFd = fd;
       }
       return fd;
     };
@@ -30699,3 +30697,81 @@ test('active watch rechecks later inventory handles that initially duplicate acc
     assert.deepEqual(state.pendingFiles.map(file => file.path), [pending, ...handles]);
     for (const { replacement } of aliases) assert.ok(state.liveEvidenceLedger.candidates[liveEvidenceKeyForTest(replacement)]);
   }));
+
+// Packages with `run`, and completes `change` while the staged copy of
+// `fileName`, larger than 1 MB, is read back for the second and last time. An
+// error thrown by `change` is the read's error.
+async function changeDuringLastReadBack(outputDir, fileName, change, run) {
+  const { openSync, read } = fs, readBack = new Set();
+  let reads = 0, changed = false;
+  try {
+    fs.openSync = (candidatePath, ...args) => {
+      const fd = openSync.call(fs, candidatePath, ...args);
+      if (path.basename(`${candidatePath}`) === fileName && getPrivateStagedPackageRoot(candidatePath, outputDir)) readBack.add(fd);
+      else readBack.delete(fd);
+      return fd;
+    };
+    fs.read = (fd, ...args) => {
+      if (!readBack.delete(fd) || ++reads !== 2) return read.call(fs, fd, ...args);
+      Promise.resolve().then(change).finally(() => { changed = true; }).then(() => read.call(fs, fd, ...args), args.at(-1));
+    };
+    const result = await run();
+    assert.equal(changed, true, 'the change was made while the file was read back');
+    return result;
+  } finally {
+    Object.assign(fs, { openSync, read });
+  }
+}
+
+test('an asset excluded while the package is read back is not published', async () => {
+  const tmpRoot = makeTempDir(), outputDir = path.join(tmpRoot, 'out');
+  try {
+    fs.mkdirSync(outputDir);
+    const files = ['Working.ai', 'Private.png'].map(name => ({
+      path: path.join(tmpRoot, name), name, ext: path.extname(name), addedAt: Date.now(), source: 'manual-browse' }));
+    for (const file of files) fs.writeFileSync(file.path, Buffer.alloc(1.5 * 1024 * 1024, file.name));
+    const project = await createProject('Excluded while reading back');
+    await setProjectFiles(project.id, { files });
+    const review = await callIpcRaw('projects:prepare-package-review', project.id);
+    const usage = storeInstance.get('usage.packagesThisMonth');
+    const result = await changeDuringLastReadBack(outputDir, 'Private.png',
+      () => callIpcRaw('projects:remove-file', project.id, files[1].path),
+      () => callIpcRaw('projects:package', project.id, outputDir, review.token));
+    assert.equal(result.error, 'package_review_changed');
+    assert.deepEqual(fs.readdirSync(outputDir), []);
+    assert.equal(storeInstance.get('usage.packagesThisMonth'), usage);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('a Quick Package stopped while it is read back leaves none of its files behind', async () => {
+  const tmpRoot = makeTempDir(), desktop = path.join(TEST_HOME, 'Desktop'), originalNow = testAccountSession.now;
+  const master = path.join(tmpRoot, 'Stopped.prproj'), linked = path.join(tmpRoot, 'Links', 'photo.png');
+  fs.mkdirSync(path.dirname(linked));
+  fs.mkdirSync(desktop, { recursive: true });
+  fs.writeFileSync(linked, Buffer.alloc(1.5 * 1024 * 1024, 'linked'));
+  fs.writeFileSync(master, require('node:zlib').gzipSync(`<PremiereData><FilePath>${linked}</FilePath></PremiereData>`));
+  let staging = null;
+  const stopWith = stop => changeDuringLastReadBack(desktop, 'photo.png', () => {
+    staging = findPrivateStagedPackageRoot(desktop);
+    stop();
+  }, () => callIpcRaw('v2:package-file', master));
+  try {
+    await assert.rejects(stopWith(() => { testAccountSession.now = () => testAccountSession.accessExpiresAt; }), /Sign in to Crate/);
+    testAccountSession.now = originalNow;
+    assert.equal(fs.existsSync(staging), false);
+    // What Crate did not write stays, and the result says so.
+    const result = await stopWith(() => {
+      fs.writeFileSync(path.join(staging, 'Links', 'foreign.txt'), 'not from Crate');
+      throw new Error('unreadable');
+    });
+    assert.equal(result.error, 'package_cleanup_failed');
+    assert.deepEqual(fs.readdirSync(staging, { recursive: true }).sort(), ['Links', path.join('Links', 'foreign.txt')]);
+    assert.equal(fs.existsSync(quickPackageFolder(master)), false);
+  } finally {
+    testAccountSession.now = originalNow;
+    if (staging) fs.rmSync(staging, { recursive: true, force: true });
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
