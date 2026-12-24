@@ -2,6 +2,7 @@
 
 const assert = require('./bounded-assert');
 const { execFileSync } = require('node:child_process');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -340,20 +341,30 @@ test('the window loads nothing from the web, and its bundled fonts are the packa
   assert.ok(loaded.includes('styles.css') && loaded.includes('app.js'));
   assert.deepEqual(loaded.filter(url => /^(?:[a-z]+:)?\/\//i.test(url)), []);
   const policy = html.match(/http-equiv="Content-Security-Policy" content="([^"]*)"/)[1];
-  assert.doesNotMatch(policy, /https?:/);
-  assert.match(policy, /font-src 'self';/);
+  assert.equal(policy.replace(/'sha256-[^']+'/, 'HASH'),
+    "default-src 'self'; script-src 'self' HASH; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self';");
 
   assert.doesNotMatch(css, /url\(\s*['"]?(?:https?:)?\/\//i);
-  const fonts = [...css.matchAll(/url\('(fonts\/[^']+)'\)/g)].map(match => match[1]).sort();
-  assert.equal(fonts.length, 4);
-  for (const font of fonts) {
-    assert.equal(fs.readFileSync(path.join(renderer, font)).toString('latin1', 0, 4), 'wOF2', font);
-  }
+  // Every character range, weight and byte as Google serves them to a Mac, so the headings cannot change unnoticed.
+  const fonts = {
+    cyrillic: ['d7f9db9b1034978ebebdf7312aa4aee55dff3ef6039e7ff71413780bd4a05558', 'U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116'],
+    vietnamese: ['8fa67d5f0ab2a1d0b924729a0411a069b384d7a236edd96a6767ef342a6d048f', 'U+0102-0103, U+0110-0111, U+0128-0129, U+0168-0169, U+01A0-01A1, U+01AF-01B0, U+0300-0301, U+0303-0304, U+0308-0309, U+0323, U+0329, U+1EA0-1EF9, U+20AB'],
+    'latin-ext': ['5628567856d60d714e7a35bcac9e3de08b336d63b12138f61b970990a1ee9547', 'U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF'],
+    latin: ['5d91eb5d522a03081946c44c8ca17c902230dfed5f0f9b5014262135d47b15b2', 'U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD'],
+  };
+  // First in the stylesheet and outside any comment or other rule, so the browser uses them.
+  const rules = css.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\s+/g, ' ').trim();
+  assert.ok(rules.startsWith(Object.entries(fonts).map(([name, [, range]]) => `@font-face { font-family: 'Playfair Display'; font-style: normal; font-weight: 700 900; ` +
+    `font-display: swap; src: url('fonts/playfair-display-${name}.woff2') format('woff2'); unicode-range: ${range}; } `).join('')), 'the four font rules');
+  assert.equal(rules.split('@font-face').length, 5);
   // The licence travels with the fonts, and nothing else is in the folder.
-  assert.deepEqual(fs.readdirSync(path.join(renderer, 'fonts')).sort(), ['OFL.txt', ...fonts.map(font => path.basename(font))].sort());
+  const digests = { 'OFL.txt': '0bb2b43ffd21233963b5d0c0eb6f1abffa776ec53c56131b5818708f2730ffd6',
+    ...Object.fromEntries(Object.entries(fonts).map(([name, [sha256]]) => [`playfair-display-${name}.woff2`, sha256])) };
+  assert.deepEqual(Object.fromEntries(fs.readdirSync(path.join(renderer, 'fonts')).map(name =>
+    [name, crypto.createHash('sha256').update(fs.readFileSync(path.join(renderer, 'fonts', name))).digest('hex')])), digests);
   assert.deepEqual(REQUIRED_ASAR_ENTRIES.filter(entry => entry.startsWith('/renderer/fonts/')).sort(),
-    ['/renderer/fonts/OFL.txt', ...fonts.map(font => `/renderer/${font}`)].sort());
-  assert.deepEqual(inspectAsarEntries([...REQUIRED_ASAR_ENTRIES, '/renderer/fonts/extra.woff2', '/renderer/fonts/run.js']).disallowedEntries,
+    Object.keys(digests).map(name => `/renderer/fonts/${name}`).sort());
+  assert.deepEqual(inspectAsarEntries([...REQUIRED_ASAR_ENTRIES, '/renderer/fonts', '/renderer/fonts/extra.woff2', '/renderer/fonts/run.js']).disallowedEntries,
     ['/renderer/fonts/extra.woff2', '/renderer/fonts/run.js']);
 });
 
