@@ -30697,3 +30697,79 @@ test('active watch rechecks later inventory handles that initially duplicate acc
     assert.deepEqual(state.pendingFiles.map(file => file.path), [pending, ...handles]);
     for (const { replacement } of aliases) assert.ok(state.liveEvidenceLedger.candidates[liveEvidenceKeyForTest(replacement)]);
   }));
+
+// Packages with `run`, and completes `change` while the staged copy of
+// `fileName`, larger than 1 MB, is checked against its materialization digest. An
+// error thrown by `change` is the read's error.
+async function changeDuringStagedReadBack(outputDir, fileName, change, run) {
+  const { openSync, read } = fs, readBack = new Set();
+  let changed = false;
+  try {
+    fs.openSync = (candidatePath, ...args) => {
+      const fd = openSync.call(fs, candidatePath, ...args);
+      if (path.basename(`${candidatePath}`) === fileName && getPrivateStagedPackageRoot(candidatePath, outputDir)) readBack.add(fd);
+      else readBack.delete(fd);
+      return fd;
+    };
+    fs.read = (fd, ...args) => {
+      if (!readBack.delete(fd) || changed) return read.call(fs, fd, ...args);
+      Promise.resolve().then(change).finally(() => { changed = true; }).then(() => read.call(fs, fd, ...args), args.at(-1));
+    };
+    const result = await run();
+    assert.equal(changed, true, 'the change was made while the file was read back');
+    return result;
+  } finally {
+    Object.assign(fs, { openSync, read });
+  }
+}
+
+test('an asset excluded while the package is read back is not published', async () => {
+  const tmpRoot = makeTempDir(), outputDir = path.join(tmpRoot, 'out');
+  try {
+    fs.mkdirSync(outputDir);
+    const files = ['Working.ai', 'Private.png'].map(name => ({
+      path: path.join(tmpRoot, name), name, ext: path.extname(name), addedAt: Date.now(), source: 'manual-browse' }));
+    for (const file of files) fs.writeFileSync(file.path, Buffer.alloc(1.5 * 1024 * 1024, file.name));
+    const project = await createProject('Excluded while reading back');
+    await setProjectFiles(project.id, { files });
+    const review = await callIpcRaw('projects:prepare-package-review', project.id);
+    const usage = storeInstance.get('usage.packagesThisMonth');
+    const result = await changeDuringStagedReadBack(outputDir, 'Private.png',
+      () => callIpcRaw('projects:remove-file', project.id, files[1].path),
+      () => callIpcRaw('projects:package', project.id, outputDir, review.token));
+    assert.equal(result.error, 'package_review_changed');
+    assert.deepEqual(fs.readdirSync(outputDir), []);
+    assert.equal(storeInstance.get('usage.packagesThisMonth'), usage);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('a failed scan during Package still returns the scan refusal and consumes no quota', async () => {
+  const root = makeTempDir(), out = path.join(root, 'out'), file = path.join(root, 'Working.ai');
+  const candidate = path.join(TEST_HOME, 'Desktop', 'Candidate.ai');
+  resetTestHomeWorkspace();
+  fs.mkdirSync(out);
+  fs.writeFileSync(file, Buffer.alloc(2 * 1024 * 1024));
+  fs.writeFileSync(candidate, 'candidate');
+  try {
+    const project = await createProject('Rescan');
+    const stored = await setProjectFiles(project.id, { files: [
+      { path: file, name: 'Working.ai', ext: '.ai', source: 'manual-browse', addedAt: Date.now() },
+    ] });
+    const review = await callIpcRaw('projects:prepare-package-review', project.id);
+    const before = capturePackageSideEffects(stored);
+    setChildProcessHandler(request => bulkXattrPaths(request).length
+      ? { error: Object.assign(new Error('xattr failed'), { code: 'EIO', stderr: 'abnormal failure' }) }
+      : { stdout: Buffer.alloc(0) });
+    const result = await changeDuringStagedReadBack(out, 'Working.ai', async () => {
+      assert.equal((await callIpcRaw('projects:pre-package-scan', project.id)).error, 'package_scan_incomplete');
+    }, () => callIpcRaw('projects:package', project.id, out, review.token));
+    assert.equal(result.error, 'package_scan_incomplete');
+    assertFailedPackageHasNoSideEffects(stored, out, before);
+  } finally {
+    setChildProcessHandler(null);
+    fs.rmSync(candidate, { force: true });
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
