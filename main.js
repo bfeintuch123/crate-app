@@ -4347,7 +4347,7 @@ function hearFigmaDocument(projectId, fileKey, documentVersion) {
 }
 
 function reachesFigmaVersion(known, version) {
-  return !!version && (!known.version || version === known.version ||
+  return !known.pendingLookup && !!version && (!known.version || version === known.version ||
     (!known.unordered && compareFigmaVersions(version, known.version) > 0));
 }
 
@@ -4378,9 +4378,19 @@ function judgeFigmaContents(projectId, contents) {
 }
 
 function hasUnprovenFigmaContents(project) {
-  return (project?.figmaTrackedFiles || []).some(file => (
-    ['edited', 'unverified'].includes(judgeFigmaContents(project.id, getFigmaContents(project.id, file?.key)))
-  ));
+  return (project?.figmaTrackedFiles || []).some(file => {
+    const contents = getFigmaContents(project.id, file?.key);
+    // Direct Review after a restart must not bypass the one-time check of
+    // a saved inventory from before versioned component lookups.
+    if (!contents && hasEstablishedFigmaAssetBaseline(project) &&
+        getProjectFigmaScopeMode(project) === FIGMA_SCOPE_CURRENT_PAGE) {
+      const entry = project.figmaSession?.trackedFiles?.find(item => item.key === file.key);
+      const lookup = {};
+      const row = readFigmaScanStateRow(project.id, file.key, getFigmaScopeKey(entry || file), lookup);
+      if (lookup.stateReadFailed || (row?.lastReadEndedAt != null && !row.componentsVerified)) return true;
+    }
+    return ['edited', 'unverified'].includes(judgeFigmaContents(project.id, contents));
+  });
 }
 
 // Whether a click may use an earlier read of this version again: only while
@@ -4391,10 +4401,22 @@ function canReuseFigmaRead(known, version, startedAt) {
 
 // What a version check of a tracked file told, for the read that may follow.
 // After a restart nothing was heard yet, but the saved row names its check.
-function noteFigmaCheck(projectId, fileKey, decision, row) {
-  const rowKey = row && (row.resolvedKey || row.primaryKey);
-  if (rowKey && !figmaHeard.has(JSON.stringify([projectId, rowKey]))) hearFigmaCheck(projectId, rowKey, row.changeToken);
-  decision.heard = hearFigmaCheck(projectId, fileKey, decision.changeToken);
+function noteFigmaCheck(projectId, fileKey, decision, row, emptyCheck = false) {
+  // After a failed first lookup, the live check is useful evidence but cannot
+  // supersede a saved version we have not yet seen. Reconcile on recovery.
+  const key = JSON.stringify([projectId, fileKey]);
+  const previous = figmaHeard.get(key);
+  const rowKey = row && (row.resolvedKey || decision.primaryKey);
+  if (rowKey && (!figmaHeard.has(JSON.stringify([projectId, rowKey])) || getFigmaHeard(projectId, rowKey).pendingLookup)) {
+    hearFigmaCheck(projectId, rowKey, row.changeToken);
+  }
+  let heard = hearFigmaCheck(projectId, fileKey, decision.changeToken);
+  const pendingLookup = decision.stateReadFailed && (!previous || previous.pendingLookup);
+  if (emptyCheck || previous?.pendingLookup || pendingLookup) {
+    heard = { ...heard, pendingLookup: !!pendingLookup, doubtAt: emptyCheck ? nextFigmaMoment() : heard.doubtAt };
+    figmaHeard.set(key, heard);
+  }
+  decision.heard = heard;
   decision.startedAt = nextFigmaMoment();
 }
 
@@ -4534,7 +4556,11 @@ function normalizeFigmaScanStateRow(row) {
     // Older "complete" rows may describe only the placements. Do not
     // report them unchanged or let them bypass the first combined read.
     exportsInventoried: row.exportsInventoried === true,
-    assetsComplete: row.assetsComplete === true && row.exportsInventoried === true,
+    // Current Page inventories written before versioned component lookups
+    // need a fresh read once. Entire File has no cross-request components.
+    componentsVerified: row.componentsVerified === true,
+    assetsComplete: row.assetsComplete === true && row.exportsInventoried === true &&
+      (row.scopeMode === FIGMA_SCOPE_ENTIRE_FILE || row.componentsVerified === true),
     resolvedKey,
     statusReason: sanitizeStoredFigmaSessionText(row.statusReason, 160),
     warning: sanitizeStoredFigmaSessionText(row.warning, 500),
@@ -4817,7 +4843,7 @@ function createFigmaReadDecider({
     }
     return null;
   };
-  const decide = ({ fileKey, primaryKey, changeToken, allChangeTokens = {}, metadataFailed = false, metadataRefused = false }) => {
+  const decide = ({ fileKey, primaryKey, changeToken, emptyCheck = false, allChangeTokens = {}, metadataFailed = false, metadataRefused = false }) => {
     const tracked = primaryKey ? trackedByPrimaryKey.get(primaryKey) : null;
     // Route B r2 (C1, D-11): background never reads a file it does not track.
     if (!tracked) return background ? { omit: true, reason: 'background-version-only' } : null;
@@ -4825,9 +4851,9 @@ function createFigmaReadDecider({
     const decision = { primaryKey, scopeKey, changeToken: normalizeFigmaChangeTokenForState(changeToken) };
     const savedRow = readFigmaScanStateRow(projectId, primaryKey, scopeKey, decision);
     decision.rowUpdatedAt = savedRow ? savedRow.updatedAt : null;
-    noteFigmaCheck(projectId, fileKey, decision, savedRow);
+    noteFigmaCheck(projectId, fileKey, decision, savedRow, emptyCheck);
     let contents = background ? getFigmaContents(projectId, primaryKey) : null;
-    if (background && decision.changeToken && !contents?.read && project) contents = adoptFigmaContents(project, primaryKey, savedRow);
+    if (background && (decision.changeToken || emptyCheck) && !contents?.read && project) contents = adoptFigmaContents(project, primaryKey, savedRow);
     const row = contents?.read?.row || savedRow;
     decisions.set(`${primaryKey}\0${fileKey}`, decision);
     // Manual Scan Now and a save's own pass always read every candidate.
@@ -4992,6 +5018,7 @@ function createFigmaScanStateRow({ projectId, entry, decision, assetsComplete, n
     documentComplete,
     assetsComplete,
     exportsInventoried: assetsComplete,
+    componentsVerified: assetsComplete,
     resolvedKey: entry.fileKey,
     statusReason: entry.statusReason,
     warning: entry.warning,
@@ -6287,27 +6314,32 @@ function applyFigmaScopeEntriesToSessionInPlace(project, scopeEntries = []) {
   }
 }
 
-function shouldIncludeFigmaAssetForPackaging(file, project) {
+function shouldIncludeFigmaAssetForPackaging(file, project, resolvedKeys = null) {
   if (!file || file.source !== 'figma-auto') return true;
   // Follow-up round (route A): an unlinked file's unfinished import is kept
   // in the project and left out, with FIGMA_UNFINISHED_UNLINKED_NOTICE.
   if (isFigmaUnlinkedUnfinishedImportRow(project, file)) return false;
 
-  if (getProjectFigmaScopeMode(project) !== FIGMA_SCOPE_CURRENT_PAGE) {
-    return true;
-  }
+  const page = getProjectFigmaScopeMode(project) === FIGMA_SCOPE_CURRENT_PAGE;
+  const tracked = project?.figmaSession?.trackedFiles;
+  if (!Array.isArray(tracked)) return !page;
 
-  const session = project && project.figmaSession;
-  if (!session || !Array.isArray(session.trackedFiles)) {
-    return false;
+  // A prototype's route and canonical keys are alternatives. Keep the
+  // losing rows in the project, but admit them only via another proven link.
+  let linked = false;
+  for (const entry of tracked) {
+    const alternatives = entry.candidateKeys?.length > 1;
+    if (entry.key !== file.figmaFileKey && !entry.candidateKeys?.includes(file.figmaFileKey)) continue;
+    linked = true;
+    if (alternatives) {
+      const resolved = resolvedKeys ? resolvedKeys.get(entry.key)
+        : getFigmaContents(project.id, entry.key)?.proven?.fileKey || entry.resolvedKey;
+      if (file.figmaFileKey !== resolved) continue;
+    }
+    if (!page || (entry.lockStatus === 'locked' && entry.lockedPageId && file.figmaPageId === entry.lockedPageId)) return true;
   }
-
-  const trackedFile = session.trackedFiles.find(entry => figmaTrackedFileMatchesKey(entry, file.figmaFileKey));
-  if (!trackedFile || trackedFile.lockStatus !== 'locked' || !trackedFile.lockedPageId) {
-    return false;
-  }
-
-  return file.figmaPageId === trackedFile.lockedPageId;
+  // Entire File also keeps assets of previously unlinked files.
+  return !page && !linked;
 }
 
 // Design app bundle IDs for two-tier file tracking
@@ -16391,7 +16423,14 @@ function createFigmaLaneReadFile(owner, options = {}) {
     const fence = { scopeRevision: getFigmaScopeRevision(owner.projectId), connectionGeneration: figmaConnectionGeneration };
     const keptRun = async (signal, onProgress) => {
       const startedAt = nextFigmaMoment();
-      const outcome = await run(signal, onProgress);
+      // The shared read can outlive its first waiter. Record the revision
+      // before waiting for components or links, even if those requests fail.
+      const onDocumentVersion = version => {
+        if (signal.aborted || fence.scopeRevision !== getFigmaScopeRevision(owner.projectId) ||
+            fence.connectionGeneration !== figmaConnectionGeneration) return;
+        hearFigmaDocument(owner.projectId, fileKey, version);
+      };
+      const outcome = await run(signal, onProgress, onDocumentVersion);
       const extractResult = outcome && outcome.extractResult;
       const document = (extractResult && extractResult.documentSummary) || null;
       if (document) {
@@ -16411,7 +16450,6 @@ function createFigmaLaneReadFile(owner, options = {}) {
         if (decision) {
           decision.documentVersion = document?.version;
           decision.startedAt = startedAt; // of the read it joined, too
-          hearFigmaDocument(owner.projectId, fileKey, document?.version);
         }
         if (document) documents?.set(key, document);
         return outcome;
@@ -24117,6 +24155,8 @@ function prepareFigmaPackageRenders(project, scan, decisions, documents) {
   // Project cleanup can be deferred (a lost state write or a reused
   // summary). Package membership still follows this click's scoped read.
   const placements = new Map();
+  // This click's winner is known before its render checks can be committed.
+  const resolvedKeys = new Map();
   for (const entry of scan.scopeEntries || []) {
     if (entry.fileFetchStatus !== 'success' || entry.assetFetchStatus !== 'success' ||
         entry.scopeMode !== scopeMode || !entry.primaryKey) continue;
@@ -24127,6 +24167,7 @@ function prepareFigmaPackageRenders(project, scan, decisions, documents) {
       if (!decision.manifest) return null;
       for (const [kind, id] of decision.manifest.items) if (kind === 'r') refs.add(id);
     } else if (entry.readDecision !== 'read' && entry.readDecision !== 'reused') continue;
+    resolvedKeys.set(entry.primaryKey, entry.fileKey);
     placements.set(entry.fileKey, refs);
   }
   for (const asset of scan.assets || []) {
@@ -24142,7 +24183,7 @@ function prepareFigmaPackageRenders(project, scan, decisions, documents) {
       continue;
     }
     const nodeId = linkedFigmaRenderId(project, file);
-    if (!nodeId || !shouldIncludeFigmaAssetForPackaging(file, project)) continue;
+    if (!nodeId || !shouldIncludeFigmaAssetForPackaging(file, project, resolvedKeys)) continue;
     exclusions ||= createAssetReviewExclusionContext(project);
     if (isAssetReviewFileExcluded(project, file, exclusions)) continue;
     const fileKey = file.figmaFileKey;
@@ -38802,7 +38843,7 @@ end if`;
               const decision = { primaryKey: recordKey, scopeKey, changeToken: normalizeFigmaChangeTokenForState(changeToken) };
               const row = readFigmaScanStateRow(projectId, recordKey, scopeKey, decision);
               decision.rowUpdatedAt = row ? row.updatedAt : null;
-              noteFigmaCheck(projectId, fileKey, decision, row);
+              noteFigmaCheck(projectId, fileKey, decision, row, request.emptyCheck);
               prePackageDecisions.set(recordKey + '\0' + fileKey, decision);
               const document = getReusableFigmaDocumentSummary(projectId, {
                 primaryKey: recordKey, scopeKey, fileKey, changeToken, heard: decision.heard,
@@ -42110,14 +42151,17 @@ async function issuePackageReviewSnapshot(projectId, manifest, destinationBindin
       packageReviewFingerprintsMatch(entry.sourceFingerprint, getPackageReviewManifestEntry(manifest.files[index]).sourceFingerprint)) &&
     (manifest.proofSources || []).every(ps =>
       packageReviewFingerprintsMatch(ps.sourceFingerprint, getPackageReviewSourceFingerprint(ps.path)));
-  if (!isPackageReviewAuthorizationCurrent(accountAuthorization) || membership.blocked || membership.choiceReviewNames.length > 0 || !diskCurrent || !inputSignature || inputSignature !== getPackageSelectionInputSignature(currentProject, true) ||
+  // A version check can finish while the file presentations are being built.
+  const authorizationCurrent = isPackageReviewAuthorizationCurrent(accountAuthorization);
+  const figmaRefusal = authorizationCurrent && getFigmaFirstImportReviewRefusal(currentProject);
+  if (figmaRefusal || !authorizationCurrent || membership.blocked || membership.choiceReviewNames.length > 0 || !diskCurrent || !inputSignature || inputSignature !== getPackageSelectionInputSignature(currentProject, true) ||
       settingsKey !== JSON.stringify(getRelevantPackageReviewSettings()) ||
       packageReviewSnapshots.get(token) !== snapshot || currentPackageReviewTokenByProject.get(projectId) !== token ||
       snapshot.expiresAt <= Date.now()) {
     // Retire only this response's token. A newer review may already own one.
     packageReviewSnapshots.delete(token);
     if (currentPackageReviewTokenByProject.get(projectId) === token) currentPackageReviewTokenByProject.delete(projectId);
-    return { error: 'package_review_changed' };
+    return figmaRefusal || { error: 'package_review_changed' };
   }
   const additionalMedia = manifest.plan.deterministicDerivedOutputs
     .filter(item => item.materialization === 'presentation-media')

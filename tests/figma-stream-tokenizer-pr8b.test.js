@@ -32,7 +32,7 @@ test('all split points preserve UTF-8, escape sequences, surrogate pairs, paints
     const result = reader.end();
     assert.deepEqual(result.imageRefs, ['動']);
     assert.equal(result.refNames['動'], expected.document.name);
-    assert.equal(result.version, String(expected.version));
+    assert.equal(result.version, null, 'the tokenizer preserves numbers but a numeric version cannot establish identity');
   }
 });
 
