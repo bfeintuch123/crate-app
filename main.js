@@ -76,7 +76,6 @@ const {
   writeFileIntoPackageExact,
   createPackageDirectoryWriter,
   captureDirectoryBundleIdentity,
-  openVerifiedBundleFile,
   isSafeBundleRelPath,
   isSameDirectoryBundleIdentity,
 } = require('./parsers/package-safety');
@@ -43074,9 +43073,54 @@ function buildExpectedPrivateStagedPackageTree(intendedFiles, bundles) {
   return expected;
 }
 
+function inspectPrivateStagedPackageFile(filePath, hardenMode) {
+  const noFollow = Number.isInteger(fs.constants.O_NOFOLLOW) ? fs.constants.O_NOFOLLOW : 0;
+  const nonBlock = Number.isInteger(fs.constants.O_NONBLOCK) ? fs.constants.O_NONBLOCK : 0;
+  let fd = null;
+  try {
+    fd = fs.openSync(filePath, fs.constants.O_RDONLY | noFollow | nonBlock);
+    let beforeStat = fs.fstatSync(fd, { bigint: true });
+    if (
+      !beforeStat.isFile() ||
+      beforeStat.nlink !== 1n
+    ) {
+      throw new PackageReviewChangedError();
+    }
+    if (hardenMode) fs.fchmodSync(fd, OWNER_ONLY_FILE_MODE);
+    beforeStat = fs.fstatSync(fd, { bigint: true });
+    if ((beforeStat.mode & 0o7777n) !== BigInt(OWNER_ONLY_FILE_MODE)) {
+      throw new PackageReviewChangedError();
+    }
+
+    const hash = crypto.createHash('sha256');
+    const buffer = Buffer.allocUnsafe(1024 * 1024);
+    while (true) {
+      const bytesRead = fs.readSync(fd, buffer, 0, buffer.length, null);
+      if (bytesRead === 0) break;
+      hash.update(buffer.subarray(0, bytesRead));
+    }
+
+    const afterStat = fs.fstatSync(fd, { bigint: true });
+    const pathStat = fs.lstatSync(filePath, { bigint: true });
+    const stableStat = serializePrivateStagedPackageStat(beforeStat);
+    if (
+      !afterStat.isFile() ||
+      pathStat.isSymbolicLink() ||
+      !pathStat.isFile() ||
+      !packageReviewFingerprintsMatch(stableStat, serializePrivateStagedPackageStat(afterStat)) ||
+      !packageReviewFingerprintsMatch(stableStat, serializePrivateStagedPackageStat(pathStat))
+    ) {
+      throw new PackageReviewChangedError();
+    }
+    return { stat: stableStat, sha256: hash.digest('hex') };
+  } finally {
+    if (fd !== null) fs.closeSync(fd);
+  }
+}
+
 // Everything about a staged file except its bytes, which are read and hashed
 // by hashPrivateStagedPackageFile without holding up the main thread.
-function inspectPrivateStagedPackageFile(filePath, hardenMode) {
+function inspectPrivateStagedPackageFileAttributes(filePath, hardenMode) {
   const noFollow = Number.isInteger(fs.constants.O_NOFOLLOW) ? fs.constants.O_NOFOLLOW : 0;
   const nonBlock = Number.isInteger(fs.constants.O_NONBLOCK) ? fs.constants.O_NONBLOCK : 0;
   let fd = null;
@@ -43109,7 +43153,7 @@ function inspectPrivateStagedPackageFile(filePath, hardenMode) {
   }
 }
 
-// Read by position so source and retained ownership descriptors keep their offsets.
+// Read by position, so that a source descriptor keeps its offset.
 async function digestPackageDescriptor(fd, size, buffer = Buffer.allocUnsafe(1024 * 1024)) {
   const hash = crypto.createHash('sha256');
   const length = Number(size);
@@ -43177,13 +43221,20 @@ async function hashPrivateStagedPackageFile(filePath, expectedStat, buffer) {
   }
 }
 
+// The order in which inspectPrivateStagedPackageTree visits files. A snapshot is
+// sorted by locale instead, which would read some files earlier than others.
+function comparePackageWalkOrder(left, right) {
+  const a = left.relativePath.split(path.sep), b = right.relativePath.split(path.sep);
+  const at = a.findIndex((name, index) => name !== b[index]);
+  return at === -1 ? 0 : (a[at] < b[at] ? -1 : 1);
+}
+
 // Calls `use` with every staged file's entry and SHA-256, and gives the rest of
 // Crate a turn after every few milliseconds of small files.
 async function hashPrivateStagedPackageFiles(stagingFolder, snapshot, use) {
   const buffer = Buffer.allocUnsafe(1024 * 1024);
   let turnStartedAt = Date.now();
-  for (const entry of snapshot) {
-    if (entry.type !== 'file') continue;
+  for (const entry of snapshot.filter(item => item.type === 'file').sort(comparePackageWalkOrder)) {
     try {
       use(entry, await hashPrivateStagedPackageFile(path.join(stagingFolder, entry.relativePath), entry.stat, buffer));
     } catch (error) {
@@ -43214,7 +43265,7 @@ function inspectPrivateStagedPackageBundle(bundlePath, recorded) {
   return recorded;
 }
 
-function inspectPrivateStagedPackageTree(stagingFolder, expected, hardenModes, bundles, written) {
+function inspectPrivateStagedPackageTree(stagingFolder, expected, hardenModes, bundles, inspectFile = inspectPrivateStagedPackageFile, written = null) {
   const entries = [];
   const seen = new Set();
 
@@ -43228,9 +43279,6 @@ function inspectPrivateStagedPackageTree(stagingFolder, expected, hardenModes, b
     if (written && (expectedType === 'file' || written.has(relativePath))) {
       const identity = written.get(relativePath);
       if (identity?.dev !== stat.dev || identity.ino !== stat.ino) throw new PackageReviewChangedError();
-      if (identity.copyStat && !packageReviewFingerprintsMatch(identity.copyStat, serializePrivateStagedPackageStat(stat))) {
-        throw new PackageReviewChangedError();
-      }
     }
     if (expectedType === 'bundle') {
       entries.push({
@@ -43242,7 +43290,7 @@ function inspectPrivateStagedPackageTree(stagingFolder, expected, hardenModes, b
     if (actualType !== expectedType) throw new PackageReviewChangedError();
 
     if (actualType === 'file') {
-      const file = inspectPrivateStagedPackageFile(absolutePath, hardenModes);
+      const file = inspectFile(absolutePath, hardenModes);
       entries.push({ relativePath, type: 'file', ...file });
       return;
     }
@@ -43304,19 +43352,20 @@ function inspectPrivateStagedPackageTree(stagingFolder, expected, hardenModes, b
   return entries.sort((left, right) => left.relativePath.localeCompare(right.relativePath));
 }
 
-async function capturePrivateStagedPackageTree(stagingFolder, intendedFiles, bundles = new Map(), written) {
+function capturePrivateStagedPackageTree(stagingFolder, intendedFiles, bundles = new Map()) {
   const expected = buildExpectedPrivateStagedPackageTree(intendedFiles, bundles);
-  const snapshot = inspectPrivateStagedPackageTree(stagingFolder, expected, true, bundles, written);
-  // Quick named copies were checked while their creation descriptors were
-  // open. Reuse that digest only after inspection matched the same file.
-  const unread = snapshot.filter(entry => {
-    const record = written?.get(entry.relativePath);
-    if (!record?.copyStat) return true;
-    entry.sha256 = record.sha256;
-    return false;
-  });
-  await hashPrivateStagedPackageFiles(stagingFolder, unread, (entry, sha256) => {
-    if (written && written.get(entry.relativePath)?.sha256 !== sha256) throw new PackageReviewChangedError();
+  return inspectPrivateStagedPackageTree(stagingFolder, expected, true, bundles);
+}
+
+// Package's capture: the attributes first, then the bytes in awaited steps. Each
+// file must hold what was written to it, so a change before its first read here
+// is refused as well.
+async function captureReviewedStagedPackageTree(stagingFolder, intendedFiles, bundles, written) {
+  const expected = buildExpectedPrivateStagedPackageTree(intendedFiles, bundles);
+  const snapshot = inspectPrivateStagedPackageTree(stagingFolder, expected, true, bundles,
+    inspectPrivateStagedPackageFileAttributes, written);
+  await hashPrivateStagedPackageFiles(stagingFolder, snapshot, (entry, sha256) => {
+    if (written.get(entry.relativePath)?.sha256 !== sha256) throw new PackageReviewChangedError();
     entry.sha256 = sha256;
   });
   return snapshot;
@@ -43329,15 +43378,18 @@ async function verifyPrivateStagedPackageBytes(stagingFolder, snapshot) {
   });
 }
 
-// Synchronous, and reads no file contents: the tree must hold exactly the
-// snapshot's files and folders, each with the same identity, size, mode, link
-// count and nanosecond times. See verifyPrivateStagedPackageBytes for the bytes.
+// Synchronous. With `attributesOnly` it reads no file contents: the tree must
+// hold exactly the snapshot's files and folders, each with the same identity,
+// size, mode, link count and nanosecond times. verifyPrivateStagedPackageBytes
+// checks the bytes.
 function assertPrivateStagedPackageTree(stagingFolder, snapshot, options = {}) {
   if (!Array.isArray(snapshot)) throw new PackageReviewChangedError();
   const expected = new Map(snapshot.map(entry => [entry.relativePath, entry.type]));
   if (expected.size !== snapshot.length) throw new PackageReviewChangedError();
   const bundles = new Map(snapshot.filter(entry => entry.type === 'bundle').map(entry => [entry.relativePath, entry.entries]));
-  const actual = inspectPrivateStagedPackageTree(stagingFolder, expected, false, bundles);
+  const attributesOnly = options.attributesOnly === true;
+  const actual = inspectPrivateStagedPackageTree(stagingFolder, expected, false, bundles,
+    attributesOnly ? inspectPrivateStagedPackageFileAttributes : undefined);
   if (options.allowRootRename === true) {
     const snapshotRoot = snapshot.find(entry => entry.relativePath === '' && entry.type === 'directory');
     const actualRoot = actual.find(entry => entry.relativePath === '' && entry.type === 'directory');
@@ -43345,7 +43397,7 @@ function assertPrivateStagedPackageTree(stagingFolder, snapshot, options = {}) {
       actualRoot.stat.ctimeNs = snapshotRoot.stat.ctimeNs;
     }
   }
-  const reviewed = snapshot.map(({ sha256, ...entry }) => entry);
+  const reviewed = attributesOnly ? snapshot.map(({ sha256, ...entry }) => entry) : snapshot;
   if (!packageReviewFingerprintsMatch(reviewed, actual)) throw new PackageReviewChangedError();
 }
 
@@ -43549,9 +43601,6 @@ function createPackageTransactionWorkerSession(group) {
           ino: BigInt(message.outputIdentity.ino),
         };
         operation.outputIdentity = message.outputIdentity;
-        try {
-          group.ownership?.retainCreatedEntry(path.join(group.path, operation.leafName), outputIdentity, operation.type === 'bundle-copy');
-        } catch (_) { return fail(); }
         if (operation.type === 'bundle-copy') {
           // Kept as the copy proceeds, so that cleanup works if the worker dies.
           group.ownedBundles.set(operation.leafName, [{ relPath: '', kind: 'directory', ...operation.outputIdentity }]);
@@ -43592,10 +43641,6 @@ function createPackageTransactionWorkerSession(group) {
           if (!expected || !isPackageBundleRecord(record) || !record.relPath ||
             record.relPath !== expected.relPath || record.kind !== expected.kind) return fail();
           const { relPath, kind, dev, ino } = record;
-          try {
-            group.ownership?.retainCreatedEntry(path.join(group.path, operation.leafName, relPath), record,
-              kind === 'directory', { bundle: operation.bundle, entry: expected });
-          } catch (_) { return fail(); }
           records.push({ relPath, kind, dev, ino });
           child.postMessage({ type: 'ownership-ack', relPath, outputIdentity: { dev, ino } });
         }
@@ -43624,7 +43669,6 @@ function createPackageTransactionWorkerSession(group) {
             root.dev !== operation.outputIdentity.dev ||
             root.ino !== operation.outputIdentity.ino
           ) return fail();
-          try { group.ownership?.bundleComplete(message.entries); } catch (_) { return fail(); }
           group.ownedBundles.set(operation.leafName, message.entries);
         }
         const result = operation.hash ? { ...message, sha256: operation.hash.digest('hex') } : message;
@@ -43644,9 +43688,8 @@ function createPackageTransactionWorkerSession(group) {
         type: 'init-session',
         identity: getPackageTransactionIdentity(group.identity),
         ancestries,
-        // Quick cleanup belongs to the parent, including failed verification.
-        ownedOutputs: group.ownership ? [] : serializePackageTransactionOwnedOutputs(group.ownedOutputs),
-        ...(!group.ownership && group.ownedBundles?.size
+        ownedOutputs: serializePackageTransactionOwnedOutputs(group.ownedOutputs),
+        ...(group.ownedBundles?.size
           ? { ownedBundles: [...group.ownedBundles].map(([leafName, entries]) => ({ leafName, entries })) }
           : {}),
       });
@@ -43941,213 +43984,6 @@ function locatePrivatePackageStaging(destination) {
   return null;
 }
 
-// Keep the root, first file and any unfinished write open. Completed entries
-// beyond that fixed budget must prove their bytes again before removal.
-function createQuickPackageOwnership(destination) {
-  const { sanitizeAndUnlinkOwnedPath } = require('./parsers/package-transaction-worker');
-  const records = new Map(), byInode = new Map();
-  const root = destination.stagingFolder;
-  const buffer = Buffer.allocUnsafe(1024 * 1024);
-  const flags = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK;
-  const key = stat => `${stat.dev}:${stat.ino}`;
-  // Reserve room for cleanup if another operation exhausts the process limit.
-  const spare = [];
-  let firstFile = null, pendingBundleFile = null;
-  let exhausted = null;
-  const releaseSpare = () => {
-    while (spare.length) fs.closeSync(spare.pop());
-  };
-  const pin = (file, directory, fd) => {
-    const open = () => fs.openSync(file, flags | (directory ? fs.constants.O_DIRECTORY : 0));
-    if (fd === undefined) {
-      try { fd = open(); } catch (error) {
-        if (error.code !== 'EMFILE' || !spare.length) throw error;
-        exhausted = error;
-        fs.closeSync(spare.pop());
-        fd = open();
-      }
-    }
-    try {
-      const stat = fs.fstatSync(fd, { bigint: true });
-      if (byInode.has(key(stat)) || (directory ? !stat.isDirectory() : !stat.isFile() || stat.nlink !== 1n)) {
-        throw new PackageReviewChangedError();
-      }
-      const record = { fd, dev: stat.dev, ino: stat.ino, birthtimeNs: stat.birthtimeNs, directory };
-      if (!directory && !firstFile) firstFile = record;
-      records.set(path.relative(root, file), record);
-      byInode.set(key(stat), record);
-      return record;
-    } catch (error) {
-      fs.closeSync(fd);
-      throw error;
-    }
-  };
-  const release = record => {
-    if (record.fd === null || record === firstFile || record === records.get('')) return;
-    fs.closeSync(record.fd);
-    record.fd = null;
-  };
-  const removeFile = async (file, record) => {
-    const retained = record.fd !== null;
-    const fd = retained ? record.fd : fs.openSync(file, flags);
-    try {
-      const stat = fs.fstatSync(fd, { bigint: true });
-      if (!stat.isFile() || stat.nlink !== 1n || key(stat) !== key(record)) return;
-      if (!retained || record.unproved) {
-        if (stat.birthtimeNs !== record.birthtimeNs) return;
-        let expected = record.sha256;
-        // A killed bundle worker may have acknowledged completed files but
-        // not returned their digests. Its last, possibly partial file is pinned.
-        if (!expected && record.source) {
-          const { bundle, entry } = record.source;
-          const source = openVerifiedBundleFile(bundle, entry);
-          try { expected = await digestPackageDescriptor(source, entry.size, buffer); }
-          finally { fs.closeSync(source); }
-        }
-        if (!expected || await digestPackageDescriptor(fd, stat.size, buffer) !== expected) return;
-        const after = fs.fstatSync(fd, { bigint: true });
-        if (after.nlink !== 1n || after.size !== stat.size || after.mtimeNs !== stat.mtimeNs ||
-            after.ctimeNs !== stat.ctimeNs) return;
-      }
-      // Keep the checked descriptor open across quarantine and unlink.
-      if (!(stat.mode & 0o200n)) fs.fchmodSync(fd, OWNER_ONLY_FILE_MODE);
-      sanitizeAndUnlinkOwnedPath(file, record);
-    } finally {
-      if (!retained) fs.closeSync(fd);
-    }
-  };
-  const visit = async folder => {
-    for (const name of fs.readdirSync(folder)) {
-      try {
-        const file = path.join(folder, name);
-        const stat = fs.lstatSync(file, { bigint: true });
-        const record = byInode.get(key(stat));
-        if (!record || stat.isSymbolicLink()) continue;
-        if (record.directory && stat.isDirectory() && stat.birthtimeNs === record.birthtimeNs) {
-          await visit(file);
-          removeEmptyPrivatePackageDirectory(file, record);
-        } else if (!record.directory && stat.isFile() && stat.nlink === 1n) {
-          await removeFile(file, record);
-        }
-      } catch (_) {
-        // Continue with the other entries. Anything left prevents root removal.
-      }
-    }
-  };
-  let turn = Date.now();
-  const ownership = {
-    records,
-    failed: false,
-    directory(file) {
-      this.failed = true;
-      release(pin(file, true));
-      if (exhausted) throw exhausted;
-      this.failed = false;
-    },
-    writing(file, fd, data) {
-      this.failed = true;
-      pin(file, false, fd).sha256 = crypto.createHash('sha256').update(data).digest('hex');
-    },
-    complete(file, sha256) {
-      const record = records.get(path.relative(root, file));
-      if (sha256) record.sha256 = sha256;
-      release(record);
-      this.failed = false;
-    },
-    retainCreatedEntry(file, identity, directory, source) {
-      const record = pin(file, directory);
-      if (key(record) !== key(identity)) {
-        fs.closeSync(record.fd);
-        byInode.delete(key(record));
-        throw new PackageReviewChangedError();
-      }
-      if (directory) release(record);
-      if (source) {
-        // The worker starts a new entry only once its previous write closed.
-        if (pendingBundleFile) release(pendingBundleFile);
-        pendingBundleFile = directory ? null : record;
-        if (!directory) record.source = source;
-      }
-      if (exhausted) throw exhausted;
-    },
-    bundleComplete(entries) {
-      for (const entry of entries) {
-        if (entry.kind !== 'file') continue;
-        const record = byInode.get(key(entry));
-        if (!record?.source) throw new PackageReviewChangedError();
-        record.sha256 = entry.sha256;
-        record.source = null;
-      }
-      if (pendingBundleFile) release(pendingBundleFile);
-      pendingBundleFile = null;
-    },
-    async copy(source, allocate) {
-      // Keep COPYFILE_FICLONE. A named copy is untrusted until the opened
-      // destination matches the bytes read from the original source.
-      const fd = fs.openSync(source, flags);
-      let sha256, size;
-      try {
-        const stat = fs.fstatSync(fd, { bigint: true });
-        if (!stat.isFile()) throw new PackageReviewChangedError();
-        size = stat.size;
-        sha256 = await digestPackageDescriptor(fd, size, buffer);
-        const current = fs.lstatSync(source, { bigint: true });
-        if (!current.isFile() || current.dev !== stat.dev || current.ino !== stat.ino ||
-            current.size !== size || current.mtimeNs !== stat.mtimeNs || current.ctimeNs !== stat.ctimeNs) {
-          this.failed = true;
-          throw new PackageReviewChangedError();
-        }
-      } finally { fs.closeSync(fd); }
-      let record;
-      const output = allocate(file => {
-        fs.copyFileSync(source, file, fs.constants.COPYFILE_EXCL | (fs.constants.COPYFILE_FICLONE || 0));
-        this.failed = true;
-        record = Object.assign(pin(file, false), { sha256, unproved: true });
-      });
-      const before = fs.fstatSync(record.fd, { bigint: true });
-      if (await digestPackageDescriptor(record.fd, size, buffer) !== sha256) throw new PackageReviewChangedError();
-      record.unproved = false;
-      record.copyStat = serializePrivateStagedPackageStat(before);
-      if (!packageReviewFingerprintsMatch(record.copyStat,
-        serializePrivateStagedPackageStat(fs.fstatSync(record.fd, { bigint: true })))) throw new PackageReviewChangedError();
-      release(record);
-      if (exhausted) throw exhausted;
-      if (Math.abs(Date.now() - turn) >= 8) {
-        await new Promise(resolve => setImmediate(resolve));
-        turn = Date.now();
-      }
-      this.failed = false;
-      return output;
-    },
-    async cleanup() {
-      try {
-        releaseSpare();
-        const folder = locatePrivatePackageStaging(destination);
-        if (!folder) return false;
-        await visit(folder);
-        return removeEmptyPrivatePackageDirectory(folder, destination.stagingStat);
-      } catch (_) { return false; }
-    },
-    dispose() {
-      releaseSpare();
-      for (const { fd } of byInode.values()) {
-        if (fd === null) continue;
-        try { fs.closeSync(fd); } catch (_) {}
-      }
-      byInode.clear();
-    },
-  };
-  try {
-    ownership.retainCreatedEntry(root, destination.stagingStat, true);
-    spare.push(fs.openSync(root, flags));
-    spare.push(fs.openSync(root, flags));
-  } catch (error) {
-    ownership.dispose();
-    throw error;
-  }
-  return ownership;
-}
-
 async function cleanupPrivatePackageDestination(destination) {
   const stagingFolder = locatePrivatePackageStaging(destination);
   if (!stagingFolder) return false;
@@ -44160,22 +43996,6 @@ class PackageEligibilityError extends Error {
     super(result.error);
     this.result = result;
   }
-}
-
-// Keep the checks before rename synchronous. The renamed folder is provisional
-// until its bytes and the inputs that may change during that read are verified.
-function publishPrivatePackageDestination(destination, stagedTreeSnapshot, checkInputs = () => {}) {
-  assertPrivatePackageDestinationCurrent(destination);
-  assertPrivateStagedPackageTree(destination.stagingFolder, stagedTreeSnapshot);
-  assertPrivatePackageDestinationCurrent(destination);
-  checkInputs();
-  try {
-    fs.renameSync(destination.stagingFolder, destination.destFolder);
-  } catch (error) {
-    if (['EEXIST', 'ENOTEMPTY'].includes(error?.code)) throw new PackageDestinationOccupiedError();
-    throw new PackageTransactionInvariantError();
-  }
-  return verifyRenamedPackage(destination, stagedTreeSnapshot, checkInputs);
 }
 
 function assertPublishedPackageLocation(destination) {
@@ -44204,47 +44024,67 @@ function assertPublishedPackageLocation(destination) {
   ) throw new PackageTransactionInvariantError();
 }
 
-async function verifyRenamedPackage(destination, stagedTreeSnapshot, checkInputs) {
+function withdrawPublishedPackage(destination) {
+  try {
+    if (
+      privatePackageDirectoryMatches(destination.destFolder, destination.stagingStat) &&
+      !lstatPackagePath(destination.stagingFolder)
+    ) {
+      fs.renameSync(destination.destFolder, destination.stagingFolder);
+    }
+  } catch (_) {}
+}
+
+function publishPrivatePackageDestination(destination, stagedTreeSnapshot) {
+  assertPrivatePackageDestinationCurrent(destination);
+  assertPrivateStagedPackageTree(destination.stagingFolder, stagedTreeSnapshot);
+  assertPrivatePackageDestinationCurrent(destination);
+  try {
+    fs.renameSync(destination.stagingFolder, destination.destFolder);
+  } catch (error) {
+    if (['EEXIST', 'ENOTEMPTY'].includes(error?.code)) throw new PackageDestinationOccupiedError();
+    throw new PackageTransactionInvariantError();
+  }
+  try {
+    assertPublishedPackageLocation(destination);
+    assertPrivateStagedPackageTree(destination.destFolder, stagedTreeSnapshot, { allowRootRename: true });
+  } catch (error) {
+    withdrawPublishedPackage(destination);
+    if (error instanceof PackageTransactionInvariantError) throw error;
+    if (error instanceof PackageReviewChangedError) throw error;
+    throw new PackageTransactionInvariantError();
+  }
+}
+
+// Package's publication. Nothing is awaited between the last checks and the
+// rename, and the destination is the last thing looked at. The renamed folder is
+// provisional until its bytes, and what may have changed while they were read,
+// are verified.
+async function publishReviewedPackageDestination(destination, stagedTreeSnapshot, checkInputs) {
+  checkInputs();
+  assertPrivatePackageDestinationCurrent(destination);
+  assertPrivateStagedPackageTree(destination.stagingFolder, stagedTreeSnapshot, { attributesOnly: true });
+  assertPrivatePackageDestinationCurrent(destination);
+  try {
+    fs.renameSync(destination.stagingFolder, destination.destFolder);
+  } catch (error) {
+    if (['EEXIST', 'ENOTEMPTY'].includes(error?.code)) throw new PackageDestinationOccupiedError();
+    throw new PackageTransactionInvariantError();
+  }
   try {
     assertPublishedPackageLocation(destination);
     await verifyPrivateStagedPackageBytes(destination.destFolder, stagedTreeSnapshot);
-    for (const item of stagedTreeSnapshot) {
-      if (item.type !== 'bundle') continue;
-      const buffer = Buffer.allocUnsafe(1024 * 1024);
-      let turn = Date.now();
-      for (const entry of item.entries) {
-        if (entry.kind !== 'file') continue;
-        const file = path.join(destination.destFolder, item.relativePath, entry.relPath);
-        const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-        try {
-          const stat = fs.fstatSync(fd, { bigint: true });
-          if (!stat.isFile() || stat.dev !== BigInt(entry.dev) || stat.ino !== BigInt(entry.ino) ||
-              await digestPackageDescriptor(fd, entry.size, buffer) !== entry.sha256) throw new PackageReviewChangedError();
-        } finally { fs.closeSync(fd); }
-        if (Math.abs(Date.now() - turn) >= 8) {
-          await new Promise(resolve => setImmediate(resolve));
-          turn = Date.now();
-        }
-      }
-    }
     assertPublishedPackageLocation(destination);
-    assertPrivateStagedPackageTree(destination.destFolder, stagedTreeSnapshot, { allowRootRename: true });
+    assertPrivateStagedPackageTree(destination.destFolder, stagedTreeSnapshot, { allowRootRename: true, attributesOnly: true });
     checkInputs();
   } catch (error) {
-    try {
-      if (
-        privatePackageDirectoryMatches(destination.destFolder, destination.stagingStat) &&
-        !lstatPackagePath(destination.stagingFolder)
-      ) {
-        fs.renameSync(destination.destFolder, destination.stagingFolder);
-      }
-    } catch (_) {}
+    withdrawPublishedPackage(destination);
     if (error instanceof PackageEligibilityError || error instanceof PackageReviewChangedError) throw error;
     throw new PackageTransactionInvariantError();
   }
 }
 
-function createPackageWriteTransaction(destFolder, ownership = null) {
+function createPackageWriteTransaction(destFolder) {
   const root = path.resolve(destFolder);
   let publishedRoot = null;
   const parent = path.dirname(root);
@@ -44260,7 +44100,6 @@ function createPackageWriteTransaction(destFolder, ownership = null) {
   const groups = new Map();
   const legacyGroups = new Map();
   const rootGroup = {
-    ownership,
     folderName: null,
     path: root,
     identity,
@@ -44646,7 +44485,6 @@ function createPackageWriteTransaction(destFolder, ownership = null) {
       try {
         const stat = await destinationHandle.stat({ bigint: true });
         this.rememberOwned(filePath, stat);
-        ownership?.retainCreatedEntry(filePath, stat, false);
         const hash = crypto.createHash('sha256');
         if (data?.[Symbol.asyncIterator]) {
           for await (const chunk of data) {
@@ -44657,9 +44495,7 @@ function createPackageWriteTransaction(destFolder, ownership = null) {
           hash.update(data);
           await destinationHandle.writeFile(data);
         }
-        const sha256 = hash.digest('hex');
-        this.rememberOwned(filePath, stat, sha256);
-        ownership?.complete(filePath, sha256);
+        this.rememberOwned(filePath, stat, hash.digest('hex'));
       } finally {
         await destinationHandle.close().catch(() => {});
       }
@@ -44668,7 +44504,14 @@ function createPackageWriteTransaction(destFolder, ownership = null) {
     relativeFor(filePath) {
       return assertPhysicalDestination(filePath);
     },
-    async captureTree() {
+    captureTree() {
+      finalizeGroups();
+      assertRoot();
+      const bundles = new Map([rootGroup, ...groups.values()].flatMap(group => [...group.ownedBundles]
+        .map(([leafName, entries]) => [path.join(group.folderName || '', leafName), entries])));
+      return capturePrivateStagedPackageTree(root, intended, bundles);
+    },
+    async captureReviewedTree() {
       finalizeGroups();
       assertRoot();
       const bundles = new Map([rootGroup, ...groups.values()].flatMap(group => [...group.ownedBundles]
@@ -44677,7 +44520,7 @@ function createPackageWriteTransaction(destFolder, ownership = null) {
       for (const group of [rootGroup, ...groups.values(), ...legacyGroups.values()]) {
         for (const [leaf, record] of group.ownedOutputs) written.set(path.join(group.folderName || '', leaf), record);
       }
-      return capturePrivateStagedPackageTree(root, intended, bundles, written);
+      return captureReviewedStagedPackageTree(root, intended, bundles, written);
     },
     adoptPublishedRoot(publishedPath) {
       const nextRoot = path.resolve(publishedPath);
@@ -44776,8 +44619,11 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
   // package files. Large Figma pages can still be downloading when the user
   // clicks Package, and selecting too early yields a zero-file package.
   const scanWaitStartedAt = Date.now();
-  const getPackageEligibilityError = (drained = true) => {
-    if (!drained || hasInFlightPackageInputScan(id) || figmaPostScanHandoffs.has(id)) {
+  // `atStart`: what is still running counts only then. A scan or an import that
+  // starts while the package is made does not stop it, unless it fails or
+  // changes what was reviewed.
+  const getPackageEligibilityError = ({ atStart, drained = true }) => {
+    if (!drained) {
       const figmaReadBytes = getFigmaPrePackageReadProgress(id);
       if (figmaReadBytes !== null) return figmaStillReadingResult(figmaReadBytes);
       // Report Figma progress only when its downloads are the last wait.
@@ -44798,7 +44644,7 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
     }
     // Correction 1 (F5): the explicit package guard, the same predicate as
     // prepare and issuance (an older valid token cannot package past it).
-    if (figmaHydrationRuns.has(id)) {
+    if (atStart && figmaHydrationRuns.has(id)) {
       return figmaStillReadingResult(0);
     }
     const figmaFirstImportRefusal = getFigmaFirstImportReviewRefusal(getProjectByIdFast(id));
@@ -44814,7 +44660,7 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
 
     return getPackageLimitResult();
   };
-  const refusal = getPackageEligibilityError(await waitForPackageInputScans(id));
+  const refusal = getPackageEligibilityError({ atStart: true, drained: await waitForPackageInputScans(id) });
   if (refusal) {
     if (preScanProofToken !== undefined && refusal.error !== 'package_scan_incomplete') consumeVerifiedPsdProofActionHandoff(id, preScanProofToken);
     return refusal;
@@ -45169,10 +45015,7 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
     }
     const materializeElapsedMs = Math.max(0, Date.now() - materializeStartedAt);
     const captureTreeStartedAt = Date.now();
-    const stagedTreeSnapshot = await packageWrites.captureTree();
-    // Capture checked the materialized digests. The next byte check must
-    // cover the rename, so it runs on the provisional output.
-    await packageWrites.verifyBundles();
+    const stagedTreeSnapshot = await packageWrites.captureReviewedTree();
     const captureTreeElapsedMs = Math.max(0, Date.now() - captureTreeStartedAt);
     const manifest2StartedAt = Date.now();
     const finalManifest = await buildCanonicalPackageReviewManifest(id, {
@@ -45181,7 +45024,7 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
     });
     const manifest2ElapsedMs = Math.max(0, Date.now() - manifest2StartedAt);
     const checkEligibility = () => {
-      const reason = getPackageEligibilityError();
+      const reason = getPackageEligibilityError({ atStart: false });
       if (reason) throw new PackageEligibilityError(reason);
     };
     checkEligibility();
@@ -45205,9 +45048,10 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
       }
       checkEligibility();
     };
+    await packageWrites.verifyBundles();
     packageWrites.assertRoot();
     const publishStartedAt = Date.now();
-    await publishPrivatePackageDestination(packageDestination, stagedTreeSnapshot, checkInputs);
+    await publishReviewedPackageDestination(packageDestination, stagedTreeSnapshot, checkInputs);
     const publishElapsedMs = Math.max(0, Date.now() - publishStartedAt);
     packageWrites.adoptPublishedRoot(packageDestination.destFolder);
     if ((process.versions && process.versions.electron) || process.env.CRATE_LOG_PACKAGE_TIMING === '1') {
@@ -45541,11 +45385,7 @@ registerTrustedIpcHandler('v2:package-file', async (event, filePath) => {
   packageInFlight = true;
 
   try {
-    const eligibility = () => {
-      try { assertAccountCurrent(); } catch (error) { return { error: error.message }; }
-      return getPackageLimitResult();
-    };
-    const limitResult = eligibility();
+    const limitResult = getPackageLimitResult();
     if (limitResult) return limitResult;
 
     // v2.5.0: Quick Package defaults to Desktop — no second confirmation dialog.
@@ -45559,27 +45399,21 @@ registerTrustedIpcHandler('v2:package-file', async (event, filePath) => {
     const folderName = `${baseName}_${dateStr}`;
     const destination = createPrivatePackageDestination(inspectPrivatePackageDestination(outputDir, folderName));
     const destFolder = destination.destFolder;
-    let published = false, bundleWrites = null, ownership = null;
+    let published = false, bundleWrites = null;
 
     try {
-      ownership = createQuickPackageOwnership(destination);
       const result = await packageMasterFile(filePath, destination.stagingFolder, {
-        ownership,
         createBundleTransaction() {
           assertAccountCurrent();
-          bundleWrites = createPackageWriteTransaction(destination.stagingFolder, ownership);
+          bundleWrites = createPackageWriteTransaction(destination.stagingFolder);
           return bundleWrites;
         },
       });
-      const files = result.files.map(file => path.relative(destination.stagingFolder, file.copied));
       assertAccountCurrent();
-      if (!privatePackageDirectoryMatches(destination.stagingFolder, destination.stagingStat)) throw new PackageTransactionInvariantError();
-      const tree = bundleWrites ? await bundleWrites.captureTree() :
-        await capturePrivateStagedPackageTree(destination.stagingFolder, files, new Map(), ownership.records);
-      await publishPrivatePackageDestination(destination, tree, () => {
-        const reason = eligibility();
-        if (reason) throw new PackageEligibilityError(reason);
-      });
+      const tree = bundleWrites ? bundleWrites.captureTree() :
+        capturePrivateStagedPackageTree(destination.stagingFolder, result.files.map(file => path.relative(destination.stagingFolder, file.copied)));
+      assertAccountCurrent();
+      publishPrivatePackageDestination(destination, tree);
       published = true;
       result.files = result.files.map(file => ({ ...file, copied: path.join(destFolder, path.relative(destination.stagingFolder, file.copied)) }));
       rememberGeneratedPackageOutputPath(destFolder);
@@ -45595,15 +45429,11 @@ registerTrustedIpcHandler('v2:package-file', async (event, filePath) => {
         files: result.files
       };
     } catch (err) {
-      if (!published) {
-        const cleaned = await (ownership ? ownership.cleanup() : cleanupPrivatePackageDestination(destination));
-        if (!cleaned) return { error: 'package_cleanup_failed' };
-      }
-      if (err instanceof PackageEligibilityError) return err.result;
+      if (bundleWrites && !published && !await bundleWrites.cleanup()) return { error: 'package_cleanup_failed' };
       return { error: err.message };
     } finally {
-      ownership?.dispose();
       if (bundleWrites) bundleWrites.dispose();
+      else if (!published) await cleanupPrivatePackageDestination(destination);
     }
   } finally {
     packageInFlight = false;

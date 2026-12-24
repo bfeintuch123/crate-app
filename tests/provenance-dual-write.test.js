@@ -7299,7 +7299,6 @@ test('organized directory ownership compares above-safe-integer inode identities
 });
 
 test('final verification cleans staging when the selected root moves outside its original parent', async () => {
-  storeInstance.set('settings.packageOutputLayoutMode', PACKAGE_OUTPUT_LAYOUT_MODES.FLAT);
   const tmpRoot = makeTempDir();
   const originalPromisesOpen = fs.promises.open;
   const originalOpenSync = fs.openSync;
@@ -7430,7 +7429,6 @@ test('nested output roots fail closed instead of falling back to movable in-root
 });
 
 test('final verification locates and cleans staging after its parent is renamed', async () => {
-  storeInstance.set('settings.packageOutputLayoutMode', PACKAGE_OUTPUT_LAYOUT_MODES.FLAT);
   const tmpRoot = makeTempDir();
   const originalPromisesOpen = fs.promises.open;
   const originalOpenSync = fs.openSync;
@@ -30747,92 +30745,6 @@ test('an asset excluded while the package is read back is not published', async 
   }
 });
 
-test('a Quick Package stopped while it is read back leaves none of its files behind', async () => {
-  const tmpRoot = makeTempDir(), desktop = path.join(TEST_HOME, 'Desktop'), originalNow = testAccountSession.now;
-  const master = path.join(tmpRoot, 'Stopped.prproj'), linked = path.join(tmpRoot, 'Links', 'photo.png');
-  fs.mkdirSync(path.dirname(linked));
-  fs.mkdirSync(desktop, { recursive: true });
-  fs.writeFileSync(linked, Buffer.alloc(1.5 * 1024 * 1024, 'linked'));
-  fs.writeFileSync(master, require('node:zlib').gzipSync(`<PremiereData><FilePath>${linked}</FilePath></PremiereData>`));
-  let staging = null;
-  const stopWith = stop => changeDuringStagedReadBack(desktop, 'photo.png', () => {
-    staging = findPrivateStagedPackageRoot(desktop);
-    stop();
-  }, () => callIpcRaw('v2:package-file', master));
-  try {
-    await assert.rejects(stopWith(() => { testAccountSession.now = () => testAccountSession.accessExpiresAt; }), /Sign in to Crate/);
-    testAccountSession.now = originalNow;
-    assert.equal(fs.existsSync(staging), false);
-    const limited = await stopWith(() => storeInstance.set('usage.packagesThisMonth', 25));
-    assert.equal(limited.error, 'limit_reached');
-    assert.equal(storeInstance.get('usage.packagesThisMonth'), 25);
-    assert.equal(fs.existsSync(staging), false);
-    storeInstance.set('usage.packagesThisMonth', 0);
-    // What Crate did not write stays, and the result says so.
-    const result = await stopWith(() => {
-      fs.writeFileSync(path.join(staging, 'Links', 'foreign.txt'), 'not from Crate');
-      throw new Error('unreadable');
-    });
-    assert.equal(result.error, 'package_cleanup_failed');
-    assert.deepEqual(fs.readdirSync(staging, { recursive: true }).sort(), ['Links', path.join('Links', 'foreign.txt')]);
-    assert.equal(fs.existsSync(quickPackageFolder(master)), false);
-  } finally {
-    testAccountSession.now = originalNow;
-    if (staging) fs.rmSync(staging, { recursive: true, force: true });
-    fs.rmSync(tmpRoot, { recursive: true, force: true });
-  }
-});
-
-test('Quick Package preserves a replacement before the parser returns or after the original is unlinked', async () => {
-  const dir = makeTempDir(), desktop = path.join(TEST_HOME, 'Desktop'), { copyFileSync, openSync } = fs;
-  const master = path.join(dir, 'Design.prproj'), asset = path.join(dir, 'Links', 'photo.png');
-  fs.mkdirSync(desktop, { recursive: true });
-  fs.mkdirSync(path.dirname(asset));
-  fs.writeFileSync(asset, Buffer.alloc(2 * 1024 * 1024));
-  fs.writeFileSync(master, require('node:zlib').gzipSync(`<PremiereData><FilePath>${asset}</FilePath></PremiereData>`));
-  const usage = storeInstance.get('usage.packagesThisMonth');
-  const run = () => callIpcRaw('v2:package-file', master);
-  for (const when of ['during-copy', 'during-read', 'changed-copy']) {
-    let staged, replacement, originalFd, held = false;
-    try {
-      fs.openSync = (file, ...args) => {
-        const fd = openSync(file, ...args);
-        if (file === staged && originalFd === undefined) originalFd = fd;
-        return fd;
-      };
-      fs.copyFileSync = (source, dest, flags) => {
-        if (source === master) staged = dest;
-        if (source === asset && when === 'during-copy') {
-          fs.renameSync(staged, staged + '.old');
-          replacement = staged;
-          fs.writeFileSync(replacement, 'foreign', { flag: 'wx' });
-        }
-        copyFileSync(source, dest, flags);
-        if (source === asset && when === 'changed-copy') {
-          replacement = dest;
-          fs.writeFileSync(replacement, 'foreign');
-        }
-      };
-      const result = when !== 'during-read' ? await run() : await changeDuringStagedReadBack(desktop, 'photo.png', () => {
-        const original = fs.statSync(staged);
-        fs.unlinkSync(staged);
-        held = fs.fstatSync(originalFd).ino === original.ino;
-        replacement = staged;
-        fs.writeFileSync(replacement, 'foreign', { flag: 'wx' });
-      }, run);
-      if (when === 'during-read') assert.equal(held, true);
-      assert.equal(result.error, 'package_cleanup_failed', when);
-      assert.equal(fs.readFileSync(replacement, 'utf8'), 'foreign');
-      assert.deepEqual(fs.readdirSync(path.dirname(staged)), [when === 'changed-copy' ? 'Links' : 'Design.prproj']);
-      assert.equal(storeInstance.get('usage.packagesThisMonth'), usage);
-    } finally {
-      Object.assign(fs, { copyFileSync, openSync });
-      if (staged) fs.rmSync(path.dirname(staged), { recursive: true, force: true });
-    }
-  }
-  fs.rmSync(dir, { recursive: true, force: true });
-});
-
 test('a failed scan during Package still returns the scan refusal and consumes no quota', async () => {
   const root = makeTempDir(), out = path.join(root, 'out'), file = path.join(root, 'Working.ai');
   const candidate = path.join(TEST_HOME, 'Desktop', 'Candidate.ai');
@@ -30859,46 +30771,5 @@ test('a failed scan during Package still returns the scan refusal and consumes n
     setChildProcessHandler(null);
     fs.rmSync(candidate, { force: true });
     fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test('Quick Package bounds open staging files and checks released files again during cleanup', async () => {
-  const dir = makeTempDir(), desktop = path.join(TEST_HOME, 'Desktop'), master = path.join(dir, 'Many.prproj');
-  const assets = Array.from({ length: 32 }, (_, i) => path.join(dir, 'Links', i + '.png'));
-  fs.mkdirSync(desktop, { recursive: true });
-  fs.mkdirSync(path.dirname(assets[0]));
-  for (const asset of assets) fs.writeFileSync(asset, 'original');
-  fs.writeFileSync(master, require('node:zlib').gzipSync(
-    '<PremiereData>' + assets.map(file => '<FilePath>' + file + '</FilePath>').join('') + '</PremiereData>'));
-  const { copyFileSync, openSync, closeSync } = fs, held = new Set();
-  const before = storeInstance.get('usage.packagesThisMonth');
-  let stage, peak = 0;
-  try {
-    fs.openSync = (file, ...args) => {
-      const fd = openSync(file, ...args);
-      if (stage && typeof file === 'string' && file.startsWith(stage + path.sep)) held.add(fd);
-      peak = Math.max(peak, held.size);
-      return fd;
-    };
-    fs.closeSync = fd => { held.delete(fd); return closeSync(fd); };
-    fs.copyFileSync = (source, dest, flags) => {
-      if (source === master) stage = path.dirname(dest);
-      copyFileSync(source, dest, flags);
-      if (source === assets.at(-1)) {
-        // Even with identical inode and birth time the bytes no longer prove ownership.
-        fs.writeFileSync(path.join(stage, 'Links', '0.png'), 'changed!');
-      }
-    };
-    const result = await callIpcRaw('v2:package-file', master);
-    assert.ok(peak > 0 && peak <= 8, 'staging descriptors stay bounded');
-    assert.equal(result.error, 'package_cleanup_failed');
-    assert.equal(held.size, 0);
-    assert.deepEqual(fs.readdirSync(path.join(stage, 'Links')), ['0.png']);
-    assert.equal(fs.readFileSync(path.join(stage, 'Links', '0.png'), 'utf8'), 'changed!');
-    assert.equal(storeInstance.get('usage.packagesThisMonth'), before);
-  } finally {
-    Object.assign(fs, { copyFileSync, openSync, closeSync });
-    if (stage) fs.rmSync(stage, { recursive: true, force: true });
-    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

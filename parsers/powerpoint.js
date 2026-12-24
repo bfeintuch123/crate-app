@@ -608,7 +608,7 @@ class PowerPointParser extends BaseParser {
 
     const outputRoot = ensureSafePackageDirectory(destDir);
     // Lists the output folder once for all extracted media instead of once per file.
-    const packageWriter = createPackageDirectoryWriter(outputRoot, options.ownership);
+    const packageWriter = createPackageDirectoryWriter(outputRoot);
     let archive = null;
 
     try {
@@ -677,8 +677,7 @@ class PowerPointParser extends BaseParser {
             extractedPath: destPath
           });
         } catch (e) {
-          if ((options.ownership && (options.ownership.failed || e.code === 'EMFILE')) ||
-              writeBundleMedia || isParserAdmissionError(e)) throw e;
+          if (writeBundleMedia || isParserAdmissionError(e)) throw e;
           const message = formatEmbeddedMediaExtractionFailure(archivePath, asset.zipPath);
           console.error(`[PowerPointParser] ${message}`);
           if (typeof options.onExtractionError === 'function') {
@@ -696,7 +695,7 @@ class PowerPointParser extends BaseParser {
         }
       }
     } catch (error) {
-      if (isParserAdmissionError(error) && !writeBundleMedia && !options.ownership) {
+      if (isParserAdmissionError(error) && !writeBundleMedia) {
         removeCreatedPackageFiles(outputRoot, extracted.map(item => item.extractedPath));
       }
       throw error;

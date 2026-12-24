@@ -191,7 +191,6 @@ function packageFixture(scans = null) {
     registerTrustedIpcHandler: (name, handler) => { c.handlers[name] = handler; },
     beginPackageReviewPreparing: noop, endPackageReviewPreparing: noop,
     figmaFirstImportRuns: new Map(), figmaHydrationRuns: new Map(), figmaPackageTransferBlocks: new Map(),
-    figmaPostScanHandoffs: new Map(),
     figmaInProgress: new Set(['p']), figmaManualScanInFlight: new Set(['p']), flushFigmaFirstImportEffects: noop,
     getFigmaFirstImportReviewRefusal: noop, getFigmaPrePackageReadProgress: () => null,
     retryPendingFigmaCommits: noop, capturePackageReviewAuthorization: yes, isPackageReviewAuthorizationCurrent: yes,

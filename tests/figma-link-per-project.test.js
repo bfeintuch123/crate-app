@@ -5156,9 +5156,9 @@ test('account sign-out prevents a delayed Quick Package from publishing its stag
   fs.mkdirSync(desktop, {recursive:true});
   const before = fs.readdirSync(desktop).sort();
   let finish;
-  setStub('./parsers/index.js', () => ({ packageMasterFile: async (source, directory, { ownership }) => {
-    const writer = require('../parsers/package-safety').createPackageDirectoryWriter(directory, ownership);
-    const copied = writer.writeFile('Synthetic.ai', 'synthetic-only');
+  setStub('./parsers/index.js', () => ({ packageMasterFile: async (source, directory) => {
+    const copied = path.join(directory, 'Synthetic.ai');
+    fs.writeFileSync(copied, 'synthetic-only');
     await new Promise(resolve => { finish = resolve; });
     return {masterFile:source,assetsFound:0,assetsCopied:0,assetsMissing:[],files:[{original:source,copied,source:'master'}]};
   }}));
