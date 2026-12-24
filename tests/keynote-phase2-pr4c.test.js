@@ -189,7 +189,7 @@ function loadSaveScan(dir, project) {
   fs.mkdirSync(tempFolder, { recursive: true });
   return loadMain({ extra: {
     isBoundWatchingActivationCurrent: () => true, captureProjectOperation: () => ({ current: () => true, close() {} }),
-    getProjects: () => [project], isAcceptedProjectFilePath: () => true, isExclusionRuleActive: () => false,
+    getProjects: () => [project], getProjectByIdFast: () => project, isAcceptedProjectFilePath: () => true, isExclusionRuleActive: () => false,
     ensurePresentationAssetsDir: () => tempFolder, tryHardenPresentationCacheFile: () => true, hardenPresentationCacheFileIfPresent() {},
     createWorkingMediaAttribution: () => ({ candidate() {}, used() {}, next: () => false, publish: () => false }),
     readOwnerOnlyCacheFileSync: file => fs.readFileSync(file), PRESENTATION_ASSET_FILE_MODE: 0o600,
@@ -224,11 +224,12 @@ function loadWorkingChoices(project) {
     section('function getStablePackageReviewSourceContentFingerprint(', 'function getEmbeddedPsdResourceFingerprint('),
     section('class PresentationFontLinkError extends Error', 'class FontOperationStaleError extends Error'),
     section('function getPackageReviewEntryStatus(', 'async function captureChoiceChangedPresentations('),
+    section('function createAssetReviewExclusionContext(', 'function getIndividualAssetContentExclusions('),
     section('async function buildCanonicalPackageReviewManifest(', 'function cleanExpiredPackageReviewTokens('),
   ], extra: {
     accountSession: { generation: 1 }, getActiveWatchingActivationToken: () => null,
     SCAN_ON_OPEN_EXTENSIONS: new Set(['.key']), DESIGN_FILE_EXTENSIONS: new Set(),
-    getProjects: () => [project], mutateProject: (_id, change) => change(project),
+    getProjects: () => [project], getProjectByIdFast: () => project, mutateProject: (_id, change) => change(project),
     captureProjectOperation: () => ({ current: () => true, close() {} }), isBoundWatchingActivationCurrent: () => true,
     isAcceptedProjectFilePath: (p, file) => p.files.some(row => row.path === file),
     isProjectAssetBaselineSource: () => false, getTrackedFileDedupKey: file => file.path,
@@ -824,6 +825,7 @@ test('S4: delete and delete-all recheck the presentation cache after a cancelled
     const started = Promise.withResolvers(), read = Promise.withResolvers();
     Object.assign(c, {
       os: { homedir: () => dir }, getProjects: () => projects,
+      getProjectByIdFast: id => projects.find(project => project.id === id) || null,
       store: { get: key => key === 'projects' ? projects : null },
       nativeWatcherBridge: { usesBuiltinChildProcess: () => false },
       execFileAsync: async (_command, [flag]) => {
