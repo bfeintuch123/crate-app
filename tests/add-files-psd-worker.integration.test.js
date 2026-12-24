@@ -955,6 +955,7 @@ test('actual worker root and layer receipts stay in their domains during repeate
   run.transaction.accept(project); await run.finish();
   h.context.readPsd = agPsd.readPsd;
   h.context.getProjects = () => [project];
+  h.context.getProjectByIdFast = () => project;
   h.context.mutateProject = (_, mutate) => mutate(project);
   h.context.invalidatePackageReviewForProject = () => {};
   h.context.sendToRenderer = () => {};
@@ -990,6 +991,7 @@ test('legacy PSD extraction retries a destination claimed after both name snapsh
   h.context.readPsd = bytes => ({ linkedFiles: [{ name: 'shared.bin', data: bytes }] });
   // This isolated concurrency fixture has no previously admitted project rows.
   h.context.getProjects = () => [];
+  h.context.getProjectByIdFast = () => null;
   vm.runInContext(section('const pendingPsdRepairs = new Set();', '\n/**'), h.context);
   const a = path.join(h.root, 'a.psd'), b = path.join(h.root, 'b.psd');
   fs.writeFileSync(a, 'legacy a'); fs.writeFileSync(b, 'legacy b');
