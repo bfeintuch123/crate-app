@@ -56,6 +56,11 @@ const REQUIRED_ASAR_ENTRIES = Object.freeze([
   '/provenance.js',
   '/diagnostic-summary.js',
   '/renderer/app.js',
+  '/renderer/fonts/OFL.txt',
+  '/renderer/fonts/playfair-display-cyrillic.woff2',
+  '/renderer/fonts/playfair-display-latin-ext.woff2',
+  '/renderer/fonts/playfair-display-latin.woff2',
+  '/renderer/fonts/playfair-display-vietnamese.woff2',
   '/renderer/index.html',
   '/renderer/styles.css',
   '/assets/tray-icon.png',
@@ -278,6 +283,7 @@ function isAllowedAsarEntry(entry) {
   }
   if (entry === '/assets' || entry === '/assets/tray-icon.png') return true;
   if (entry === '/renderer' || /^\/renderer\/(?:app\.js|index\.html|styles\.css)$/.test(entry)) return true;
+  if (entry === '/renderer/fonts' || /^\/renderer\/fonts\/(?:OFL\.txt|playfair-display-(?:cyrillic|latin|latin-ext|vietnamese)\.woff2)$/.test(entry)) return true;
   if (entry === '/parsers' || RUNTIME_PARSER_FILES.some(fileName => entry === `/parsers/${fileName}`)) return true;
   return entry === '/node_modules' || entry.startsWith('/node_modules/');
 }
