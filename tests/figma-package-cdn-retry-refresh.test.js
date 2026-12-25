@@ -497,6 +497,35 @@ test('Package recovery falls back to a working original when a sibling replaceme
   assert.equal(sha(fs.readFileSync(storedRow(id, 'r25').path)), sha(refs.r25));
 });
 
+test('Package recovery preserves the original link when a carried photo gets a second shared refresh', async () => {
+  const rows = Array.from({ length: 27 }, (_, i) => ({ ref: 'r' + i, name: 'Shot ' + i }));
+  const refs = Object.fromEntries(rows.map(row => [row.ref, pngBytes(row.ref)]));
+  const fake = server({
+    refs,
+    script(kind, key, attempt, path) {
+      if (path === 'r0/v1.png') return 403; // Batch one supplies v2 to the remaining photos.
+      if (path === 'r25/v2.png' || path === 'r25/v1.png') return 410; // Batch two requests v3.
+      if (key !== 'r26') return;
+      if (attempt === 1) return new FigmaNetworkError('aggregate-limit');
+      // Only the original link works when the carried photo resumes.
+      if (path === 'r26/v3.png' || path === 'r26/v2.png') return 403;
+      if (path === 'r26/v4.png') return 410;
+    },
+  });
+  h.setFetchHandler(fake.fetch);
+  const { id, records } = await projectWithDeferredRows(rows);
+  const result = await runHydration(id, records);
+  const row = storedRow(id, 'r26');
+  assert.equal(row.figmaAssetUnavailable, undefined);
+  assert.equal(row.figmaBytesDeferred, undefined);
+  assert.equal(result.kind, 'hydrated');
+  assert.equal(result.hydratedCount, rows.length);
+  assert.equal(count(fake.requests, 'images'), 3);
+  const paths = fake.requests.filter(r => r.key.startsWith('r26/')).map(r => r.key);
+  assert.deepEqual(paths, ['r26/v2.png', 'r26/v3.png', 'r26/v1.png']);
+  assert.equal(sha(fs.readFileSync(row.path)), sha(refs.r26));
+});
+
 test('Package recovery gives photos one grouped refresh when both the shared and original links fail', async () => {
   const rows = Array.from({ length: 29 }, (_, i) => ({ ref: 'r' + i, name: 'Shot ' + i }));
   const refs = Object.fromEntries(rows.map(row => [row.ref, pngBytes(row.ref)]));

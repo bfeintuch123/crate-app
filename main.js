@@ -25026,7 +25026,9 @@ function startOrJoinFigmaHydration(projectId, rowsNeeded, renderRetry = null) {
                 for (const item of pending) {
                   const url = refreshed.urls.get(item.figmaAssetDedupKey);
                   if (!url || url === item.asset.url) continue;
-                  item.originalUrl = item.asset.url;
+                  // A carried photo can get a second shared refresh. Keep its
+                  // first fallback unless that link is becoming active again.
+                  if (!item.originalUrl || url === item.originalUrl) item.originalUrl = item.asset.url;
                   item.asset.url = url;
                 }
                 const retry = [];
