@@ -1665,7 +1665,11 @@ function isAutoCaptureExcludedPath(
 function isAcceptedProjectFilePath(project, filePath, watcherPaths = null) {
   const normalizedPath = normalizeTrackedFilePath(filePath, watcherPaths);
   if (!normalizedPath) return false;
-  return getNormalizedPathSet(project && project.files, watcherPaths).has(normalizedPath);
+  // A watcher pass collects every row's path in its map. Any other caller only
+  // needs the answer, so it stops at the first match.
+  if (watcherPaths) return getNormalizedPathSet(project && project.files, watcherPaths).has(normalizedPath);
+  const files = project && project.files;
+  return Array.isArray(files) && files.some(file => normalizeTrackedFilePath(file && file.path) === normalizedPath);
 }
 
 function getFileCaptureSource(file) {
@@ -7375,8 +7379,9 @@ function createWorkingSourceAttemptId() {
 
 function beginWorkingSourceScan(projectId, filePath, parentCurrent, attempt = null, excludedPreparation = null) {
   const project = getProjectByIdFast(projectId);
+  const scannedPath = normalizeTrackedFilePath(filePath);
   const file = project?.files?.find(row => !isScanOnSaveEmbeddedPsdFile(row) &&
-    normalizeTrackedFilePath(row.path) === normalizeTrackedFilePath(filePath));
+    normalizeTrackedFilePath(row.path) === scannedPath);
   if (!file || !parentCurrent()) return null;
   const key = getAssetBaselineSourceRecoveryRouteKey(project, file), selection = getWorkingSourceSelection(project, file);
   const previous = getWorkingSourceVerification(project, file);
@@ -8477,14 +8482,21 @@ function noteWorkingFileChoiceAdmission(project, file, route) {
   if (!isWorkingSourceFile(file) || file.virtual === true ||
       !SCAN_ON_OPEN_EXTENSIONS.has(path.extname(file.path || '').toLowerCase())) return;
   const key = getAssetBaselineSourceRecoveryRouteKey(project, file);
-  if (!key || project.workingFileChoices?.records?.[key] || (project.files || []).some(row =>
-    getAssetBaselineSourceRecoveryRouteKey(project, row) === key)) return;
+  if (!key || project.workingFileChoices?.records?.[key]) return;
+  // One key per row for this synchronous call. Each key costs a path lookup on
+  // disk, and adding many files makes this call once per file.
+  const rowKeys = new Map();
+  for (const row of project.files || []) {
+    const rowKey = getAssetBaselineSourceRecoveryRouteKey(project, row);
+    if (rowKey === key) return;
+    rowKeys.set(row, rowKey);
+  }
   const priorKeys = [...new Set((project.files || []).filter(row => isWorkingSourceFile(row) &&
-    row.virtual !== true && getWorkingSourceSelection(project, row).state === 'selected')
-    .map(row => getAssetBaselineSourceRecoveryRouteKey(project, row)).filter(value => value && value !== key))];
+    row.virtual !== true && getWorkingSourceSelection(project, row, rowKeys.get(row)).state === 'selected')
+    .map(row => rowKeys.get(row)).filter(value => value && value !== key))];
   if (!priorKeys.length) return;
   const state = project.workingFileChoices;
-  if (getWorkingFileChoiceObligations(project).invalid) { project.workingFileChoiceLimit = true; return; }
+  if (getWorkingFileChoiceObligations(project, rowKeys).invalid) { project.workingFileChoiceLimit = true; return; }
   const records = { ...(state?.records || {}) };
   // Acknowledged receipts may be retired; never discard an unanswered choice.
   if (Object.keys(records).length >= 128) {
@@ -8499,7 +8511,9 @@ function noteWorkingFileChoiceAdmission(project, file, route) {
 // tied to admitted project membership; only acknowledged records can be retired.
 // A legacy overflow or malformed ledger requires an explicit rebuild, never an
 // inferred Keep both. Display at most 128 cards and drain by recorded decisions.
-function getWorkingFileChoiceObligations(project) {
+// `rowKeys` lets a caller that has just computed these rows' keys in the same
+// synchronous pass hand them over. Without it every row's key is computed here.
+function getWorkingFileChoiceObligations(project, rowKeys = null) {
   const state = project?.workingFileChoices;
   let invalid = project?.workingFileChoiceLimit !== undefined && project.workingFileChoiceLimit !== false;
   if (state === undefined) return { invalid, pending: [], blocked: invalid };
@@ -8509,16 +8523,25 @@ function getWorkingFileChoiceObligations(project) {
   const ids = new Set(), byKey = new Map();
   for (const file of project.files || []) {
     if (!isWorkingSourceFile(file) || file.virtual === true) continue;
-    const key = getAssetBaselineSourceRecoveryRouteKey(project, file);
+    const key = rowKeys?.has(file) ? rowKeys.get(file) : getAssetBaselineSourceRecoveryRouteKey(project, file);
     byKey.set(key, byKey.has(key) ? null : file);
   }
   const pending = [];
+  // The records of one large add repeat the same earlier keys. Check each once.
+  const wellFormed = new Set();
+  const isWellFormedKey = value => {
+    if (typeof value !== 'string') return false;
+    if (wellFormed.has(value)) return true;
+    if (!/^[a-f0-9]{64}$/.test(value)) return false;
+    wellFormed.add(value);
+    return true;
+  };
   for (const [key, event] of Object.entries(state.records)) {
     const valid = /^[a-f0-9]{64}$/.test(key) && event && event.version === 1 &&
       typeof event.id === 'string' && event.id.length > 0 && event.id.length <= 64 && !ids.has(event.id) &&
       typeof event.acknowledged === 'boolean' && typeof event.route === 'string' && event.route.length <= 64 &&
-      Array.isArray(event.priorKeys) && event.priorKeys.every(value => typeof value === 'string' &&
-        /^[a-f0-9]{64}$/.test(value) && value !== key) && new Set(event.priorKeys).size === event.priorKeys.length;
+      Array.isArray(event.priorKeys) && event.priorKeys.every(value =>
+        isWellFormedKey(value) && value !== key) && new Set(event.priorKeys).size === event.priorKeys.length;
     if (!valid) { invalid = true; continue; }
     ids.add(event.id);
     if (event.acknowledged) continue;
@@ -8526,7 +8549,7 @@ function getWorkingFileChoiceObligations(project) {
     if (!file) { invalid = true; continue; }
     // Explicit exclusion is a decision about membership. Restoring the source
     // reactivates its unanswered obligation; no silent acknowledgement occurs.
-    if (getWorkingSourceSelection(project, file).state !== 'excluded') pending.push([key, event]);
+    if (getWorkingSourceSelection(project, file, key).state !== 'excluded') pending.push([key, event]);
   }
   return { invalid, pending, blocked: invalid || pending.length > 0 };
 }
@@ -33668,8 +33691,9 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
     return;
   }
 
+  const scannedPath = normalizeTrackedFilePath(filePath);
   const sourceRow = currentProject.files?.find(row => !isScanOnSaveEmbeddedPsdFile(row) &&
-    normalizeTrackedFilePath(row.path) === normalizeTrackedFilePath(filePath));
+    normalizeTrackedFilePath(row.path) === scannedPath);
   const inDesignSourceIdentity = ext === '.indd' ? getExplicitWorkingFileIdentity(currentProject, sourceRow) : null;
   const verificationScan = hasWorkingSourceSelectionState(currentProject) || !!options.workingSourceAttempt || options.verifySelectedSource === true;
   const previousVerification = sourceRow && getWorkingSourceVerification(currentProject, sourceRow);
