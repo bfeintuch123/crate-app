@@ -1356,6 +1356,13 @@ module.exports.__crateMetadataTestHooks = {
       waitForLsofIdle(projectId),
     ]);
   },
+  hasPendingSaveScan(projectId) {
+    return [scanOnSaveTimers, scanOnSavePresentationTimers, scanOnSaveIllustratorTimers]
+      .some(timers => [...timers.keys()].some(key => key.startsWith(projectId + ':')));
+  },
+  async finishSaveScans(projectId) {
+    do { await flushSaveScansForPackage(projectId); } while (this.hasPendingSaveScan(projectId) || runningSaveScans.has(projectId));
+  },
   getWatcherStartupTimer(projectId, kind) {
     return watcherStartupTimers.get(projectId + ':' + kind);
   },
@@ -1786,6 +1793,17 @@ async function emitWatcher(eventName, filePath, ...args) {
   const handler = latestWatcherHandlers()[eventName];
   assert.equal(typeof handler, 'function', `expected ${eventName} watcher handler`);
   await handler(filePath, ...args);
+}
+
+// A save whose scan this test needs finished, without waiting out the save
+// debounce: production's own drain starts the pending scan and waits for every
+// running one. The save must have scheduled a scan, so a check that nothing
+// changed cannot pass because no scan was due. A few tests still emit the save
+// alone and let the real debounce end.
+async function emitSaveAndScan(projectId, filePath) {
+  await emitWatcher('change', filePath);
+  assert.equal(metadataTestHooks.hasPendingSaveScan(projectId), true, `no save scan was scheduled for ${path.basename(filePath)}`);
+  await metadataTestHooks.finishSaveScans(projectId);
 }
 
 async function emitWatcherWithStats(eventName, filePath, stats) {
@@ -3634,7 +3652,7 @@ test('PowerPoint scan-on-save extraction records media provenance without ledger
     }]);
 
     const captured = await captureConsoleDuring(async () => {
-      await emitWatcher('change', pptxPath);
+      await emitSaveAndScan(project.id, pptxPath);
       return waitForProject(
         project.id,
         item => item.files.some(file => file.source === 'scan-on-save-presentation'),
@@ -3658,8 +3676,7 @@ test('PowerPoint scan-on-save extraction records media provenance without ledger
     assert.equal(getProvenanceEdges(fresh, EDGE_TYPES.CONTAINER_EMBEDS_RESOURCE).length, 1);
     assert.equal(getProvenanceEdges(fresh, EDGE_TYPES.RESOURCE_MATERIALIZED_AS_FILE).length, 1);
 
-    await emitWatcher('change', pptxPath);
-    await new Promise(resolve => originalSetTimeout(resolve, 2600));
+    await emitSaveAndScan(project.id, pptxPath);
     fresh = await getProject(project.id);
     assert.equal(fresh.files.filter(file => file.source === 'scan-on-save-presentation').length, 1);
     assert.equal(getProvenanceEdges(fresh, EDGE_TYPES.CONTAINER_EMBEDS_RESOURCE).length, 1);
@@ -3928,7 +3945,7 @@ test('presentation scan-on-save ignores stale cache metadata outside the current
     }]);
 
     const captured = await captureConsoleDuring(async () => {
-      await emitWatcher('change', pptxPath);
+      await emitSaveAndScan(project.id, pptxPath);
       return waitForProject(
         project.id,
         item => item.files.some(file => file.source === 'scan-on-save-presentation' && file.path !== outsidePath),
@@ -3990,7 +4007,7 @@ test('presentation scan-on-save ignores a nested cache symlink without reading i
     }]);
 
     const captured = await captureConsoleDuring(async () => {
-      await emitWatcher('change', pptxPath);
+      await emitSaveAndScan(project.id, pptxPath);
       return waitForProject(
         project.id,
         item => item.files.some(file => file.source === 'scan-on-save-presentation' && file.path !== symlinkPath),
@@ -4057,7 +4074,7 @@ test('presentation scan-on-save ignores an intermediate cache directory symlink'
     }]);
 
     const captured = await captureConsoleDuring(async () => {
-      await emitWatcher('change', pptxPath);
+      await emitSaveAndScan(project.id, pptxPath);
       return waitForProject(
         project.id,
         item => item.files.some(file => file.source === 'scan-on-save-presentation' && file.path !== storedPath),
@@ -4141,7 +4158,7 @@ test('presentation cache read rejects a project-directory swap before touching t
     };
 
     const captured = await captureConsoleDuring(async () => {
-      await emitWatcher('change', pptxPath);
+      await emitSaveAndScan(project.id, pptxPath);
       return waitForProject(
         project.id,
         item => item.files.some(file => file.source === 'scan-on-save-presentation' && file.path !== storedPath),
@@ -4209,8 +4226,7 @@ test('presentation cache write rejects a project-directory swap before writing o
     };
 
     const captured = await captureConsoleDuring(async () => {
-      await emitWatcher('change', pptxPath);
-      await new Promise(resolve => originalSetTimeout(resolve, 2600));
+      await emitSaveAndScan(project.id, pptxPath);
       return getProject(project.id);
     });
     assert.ok(swapped, 'test must replace the cache directory during the file create');
@@ -4268,7 +4284,7 @@ test('presentation cache write failure leaves no unsecured media bytes or projec
     };
 
     const captured = await captureConsoleDuring(async () => {
-      await emitWatcher('change', pptxPath);
+      await emitSaveAndScan(project.id, pptxPath);
       const deadline = Date.now() + 5000;
       while (filePermissionFailures === 0 && Date.now() < deadline) {
         await new Promise(resolve => originalSetTimeout(resolve, 10));
@@ -4318,8 +4334,7 @@ test('presentation scan-on-save rejects symlinked cache root without leaking tar
     }]);
 
     const captured = await captureConsoleDuring(async () => {
-      await emitWatcher('change', pptxPath);
-      await new Promise(resolve => originalSetTimeout(resolve, 2600));
+      await emitSaveAndScan(project.id, pptxPath);
       return getProject(project.id);
     });
 
@@ -4365,8 +4380,7 @@ test('presentation scan-on-save rejects symlinked category cache directory witho
     }]);
 
     const captured = await captureConsoleDuring(async () => {
-      await emitWatcher('change', pptxPath);
-      await new Promise(resolve => originalSetTimeout(resolve, 2600));
+      await emitSaveAndScan(project.id, pptxPath);
       return getProject(project.id);
     });
 
@@ -4412,8 +4426,7 @@ test('presentation scan-on-save rejects symlinked project cache directory withou
     }]);
 
     const captured = await captureConsoleDuring(async () => {
-      await emitWatcher('change', pptxPath);
-      await new Promise(resolve => originalSetTimeout(resolve, 2600));
+      await emitSaveAndScan(project.id, pptxPath);
       return getProject(project.id);
     });
 
@@ -10330,7 +10343,7 @@ test('Keynote scan-on-save extraction records Data media provenance without ledg
     }]);
 
     const captured = await captureConsoleDuring(async () => {
-      await emitWatcher('change', keynotePath);
+      await emitSaveAndScan(project.id, keynotePath);
       return waitForProject(
         project.id,
         item => item.files.some(file => file.source === 'scan-on-save-presentation'),
@@ -10370,8 +10383,7 @@ test('Keynote scan-on-save extraction records Data media provenance without ledg
     assert.equal(materializedEdge.payload.observer.parser, 'keynote-zip-media');
     assert.equal(materializedEdge.payload.internalPath, 'Data/photo-1234.jpeg');
 
-    await emitWatcher('change', keynotePath);
-    await new Promise(resolve => originalSetTimeout(resolve, 2600));
+    await emitSaveAndScan(project.id, keynotePath);
     fresh = await getProject(project.id);
     assert.equal(fresh.files.filter(file => file.source === 'scan-on-save-presentation').length, 1);
     assert.equal(getProvenanceEdges(fresh, EDGE_TYPES.CONTAINER_EMBEDS_RESOURCE).length, 1);
@@ -10450,7 +10462,7 @@ test('Keynote scan-on-save captures distinct pasted images with same cleaned bas
     ]);
 
     const captured = await captureConsoleDuring(async () => {
-      await emitWatcher('change', keynotePath);
+      await emitSaveAndScan(project.id, keynotePath);
       return waitForProject(
         project.id,
         item => item.files.filter(file => file.source === 'scan-on-save-presentation').length === 5,
@@ -11467,7 +11479,7 @@ test('Skip Existing excludes baseline PowerPoint media while later saved media r
       { internalPath: 'ppt/media/image2.png', data: addedMedia },
     ]);
     fs.writeFileSync(sourcePath, 'synthetic PowerPoint container after save');
-    await emitWatcher('change', sourcePath);
+    await emitSaveAndScan(project.id, sourcePath);
     fresh = await waitForProject(
       project.id,
       item => item.files.some(file => (
@@ -22075,6 +22087,7 @@ test('lastused-poll broad discovery outside session scope is quarantined', async
   resetTestHomeWorkspace();
   const filePath = path.join(TEST_HOME, 'Desktop', 'lastused-logo.png');
   fs.writeFileSync(filePath, 'lastused bytes');
+  let spotlightQueries = 0;
 
   setChildProcessHandler(({ kind, command }) => {
     if (kind === 'exec' && command.startsWith('/bin/ps ax')) {
@@ -22084,18 +22097,30 @@ test('lastused-poll broad discovery outside session scope is quarantined', async
       return { stdout: '' };
     }
     if (kind === 'execFile' && command === '/usr/bin/mdfind') {
+      spotlightQueries += 1;
       return { stdout: formatBulkSpotlightOutput([filePath]) };
     }
     return { stdout: '' };
   });
 
-  const project = await createProject('Lastused poll provenance');
-  let fresh = await waitForProject(
-    project.id,
-    item => Object.values((item.liveEvidenceLedger && item.liveEvidenceLedger.candidates) || {})
-      .some(entry => entry.latest && entry.latest.reason === 'broad-observer-outside-session'),
-    12000
-  );
+  // The first poll starts 10 seconds after watching does, and the next one 10
+  // seconds later. Start the first one second in, once the check that a design
+  // app is open has run (it starts after half a second), and run the second by
+  // hand below.
+  const trackedTimeout = global.setTimeout;
+  let project, fresh;
+  try {
+    global.setTimeout = (fn, delay, ...args) => trackedTimeout(fn, delay === 10000 ? 1000 : delay, ...args);
+    project = await createProject('Lastused poll provenance');
+    fresh = await waitForProject(
+      project.id,
+      item => Object.values((item.liveEvidenceLedger && item.liveEvidenceLedger.candidates) || {})
+        .some(entry => entry.latest && entry.latest.reason === 'broad-observer-outside-session'),
+      12000
+    );
+  } finally {
+    global.setTimeout = trackedTimeout;
+  }
   assert.equal(fresh.files.filter(file => file.path === filePath).length, 0);
   assert.equal(fresh.pendingFiles.filter(file => file.path === filePath).length, 0);
   const ignoredEvidence = Object.values((fresh.liveEvidenceLedger && fresh.liveEvidenceLedger.candidates) || {})
@@ -22113,7 +22138,11 @@ test('lastused-poll broad discovery outside session scope is quarantined', async
     'stdout',
   ]);
 
-  await new Promise(resolve => originalSetTimeout(resolve, 10500));
+  await metadataTestHooks.waitForWatcherIdle(project.id);
+  const queriesBefore = spotlightQueries;
+  await runTrackedIntervalCallbacksForDelay(10000);
+  await metadataTestHooks.waitForWatcherIdle(project.id);
+  assert.ok(spotlightQueries > queriesBefore, 'the second poll ran');
   fresh = await getProject(project.id);
   observations = getSessionObservedByMethod(fresh, 'lastused-poll');
   assert.equal(fresh.files.filter(file => file.path === filePath).length, 0);
@@ -23159,8 +23188,7 @@ test('PSD scan-on-save linked asset preserves ledger entry and records one parse
       'scan-on-save-linked'
     );
 
-    await emitWatcher('change', psdPath);
-    await new Promise(resolve => originalSetTimeout(resolve, 2300));
+    await emitSaveAndScan(project.id, psdPath);
     fresh = await getProject(project.id);
     assert.equal(fresh.files.filter(file => file.path === linkedPath).length, 1);
     assert.equal(getProvenanceEdges(fresh, EDGE_TYPES.CONTAINER_REFERENCES_FILE).length, 1);
@@ -23527,7 +23555,7 @@ test('PSD scan-on-save embedded asset preserves ledger entry and records one par
     };
 
     t.diagnostic(JSON.stringify({ milestone: 'accepted-watcher-change-entered', owner: project.id }));
-    await emitWatcher('change', psdPath);
+    await emitSaveAndScan(project.id, psdPath);
     let fresh = await waitForProject(
       project.id,
       item => item.files.some(file => file.source === 'scan-on-save-embedded')
@@ -23549,14 +23577,13 @@ test('PSD scan-on-save embedded asset preserves ledger entry and records one par
       'scan-on-save-embedded'
     );
 
-    await emitWatcher('change', psdPath);
-    await new Promise(resolve => originalSetTimeout(resolve, 2300));
+    await emitSaveAndScan(project.id, psdPath);
     fresh = await getProject(project.id);
     assert.equal(fresh.files.filter(file => file.source === 'scan-on-save-embedded').length, 1);
     assert.equal(getProvenanceEdges(fresh, EDGE_TYPES.CONTAINER_EMBEDS_RESOURCE).length, 1);
 
     currentPsdFixture = { children: [], linkedFiles: [] };
-    await emitWatcher('change', psdPath);
+    await emitSaveAndScan(project.id, psdPath);
     fresh = await waitForProject(
       project.id,
       item => item.files.every(file => file.source !== 'scan-on-save-embedded')
@@ -23567,7 +23594,7 @@ test('PSD scan-on-save embedded asset preserves ledger entry and records one par
       children: [],
       linkedFiles: [{ name: 'embedded-logo.png', data: Buffer.from('recovered embedded bytes') }],
     };
-    await emitWatcher('change', psdPath);
+    await emitSaveAndScan(project.id, psdPath);
     fresh = await waitForProject(
       project.id,
       item => item.files.some(file => file.source === 'scan-on-save-embedded')
@@ -23657,7 +23684,7 @@ test('Added While Working embedded PSD exclusion survives regenerated file IDs o
     };
 
     t.diagnostic(JSON.stringify({ milestone: 'accepted-watcher-change-entered', owner: project.id }));
-    await emitWatcher('change', psdPath);
+    await emitSaveAndScan(project.id, psdPath);
     let fresh = await waitForProject(
       project.id,
       item => item.files.some(file => file.source === 'scan-on-save-embedded')
@@ -23674,8 +23701,7 @@ test('Added While Working embedded PSD exclusion survives regenerated file IDs o
     let workspace = await callIpcRaw('projects:get-asset-workspace', project.id);
     assert.equal(workspace.files.find(file => file.name === 'embedded-logo.png').excluded, true);
 
-    await emitWatcher('change', psdPath);
-    await new Promise(resolve => originalSetTimeout(resolve, 2300));
+    await emitSaveAndScan(project.id, psdPath);
     fresh = await getProject(project.id);
     assert.equal(fresh.files.filter(file => file.source === 'scan-on-save-embedded').length, 1);
     assert.equal(fresh.pendingFiles.some(file => file.source === 'scan-on-save-embedded'), false);
@@ -23712,13 +23738,13 @@ test('PSD scan-on-save missing linked asset does not record parser relationship 
         source: 'manual-browse',
       }],
     });
+    metadataTestHooks.syncAcceptedSourceWatchSubscriptions(project.id);
     currentPsdFixture = {
       children: [{ linkedFile: { fullPath: missingLinkedPath } }],
       linkedFiles: [],
     };
 
-    await emitWatcher('change', psdPath);
-    await new Promise(resolve => originalSetTimeout(resolve, 2300));
+    await emitSaveAndScan(project.id, psdPath);
 
     const fresh = await getProject(project.id);
     assert.equal(fresh.files.length, 1);
@@ -23810,7 +23836,7 @@ test('PSD parser provenance failure does not block scan-on-save capture', async 
     };
 
     t.diagnostic(JSON.stringify({ milestone: 'accepted-watcher-change-entered', owner: project.id, forcedProvenanceFailure: true }));
-    await emitWatcher('change', psdPath);
+    await emitSaveAndScan(project.id, psdPath);
     const fresh = await waitForProject(project.id, item => item.files.length === 2);
 
     const linkedEntry = fresh.files.find(file => file.path === linkedPath);
@@ -27195,7 +27221,7 @@ test('legacy PSD freshness: watched legacy save removing link drops stale proof 
     currentPsdFixture = { children: [], linkedFiles: [] };
     fs.writeFileSync(f.psdSource, 'synthetic PSD bytes, legacy save with link removed');
     const v2Digest = crypto.createHash('sha256').update(fs.readFileSync(f.psdSource)).digest('hex');
-    await emitWatcher('change', f.psdSource);
+    await emitSaveAndScan(f.project.id, f.psdSource);
     await waitForProject(f.project.id, item => Object.values(item.psdExternalLinkProof || {})
       .some(p => p?.status === 'current' && p.sourceFingerprint === v2Digest && (p.requiredReferences || []).length === 0), 4000);
     await metadataTestHooks.waitForWatcherIdle(f.project.id);
@@ -27242,7 +27268,7 @@ test('legacy PSD freshness: watched legacy save keeping link preserves verified 
     currentPsdFixture = { children: [{ linkedFile: { fullPath: f.sharedLink } }], linkedFiles: [] };
     fs.writeFileSync(f.psdSource, 'synthetic PSD bytes, legacy edit keeping shared link');
     const v2Digest = crypto.createHash('sha256').update(fs.readFileSync(f.psdSource)).digest('hex');
-    await emitWatcher('change', f.psdSource);
+    await emitSaveAndScan(f.project.id, f.psdSource);
     await waitForProject(f.project.id, item => Object.values(item.psdExternalLinkProof || {})
       .some(p => p?.status === 'current' && p.sourceFingerprint === v2Digest), 4000);
     await metadataTestHooks.waitForWatcherIdle(f.project.id);
@@ -27301,9 +27327,8 @@ test('legacy PSD freshness: watched legacy save that fails to parse invalidates 
     const beforeReceiptSnapshot = JSON.stringify(f.stored().workingSourceVerification);
     currentPsdFixture = new Error('synthetic corrupt PSD on legacy save');
     fs.writeFileSync(f.psdSource, 'corrupt PSD bytes on legacy save');
-    await emitWatcher('change', f.psdSource);
-    // Immediate stale invalidation during debounce, and remains stale after the 2s save parse fails.
-    await new Promise(resolve => originalSetTimeout(resolve, 2300));
+    await emitSaveAndScan(f.project.id, f.psdSource);
+    // Immediate stale invalidation during debounce, and remains stale after the save parse fails.
     await metadataTestHooks.waitForWatcherIdle(f.project.id);
 
     assert.equal(JSON.stringify(f.stored().workingSourceVerification), beforeReceiptSnapshot,
@@ -27449,8 +27474,7 @@ test('legacy PSD freshness: controls preserve no-prior-receipt isolation and emb
 
     currentPsdFixture = { children: [{ linkedFile: { fullPath: fNoReceipt.sharedLink } }], linkedFiles: [] };
     fs.writeFileSync(fNoReceipt.psdSource, 'legacy save on PSD with no prior receipt');
-    await emitWatcher('change', fNoReceipt.psdSource);
-    await new Promise(resolve => originalSetTimeout(resolve, 2300));
+    await emitSaveAndScan(fNoReceipt.project.id, fNoReceipt.psdSource);
     await metadataTestHooks.waitForWatcherIdle(fNoReceipt.project.id);
 
     assert.equal(Object.prototype.hasOwnProperty.call(fNoReceipt.stored().workingSourceVerification || {}, psdEntryKey), false,
@@ -27722,7 +27746,7 @@ test('legacy PSD freshness: actual embedded output plus retained external link p
     };
     fs.writeFileSync(psdSource, 'synthetic PSD v2 with changed embedded object and kept shared link');
     const v2Digest = crypto.createHash('sha256').update(fs.readFileSync(psdSource)).digest('hex');
-    await emitWatcher('change', psdSource);
+    await emitSaveAndScan(project.id, psdSource);
     await waitForProject(project.id, item => item.psdExternalLinkProof?.[psdKey]?.sourceFingerprint === v2Digest, 4000);
     await metadataTestHooks.waitForWatcherIdle(project.id);
 
@@ -27947,7 +27971,7 @@ test('legacy PSD freshness: non-debounced open PSD re-Watch preserves embedded-o
     };
     fs.writeFileSync(psdSource, 'synthetic PSD v2 with changed embedded object and kept external link');
     const v2Digest = crypto.createHash('sha256').update(fs.readFileSync(psdSource)).digest('hex');
-    await emitWatcher('change', psdSource);
+    await emitSaveAndScan(project.id, psdSource);
     await waitForProject(project.id, item => item.psdExternalLinkProof?.[psdKey]?.sourceFingerprint === v2Digest, 4000);
     await metadataTestHooks.waitForWatcherIdle(project.id);
 
@@ -28145,7 +28169,7 @@ test('legacy PSD freshness: debounced open PSD re-Watch preserves embedded-outpu
     };
     fs.writeFileSync(psdSource, 'synthetic PSD v2 with changed embedded object and kept external link');
     const v2Digest = crypto.createHash('sha256').update(fs.readFileSync(psdSource)).digest('hex');
-    await emitWatcher('change', psdSource);
+    await emitSaveAndScan(project.id, psdSource);
     await waitForProject(project.id, item => item.psdExternalLinkProof?.[psdKey]?.sourceFingerprint === v2Digest, 4000);
     await metadataTestHooks.waitForWatcherIdle(project.id);
 
@@ -28428,7 +28452,7 @@ test('legacy PSD freshness: legacy save writes external refs solely to psdExtern
     // and NEVER re-admit Withheld.png through generic workingSourceVerification ownershipEdges!
     currentPsdFixture = { children: [{ linkedFile: { fullPath: withheldImg } }], linkedFiles: [] };
     fs.writeFileSync(psdSource, 'legacy PSD v2 declaring withheld image');
-    await emitWatcher('change', psdSource);
+    await emitSaveAndScan(project.id, psdSource);
     await waitForProject(project.id, item =>
       (item.psdExternalLinkProof?.[psdKey]?.requiredReferences || []).some(ref => ref.path === withheldImg), 4000);
     await metadataTestHooks.waitForWatcherIdle(project.id);
