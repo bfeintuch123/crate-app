@@ -2280,7 +2280,8 @@ test('projects:create aborts a slow Figma preflight before returning and can ret
   const previousSetTimeout = global.setTimeout;
   global.setTimeout = (callback, delay, ...args) => originalSetTimeout(
     callback,
-    delay === 45_000 ? 5 : delay,
+    // The app sets this timer to the time left, which can already be under 45,000.
+    delay > 44_000 && delay <= 45_000 ? 5 : delay,
     ...args
   );
   try {
@@ -2387,7 +2388,8 @@ test('Figma preflight settles on caller abort when fetch ignores AbortSignal and
   const previousSetTimeout = global.setTimeout;
   global.setTimeout = (callback, delay, ...args) => originalSetTimeout(
     callback,
-    delay === 45_000 ? 5 : delay,
+    // The app sets this timer to the time left, which can already be under 45,000.
+    delay > 44_000 && delay <= 45_000 ? 5 : delay,
     ...args
   );
   const linkRequest = {
