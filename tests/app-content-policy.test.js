@@ -2,6 +2,7 @@
 
 const assert = require('./bounded-assert');
 const { execFileSync } = require('node:child_process');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -286,6 +287,7 @@ test('packaged-content policy accepts the required runtime and dependencies', ()
   const result = inspectAsarEntries([
     '/assets',
     '/renderer',
+    '/renderer/fonts',
     '/parsers',
     '/node_modules',
     '/node_modules/electron-store/index.js',
@@ -328,6 +330,40 @@ test('packaged-content policy rejects internal and sensitive workspace files', (
 test('packaged-content policy fails when a runtime file is absent', () => {
   const result = inspectAsarEntries(REQUIRED_ASAR_ENTRIES.filter(entry => entry !== '/preload.js'));
   assert.deepEqual(result.missingEntries, ['/preload.js']);
+});
+
+test('the window loads nothing from the web, and its bundled fonts are the packaged ones', () => {
+  const renderer = path.join(__dirname, '..', 'renderer');
+  const html = fs.readFileSync(path.join(renderer, 'index.html'), 'utf8').replace(/<!--[\s\S]*?-->/g, '');
+  const css = fs.readFileSync(path.join(renderer, 'styles.css'), 'utf8');
+  // A stylesheet that is slow to arrive holds back the first paint and app.js.
+  const loaded = [...html.matchAll(/<(?:link|script|img)\b[^>]*?\b(?:href|src)="([^"]*)"/g)].map(match => match[1]);
+  assert.deepEqual(loaded, ['styles.css', 'app.js']);
+  assert.ok(html.includes('<link rel="stylesheet" href="styles.css">'));
+  const policy = html.match(/http-equiv="Content-Security-Policy" content="([^"]*)"/)[1];
+  assert.equal(policy.replace(/'sha256-[^']+'/, 'HASH').replace(/ +/g, ' '),
+    "default-src 'self'; script-src 'self' HASH; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self';");
+
+  assert.doesNotMatch(css, /url\(\s*['"]?(?:https?:)?\/\//i);
+  // The font rules, the fonts and their licence, byte for byte as reviewed: a typo in a rule already loses the font.
+  // To change them on purpose, look at the headings in the app first, then update the digest here.
+  const sha256 = data => crypto.createHash('sha256').update(data).digest('hex');
+  assert.equal(sha256(css.slice(0, css.indexOf('/* ===== Reset'))), 'e4ecd593f7c1129eee1e9db41aa1b16925f4b76e35f1cc5bfd87695383a492ea', 'the font rules');
+  assert.equal(css.match(/@font-face/gi).length, 4);
+  // The licence travels with the fonts, and nothing else is in the folder.
+  const digests = {
+    'OFL.txt': '0bb2b43ffd21233963b5d0c0eb6f1abffa776ec53c56131b5818708f2730ffd6',
+    'playfair-display-cyrillic.woff2': 'd7f9db9b1034978ebebdf7312aa4aee55dff3ef6039e7ff71413780bd4a05558',
+    'playfair-display-latin-ext.woff2': '5628567856d60d714e7a35bcac9e3de08b336d63b12138f61b970990a1ee9547',
+    'playfair-display-latin.woff2': '5d91eb5d522a03081946c44c8ca17c902230dfed5f0f9b5014262135d47b15b2',
+    'playfair-display-vietnamese.woff2': '8fa67d5f0ab2a1d0b924729a0411a069b384d7a236edd96a6767ef342a6d048f',
+  };
+  assert.deepEqual(Object.fromEntries(fs.readdirSync(path.join(renderer, 'fonts')).map(name =>
+    [name, sha256(fs.readFileSync(path.join(renderer, 'fonts', name)))])), digests);
+  assert.deepEqual(REQUIRED_ASAR_ENTRIES.filter(entry => entry.startsWith('/renderer/fonts/')).sort(),
+    Object.keys(digests).map(name => `/renderer/fonts/${name}`).sort());
+  assert.deepEqual(inspectAsarEntries([...REQUIRED_ASAR_ENTRIES, '/renderer/fonts', '/renderer/fonts/extra.woff2', '/renderer/fonts/run.js']).disallowedEntries,
+    ['/renderer/fonts/extra.woff2', '/renderer/fonts/run.js']);
 });
 
 test('packaged-content policy rejects traversal-shaped entries', () => {

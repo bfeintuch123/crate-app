@@ -273,7 +273,7 @@ const settleStyles = "document.getAnimations().forEach(animation => animation.fi
 
 test('rendered [+]/[x]: always visible 22px box in a 28px target, no hover title, no clipping or overflow, visible focus ring', { skip, timeout: 90000 }, async () => {
   for (const [width, height, reducedMotion] of [[1100, 760, false], [1440, 900, false], [1100, 760, true], [1440, 900, true]]) {
-    await withPage({ width, height }, async page => {
+    await withPage({ probe: reducedMotion ? 'controls-reduced-motion' : 'controls', width, height }, async page => {
       await page.emulateReducedMotion(reducedMotion);
       assert.equal(await page.evaluate("matchMedia('(prefers-reduced-motion: reduce)').matches"), reducedMotion);
       await start(page, ['Alpha.png', 'Beta.png']);
@@ -348,7 +348,7 @@ test('rendered [+]/[x]: always visible 22px box in a 28px target, no hover title
 });
 
 test('keyboard: Tab reaches every [+], [x] and batch button; Enter and Space press them; focus moves to the next row, then the heading, never <body>', { skip, timeout: 60000 }, async () => {
-  await withPage({}, async page => {
+  await withPage({ probe: 'keyboard' }, async page => {
     await start(page, ['Alpha.png', 'Beta.png', 'Gamma.png']);
     await page.evaluate("document.querySelector('#asset-review-search').focus()");
     const reached = new Set();
@@ -411,7 +411,7 @@ test('keyboard: Tab reaches every [+], [x] and batch button; Enter and Space pre
 });
 
 test('in flight: row, record and batch controls are disabled, double clicks are ignored, and all re-enable after success or failure', { skip, timeout: 60000 }, async () => {
-  await withPage({}, async page => {
+  await withPage({ probe: 'in-flight' }, async page => {
     await start(page, ['Alpha.png', 'Beta.png', 'Gamma.png', 'Delta.png', 'Epsilon.png']);
     await click(page, 'Exclude Alpha.png'); await idle(page);
     await click(page, 'Exclude Beta.png'); await idle(page);
@@ -483,7 +483,7 @@ test('in flight: row, record and batch controls are disabled, double clicks are 
 
 test('Needs Save alert: thin amber box at the top of Needs Review, one line at 1100x760, hidden with its section, gone when no Needs Save row remains', { skip, timeout: 60000 }, async () => {
   for (const [width, height] of [[1100, 760], [1440, 900]]) {
-    await withPage({ width, height }, async page => {
+    await withPage({ probe: 'needs-save', width, height }, async page => {
       // The bootstrap always adds Saved.png as a Needs Save row observed in InDesign.
       await start(page, ['Alpha.png']);
       await page.evaluate(settleStyles);
@@ -533,7 +533,7 @@ test('Needs Save alert: thin amber box at the top of Needs Review, one line at 1
 });
 
 test('virtual list boundary and filtered views: one call per key, focus follows to the next row, the filtered last row and remembered rows fall back to a heading', { skip, timeout: 120000 }, async () => {
-  await withPage({}, async page => {
+  await withPage({ probe: 'virtual-list' }, async page => {
     const names = Array.from({ length: 40 }, (_, index) => `Asset_${String(index + 1).padStart(2, '0')}.png`);
     await start(page, names);
     const mounted = await page.evaluate("document.querySelectorAll('#pending-file-list .pending-file').length");
@@ -580,7 +580,7 @@ test('virtual list boundary and filtered views: one call per key, focus follows 
 });
 
 test('remembered-record [+]: disabled across a refresh while held, refused accept re-enables it with the exact message', { skip, timeout: 60000 }, async () => {
-  await withPage({}, async page => {
+  await withPage({ probe: 'remembered-record' }, async page => {
     await start(page, ['Alpha.png', 'Beta.png', 'Gamma.png']);
     await click(page, 'Exclude Alpha.png'); await idle(page);
     await click(page, 'Exclude Beta.png'); await idle(page);
@@ -863,7 +863,7 @@ async function assertSettledFocus(page, expectedMessage) {
 }
 
 test('Package Review font rows: keyboard Exclude, Include and licence confirmation; one call per press; disabled in flight; visible at 1100x760', { skip, timeout: 60000 }, async () => {
-  await withPage({ width: 1100, height: 760 }, async page => {
+  await withPage({ probe: 'font-rows', width: 1100, height: 760 }, async page => {
     await start(page, []);
     assert.equal(await page.evaluate('showPackageModal({ runPreScan: false })'), true, 'Package Review opens through the renderer');
     await idle(page);
