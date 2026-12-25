@@ -32,6 +32,7 @@ try {
           figmaPackageTransferBlocks.clear();
           figmaScanStateMemoryRows.clear();
         },
+        clearDeferredLinks: clearFigmaDeferredUrlCache,
         forgetFacts: dropFigmaFacts,
         onceReadNumbered(id, fn) {
           const { set } = figmaWrittenReadSequences;
@@ -71,7 +72,7 @@ try {
 } finally {
   Module.prototype._compile = compile;
 }
-const { busy, scheduler, pendingScan, forgetSummaries, restart, forgetFacts, onceReadNumbered, keptDocument,
+const { busy, scheduler, pendingScan, forgetSummaries, restart, clearDeferredLinks, forgetFacts, onceReadNumbered, keptDocument,
   clearRequestState, reconnectDuringDiscovery, resetUsage, stateStore, projectStore } = globalThis.__figmaReliability;
 delete globalThis.__figmaReliability;
 const { FigmaParser, configureFigmaStreamReaderLauncher } = require('../parsers/figma');
@@ -2506,6 +2507,228 @@ for (const n of [0, 1]) {
     await hydrate(id);
     assert.deepEqual(api.requests.slice(again).map(r => r.kind), ['meta']);
     await checkPackage(id, api, ['41:1', '41:2']);
+  });
+}
+
+// Hold the export response, not the clock. A serial photo-first transfer
+// would finish before the request, a render-first one could never drain.
+for (const n of [1, 0]) {
+  for (const mode of ['fresh', 'restart', 'bulk edit']) {
+    test(`mixed Package overlaps photos and exports: ${n ? page : full} ${mode}`, async () => {
+      const api = exportFixture();
+      const addPhotos = count => {
+        for (let i = 0; i < count; i++) api.add(1, 'Placed ' + i);
+      };
+      if (mode !== 'bulk edit') addPhotos(8);
+      const id = await create(api, n);
+      await include(id);
+      await idle(id);
+      if (mode === 'bulk edit') {
+        addPhotos(51);
+        api.advance();
+      } else if (mode === 'restart') {
+        restart();
+        clearDeferredLinks();
+      }
+      const photos = api.expected();
+      const start = api.requests.length;
+      const render = gate();
+      let rendering = false, completed = 0, active = 0, peak = 0, overlap = 0;
+      api.intercept = async request => {
+        if (request.kind === 'render') {
+          rendering = true;
+          await render.promise;
+          rendering = false;
+        } else if (request.kind === 'cdn') {
+          peak = Math.max(peak, ++active);
+          await new Promise(resolve => setImmediate(resolve));
+          active--;
+          if (photos.includes(request.ref)) {
+            completed++;
+            if (rendering) overlap++;
+          }
+        }
+        return 200;
+      };
+      const scan = preScan(id);
+      try {
+        await waitFor(() => rendering, 'the export lookup never started');
+        await waitFor(() => completed === photos.length, 'ready photos waited for the export links');
+        assert.equal(overlap, photos.length, 'photos drained before the export lookup');
+        exact(downloads(api.requests.slice(start)), photos, 'only placed photos while Figma renders');
+        assert.ok(h.sfi().maps().transferBlocks.has(id));
+      } finally {
+        render.release();
+        await scan;
+        await idle(id);
+      }
+      assert.equal((await scan).error, undefined);
+      const requests = api.requests.slice(start);
+      assert.ok(peak <= 4);
+      assert.deepEqual(requests.filter(r => r.kind === 'render').map(r => r.renderVersion), [String(api.snapshot().version)]);
+      assert.equal(requests.filter(r => r.kind === 'images').length, mode === 'fresh' ? 0 : 1);
+      const expected = [...photos, '41:1', '41:2'];
+      exact(downloads(requests), expected, 'each download once');
+      await checkPackage(id, api, expected);
+      const again = api.requests.length;
+      await hydrate(id);
+      assert.deepEqual(api.requests.slice(again).map(r => r.kind), ['meta']);
+    });
+  }
+}
+
+test('mixed Package reports progress and refuses Review while exports are pending', async () => {
+  const api = exportFixture();
+  const photo = api.add(1, 'Placed');
+  const id = await create(api, 1);
+  await include(id);
+  await idle(id);
+  const render = gate();
+  const start = api.requests.length;
+  const messages = h.rendererMessages.length;
+  api.intercept = async request => {
+    if (request.kind === 'meta') elapsed += 11000; // exhaust the first wait slice
+    if (request.kind === 'render') await render.promise;
+    return 200;
+  };
+  try {
+    const first = await preScan(id);
+    assert.equal(first.figmaImport?.outcome, 'running');
+    assert.equal(first.figmaImport.total, 3);
+    await waitFor(() => h.rendererMessages.slice(messages).some(m =>
+      m.channel === 'figma:scan-progress' && m.data.phase === 'importing' &&
+      m.data.current === 1 && m.data.total === 3), 'finished photo did not count during the render');
+    const review = await callIpcRaw('projects:prepare-package-review', id);
+    assert.equal(review.token, undefined);
+    assert.ok(review.error);
+    exact(downloads(api.requests.slice(start)), [photo], 'only the photo is available');
+  } finally {
+    render.release();
+    await idle(id);
+    api.intercept = null;
+  }
+  await checkPackage(id, api, [photo, '41:1', '41:2']);
+});
+
+test('mixed Package retries only the failed photo when both exports are verified', async () => {
+  const api = exportFixture();
+  const photo = api.add(1, 'Placed');
+  const id = await create(api, 1);
+  await include(id);
+  api.intercept = r => r.kind === 'cdn' && r.ref === photo ? 403 : 200;
+  assert.ok((await preScan(id)).error);
+  await idle(id);
+  assert.equal((await callIpcRaw('projects:prepare-package-review', id)).token, undefined);
+  const again = api.requests.length;
+  api.intercept = null;
+  await hydrate(id);
+  assert.deepEqual(api.requests.slice(again).map(r => r.kind), ['meta', 'cdn']);
+  await checkPackage(id, api, [photo, '41:1', '41:2']);
+});
+
+// Expiry in the first batch must not race a rejected token or a cooldown
+// from the render lookup. The render rows are beyond that batch.
+for (const code of [200, 401, 429]) {
+  test(`mixed Package serializes an expired photo with render status ${code}`, async t => {
+    t.after(() => clearRequestState());
+    const api = exportFixture();
+    for (let i = 0; i < 26; i++) api.add(1, 'Placed ' + i);
+    const id = await create(api, 1);
+    await include(id);
+    await idle(id);
+    const start = api.requests.length;
+    const render = gate();
+    let rendering = false, expired = false, earlyRefresh = false;
+    api.intercept = async request => {
+      if (request.kind === 'render') {
+        rendering = true;
+        await render.promise;
+        rendering = false;
+        return code;
+      }
+      if (request.kind === 'images' && rendering) earlyRefresh = true;
+      if (request.kind === 'cdn' && !expired) {
+        expired = true;
+        return 403;
+      }
+      return 200;
+    };
+    const scan = preScan(id);
+    try {
+      await waitFor(() => rendering && expired, 'the photo did not expire during the render');
+      await waitFor(() => downloads(api.requests.slice(start)).length >= 25, 'the photo batch stalled');
+    } finally {
+      render.release();
+    }
+    const result = await scan;
+    await idle(id);
+    const requests = api.requests.slice(start);
+    assert.equal(earlyRefresh, false);
+    assert.equal(requests.filter(r => r.kind === 'images').length, code === 200 ? 1 : 0);
+    assert.equal(requests.filter(r => r.kind === 'render').length, 1);
+    if (code === 200) {
+      assert.equal(result.error, undefined);
+      assert.equal(downloads(requests).length, 29);
+    } else {
+      assert.match(result.error, /could not securely retrieve/i);
+      assert.equal((await callIpcRaw('projects:prepare-package-review', id)).token, undefined);
+      if (code === 429) elapsed += 31000;
+      api.intercept = null;
+      await hydrate(id);
+    }
+    await checkPackage(id, api, [...api.expected(), '41:1', '41:2']);
+  });
+}
+
+for (const change of ['pause', 'account', 'relink', 'edit', 'exclude']) {
+  test(`mixed Package during overlapping requests: ${change}`, async () => {
+    const api = exportFixture();
+    const photo = api.add(1, 'Placed');
+    const id = await create(api, 1);
+    await include(id);
+    await idle(id);
+    const start = api.requests.length;
+    const hold = gate();
+    const signals = [];
+    api.intercept = async (request, options) => {
+      if (request.kind === 'render' || (request.kind === 'cdn' && request.ref === photo)) {
+        signals.push(options.signal);
+        await hold.promise;
+      }
+      return 200;
+    };
+    const scan = preScan(id);
+    try {
+      await waitFor(() => signals.length === 2, 'both transfers must start');
+      if (change === 'pause') await callIpcRaw('projects:pause', id);
+      if (change === 'account') h.bumpAccountGeneration();
+      if (change === 'relink') await setLink(id, 2);
+      if (change === 'edit') {
+        api.advance();
+        scheduler.resetBudget();
+        scheduler.fire();
+        await waitFor(() => !scheduler.entry(id)?.running, 'the edit check did not finish');
+      }
+      if (change === 'exclude') {
+        const icon = stored(id).files.find(f => f.figmaNodeId === '41:2');
+        await callIpc('projects:remove-file', id, icon.fileId);
+      } else {
+        assert.ok(signals.every(signal => signal.aborted), 'both requests must be cancelled');
+      }
+    } finally {
+      hold.release();
+      if (change === 'account') await assert.rejects(scan, /Sign in to Crate/);
+      else await scan;
+      await idle(id);
+    }
+    api.intercept = null;
+    if (change === 'exclude') {
+      await checkPackage(id, api, [photo, '41:1']);
+    } else {
+      exact(downloads(api.requests.slice(start)), [photo], 'no export after cancellation');
+      assert.ok(stored(id).files.every(file => file.source !== 'figma-auto' || !file.path));
+      if (change !== 'relink') assert.equal((await callIpcRaw('projects:prepare-package-review', id)).token, undefined);
+    }
   });
 }
 
