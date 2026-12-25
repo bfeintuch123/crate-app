@@ -662,7 +662,7 @@ function summarizeFigmaDocument(slimRoot, scopeEntry = null, limits = FIGMA_READ
       warning: scope.warning,
       statusReason: scope.statusReason,
     },
-    version: typeof slimRoot.version === 'string' || typeof slimRoot.version === 'number' ? String(slimRoot.version) : null,
+    version: typeof slimRoot.version === 'string' ? slimRoot.version : null,
     imageRefs: [],
     refNames: {},
     imageNodeIds: [],
@@ -740,6 +740,7 @@ function summarizeFigmaNodesEnvelope(slimRoot, lookupIds, limits = FIGMA_READER_
   if (imageRefs.size > limits.maxImageRefs) throw new FigmaReaderError('too-large');
   return {
     envelope: 'nodes',
+    version: typeof slimRoot.version === 'string' ? slimRoot.version : null,
     foundIds,
     absentIds,
     remoteIds: Array.from(remoteIds),
