@@ -15,12 +15,19 @@
 // hook runs. The temp directory is removed by a top-level after() hook, with a
 // process 'exit' fallback.
 //
+// On a GitHub runner the test files of one job share one build: the first file
+// to need it compiles, the others wait for that result (shareOneBuild). The
+// build lives in RUNNER_TEMP, which belongs to that job alone and is emptied
+// with it. Everywhere else, and whenever sharing does not work out, each file
+// compiles its own copy.
+//
 // It does nothing (and changes nothing) when:
 //   - not macOS arm64, or /usr/bin/swiftc is missing;
 //   - CRATE_DISABLE_NATIVE_HELPER=1;
 //   - native/bin/crate-helper already exists (a developer build wins);
 //   - CRATE_NATIVE_HELPER_PATH already names an executable file.
 
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -28,6 +35,8 @@ const { after } = require('node:test');
 
 const ROOT = path.join(__dirname, '..');
 const DEV_BINARY_PATH = path.join(ROOT, 'native', 'bin', 'crate-helper');
+const SHARED_BUILD_WAIT_MS = 4 * 60 * 1000;
+const SHARED_BUILD_POLL_MS = 100;
 
 function isExecutableRegularFile(candidatePath) {
   if (typeof candidatePath !== 'string' || !path.isAbsolute(candidatePath)) return false;
@@ -79,6 +88,58 @@ function compileIntoPrivateTempDir({ compile, sources }) {
   return { directory, binaryPath };
 }
 
+function sharedBuildRoot(env = process.env) {
+  return env.GITHUB_ACTIONS === 'true' && path.isAbsolute(env.RUNNER_TEMP || '') ? env.RUNNER_TEMP : null;
+}
+
+function processIsAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === 'EPERM';
+  }
+}
+
+// One build for every process of the job that asks for the same sources. Creating
+// the directory decides who compiles; the finished build is renamed into place,
+// so another process sees a whole file or none. Returns null when there is no
+// shared build to use (the compile failed, its process died, or it takes too
+// long); the caller then compiles its own copy.
+function shareOneBuild({ root, compile, sources, waitMs = SHARED_BUILD_WAIT_MS }) {
+  const digest = crypto.createHash('sha256');
+  for (const name of Object.keys(sources).sort()) digest.update(`${name}\0${sources[name].length}\0`).update(sources[name]);
+  const directory = path.join(root, `crate-native-helper-test-${digest.digest('hex')}`);
+  const binaryPath = path.join(directory, 'crate-helper');
+  const ownerPath = path.join(directory, 'owner');
+  const failedPath = path.join(directory, 'failed');
+  try {
+    fs.mkdirSync(directory, { mode: 0o700 });
+  } catch (error) {
+    if (error.code !== 'EEXIST') return null;
+    const deadline = Date.now() + waitMs;
+    while (Date.now() < deadline) {
+      if (isExecutableRegularFile(binaryPath)) return { directory, binaryPath };
+      if (fs.existsSync(failedPath)) return null;
+      const owner = Number(fs.existsSync(ownerPath) && fs.readFileSync(ownerPath, 'utf8'));
+      if (owner > 0 && !processIsAlive(owner)) return isExecutableRegularFile(binaryPath) ? { directory, binaryPath } : null;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, SHARED_BUILD_POLL_MS);
+    }
+    return null;
+  }
+  fs.writeFileSync(ownerPath, String(process.pid), { flag: 'wx', mode: 0o600 });
+  const bytes = compile(sources);
+  if (!Buffer.isBuffer(bytes) || bytes.length === 0) {
+    fs.writeFileSync(failedPath, '', { mode: 0o600 });
+    return null;
+  }
+  const partialPath = path.join(directory, 'partial');
+  fs.writeFileSync(partialPath, bytes, { flag: 'wx', mode: 0o755 });
+  fs.chmodSync(partialPath, 0o755);
+  fs.renameSync(partialPath, binaryPath);
+  return { directory, binaryPath };
+}
+
 function provideNativeHelperTestBinary() {
   const plan = planNativeHelperTestBinary();
   if (plan.action !== 'compile') return { ...plan, compiled: false, directory: null };
@@ -91,6 +152,12 @@ function provideNativeHelperTestBinary() {
     path.join(ROOT, ...NATIVE_HELPER_SOURCE_DIR.split('/')),
     NATIVE_HELPER_SOURCE_FILES
   );
+  const root = sharedBuildRoot();
+  const shared = root && shareOneBuild({ root, compile: compileNativeHelper, sources });
+  if (shared) {
+    process.env.CRATE_NATIVE_HELPER_PATH = shared.binaryPath;
+    return { action: 'shared', compiled: false, ...shared };
+  }
   const built = compileIntoPrivateTempDir({ compile: compileNativeHelper, sources });
   if (!built) return { action: 'none', reason: 'swiftc compile failed', compiled: false, directory: null };
   process.env.CRATE_NATIVE_HELPER_PATH = built.binaryPath;
@@ -126,4 +193,6 @@ module.exports = {
   ensureNativeHelperTestBinary,
   isExecutableRegularFile,
   planNativeHelperTestBinary,
+  shareOneBuild,
+  sharedBuildRoot,
 };
