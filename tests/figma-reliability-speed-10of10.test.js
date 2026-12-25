@@ -2795,6 +2795,131 @@ for (const change of ['pause', 'account', 'relink', 'edit', 'exclude']) {
   });
 }
 
+// One signed URL per render request. Only the response bytes can be
+// packaged. The first Package click must exhaust the usual CDN retries.
+async function interruptExport(api, id, { reset = false, betweenPolls = false } = {}) {
+  let generation = 0;
+  const render = api.render;
+  api.render = ids => {
+    generation++;
+    return Object.fromEntries(Object.entries(render(ids)).map(([node, url]) =>
+      [node, url + '?synthetic-export=' + generation]));
+  };
+  const start = api.requests.length;
+  api.intercept = r => {
+    if (betweenPolls && r.kind === 'meta') elapsed += 11000;
+    if (r.kind !== 'cdn' || r.ref !== '41:1') return 200;
+    if (reset) throw Object.assign(new Error('synthetic reset'), { code: 'ECONNRESET' });
+    return 503;
+  };
+  const failure = await preScan(id);
+  await idle(id);
+  api.intercept = null;
+  if (betweenPolls) assert.equal(failure.figmaImport?.outcome, 'running');
+  else assert.match(failure.error, /could not securely retrieve/i);
+  assert.equal(downloads(api.requests.slice(start)).filter(ref => ref === '41:1').length, 3);
+  assert.equal((await callIpcRaw('projects:prepare-package-review', id)).token, undefined);
+  assert.doesNotMatch(JSON.stringify([failure, stored(id), h.rendererMessages]), /synthetic-export=/);
+}
+
+for (const n of [1, 0]) {
+  test(`Package recovery resumes only the interrupted PNG after a live check: ${n ? page : full}`, async () => {
+    const api = exportFixture();
+    const photo = api.add(1, 'Placed');
+    const id = await create(api, n);
+    await include(id);
+    await interruptExport(api, id, { reset: !n });
+    const start = api.requests.length;
+    await hydrate(id);
+    const retry = api.requests.slice(start);
+    assert.deepEqual(retry.map(r => r.kind), ['meta', 'cdn']);
+    assert.deepEqual(downloads(retry), ['41:1']);
+    await checkPackage(id, api, [photo, '41:1', '41:2']);
+    assert.doesNotMatch(JSON.stringify([stored(id), h.rendererMessages]), /synthetic-export=/);
+  });
+}
+
+for (const change of ['expired', 'edit', 'same version edit', 'account', 'reconnect', 'scope', 'failed check', 'exclude', 'between polls']) {
+  test(`Package recovery discards the interrupted PNG: ${change}`, async () => {
+    const api = exportFixture();
+    const id = await create(api, 1);
+    await include(id);
+    await interruptExport(api, id, { betweenPolls: change === 'between polls' });
+    if (change === 'expired') elapsed += 61000;
+    if (change === 'edit') {
+      api.advance();
+      const bytes = png('Changed logo', 8);
+      api.assets.set('41:1', { name: 'Logo', bytes, hash: sha(bytes) });
+    }
+    if (change === 'same version edit') {
+      api.advance();
+      api.rewind(); // Same version number, later modification time.
+    }
+    if (change === 'account') h.bumpAccountGeneration();
+    if (change === 'reconnect') reconnectDuringDiscovery(id, () => {});
+    if (change === 'scope') {
+      await setLink(id, 0);
+      await idle(id);
+    }
+    if (change === 'failed check') {
+      const before = api.requests.length;
+      api.intercept = () => 500;
+      assert.ok((await preScan(id)).error);
+      assert.deepEqual(downloads(api.requests.slice(before)), [], 'no transfer without fresh access');
+      api.intercept = null;
+    }
+    if (change === 'exclude') {
+      const icon = stored(id).files.find(f => f.figmaNodeId === '41:2');
+      await callIpc('projects:remove-file', id, icon.fileId);
+    }
+    const start = api.requests.length;
+    await hydrate(id);
+    const requests = api.requests.slice(start);
+    const lookup = requests.findIndex(r => r.kind === 'render' && r.ids.split(',').includes('41:1'));
+    assert.ok(lookup >= 0 && lookup < requests.findIndex(r => r.ref === '41:1'), 'fresh render before CDN');
+    await checkPackage(id, api, change === 'exclude' ? ['41:1'] : ['41:1', '41:2']);
+  });
+}
+
+test('Package recovery replaces a rejected retry URL with one freshly pinned render', async () => {
+  const api = exportFixture();
+  const id = await create(api, 1);
+  await include(id);
+  await interruptExport(api, id);
+  const start = api.requests.length;
+  let rejected = false;
+  api.intercept = r => {
+    if (r.kind === 'cdn' && !rejected) {
+      rejected = true;
+      return 403;
+    }
+    return 200;
+  };
+  await hydrate(id);
+  const retry = api.requests.slice(start);
+  assert.deepEqual(retry.map(r => r.kind), ['meta', 'cdn', 'render', 'cdn']);
+  assert.equal(retry[2].ids, '41:1');
+  assert.equal(retry[2].renderVersion, String(api.snapshot().version));
+  await checkPackage(id, api, ['41:1', '41:2']);
+});
+
+test('Package recovery never carries the same interrupted PNG into a third click', async () => {
+  const api = exportFixture();
+  const id = await create(api, 1);
+  await include(id);
+  await interruptExport(api, id);
+  const start = api.requests.length;
+  api.intercept = r => r.kind === 'cdn' ? 503 : 200;
+  assert.match((await preScan(id)).error, /could not securely retrieve/i);
+  assert.deepEqual(api.requests.slice(start).map(r => r.kind), ['meta', 'cdn', 'cdn', 'cdn']);
+  assert.equal((await callIpcRaw('projects:prepare-package-review', id)).token, undefined);
+  api.intercept = null;
+  const final = api.requests.length;
+  await hydrate(id);
+  assert.deepEqual(api.requests.slice(final).map(r => r.kind), ['meta', 'render', 'cdn']);
+  await checkPackage(id, api, ['41:1', '41:2']);
+});
+
 test('P0 a changed mixed page refreshes only included exports and never falls back to stale bytes', async () => {
   const api = exportFixture();
   const id = await create(api, 1);

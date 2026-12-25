@@ -431,6 +431,131 @@ test('a prefetched image ref whose URL expires gets one refresh for the same ref
   }
 });
 
+test('Package recovery shares one expiry map across batches without retiring omitted or unrelated photos', async () => {
+  const rows = Array.from({ length: 51 }, (_, i) => ({ ref: 'r' + i, name: 'Shot ' + i }));
+  const refs = Object.fromEntries(rows.map(row => [row.ref, pngBytes(row.ref)]));
+  refs.unselected = pngBytes('unselected');
+  const fake = server({
+    refs,
+    script(kind, key, attempt, path) {
+      // The initial response has already been built. Only the first link
+      // for r26 works, and the next map omits it entirely.
+      if (kind === 'images') fake.omit = ['r26'];
+      if (kind === 'cdn' && key !== 'r26' && path.endsWith('/v1.png')) return key === 'r0' ? 410 : 403;
+    },
+  });
+  h.setFetchHandler(fake.fetch);
+  const { id, records } = await projectWithDeferredRows(rows);
+  const result = await runHydration(id, records);
+  assert.equal(result.kind, 'hydrated');
+  assert.equal(result.hydratedCount, rows.length);
+  assert.equal(count(fake.requests, 'images'), 2, 'initial lookup plus one file-wide recovery');
+  assert.equal(count(fake.requests, 'cdn'), 51 + 25, 'only the first batch used stale links');
+  assert.equal(count(fake.requests, 'cdn', 'unselected'), 0);
+  assert.ok(fake.requests.some(r => r.key === 'r26/v1.png'));
+  assert.ok(fake.requests.some(r => r.key === 'r50/v2.png'));
+  for (const row of h.readStoredProjectIndependently(id).files) {
+    assert.equal(sha(fs.readFileSync(row.path)), sha(refs[row.figmaImageRef]));
+  }
+});
+
+test('Package recovery keeps working photo links when the shared image map fails', async () => {
+  const rows = Array.from({ length: 26 }, (_, i) => ({ ref: 'r' + i, name: 'Shot ' + i }));
+  const refs = Object.fromEntries(rows.map(row => [row.ref, pngBytes(row.ref)]));
+  const fake = server({
+    refs,
+    script(kind, key, attempt) {
+      if (kind === 'images' && attempt > 1) return 500;
+      if (kind === 'cdn' && key === 'r0') return 403;
+    },
+  });
+  h.setFetchHandler(fake.fetch);
+  const { id, records } = await projectWithDeferredRows(rows);
+  const result = await runHydration(id, records);
+  assert.equal(result.reason, 'transfer-failed');
+  assert.deepEqual(result.unavailableAssets, []);
+  assert.equal(count(fake.requests, 'images'), 2);
+  assert.equal(storedRow(id, 'r0').figmaBytesDeferred, true);
+  assert.equal(sha(fs.readFileSync(storedRow(id, 'r25').path)), sha(refs.r25));
+});
+
+test('Package recovery falls back to a working original when a sibling replacement is rejected', async () => {
+  const rows = Array.from({ length: 26 }, (_, i) => ({ ref: 'r' + i, name: 'Shot ' + i }));
+  const refs = Object.fromEntries(rows.map(row => [row.ref, pngBytes(row.ref)]));
+  const fake = server({
+    refs,
+    script(kind, key, attempt, path) {
+      if (path === 'r0/v1.png') return 403;
+      if (path === 'r25/v2.png') return 404;
+    },
+  });
+  h.setFetchHandler(fake.fetch);
+  const { id, records } = await projectWithDeferredRows(rows);
+  assert.equal((await runHydration(id, records)).kind, 'hydrated');
+  assert.equal(count(fake.requests, 'images'), 2);
+  assert.deepEqual(fake.requests.filter(r => r.key.startsWith('r25/')).map(r => r.key), ['r25/v2.png', 'r25/v1.png']);
+  assert.equal(sha(fs.readFileSync(storedRow(id, 'r25').path)), sha(refs.r25));
+});
+
+test('Package recovery preserves the original link when a carried photo gets a second shared refresh', async () => {
+  const rows = Array.from({ length: 27 }, (_, i) => ({ ref: 'r' + i, name: 'Shot ' + i }));
+  const refs = Object.fromEntries(rows.map(row => [row.ref, pngBytes(row.ref)]));
+  const fake = server({
+    refs,
+    script(kind, key, attempt, path) {
+      if (path === 'r0/v1.png') return 403; // Batch one supplies v2 to the remaining photos.
+      if (path === 'r25/v2.png' || path === 'r25/v1.png') return 410; // Batch two requests v3.
+      if (key !== 'r26') return;
+      if (attempt === 1) return new FigmaNetworkError('aggregate-limit');
+      // Only the original link works when the carried photo resumes.
+      if (path === 'r26/v3.png' || path === 'r26/v2.png') return 403;
+      if (path === 'r26/v4.png') return 410;
+    },
+  });
+  h.setFetchHandler(fake.fetch);
+  const { id, records } = await projectWithDeferredRows(rows);
+  const result = await runHydration(id, records);
+  const row = storedRow(id, 'r26');
+  assert.equal(row.figmaAssetUnavailable, undefined);
+  assert.equal(row.figmaBytesDeferred, undefined);
+  assert.equal(result.kind, 'hydrated');
+  assert.equal(result.hydratedCount, rows.length);
+  assert.equal(count(fake.requests, 'images'), 3);
+  const paths = fake.requests.filter(r => r.key.startsWith('r26/')).map(r => r.key);
+  assert.deepEqual(paths, ['r26/v2.png', 'r26/v3.png', 'r26/v1.png']);
+  assert.equal(sha(fs.readFileSync(row.path)), sha(refs.r26));
+});
+
+test('Package recovery gives photos one grouped refresh when both the shared and original links fail', async () => {
+  const rows = Array.from({ length: 29 }, (_, i) => ({ ref: 'r' + i, name: 'Shot ' + i }));
+  const refs = Object.fromEntries(rows.map(row => [row.ref, pngBytes(row.ref)]));
+  const originals = { r25: 410, r26: 403, r27: 410, r28: 404 };
+  const fake = server({
+    refs,
+    script(kind, key, attempt, path) {
+      if (path === 'r0/v1.png') return 410; // The first batch refreshes the map.
+      if (kind !== 'cdn' || !originals[key]) return;
+      if (path.endsWith('/v2.png')) return 403;
+      if (path.endsWith('/v1.png')) return originals[key];
+      if (key === 'r27' || key === 'r28') return 403; // Still transient on the last attempt.
+    },
+  });
+  h.setFetchHandler(fake.fetch);
+  const { id, records } = await projectWithDeferredRows(rows);
+  const result = await runHydration(id, records);
+  assert.equal(result.reason, 'transfer-failed');
+  assert.deepEqual(result.unavailableAssets, []);
+  assert.equal(count(fake.requests, 'images'), 3, 'initial map and one refresh per affected batch');
+  for (const ref of Object.keys(originals)) {
+    const paths = fake.requests.filter(r => r.key.startsWith(ref + '/')).map(r => r.key);
+    assert.deepEqual(paths, [2, 1, 3].map(v => ref + '/v' + v + '.png'));
+    const row = storedRow(id, ref);
+    assert.equal(row.figmaAssetUnavailable, undefined);
+    if (ref === 'r27' || ref === 'r28') assert.equal(row.figmaBytesDeferred, true);
+    else assert.equal(sha(fs.readFileSync(row.path)), sha(refs[ref]));
+  }
+});
+
 test('a refreshed image ref URL that also fails 410 or 404 is unavailable, with no loop', async () => {
   for (const [first, second] of [[410, 410], [403, 404], [410, 404]]) {
     const fake = server({ refs: { refU1: pngBytes('refU1') }, script: (kind, key, attempt) => kind === 'cdn' ? (attempt === 1 ? first : second) : undefined });
