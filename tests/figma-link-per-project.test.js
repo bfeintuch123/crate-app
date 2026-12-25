@@ -392,6 +392,7 @@ const electronStub = {
 };
 setStub('electron', () => electronStub);
 
+const { projectStatusLookup } = require('./fake-store-status');
 // In-memory electron-store double.
 const fakeStoreSetHistory = [];
 // PR-4: the 10k import test turns the deep-copied write history off.
@@ -455,6 +456,9 @@ class FakeStore {
         },
       ];
     }
+    // As on the app's SQLite store, a currency check looks up one status
+    // instead of reading and normalizing every stored project.
+    this.getProjectStatusById = projectStatusLookup(() => this.data.projects);
     fakeStoreInstance = this;
   }
   get(key, fallback) {
