@@ -62,6 +62,9 @@
 //   CRATE_GUARD_FAULT=tool-exiting:<role>          once the tree is up, two scans read that process as the system's ps; after
 //                                                  that it reads as that ps does once killed and before it has ended (no
 //                                                  process info, usage denied)
+//   CRATE_GUARD_FAULT=tool-ends:<role>             two scans read that process as the system's ps, one as that ps while it is
+//                                                  ending, and every later one as ended and not collected. At exit it prints how
+//                                                  many scans showed it ending
 //   CRATE_GUARD_FAULT=exiting-over-limit:<role>    once the tree is up, one scan reads that process in full at 1300 MB; after that
 //                                                  it reads as exiting with no memory, and `nested-child` reads 1100 MB more than it holds
 //   CRATE_GUARD_FAULT=system-tool:<role>           that process reads exactly as the system's set-uid ps does, for as long as it lives
@@ -126,6 +129,10 @@ if (kind === 'exiting-at-exit') {
   process.on('exit', () => {
     process.stderr.write(`faulty-guard: after the end of the run, ${scansBeforeSignal} scans before the first signal; injected: ${injected.join(', ') || 'nothing'}\n`);
   });
+}
+let endingScans = 0;
+if (kind === 'tool-ends') {
+  process.on('exit', () => { process.stderr.write(`faulty-guard: scans that showed the ps ending: ${endingScans}\n`); });
 }
 const deadSamplers = new Set();
 // Every process of the fixture's tree, other than the fault's target, that a scan
@@ -220,6 +227,16 @@ function misread(rows) {
     toolScans += 1;
     if (toolScans <= 2) return rows.map(row => (row.pid === target ? asTool(row, '/bin/ps') : row));
     return rows.map(row => (row.pid === target ? toolExitingRow(row) : row));
+  }
+  if (kind === 'tool-ends') {
+    const target = recorded().get(role);
+    if (!rows.some(row => row.pid === target)) return rows;
+    toolScans += 1;
+    if (toolScans === 3) endingScans += 1;
+    return rows.map(row => (row.pid !== target ? row
+      : toolScans <= 2 ? asTool(row, '/bin/ps')
+        : toolScans === 3 ? toolExitingRow(row)
+          : { ...asTool(row, null), status: guard.ZOMBIE, resident: 0, footprint: 0 }));
   }
   if (kind === 'exiting' || kind === 'exiting-then-gone' || kind === 'exiting-then-stall') {
     if (!recorded().has('ready')) return rows;
