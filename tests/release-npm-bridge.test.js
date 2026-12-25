@@ -32,7 +32,6 @@ const {
 } = require('../scripts/verify-app-contents');
 const {
   NATIVE_HELPER_SOURCE_FILES,
-  compileNativeHelper,
 } = require('../scripts/verify-macos-release-app');
 
 const CANONICAL_NODE = fs.realpathSync(process.execPath);
@@ -834,9 +833,31 @@ test('native helper staging replaces a stale output with the freshly compiled he
   fs.writeFileSync(project.output, 'stale helper from an earlier build', { mode: 0o644 });
   const staleIdentity = fs.lstatSync(project.output);
   const originalUmask = process.umask(0o077);
+  // The default compiler, run for real once, with its finished bytes read as
+  // lipo writes them. A second compile to compare against would repeat what
+  // release-artifact-policy.test.js proves: the same sources give the same
+  // bytes from different directories.
+  const commands = [];
+  let compiled = null;
+  const commandRunner = (command, args, { cwd } = {}) => {
+    const result = spawnSync(command, args, {
+      cwd,
+      encoding: 'utf8',
+      env: { HOME: process.env.HOME || '/var/empty', LANG: 'C', LC_ALL: 'C', PATH: '/usr/bin:/bin:/usr/sbin:/sbin', TMPDIR: process.env.TMPDIR || os.tmpdir() },
+    });
+    const ok = !result.error && result.status === 0;
+    commands.push(command);
+    if (command === '/usr/bin/swiftc') {
+      for (const name of NATIVE_HELPER_SOURCE_FILES) {
+        assert.equal(fs.readFileSync(path.join(cwd, name)).equals(fs.readFileSync(path.join(project.sources, name))), true, name);
+      }
+    }
+    if (ok && command === '/usr/bin/lipo') compiled = fs.readFileSync(args[args.indexOf('-output') + 1]);
+    return { ok, stdout: result.stdout || '', stderr: result.stderr || '' };
+  };
   let staged;
   try {
-    staged = stageNativeHelper(project.root);
+    staged = stageNativeHelper(project.root, { commandRunner });
   } finally {
     process.umask(originalUmask);
   }
@@ -849,11 +870,8 @@ test('native helper staging replaces a stale output with the freshly compiled he
   assert.equal(metadata.ino === staleIdentity.ino && written.equals(Buffer.from('stale helper from an earlier build')), false);
   assert.equal(written.readUInt32BE(0), 0xcafebabe);
   assert.equal(hasUniversalExecuteHeader(written), true);
-  const sources = Object.fromEntries(NATIVE_HELPER_SOURCE_FILES.map(name => [
-    name,
-    fs.readFileSync(path.join(project.sources, name)),
-  ]));
-  assert.equal(compileNativeHelper(sources).equals(written), true);
+  assert.deepEqual(commands, ['/usr/bin/swiftc', '/usr/bin/swiftc', '/usr/bin/lipo']);
+  assert.equal(Buffer.isBuffer(compiled) && compiled.equals(written), true);
 });
 
 test('native helper staging creates the output directory and refuses unsafe inputs and outputs', t => {

@@ -122,7 +122,7 @@
 //   good scan is the first exiting one or later.
 // None of these is an unconditional maximum. Neither the request timeout, the
 // blind limit nor the pause between scans is changed by this.
-// A process whose usage is denied gets no allowance. All of that also holds
+// A process whose usage is denied gets no exiting allowance. All of that also holds
 // when the same scan shows that the run has just ended by itself or that a
 // signal has arrived, and for the scan after the end of the run (above).
 // While the guard is ending a run, its scans follow each other
@@ -157,6 +157,19 @@
 // pid. Once it has ended it is neither counted nor waited for, even while its
 // parent has not collected it. Anything else the guard cannot read, including
 // a `ps` that fails any of these conditions, stops the run as before.
+//
+// That `ps` can also be read while it is ending: the system then says "no such
+// process" and still denies its usage. The kernel has marked such a process
+// dead, so it can run none of its own code any more. A process that a scan let through as the tool, and that every scan
+// since has too, is let through while it reads so for three samples in all, as
+// long as any process that is ending, and within the two seconds, the forty
+// samples and the eight at once above. It still counts at the assumed 32 MB,
+// is not signalled by pid, and is not taken for ended: one that stays that way
+// stops the run, or keeps its cleanup from being confirmed. Such a reading
+// carries no start time and no path, so this goes by the pid alone, from one
+// scan to the next. Should the pid have passed on in between, the process that
+// holds it is ending too, or took the pid between two reads of one row; as
+// the system hands out pids in turn, neither is likely within three samples.
 //
 // For a fraction of a millisecond while it starts, and again while it ends, a
 // `ps` is not that tool: it already runs as root while its executable is
@@ -194,13 +207,15 @@
 // - Not free of false stops. It stops a run that did nothing wrong when a
 //   `ps` runs for more than two seconds, when more than eight run at once,
 //   when one is started by a process that has left the run's group and lost
-//   its parent, and when one stays between two states (starting or ending)
-//   for longer than the few milliseconds the sampler waits for it to settle,
-//   which can happen when the machine is too busy to let it finish starting.
+//   its parent, when one stays between two states while starting for longer
+//   than the few milliseconds the sampler waits for it to settle, which can
+//   happen when the machine is too busy to let it finish starting, and when
+//   one is first seen while it is ending.
 //   One more, a matter of microseconds: a `ps` that has ended is collected by
 //   its parent after the sampler was denied its usage and before it asks the
 //   process table. The row then says "not there" and "denied" and nothing
-//   says "ended", and the guard stops the run.
+//   says "ended". The guard cannot tell this from a `ps` that is ending: it
+//   stops the run unless the scan before let that `ps` through.
 // - Not able to end the whole run when no sampler works any more (the one in
 //   use, the one standing by, and a newly started one all fail). It then kills
 //   the runner's process group, leaves whatever the run started outside that
@@ -573,11 +588,12 @@ function createOwnership({ guardPid, guardUid, helperPids = [], runnerPid, now =
   let latest = new Map();
   const identified = new Map(); // pid -> start time under which that pid was last identified as the run's
   // Processes of the run that cannot be read: pid -> { errno, samples, since,
-  // ending, allowed, exiting, exitingSince, info, usage, scans }. `samples`
+  // ending, toolEnding, allowed, exiting, exitingSince, info, usage, scans }. `samples`
   // counts the scans in a row that could not read it and `since` is the time
   // of the first; `ending` counts those in a row that said it no longer exists,
   // apart from scans that showed it exiting; `allowed` marks the system tool
-  // while it is let through. `exiting` marks a process that this scan shows
+  // while it is let through, and `toolEnding` counts the scans that let it
+  // through while it was ending. `exiting` marks a process that this scan shows
   // exiting, and `exitingSince` is the time of the first scan that did (see
   // EXITING). `info`, `usage` and `scans` (the last few scans' errnos, sizes,
   // path, and whether each let it through as the system tool) are only
@@ -728,7 +744,7 @@ function createOwnership({ guardPid, guardUid, helperPids = [], runnerPid, now =
         continue;
       }
       const errno = row.usageError || row.infoError;
-      const earlier = unread.get(row.pid) || { samples: 0, since: time, ending: 0, exitingSince: null, scans: [] };
+      const earlier = unread.get(row.pid) || { samples: 0, since: time, ending: 0, toolEnding: 0, allowed: false, exitingSince: null, scans: [] };
       // Exiting (see EXITING): not the runner; libproc no longer describes
       // it, while its usage, read in this same row, carries an exit time and
       // the start time of its last full reading.
@@ -750,7 +766,7 @@ function createOwnership({ guardPid, guardUid, helperPids = [], runnerPid, now =
       const entry = {
         errno, samples: earlier.samples + 1, since: earlier.since, allowed: false,
         ending: exiting ? earlier.ending : (errno === ESRCH ? earlier.ending + 1 : 0),
-        exiting, exitingSince: identity ? identity.since : null, counted: identity ? identity.counted : null,
+        toolEnding: earlier.toolEnding, exiting, exitingSince: identity ? identity.since : null, counted: identity ? identity.counted : null,
         info: row.infoError, usage: row.usageError,
         scans: [...earlier.scans.slice(1 - REPORTED_SCANS), {
           at: time, info: row.infoError, usage: row.usageError, exiting, path: row.path, allowedAs: null, sample: earlier.samples + 1,
@@ -764,17 +780,23 @@ function createOwnership({ guardPid, guardUid, helperPids = [], runnerPid, now =
           exitingStats.largest = { ...used, lastFull: full.megabytes };
         }
       }
-      // The system tool (see the header). Every condition is read from this
-      // scan; a remembered pid is not enough, and neither is the runner's pid.
+      // The system tool (see the header). For one that is alive every condition
+      // is read from this scan; a remembered pid is not enough, and neither is
+      // the runner's pid.
       const isTool = row.pid !== runnerPid && shownInRun.has(row.pid)
         && row.infoError === 0 && row.usageError === EPERM && row.path === SYSTEM_TOOL.path
         && row.ruid === guardUid && row.uid === SYSTEM_TOOL.effectiveUid && guardUid !== SYSTEM_TOOL.effectiveUid;
+      // The tool while it is ending: let through by the scan before this one, and
+      // now "no such process" with its usage still denied.
+      const isToolEnding = row.pid !== runnerPid && earlier.allowed && earlier.toolEnding < UNREADABLE_SAMPLES
+        && row.infoError === ESRCH && row.usageError === EPERM;
       const withinBounds = entry.samples <= SYSTEM_TOOL.samples && time - entry.since <= SYSTEM_TOOL.milliseconds;
-      if (isTool && withinBounds && allowed < SYSTEM_TOOL.atOnce) {
+      if ((isTool || isToolEnding) && withinBounds && allowed < SYSTEM_TOOL.atOnce) {
         allowed += 1;
         entry.allowed = true;
+        if (isToolEnding) entry.toolEnding += 1;
         // For the report only.
-        entry.scans[entry.scans.length - 1].allowedAs = 'tool';
+        entry.scans[entry.scans.length - 1].allowedAs = isTool ? 'tool' : 'ending tool';
         // An estimate, because it cannot be measured. The row stays unidentified.
         row.megabytes = SYSTEM_TOOL.assumedMegabytes;
         row.assumed = true;
@@ -1022,7 +1044,7 @@ function describeUnreadable({ pid, runnerPid, runnerStart, details, scans, after
         + (scan.usage === 0 ? `, ${size(scan.resident)} resident, ${size(scan.footprint)} footprint` : '')
         + (scan.exiting ? ', exiting' : '')
         + (scan.path ? `, executable ${printable(scan.path)}` : '')
-        + (scan.allowedAs === 'tool' ? `, let through as the system tool (sample ${scan.sample})`
+        + (scan.allowedAs ? `, let through as the system tool${scan.allowedAs === 'tool' ? '' : ' while ending'} (sample ${scan.sample})`
             : scan.usage === EPERM ? `, not let through (sample ${scan.sample})` : ''));
     }
     const read = details.lastRead;

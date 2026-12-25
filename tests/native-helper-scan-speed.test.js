@@ -231,6 +231,59 @@ test('Step 1: compiled bytes land in a private 0700 temp dir as a 0755 file; a f
   assert.equal(testBinary.compileIntoPrivateTempDir({ compile: () => Buffer.alloc(0), sources: {} }), null);
 });
 
+test('Step 1: the test files of one CI job share one compile, and none of them depends on it', async t => {
+  assert.equal(testBinary.sharedBuildRoot({}), null);
+  assert.equal(testBinary.sharedBuildRoot({ RUNNER_TEMP: '/runner/temp' }), null);
+  assert.equal(testBinary.sharedBuildRoot({ GITHUB_ACTIONS: 'true' }), null);
+  assert.equal(testBinary.sharedBuildRoot({ GITHUB_ACTIONS: 'true', RUNNER_TEMP: '/runner/temp' }), '/runner/temp');
+
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'crate-shared-helper-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  // Four processes ask at once; each compile leaves a mark and takes a while.
+  const child = `
+    const fs = require('node:fs');
+    const { shareOneBuild } = require(${JSON.stringify(require.resolve('./native-helper-test-binary'))});
+    const built = shareOneBuild({ root: ${JSON.stringify(root)}, sources: { 'a.swift': Buffer.from('one') }, compile() {
+      fs.writeFileSync(${JSON.stringify(root)} + '/compiled-' + process.pid, '');
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 400);
+      return Buffer.from('synthetic-mach-o');
+    } });
+    process.stdout.write(built.binaryPath + '\\n' + fs.readFileSync(built.binaryPath, 'utf8'));`;
+  const outputs = await Promise.all(Array.from({ length: 4 }, () => new Promise((resolve, reject) => {
+    builtinCp.execFile(process.execPath, ['-e', child], { timeout: 30000 }, (error, stdout) => (error ? reject(error) : resolve(stdout)));
+  })));
+  assert.equal(new Set(outputs).size, 1);
+  assert.match(outputs[0], /synthetic-mach-o$/);
+  assert.equal(fs.readdirSync(root).filter(name => name.startsWith('compiled-')).length, 1);
+  const binaryPath = outputs[0].split('\n')[0];
+  assert.equal(fs.statSync(path.dirname(binaryPath)).mode & 0o777, 0o700);
+  assert.equal(fs.statSync(binaryPath).mode & 0o777, 0o755);
+
+  // Other sources are another build.
+  const other = { 'a.swift': Buffer.from('two') };
+  assert.notEqual(testBinary.shareOneBuild({ root, sources: other, compile: () => Buffer.from('x') }).binaryPath, binaryPath);
+
+  // A failed compile, a compiler that died and one that hangs: each caller is
+  // told to compile for itself, without waiting when there is nothing to wait for.
+  const never = () => assert.fail('must not compile in the shared directory twice');
+  const failing = { 'a.swift': Buffer.from('fails') };
+  assert.equal(testBinary.shareOneBuild({ root, sources: failing, compile: () => null }), null);
+  assert.equal(testBinary.shareOneBuild({ root, sources: failing, compile: never }), null);
+  const abandoned = { 'a.swift': Buffer.from('abandoned') };
+  assert.throws(() => testBinary.shareOneBuild({ root, sources: abandoned, compile() { throw new Error('died'); } }), /died/);
+  assert.equal(testBinary.shareOneBuild({ root, sources: abandoned, compile: never, waitMs: 250 }), null);
+  const [directory] = fs.readdirSync(root, { withFileTypes: true }).filter(entry => entry.isDirectory() &&
+    fs.readdirSync(path.join(root, entry.name)).join() === 'owner').map(entry => path.join(root, entry.name));
+  const gone = await new Promise(resolve => {
+    const ended = builtinCp.execFile(process.execPath, ['-e', '']);
+    ended.once('exit', () => resolve(ended.pid));
+  });
+  fs.writeFileSync(path.join(directory, 'owner'), String(gone));
+  const startedAt = Date.now();
+  assert.equal(testBinary.shareOneBuild({ root, sources: abandoned, compile: never }), null);
+  assert.ok(Date.now() - startedAt < 10000);
+});
+
 // ---------------------------------------------------------------------------
 // Step 2: bounded concurrency in Swift, lifecycle resilience in JS
 // ---------------------------------------------------------------------------
