@@ -4347,7 +4347,7 @@ function hearFigmaDocument(projectId, fileKey, documentVersion) {
 }
 
 function reachesFigmaVersion(known, version) {
-  return !!version && (!known.version || version === known.version ||
+  return !known.pendingLookup && !!version && (!known.version || version === known.version ||
     (!known.unordered && compareFigmaVersions(version, known.version) > 0));
 }
 
@@ -4378,9 +4378,23 @@ function judgeFigmaContents(projectId, contents) {
 }
 
 function hasUnprovenFigmaContents(project) {
-  return (project?.figmaTrackedFiles || []).some(file => (
-    ['edited', 'unverified'].includes(judgeFigmaContents(project.id, getFigmaContents(project.id, file?.key)))
-  ));
+  return (project?.figmaTrackedFiles || []).some(file => {
+    let contents = getFigmaContents(project.id, file?.key);
+    if (!contents && hasEstablishedFigmaAssetBaseline(project)) {
+      // Scan Now or Package may see an edit before the first background
+      // check after restart. Compare the saved inventory without changing
+      // the scan's status while its transfers are still in flight.
+      const page = getProjectFigmaScopeMode(project) === FIGMA_SCOPE_CURRENT_PAGE;
+      const heard = figmaTrackedFileKeys(file).some(key => getFigmaHeard(project.id, key) !== NO_FIGMA_NEWS);
+      if (!page && !heard) return false;
+      const entry = project.figmaSession?.trackedFiles?.find(item => item.key === file.key);
+      const lookup = {};
+      const row = readFigmaScanStateRow(project.id, file.key, getFigmaScopeKey(entry || file), lookup);
+      if (lookup.stateReadFailed || (page && row?.lastReadEndedAt != null && !row.componentsVerified)) return true;
+      if (heard) contents = savedFigmaContents(project, file.key, row);
+    }
+    return ['edited', 'unverified'].includes(judgeFigmaContents(project.id, contents));
+  });
 }
 
 // Whether a click may use an earlier read of this version again: only while
@@ -4391,17 +4405,29 @@ function canReuseFigmaRead(known, version, startedAt) {
 
 // What a version check of a tracked file told, for the read that may follow.
 // After a restart nothing was heard yet, but the saved row names its check.
-function noteFigmaCheck(projectId, fileKey, decision, row) {
-  const rowKey = row && (row.resolvedKey || row.primaryKey);
-  if (rowKey && !figmaHeard.has(JSON.stringify([projectId, rowKey]))) hearFigmaCheck(projectId, rowKey, row.changeToken);
-  decision.heard = hearFigmaCheck(projectId, fileKey, decision.changeToken);
+function noteFigmaCheck(projectId, fileKey, decision, row, emptyCheck = false) {
+  // After a failed first lookup, the live check is useful evidence but cannot
+  // supersede a saved version we have not yet seen. Reconcile on recovery.
+  const key = JSON.stringify([projectId, fileKey]);
+  const previous = figmaHeard.get(key);
+  const rowKey = row && (row.resolvedKey || decision.primaryKey);
+  if (rowKey && (!figmaHeard.has(JSON.stringify([projectId, rowKey])) || getFigmaHeard(projectId, rowKey).pendingLookup)) {
+    hearFigmaCheck(projectId, rowKey, row.changeToken);
+  }
+  let heard = hearFigmaCheck(projectId, fileKey, decision.changeToken);
+  const pendingLookup = decision.stateReadFailed && (!previous || previous.pendingLookup);
+  if (emptyCheck || previous?.pendingLookup || pendingLookup) {
+    heard = { ...heard, pendingLookup: !!pendingLookup, doubtAt: emptyCheck ? nextFigmaMoment() : heard.doubtAt };
+    figmaHeard.set(key, heard);
+  }
+  decision.heard = heard;
   decision.startedAt = nextFigmaMoment();
 }
 
 // The first check after a restart. The saved row counts if the project still
 // holds exactly what that read found: a later scan may have added or removed
 // photos without its own row being saved. An import without a row is unproven.
-function adoptFigmaContents(project, primaryKey, row) {
+function savedFigmaContents(project, primaryKey, row) {
   let contents = UNPROVEN_FIGMA_CONTENTS;
   if (Number.isSafeInteger(row?.lastReadEndedAt)) {
     const read = {
@@ -4414,7 +4440,12 @@ function adoptFigmaContents(project, primaryKey, row) {
       getFigmaInventoryScopes([{ ...row, fileKey: read.fileKey }], { [read.fileKey]: row.manifest.items });
     contents = { read, proven: scopes?.size && compareFigmaInventory(project, scopes).exact.has(read.fileKey) ? read : null };
   } else if (!hasEstablishedFigmaAssetBaseline(project)) return null;
-  figmaContents.set(JSON.stringify([project.id, primaryKey]), contents);
+  return contents;
+}
+
+function adoptFigmaContents(project, primaryKey, row) {
+  const contents = savedFigmaContents(project, primaryKey, row);
+  if (contents) figmaContents.set(JSON.stringify([project.id, primaryKey]), contents);
   return contents;
 }
 
@@ -4454,9 +4485,11 @@ function noteFigmaReads({ projectId, scopeEntries, decisions, ingestionComplete,
       row: createFigmaScanStateRow({ projectId, entry, decision, assetsComplete: found && (ingestionComplete || held), now }),
     };
     if (found && !ingestionComplete && !held) unfinished.push({ ...entry, assetFetchStatus: 'failed', assetFetchFailureReason: 'incomplete' });
-    // What was proven stays so if this read got no document, or changed nothing.
-    const kept = entry.fileFetchStatus !== 'success' || ((held || !found) && read.version === before?.proven?.version)
-      ? before?.proven || null : null;
+    // Revision numbers are local to each file. A failed transfer from
+    // another prototype candidate cannot keep the previous file's proof.
+    const prior = before?.proven || null;
+    const sameDocument = prior && read.fileKey === prior.fileKey && read.version === prior.version;
+    const kept = entry.fileFetchStatus !== 'success' || (sameDocument && (held || !found)) ? prior : null;
     figmaContents.set(key, { read, proven: held && version ? read : kept });
   }
   return unfinished;
@@ -4534,7 +4567,11 @@ function normalizeFigmaScanStateRow(row) {
     // Older "complete" rows may describe only the placements. Do not
     // report them unchanged or let them bypass the first combined read.
     exportsInventoried: row.exportsInventoried === true,
-    assetsComplete: row.assetsComplete === true && row.exportsInventoried === true,
+    // Current Page inventories written before versioned component lookups
+    // need a fresh read once. Entire File has no cross-request components.
+    componentsVerified: row.componentsVerified === true,
+    assetsComplete: row.assetsComplete === true && row.exportsInventoried === true &&
+      (row.scopeMode === FIGMA_SCOPE_ENTIRE_FILE || row.componentsVerified === true),
     resolvedKey,
     statusReason: sanitizeStoredFigmaSessionText(row.statusReason, 160),
     warning: sanitizeStoredFigmaSessionText(row.warning, 500),
@@ -4817,7 +4854,7 @@ function createFigmaReadDecider({
     }
     return null;
   };
-  const decide = ({ fileKey, primaryKey, changeToken, allChangeTokens = {}, metadataFailed = false, metadataRefused = false }) => {
+  const decide = ({ fileKey, primaryKey, changeToken, emptyCheck = false, allChangeTokens = {}, metadataFailed = false, metadataRefused = false }) => {
     const tracked = primaryKey ? trackedByPrimaryKey.get(primaryKey) : null;
     // Route B r2 (C1, D-11): background never reads a file it does not track.
     if (!tracked) return background ? { omit: true, reason: 'background-version-only' } : null;
@@ -4825,9 +4862,9 @@ function createFigmaReadDecider({
     const decision = { primaryKey, scopeKey, changeToken: normalizeFigmaChangeTokenForState(changeToken) };
     const savedRow = readFigmaScanStateRow(projectId, primaryKey, scopeKey, decision);
     decision.rowUpdatedAt = savedRow ? savedRow.updatedAt : null;
-    noteFigmaCheck(projectId, fileKey, decision, savedRow);
+    noteFigmaCheck(projectId, fileKey, decision, savedRow, emptyCheck);
     let contents = background ? getFigmaContents(projectId, primaryKey) : null;
-    if (background && decision.changeToken && !contents?.read && project) contents = adoptFigmaContents(project, primaryKey, savedRow);
+    if (background && (decision.changeToken || emptyCheck) && !contents?.read && project) contents = adoptFigmaContents(project, primaryKey, savedRow);
     const row = contents?.read?.row || savedRow;
     decisions.set(`${primaryKey}\0${fileKey}`, decision);
     // Manual Scan Now and a save's own pass always read every candidate.
@@ -4992,6 +5029,7 @@ function createFigmaScanStateRow({ projectId, entry, decision, assetsComplete, n
     documentComplete,
     assetsComplete,
     exportsInventoried: assetsComplete,
+    componentsVerified: assetsComplete,
     resolvedKey: entry.fileKey,
     statusReason: entry.statusReason,
     warning: entry.warning,
@@ -6287,27 +6325,32 @@ function applyFigmaScopeEntriesToSessionInPlace(project, scopeEntries = []) {
   }
 }
 
-function shouldIncludeFigmaAssetForPackaging(file, project) {
+function shouldIncludeFigmaAssetForPackaging(file, project, resolvedKeys = null) {
   if (!file || file.source !== 'figma-auto') return true;
   // Follow-up round (route A): an unlinked file's unfinished import is kept
   // in the project and left out, with FIGMA_UNFINISHED_UNLINKED_NOTICE.
   if (isFigmaUnlinkedUnfinishedImportRow(project, file)) return false;
 
-  if (getProjectFigmaScopeMode(project) !== FIGMA_SCOPE_CURRENT_PAGE) {
-    return true;
-  }
+  const page = getProjectFigmaScopeMode(project) === FIGMA_SCOPE_CURRENT_PAGE;
+  const tracked = project?.figmaSession?.trackedFiles;
+  if (!Array.isArray(tracked)) return !page;
 
-  const session = project && project.figmaSession;
-  if (!session || !Array.isArray(session.trackedFiles)) {
-    return false;
+  // A prototype's route and canonical keys are alternatives. Keep the
+  // losing rows in the project, but admit them only via another proven link.
+  let linked = false;
+  for (const entry of tracked) {
+    const alternatives = entry.candidateKeys?.length > 1;
+    if (entry.key !== file.figmaFileKey && !entry.candidateKeys?.includes(file.figmaFileKey)) continue;
+    linked = true;
+    if (alternatives) {
+      const resolved = resolvedKeys ? resolvedKeys.get(entry.key)
+        : getFigmaContents(project.id, entry.key)?.proven?.fileKey || entry.resolvedKey;
+      if (file.figmaFileKey !== resolved) continue;
+    }
+    if (!page || (entry.lockStatus === 'locked' && entry.lockedPageId && file.figmaPageId === entry.lockedPageId)) return true;
   }
-
-  const trackedFile = session.trackedFiles.find(entry => figmaTrackedFileMatchesKey(entry, file.figmaFileKey));
-  if (!trackedFile || trackedFile.lockStatus !== 'locked' || !trackedFile.lockedPageId) {
-    return false;
-  }
-
-  return file.figmaPageId === trackedFile.lockedPageId;
+  // Entire File also keeps assets of previously unlinked files.
+  return !page && !linked;
 }
 
 // Design app bundle IDs for two-tier file tracking
@@ -16391,7 +16434,14 @@ function createFigmaLaneReadFile(owner, options = {}) {
     const fence = { scopeRevision: getFigmaScopeRevision(owner.projectId), connectionGeneration: figmaConnectionGeneration };
     const keptRun = async (signal, onProgress) => {
       const startedAt = nextFigmaMoment();
-      const outcome = await run(signal, onProgress);
+      // The shared read can outlive its first waiter. Record the revision
+      // before waiting for components or links, even if those requests fail.
+      const onDocumentVersion = version => {
+        if (signal.aborted || fence.scopeRevision !== getFigmaScopeRevision(owner.projectId) ||
+            fence.connectionGeneration !== figmaConnectionGeneration) return;
+        hearFigmaDocument(owner.projectId, fileKey, version);
+      };
+      const outcome = await run(signal, onProgress, onDocumentVersion);
       const extractResult = outcome && outcome.extractResult;
       const document = (extractResult && extractResult.documentSummary) || null;
       if (document) {
@@ -16411,7 +16461,6 @@ function createFigmaLaneReadFile(owner, options = {}) {
         if (decision) {
           decision.documentVersion = document?.version;
           decision.startedAt = startedAt; // of the read it joined, too
-          hearFigmaDocument(owner.projectId, fileKey, document?.version);
         }
         if (document) documents?.set(key, document);
         return outcome;
@@ -24117,6 +24166,8 @@ function prepareFigmaPackageRenders(project, scan, decisions, documents) {
   // Project cleanup can be deferred (a lost state write or a reused
   // summary). Package membership still follows this click's scoped read.
   const placements = new Map();
+  // This click's winner is known before its render checks can be committed.
+  const resolvedKeys = new Map();
   for (const entry of scan.scopeEntries || []) {
     if (entry.fileFetchStatus !== 'success' || entry.assetFetchStatus !== 'success' ||
         entry.scopeMode !== scopeMode || !entry.primaryKey) continue;
@@ -24127,6 +24178,7 @@ function prepareFigmaPackageRenders(project, scan, decisions, documents) {
       if (!decision.manifest) return null;
       for (const [kind, id] of decision.manifest.items) if (kind === 'r') refs.add(id);
     } else if (entry.readDecision !== 'read' && entry.readDecision !== 'reused') continue;
+    resolvedKeys.set(entry.primaryKey, entry.fileKey);
     placements.set(entry.fileKey, refs);
   }
   for (const asset of scan.assets || []) {
@@ -24142,7 +24194,7 @@ function prepareFigmaPackageRenders(project, scan, decisions, documents) {
       continue;
     }
     const nodeId = linkedFigmaRenderId(project, file);
-    if (!nodeId || !shouldIncludeFigmaAssetForPackaging(file, project)) continue;
+    if (!nodeId || !shouldIncludeFigmaAssetForPackaging(file, project, resolvedKeys)) continue;
     exclusions ||= createAssetReviewExclusionContext(project);
     if (isAssetReviewFileExcluded(project, file, exclusions)) continue;
     const fileKey = file.figmaFileKey;
@@ -35997,7 +36049,11 @@ async function startWatching(projectId, { preserveWatchStartedAt = false, figmaI
             }
 
             if (sourceAcceptedBefore) {
-              const acceptedRow = project.files.find(row => !isScanOnSaveEmbeddedPsdFile(row) && normalizeTrackedFilePath(row.path) === normalizedFilePath);
+              // Finding the row resolves project paths one by one. Only a linkable
+              // document in a project with an active exclusion needs it.
+              const acceptedRow = snapshotMembership && LINKABLE_EXTS_SNAPSHOT.has(ext)
+                ? project.files.find(row => !isScanOnSaveEmbeddedPsdFile(row) && normalizeTrackedFilePath(row.path) === normalizedFilePath)
+                : null;
               if (LINKABLE_EXTS_SNAPSHOT.has(ext) && !(snapshotMembership && isUnretainedExcludedScanSource(snapshotMembership, acceptedRow))) {
                 linkableForParse.push({
                   path: filePath,
@@ -38798,7 +38854,7 @@ end if`;
               const decision = { primaryKey: recordKey, scopeKey, changeToken: normalizeFigmaChangeTokenForState(changeToken) };
               const row = readFigmaScanStateRow(projectId, recordKey, scopeKey, decision);
               decision.rowUpdatedAt = row ? row.updatedAt : null;
-              noteFigmaCheck(projectId, fileKey, decision, row);
+              noteFigmaCheck(projectId, fileKey, decision, row, request.emptyCheck);
               prePackageDecisions.set(recordKey + '\0' + fileKey, decision);
               const document = getReusableFigmaDocumentSummary(projectId, {
                 primaryKey: recordKey, scopeKey, fileKey, changeToken, heard: decision.heard,
@@ -42106,14 +42162,17 @@ async function issuePackageReviewSnapshot(projectId, manifest, destinationBindin
       packageReviewFingerprintsMatch(entry.sourceFingerprint, getPackageReviewManifestEntry(manifest.files[index]).sourceFingerprint)) &&
     (manifest.proofSources || []).every(ps =>
       packageReviewFingerprintsMatch(ps.sourceFingerprint, getPackageReviewSourceFingerprint(ps.path)));
-  if (!isPackageReviewAuthorizationCurrent(accountAuthorization) || membership.blocked || membership.choiceReviewNames.length > 0 || !diskCurrent || !inputSignature || inputSignature !== getPackageSelectionInputSignature(currentProject, true) ||
+  // A version check can finish while the file presentations are being built.
+  const authorizationCurrent = isPackageReviewAuthorizationCurrent(accountAuthorization);
+  const figmaRefusal = authorizationCurrent && getFigmaFirstImportReviewRefusal(currentProject);
+  if (figmaRefusal || !authorizationCurrent || membership.blocked || membership.choiceReviewNames.length > 0 || !diskCurrent || !inputSignature || inputSignature !== getPackageSelectionInputSignature(currentProject, true) ||
       settingsKey !== JSON.stringify(getRelevantPackageReviewSettings()) ||
       packageReviewSnapshots.get(token) !== snapshot || currentPackageReviewTokenByProject.get(projectId) !== token ||
       snapshot.expiresAt <= Date.now()) {
     // Retire only this response's token. A newer review may already own one.
     packageReviewSnapshots.delete(token);
     if (currentPackageReviewTokenByProject.get(projectId) === token) currentPackageReviewTokenByProject.delete(projectId);
-    return { error: 'package_review_changed' };
+    return figmaRefusal || { error: 'package_review_changed' };
   }
   const additionalMedia = manifest.plan.deterministicDerivedOutputs
     .filter(item => item.materialization === 'presentation-media')
@@ -42667,11 +42726,13 @@ async function copyReviewedPackageSource(
       if (typeof rememberDestination === 'function') {
         rememberDestination(finalPath, await destinationHandle.stat({ bigint: true }));
       }
+      const hash = crypto.createHash('sha256');
       const buffer = Buffer.allocUnsafe(1024 * 1024);
       let position = 0;
       while (true) {
         const { bytesRead } = await sourceHandle.read(buffer, 0, buffer.length, position);
         if (bytesRead === 0) break;
+        hash.update(buffer.subarray(0, bytesRead));
         let written = 0;
         while (written < bytesRead) {
           const result = await destinationHandle.write(buffer, written, bytesRead - written);
@@ -42679,6 +42740,7 @@ async function copyReviewedPackageSource(
         }
         position += bytesRead;
       }
+      if (rememberDestination) rememberDestination(finalPath, await destinationHandle.stat({ bigint: true }), hash.digest('hex'));
     } finally {
       await destinationHandle.close().catch(() => {});
     }
@@ -42876,7 +42938,7 @@ async function writeEmbeddedPsdAssetToPackage(
     const destinationHandle = await fs.promises.open(finalPath, 'wx', OWNER_ONLY_FILE_MODE);
     try {
       if (typeof rememberDestination === 'function') {
-        rememberDestination(finalPath, await destinationHandle.stat({ bigint: true }));
+        rememberDestination(finalPath, await destinationHandle.stat({ bigint: true }), crypto.createHash('sha256').update(data).digest('hex'));
       }
       await destinationHandle.writeFile(data);
     } finally {
@@ -43111,6 +43173,138 @@ function inspectPrivateStagedPackageFile(filePath, hardenMode) {
   }
 }
 
+// Everything about a staged file except its bytes, which are read and hashed
+// by hashPrivateStagedPackageFile without holding up the main thread.
+function inspectPrivateStagedPackageFileAttributes(filePath, hardenMode) {
+  const noFollow = Number.isInteger(fs.constants.O_NOFOLLOW) ? fs.constants.O_NOFOLLOW : 0;
+  const nonBlock = Number.isInteger(fs.constants.O_NONBLOCK) ? fs.constants.O_NONBLOCK : 0;
+  let fd = null;
+  try {
+    fd = fs.openSync(filePath, fs.constants.O_RDONLY | noFollow | nonBlock);
+    let beforeStat = fs.fstatSync(fd, { bigint: true });
+    if (
+      !beforeStat.isFile() ||
+      beforeStat.nlink !== 1n
+    ) {
+      throw new PackageReviewChangedError();
+    }
+    if (hardenMode) {
+      fs.fchmodSync(fd, OWNER_ONLY_FILE_MODE);
+      beforeStat = fs.fstatSync(fd, { bigint: true });
+    }
+    if ((beforeStat.mode & 0o7777n) !== BigInt(OWNER_ONLY_FILE_MODE)) {
+      throw new PackageReviewChangedError();
+    }
+
+    const afterStat = fs.fstatSync(fd, { bigint: true });
+    const pathStat = fs.lstatSync(filePath, { bigint: true });
+    const matches = stat => stat.isFile() && stat.dev === beforeStat.dev && stat.ino === beforeStat.ino &&
+      stat.mode === beforeStat.mode && stat.nlink === 1n && stat.size === beforeStat.size &&
+      stat.mtimeNs === beforeStat.mtimeNs && stat.ctimeNs === beforeStat.ctimeNs;
+    if (beforeStat.nlink !== 1n || !matches(afterStat) || !matches(pathStat)) throw new PackageReviewChangedError();
+    return { stat: serializePrivateStagedPackageStat(beforeStat) };
+  } finally {
+    if (fd !== null) fs.closeSync(fd);
+  }
+}
+
+// Read by position, so that a source descriptor keeps its offset.
+async function digestPackageDescriptor(fd, size, buffer = Buffer.allocUnsafe(1024 * 1024)) {
+  const hash = crypto.createHash('sha256');
+  const length = Number(size);
+  let offset = 0;
+  if (length <= buffer.length) {
+    while (true) {
+      const count = fs.readSync(fd, buffer, 0, buffer.length, offset);
+      if (!count) break;
+      offset += count;
+      if (offset > length) throw new PackageReviewChangedError();
+      hash.update(buffer.subarray(0, count));
+    }
+  } else {
+    // Read ahead by one chunk while hashing the previous one. Each turn
+    // still hashes at most one buffer and only one read can be outstanding.
+    const read = target => new Promise((resolve, reject) => {
+      fs.read(fd, target, 0, target.length, offset, (error, count) => error ? reject(error) : resolve(count));
+    });
+    let spare = Buffer.allocUnsafe(buffer.length);
+    let pending = read(buffer);
+    while (true) {
+      const count = await pending;
+      if (!count) break;
+      offset += count;
+      if (offset > length) throw new PackageReviewChangedError();
+      pending = read(spare);
+      hash.update(buffer.subarray(0, count));
+      [buffer, spare] = [spare, buffer];
+    }
+  }
+  if (offset !== length) throw new PackageReviewChangedError();
+  return hash.digest('hex');
+}
+
+// The SHA-256 of a staged file that is, before and after the read, exactly the
+// one `expectedStat` describes. A file that fits in `buffer` is read at once,
+// because waiting for another thread takes longer than reading it. The reads of
+// a larger file are awaited, so it never holds the main thread for longer than
+// one buffer takes to hash.
+async function hashPrivateStagedPackageFile(filePath, expectedStat, buffer) {
+  const noFollow = Number.isInteger(fs.constants.O_NOFOLLOW) ? fs.constants.O_NOFOLLOW : 0;
+  const nonBlock = Number.isInteger(fs.constants.O_NONBLOCK) ? fs.constants.O_NONBLOCK : 0;
+  let fd = null;
+  try {
+    fd = fs.openSync(filePath, fs.constants.O_RDONLY | noFollow | nonBlock);
+    const isExpected = stat => stat.isFile() && stat.nlink === 1n &&
+      expectedStat.dev === String(stat.dev) && expectedStat.ino === String(stat.ino) &&
+      expectedStat.mode === String(stat.mode) && expectedStat.nlink === String(stat.nlink) &&
+      expectedStat.size === String(stat.size) && expectedStat.mtimeNs === String(stat.mtimeNs) &&
+      expectedStat.ctimeNs === String(stat.ctimeNs);
+    if (!isExpected(fs.fstatSync(fd, { bigint: true }))) throw new PackageReviewChangedError();
+    const digest = await digestPackageDescriptor(fd, expectedStat.size, buffer);
+    if (
+      !isExpected(fs.fstatSync(fd, { bigint: true })) ||
+      !isExpected(fs.lstatSync(filePath, { bigint: true }))
+    ) {
+      throw new PackageReviewChangedError();
+    }
+    return digest;
+  } catch (error) {
+    if (['ENOENT', 'ENOTDIR', 'ELOOP'].includes(error?.code)) throw new PackageReviewChangedError();
+    throw error;
+  } finally {
+    if (fd !== null) fs.closeSync(fd);
+  }
+}
+
+// The order in which inspectPrivateStagedPackageTree visits files. A snapshot is
+// sorted by locale instead, which would read some files earlier than others.
+function comparePackageWalkOrder(left, right) {
+  const a = left.relativePath.split(path.sep), b = right.relativePath.split(path.sep);
+  const at = a.findIndex((name, index) => name !== b[index]);
+  return at === -1 ? 0 : (a[at] < b[at] ? -1 : 1);
+}
+
+// Calls `use` with every staged file's entry and SHA-256, and gives the rest of
+// Crate a turn after every few milliseconds of small files.
+async function hashPrivateStagedPackageFiles(stagingFolder, snapshot, use) {
+  const buffer = Buffer.allocUnsafe(1024 * 1024);
+  let turnStartedAt = Date.now();
+  for (const entry of snapshot.filter(item => item.type === 'file').sort(comparePackageWalkOrder)) {
+    try {
+      use(entry, await hashPrivateStagedPackageFile(path.join(stagingFolder, entry.relativePath), entry.stat, buffer));
+    } catch (error) {
+      const root = snapshot.find(item => item.relativePath === '');
+      if (root && !privatePackageDirectoryMatches(stagingFolder, { dev: BigInt(root.stat.dev), ino: BigInt(root.stat.ino) })) {
+        throw new PackageTransactionInvariantError();
+      }
+      throw error;
+    }
+    if (Math.abs(Date.now() - turnStartedAt) < 8) continue;
+    await new Promise(resolve => setImmediate(resolve));
+    turnStartedAt = Date.now();
+  }
+}
+
 // Every file and folder in a copied bundle must still be the one the worker wrote,
 // with unchanged size and times. The worker, not this process, reads its bytes.
 function inspectPrivateStagedPackageBundle(bundlePath, recorded) {
@@ -43126,7 +43320,7 @@ function inspectPrivateStagedPackageBundle(bundlePath, recorded) {
   return recorded;
 }
 
-function inspectPrivateStagedPackageTree(stagingFolder, expected, hardenModes, bundles) {
+function inspectPrivateStagedPackageTree(stagingFolder, expected, hardenModes, bundles, inspectFile = inspectPrivateStagedPackageFile, written = null) {
   const entries = [];
   const seen = new Set();
 
@@ -43137,6 +43331,10 @@ function inspectPrivateStagedPackageTree(stagingFolder, expected, hardenModes, b
 
     let stat = fs.lstatSync(absolutePath, { bigint: true });
     if (stat.isSymbolicLink()) throw new PackageReviewChangedError();
+    if (written && (expectedType === 'file' || written.has(relativePath))) {
+      const identity = written.get(relativePath);
+      if (identity?.dev !== stat.dev || identity.ino !== stat.ino) throw new PackageReviewChangedError();
+    }
     if (expectedType === 'bundle') {
       entries.push({
         relativePath, type: 'bundle', entries: inspectPrivateStagedPackageBundle(absolutePath, bundles.get(relativePath)),
@@ -43147,7 +43345,7 @@ function inspectPrivateStagedPackageTree(stagingFolder, expected, hardenModes, b
     if (actualType !== expectedType) throw new PackageReviewChangedError();
 
     if (actualType === 'file') {
-      const file = inspectPrivateStagedPackageFile(absolutePath, hardenModes);
+      const file = inspectFile(absolutePath, hardenModes);
       entries.push({ relativePath, type: 'file', ...file });
       return;
     }
@@ -43214,12 +43412,39 @@ function capturePrivateStagedPackageTree(stagingFolder, intendedFiles, bundles =
   return inspectPrivateStagedPackageTree(stagingFolder, expected, true, bundles);
 }
 
+// Package's capture: the attributes first, then the bytes in awaited steps. Each
+// file must hold what was written to it, so a change before its first read here
+// is refused as well.
+async function captureReviewedStagedPackageTree(stagingFolder, intendedFiles, bundles, written) {
+  const expected = buildExpectedPrivateStagedPackageTree(intendedFiles, bundles);
+  const snapshot = inspectPrivateStagedPackageTree(stagingFolder, expected, true, bundles,
+    inspectPrivateStagedPackageFileAttributes, written);
+  await hashPrivateStagedPackageFiles(stagingFolder, snapshot, (entry, sha256) => {
+    if (written.get(entry.relativePath)?.sha256 !== sha256) throw new PackageReviewChangedError();
+    entry.sha256 = sha256;
+  });
+  return snapshot;
+}
+
+async function verifyPrivateStagedPackageBytes(stagingFolder, snapshot) {
+  if (!Array.isArray(snapshot)) throw new PackageReviewChangedError();
+  await hashPrivateStagedPackageFiles(stagingFolder, snapshot, (entry, sha256) => {
+    if (!entry.sha256 || sha256 !== entry.sha256) throw new PackageReviewChangedError();
+  });
+}
+
+// Synchronous. With `attributesOnly` it reads no file contents: the tree must
+// hold exactly the snapshot's files and folders, each with the same identity,
+// size, mode, link count and nanosecond times. verifyPrivateStagedPackageBytes
+// checks the bytes.
 function assertPrivateStagedPackageTree(stagingFolder, snapshot, options = {}) {
   if (!Array.isArray(snapshot)) throw new PackageReviewChangedError();
   const expected = new Map(snapshot.map(entry => [entry.relativePath, entry.type]));
   if (expected.size !== snapshot.length) throw new PackageReviewChangedError();
   const bundles = new Map(snapshot.filter(entry => entry.type === 'bundle').map(entry => [entry.relativePath, entry.entries]));
-  const actual = inspectPrivateStagedPackageTree(stagingFolder, expected, false, bundles);
+  const attributesOnly = options.attributesOnly === true;
+  const actual = inspectPrivateStagedPackageTree(stagingFolder, expected, false, bundles,
+    attributesOnly ? inspectPrivateStagedPackageFileAttributes : undefined);
   if (options.allowRootRename === true) {
     const snapshotRoot = snapshot.find(entry => entry.relativePath === '' && entry.type === 'directory');
     const actualRoot = actual.find(entry => entry.relativePath === '' && entry.type === 'directory');
@@ -43227,7 +43452,8 @@ function assertPrivateStagedPackageTree(stagingFolder, snapshot, options = {}) {
       actualRoot.stat.ctimeNs = snapshotRoot.stat.ctimeNs;
     }
   }
-  if (!packageReviewFingerprintsMatch(snapshot, actual)) throw new PackageReviewChangedError();
+  const reviewed = attributesOnly ? snapshot.map(({ sha256, ...entry }) => entry) : snapshot;
+  if (!packageReviewFingerprintsMatch(reviewed, actual)) throw new PackageReviewChangedError();
 }
 
 function getPackageTransactionIdentity(identity) {
@@ -43377,6 +43603,7 @@ function createPackageTransactionWorkerSession(group) {
             return;
           }
         }
+        operation.hash.update(chunk);
         child.postMessage({ type: 'chunk', sequence: operation.sequence, data: chunk });
         operation.sourceOffset += chunkLength;
         armIdleTimer();
@@ -43499,7 +43726,8 @@ function createPackageTransactionWorkerSession(group) {
           ) return fail();
           group.ownedBundles.set(operation.leafName, message.entries);
         }
-        finishOperation(message, operation.type === 'cleanup');
+        const result = operation.hash ? { ...message, sha256: operation.hash.digest('hex') } : message;
+        finishOperation(result, operation.type === 'cleanup');
         return;
       }
       if (operation.type === 'release' && message.type === 'released') {
@@ -43545,6 +43773,7 @@ function createPackageTransactionWorkerSession(group) {
           dataInput,
           inputData,
           sourceLength,
+          hash: type === 'write' ? crypto.createHash('sha256') : null,
           sourceOffset: 0,
           sequence: 0,
           outputIdentity: null,
@@ -43817,6 +44046,50 @@ async function cleanupPrivatePackageDestination(destination) {
     !locatePrivatePackageStaging(destination);
 }
 
+class PackageEligibilityError extends Error {
+  constructor(result) {
+    super(result.error);
+    this.result = result;
+  }
+}
+
+function assertPublishedPackageLocation(destination) {
+  const finalStat = fs.lstatSync(destination.destFolder, { bigint: true });
+  const currentParent = fs.lstatSync(destination.outputParent, { bigint: true });
+  const currentRoot = fs.lstatSync(destination.outputRoot, { bigint: true });
+  if (
+    finalStat.isSymbolicLink() ||
+    !finalStat.isDirectory() ||
+    finalStat.dev !== destination.stagingStat.dev ||
+    finalStat.ino !== destination.stagingStat.ino ||
+    (finalStat.mode & 0o777n) !== BigInt(OWNER_ONLY_DIR_MODE) ||
+    lstatPackagePath(destination.stagingFolder) ||
+    currentParent.isSymbolicLink() ||
+    !currentParent.isDirectory() ||
+    currentParent.dev !== destination.outputParentStat.dev ||
+    currentParent.ino !== destination.outputParentStat.ino ||
+    realpathSync(destination.outputParent) !== destination.outputParentReal ||
+    currentRoot.isSymbolicLink() ||
+    !currentRoot.isDirectory() ||
+    currentRoot.dev !== destination.outputRootStat.dev ||
+    currentRoot.ino !== destination.outputRootStat.ino ||
+    realpathSync(destination.outputRoot) !== destination.outputRootReal ||
+    path.dirname(realpathSync(destination.destFolder)) !== destination.outputRootReal ||
+    path.dirname(destination.destFolder) !== destination.outputRoot
+  ) throw new PackageTransactionInvariantError();
+}
+
+function withdrawPublishedPackage(destination) {
+  try {
+    if (
+      privatePackageDirectoryMatches(destination.destFolder, destination.stagingStat) &&
+      !lstatPackagePath(destination.stagingFolder)
+    ) {
+      fs.renameSync(destination.destFolder, destination.stagingFolder);
+    }
+  } catch (_) {}
+}
+
 function publishPrivatePackageDestination(destination, stagedTreeSnapshot) {
   assertPrivatePackageDestinationCurrent(destination);
   assertPrivateStagedPackageTree(destination.stagingFolder, stagedTreeSnapshot);
@@ -43828,41 +44101,40 @@ function publishPrivatePackageDestination(destination, stagedTreeSnapshot) {
     throw new PackageTransactionInvariantError();
   }
   try {
-    const finalStat = fs.lstatSync(destination.destFolder, { bigint: true });
-    const currentParent = fs.lstatSync(destination.outputParent, { bigint: true });
-    const currentRoot = fs.lstatSync(destination.outputRoot, { bigint: true });
-    if (
-      finalStat.isSymbolicLink() ||
-      !finalStat.isDirectory() ||
-      finalStat.dev !== destination.stagingStat.dev ||
-      finalStat.ino !== destination.stagingStat.ino ||
-      (finalStat.mode & 0o777n) !== BigInt(OWNER_ONLY_DIR_MODE) ||
-      lstatPackagePath(destination.stagingFolder) ||
-      currentParent.isSymbolicLink() ||
-      !currentParent.isDirectory() ||
-      currentParent.dev !== destination.outputParentStat.dev ||
-      currentParent.ino !== destination.outputParentStat.ino ||
-      realpathSync(destination.outputParent) !== destination.outputParentReal ||
-      currentRoot.isSymbolicLink() ||
-      !currentRoot.isDirectory() ||
-      currentRoot.dev !== destination.outputRootStat.dev ||
-      currentRoot.ino !== destination.outputRootStat.ino ||
-      realpathSync(destination.outputRoot) !== destination.outputRootReal ||
-      path.dirname(realpathSync(destination.destFolder)) !== destination.outputRootReal ||
-      path.dirname(destination.destFolder) !== destination.outputRoot
-    ) throw new PackageTransactionInvariantError();
+    assertPublishedPackageLocation(destination);
     assertPrivateStagedPackageTree(destination.destFolder, stagedTreeSnapshot, { allowRootRename: true });
   } catch (error) {
-    try {
-      if (
-        privatePackageDirectoryMatches(destination.destFolder, destination.stagingStat) &&
-        !lstatPackagePath(destination.stagingFolder)
-      ) {
-        fs.renameSync(destination.destFolder, destination.stagingFolder);
-      }
-    } catch (_) {}
+    withdrawPublishedPackage(destination);
     if (error instanceof PackageTransactionInvariantError) throw error;
     if (error instanceof PackageReviewChangedError) throw error;
+    throw new PackageTransactionInvariantError();
+  }
+}
+
+// Package's publication. Nothing is awaited between the last checks and the
+// rename, and the destination is the last thing looked at. The renamed folder is
+// provisional until its bytes, and what may have changed while they were read,
+// are verified.
+async function publishReviewedPackageDestination(destination, stagedTreeSnapshot, checkInputs) {
+  checkInputs();
+  assertPrivatePackageDestinationCurrent(destination);
+  assertPrivateStagedPackageTree(destination.stagingFolder, stagedTreeSnapshot, { attributesOnly: true });
+  assertPrivatePackageDestinationCurrent(destination);
+  try {
+    fs.renameSync(destination.stagingFolder, destination.destFolder);
+  } catch (error) {
+    if (['EEXIST', 'ENOTEMPTY'].includes(error?.code)) throw new PackageDestinationOccupiedError();
+    throw new PackageTransactionInvariantError();
+  }
+  try {
+    assertPublishedPackageLocation(destination);
+    await verifyPrivateStagedPackageBytes(destination.destFolder, stagedTreeSnapshot);
+    assertPublishedPackageLocation(destination);
+    assertPrivateStagedPackageTree(destination.destFolder, stagedTreeSnapshot, { allowRootRename: true, attributesOnly: true });
+    checkInputs();
+  } catch (error) {
+    withdrawPublishedPackage(destination);
+    if (error instanceof PackageEligibilityError || error instanceof PackageReviewChangedError) throw error;
     throw new PackageTransactionInvariantError();
   }
 }
@@ -44205,10 +44477,9 @@ function createPackageWriteTransaction(destFolder) {
           PackageTransactionInvariantError,
         });
         if (clonedIdentity) {
-          group.ownedOutputs.set(path.basename(filePath), {
-            dev: clonedIdentity.dev,
-            ino: clonedIdentity.ino,
-          });
+          const record = { dev: clonedIdentity.dev, ino: clonedIdentity.ino };
+          group.ownedOutputs.set(path.basename(filePath), record);
+          record.sha256 = await digestPackageDescriptor(sourceFd, sourceSize);
           assertPhysicalDestination(filePath);
           return;
         }
@@ -44217,6 +44488,7 @@ function createPackageWriteTransaction(destFolder) {
       group.ownedOutputs.set(path.basename(filePath), {
         dev: BigInt(result.outputIdentity.dev),
         ino: BigInt(result.outputIdentity.ino),
+        sha256: result.sha256,
       });
       assertPhysicalDestination(filePath);
     },
@@ -44227,6 +44499,7 @@ function createPackageWriteTransaction(destFolder) {
       group.ownedOutputs.set(path.basename(filePath), {
         dev: BigInt(result.outputIdentity.dev),
         ino: BigInt(result.outputIdentity.ino),
+        sha256: result.sha256,
       });
       assertPhysicalDestination(filePath);
     },
@@ -44252,21 +44525,32 @@ function createPackageWriteTransaction(destFolder) {
       }
       await endRootSession();
     },
-    rememberOwned(filePath, knownIdentity = null) {
+    rememberOwned(filePath, knownIdentity = null, sha256 = null) {
       const relative = assertPhysicalDestination(filePath);
       const parts = relative.split(path.sep);
       const group = parts.length === 1 ? rootGroup : legacyGroups.get(parts[0]);
       if (!group) return;
       const stat = knownIdentity || fs.lstatSync(filePath, { bigint: true });
       if (stat.isSymbolicLink() || !stat.isFile()) throw new PackageTransactionInvariantError();
-      group.ownedOutputs.set(path.basename(filePath), { dev: stat.dev, ino: stat.ino });
+      group.ownedOutputs.set(path.basename(filePath), { dev: stat.dev, ino: stat.ino, sha256 });
     },
     async materializeDirectBuffer(filePath, data, mode = OWNER_ONLY_FILE_MODE) {
       assertPhysicalDestination(filePath);
       const destinationHandle = await fs.promises.open(filePath, 'wx', mode);
       try {
-        this.rememberOwned(filePath, await destinationHandle.stat({ bigint: true }));
-        await destinationHandle.writeFile(data);
+        const stat = await destinationHandle.stat({ bigint: true });
+        this.rememberOwned(filePath, stat);
+        const hash = crypto.createHash('sha256');
+        if (data?.[Symbol.asyncIterator]) {
+          for await (const chunk of data) {
+            hash.update(chunk);
+            await destinationHandle.writeFile(chunk);
+          }
+        } else {
+          hash.update(data);
+          await destinationHandle.writeFile(data);
+        }
+        this.rememberOwned(filePath, stat, hash.digest('hex'));
       } finally {
         await destinationHandle.close().catch(() => {});
       }
@@ -44281,6 +44565,17 @@ function createPackageWriteTransaction(destFolder) {
       const bundles = new Map([rootGroup, ...groups.values()].flatMap(group => [...group.ownedBundles]
         .map(([leafName, entries]) => [path.join(group.folderName || '', leafName), entries])));
       return capturePrivateStagedPackageTree(root, intended, bundles);
+    },
+    async captureReviewedTree() {
+      finalizeGroups();
+      assertRoot();
+      const bundles = new Map([rootGroup, ...groups.values()].flatMap(group => [...group.ownedBundles]
+        .map(([leafName, entries]) => [path.join(group.folderName || '', leafName), entries])));
+      const written = new Map();
+      for (const group of [rootGroup, ...groups.values(), ...legacyGroups.values()]) {
+        for (const [leaf, record] of group.ownedOutputs) written.set(path.join(group.folderName || '', leaf), record);
+      }
+      return captureReviewedStagedPackageTree(root, intended, bundles, written);
     },
     adoptPublishedRoot(publishedPath) {
       const nextRoot = path.resolve(publishedPath);
@@ -44371,55 +44666,59 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
     return { error: 'not_found' };
   }
   const isPackageActivationCurrent = () => packageActivation.current(true);
+  const assertReviewedSourcesCurrent = () => {
+    if (!isPackageActivationCurrent()) throw new PackageReviewChangedError();
+    reviewedPackageSources.assertCurrent();
+  };
   // Wait for in-flight pre-package and Figma scans to finish before selecting
   // package files. Large Figma pages can still be downloading when the user
   // clicks Package, and selecting too early yields a zero-file package.
   const scanWaitStartedAt = Date.now();
-  if (!await waitForPackageInputScans(id)) {
-    if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(id, preScanProofToken);
-    const figmaReadBytes = getFigmaPrePackageReadProgress(id);
-    if (figmaReadBytes !== null) return figmaStillReadingResult(figmaReadBytes);
-    // Report Figma progress only when its downloads are the last wait.
-    if (!hasInFlightPackageInputScan(id) && (figmaPostScanHandoffs.has(id) || figmaHydrationRuns.has(id))) {
+  // `atStart`: what is still running counts only then. A scan or an import that
+  // starts while the package is made does not stop it, unless it fails or
+  // changes what was reviewed.
+  const getPackageEligibilityError = ({ atStart, drained = true }) => {
+    if (!drained) {
+      const figmaReadBytes = getFigmaPrePackageReadProgress(id);
+      if (figmaReadBytes !== null) return figmaStillReadingResult(figmaReadBytes);
+      // Report Figma progress only when its downloads are the last wait.
+      if (!hasInFlightPackageInputScan(id) && (figmaPostScanHandoffs.has(id) || figmaHydrationRuns.has(id))) {
+        return figmaStillReadingResult(0);
+      }
+      return createPackageReviewErrorResult(id, 'package_scan_in_flight', {
+        failurePhase: 'package-input-scan-wait',
+        phaseElapsedMs: Math.max(0, Date.now() - scanWaitStartedAt),
+      });
+    }
+    if (incompletePackageScans.has(id)) {
+      clearVerifiedPsdProofHandoffsForProject(id);
+      return createPackageReviewErrorResult(id, 'package_scan_incomplete');
+    }
+    if (!isPackageActivationCurrent()) {
+      return { error: 'stale_activation' };
+    }
+    // Correction 1 (F5): the explicit package guard, the same predicate as
+    // prepare and issuance (an older valid token cannot package past it).
+    if (atStart && figmaHydrationRuns.has(id)) {
       return figmaStillReadingResult(0);
     }
-    return createPackageReviewErrorResult(id, 'package_scan_in_flight', {
-      failurePhase: 'package-input-scan-wait',
-      phaseElapsedMs: Math.max(0, Date.now() - scanWaitStartedAt),
-    });
-  }
-  if (incompletePackageScans.has(id)) {
-    clearVerifiedPsdProofHandoffsForProject(id);
-    return createPackageReviewErrorResult(id, 'package_scan_incomplete');
-  }
-  if (!isPackageActivationCurrent()) {
-    if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(id, preScanProofToken);
-    return { error: 'stale_activation' };
-  }
-  // Correction 1 (F5): the explicit package guard, the same predicate as
-  // prepare and issuance (an older valid token cannot package past it).
-  if (figmaHydrationRuns.has(id)) {
-    if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(id, preScanProofToken);
-    return figmaStillReadingResult(0);
-  }
-  const figmaFirstImportRefusal = getFigmaFirstImportReviewRefusal(getProjectByIdFast(id));
-  if (figmaFirstImportRefusal) {
-    if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(id, preScanProofToken);
-    return figmaFirstImportRefusal;
-  }
+    const figmaFirstImportRefusal = getFigmaFirstImportReviewRefusal(getProjectByIdFast(id));
+    if (figmaFirstImportRefusal) {
+      return figmaFirstImportRefusal;
+    }
 
-  const figmaPackageError = figmaPackageTransferBlocks.get(id);
-  if (figmaPackageError) {
-    if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(id, preScanProofToken);
-    if (figmaPackageError === FIGMA_STILL_READING_ERROR) return figmaStillReadingResult(figmaStillReadingProgress.get(id));
-    return { error: figmaPackageError };
-  }
+    const figmaPackageError = figmaPackageTransferBlocks.get(id);
+    if (figmaPackageError) {
+      if (figmaPackageError === FIGMA_STILL_READING_ERROR) return figmaStillReadingResult(figmaStillReadingProgress.get(id));
+      return { error: figmaPackageError };
+    }
 
-  // Check freemium limit
-  const limitResult = getPackageLimitResult();
-  if (limitResult) {
-    if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(id, preScanProofToken);
-    return limitResult;
+    return getPackageLimitResult();
+  };
+  const refusal = getPackageEligibilityError({ atStart: true, drained: await waitForPackageInputScans(id) });
+  if (refusal) {
+    if (preScanProofToken !== undefined && refusal.error !== 'package_scan_incomplete') consumeVerifiedPsdProofActionHandoff(id, preScanProofToken);
+    return refusal;
   }
 
   const packageStartedAt = Date.now();
@@ -44648,10 +44947,7 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
           resolveOutputPath: relativePath => packageWrites.prepare(relativePath),
           onBeforeMaterialize: packageWrites.assertRoot,
           onBeforeWrite: packageWrites.verify,
-          onAfterWrite: filePath => {
-            packageWrites.verify(filePath);
-            packageWrites.rememberOwned(filePath);
-          },
+          onAfterWrite: packageWrites.verify,
           materializeBuffer: (filePath, data, mode) => (
             packageWrites.isDescriptorBound(filePath)
               ? packageWrites.materializeBuffer(filePath, data, mode)
@@ -44774,7 +45070,7 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
     }
     const materializeElapsedMs = Math.max(0, Date.now() - materializeStartedAt);
     const captureTreeStartedAt = Date.now();
-    const stagedTreeSnapshot = packageWrites.captureTree();
+    const stagedTreeSnapshot = await packageWrites.captureReviewedTree();
     const captureTreeElapsedMs = Math.max(0, Date.now() - captureTreeStartedAt);
     const manifest2StartedAt = Date.now();
     const finalManifest = await buildCanonicalPackageReviewManifest(id, {
@@ -44782,6 +45078,11 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
       invocationProofEntries,
     });
     const manifest2ElapsedMs = Math.max(0, Date.now() - manifest2StartedAt);
+    const checkEligibility = () => {
+      const reason = getPackageEligibilityError({ atStart: false });
+      if (reason) throw new PackageEligibilityError(reason);
+    };
+    checkEligibility();
     if (
       finalManifest.error ||
       !finalManifest.materializable ||
@@ -44790,16 +45091,22 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
     ) {
       throw new PackageReviewChangedError();
     }
+    const checkInputs = () => {
+      const current = getProjectByIdFast(id);
+      if (!current || getPackageSelectionInputSignature(current, true) !== finalManifest.reviewedInputSignature ||
+          JSON.stringify(getRelevantPackageReviewSettings()) !== finalManifest.reviewedSettingsKey) throw new PackageReviewChangedError();
+      assertReviewedSourcesCurrent();
+      for (const source of [...(manifest.proofSources || []), ...(manifest.plan.fonts?.inputs || [])]) {
+        if (!packageReviewFingerprintsMatch(source.sourceFingerprint, getPackageReviewSourceFingerprint(source.sourcePath || source.path))) {
+          throw new PackageReviewChangedError();
+        }
+      }
+      checkEligibility();
+    };
     await packageWrites.verifyBundles();
-    if (!isPackageActivationCurrent()) throw new PackageReviewChangedError();
-    reviewedPackageSources.assertCurrent();
-    if (!(manifest.proofSources || []).every(ps =>
-      packageReviewFingerprintsMatch(ps.sourceFingerprint, getPackageReviewSourceFingerprint(ps.path)))) {
-      throw new PackageReviewChangedError();
-    }
     packageWrites.assertRoot();
     const publishStartedAt = Date.now();
-    publishPrivatePackageDestination(packageDestination, stagedTreeSnapshot);
+    await publishReviewedPackageDestination(packageDestination, stagedTreeSnapshot, checkInputs);
     const publishElapsedMs = Math.max(0, Date.now() - publishStartedAt);
     packageWrites.adoptPublishedRoot(packageDestination.destFolder);
     if ((process.versions && process.versions.electron) || process.env.CRATE_LOG_PACKAGE_TIMING === '1') {
@@ -44852,6 +45159,9 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
       errors
     };
   } catch (err) {
+    if (err instanceof PackageEligibilityError) {
+      return await cleanupStaging() ? err.result : { error: 'package_cleanup_failed' };
+    }
     if (err instanceof PackageDestinationOccupiedError) {
       if (!await cleanupStaging()) return { error: 'package_cleanup_failed' };
       if (!isPackageActivationCurrent()) return { error: 'stale_activation' };

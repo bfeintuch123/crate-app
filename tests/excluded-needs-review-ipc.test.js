@@ -21,6 +21,8 @@ replaceOnce('  captureProjectOperation,\n  runScanOnOpen',
   '  mutateProjectForTest(projectId, fn) { return mutateProject(projectId, fn); },\n' +
   '  getProjectsForTest() { return getProjects(); },\n' +
   '  getAssetReviewExclusionKeyForTest(file) { return getAssetReviewExclusionKey(file); },\n' +
+  '  getPresentationMediaSuppressionForTest(project) { return getSkippedExistingPresentationMediaSuppression(project); },\n' +
+  '  onReviewPresentationForTest(before) { const present = createRendererFilePresentation; createRendererFilePresentation = async (...args) => { before(); return present(...args); }; return () => { createRendererFilePresentation = present; }; },\n' +
   '  rejectPendingFilesForTest(projectId, targets) { return mutateProject(projectId, project => targets.map(target => rejectPendingFileInProject(project, target))); },\n' +
   '  selectProjectFilesForPackagingForTest(projectId) { return selectProjectFilesForPackaging(getProjects().find(project => project.id === projectId)); },\n' +
   '  getWorkingSourceVerificationForTest(project, file) { return getWorkingSourceVerification(project, file); },\n' +
@@ -104,6 +106,52 @@ function excludedCases() {
     assert.deepEqual(one.names, kept(1), 'the excluded image and its copy are both out');
     assert.deepEqual(half.names, kept(COUNT / 2));
     assert.ok(half.lookups <= one.lookups, `20 excluded images: ${half.lookups} file lookups, 1 excluded: ${one.lookups}`);
+  });
+
+  const asset = (name, bytes, extra = {}) => {
+    fs.writeFileSync(desk(name), bytes);
+    return { fileId: name, path: desk(name), name, ext: '.png', projectRole: 'asset', source: 'manual-browse', addedAt: Date.now(), ...extra };
+  };
+  const contentFingerprint = bytes => `${Buffer.byteLength(bytes)}:${crypto.createHash('sha256').update(bytes).digest('hex')}`;
+
+  excludedTest('the slide picture of an excluded image does not exclude another project image with the same bytes', { timeout: 30000 }, async () => {
+    const f = await fixture('Shared exclusion list');
+    const stored = f.current();
+    const excluded = asset('Excluded.png', 'excluded image', { presentationContentFingerprint: contentFingerprint('shared bytes') });
+    // Included. Its bytes match the excluded image's slide picture, and it has a slide picture of its own.
+    const included = asset('Included.png', 'shared bytes', { presentationContentFingerprint: contentFingerprint('picture still in use') });
+    stored.files.push(excluded, included);
+    stored.excludedAssetKeys = [metadataTestHooks.getAssetReviewExclusionKeyForTest(excluded)];
+    const { fingerprints } = metadataTestHooks.getPresentationMediaSuppressionForTest(stored);
+    assert.deepEqual(fingerprints, [contentFingerprint('excluded image'), contentFingerprint('shared bytes')].sort());
+  });
+
+  excludedTest('a review is refused when an excluded image changes to match an included one while it is prepared', { timeout: 30000 }, async () => {
+    const reviewWhile = async (label, change) => {
+      const f = await fixture(label);
+      const stored = f.current();
+      const excluded = asset('Excluded.png', 'excluded image');
+      const included = asset('Included.png', 'included image');
+      stored.files.push(excluded, included);
+      stored.excludedAssetKeys = [metadataTestHooks.getAssetReviewExclusionKeyForTest(excluded)];
+      roundTripFakeStore();
+      let changes = 0;
+      const restore = metadataTestHooks.onReviewPresentationForTest(() => { if (changes++ === 0) change(excluded.path); });
+      try {
+        const review = await callIpcRaw('projects:prepare-package-review', f.id);
+        assert.ok(changes > 0);
+        return review;
+      } finally { restore(); }
+    };
+    // The excluded image is not part of the package, so other new bytes do not matter.
+    const unrelated = await reviewWhile('Unrelated change', file => fs.writeFileSync(file, 'still another image'));
+    assert.equal(unrelated.error, undefined);
+    assert.ok(unrelated.token);
+    assert.deepEqual(unrelated.files.map(file => file.name).sort(), ['Included.png', 'Original.ai']);
+    // These bytes exclude the included image too. The files the review lists are no longer right.
+    const outdated = await reviewWhile('Matching change', file => fs.writeFileSync(file, 'included image'));
+    assert.equal(outdated.error, 'package_review_changed');
+    assert.equal(outdated.token, undefined);
   });
 
   excludedTest('a plain asset excluded from Needs Review is remembered, stays out of packages and the watcher, and Include equals accept', { timeout: 30000 }, async () => {

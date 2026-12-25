@@ -251,8 +251,8 @@ function fixture(large = false) {
     } else if (url.hostname === 'api.figma.com') {
       if (url.pathname === base + '/meta') {
         request.kind = 'meta';
-        payload = { file: api.timestampOnly ? { name: doc.name, last_touched_at: '2026-01-01T00:00:00Z' }
-          : { name: doc.name, version: doc.version, last_touched_at: modified } };
+        payload = { file: api.rawMeta ?? (api.timestampOnly ? { name: doc.name, last_touched_at: '2026-01-01T00:00:00Z' }
+          : { name: doc.name, version: doc.version, last_touched_at: modified }) };
       } else if (url.pathname === base && !url.searchParams.has('geometry')) {
         const depth = url.searchParams.get('depth');
         request.kind = depth === '1' ? 'depth' : ids ? 'page' : 'full';
@@ -268,7 +268,7 @@ function fixture(large = false) {
       } else if (url.pathname === base + '/nodes' && ids === componentId) {
         request.kind = 'nodes';
         const document = pages[4].canvas.children[3];
-        payload = { ...doc, nodes: { [componentId]: { document, components } } };
+        payload = { ...doc, version: api.componentVersion ?? doc.version, nodes: { [componentId]: { document, components } } };
         request.nodes = countNodes(document);
       } else if (url.pathname === base + '/images') {
         request.kind = 'images';
@@ -1727,6 +1727,230 @@ function reported(name, run, { exports = false, n = 1 } = {}) {
   });
 }
 
+// #517: make the answer to each request independent of the last successful import.
+reported('#517 a newer document counts while its image map is still pending', async ({ api, id, before, after }) => {
+  api.serve = { meta: before, document: after };
+  const hold = holdMap(api);
+  const scan = manual(id);
+  try {
+    await waitFor(() => !api.intercept, 'new document did not reach the image map');
+    api.serve = { document: before };
+    const review = await callIpcRaw('projects:prepare-package-review', id);
+    if (review.token) await callIpcRaw('projects:package-review-closed', id, review.token);
+    assert.equal(review.token, undefined);
+    assert.equal(review.error, refusal);
+  } finally {
+    hold.release();
+    await scan;
+    await idle(id);
+  }
+  return after;
+});
+
+for (const n of [1, 0]) {
+  reported(`#517 restart with a Review opened before Scan Now in ${n ? page : full}`, async ({ t, api, id, after }) => {
+    restart();
+    const out = fs.mkdtempSync(path.join(h.TEST_HOME, 'restart-confirm-'));
+    t.after(() => fs.rmSync(out, { recursive: true, force: true }));
+    const review = await callIpcRaw('projects:prepare-package-review', id, out);
+    assert.ok(review.token, review.error);
+    api.show(after);
+    const hold = holdMap(api);
+    const scan = manual(id);
+    try {
+      await waitFor(() => !api.intercept, 'image map did not start');
+      const result = await callIpcRaw('projects:package', id, out, review.token);
+      assert.equal(result.error, refusal);
+      assert.deepEqual(fs.readdirSync(out), []);
+    } finally {
+      await callIpcRaw('projects:package-review-closed', id, review.token);
+      hold.release();
+      await scan;
+      await idle(id);
+    }
+    return after;
+  }, { n });
+
+  const cases = ['edit', 'lagging check', 'empty check', 'paused Package', 'unchanged'];
+  if (h.SFI_BACKEND === 'sqlite') cases.push('lookup failure');
+  for (const scenario of cases) {
+    reported(`#517 restart before ${scenario} in ${n ? page : full}`, async ({ t, api, id, before, after }) => {
+      restart();
+      const paused = scenario === 'paused Package';
+      const document = paused || scenario === 'edit' || scenario === 'lagging check' ? after : before;
+      api.serve = { document, meta: scenario === 'lagging check' ? before : document };
+      if (scenario === 'empty check') api.rawMeta = {};
+      const hold = holdMap(api);
+      if (scenario === 'lookup failure') {
+        const lookups = failLookups(t), intercept = api.intercept;
+        api.intercept = request => {
+          if (request.kind === 'meta') lookups.fail(2); // The read and its immediate retry.
+          return intercept(request);
+        };
+      }
+      const scan = paused ? preScan(id) : manual(id);
+      try {
+        await waitFor(() => !api.intercept, 'image map did not start');
+        if (paused) await callIpcRaw('projects:pause', id);
+        else if (scenario === 'unchanged' && h.SFI_BACKEND === 'sqlite') {
+          assert.deepEqual(await reviewNames(id), ['Photo.png']);
+        } else {
+          // The fallback store loses its scan row at restart.
+          const review = await callIpcRaw('projects:prepare-package-review', id);
+          if (review.token) await callIpcRaw('projects:package-review-closed', id, review.token);
+          assert.equal(review.token, undefined);
+          assert.equal(review.error, refusal);
+        }
+      } finally {
+        hold.release();
+        await scan;
+        await idle(id);
+        delete api.rawMeta;
+      }
+      if (paused) {
+        assert.equal(stored(id).status, 'paused');
+        await refused(id);
+        await callIpcRaw('projects:start-watching', id);
+        await waitFor(() => scheduler.has(id), 'the project did not resume');
+      }
+      return document;
+    }, { n });
+  }
+}
+
+for (const fault of ['lookup failed', 'older component', 'newer component']) {
+  test(`P0 #517 page with ${fault} cannot authorize stale artwork`, async () => {
+    const api = fixture();
+    const id = await baseline(api, 1);
+    const before = api.snapshot();
+    api.add(1, 'New photo');
+    api.advance();
+    const after = api.snapshot();
+    api.serve = { document: after, meta: fault === 'lookup failed' ? before : after };
+    if (fault === 'lookup failed') api.intercept = request => request.kind === 'nodes' ? 500 : 200;
+    else api.componentVersion = fault === 'older component' ? '1' : '3';
+    await read(id, manual);
+    if (fault === 'lookup failed') {
+      api.intercept = null;
+      api.serve = { document: before };
+    }
+    await read(id, preScan);
+    await refused(id);
+    delete api.componentVersion;
+    api.serve = { document: after };
+    if (fault === 'newer component') {
+      // A later page and component can agree on 2 while Figma is catching
+      // up. Neither can undo the evidence of revision 3.
+      await read(id, preScan);
+      await refused(id);
+      api.serve = null;
+      api.show(after);
+      api.advance();
+    }
+    await hydrate(id);
+    await checkPackage(id, api, api.expected(1));
+  });
+}
+
+reported('#517 a legacy page inventory is reverified once', async ({ api, id, before }) => {
+  const state = stateStore();
+  const [row] = state.listFigmaScanState(id);
+  delete row.componentsVerified;
+  state.putFigmaScanState(row);
+  forgetFacts();
+  forgetSummaries(id);
+  await refused(id);
+  for (const expected of [1, 0]) {
+    const start = api.requests.length;
+    await hydrate(id);
+    assert.equal(api.requests.slice(start).filter(r => r.kind === 'page').length, expected);
+  }
+  return before;
+});
+
+if (h.SFI_BACKEND === 'sqlite') {
+  reported('#517 failed initial lookups cannot roll a saved scan back', async ({ t, api, id, before, after }) => {
+    api.show(after);
+    await hydrate(id);
+    restart();
+    api.show(before);
+    const lookups = failLookups(t);
+    api.intercept = ({ kind }) => {
+      if (kind === 'meta') {
+        lookups.fail(2); // The Package decision's lookup and retry, after any page hints.
+        api.intercept = null;
+      }
+    };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await read(id, preScan);
+      await refused(id);
+      assert.deepEqual(sorted(stored(id).files.map(file => file.figmaAssetIdentity)), sorted(after.refs));
+    }
+    return after;
+  });
+}
+
+for (const n of [1, 0]) {
+  test(`P0 #517 prototype uses only the successful candidate in ${n ? page : full}`, async () => {
+    const primary = exportFixture(), alternate = exportFixture();
+    for (const api of [primary, alternate]) api.pages[0].images.length = 0;
+    primary.add(1, 'Canonical');
+    const other = alternate.add(1, 'Fallback');
+    const exportNode = { id: '48:7', name: 'Fallback mark', type: 'VECTOR' };
+    alternate.pages[0].images.push(exportNode);
+    addExport(alternate, exportNode);
+    const fetch = primary.fetch;
+    primary.fetch = (url, options) => {
+      const text = String(url);
+      return text.includes('DesignSuite33') || text.includes(other) || text.includes(exportNode.id)
+        ? alternate.fetch(text.replace('DesignSuite33', key), options) : fetch(url, options);
+    };
+    const id = await create(primary, n, `https://www.figma.com/proto/DesignSuite33/Preview?node-id=1-1&file-key=${key}`);
+    await include(id);
+    await hydrate(id);
+    assert.deepEqual(await reviewNames(id), ['Canonical.png']);
+    // The route file is a different document even if its version matches.
+    // A failed image map must not transfer the primary's proof to the route.
+    assert.equal(primary.snapshot().version, alternate.snapshot().version);
+    primary.intercept = ({ kind }) => ['meta', 'depth', 'full', 'page'].includes(kind) ? 404 : 200;
+    alternate.intercept = ({ kind }) => kind === 'images' ? 500 : 200;
+    await read(id, manual);
+    const switched = stored(id).figmaSession.trackedFiles[0];
+    assert.equal(switched.resolvedKey, 'DesignSuite33');
+    assert.equal(switched.assetFetchStatus, 'failed');
+    await refused(id);
+    alternate.intercept = null;
+    primary.advance();
+    primary.intercept = ({ kind }) => ['full', 'page'].includes(kind) ? 404 : 200;
+    await hydrate(id);
+    assert.equal(stored(id).figmaSession.trackedFiles[0].resolvedKey, 'DesignSuite33');
+    await checkPackage(id, alternate, [other, exportNode.id]);
+    primary.intercept = null;
+    await hydrate(id);
+    await checkPackage(id, primary, primary.expected());
+  });
+}
+
+reported('#517 an edit during Review preparation retires its token', async ({ api, id, after }) => {
+  globalThis.__crateSfiDuringIssue = async () => {
+    api.show(after);
+    await background(id);
+  };
+  await refused(id);
+  assert.equal(h.sfi().maps().reviewTokens.has(id), false);
+  return after;
+});
+
+for (const metadata of [{ version: ['2'] }, { version: ' 2 ' }, {}]) {
+  reported(`#517 unverified metadata ${JSON.stringify(metadata)} cannot confirm unchanged photos`, async ({ api, id, after }) => {
+    api.rawMeta = metadata;
+    await background(id);
+    await refused(id);
+    delete api.rawMeta;
+    return after;
+  });
+}
+
 // The bug itself. A first import, Scan Now and Package each save what they read.
 test('P0 one 404 on the version check is no edit', async t => {
   t.after(() => clearRequestState());
@@ -1990,12 +2214,12 @@ function connect(api) {
   h.setFetchHandler(api.fetch);
 }
 
-async function create(api, n) {
+async function create(api, n, url = link(n || 1)) {
   connect(api);
   // Each independent fixture starts with a fresh synthetic account quota.
   // All reviews and packages within it use the normal entitlement checks.
   resetUsage();
-  const project = await callIpc('projects:create', 'Campaign', 'branding', n ? page : full, link(n || 1));
+  const project = await callIpc('projects:create', 'Campaign', 'branding', n ? page : full, url);
   assert.ok(project.id, project.error);
   const id = project.id;
   await waitFor(() => scheduler.has(id) && h.rendererMessages.some(m =>
