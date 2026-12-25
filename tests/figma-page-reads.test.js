@@ -157,9 +157,9 @@ test('a page link reads only that page, then looks up the components it uses', a
   assert.deepEqual(requests, [
     `/files/K?ids=${enc('1:1')}`,
     // Remote 5:5 is skipped; absent 9:8 is asked once.
-    `/files/K/nodes?ids=${enc('9:1')},${enc('9:8')}`,
+    `/files/K/nodes?version=7&ids=${enc('9:1')},${enc('9:8')}`,
     // 9:4 is referenced from 9:1 and is not in that answer: a second round.
-    `/files/K/nodes?ids=${enc('9:4')}`,
+    `/files/K/nodes?version=7&ids=${enc('9:4')}`,
     '/files/K/images',
   ]);
   assert.equal(result.assets.every(asset => asset.figmaPageId === '1:1' && asset.figmaPageName === 'Page One'), true,
@@ -173,6 +173,21 @@ test('a node link to a nested frame finds the node\'s page, then reads the page'
   assert.equal(result.scope.lockedPageId, '1:1');
   assert.deepEqual(requests.slice(0, 2), [`/files/K?ids=${enc('3:1')}`, `/files/K?ids=${enc('1:1')}`]);
   assert.deepEqual(refsOf(result), ['ref-badge', 'ref-card', 'ref-nested']);
+});
+
+test('#517 a page found by node must still contain it when the page arrives', async () => {
+  const moved = structuredClone(FIXTURE);
+  moved.version = '8';
+  moved.document.children[1].children.push(moved.document.children[0].children.shift());
+  const { parser, requests } = loadParserWithFetch(figmaFor(FIXTURE, {
+    [`/files/K?ids=${enc('1:1')}`]: () => jsonResponse(prunedDocument(moved, '1:1')),
+  }));
+  const result = await quietly(() => parser.extractAssetsFromFileKey('K', {
+    scopeMode: 'current-page', requestedNodeId: '3:1',
+  }));
+  assert.equal(result.scope.lockStatus, 'unresolved');
+  assert.deepEqual(result.assets, []);
+  assert.equal(requests.length, 2);
 });
 
 test('a node link to the page itself reads once', async () => {
@@ -291,21 +306,29 @@ test('a lookup that fails for any other reason leaves the file INCOMPLETE, with 
   }
 });
 
-test('a rejected batch is halved until the one id Figma rejects, which is absent', async () => {
-  const badId = '9:8';
-  const { parser, requests } = loadParserWithFetch(figmaFor(FIXTURE, {
-    nodes: ids => (ids.includes(badId) ? jsonResponse({ err: 'not found' }, 404) : jsonResponse(nodesEnvelope(FIXTURE, ids))),
-  }));
-  const result = await quietly(() => parser.extractAssetsFromFileKey('K', { scopeMode: 'current-page', requestedPageId: '1:1' }));
-  assert.equal(result.scope.assetFetchStatus, 'success');
-  assert.deepEqual(refsOf(result), ['ref-badge', 'ref-card', 'ref-nested']);
-  const nodeRequests = requests.filter(endpoint => endpoint.includes('/nodes'));
-  assert.deepEqual(nodeRequests.slice(0, 3), [
-    `/files/K/nodes?ids=${enc('9:1')},${enc('9:8')}`,
-    `/files/K/nodes?ids=${enc('9:1')}`,
-    `/files/K/nodes?ids=${enc('9:8')}`,
-  ]);
+test('#517 a rejected version is not evidence of a missing component', async () => {
+  for (const status of [400, 404]) {
+    const { parser, requests } = loadParserWithFetch(figmaFor(FIXTURE, {
+      nodes: () => jsonResponse({ err: 'not found' }, status),
+    }));
+    const result = await quietly(() => parser.extractAssetsFromFileKey('K', { scopeMode: 'current-page', requestedPageId: '1:1' }));
+    assert.equal(result.scope.assetFetchStatus, 'failed');
+    assert.deepEqual(result.assets, []);
+    assert.deepEqual(requests, [`/files/K?ids=${enc('1:1')}`, `/files/K/nodes?version=7&ids=${enc('9:1')},${enc('9:8')}`]);
+  }
 });
+
+for (const version of ['6', '8', undefined, 7, ' 7 ', ['7']]) {
+  test(`#517 nested components must answer for the exact page revision, got ${JSON.stringify(version)}`, async () => {
+    const { parser, requests } = loadParserWithFetch(figmaFor(FIXTURE, {
+      nodes: ids => jsonResponse({ ...nodesEnvelope(FIXTURE, ids), ...(ids.includes('9:4') ? { version } : {}) }),
+    }));
+    const result = await quietly(() => parser.extractAssetsFromFileKey('K', { scopeMode: 'current-page', requestedPageId: '1:1' }));
+    assert.equal(result.scope.assetFetchStatus, 'failed');
+    assert.deepEqual(result.assets, []);
+    assert.equal(requests.includes('/files/K/images'), false);
+  });
+}
 
 function manyComponents(count) {
   const instances = Array.from({ length: count }, (_, i) => node(`2:${100 + i}`, 'INSTANCE', `I${i}`, { componentId: `9:${100 + i}` }));
@@ -328,6 +351,20 @@ test('more than 100 missing ids: one full read instead of lookups', async () => 
   assert.deepEqual(requests, [`/files/K?ids=${enc('1:1')}`, '/files/K', '/files/K/images']);
   assert.equal(result.assets.length, 101);
   assert.equal(result.scope.lockedPageId, '1:1');
+});
+
+test('#517 a full component fallback from a different revision is incomplete', async () => {
+  const doc = manyComponents(101);
+  const { parser, requests } = loadParserWithFetch(figmaFor(doc, {
+    '/files/K': () => jsonResponse({ ...doc, version: '4' }),
+  }));
+  const versions = [];
+  const result = await quietly(() => parser.extractAssetsFromFileKey('K',
+    { scopeMode: 'current-page', requestedPageId: '1:1' }, null, { onDocumentVersion: v => versions.push(v) }));
+  assert.equal(result.scope.assetFetchStatus, 'failed');
+  assert.equal(result.documentSummary, undefined);
+  assert.deepEqual(versions, ['3', '4']);
+  assert.deepEqual(requests, [`/files/K?ids=${enc('1:1')}`, '/files/K']);
 });
 
 test('when that full read is refused, lookups run in batches of at most 200 ids and 4,000 characters', async () => {
@@ -353,10 +390,11 @@ test('when that full read is refused, lookups run in batches of at most 200 ids 
   };
   const long = loadParserWithFetch(figmaFor(longDoc, {
     '/files/K': () => jsonResponse({ err: 'Request too large' }, 400),
-    nodes: ids => jsonResponse({ nodes: Object.fromEntries(ids.map(id => [id, null])) }),
+    nodes: ids => jsonResponse({ version: longDoc.version, nodes: Object.fromEntries(ids.map(id => [id, null])) }),
   }));
   await quietly(() => long.parser.extractAssetsFromFileKey('K', { scopeMode: 'current-page', requestedPageId: '1:1' }));
   const longRequests = long.requests.filter(endpoint => endpoint.includes('/nodes'));
+  assert.ok(longRequests.every(endpoint => new URL(endpoint, 'https://x').searchParams.get('version') === longDoc.version));
   assert.ok(longRequests.length >= 3, 'the character limit splits the ids');
   assert.ok(longRequests.every(endpoint => endpoint.split('ids=')[1].length <= 4000));
   assert.equal(longRequests.reduce((sum, endpoint) => sum + endpoint.split('ids=')[1].split(',').length, 0), 300);
@@ -372,6 +410,7 @@ test('the reader summarizes a /nodes envelope: found, absent, remote, image refs
     },
   })));
   const summary = reader.end();
+  assert.equal(summary.version, '7');
   assert.deepEqual(summary.foundIds, ['9:1']);
   assert.deepEqual(summary.absentIds, ['9:8', '9:9']);
   assert.deepEqual(summary.remoteIds, ['5:5']);
