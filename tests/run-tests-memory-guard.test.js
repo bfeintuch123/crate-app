@@ -6,7 +6,7 @@ const path = require('node:path');
 const { spawn, execFileSync } = require('node:child_process');
 const assert = require('./bounded-assert');
 const {
-  parseArguments, parseRow, createOwnership, createGuard, measureRun, formatOver, formatSecondsOver, startCheckedSampler, UsageError, TIMING,
+  parseArguments, temporaryDirectoryProblem, parseRow, createOwnership, createGuard, measureRun, formatOver, formatSecondsOver, startCheckedSampler, UsageError, TIMING,
   describeUnreadable, parseDescription, EXITING,
   DEFAULT_PROCESS_LIMIT_MB, DEFAULT_TOTAL_LIMIT_MB, DEFAULT_DEADLINE_SECONDS, UNREADABLE_SAMPLES,
   EXIT_MEMORY_LIMIT, EXIT_DEADLINE, EXIT_GUARD_FAILURE, ZOMBIE, ESRCH, EPERM, SYSTEM_TOOL,
@@ -2512,4 +2512,25 @@ test('a bad limit or deadline is refused before anything runs', { timeout: 60000
   assert.equal(environment.code, 2);
   assert.match(environment.stderr, /CRATE_TEST_DEADLINE_SECONDS must be a whole number of seconds, got "soon"/);
   assert.equal((await startGuard(['--memory-limit-mb=', outcomes]).done).code, 0, 'an empty value keeps the default');
+});
+
+test('a temporary directory in a hidden folder is refused before anything runs', { timeout: 60000 }, async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'crate-guard-tmpdir-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const hidden = path.join(directory, '.agent', 'tmp');
+  const link = path.join(directory, 'link');
+  const plain = path.join(directory, 'name.with.dots');
+  fs.mkdirSync(hidden, { recursive: true });
+  fs.symlinkSync(hidden, link);
+  fs.mkdirSync(plain);
+  for (const refused of [hidden, link, path.join(directory, '.missing')]) {
+    assert.match(temporaryDirectoryProblem(refused), /is in a hidden folder/, refused);
+  }
+  for (const accepted of [plain, `${plain}/`, path.join(directory, 'missing'), `${directory}/./name.with.dots/../name.with.dots`]) {
+    assert.equal(temporaryDirectoryProblem(accepted), null, accepted);
+  }
+  const result = await startGuard([outcomes], { TMPDIR: hidden }).done;
+  assert.equal(result.code, 2, result.stderr);
+  assert.match(result.stderr, /is in a hidden folder.*Set TMPDIR/);
+  assert.equal(result.stdout, '');
 });
