@@ -1803,7 +1803,18 @@ async function emitWatcher(eventName, filePath, ...args) {
 async function emitSaveAndScan(projectId, filePath) {
   await emitWatcher('change', filePath);
   assert.equal(metadataTestHooks.hasPendingSaveScan(projectId), true, `no save scan was scheduled for ${path.basename(filePath)}`);
-  await metadataTestHooks.finishSaveScans(projectId);
+  // A scan that never ends must fail this test by name, not hang the whole file.
+  let limit;
+  try {
+    await Promise.race([
+      metadataTestHooks.finishSaveScans(projectId),
+      new Promise((_, reject) => {
+        limit = originalSetTimeout(() => reject(new Error(`the save scan of ${path.basename(filePath)} did not finish in 15 seconds`)), 15000);
+      }),
+    ]);
+  } finally {
+    originalClearTimeout(limit);
+  }
 }
 
 async function emitWatcherWithStats(eventName, filePath, stats) {
