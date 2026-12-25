@@ -32,6 +32,12 @@ Never use `main` as the PR base for Crate release work unless Bryant explicitly 
 - Independent reviews run at high reasoning effort or higher, in fresh, distinct, read-only sessions that did not plan, write, or confirm the change. Give each reviewer the same packet (task, acceptance criteria, exact base and candidate, relevant sources) and record the model actually used, evidence inspected, tests run, and limitations. Bryant chooses reviewer models per task; if a required reviewer is unavailable, stop and report rather than substituting silently.
 - Approvals are action-specific. One bounded approval covers the scoped implementation, focused tests, and the required correction loop. Commits, pushes, PRs, ready-for-review, merges, releases, signing, installation, deployment, and credential actions each keep their own authorization.
 
+## Communication
+- When you write to another person or agent, consider the reader: what they already know, what they need to know, what they should not be told, and what they will infer.
+- Separate information that helps you write the message from information that belongs in it. Treat private context, motives, constraints, and internal deliberations as private by default.
+- Be as brief as clarity, completeness, and natural wording allow.
+- For an important message to another party, such as a release announcement, a tester email, or a handoff that others will act on, have one fresh agent with no prior context read the draft and say what is unclear, then fix that. Routine replies, PR comments, and status updates do not need this check.
+
 ## Major PR Routing
 - A major PR changes a major surface: watcher/admission; filesystem/path handling; provenance/project isolation; parsers/archive handling; packaging/quota; IPC; async/concurrency/cancellation/deadlines/stale-result handling; privacy/security; large-list state/performance; or signing/release.
 - Before ready-for-review or merge, a major PR requires protected CI that passed on the exact current head and two fresh, distinct, independent read-only full reviews, both of the same frozen candidate head: the full SHA bound in the review packet (see Work Ownership and Review). Preserve reviewer independence and report the models actually used.
