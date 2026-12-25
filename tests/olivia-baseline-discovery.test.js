@@ -5836,7 +5836,11 @@ function excludedSourceMembershipCases() {
     if (realMainPsd) globalThis.__crateRealMainPsdBytes = true;
     const originalStoreGet = storeInstance.get;
     storeInstance.get = function clonedStoreGet(...args) { const value = originalStoreGet.apply(this, args); return value === undefined ? value : JSON.parse(JSON.stringify(value)); };
+    // Copying on read is for code that keeps the project. The currency checks
+    // around every file read only need its status, as on the app's SQLite store.
+    storeInstance.getProjectStatusById = require('./fake-store-status').projectStatusLookup(() => storeInstance.data.projects);
     try { return await work(); } finally {
+      delete storeInstance.getProjectStatusById;
       inddDoc = null; inddModified = false; os.tmpdir = originalTmpdir; currentPsdFixture = { children: [], linkedFiles: [] }; storeInstance.get = originalStoreGet;
       delete globalThis.__crateRealMainPsdBytes; passthrough(); fs.rmSync(privateTmp, { recursive: true, force: true }); clearTrackedTimers();
     }

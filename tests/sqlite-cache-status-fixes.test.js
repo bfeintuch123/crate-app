@@ -1028,6 +1028,26 @@ test('CrateSqliteStore status lookup stays in step with load, save, replace, del
   assert.throws(() => store.getProjectStatusById('p1'), /closed/);
 });
 
+test('the fake stores\' status lookup gives the same answers as CrateSqliteStore', t => {
+  const { projectStatusLookup } = require('./fake-store-status');
+  const store = new CrateSqliteStore({ userDataRealPath: makeUserDataDir(t), defaults: { projects: [] } });
+  t.after(() => store.close());
+  let projects = [];
+  const lookup = projectStatusLookup(() => projects);
+  const check = label => {
+    for (const id of ['p1', 'p2', 'p3', 'p4', 'missing', '', null, 5]) {
+      assert.equal(lookup(id), store.getProjectStatusById(id), `${label}: ${JSON.stringify(id)}`);
+    }
+  };
+  check('empty');
+  projects = [{ id: 'p1', status: 'watching' }, { id: 'p2', status: '' }, { id: 'p3' }, { id: 'p4', status: 5 }];
+  store.set('projects', projects.map(project => ({ ...project, files: [] })));
+  check('stored');
+  projects = [{ id: 'p1', status: 'paused' }];
+  store.set('projects', projects.map(project => ({ ...project, files: [] })));
+  check('replaced');
+});
+
 test('CrateSqliteStore status lookup forgets a project whose insertion was rolled back', t => {
   const userData = makeUserDataDir(t);
   const ids = ['p1', 'p2', 'p-new', 'p-new-list'];
