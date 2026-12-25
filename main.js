@@ -24816,7 +24816,10 @@ function startOrJoinFigmaHydration(projectId, rowsNeeded) {
 
           let queueIdx = 0;
           let carry = [];
-          while ((queueIdx < queue.length || carry.length > 0) && run.isCurrent()) {
+          while (queueIdx < queue.length || carry.length > 0) {
+            // A pending export lookup can reject with 401 while the previous
+            // batch flushes. Preserve that error before starting another batch.
+            if (refreshInterrupted()) return;
             const batch = carry;
             carry = [];
             while (batch.length < FIGMA_IMPORT_BATCH_SIZE && queueIdx < queue.length) {

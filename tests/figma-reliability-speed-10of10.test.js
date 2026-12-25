@@ -2680,6 +2680,69 @@ for (const code of [200, 401, 429]) {
   });
 }
 
+for (const n of [1, 0]) {
+  test(`mixed Package reports an export 401 between photo batches: ${n ? page : full}`, async t => {
+    t.after(() => clearRequestState());
+    const api = exportFixture();
+    for (let i = 0; i < 26; i++) api.add(1, 'Placed ' + i);
+    const id = await create(api, n);
+    await include(id);
+    await idle(id);
+    const start = api.requests.length;
+    const messages = h.rendererMessages.length;
+
+    // Hold the parser's real rejection until the first batch writes. Rejecting
+    // synchronously there queues the 401 handler before the flush await resumes.
+    const ready = gate();
+    const lookup = Promise.withResolvers();
+    let rejection;
+    api.intercept = async request => {
+      if (request.kind === 'render') return 401;
+      if (request.kind === 'cdn') await ready.promise;
+      return 200;
+    };
+    const refresh = FigmaParser.prototype.refreshFigmaAssetUrls;
+    t.mock.method(FigmaParser.prototype, 'refreshFigmaAssetUrls', function (...args) {
+      refresh.apply(this, args).then(lookup.resolve, error => {
+        rejection = error;
+        elapsed += 1000; // Make the first batch due for a store write.
+      }).finally(ready.release);
+      return lookup.promise;
+    }, { times: 1 });
+    const store = projectStore();
+    const method = h.SFI_BACKEND === 'sqlite' ? 'upsertProject' : 'set';
+    const write = store[method];
+    const observer = t.mock.method(store, method, function (...args) {
+      const result = write.apply(this, args);
+      const row = method === 'upsertProject' ? args[0] : args[0] === 'projects' && args[1].find(p => p.id === id);
+      if (row?.id === id && row.files.filter(f => f.source === 'figma-auto' && f.path).length === 25) {
+        lookup.reject(rejection);
+      }
+      return result;
+    });
+    let result;
+    try {
+      result = await preScan(id);
+    } finally {
+      observer.mock.restore();
+      ready.release();
+      lookup.resolve({}); // Release the wait if the expected write never happened.
+      api.intercept = null;
+      await idle(id);
+    }
+    assert.equal(rejection?._crateFigmaApiStatus, 401);
+    assert.equal(downloads(api.requests.slice(start)).length, 25, 'the second batch must not start');
+    assert.equal(h.rendererMessages.slice(messages).filter(m => m.channel === 'figma:auth-error').length, 1);
+    assert.equal((await callIpcRaw('projects:prepare-package-review', id)).token, undefined);
+    assert.notEqual(result.figmaImport?.outcome, 'stopped');
+    assert.match(result.error, /could not securely retrieve/i);
+    await hydrate(id);
+    const refs = [...api.expected(), '41:1', '41:2'];
+    exact(downloads(api.requests.slice(start)), refs, 'retry reuses the first batch');
+    await checkPackage(id, api, refs);
+  });
+}
+
 for (const change of ['pause', 'account', 'relink', 'edit', 'exclude']) {
   test(`mixed Package during overlapping requests: ${change}`, async () => {
     const api = exportFixture();
