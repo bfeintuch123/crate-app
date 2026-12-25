@@ -5398,11 +5398,11 @@ test('CI source gate is least privilege, pinned, sharded with coverage proof, an
     [...workflow.matchAll(/^ {4}if:.*$/gmu)].map(match => match[0]),
     [
       "    if: github.event_name == 'push'",
-      "    if: ${{ !cancelled() && needs.merge-reuse.outputs.reuse != 'true' }}",
+      "    if: ${{ !cancelled() && (needs.merge-reuse.result != 'success' || needs.merge-reuse.outputs.reuse != 'true') }}",
       '    if: always()',
     ]
   );
-  assert.match(shardJobBlock, /\/5\n    needs: \[merge-reuse\]\n    if: \$\{\{ !cancelled\(\) && needs\.merge-reuse\.outputs\.reuse != 'true' \}\}\n    runs-on: macos-15\n/u);
+  assert.ok(shardJobBlock.includes("/5\n    needs: [merge-reuse]\n    if: ${{ !cancelled() && (needs.merge-reuse.result != 'success' || needs.merge-reuse.outputs.reuse != 'true') }}\n    runs-on: macos-15\n"));
   // The only job that may skip the shards: push events only, read-only, and it
   // decides with the committed script. tests/ci-merge-reuse.test.js covers that.
   const reuseJobBlock = workflow.slice(workflow.indexOf('  merge-reuse:'), workflow.indexOf('  test-shard:'));
@@ -5415,6 +5415,7 @@ test('CI source gate is least privilege, pinned, sharded with coverage proof, an
     '    permissions:',
     '      contents: read',
     '      actions: read',
+    '      pull-requests: read',
     '    outputs:',
     '      reuse: ${{ steps.decide.outputs.reuse }}',
     '    steps:',
@@ -5745,7 +5746,7 @@ test('CI source gate is least privilege, pinned, sharded with coverage proof, an
   ].join('\n'));
   assert.equal(workflowStepBlock(gateJobBlock, 'Check out source for coverage proof'), [
     '      - name: Check out source for coverage proof',
-    "        if: needs.merge-reuse.outputs.reuse != 'true'",
+    "        if: needs.merge-reuse.result != 'success' || needs.merge-reuse.outputs.reuse != 'true'",
     '        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2',
     '        with:',
     '          persist-credentials: true',
@@ -5756,7 +5757,7 @@ test('CI source gate is least privilege, pinned, sharded with coverage proof, an
   ].join('\n'));
   assert.equal(workflowStepBlock(gateJobBlock, 'Scrub gate checkout credentials and map legacy gitlinks'), [
     '      - name: Scrub gate checkout credentials and map legacy gitlinks',
-    "        if: needs.merge-reuse.outputs.reuse != 'true'",
+    "        if: needs.merge-reuse.result != 'success' || needs.merge-reuse.outputs.reuse != 'true'",
     '        run: |',
     '          test ! -e .gitmodules && test ! -L .gitmodules',
     '          git config --file .gitmodules submodule.crate-web.path crate-web',
@@ -5770,7 +5771,7 @@ test('CI source gate is least privilege, pinned, sharded with coverage proof, an
   ].join('\n'));
   assert.equal(workflowStepBlock(gateJobBlock, 'Download shard coverage manifests'), [
     '      - name: Download shard coverage manifests',
-    "        if: needs.merge-reuse.outputs.reuse != 'true'",
+    "        if: needs.merge-reuse.result != 'success' || needs.merge-reuse.outputs.reuse != 'true'",
     '        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2',
     '        with:',
     '          pattern: crate-shard-manifest-*',
@@ -5779,7 +5780,7 @@ test('CI source gate is least privilege, pinned, sharded with coverage proof, an
   ].join('\n'));
   assert.equal(workflowStepBlock(gateJobBlock, 'Prove all tracked tests ran across shards'), [
     '      - name: Prove all tracked tests ran across shards',
-    "        if: needs.merge-reuse.outputs.reuse != 'true'",
+    "        if: needs.merge-reuse.result != 'success' || needs.merge-reuse.outputs.reuse != 'true'",
     '        run: >-',
     '          node scripts/ci-shard-plan.js verify-coverage',
     '          --total 5',
@@ -5789,7 +5790,7 @@ test('CI source gate is least privilege, pinned, sharded with coverage proof, an
   ].join('\n'));
   assert.equal(workflowStepBlock(gateJobBlock, 'Record main branch shard timings'), [
     '      - name: Record main branch shard timings',
-    "        if: github.event_name == 'push' && github.ref == 'refs/heads/v2.4.x' && needs.merge-reuse.outputs.reuse != 'true'",
+    "        if: github.event_name == 'push' && github.ref == 'refs/heads/v2.4.x' && (needs.merge-reuse.result != 'success' || needs.merge-reuse.outputs.reuse != 'true')",
     '        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2',
     '        with:',
     '          name: crate-v2.4.x-shard-timings',
