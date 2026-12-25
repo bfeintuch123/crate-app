@@ -24282,6 +24282,17 @@ function isFigmaHydrationAssetSettledForPackage(project) {
   return true;
 }
 
+// An included linked export needs the click's scope and version check. Keep
+// the placed photos for that same transfer instead of draining them first.
+function hasIncludedFigmaPackageRender(project) {
+  let exclusions;
+  return project.files.some(file => {
+    if (!linkedFigmaRenderId(project, file) || !shouldIncludeFigmaAssetForPackaging(file, project)) return false;
+    exclusions ||= createAssetReviewExclusionContext(project);
+    return !isAssetReviewFileExcluded(project, file, exclusions);
+  });
+}
+
 function hasPotentialIncludedDeferredFigmaRows(project) {
   if (!project || typeof project !== 'object') return false;
   const files = Array.isArray(project.files) ? project.files : [];
@@ -24742,6 +24753,7 @@ function startOrJoinFigmaHydration(projectId, rowsNeeded) {
                 authRejected = noteFigmaRefreshRejection(projectId, error, {
                   activationToken: run.activationToken, packageScan: true,
                 }) === 'auth';
+                if (authRejected && run.renderChecks) closeFigmaReadOwner(run.readOwner);
               }
               return { ok: false, error, failedRefFiles, failedNodeKeys };
             }
@@ -24763,10 +24775,10 @@ function startOrJoinFigmaHydration(projectId, rowsNeeded) {
 
           // Request only the included, unverified renders and missing refs.
           const missingUrlItems = uncached.filter(item => !item.asset.url);
-          const readyToDownload = uncached.filter(item => !!item.asset.url);
-          if (missingUrlItems.length > 0) {
+          const queue = uncached.filter(item => !!item.asset.url);
+          const resolveMissingUrls = async () => {
             const refreshed = await refreshBatchUrls(missingUrlItems);
-            if (refreshInterrupted()) return;
+            if (!run.isCurrent()) return;
             if (!refreshed.ok) {
               transientFailure = true;
             } else {
@@ -24776,7 +24788,6 @@ function startOrJoinFigmaHydration(projectId, rowsNeeded) {
                   item.asset = { ...item.asset, url };
                   item.prefetched = true;
                   rememberFigmaDeferredImageUrl(projectId, item.asset, item.figmaAssetDedupKey);
-                  readyToDownload.push(item);
                 } else if (wasItemRefreshFailed(refreshed, item)) {
                   transientFailure = true;
                 } else {
@@ -24785,15 +24796,34 @@ function startOrJoinFigmaHydration(projectId, rowsNeeded) {
                 }
               }
             }
+          };
+
+          // Ready photos lead the same four-lane queue. Only a lane that
+          // reaches a missing URL waits for Figma, even across photo batches.
+          // The read owner cancels both the lookup and the CDN transfers.
+          const overlap = queue.length > 0 && missingUrlItems.some(item => item.renderCheck);
+          let lookup = null;
+          if (missingUrlItems.length) {
+            lookup = resolveMissingUrls().catch(() => { transientFailure = true; });
+            if (!overlap) {
+              await lookup;
+              if (refreshInterrupted()) return;
+            }
+            for (const item of missingUrlItems) {
+              if (overlap || item.asset.url) queue.push(item);
+            }
           }
 
           let queueIdx = 0;
           let carry = [];
-          while ((queueIdx < readyToDownload.length || carry.length > 0) && run.isCurrent()) {
+          while (queueIdx < queue.length || carry.length > 0) {
+            // A pending export lookup can reject with 401 while the previous
+            // batch flushes. Preserve that error before starting another batch.
+            if (refreshInterrupted()) return;
             const batch = carry;
             carry = [];
-            while (batch.length < FIGMA_IMPORT_BATCH_SIZE && queueIdx < readyToDownload.length) {
-              batch.push(readyToDownload[queueIdx++]);
+            while (batch.length < FIGMA_IMPORT_BATCH_SIZE && queueIdx < queue.length) {
+              batch.push(queue[queueIdx++]);
             }
             const budget = createByteBudget(
               FIGMA_NETWORK_LIMITS.assetOperationBytes,
@@ -24812,10 +24842,27 @@ function startOrJoinFigmaHydration(projectId, rowsNeeded) {
               { reuseCached: !!item.imageRef, existingCacheNames, isCurrent: isItemCurrent, cdnTransientRetry: true,
                 versionedRender: !!item.renderCheck }
             );
-            const results = await runFigmaDownloadsConcurrently(batch, item => downloadOne(item, budget));
-            if (!run.isCurrent()) { outcome = { kind: 'cancelled', reason: 'not-current' }; return; }
+            const results = await runFigmaDownloadsConcurrently(batch, async item => {
+              if (!item.asset.url) {
+                await lookup;
+                // The lookup already classified a missing or failed link.
+                if (!item.asset.url || !isItemCurrent()) return null;
+              }
+              const result = await downloadOne(item, budget);
+              // The last lane may be waiting for a slow render. Count each
+              // completed photo now, without publishing a partial Review.
+              if (result?.localPath) {
+                run.progressDone += 1;
+                if (overlap && isItemCurrent()) {
+                  emitFigmaScanProgress(projectId, { phase: 'importing', current: run.progressDone, total: run.progressTotal });
+                }
+              }
+              return result;
+            });
+            if (refreshInterrupted()) return;
             const expired = [];
             batch.forEach((item, pos) => {
+              if (!item.asset.url) return;
               const res = results[pos] || { failure: 'failed' };
               if (res.localPath) {
                 pendingCommit.push({
@@ -24824,7 +24871,6 @@ function startOrJoinFigmaHydration(projectId, rowsNeeded) {
                   renderStamp: res.renderStamp,
                   assetFormat: sanitizeFigmaAssetFormat(res.detectedFormat || item.assetFormat),
                 });
-                run.progressDone += 1;
               } else if (isFigmaHydrationUrlExpired(item, res)) {
                 expired.push(item);
               } else if ((res.status === 404 || res.status === 410) && (item.prefetched || item.refreshed)) {
@@ -24838,6 +24884,12 @@ function startOrJoinFigmaHydration(projectId, rowsNeeded) {
             });
 
             if (expired.length > 0 && run.isCurrent()) {
+              // Serialize authenticated lookups. A rejected render token
+              // must never be reused to refresh an expired photo URL.
+              if (lookup) {
+                await lookup;
+                if (refreshInterrupted()) return;
+              }
               const refreshed = await refreshBatchUrls(expired);
               if (refreshInterrupted()) return;
               if (!refreshed.ok) {
@@ -24886,7 +24938,7 @@ function startOrJoinFigmaHydration(projectId, rowsNeeded) {
 
             emitFigmaScanProgress(projectId, { phase: 'importing', current: run.progressDone, total: run.progressTotal });
             if (!(await flushCommits(false))) {
-              outcome = { kind: 'cancelled', reason: 'not-current' };
+              refreshInterrupted();
               return;
             }
           }
@@ -24937,7 +24989,9 @@ function startOrJoinFigmaHydration(projectId, rowsNeeded) {
   return run;
 }
 
-async function continuePackageThroughFigmaHydration(projectId, { deadlineAt = null, returnImmediately = false, renderRows = null } = {}) {
+async function continuePackageThroughFigmaHydration(projectId, {
+  deadlineAt = null, returnImmediately = false, renderRows = null, beforeScopeCheck = false,
+} = {}) {
   const project = getProjectByIdFast(projectId);
   if (!project) return null;
   const hasDeferred = Array.isArray(project.files) && project.files.some(isDeferredFigmaAssetFile);
@@ -24949,6 +25003,7 @@ async function continuePackageThroughFigmaHydration(projectId, { deadlineAt = nu
     return null;
   }
   if (!isFigmaHydrationAssetSettledForPackage(project)) return null;
+  if (beforeScopeCheck && !rejoinRun && hasDeferred && hasIncludedFigmaPackageRender(project)) return null;
   let rowsNeeded = rejoinRun ? null : await findIncludedFigmaRowsNeedingHydration(project);
   if (rowsNeeded && renderRows?.length) rowsNeeded = rowsNeeded.concat(renderRows);
   if (!rejoinRun && rowsNeeded.length === 0) {
@@ -37635,7 +37690,9 @@ registerTrustedIpcHandler('projects:pre-package-scan', async (event, projectId) 
   // Phase 2C: Package-only hydration for settled included deferred Figma rows,
   // running outside scanInFlight behind the same bounded 10 s typed progress relay.
   // Only immutable image refs can download before the fresh scope check.
-  const preHydration = await continuePackageThroughFigmaHydration(projectId, { deadlineAt: relayDeadlineAt });
+  const preHydration = await continuePackageThroughFigmaHydration(projectId, {
+    deadlineAt: relayDeadlineAt, beforeScopeCheck: true,
+  });
   if (preHydration === FIGMA_FIRST_IMPORT_CLICK_STOPPED) return figmaFirstImportClickStoppedResult();
   if (preHydration) return preHydration;
   if (scanInFlight.has(projectId)) {
@@ -37748,7 +37805,7 @@ registerTrustedIpcHandler('projects:pre-package-scan', async (event, projectId) 
   packageScanDiagnosticState.delete(projectId);
   const previousFigmaPackageBlock = figmaPackageTransferBlocks.get(projectId);
   let preScanReturnResult = null;
-  let needsPostScanFigmaHydration = false;
+  let postScanHydration = null;
   let renderRows = [];
   try {
   const watcherDrainStartedAt = Date.now();
@@ -39165,7 +39222,12 @@ end if`;
     ? publishPendingPreScanProofHandoff(pendingPreScanHandoff)
     : null;
   if (!figmaPackageError && (renderRows.length || hasPotentialIncludedDeferredFigmaRows(finalProject))) {
-    needsPostScanFigmaHydration = true;
+    // If the scan verified an export from cache, the photos we held back
+    // still get the rest of this click's wait, without another metadata poll.
+    postScanHydration = {
+      returnImmediately: !renderRows.length && !hasIncludedFigmaPackageRender(finalProject),
+      deadlineAt: relayDeadlineAt, renderRows,
+    };
   }
   preScanReturnResult = {
     files: getIllustratorScopedProjectView(finalProject).files,
@@ -39211,10 +39273,8 @@ end if`;
     }
     scheduleDeletedProjectCacheCleanup(projectId);
   }
-  if (needsPostScanFigmaHydration && preScanReturnResult) {
-    const handoff = continuePackageThroughFigmaHydration(projectId, {
-      returnImmediately: !renderRows.length, deadlineAt: relayDeadlineAt, renderRows,
-    });
+  if (postScanHydration && preScanReturnResult) {
+    const handoff = continuePackageThroughFigmaHydration(projectId, postScanHydration);
     figmaPostScanHandoffs.set(projectId, handoff);
     let postHydration;
     try {
