@@ -642,7 +642,7 @@ const unreadable = (pid, samples = 1, errno = EPERM) => ({ pid, problem: 'unread
 const toolRow = (pid, ppid, pgid, extra = {}) => psRow(pid, ppid, pgid, extra);
 const killedPsRow = pid => row(pid, 0, 0, { uid: 0, ruid: 0, status: 0, start: '0', megabytes: 0, infoError: ESRCH, usageError: EPERM });
 
-test('a ps or another process whose usage is denied is handled as on the base: no allowance for one that was killed', () => {
+test('a process whose usage is denied and that no longer reads as alive stops the run, unless it was the system ps a scan ago', () => {
   const clock = { now: 0 };
   const stopsAt = (first, then) => {
     const ownership = newOwnership(clock);
@@ -650,8 +650,8 @@ test('a ps or another process whose usage is denied is handled as on the base: n
     applied(ownership, then, true);
     return ownership.readFailure();
   };
-  // Let through as the tool, then read as a killed ps: stopped at once, as on the base (the CI stop).
-  assert.deepEqual(stopsAt([withPs(toolRow(110, 101, RUNNER))], withPs(killedPsRow(110))), unreadable(110, 2));
+  // Let through as the tool, then read as an ending ps: see the next test.
+  assert.equal(stopsAt([withPs(toolRow(110, 101, RUNNER))], withPs(killedPsRow(110))), null);
   // First seen in that state.
   assert.deepEqual(stopsAt([withPs(row(110, 101, RUNNER))], withPs(killedPsRow(110))), unreadable(110));
   // Another set-uid tool.
@@ -671,6 +671,92 @@ test('a ps or another process whose usage is denied is handled as on the base: n
   applied(runner, [...system, row(RUNNER, GUARD, RUNNER), row(101, RUNNER, RUNNER)], true);
   applied(runner, [...system, killedPsRow(RUNNER), row(101, RUNNER, RUNNER)], true);
   assert.deepEqual(runner.readFailure(), unreadable(RUNNER));
+});
+
+test('the system ps may read as ending for a few samples, within the bounds it has alive, and no longer', () => {
+  const ending = withPs(killedPsRow(110));
+  const alive = withPs(toolRow(110, 101, RUNNER));
+  const started = (clock = { now: 0 }) => {
+    const ownership = newOwnership(clock);
+    applied(ownership, alive, true);
+    return ownership;
+  };
+  // The CI stop: alive in one scan, ending in the next, then ended or gone. It counts at its assumed size meanwhile.
+  const over = [withPs(psRow(110, 101, RUNNER, { status: ZOMBIE, path: null })), withPs()];
+  for (const last of over) {
+    const ownership = started();
+    const owned = applied(ownership, ending, true);
+    assert.equal(ownership.readFailure(), null);
+    assert.equal(measureRun(owned).total, 5 * 10 + SYSTEM_TOOL.assumedMegabytes);
+    assert.equal(measureRun(applied(ownership, last, true)).total, 5 * 10);
+    assert.equal(ownership.readFailure(), null);
+    // Its pid is worth nothing after that.
+    applied(ownership, withPs(row(110, 101, RUNNER)), true);
+    applied(ownership, ending, true);
+    assert.deepEqual(ownership.readFailure(), unreadable(110));
+  }
+  // Three samples, as for any process that is ending; the fourth stops the run.
+  const long = started();
+  for (let sample = 1; sample <= UNREADABLE_SAMPLES; sample += 1) {
+    applied(long, ending, true);
+    assert.equal(long.readFailure(), null, `sample ${sample}`);
+  }
+  applied(long, ending, true);
+  assert.deepEqual(long.readFailure(), unreadable(110, UNREADABLE_SAMPLES + 2));
+  assert.deepEqual(long.unreadDetails(110).scans.map(scan => scan.allowedAs), ['tool', 'ending tool', 'ending tool', 'ending tool', null]);
+  // Three in all: reading as alive in between does not give it more.
+  const mixed = started();
+  for (let sample = 1; sample <= UNREADABLE_SAMPLES; sample += 1) {
+    applied(mixed, ending, true);
+    applied(mixed, alive, true);
+    assert.equal(mixed.readFailure(), null, `sample ${sample}`);
+  }
+  applied(mixed, ending, true);
+  assert.deepEqual(mixed.readFailure(), unreadable(110, 2 * UNREADABLE_SAMPLES + 2));
+  // No more time or samples than one that is alive has, both counted from when it was first seen.
+  const clock = { now: 0 };
+  const late = started(clock);
+  clock.now = SYSTEM_TOOL.milliseconds;
+  applied(late, ending, true);
+  assert.equal(late.readFailure(), null);
+  clock.now += 1;
+  applied(late, ending, true);
+  assert.deepEqual(late.readFailure(), unreadable(110, 3));
+  const many = started();
+  for (let sample = 2; sample <= SYSTEM_TOOL.samples; sample += 1) applied(many, alive, true);
+  assert.equal(many.readFailure(), null);
+  applied(many, ending, true);
+  assert.deepEqual(many.readFailure(), unreadable(110, SYSTEM_TOOL.samples + 1));
+  // Nor does it make room for one more at once; the one that is ending is counted last.
+  const crowd = Array.from({ length: SYSTEM_TOOL.atOnce }, (_, index) => psRow(400 + index, 101, RUNNER));
+  const full = newOwnership();
+  applied(full, withPs(...crowd), true);
+  applied(full, withPs(killedPsRow(400), ...crowd.slice(1)), true);
+  assert.equal(full.readFailure(), null);
+  applied(full, withPs(killedPsRow(400), ...crowd.slice(1), psRow(500, 101, RUNNER)), true);
+  assert.deepEqual(full.readFailure(), unreadable(400, 3));
+  // Only after a scan that let it through: not another tool, and not a ps that was already refused.
+  const other = newOwnership();
+  applied(other, withPs(psRow(110, 101, RUNNER, { path: '/usr/bin/top' })), true);
+  applied(other, ending, true);
+  assert.deepEqual(other.readFailure(), unreadable(110, 2));
+  applied(long, ending, true);
+  assert.deepEqual(long.readFailure(), unreadable(110, UNREADABLE_SAMPLES + 3));
+  // Only that exact reading: any other error on either read stops the run at once.
+  for (const extra of [{ infoError: EPERM }, { infoError: 5 }, { usageError: 13 }]) {
+    const ownership = started();
+    applied(ownership, withPs({ ...killedPsRow(110), ...extra }), true);
+    assert.deepEqual(ownership.readFailure(), unreadable(110, 2, extra.usageError || EPERM), JSON.stringify(extra));
+  }
+});
+
+test('a system ps that never finishes ending keeps cleanup from being confirmed', async () => {
+  const table = simulate([...system, killedPsRow(110)], { collected: true });
+  for (const act of [guard => guard.stopRun(), guard => guard.endRun('SIGTERM', 1000)]) {
+    const outcome = await act(guardFor(table, { seed: withPs(toolRow(110, 101, RUNNER)) }).guard);
+    assert.deepEqual(outcome.unverified.map(item => item.pid), [110]);
+    assert.deepEqual(table.attempts, []);
+  }
 });
 
 test('an exiting process\'s second is not skipped because a later scan lets its pid through as the system tool', () => {
@@ -1776,17 +1862,32 @@ test('hand-off: with no process exiting at the end of the run, the scan after it
   assert.equal(bystanderSurvived(), true);
 });
 
-test('a ps let through as the system tool and then read as killed stops the run as on the base, and the report shows each scan', { timeout: 60000 }, async t => {
+test('a run whose system ps is caught between ending and ended passes', { timeout: 60000 }, async t => {
+  const { environment, bystanderSurvived } = scenario(t);
+  const result = await startGuard([endsWithChild], { ...environment('brief'), CRATE_GUARD_FAULT: 'tool-ends:nested' }, faultyGuard).done;
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stdout, /^ok 1 - passes while its child is still running$/m);
+  assert.doesNotMatch(result.stderr, /CANNOT READ|LOST SIGHT|INCOMPLETE|EXCEEDED/);
+  // Not vacuous: the guard was handed the ending reading, and counted the ps at its assumed size.
+  assert.match(result.stderr, /^faulty-guard: scans that showed the ps ending: 1$/m);
+  assert.match(result.stderr, /assumed 32 MB/);
+  assert.equal(bystanderSurvived(), true);
+});
+
+test('a ps let through as the system tool that then never finishes ending stops the run, and the report shows each scan', { timeout: 60000 }, async t => {
   const { environment, recorded, allGone, bystanderSurvived } = scenario(t);
-  // The shape of the CI stops: two scans as the live ps, then no process info with usage still denied.
+  // Two scans as the live ps, then no process info with usage still denied, for good.
   const result = await startGuard([descendants], { ...environment('idle'), ...REPORT_EXITING, CRATE_GUARD_FAULT: 'tool-exiting:nested' }, faultyGuard).done;
   const nested = recorded().get('nested');
   assert.equal(result.code, EXIT_GUARD_FAILURE, result.stderr);
-  assert.match(result.stderr, new RegExp(`run-tests: GUARD CANNOT READ PROCESS ${nested} OF THE RUN after [\\d.]+ s \\(errno ${EPERM}, 3 samples in a row\\)\\. Its memory is unknown\\.\\n`));
+  assert.match(result.stderr, new RegExp(`run-tests: GUARD CANNOT READ PROCESS ${nested} OF THE RUN after [\\d.]+ s \\(errno ${EPERM}, 6 samples in a row\\)\\. Its memory is unknown\\.\\n`));
   assert.match(result.stderr, new RegExp(`run-tests: About process ${nested}, which stopped the run`));
   assert.match(result.stderr, /run-tests:     \+0 ms: process info errno 0, usage errno 1, executable \/bin\/ps, let through as the system tool \(sample 1\)\n/);
   assert.match(result.stderr, /run-tests:     \+\d+ ms: process info errno 0, usage errno 1, executable \/bin\/ps, let through as the system tool \(sample 2\)\n/);
-  assert.match(result.stderr, /run-tests:     \+\d+ ms: process info errno 3, usage errno 1, not let through \(sample 3\)\n/);
+  for (const sample of [3, 4, 5]) {
+    assert.match(result.stderr, new RegExp(`run-tests:     \\+\\d+ ms: process info errno 3, usage errno 1, let through as the system tool while ending \\(sample ${sample}\\)\\n`));
+  }
+  assert.match(result.stderr, /run-tests:     \+\d+ ms: process info errno 3, usage errno 1, not let through \(sample 6\)\n/);
   assertLetThrough(result, 0);
   await allGone(['nested', 'nested-child', 'short-lived', 'ready']);
   assert.equal(bystanderSurvived(), true);
