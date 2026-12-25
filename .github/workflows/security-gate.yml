@@ -14,8 +14,49 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # A merge usually has the files its pull request was just tested with. Then
+  # the shards are skipped; for any doubt, or if this job fails, they run.
+  merge-reuse:
+    name: Look for a finished run of the same files
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      reuse: ${{ steps.decide.outputs.reuse }}
+    steps:
+      - name: Check out history for the reuse decision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: true
+          fetch-depth: 0
+          filter: blob:none
+          submodules: false
+
+      - name: Scrub reuse checkout credentials and map legacy gitlinks
+        run: |
+          test ! -e .gitmodules && test ! -L .gitmodules
+          git config --file .gitmodules submodule.crate-web.path crate-web
+          git config --file .gitmodules submodule.crate-web.url ./crate-web
+          git config --file .gitmodules submodule.mission-control.path mission-control
+          git config --file .gitmodules submodule.mission-control.url ./mission-control
+          git config --local --get-regexp '^http\..*\.extraheader$' >/dev/null
+          git config --local --unset-all http.https://github.com/.extraheader
+          ! git config --local --name-only --get-regexp '^http\..*\.extraheader$' >/dev/null
+
+      - name: Decide whether the merged files were already tested
+        id: decide
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: node scripts/ci-merge-reuse.js
+
   test-shard:
     name: Source shard ${{ matrix.shard }}/5
+    needs: [merge-reuse]
+    if: ${{ !cancelled() && needs.merge-reuse.outputs.reuse != 'true' }}
     runs-on: macos-15
     timeout-minutes: 15
     strategy:
@@ -200,15 +241,18 @@ jobs:
 
   source-security:
     name: Source security and regression suite
-    needs: [test-shard]
+    needs: [merge-reuse, test-shard]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Require all source shards to pass
-        run: test "${{ needs.test-shard.result }}" = "success"
+        run: >-
+          test "${{ needs.test-shard.result }}" = "success" ||
+          test "${{ github.event_name }}/${{ needs.merge-reuse.result }}/${{ needs.merge-reuse.outputs.reuse }}/${{ needs.test-shard.result }}" = "push/success/true/skipped"
 
       - name: Check out source for coverage proof
+        if: needs.merge-reuse.outputs.reuse != 'true'
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: true
@@ -217,6 +261,7 @@ jobs:
           submodules: false
 
       - name: Scrub gate checkout credentials and map legacy gitlinks
+        if: needs.merge-reuse.outputs.reuse != 'true'
         run: |
           test ! -e .gitmodules && test ! -L .gitmodules
           git config --file .gitmodules submodule.crate-web.path crate-web
@@ -228,12 +273,14 @@ jobs:
           ! git config --local --name-only --get-regexp '^http\..*\.extraheader$' >/dev/null
 
       - name: Download shard coverage manifests
+        if: needs.merge-reuse.outputs.reuse != 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: crate-shard-manifest-*
           path: ${{ runner.temp }}/crate-manifests
 
       - name: Prove all tracked tests ran across shards
+        if: needs.merge-reuse.outputs.reuse != 'true'
         run: >-
           node scripts/ci-shard-plan.js verify-coverage
           --total 5
@@ -241,7 +288,7 @@ jobs:
           --summary-out "$RUNNER_TEMP/crate-ci-timings-summary.json"
 
       - name: Record main branch shard timings
-        if: github.event_name == 'push' && github.ref == 'refs/heads/v2.4.x'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/v2.4.x' && needs.merge-reuse.outputs.reuse != 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: crate-v2.4.x-shard-timings
