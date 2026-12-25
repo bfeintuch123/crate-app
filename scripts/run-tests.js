@@ -234,7 +234,8 @@
 //
 // Exit status: the test runner's own; or 137 when a memory limit was passed,
 // 124 when the deadline passed, 128+N after signal N; or 125 when the guard
-// could not watch the run or could not confirm its cleanup; 2 for a bad option.
+// could not watch the run or could not confirm its cleanup; 2 for a bad option or
+// a temporary directory in a hidden folder.
 
 const { spawn, execFileSync } = require('node:child_process');
 const fs = require('node:fs');
@@ -304,6 +305,24 @@ const root = path.resolve(__dirname, '..');
 const samplerPath = path.join(__dirname, 'run-tests-sampler.py');
 
 class UsageError extends Error {}
+
+// Why the tests cannot run with this temporary directory, or null. The app
+// ignores open files with a hidden folder in their path, and tests that wait
+// for it to notice one in their temporary directory then never end. The path is
+// looked at as given and as the system reports it, with symbolic links resolved.
+function temporaryDirectoryProblem(directory = os.tmpdir()) {
+  const given = path.resolve(directory);
+  let real = given;
+  try {
+    real = fs.realpathSync(given);
+  } catch {
+    // Not there: whoever creates something in it reports that better.
+  }
+  const hidden = [given, real].find(name => name.includes('/.'));
+  return hidden
+    ? `the temporary directory ${hidden} is in a hidden folder. The app ignores files there, so some tests would wait forever. Set TMPDIR to a directory with no folder in its path that starts with a dot.`
+    : null;
+}
 
 function readWholeNumber(name, text, fallback, unit) {
   if (text === undefined || text === '') return fallback;
@@ -1121,6 +1140,11 @@ async function runGuard({
     return 2;
   }
   const { limits, nodeArguments } = parsed;
+  const directoryProblem = temporaryDirectoryProblem();
+  if (directoryProblem) {
+    say(directoryProblem);
+    return 2;
+  }
   if (process.platform !== 'darwin') {
     say('the memory guard works on macOS only. Refusing to run the tests unguarded.');
     return EXIT_GUARD_FAILURE;
@@ -1499,6 +1523,7 @@ module.exports = {
   runGuard,
   startCheckedSampler,
   parseArguments,
+  temporaryDirectoryProblem,
   parseRow,
   createOwnership,
   createGuard,

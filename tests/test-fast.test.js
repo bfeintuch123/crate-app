@@ -521,6 +521,16 @@ test('when the baseline leaves out every selected file, the lane names them and 
   assert.ok(run.stderr.includes(`  ${listed} (whole file)\n`), run.stderr);
 });
 
+test('a temporary directory in a hidden folder is refused before anything runs', { skip: CANNOT_RUN }, t => {
+  const hidden = path.join(scratch(t), '.hidden');
+  fs.mkdirSync(hidden);
+  const run = lane(t, { 'passes.test.js': "test('passes', () => {});" }, [], { TMPDIR: hidden });
+  assert.equal(run.status, fast.EXIT_USAGE, run.text);
+  assert.match(run.stderr, /is in a hidden folder.*Set TMPDIR/);
+  assert.equal(run.stdout, '');
+  assert.deepEqual(fs.readdirSync(hidden), []);
+});
+
 test('one file that hangs is stopped and named, and the other files still report', { skip: CANNOT_RUN }, t => {
   const run = lane(t, {
     'hangs.test.js': "test('never ends', async () => { await new Promise(resolve => setTimeout(resolve, 300000)); });",

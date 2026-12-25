@@ -53,6 +53,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn, spawnSync } = require('node:child_process');
+const { temporaryDirectoryProblem } = require('./run-tests');
 
 const REPO_ROOT = path.resolve(__dirname, '..');
 const BASELINE_PATH = path.join(__dirname, 'test-fast-baseline.json');
@@ -578,6 +579,13 @@ async function main(argv = process.argv.slice(2), { env = process.env, repoRoot 
   if (dependencyProblem) {
     say(`${dependencyProblem}. Run: node scripts/test-fast.js --setup`);
     return EXIT_GUARD_FAILURE;
+  }
+
+  // The tests' own temporary directory is made inside this one.
+  const directoryProblem = temporaryDirectoryProblem();
+  if (directoryProblem) {
+    say(directoryProblem);
+    return EXIT_USAGE;
   }
 
   const checking = options.mode === 'check-baseline';
