@@ -708,11 +708,12 @@ function laneRead(lane, owner, { fileKey = 'K', changeToken = TOKEN_V7, scopeMod
   const readFile = lane.createFigmaLaneReadFile(owner, options);
   const promise = readFile({
     fileKey, primaryKey: 'K', scopeEntry: { scopeMode }, changeToken,
-    run: async (readSignal, onProgress) => {
+    run: async (readSignal, onProgress, onDocumentVersion) => {
       runs += 1;
       signal = readSignal;
       if (onProgress) onProgress(3 * 1024 * 1024);
       if (gate) await gate;
+      if (summary) onDocumentVersion(summary.version);
       return { extractResult: { scope: { fileFetchStatus: 'success' }, ...(summary ? { documentSummary: summary } : {}) } };
     },
   });
@@ -870,6 +871,7 @@ test('a package scan that stops waiting leaves the read running, reports its pro
   for (let i = 0; i < 20; i++) await Promise.resolve();
   assert.equal(lane.figmaReadRegistry.size, 0);
   assert.equal(lane.figmaReadOwners.has('P1'), false, 'the keeper is closed when the read ends');
+  assert.equal(lane.getFigmaHeard('P1', 'K').version, '7', 'a document received after the click times out still counts');
   assert.ok(lane.getReusableFigmaDocumentSummary('P1', {
     primaryKey: 'K', scopeKey: 'scope:current-page', fileKey: 'K', changeToken: TOKEN_V7, scopeMode: 'current-page', heard: lane.getFigmaHeard('P1', 'K'),
   }), 'the finished read is ready for the next package');

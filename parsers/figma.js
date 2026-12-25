@@ -928,11 +928,8 @@ function normalizeFigmaChangeToken(value) {
   if (!value || typeof value !== 'object') return null;
   const source = value.source === 'meta' || value.source === 'depth1' ? value.source : null;
   if (!source) return null;
-  const clean = (part) => {
-    if (part === null || part === undefined) return null;
-    const text = String(part).trim();
-    return text && text.length <= 64 && /^[\w:.+-]+$/.test(text) ? text : null;
-  };
+  // A malformed answer must not turn into a matching version by coercion.
+  const clean = part => typeof part === 'string' && part.length <= 64 && /^[\w:.+-]+$/.test(part) ? part : null;
   const version = clean(value.version);
   const touchedAt = clean(value.touchedAt);
   if (!version && !touchedAt) return null;
@@ -2568,7 +2565,7 @@ class FigmaParser extends BaseParser {
         if (!existing.projectName && fileRecord.projectName) existing.projectName = fileRecord.projectName;
         if (!existing.teamId && fileRecord.teamId) existing.teamId = fileRecord.teamId;
         if (!existing.teamName && fileRecord.teamName) existing.teamName = fileRecord.teamName;
-        if (!existing.changeToken && fileRecord.changeToken) existing.changeToken = fileRecord.changeToken;
+        if (!existing.changeToken && Object.hasOwn(fileRecord, 'changeToken')) existing.changeToken = fileRecord.changeToken;
         if (fileRecord.metaUnavailable === true) existing.metaUnavailable = true;
         if (fileRecord.metaAnswered === true) existing.metaAnswered = true;
         if (existing.trackedIndex == null && fileRecord.trackedIndex != null) existing.trackedIndex = fileRecord.trackedIndex;
@@ -2811,18 +2808,9 @@ class FigmaParser extends BaseParser {
           // Not found (today's reason), or the node is the page itself.
           pageSummary = nodeSummary;
         } else {
-          pageSummary = await readPage(nodeSummary.scope.lockedPageId);
-          if (pageSummary.scope.lockStatus !== 'locked') {
-            // The page went away between the two reads: the node is not found.
-            pageSummary = {
-              ...pageSummary,
-              scope: {
-                ...pageSummary.scope,
-                statusReason: FIGMA_SCOPE_REASONS.REQUESTED_NODE_NOT_FOUND,
-                warning: warning || currentPageScopeWarning(FIGMA_SCOPE_REASONS.REQUESTED_NODE_NOT_FOUND),
-              },
-            };
-          }
+          // The first answer only locates the page to request. Resolve the
+          // node again in that page's revision in case it moved or vanished.
+          pageSummary = await readPage(nodeSummary.scope.lockedPageId, { requestedPageId: null, requestedNodeId });
         }
       }
       if (pageSummary.scope.lockStatus !== 'locked') return pageSummary;
@@ -2846,6 +2834,9 @@ class FigmaParser extends BaseParser {
     const remote = new Set(Array.isArray(pageSummary.remoteIds) ? pageSummary.remoteIds : []);
     let missing = new Set((Array.isArray(pageSummary.missingNodeIds) ? pageSummary.missingNodeIds : []).filter(id => !remote.has(id)));
     if (missing.size === 0) return pageSummary;
+    const version = normalizeFigmaChangeToken({ source: 'meta', version: pageSummary.version })?.version;
+    const incomplete = { ...pageSummary, lookupFailure: { reason: 'incomplete', retryAfterMs: null } };
+    if (!version) return incomplete;
     const lockedPageId = pageSummary.scope.lockedPageId;
     if (missing.size > FIGMA_LOOKUP_FULL_READ_THRESHOLD) {
       try {
@@ -2855,6 +2846,9 @@ class FigmaParser extends BaseParser {
           requestedNodeId: null,
           warning: typeof scopeEntry.warning === 'string' ? scopeEntry.warning : null,
         }, apiBudget, options);
+        if (full.scope.lockStatus !== 'locked' || full.scope.lockedPageId !== lockedPageId || full.version !== version) {
+          return incomplete;
+        }
         return { ...full, readStrategy: 'full-for-lookups' };
       } catch (error) {
         // A refused or fused full read falls back to batched lookups.
@@ -2871,7 +2865,7 @@ class FigmaParser extends BaseParser {
       missing = new Set();
       for (const id of ids) asked.add(id);
       for (const batch of figmaLookupBatches(ids)) {
-        const answer = await this._lookupFigmaNodes(fileKey, token, batch, apiBudget, options);
+        const answer = await this._lookupFigmaNodes(fileKey, token, batch, version, apiBudget, options);
         if (answer.failure) {
           lookupFailure = answer.failure;
           break;
@@ -2902,41 +2896,20 @@ class FigmaParser extends BaseParser {
     };
   }
 
-  /**
-   * One /files/{key}/nodes?ids= batch, streamed through the reader.  A batch
-   * Figma rejects (404, or 400 without keywords) is halved; a single id it
-   * still rejects is absent.
-   * @private
-   */
-  async _lookupFigmaNodes(fileKey, token, ids, apiBudget, options = {}) {
-    const endpoint = `/files/${fileKey}/nodes?ids=${ids.map(id => encodeURIComponent(id)).join(',')}`;
+  // A 400/404 may reject the revision itself. Only a successful answer
+  // for this exact page version can establish which components are absent.
+  async _lookupFigmaNodes(fileKey, token, ids, version, apiBudget, options) {
+    const endpoint = `/files/${fileKey}/nodes?version=${encodeURIComponent(version)}&ids=${ids.map(id => encodeURIComponent(id)).join(',')}`;
     try {
       const summary = await this._streamFigmaSummary(endpoint, token, { envelope: 'nodes', lookupIds: ids }, apiBudget, options);
-      return {
-        imageRefs: Array.isArray(summary.imageRefs) ? summary.imageRefs : [],
-        refNames: summary.refNames || {},
-        remoteIds: Array.isArray(summary.remoteIds) ? summary.remoteIds : [],
-        missingNodeIds: Array.isArray(summary.missingNodeIds) ? summary.missingNodeIds : [],
-      };
-    } catch (error) {
-      if (isFigmaScopedRequestRejected(error)) {
-        if (ids.length === 1) return { imageRefs: [], refNames: {}, remoteIds: [], missingNodeIds: [] };
-        const middle = Math.ceil(ids.length / 2);
-        const first = await this._lookupFigmaNodes(fileKey, token, ids.slice(0, middle), apiBudget, options);
-        if (first.failure) return first;
-        const second = await this._lookupFigmaNodes(fileKey, token, ids.slice(middle), apiBudget, options);
-        if (second.failure) return second;
-        const refNames = { ...second.refNames, ...first.refNames };
-        for (const ref of second.imageRefs) {
-          if (refNames[ref]?.gifOnly && !second.refNames[ref]?.gifOnly) refNames[ref] = second.refNames[ref];
-        }
-        return {
-          imageRefs: [...first.imageRefs, ...second.imageRefs.filter(ref => !first.imageRefs.includes(ref))],
-          refNames,
-          remoteIds: [...first.remoteIds, ...second.remoteIds],
-          missingNodeIds: [...first.missingNodeIds, ...second.missingNodeIds],
-        };
+      if (summary.version !== version) {
+        // A newer reply still establishes that the page is out of date,
+        // even though none of these components can be used with it.
+        options.onDocumentVersion?.(summary.version);
+        return { failure: { reason: 'incomplete', retryAfterMs: null } };
       }
+      return summary;
+    } catch (error) {
       return {
         failure: {
           reason: classifyFigmaParserFailure(error),
@@ -2966,7 +2939,9 @@ class FigmaParser extends BaseParser {
       const reader = startFigmaReader(scopeEntry, { signal });
       try {
         await reader.write(Buffer.from(JSON.stringify(data), 'utf8'));
-        return await reader.end();
+        const summary = await reader.end();
+        options.onDocumentVersion?.(summary.version);
+        return summary;
       } catch (error) {
         reader.abort();
         if (error && error._crateFigmaReaderSafe) {
@@ -3034,7 +3009,9 @@ class FigmaParser extends BaseParser {
           reader.abort();
           throw figmaHttpFailureError(endpoint, response, errorBody, apiBudget);
         }
-        return await reader.end();
+        const summary = await reader.end();
+        if (scopeEntry?.envelope !== 'nodes') options.onDocumentVersion?.(summary.version);
+        return summary;
       } catch (error) {
         reader.abort();
         if (dispatch && dispatch.denial) throw figmaDispatchDenialError(endpoint, dispatch.denial, apiBudget);
@@ -3106,6 +3083,7 @@ class FigmaParser extends BaseParser {
       const documentSummary = await this._readScopedDocumentSummary(fileKey, token, scopeEntry, apiBudget, {
         signal,
         onProgress,
+        onDocumentVersion: options.onDocumentVersion,
         ...(readDispatch ? { dispatchGate: readDispatch.gate } : {}),
       });
       const result = await this._extractAssetsFromSummary(fileKey, documentSummary, apiBudget, token, signal,
@@ -3555,13 +3533,13 @@ class FigmaParser extends BaseParser {
       return this.extractAssetsFromFileKey(fileKey, scopeEntry, apiBudget, { token, signal: options.signal || null, dispatchGate, deferRenders });
     }
     const endpoint = `/files/${fileKey}`;
-    const run = async (signal, onProgress = null) => {
+    const run = async (signal, onProgress = null, onDocumentVersion = null) => {
       const readBudget = createByteBudget(
         FIGMA_NETWORK_LIMITS.apiOperationBytes,
         FIGMA_NETWORK_LIMITS.apiOperationTimeoutMs
       );
       const extractResult = await this.extractAssetsFromFileKey(fileKey, scopeEntry, readBudget, {
-        token, signal, onProgress, dispatchGate, deferRenders,
+        token, signal, onProgress, onDocumentVersion, dispatchGate, deferRenders,
       });
       return { extractResult, rateLimit: figmaReadRateLimitFacts(readBudget) };
     };
@@ -3786,6 +3764,9 @@ class FigmaParser extends BaseParser {
           primaryKey: scopeEntry && typeof scopeEntry.primaryKey === 'string' ? scopeEntry.primaryKey : null,
           scopeEntry,
           changeToken: normalizeFigmaChangeToken(file.changeToken),
+          // A successful check with neither a version nor a timestamp is
+          // different from a request that was never sent or never answered.
+          ...(file.changeToken === null ? { emptyCheck: true } : {}),
           allChangeTokens,
           metaUnavailable: file.metaUnavailable === true,
           metadataFailed: file.metadataFailed === true,
