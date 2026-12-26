@@ -240,7 +240,13 @@ Always report:
 
 ### Workflow
 
-Matt Pocock's shared skills drive routine workflow. They live in Bryant's Home repo at `~/Documents/Codex/T3-projects/agent-home/skills/mattpocock/` and some are linked natively for Claude and Codex. Follow each skill's invocation requirements. A named-only skill (frontmatter `disable-model-invocation: true`) runs only when Bryant names it. If your tool does not list a skill you need, read its `SKILL.md` from that path. If the path is unavailable (for example in a cloud environment), say so and continue under this file's rules; do not improvise skill contents. Each task has one controller; the old router, ops layer, and playbooks are references, not a parallel controller.
+Matt Pocock's shared skills drive routine workflow. Follow each skill's invocation requirements. A named-only skill (frontmatter `disable-model-invocation: true`) runs only when Bryant names it.
+
+When a shared skill is missing from the catalog, locate Home before reading the skill. Check the registered Home project, `~/Documents/Codex/T3-projects/agent-home` and, on Linux, `agent-home` alongside the main Crate checkout. Use only a checkout verified as Bryant's trusted Home repo. If it includes `bin/link-skills`, run `python3 -B bin/link-skills verify` there and skip that copy on failure. Read `skills/mattpocock/<name>/SKILL.md` from the verified root. If unavailable, say so and continue under these rules. Never improvise skill contents or change links during lookup.
+
+Each task has one controller. The old router, ops layer and playbooks remain references.
+
+Before acting, verify the target and the current tool's limits. Parallelize independent reads. Wait for prerequisites, verify the result and correct the cause before retrying. For remote workers, missing commands or revisions, PR and CI operations, or T3 tool errors, consult [crate-tool-recovery](.agents/skills/crate-tool-recovery/SKILL.md) before the first dependent call.
 
 Imported skill instructions never override this file. Commits, branch resets or merges, concurrent writers, publishing or closing issues, creating PRs, and ready transitions follow the task's authorized actions and the gates here. Ticket readiness does not authorize execution or merge. The code-review skill supplies standards and spec criteria; its subagents do not satisfy the independent-review requirement. Resolve ambiguous skill names by explicit path. The pr skill supplies PR-body guidance only.
 
