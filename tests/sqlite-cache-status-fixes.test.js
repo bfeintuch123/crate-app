@@ -365,7 +365,7 @@ test('Fallback paths keep invalidating before fn: whole-list store, and a two-ar
   assert.equal(store.getProjectById(PROJECT_ID).name, 'Listed');
 });
 
-test('The trusted-result mutateProject callers in main.js are exactly the 22 audited callers', () => {
+test('The trusted-result mutateProject callers in main.js are exactly the 23 audited callers', () => {
   // The SQLite path invalidates only when a trusted caller reports a change
   // that stores a different record. These are the callers that were audited
   // by hand for that contract; this test pins the list only, so a new caller
@@ -420,6 +420,9 @@ test('The trusted-result mutateProject callers in main.js are exactly the 22 aud
     'applyLiveAppEvidenceRefresh',
     'pollLastUsedForProjectCore',
     'runScanOnSavePresentation',
+    // #539: reports no change only when it refused the list, and the check that
+    // refuses it never changes the project (tests/excluded-needs-review-ipc.test.js).
+    'projects:decide-plain-pending',
     'projects:pre-package-scan',
   ];
   assert.deepEqual(callers, audited);
