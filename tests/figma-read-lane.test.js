@@ -720,6 +720,116 @@ function laneRead(lane, owner, { fileKey = 'K', changeToken = TOKEN_V7, scopeMod
   return { promise, runs: () => runs, signal: () => signal };
 }
 
+test('image reference progress follows live owners of a shared read, including late joins', async () => {
+  const { lane } = loadLane();
+  const a = lane.openFigmaReadOwner('P1', 'session');
+  const b = lane.openFigmaReadOwner('P1', 'pre-package');
+  const gate = deferred();
+  const calls = [];
+  let notify;
+  const read = owner => lane.createFigmaLaneReadFile(owner, {
+    onImageRefs: (request, count, version) => calls.push([owner.id, request.fileKey, count, version]),
+  })({
+    fileKey: 'K', primaryKey: 'K', scopeEntry: { scopeMode: 'current-page' }, changeToken: TOKEN_V7,
+    run: async (signal, bytes, heard, refs) => {
+      heard('7');
+      notify = refs;
+      await gate.promise;
+      return {};
+    },
+  });
+  const first = read(a);
+  await settleTurns();
+  notify(3, '7');
+  const second = read(b);
+  lane.closeFigmaReadOwner(a);
+  await assert.rejects(first);
+  notify(4, '7');
+  gate.resolve();
+  await second;
+  notify(5, '7');
+  assert.deepEqual(calls, [[a.id, 'K', 3, '7'], [b.id, 'K', 3, '7'], [b.id, 'K', 4, '7']]);
+});
+
+function progressLane() {
+  let now = 1000, tick;
+  const { lane, context } = loadLane({ now: () => now });
+  const sent = [];
+  context.Date.parse = Date.parse;
+  context.setTimeout = fn => { tick = fn; return 1; };
+  context.sendToRenderer = (channel, data) => sent.push([data.phase, data.current]);
+  context.figmaRateLimitBackoffs = new Map();
+  context.figmaHydrationRuns = new Map();
+  vm.runInContext(MAIN.slice(MAIN.indexOf('const FIGMA_SCAN_PROGRESS_INTERVAL_MS'),
+    MAIN.indexOf('// ---------- Initial snapshot gate')), context);
+  const advance = () => { now += 1000; };
+  const flush = () => { advance(); tick(); };
+  return { lane, context, sent, advance, flush };
+}
+
+test('discovery suppresses ambiguous or stale counts and an older scan cannot clear Package progress', () => {
+  const { lane, context, sent, flush } = progressLane();
+  const scan = lane.openFigmaReadOwner('P1', 'session');
+  const click = lane.openFigmaReadOwner('P1', 'pre-package');
+  const emit = (progress, valid) => context.emitFigmaScanProgress('P1', progress, scan, valid);
+  const heard = lane.hearFigmaCheck('P1', 'K', TOKEN_V7);
+  const decisions = new Map([['K\0K', { heard, changeToken: TOKEN_V7, scopeKey: 'S' }]]);
+  const discover = context.figmaImageRefReporter(scan, decisions, () => true, emit, 1);
+  const file = { primaryKey: 'K', fileKey: 'K' };
+  discover({ ...file, scopeEntry: { candidateKeys: ['K', 'other'] } }, 2, '7', 1);
+  discover(file, 2, '6', 1);
+  assert.deepEqual(sent, []);
+  emit({ phase: 'reading' });
+  discover(file, 2, '7', 1);
+  lane.hearFigmaCheck('P1', 'K', TOKEN_V8);
+  flush();
+  assert.deepEqual(sent, [['reading', null], ['idle', null]], 'version changed while the count was throttled');
+  context.figmaHydrationRuns.set('P1', { readOwner: click });
+  context.emitFigmaScanProgress('P1', { phase: 'exporting', current: 1, total: 3 }, click);
+  emit({ phase: 'reading' });
+  emit({ phase: 'idle' });
+  flush();
+  assert.deepEqual(sent.at(-1), ['exporting', 1]);
+});
+
+test('Package restores only active scan progress after a read, timeout or transfer', () => {
+  const { lane, context, sent, advance, flush } = progressLane();
+  const scan = lane.openFigmaReadOwner('P1', 'session');
+  const emit = (owner, phase, current, valid) => context.emitFigmaScanProgress('P1', { phase, current }, owner, valid);
+  const click = lane.openFigmaReadOwner('P1', 'pre-package');
+  emit(scan, 'reading');
+  advance();
+  emit(click, 'reading');
+  lane.closeFigmaReadOwner(click);
+  emit(click, 'idle');
+  flush();
+  assert.deepEqual(sent.at(-1), ['reading', null], 'session is still reading after Package stops waiting');
+
+  const transfer = lane.openFigmaReadOwner('P1', 'pre-package');
+  context.figmaHydrationRuns.set('P1', { readOwner: transfer });
+  advance();
+  emit(transfer, 'exporting', 1);
+  let valid = true;
+  emit(scan, 'links', 3, () => valid);
+  assert.deepEqual(sent.at(-1), ['exporting', 1]);
+  context.figmaHydrationRuns.delete('P1');
+  advance();
+  emit(transfer, 'idle');
+  assert.deepEqual(sent.at(-1), ['links', 3], 'replay the latest session update');
+  emit(transfer, 'transferring', 2);
+  emit(transfer, 'idle');
+  valid = false;
+  flush();
+  assert.deepEqual(sent.at(-1), ['idle', null], 'no stale count on trailing delivery');
+
+  emit(scan, 'reading');
+  emit(transfer, 'transferring', 2);
+  lane.closeFigmaReadOwner(scan);
+  emit(transfer, 'idle');
+  flush();
+  assert.deepEqual(sent.at(-1), ['idle', null], 'do not restore a closed owner');
+});
+
 test('a read of another version is never joined: the change token is part of the read key', async () => {
   const { lane } = loadLane();
   const a = lane.openFigmaReadOwner('P1', 'session');

@@ -340,6 +340,23 @@ function getFigmaScanProgressText(progress, now = Date.now()) {
   switch (progress.phase) {
     case 'reading':
       return 'Reading Figma file\u2026';
+    case 'links': {
+      const count = progress.current;
+      if (!Number.isSafeInteger(count) || count <= 0) return 'Getting image links…';
+      return 'Getting links for ' + formatCount(count) + (count === 1 ? ' image reference…' : ' image references…');
+    }
+    case 'exporting':
+    case 'transferring': {
+      // Package counts completed files, including cache hits. Importing
+      // names the item about to start using its zero-based index.
+      const { current, total } = progress;
+      const waiting = progress.phase === 'exporting';
+      if (!Number.isSafeInteger(total) || total <= 0 || !Number.isSafeInteger(current) || current < 0 || current > total) {
+        return waiting ? 'Waiting for exports…' : 'Getting Figma files…';
+      }
+      const files = formatCount(current) + ' of ' + formatCount(total) + (total === 1 ? ' file' : ' files');
+      return waiting ? files + ' retrieved · Waiting for exports…' : 'Retrieved ' + files;
+    }
     case 'importing': {
       const total = Number.isSafeInteger(progress.total) && progress.total > 0 ? progress.total : null;
       if (!total) return 'Importing Figma assets\u2026';
@@ -8651,17 +8668,30 @@ function setupMainProcessListeners() {
 }
 
 // ===== Figma Scan Progress =====
+// A paused project may have no further events to redraw a finished wait.
+// Long waits can exceed the browser's maximum signed 32-bit timer delay.
+function scheduleFigmaWaitExpiry(projectId, progress) {
+  if (state.figmaScanProgress[projectId] !== progress) return;
+  const remaining = progress.retryAt - Date.now();
+  if (remaining <= 0) return clearFigmaScanProgressRow(projectId);
+  progress.timer = setTimeout(() => scheduleFigmaWaitExpiry(projectId, progress), Math.min(remaining, 2 ** 31 - 1));
+  progress.timer?.unref?.();
+}
+
 function applyFigmaScanProgress(data) {
   if (!data || typeof data.projectId !== 'string' || !data.projectId) return;
-  if (data.phase === 'idle') {
-    delete state.figmaScanProgress[data.projectId];
-  } else if (['reading', 'importing', 'waiting'].includes(data.phase)) {
-    state.figmaScanProgress[data.projectId] = {
+  if (data.phase === 'idle') return clearFigmaScanProgressRow(data.projectId);
+  if (['reading', 'links', 'importing', 'exporting', 'transferring', 'waiting'].includes(data.phase)) {
+    const previous = state.figmaScanProgress[data.projectId];
+    if (previous?.timer != null) clearTimeout(previous.timer);
+    const progress = {
       phase: data.phase,
       current: Number.isSafeInteger(data.current) ? data.current : null,
       total: Number.isSafeInteger(data.total) ? data.total : null,
       retryAt: Number.isSafeInteger(data.retryAt) ? data.retryAt : null,
     };
+    state.figmaScanProgress[data.projectId] = progress;
+    if (progress.phase === 'waiting') scheduleFigmaWaitExpiry(data.projectId, progress);
   } else {
     return;
   }
@@ -8670,7 +8700,10 @@ function applyFigmaScanProgress(data) {
 
 function clearFigmaScanProgressRow(projectId, { keepWaiting = false } = {}) {
   const progress = state.figmaScanProgress[projectId];
-  if (!progress || (keepWaiting && progress.phase === 'waiting')) return;
+  // A concurrent scan ending does not end Package's transfers. Their
+  // owner sends idle on completion, failure or cancellation.
+  if (!progress || (keepWaiting && ['waiting', 'exporting', 'transferring'].includes(progress.phase))) return;
+  if (progress.timer != null) clearTimeout(progress.timer);
   delete state.figmaScanProgress[projectId];
   updateFigmaScanProgressRows(projectId);
 }

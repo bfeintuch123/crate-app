@@ -16337,6 +16337,7 @@ function openFigmaReadOwner(projectId, kind = 'session') {
 
 function leaveFigmaRead(owner, entry) {
   entry.owners.delete(owner);
+  entry.listeners.delete(owner);
   owner.reads.delete(entry);
   // The last owner of an unfinished read stops it.
   if (entry.owners.size === 0 && figmaReadRegistry.get(entry.key) === entry) {
@@ -16383,7 +16384,7 @@ async function joinFigmaRead(owner, {
   scopeKey = null,
   fileKey = null,
   changeToken = null,
-} = {}, run, { deadlineAt = null, keepOnTimeout = false, onTimeout = null } = {}) {
+} = {}, run, { deadlineAt = null, keepOnTimeout = false, onTimeout = null, onImageRefs = null } = {}) {
   if (!owner || owner.closed) throw figmaReadLaneError('aborted');
   // The version is part of the key (PR-3b-3): a caller that saw another
   // version never joins this read.
@@ -16391,13 +16392,23 @@ async function joinFigmaRead(owner, {
   let entry = figmaReadRegistry.get(key);
   if (!entry) {
     const controller = new AbortController();
-    const started = { key, projectId: owner.projectId, controller, owners: new Set(), promise: null, bytesRead: 0 };
+    const started = {
+      key, projectId: owner.projectId, controller, owners: new Set(), promise: null, bytesRead: 0,
+      listeners: new Map(), discovery: null,
+    };
     figmaReadRegistry.set(key, started);
     const onProgress = (bytes) => {
       if (Number.isSafeInteger(bytes) && bytes > 0) started.bytesRead += bytes;
     };
+    // The first waiter can leave while another still needs the read.
+    // Replay only counts and revision facts to waiters joining mid-lookup.
+    const notify = (count, version, startedAt) => {
+      if (figmaReadRegistry.get(key) !== started) return;
+      started.discovery = { count, version, startedAt };
+      for (const listen of started.listeners.values()) listen(started.discovery);
+    };
     started.promise = Promise.resolve()
-      .then(() => run(controller.signal, onProgress))
+      .then(() => run(controller.signal, onProgress, notify))
       .finally(() => {
         if (figmaReadRegistry.get(key) === started) figmaReadRegistry.delete(key);
       });
@@ -16406,6 +16417,13 @@ async function joinFigmaRead(owner, {
   }
   entry.owners.add(owner);
   owner.reads.add(entry);
+  if (onImageRefs) {
+    const listen = ({ count, version, startedAt }) => {
+      try { onImageRefs(count, version, startedAt); } catch (_) {}
+    };
+    entry.listeners.set(owner, listen);
+    if (entry.discovery) listen(entry.discovery);
+  }
   let timer = null;
   try {
     const waits = [entry.promise, owner.aborted];
@@ -16443,7 +16461,7 @@ function createFigmaLaneReadFile(owner, options = {}) {
   // By primary and file key, also for a read it only joined: `decisions` gets
   // the version of each document this scan or Package click read, `documents`
   // (a click's own) the document itself.
-  const { heldSummaries = null, documents = null, decisions = null, ...joinOptions } = options || {};
+  const { heldSummaries = null, documents = null, decisions = null, onImageRefs = null, ...joinOptions } = options || {};
   return ({ fileKey, primaryKey, scopeEntry, changeToken, run }) => {
     // A timestamp cannot distinguish two edits. Never join a previous
     // unversioned read or substitute a kept summary for this Package click.
@@ -16455,7 +16473,7 @@ function createFigmaLaneReadFile(owner, options = {}) {
       changeToken: fresh ? 'package:' + owner.id : figmaChangeTokenKey(changeToken),
     };
     const fence = { scopeRevision: getFigmaScopeRevision(owner.projectId), connectionGeneration: figmaConnectionGeneration };
-    const keptRun = async (signal, onProgress) => {
+    const keptRun = async (signal, onProgress, notify) => {
       const startedAt = nextFigmaMoment();
       // The shared read can outlive its first waiter. Record the revision
       // before waiting for components or links, even if those requests fail.
@@ -16464,7 +16482,8 @@ function createFigmaLaneReadFile(owner, options = {}) {
             fence.connectionGeneration !== figmaConnectionGeneration) return;
         hearFigmaDocument(owner.projectId, fileKey, version);
       };
-      const outcome = await run(signal, onProgress, onDocumentVersion);
+      const outcome = await run(signal, onProgress, onDocumentVersion,
+        (count, version) => notify(count, version, startedAt));
       const extractResult = outcome && outcome.extractResult;
       const document = (extractResult && extractResult.documentSummary) || null;
       if (document) {
@@ -16477,7 +16496,11 @@ function createFigmaLaneReadFile(owner, options = {}) {
     };
     // Only a versioned read can help a later click. Don't leave a
     // click-private transfer running or report it as still in progress.
-    const read = joinFigmaRead(owner, identity, keptRun, fresh ? { deadlineAt: joinOptions.deadlineAt } : joinOptions)
+    const read = joinFigmaRead(owner, identity, keptRun, {
+      ...(fresh ? { deadlineAt: joinOptions.deadlineAt } : joinOptions),
+      onImageRefs: onImageRefs && ((count, version, startedAt) =>
+        onImageRefs({ fileKey, primaryKey, scopeEntry }, count, version, startedAt)),
+    })
       .then(({ outcome, document, startedAt }) => {
         const key = identity.primaryKey + '\0' + fileKey;
         const decision = decisions?.get(key);
@@ -19725,6 +19748,7 @@ function noteFigmaRefreshRejection(projectId, error, { activationToken = null, p
     const retryAt = setFigmaRateLimitBackoff(projectId, retryAfterMs);
     if (packageScan) {
       updateFigmaSessionRateLimitWarning(projectId, retryAt);
+      emitFigmaScanProgress(projectId, { phase: 'waiting', retryAt });
       sendToRenderer('project:updated', { projectId });
       return 'rate-limited';
     }
@@ -20624,7 +20648,7 @@ async function ingestFigmaAssetsIntoProject(
   contextLabel = 'scan',
   activationToken = null,
   operationGuard = null,
-  { refreshUrls = null, signal = null } = {}
+  { refreshUrls = null, signal = null, onProgress = null } = {}
 ) {
   const isCurrent = () => isBoundWatchingActivationCurrent(projectId, activationToken) && (!operationGuard || operationGuard());
   if (!Array.isArray(assets)) return { addedCount: 0, complete: false };
@@ -20637,6 +20661,7 @@ async function ingestFigmaAssetsIntoProject(
   const downloaded = await downloadFigmaAssetsForIngest(projectId, context, assets, contextLabel, activationToken, operationGuard, {
     signal,
     refreshUrls,
+    onProgress,
     deferUncached: !hasEstablishedFigmaAssetBaseline(project),
     deferThreshold: FIGMA_BULK_DEFER_THRESHOLD,
     onBatch: async (items) => {
@@ -20836,9 +20861,9 @@ async function pollFigmaForProjectCoreInner(projectId, isInitialScan, activation
   // What this poll last told the renderer; it ends with "idle" unless it
   // ends waiting for Figma (a rate limit).
   let progressPhase = null;
-  const reportScanProgress = (progress) => {
+  const reportScanProgress = (progress, current) => {
     progressPhase = progress.phase;
-    emitFigmaScanProgress(projectId, progress);
+    emitFigmaScanProgress(projectId, progress, readOwner, current);
   };
   const readOwner = openFigmaReadOwner(projectId, 'session');
   // PR-7 P3: Scan Now and a save's own pass go ahead of background polls.
@@ -20951,7 +20976,7 @@ async function pollFigmaForProjectCoreInner(projectId, isInitialScan, activation
     // ended waiting for Figma (a rate limit), which the row keeps showing.
     // Not after a stop already cleared the row (Neon r2 low 3).
     if (progressPhase !== null && progressPhase !== 'waiting' && figmaScanProgressState.has(projectId)) {
-      emitFigmaScanProgress(projectId, { phase: 'idle' });
+      emitFigmaScanProgress(projectId, { phase: 'idle' }, readOwner);
     }
     // The read is over: its in-progress flag is released whether or not its
     // commit can land now.
@@ -21205,7 +21230,6 @@ async function readFigmaScanOutcome({
       background,
       project: latestProject,
     });
-    let readingReported = false;
 
     // Run auto-track scan.  Each file's read joins or starts a read on the
     // lane, and stops when this poll's owner is closed.
@@ -21244,10 +21268,7 @@ async function readFigmaScanOutcome({
           : (decision.scopeEntry && Number.isSafeInteger(decision.scopeEntry.readDeferredUntil) ? decision.scopeEntry.readDeferredUntil : null));
         if (trigger === 'timer' && waitUntil) noteFigmaPollWait(projectId, waitUntil);
         // A document read is about to start.
-        if (!decision && !readingReported) {
-          readingReported = true;
-          reportScanProgress({ phase: 'reading' });
-        }
+        if (!decision) reportScanProgress({ phase: 'reading' });
         return decision;
       },
       // PR-7 round 10: a background read whose next request the budget
@@ -21278,6 +21299,10 @@ async function readFigmaScanOutcome({
       signal: readOwner.signal,
       readFile: createFigmaLaneReadFile(readOwner, {
         decisions: readDecider.decisions,
+        onImageRefs: figmaImageRefReporter(readOwner, readDecider.decisions, () =>
+          isFigmaScopeCurrent() && (activationToken === null || watchingActivationTokens.get(projectId) === activationToken) &&
+          (watcherGeneration === null || getWatcherCoordinator(projectId).isCurrent(projectId, watcherGeneration)) &&
+          (!firstImportRun || isFigmaFirstImportRunCurrent(firstImportRun)), reportScanProgress, readSequence),
         ...(firstImportRun ? { heldSummaries: firstImportRun.heldSummaries } : {}),
       }),
     }).finally(() => {
@@ -22301,7 +22326,7 @@ function endFigmaFirstImportRun(run, outcome) {
   }
   advanceFigmaFirstImportEpoch(run.projectId);
   if (figmaScanProgressState.has(run.projectId) && !(outcome && outcome.reason === 'rate-limited')) {
-    emitFigmaScanProgress(run.projectId, { phase: 'idle' });
+    emitFigmaScanProgress(run.projectId, { phase: 'idle' }, run.readOwner);
   }
   if (!released && isActiveWatchingProject(run.projectId, run.activationToken)) {
     sendToRenderer('project:updated', { projectId: run.projectId });
@@ -22315,13 +22340,13 @@ async function runFigmaFirstImportPhases(run) {
   const discarded = reason => ({ kind: 'discarded', reason });
   // R: the read, with every stored answer bypassed (trigger 'manual').
   run.readOwner = openFigmaReadOwner(projectId, 'session');
-  const reportScanProgress = (progress) => {
+  const reportScanProgress = (progress, current) => {
     if (!isFigmaFirstImportRunCurrent(run)) return;
     if (progress && progress.phase === 'importing') {
       run.progressDone = Number.isSafeInteger(progress.current) ? progress.current : run.progressDone;
       run.progressTotal = Number.isSafeInteger(progress.total) ? progress.total : run.progressTotal;
     }
-    emitFigmaScanProgress(projectId, progress);
+    emitFigmaScanProgress(projectId, progress, run.readOwner, current);
   };
   const project = getProjectByIdFast(projectId);
   if (!project || !isFigmaFirstImportRunCurrent(run)) return discarded('not-current');
@@ -24547,6 +24572,7 @@ function cancelFigmaHydrationRun(projectId, reason = 'not-current') {
   const run = figmaHydrationRuns.get(projectId);
   if (!run || run.ended) return false;
   run.cancelledReason = reason;
+  emitFigmaScanProgress(projectId, { phase: 'idle' }, run.readOwner);
   if (run.readOwner) closeFigmaReadOwner(run.readOwner);
   if (figmaHydrationRuns.get(projectId) === run) figmaHydrationRuns.delete(projectId);
   run.ended = true;
@@ -24765,6 +24791,18 @@ function startOrJoinFigmaHydration(projectId, rowsNeeded, renderRetry = null) {
 
       const uncached = [];
       const isItemCurrent = () => run.isCurrentForItem();
+      let waitingForExports = false;
+      // Count files already retrieved (including cache hits), independently
+      // of export lookup, store writes and eventual Review eligibility.
+      const reportTransfer = () => {
+        if (!isItemCurrent()) return;
+        emitFigmaScanProgress(projectId, {
+          phase: waitingForExports ? 'exporting' : 'transferring',
+          current: run.progressDone,
+          total: run.progressTotal,
+        }, readOwner, isItemCurrent);
+      };
+      reportTransfer();
       for (let position = 0; position < descriptors.length; position += 1) {
         const item = descriptors[position];
         // The full check once per batch of rows, the cheap one per row.
@@ -24791,6 +24829,7 @@ function startOrJoinFigmaHydration(projectId, rowsNeeded, renderRetry = null) {
               assetFormat: sanitizeFigmaAssetFormat(reused.detectedFormat || item.assetFormat),
             });
             run.progressDone += 1;
+            reportTransfer();
             continue;
           }
           if (reused && reused.failure) {
@@ -24801,7 +24840,6 @@ function startOrJoinFigmaHydration(projectId, rowsNeeded, renderRetry = null) {
         uncached.push(item);
       }
       if (pendingCommit.length > 0) {
-        emitFigmaScanProgress(projectId, { phase: 'importing', current: run.progressDone, total: run.progressTotal });
         await flushCommits(false);
       }
 
@@ -24820,6 +24858,8 @@ function startOrJoinFigmaHydration(projectId, rowsNeeded, renderRetry = null) {
             const failedRefFiles = new Set();
             const failedNodeKeys = new Set();
             if (authRejected) return { ok: false, error: null, failedRefFiles, failedNodeKeys };
+            waitingForExports = itemsToRefresh.some(item => item.renderCheck);
+            if (waitingForExports) reportTransfer();
             try {
               const raw = await parser.refreshFigmaAssetUrls(
                 itemsToRefresh.map(item => item.asset),
@@ -24853,6 +24893,11 @@ function startOrJoinFigmaHydration(projectId, rowsNeeded, renderRetry = null) {
                 if (authRejected && run.renderChecks) closeFigmaReadOwner(run.readOwner);
               }
               return { ok: false, error, failedRefFiles, failedNodeKeys };
+            } finally {
+              if (waitingForExports) {
+                waitingForExports = false;
+                reportTransfer();
+              }
             }
           };
           const refreshInterrupted = () => {
@@ -24997,9 +25042,7 @@ function startOrJoinFigmaHydration(projectId, rowsNeeded, renderRetry = null) {
               // completed photo now, without publishing a partial Review.
               if (result?.localPath) {
                 run.progressDone += 1;
-                if (overlap && isItemCurrent()) {
-                  emitFigmaScanProgress(projectId, { phase: 'importing', current: run.progressDone, total: run.progressTotal });
-                }
+                reportTransfer();
               }
               return result;
             });
@@ -25085,6 +25128,7 @@ function startOrJoinFigmaHydration(projectId, rowsNeeded, renderRetry = null) {
                         assetFormat: sanitizeFigmaAssetFormat(res.detectedFormat || item.assetFormat),
                       });
                       run.progressDone += 1;
+                      reportTransfer();
                     } else if (res.status === 404 || res.status === 410) {
                       unavailableMap.set(item.figmaAssetDedupKey, item.cleanLayerName || item.figmaAssetIdentity);
                     } else {
@@ -25095,7 +25139,6 @@ function startOrJoinFigmaHydration(projectId, rowsNeeded, renderRetry = null) {
               }
             }
 
-            emitFigmaScanProgress(projectId, { phase: 'importing', current: run.progressDone, total: run.progressTotal });
             if (!(await flushCommits(false))) {
               refreshInterrupted();
               return;
@@ -25148,7 +25191,7 @@ function startOrJoinFigmaHydration(projectId, rowsNeeded, renderRetry = null) {
         run.operation = null;
       }
       if (!figmaHydrationRuns.has(projectId) && figmaScanProgressState.has(projectId)) {
-        emitFigmaScanProgress(projectId, { phase: 'idle' });
+        emitFigmaScanProgress(projectId, { phase: 'idle' }, readOwner);
       }
       run.finished.resolve(outcome);
     }
@@ -25326,54 +25369,106 @@ function discardAllFigmaFirstImportRuns(reason = 'account') {
 // once a second per project.  The payload is counts and times only: never a
 // file key, node id, name or URL.
 const FIGMA_SCAN_PROGRESS_INTERVAL_MS = 1000;
-const FIGMA_SCAN_PROGRESS_PHASES = new Set(['reading', 'waiting', 'importing', 'idle']);
+const FIGMA_SCAN_PROGRESS_PHASES = new Set(['reading', 'links', 'waiting', 'importing', 'exporting', 'transferring', 'idle']);
 const figmaScanProgressState = new Map();
+
+// A document can become stale while the image map or the progress timer
+// is pending. Never count an untracked file or a provisional prototype key.
+function figmaImageRefReporter(owner, decisions, current, report, readSequence = null) {
+  const { projectId } = owner;
+  return ({ fileKey, primaryKey, scopeEntry }, count, version, startedAt) => {
+    if (!primaryKey || fileKey !== primaryKey || scopeEntry?.candidateKeys?.length > 1) return;
+    const decision = decisions.get(primaryKey + '\0' + fileKey);
+    const revision = normalizeFigmaDocumentVersion(version);
+    if (!decision?.changeToken?.version || !reachesFigmaVersion(decision.heard, revision)) return;
+    const valid = () => !owner.closed && current() &&
+      !isFigmaReadSuperseded(projectId, [[primaryKey, decision.scopeKey]], readSequence) &&
+      canReuseFigmaRead(getFigmaHeard(projectId, fileKey), revision, startedAt ?? decision.startedAt);
+    if (valid()) report({ phase: 'links', current: count }, valid);
+  };
+}
 
 function buildFigmaScanProgressPayload(projectId, progress = {}) {
   if (typeof projectId !== 'string' || !projectId) return null;
   const phase = progress && progress.phase;
   if (!FIGMA_SCAN_PROGRESS_PHASES.has(phase)) return null;
+  const files = phase === 'importing' || phase === 'exporting' || phase === 'transferring';
   const count = value => (Number.isSafeInteger(value) && value >= 0 ? value : null);
   const retryAt = Number.isSafeInteger(progress.retryAt) && progress.retryAt > 0 ? progress.retryAt : null;
   return {
     projectId,
     phase,
-    current: phase === 'importing' ? count(progress.current) : null,
-    total: phase === 'importing' ? count(progress.total) : null,
+    current: files || phase === 'links' ? count(progress.current) : null,
+    total: files ? count(progress.total) : null,
     retryAt: phase === 'waiting' ? retryAt : null,
     timestamp: Date.now(),
   };
 }
 
 function sendFigmaScanProgressNow(state, payload) {
+  // A hidden session may have ended or changed revision before Package
+  // yielded the line. Check again even for an immediate restoration.
+  const active = state.package || state.session;
+  if (active) {
+    let valid = !active.owner.closed;
+    if (valid && active.current) {
+      try { valid = active.current(); } catch (_) { valid = false; }
+    }
+    if (!valid) {
+      // Package can supersede the count while the original scan is still
+      // awaiting its image map. Only the fact of the read remains current.
+      const reading = payload.phase === 'links' && active === state.session &&
+        !active.owner.closed && active.owner.reads.size > 0;
+      payload = buildFigmaScanProgressPayload(payload.projectId, { phase: reading ? 'reading' : 'idle' });
+    }
+  }
   state.lastSentAt = Date.now();
   state.lastPhase = payload.phase;
-  sendToRenderer('figma:scan-progress', { ...payload, timestamp: state.lastSentAt });
+  // A disappearing window must never interrupt a read or a transfer.
+  try { sendToRenderer('figma:scan-progress', { ...payload, timestamp: state.lastSentAt }); } catch (_) {}
 }
 
-// Throttled, trailing: the first message goes out at once, later ones no
-// sooner than a second after the previous one, and the latest one always
-// arrives (an "idle" is never dropped).
-function emitFigmaScanProgress(projectId, progress) {
+// Keep only the latest report from each active operation. Package owns the
+// line while it works, but a session scan can outlast it. Both share one
+// trailing timer so yielding the line cannot bypass the one-second limit.
+function emitFigmaScanProgress(projectId, progress, owner = null, current = null) {
   const payload = buildFigmaScanProgressPayload(projectId, progress);
   if (!payload) return;
   let state = figmaScanProgressState.get(projectId);
-  if (!state) {
-    state = { lastSentAt: 0, lastPhase: null, pending: null, timer: null };
-    figmaScanProgressState.set(projectId, state);
+  const slot = owner?.kind === 'session' ? 'session' : 'package';
+  if (payload.phase === 'idle') {
+    if (!owner || state?.[slot]?.owner !== owner) return;
+    state[slot] = null;
+  } else {
+    const waiting = payload.phase === 'waiting';
+    if (!waiting && (!owner || owner.closed || figmaRateLimitBackoffs.get(projectId) > Date.now())) return;
+    if (!state) {
+      state = { lastSentAt: 0, lastPhase: null, pending: null, timer: null };
+      figmaScanProgressState.set(projectId, state);
+    }
+    if (waiting) {
+      // The cooldown covers both operations and survives their cleanup.
+      state.session = null;
+      state.package = null;
+    } else {
+      state[slot] = { owner, payload, current };
+    }
   }
+  if (slot === 'session' && state.package) return;
+  const next = state.package?.payload || state.session?.payload || payload;
   const waitMs = state.lastSentAt + FIGMA_SCAN_PROGRESS_INTERVAL_MS - Date.now();
   if (!state.timer && waitMs <= 0) {
-    sendFigmaScanProgressNow(state, payload);
+    sendFigmaScanProgressNow(state, next);
     return;
   }
-  state.pending = payload;
+  state.pending = next;
   if (state.timer) return;
   state.timer = setTimeout(() => {
+    if (figmaScanProgressState.get(projectId) !== state) return;
     state.timer = null;
-    const next = state.pending;
+    const pending = state.pending;
     state.pending = null;
-    if (next) sendFigmaScanProgressNow(state, next);
+    if (pending) sendFigmaScanProgressNow(state, pending);
   }, Math.max(1, waitMs));
   if (state.timer && typeof state.timer.unref === 'function') state.timer.unref();
 }
@@ -38949,6 +39044,7 @@ end if`;
 
   // Figma authoritative recovery pass for package-time scan.
   // Keeps local lsof/.fig heuristics as-is and supplements with cloud originals.
+  let prePackageReadOwner = null;
   try {
     if (!operationCurrent()) return null;
     const ensuredSession = ensureProjectFigmaSession(projectId);
@@ -39008,6 +39104,7 @@ end if`;
       }
       if (activeRetryAt > Date.now()) {
         updateFigmaSessionRateLimitWarning(projectId, activeRetryAt);
+        emitFigmaScanProgress(projectId, { phase: 'waiting', retryAt: activeRetryAt });
         figmaPackageError = FIGMA_PACKAGE_TRANSFER_ERROR;
         sendToRenderer('project:updated', { projectId });
       } else {
@@ -39038,7 +39135,7 @@ end if`;
           (!accountSession || accountSession.generation === prePackageAccountGeneration);
         const prePackageToken = await parser.getStoredToken();
         if (!prePackageFencesCurrent()) throw new Error('Figma connection changed during Package');
-        const prePackageReadOwner = openFigmaReadOwner(projectId, 'pre-package');
+        prePackageReadOwner = openFigmaReadOwner(projectId, 'pre-package');
         // Route B r2 (C6, P-2): what the inline decider saw for each
         // candidate, as the poll decider records it.
         const prePackageDecisions = new Map();
@@ -39058,6 +39155,9 @@ end if`;
         let figmaStillReadingBytes = null;
         let figmaScanResult;
         figmaPrePackageReadOwners.set(projectId, prePackageReadOwner);
+        const reportPackageRead = (progress, current) => emitFigmaScanProgress(projectId, progress, prePackageReadOwner, current);
+        const onImageRefs = figmaImageRefReporter(prePackageReadOwner, prePackageDecisions, () =>
+          figmaPrePackageReadOwners.get(projectId) === prePackageReadOwner && prePackageFencesCurrent(), reportPackageRead);
         // PR-7 P3: a package's read goes ahead of background polls.  Its
         // requests are charged like any other (the request observer).
         const prePackageDecider = createFigmaReadDecider({
@@ -39070,6 +39170,7 @@ end if`;
         let endPrePackageUserRead = () => {};
         try {
           endPrePackageUserRead = beginFigmaUserInitiatedRead();
+          reportPackageRead({ phase: 'reading' });
           figmaScanResult = await parser.autoTrackScan({
             sinceMs: watchStart,
             deferLinkedRenders: true,
@@ -39081,7 +39182,9 @@ end if`;
             ...(prePackageToken ? { token: prePackageToken } : {}),
             noMeta: prePackageNoMeta,
             signal: prePackageReadOwner.signal,
+            onKeptImageRefs: onImageRefs,
             decideFileRead: (request) => {
+              if (prePackageDecisions.size) reportPackageRead({ phase: 'reading' });
               const { fileKey, primaryKey, scopeEntry, changeToken } = request;
               if (!scopeEntry) return null;
               const recordKey = primaryKey || fileKey;
@@ -39122,6 +39225,7 @@ end if`;
             readFile: createFigmaLaneReadFile(prePackageReadOwner, {
               documents: prePackageDocuments,
               decisions: prePackageDecisions,
+              onImageRefs,
               deadlineAt: Date.now() + FIGMA_PREPACKAGE_READ_WAIT_MS,
               keepOnTimeout: true,
               onTimeout: (bytes) => {
@@ -39202,6 +39306,7 @@ end if`;
         if (isRateLimited) {
           const retryAt = setFigmaRateLimitBackoff(projectId, retryAfterMs);
           updateFigmaSessionRateLimitWarning(projectId, retryAt);
+          emitFigmaScanProgress(projectId, { phase: 'waiting', retryAt });
           sendToRenderer('project:updated', { projectId });
         }
 
@@ -39243,6 +39348,9 @@ end if`;
               operation.activationToken,
               prePackageFencesCurrent,
               {
+                onProgress: (current, total) => emitFigmaScanProgress(projectId, {
+                  phase: 'importing', current, total,
+                }, downloadOwner, prePackageFencesCurrent),
                 signal: downloadOwner.signal,
                 // An expired CDN URL is refreshed once per batch (PR-4).
                 refreshUrls: assets => parser.refreshFigmaAssetUrls(assets, prePackageToken, { signal: downloadOwner.signal })
@@ -39261,6 +39369,7 @@ end if`;
             throw error;
           } finally {
             closeFigmaReadOwner(downloadOwner);
+            emitFigmaScanProgress(projectId, { phase: 'idle' }, downloadOwner);
           }
           if (!operationCurrent()) return null;
           figmaIngestionComplete = ingestion.complete;
@@ -39377,6 +39486,10 @@ end if`;
       figmaPackageError = FIGMA_PACKAGE_TRANSFER_ERROR;
       figmaPackageTransferBlocks.set(projectId, figmaPackageError);
     }
+  } finally {
+    // The read itself closes immediately. Release its line only after a
+    // cooldown or inline import has had the chance to take over.
+    if (prePackageReadOwner) emitFigmaScanProgress(projectId, { phase: 'idle' }, prePackageReadOwner);
   }
 
   if (!operationCurrent()) return null;

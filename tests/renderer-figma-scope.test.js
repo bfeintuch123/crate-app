@@ -10315,6 +10315,10 @@ test('PR-5: Figma scan progress row text and in-place updates', () => {
   assert.equal(renderer.getFigmaScanProgressText({ phase: 'importing', current: 339, total: 3400 }, now),
     `Importing ${(340).toLocaleString()} of ${(3400).toLocaleString()}`);
   assert.equal(renderer.getFigmaScanProgressText({ phase: 'importing', current: 0, total: null }, now), 'Importing Figma assets…');
+  assert.equal(renderer.getFigmaScanProgressText({ phase: 'links', current: 1 }, now), 'Getting links for 1 image reference…');
+  assert.equal(renderer.getFigmaScanProgressText({ phase: 'transferring', current: 0, total: 3 }, now), 'Retrieved 0 of 3 files');
+  assert.equal(renderer.getFigmaScanProgressText({ phase: 'transferring', current: 1, total: 1 }, now), 'Retrieved 1 of 1 file');
+  assert.equal(renderer.getFigmaScanProgressText({ phase: 'transferring', current: 4, total: 3 }, now), 'Getting Figma files…');
   const retryAt = now + 5 * 60 * 1000;
   const waiting = renderer.getFigmaScanProgressText({ phase: 'waiting', retryAt }, now);
   assert.equal(waiting, `Waiting for Figma until ${new Date(retryAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`);
@@ -10416,6 +10420,50 @@ test('PR-5 fix: a reopened Edit Figma Link never shows an earlier Save as busy (
   await pending;
   assert.equal(save.getAttribute('aria-busy'), 'false');
   assert.equal(save.textContent, 'Save');
+});
+
+test('Figma progress expires a cooldown without redraw and ignores replaced waits', () => {
+  const { document } = createInteractiveRendererDom();
+  let now = 1000;
+  const timers = new Map();
+  const renderer = loadRendererHelpers(document, { crate: {} }, {
+    Date: class extends Date { static now() { return now; } },
+    setTimeout(fn, ms) { timers.set(fn, ms); return fn; },
+    clearTimeout(fn) { timers.delete(fn); },
+  });
+  const lines = [createElementStub('div'), createElementStub('div')];
+  for (const line of lines) line.setAttribute('data-project-id', 'p');
+  document.querySelectorAll = selector => selector === '.figma-scan-progress' ? lines : [];
+  const wait = retryAt => renderer.applyFigmaScanProgress({ projectId: 'p', phase: 'waiting', retryAt });
+  wait(3000);
+  const first = [...timers].find(([, ms]) => ms === 2000)?.[0];
+  assert.equal(typeof first, 'function');
+  wait(5000);
+  assert.equal(timers.has(first), false);
+  now = 3000;
+  first();
+  for (const line of lines) assert.match(line.textContent, /Waiting for Figma/);
+  const expire = [...timers].find(([, ms]) => ms === 4000)?.[0];
+  now = 5000;
+  expire();
+  for (const line of lines) assert.equal(line.textContent, '');
+  wait(6000);
+  const late = [...timers].find(([, ms]) => ms === 1000)?.[0];
+  renderer.applyFigmaScanProgress({ projectId: 'p', phase: 'reading' });
+  assert.equal(timers.has(late), false);
+  now = 6000;
+  late();
+  for (const line of lines) assert.equal(line.textContent, 'Reading Figma file…');
+
+  const maxDelay = 2 ** 31 - 1;
+  wait(now + maxDelay + 500);
+  const firstLeg = [...timers].find(([, ms]) => ms === maxDelay)?.[0];
+  now += maxDelay;
+  firstLeg();
+  for (const line of lines) assert.match(line.textContent, /Waiting for Figma/);
+  const lastLeg = [...timers].find(([, ms]) => ms === 500)?.[0];
+  renderer.clearFigmaScanProgressRow('p');
+  assert.ok(lastLeg && !timers.has(lastLeg), 'account cleanup cancels the remaining wait');
 });
 
 test('PR-5 fix: the progress line clears on scan end and account change, and a multi-day wait shows its date', () => {
@@ -11038,6 +11086,19 @@ test('PR 2A: rate-limited click shows inline Waiting for Figma state without mod
   const trigger = collectByClass(elements['project-file-list'], 'figma-scan-trigger')[0];
   const progressLines = collectByClass(document.body, 'figma-scan-progress');
   assert.equal(progressLines.length, 2, 'both Workspace and Review Assets have a progress line');
+
+  for (const [phase, current, total, text] of [
+    ['links', 3, null, 'Getting links for 3 image references…'],
+    ['exporting', 1, 3, '1 of 3 files retrieved · Waiting for exports…'],
+    ['transferring', 2, 3, 'Retrieved 2 of 3 files'],
+    ['idle', null, null, ''],
+  ]) {
+    listeners.scanProgress({ projectId: project.id, phase, current, total, timestamp: Date.now() });
+    if (phase === 'exporting') {
+      listeners.scanComplete({ projectId: project.id, filesFound: 1, assetsFound: 0, addedCount: 0, timestamp: Date.now() });
+    }
+    assert.deepEqual(progressLines.map(line => line.textContent), [text, text]);
+  }
 
   // 1. Rate-limited response sets inline wait state with no modal
   const retryAt = Date.now() + 90_000;
