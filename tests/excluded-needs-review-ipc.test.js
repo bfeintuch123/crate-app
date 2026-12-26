@@ -299,6 +299,66 @@ function excludedCases() {
     assert.deepEqual((await f.workspace()).excludedPendingFiles, []);
   });
 
+  // Runs Include All / Exclude All the way the renderer does.
+  async function decideAll(f, decision, targets) {
+    const handled = [], decided = [];
+    for (let rest = targets; rest.length; rest = rest.slice(handled.at(-1))) {
+      const step = await callIpcRaw('projects:decide-pending-batch', f.id, decision, rest);
+      handled.push(step.handled); decided.push(...step.decided);
+    }
+    return { handled, decided };
+  }
+
+  for (const decision of ['include', 'skip']) {
+    excludedTest(`a ${decision} batch stores what the same decisions store one at a time`, { timeout: 30000 }, async () => {
+      const names = ['A.png', 'B.png', 'Second.ai', 'C.png', 'D.png'];
+      const targets = names.map(desk);
+      targets.splice(4, 0, desk('Not in the list.png'));
+      const stored = async (label, decide) => {
+        const f = await fixture(label, { pending: names.map(name => pendingRow(name)) });
+        // A row whose name cannot be remembered refuses to be excluded.
+        if (decision === 'skip') f.current().pendingFiles[3].name = 5;
+        roundTripFakeStore();
+        const outcome = await decide(f);
+        const { files, pendingFiles, excludedAssetKeys, excludedPendingFiles = [], provenance } = f.current();
+        return { outcome, state: {
+          files: files.map(withoutVolatile), pending: pendingFiles.map(withoutVolatile), excludedAssetKeys,
+          records: excludedPendingFiles.map(({ excludedAt, ...record }) => withoutVolatile(record)),
+          observed: Object.values(provenance.observations)
+            .map(item => `${item.observer?.method} ${provenance.nodes[item.objectNodeId]?.path}`).sort(),
+        } };
+      };
+      const single = await stored('one at a time', async f => {
+        for (const target of targets) await f[decision === 'include' ? 'accept' : 'reject'](target);
+      });
+      const batch = await stored('batch', f => decideAll(f, decision, targets));
+      assert.deepEqual(batch.state, single.state);
+      if (decision === 'include') {
+        assert.deepEqual(batch.outcome.handled, [2, 1, 1, 1, 1], 'the scanned document and the unknown row are calls of their own');
+        assert.deepEqual(batch.outcome.decided, names.map(desk));
+        assert.deepEqual(batch.state.pending, []);
+      } else {
+        assert.deepEqual(batch.outcome.handled, [6]);
+        assert.deepEqual(batch.state.pending.map(row => row.path), [desk('C.png')]);
+        assert.equal(batch.outcome.decided.includes(desk('C.png')), false);
+      }
+    });
+
+    excludedTest(`a ${decision} batch saves the project once, however many rows it has`, async () => {
+      const names = Array.from({ length: 12 }, (_, index) => `Row ${index}.png`);
+      const f = await fixture(`one save ${decision}`, { pending: names.map(name => pendingRow(name)) });
+      metadataTestHooks.getProjectsForTest(); // the first read tidies the stored fixture
+      const set = storeInstance.set;
+      let saves = 0;
+      storeInstance.set = function counted(key, ...rest) { if (key === 'projects') saves += 1; return set.call(this, key, ...rest); };
+      try {
+        assert.deepEqual((await decideAll(f, decision, names.map(desk))).handled, [12]);
+      } finally { storeInstance.set = set; }
+      assert.equal(saves, 1);
+      assert.deepEqual(f.current().pendingFiles, []);
+    });
+  }
+
   excludedTest('scale: 1001 excluded rows are all kept in order, projected and restorable, with no new limit', { timeout: 120000 }, async t => {
     const count = 1001;
     // A realistic long macOS path: deep client folders and an ordinary file name.

@@ -423,6 +423,18 @@ function loadRendererHelpers(document = createDocumentStub(), windowOverrides = 
       };
     };
   }
+  // Main may decide any number of leading rows per batch call.  Unless a test
+  // supplies its own, this takes one, through the test's per-row decision.
+  const crate = context.window.crate;
+  if (crate && !crate.decidePendingBatch) {
+    crate.decidePendingBatch = async (projectId, decision, [target]) => {
+      const result = decision === 'include'
+        ? (await crate.acceptPending(projectId, target))?.pendingFiles
+        : await crate.rejectPending(projectId, target);
+      const pendingFiles = Array.isArray(result) ? result : null;
+      return { handled: 1, decided: pendingFiles ? [target] : [], pendingFiles };
+    };
+  }
   // Correction 1 (F1): main presents the Existing Assets choice in the
   // workspace (presentable and the batch key); the renderer opens the prompt
   // only from that.  These fixtures model a settled population with no Figma
@@ -1966,6 +1978,31 @@ test('Needs Review bulk Add leaves ineligible candidates unchanged and reports a
   assert.equal(fixture.elements['asset-review-footer-summary'].textContent, 'Package selection and verification unavailable · 1 needs review');
   assert.equal(fixture.elements['btn-include-all-existing'].disabled, false);
 });
+
+for (const decision of ['include', 'skip']) {
+  test(`Needs Review bulk ${decision} sends every row at once and asks again only for rows main has not handled`, async () => {
+    const fixture = await loadPendingBatchFixture({ id: `pending-batch-steps-${decision}` });
+    const [first, second, third, fourth] = fixture.project.pendingFiles.map(file => file.path);
+    const sent = [], toasts = [];
+    fixture.renderer.showToast = message => toasts.push(message);
+    // The second row was refused, and the third is not reported as decided.
+    const replies = [
+      { handled: 3, decided: [first, second], pendingFiles: [{ path: second }, { path: fourth }] },
+      { handled: 1, decided: [fourth], pendingFiles: [{ path: second }] },
+    ];
+    fixture.renderer.window.crate.decidePendingBatch = async (_id, kind, targets) => {
+      sent.push([kind, [...targets]]);
+      return replies[sent.length - 1];
+    };
+    assert.equal(await fixture.renderer.submitAssetReviewBatchDecision(decision), true);
+    assert.deepEqual(sent, [[decision, [first, second, third, fourth]], [decision, [fourth]]]);
+    assert.deepEqual(toasts, [`2 assets ${decision === 'include' ? 'included' : 'excluded'}; 2 left unchanged`]);
+
+    fixture.renderer.window.crate.decidePendingBatch = async () => { sent.push('failed'); throw new Error('synthetic save failure'); };
+    assert.equal(await fixture.renderer.submitAssetReviewBatchDecision(decision), false);
+    assert.equal(sent.filter(item => item === 'failed').length, 1, 'a failed save is not retried row by row');
+  });
+}
 
 test('Needs Review bulk decisions exclude Needs Save and Opened items while preserving mixed state', async () => {
   const addProject = createPendingBatchProject('pending-batch-mixed-states-add');
