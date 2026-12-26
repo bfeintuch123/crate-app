@@ -28,7 +28,8 @@ This registry makes Crate workflows discoverable, pinned, and auditable. It is t
 | External Control | `.codex/playbooks/crate-external-control-layer.md` | playbook | Create/message side threads or subagents | external-control | high | repo | Do not pass secrets or private files to side threads. |
 | Cloudflare Deploy | `.codex/playbooks/crate-cloudflare-deploy.md` | playbook | Deploy get-crate.com or Cloudflare Pages | deploy | high | repo | Token from Keychain only; never print token. |
 | Crate Doctor | `.codex/tools/crate_doctor.py` | tool | Preflight repo/tool/auth readiness | read-only | medium | repo | Must not print secret values. |
-| Crate Doctor Skill | `.agents/skills/crate-doctor/SKILL.md` | skill | User asks for Crate doctor/preflight | read-only | medium | repo | Uses doctor tool. |
+| Crate Doctor Skill | `.agents/skills/crate-doctor/SKILL.md` | skill | Requested or required preflight | read-only | medium | repo | Uses Python 3 Doctor in the active checkout. Omit secrets and private paths. |
+| Crate Tool Recovery | `.agents/skills/crate-tool-recovery/SKILL.md` | skill | Workers, missing tools, Git, PRs, CI or T3 failures | advisory | medium | repo | Markdown reference for existing shell and T3 tools. May involve private repo or job metadata. No new network, credential or app access. Exclude raw logs and identifiers. |
 | Cloudflare Deploy Skill | `.agents/skills/crate-cloudflare-deploy/SKILL.md` | skill | User asks to deploy Cloudflare/get-crate.com | deploy | high | repo | Requires explicit deploy approval. |
 | Standing Orders | `.codex/ops/standing-orders.md` | standing-order | Any recurring Crate program | policy | high | repo | Defines allowed authority. |
 | Taskflow Template | `.codex/taskflows/README.md` | taskflow-template | Multi-step work that must resume | state | medium | repo | No raw secrets/private artifacts. |
