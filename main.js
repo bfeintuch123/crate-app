@@ -37516,12 +37516,13 @@ function acceptPendingFilesInProject(project, targets) {
   }
   if (!accepted.length) return null;
 
+  const rememberedKeys = getTrackedFileKeySet(readExcludedPendingRecords(project).records);
   for (const row of accepted) {
+    row.key = getTrackedFileDedupKey(row.file);
     // Retire the record and its own exclusion key in this same mutation,
     // before any scan, so the file is never both Included and excluded.
-    releaseExcludedPendingRecords(project, row.file);
+    if (rememberedKeys.has(row.key)) releaseExcludedPendingRecords(project, row.file);
     clearFontRowExclusionChoice(project, row.file.path);
-    row.key = getTrackedFileDedupKey(row.file);
   }
   const acceptedPaths = getTrackedFileKeySet(project.files);
   const added = [];
@@ -37626,35 +37627,34 @@ const PENDING_EXCLUDE_BATCH_ROWS = 50;
 // Picks what one Include All / Exclude All save decides: how many leading
 // targets it handles, and which of those rows are still waiting. The list the
 // user clicked on can be out of date, so a row that is gone, needs saving, is
-// excluded, is Crate's own output or is out of Illustrator scope is handled but
-// not decided. A design document to include is always a save of its own, in list
-// order, because its scan can change the rows after it.
+// Crate's own output, is out of Illustrator scope or, for Include, is excluded
+// is handled but not decided. Only ordinary rows share a save. A row is decided
+// in a save of its own, in list order, when saving can change what comes next:
+// a design document to include is scanned, and a save cleans up rows that share
+// a file or an id with another row and rows only a weak signal saw.
 function takePendingBatch(project, decision, targets) {
-  // Rows that have become the same file count once, as after any save.
-  const fileKeys = getTrackedFileKeySet(project.files);
-  project.pendingFiles = (project.pendingFiles || []).filter(file => {
-    const key = getTrackedFileDedupKey(file);
-    return !fileKeys.has(key) && fileKeys.add(key);
-  });
+  const pendingFiles = project.pendingFiles || [];
+  const keysOf = file => new Set([getTrackedFileDedupKey(file), getAssetReviewExclusionKey(file)]);
+  const uses = new Map();
+  for (const file of [...(project.files || []), ...pendingFiles]) {
+    for (const key of keysOf(file)) uses.set(key, (uses.get(key) || 0) + 1);
+  }
   const outputPaths = getKnownPackageOutputPaths();
   const matches = createPendingRowMatcher(project.id);
-  const excludedKeys = new Set(project.excludedAssetKeys || []);
-  const rows = new Set();
+  const excludedKeys = new Set(decision === 'include' ? project.excludedAssetKeys : []);
   const batch = { handled: 0, targets: [] };
   for (const target of decision === 'skip' ? targets.slice(0, PENDING_EXCLUDE_BATCH_ROWS) : targets) {
-    const file = project.pendingFiles.find(row => matches(row, target));
+    const file = pendingFiles.find(row => matches(row, target));
     const waiting = !!file && isIllustratorScopedFileAllowed(project, file) &&
       !isAutoCaptureExcludedPath(file.path, [], outputPaths) &&
       ![LIVE_CAPTURE_STATES.NEEDS_SAVE, LIVE_CAPTURE_STATES.OBSERVED].includes(file.captureState) &&
       !excludedKeys.has(getAssetReviewExclusionKey(file));
-    const scanned = waiting && decision === 'include' && isScanOnOpenFile(file);
-    // Two rows can share an identity. The second is found once the first is saved.
-    if (rows.size && (scanned || rows.has(file))) break;
+    const alone = waiting && ((decision === 'include' && isScanOnOpenFile(file)) ||
+      isWeakBroadObserverFile(file) || [...keysOf(file)].some(key => uses.get(key) > 1));
+    if (alone && batch.targets.length) break;
     batch.handled += 1;
-    if (!waiting) continue;
-    rows.add(file);
-    batch.targets.push(target);
-    if (scanned) break;
+    if (waiting) batch.targets.push(target);
+    if (alone) break;
   }
   return batch;
 }
