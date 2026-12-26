@@ -22,6 +22,7 @@ try {
     if (filename === main) source += `
       globalThis.__figmaReliability = {
         scheduler: figmaRequestScheduler,
+        progressPending: id => !!figmaScanProgressState.get(id)?.timer,
         pendingScan: id => figmaPendingCommits.get(id)?.scanResult?.scopeEntries,
         forgetSummaries: forgetFigmaDocumentSummaries,
         // What a new process no longer knows. Only SQLite still has the scans.
@@ -72,7 +73,7 @@ try {
 } finally {
   Module.prototype._compile = compile;
 }
-const { busy, scheduler, pendingScan, forgetSummaries, restart, clearDeferredLinks, forgetFacts, onceReadNumbered, keptDocument,
+const { busy, progressPending, scheduler, pendingScan, forgetSummaries, restart, clearDeferredLinks, forgetFacts, onceReadNumbered, keptDocument,
   clearRequestState, reconnectDuringDiscovery, resetUsage, stateStore, projectStore } = globalThis.__figmaReliability;
 delete globalThis.__figmaReliability;
 const { FigmaParser, configureFigmaStreamReaderLauncher } = require('../parsers/figma');
@@ -2577,6 +2578,82 @@ for (const n of [1, 0]) {
   }
 }
 
+// Wait through the trailing progress update, including a possible idle.
+async function settledProgress(id, from) {
+  await waitFor(() => !progressPending(id), 'progress timer did not settle');
+  return h.rendererMessages.slice(from)
+    .filter(m => m.channel === 'figma:scan-progress' && m.data.projectId === id)
+    .map(m => m.data);
+}
+
+test('mixed Package restores a running Scan Now without replaying a superseded link count', async () => {
+  const api = fixture();
+  const id = await baseline(api, 1);
+  const from = h.rendererMessages.length;
+  const hold = holdMap(api);
+  const scan = manual(id);
+  try {
+    await waitFor(() => !api.intercept, 'manual image map did not start');
+    assert.equal((await settledProgress(id, from)).at(-1)?.phase, 'links');
+    const start = api.requests.length;
+    await hydrate(id);
+    assert.deepEqual(api.requests.slice(start).map(r => r.kind), ['meta']);
+    const last = (await settledProgress(id, from)).at(-1);
+    assert.equal(last.phase, 'reading', 'still awaiting the map but the count is no longer authoritative');
+    assert.equal(last.current, null);
+  } finally {
+    hold.release();
+    await scan;
+  }
+  await idle(id);
+  assert.equal((await settledProgress(id, from)).at(-1)?.phase, 'idle');
+});
+
+test('mixed Package shows the new photo during inline import and clears after retrieval', async () => {
+  const api = fixture();
+  const id = await baseline(api, 1);
+  const ref = api.add(1, 'New photo');
+  api.advance();
+  const hold = gate();
+  const start = api.requests.length;
+  const from = h.rendererMessages.length;
+  api.intercept = request => request.kind === 'cdn' && request.ref === ref ? hold.promise : 200;
+  const scan = preScan(id);
+  try {
+    await waitFor(() => downloads(api.requests.slice(start)).includes(ref), 'new photo did not start');
+    const last = (await settledProgress(id, from)).at(-1);
+    assert.equal(last?.phase, 'importing');
+    assert.equal(last.current, 0);
+    assert.equal(last.total, 1);
+  } finally {
+    hold.release();
+    await scan;
+  }
+  assert.equal((await scan).error, undefined);
+  assert.equal((await settledProgress(id, from)).at(-1)?.phase, 'idle');
+  exact(downloads(api.requests.slice(start)), [ref], 'only the new photo was requested');
+  await checkPackage(id, api, api.expected(1));
+});
+
+test('mixed Package keeps the progress line when a slow metadata check returns 429', async t => {
+  t.after(() => { elapsed += 31000; clearRequestState(); });
+  const api = fixture();
+  const id = await baseline(api, 1);
+  await settledProgress(id, 0);
+  elapsed += 1100;
+  const from = h.rendererMessages.length;
+  api.intercept = request => {
+    if (request.kind !== 'meta') return 200;
+    elapsed += 1200; // the prior reading message is outside the throttle window
+    return 429;
+  };
+  assert.ok((await preScan(id)).error);
+  await idle(id);
+  const progress = await settledProgress(id, from);
+  assert.deepEqual(progress.map(p => p.phase), ['reading', 'waiting']);
+  assert.ok(progress.at(-1).retryAt > Date.now());
+});
+
 test('mixed Package reports progress and refuses Review while exports are pending', async () => {
   const api = exportFixture();
   const photo = api.add(1, 'Placed');
@@ -2584,11 +2661,13 @@ test('mixed Package reports progress and refuses Review while exports are pendin
   await include(id);
   await idle(id);
   const render = gate();
+  const lastPng = gate();
   const start = api.requests.length;
   const messages = h.rendererMessages.length;
   api.intercept = async request => {
     if (request.kind === 'meta') elapsed += 11000; // exhaust the first wait slice
     if (request.kind === 'render') await render.promise;
+    if (request.kind === 'cdn' && request.ref === '41:2') await lastPng.promise;
     return 200;
   };
   try {
@@ -2596,14 +2675,21 @@ test('mixed Package reports progress and refuses Review while exports are pendin
     assert.equal(first.figmaImport?.outcome, 'running');
     assert.equal(first.figmaImport.total, 3);
     await waitFor(() => h.rendererMessages.slice(messages).some(m =>
-      m.channel === 'figma:scan-progress' && m.data.phase === 'importing' &&
+      m.channel === 'figma:scan-progress' && m.data.phase === 'exporting' &&
       m.data.current === 1 && m.data.total === 3), 'finished photo did not count during the render');
     const review = await callIpcRaw('projects:prepare-package-review', id);
     assert.equal(review.token, undefined);
     assert.ok(review.error);
     exact(downloads(api.requests.slice(start)), [photo], 'only the photo is available');
+    render.release();
+    await waitFor(() => h.rendererMessages.slice(messages).some(m =>
+      m.channel === 'figma:scan-progress' && m.data.phase === 'transferring' &&
+      m.data.current === 2 && m.data.total === 3), 'the last PNG is still pending');
+    assert.equal(h.rendererMessages.slice(messages).some(m =>
+      m.channel === 'figma:scan-progress' && m.data.current === 3), false);
   } finally {
     render.release();
+    lastPng.release();
     await idle(id);
     api.intercept = null;
   }
@@ -2637,6 +2723,7 @@ for (const code of [200, 401, 429]) {
     await include(id);
     await idle(id);
     const start = api.requests.length;
+    const messages = h.rendererMessages.length;
     const render = gate();
     let rendering = false, expired = false, earlyRefresh = false;
     api.intercept = async request => {
@@ -2672,7 +2759,12 @@ for (const code of [200, 401, 429]) {
     } else {
       assert.match(result.error, /could not securely retrieve/i);
       assert.equal((await callIpcRaw('projects:prepare-package-review', id)).token, undefined);
-      if (code === 429) elapsed += 31000;
+      if (code === 429) {
+        const last = (await settledProgress(id, messages)).at(-1);
+        assert.equal(last?.phase, 'waiting', 'cooldown must survive transfer cleanup');
+        assert.ok(last.retryAt > Date.now());
+        elapsed += 31000;
+      }
       api.intercept = null;
       await hydrate(id);
     }

@@ -148,7 +148,11 @@ const refsOf = result => result.assets.map(asset => asset.imageRef).sort();
 
 test('a page link reads only that page, then looks up the components it uses', async () => {
   const { parser, requests } = loadParserWithFetch(figmaFor(FIXTURE));
-  const result = await quietly(() => parser.extractAssetsFromFileKey('K', { scopeMode: 'current-page', requestedPageId: '1:1' }));
+  const discoveries = [];
+  const result = await quietly(() => parser.extractAssetsFromFileKey('K', { scopeMode: 'current-page', requestedPageId: '1:1' }, null, {
+    onImageRefs: (count, version) => discoveries.push([count, version, requests.length]),
+  }));
+  assert.deepEqual(discoveries, [[3, '7', 3]]);
   assert.equal(result.scope.lockStatus, 'locked');
   assert.equal(result.scope.lockedPageId, '1:1');
   assert.equal(result.scope.assetFetchStatus, 'success');
@@ -295,7 +299,11 @@ test('a lookup that fails for any other reason leaves the file INCOMPLETE, with 
     const { parser, requests } = loadParserWithFetch(figmaFor(FIXTURE, {
       nodes: () => jsonResponse({}, status, status === 429 ? { 'retry-after': '30' } : {}),
     }));
-    const result = await quietly(() => parser.extractAssetsFromFileKey('K', { scopeMode: 'current-page', requestedPageId: '1:1' }));
+    const discoveries = [];
+    const result = await quietly(() => parser.extractAssetsFromFileKey('K', { scopeMode: 'current-page', requestedPageId: '1:1' }, null, {
+      onImageRefs: (count, version) => discoveries.push([count, version, requests.length]),
+    }));
+    assert.deepEqual(discoveries, []);
     assert.equal(result.scope.fileFetchStatus, 'success', String(status));
     assert.equal(result.scope.assetFetchStatus, 'failed');
     assert.equal(result.scope.assetFetchFailureReason, reason);
@@ -428,9 +436,11 @@ test('a kept summary is reused: no document read, only the image map (D3)', asyn
   const { parser, requests } = loadParserWithFetch(figmaFor(FIXTURE));
   const scopeEntries = [{ key: 'K', primaryKey: 'K', scopeMode: 'current-page', requestedPageId: '1:1' }];
   const seen = [];
+  const discoveries = [];
   const result = await quietly(() => parser.autoTrackScan({
     fileKeys: ['K'],
     scopeEntries,
+    onKeptImageRefs: (request, count, version) => discoveries.push([request.fileKey, count, version, requests.length]),
     decideFileRead: info => {
       seen.push(info.changeToken);
       return { reason: 'reused', reuseSummary: read.documentSummary };
@@ -438,6 +448,7 @@ test('a kept summary is reused: no document read, only the image map (D3)', asyn
   }));
   assert.deepEqual(requests, ['/files/K/meta', '/files/K/images'], 'the live version check, then the image map');
   assert.equal(seen.length, 1);
+  assert.deepEqual(discoveries, [['K', 3, '7', 1]]);
   assert.equal(result.scopeEntries[0].readDecision, 'reused');
   assert.equal(result.scopeEntries[0].fileFetchStatus, 'success');
   assert.equal(result.scopeEntries[0].assetFetchStatus, 'success');

@@ -7337,6 +7337,8 @@ test('figma:scan-progress carries counts only, at most once a second, and ends i
   establishEmptyFigmaBaseline(project.id);
   const apiRequests = [];
   useRealFigmaAutoTrackScan = true;
+  let release;
+  const links = new Promise(resolve => { release = resolve; });
   const children = ['a', 'b', 'c'].map((suffix, index) => ({
     id: `2:${index}`, type: 'RECTANGLE', name: `Private Layer ${suffix}`, fills: [{ type: 'IMAGE', imageRef: `img-private-${suffix}` }],
   }));
@@ -7344,11 +7346,11 @@ test('figma:scan-progress carries counts only, at most once a second, and ends i
     '/v1/files/FIG22': () => figmaApiResponse(200, { version: '7', document: { id: '0:0', type: 'DOCUMENT', children: [
       { id: '1:1', type: 'CANVAS', name: 'Private Page', children },
     ] } }),
-    '/v1/files/FIG22/images': () => figmaApiResponse(200, { meta: { images: {
+    '/v1/files/FIG22/images': () => links.then(() => figmaApiResponse(200, { meta: { images: {
       'img-private-a': 'https://cdn.figma.example/a.png',
       'img-private-b': 'https://cdn.figma.example/b.png',
       'img-private-c': 'https://cdn.figma.example/c.png',
-    } } }),
+    } } })),
     // Slow downloads, so the throttled import counts are sent.  (Merged with
     // PR-4: downloads run four at a time, so each takes longer than one
     // throttle window instead of the three together.)
@@ -7358,7 +7360,18 @@ test('figma:scan-progress carries counts only, at most once a second, and ends i
   });
   await new Promise(resolve => originalSetTimeout(resolve, 1100));
   rendererMessages.length = 0;
-  assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
+  const scan = callIpc('figma:scan-project', project.id);
+  try {
+    assert.ok(await waitForRequest(apiRequests, '/v1/files/FIG22/images'));
+    const discovery = () => rendererMessages.find(m => m.channel === 'figma:scan-progress' && m.data.phase === 'links');
+    await waitForCondition(discovery, 'show scoped references before any link arrives', 3000);
+    assert.equal(discovery().data.current, 3);
+    assert.equal(discovery().data.total, null);
+    assert.deepEqual(apiRequests, ['/v1/files/FIG22/meta', '/v1/files/FIG22', '/v1/files/FIG22/images']);
+  } finally {
+    release();
+  }
+  assert.equal((await scan).success, true);
   await waitForCondition(() => rendererMessages.some(message => (
     message.channel === 'figma:scan-progress' && message.data.phase === 'idle'
   )), 'the scan ends with idle', 6000);
@@ -7367,7 +7380,7 @@ test('figma:scan-progress carries counts only, at most once a second, and ends i
   for (const payload of progress) {
     assert.deepEqual(Object.keys(payload).sort(), ['current', 'phase', 'projectId', 'retryAt', 'timestamp', 'total']);
     assert.equal(payload.projectId, project.id);
-    assert.ok(['reading', 'importing', 'waiting', 'idle'].includes(payload.phase));
+    assert.ok(['reading', 'links', 'importing', 'waiting', 'idle'].includes(payload.phase));
     for (const key of ['current', 'total', 'retryAt', 'timestamp']) {
       assert.ok(payload[key] === null || Number.isSafeInteger(payload[key]), `${key} is a count or a time`);
     }
