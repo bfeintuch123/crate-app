@@ -334,30 +334,74 @@ function excludedCases() {
       const batch = await stored('batch', f => decideAll(f, decision, targets));
       assert.deepEqual(batch.state, single.state);
       if (decision === 'include') {
-        assert.deepEqual(batch.outcome.handled, [2, 1, 1, 1, 1], 'the scanned document and the unknown row are calls of their own');
+        assert.deepEqual(batch.outcome.handled, [2, 1, 3], 'the scanned document is a call of its own');
         assert.deepEqual(batch.outcome.decided, names.map(desk));
         assert.deepEqual(batch.state.pending, []);
       } else {
         assert.deepEqual(batch.outcome.handled, [6]);
         assert.deepEqual(batch.state.pending.map(row => row.path), [desk('C.png')]);
-        assert.equal(batch.outcome.decided.includes(desk('C.png')), false);
+        assert.deepEqual(batch.outcome.decided, ['A.png', 'B.png', 'Second.ai', 'D.png'].map(desk));
       }
     });
 
-    excludedTest(`a ${decision} batch saves the project once, however many rows it has`, async () => {
-      const names = Array.from({ length: 12 }, (_, index) => `Row ${index}.png`);
+    excludedTest(`a ${decision} batch saves the project once${decision === 'skip' ? ' for every 50 rows' : ''}`, async () => {
+      const names = Array.from({ length: 60 }, (_, index) => `Row ${index}.png`);
       const f = await fixture(`one save ${decision}`, { pending: names.map(name => pendingRow(name)) });
       metadataTestHooks.getProjectsForTest(); // the first read tidies the stored fixture
       const set = storeInstance.set;
+      const calls = decision === 'skip' ? [50, 10] : [60];
       let saves = 0;
       storeInstance.set = function counted(key, ...rest) { if (key === 'projects') saves += 1; return set.call(this, key, ...rest); };
       try {
-        assert.deepEqual((await decideAll(f, decision, names.map(desk))).handled, [12]);
+        assert.deepEqual((await decideAll(f, decision, names.map(desk))).handled, calls);
       } finally { storeInstance.set = set; }
-      assert.equal(saves, 1);
+      assert.equal(saves, calls.length);
       assert.deepEqual(f.current().pendingFiles, []);
     });
+
+    excludedTest(`a ${decision} batch decides two rows that became the same file once`, async () => {
+      const names = ['First.png', 'A.png', 'B.png'];
+      const f = await fixture(`same file ${decision}`, { pending: names.map(name => pendingRow(name)) });
+      fs.unlinkSync(desk('B.png')); fs.symlinkSync(desk('A.png'), desk('B.png'));
+      const kept = ['First.png', 'A.png'].map(desk);
+      assert.deepEqual((await decideAll(f, decision, names.map(desk))).decided, kept);
+      assert.deepEqual(f.current().pendingFiles, []);
+      if (decision === 'include') return assert.deepEqual(f.current().files.slice(1).map(row => row.path), kept);
+      assert.deepEqual(f.current().excludedPendingFiles.map(row => row.path), kept);
+      assert.deepEqual(f.current().excludedAssetKeys, kept);
+      await f.accept(desk('A.png'));
+      assert.deepEqual(f.current().excludedAssetKeys, [desk('First.png')], 'no exclusion is left behind');
+    });
+
+    excludedTest(`a ${decision} batch leaves rows alone that changed after the list was drawn`, async () => {
+      const names = ['Waiting.png', 'Gone.png', 'Unsaved.png', 'Opened.png', 'Out of scope.png', 'Excluded.png', 'Packaged.png'];
+      const f = await fixture(`changed rows ${decision}`, { pending: [
+        pendingRow(names[0]), pendingRow(names[1]), pendingRow(names[2], { captureState: 'needs-save' }),
+        pendingRow(names[3], { captureState: 'observed' }), pendingRow(names[4], { source: 'ai-linked', captureEvidence: { source: 'ai-linked', appFamily: 'illustrator' } }), pendingRow(names[5]), pendingRow(names[6]),
+      ] });
+      f.current().excludedAssetKeys = [desk('Excluded.png')];
+      assert.equal(metadataTestHooks.isIllustratorScopedFileAllowed(f.current(), f.current().pendingFiles[4]), false);
+      await f.reject(desk('Gone.png'));
+      storeInstance.set('quickPackageOutputPaths', [desk('Packaged.png')]);
+      try {
+        assert.deepEqual(await decideAll(f, decision, names.map(desk)), { handled: [7], decided: [desk('Waiting.png')] });
+      } finally { storeInstance.set('quickPackageOutputPaths', []); }
+      const after = f.current();
+      assert.deepEqual(after.pendingFiles.map(row => row.path), names.slice(2, 6).map(desk));
+      assert.deepEqual(after.files.slice(1).map(row => row.path), decision === 'include' ? [desk('Waiting.png')] : []);
+      assert.deepEqual(after.excludedAssetKeys, [desk('Excluded.png'), desk('Gone.png'), ...(decision === 'skip' ? [desk('Waiting.png')] : [])]);
+    });
   }
+
+  excludedTest('an include batch still scans a design document that shares its identity with an ordinary row', async () => {
+    const names = ['First.png', 'Second.ai'];
+    const f = await fixture('shared identity', { pending: names.map(name => pendingRow(name, { fileId: 'shared-id' })) });
+    const target = (await f.workspace()).pendingFiles[0].visualIdentity;
+    assert.deepEqual((await decideAll(f, 'include', [target, target])).handled, [1, 1]);
+    const included = f.current().files.slice(1);
+    assert.deepEqual(included.map(row => row.path), names.map(desk));
+    assert.ok(metadataTestHooks.getWorkingSourceVerificationForTest(f.current(), included[1]), 'the document was scanned');
+  });
 
   excludedTest('scale: 1001 excluded rows are all kept in order, projected and restorable, with no new limit', { timeout: 120000 }, async t => {
     const count = 1001;
