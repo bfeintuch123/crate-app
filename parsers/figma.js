@@ -3087,7 +3087,7 @@ class FigmaParser extends BaseParser {
         ...(readDispatch ? { dispatchGate: readDispatch.gate } : {}),
       });
       const result = await this._extractAssetsFromSummary(fileKey, documentSummary, apiBudget, token, signal,
-        readDispatch ? readDispatch.gate : null, options.deferRenders);
+        readDispatch ? readDispatch.gate : null, options.deferRenders, options.onImageRefs);
       // The summary goes back to the caller (main keeps it for reuse); it is
       // never part of a scan result.
       if (result.scope && result.scope.fileFetchStatus === 'success' && !documentSummary.lookupFailure) {
@@ -3103,7 +3103,7 @@ class FigmaParser extends BaseParser {
   // The step after a document read: the image map (or the render fallback)
   // for the refs in a document summary.  Also run alone on a kept summary
   // when a package scan reuses a completed read (D3).
-  async _extractAssetsFromSummary(fileKey, documentSummary, apiBudget, token, signal = null, dispatchGate = null, deferRenders = false) {
+  async _extractAssetsFromSummary(fileKey, documentSummary, apiBudget, token, signal = null, dispatchGate = null, deferRenders = false, onImageRefs = null) {
     const followUpBudget = createFigmaFollowUpBudget(apiBudget);
     const requestOptions = signal ? { signal } : {};
     // PR-7 round 10 (Astra r10 F1, F2; Sol S10-1): an automatic read's image
@@ -3175,6 +3175,11 @@ class FigmaParser extends BaseParser {
     );
 
     if (imageRefs.size > 0) {
+      // Only scoped references are known here. Links, inclusion and bytes
+      // are still pending. A progress observer cannot change the read.
+      if (!signal?.aborted && typeof onImageRefs === 'function') {
+        try { onImageRefs(imageRefs.size, documentSummary.version); } catch (_) {}
+      }
       try {
         const imageMapData = await this._fetchAPI(`/files/${fileKey}/images`, token, followUpBudget, requestOptions);
         const imageMap = (imageMapData && imageMapData.meta && imageMapData.meta.images)
@@ -3498,7 +3503,7 @@ class FigmaParser extends BaseParser {
 
   // D3: the image map and render step on a summary kept from a completed
   // read of the same version.  Any failure leaves the file INCOMPLETE.
-  async _extractAssetsFromKeptSummary(fileKey, scopeEntry, summary, token, signal = null, apiBudget = null, dispatchGate = null, deferRenders = false) {
+  async _extractAssetsFromKeptSummary(fileKey, scopeEntry, summary, token, signal = null, apiBudget = null, dispatchGate = null, deferRenders = false, onImageRefs = null) {
     const readBudget = createByteBudget(
       FIGMA_NETWORK_LIMITS.apiOperationBytes,
       FIGMA_NETWORK_LIMITS.apiOperationTimeoutMs
@@ -3507,7 +3512,7 @@ class FigmaParser extends BaseParser {
     let result;
     try {
       result = await this._extractAssetsFromSummary(fileKey, structuredClone(summary), readBudget, token, signal,
-        readDispatch ? readDispatch.gate : null, deferRenders);
+        readDispatch ? readDispatch.gate : null, deferRenders, onImageRefs);
       delete result.documentSummary;
     } catch (error) {
       result = this._figmaFileReadFailureResult(scopeEntry, error);
@@ -3533,13 +3538,13 @@ class FigmaParser extends BaseParser {
       return this.extractAssetsFromFileKey(fileKey, scopeEntry, apiBudget, { token, signal: options.signal || null, dispatchGate, deferRenders });
     }
     const endpoint = `/files/${fileKey}`;
-    const run = async (signal, onProgress = null, onDocumentVersion = null) => {
+    const run = async (signal, onProgress = null, onDocumentVersion = null, onImageRefs = null) => {
       const readBudget = createByteBudget(
         FIGMA_NETWORK_LIMITS.apiOperationBytes,
         FIGMA_NETWORK_LIMITS.apiOperationTimeoutMs
       );
       const extractResult = await this.extractAssetsFromFileKey(fileKey, scopeEntry, readBudget, {
-        token, signal, onProgress, onDocumentVersion, dispatchGate, deferRenders,
+        token, signal, onProgress, onDocumentVersion, onImageRefs, dispatchGate, deferRenders,
       });
       return { extractResult, rateLimit: figmaReadRateLimitFacts(readBudget) };
     };
@@ -3828,7 +3833,8 @@ class FigmaParser extends BaseParser {
           : null;
         const extractResult = reuseSummary
           ? await this._extractAssetsFromKeptSummary(file.key, scopeEntry, reuseSummary, token, options.signal || null, apiBudget,
-            typeof options.readDispatchGate === 'function' ? options.readDispatchGate : null, options.deferLinkedRenders && !!candidatePrimaryKey)
+            typeof options.readDispatchGate === 'function' ? options.readDispatchGate : null, options.deferLinkedRenders && !!candidatePrimaryKey,
+            (count, version) => options.onKeptImageRefs?.(readRequest, count, version))
           : await this._readTrackedFileForScan(file.key, scopeEntry, apiBudget, token, options, normalizeFigmaChangeToken(file.changeToken));
         // PR-7 round 10: a background read whose next request the budget
         // could not afford when it was to be sent (and that met no wait)
