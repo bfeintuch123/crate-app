@@ -423,18 +423,6 @@ function loadRendererHelpers(document = createDocumentStub(), windowOverrides = 
       };
     };
   }
-  // Main may decide any number of leading rows per batch call.  Unless a test
-  // supplies its own, this takes one, through the test's per-row decision.
-  const crate = context.window.crate;
-  if (crate && !crate.decidePendingBatch) {
-    crate.decidePendingBatch = async (projectId, decision, [target]) => {
-      const result = decision === 'include'
-        ? (await crate.acceptPending(projectId, target))?.pendingFiles
-        : await crate.rejectPending(projectId, target);
-      const pendingFiles = Array.isArray(result) ? result : null;
-      return { handled: 1, decided: pendingFiles ? [target] : [], pendingFiles };
-    };
-  }
   // Correction 1 (F1): main presents the Existing Assets choice in the
   // workspace (presentable and the batch key); the renderer opens the prompt
   // only from that.  These fixtures model a settled population with no Figma
@@ -1980,27 +1968,22 @@ test('Needs Review bulk Add leaves ineligible candidates unchanged and reports a
 });
 
 for (const decision of ['include', 'skip']) {
-  test(`Needs Review bulk ${decision} sends every row at once and asks again only for rows main has not handled`, async () => {
-    const fixture = await loadPendingBatchFixture({ id: `pending-batch-steps-${decision}` });
-    const [first, second, third, fourth] = fixture.project.pendingFiles.map(file => file.path);
-    const sent = [], toasts = [];
-    fixture.renderer.showToast = message => toasts.push(message);
-    // The second row was refused, and the third is not reported as decided.
-    const replies = [
-      { handled: 3, decided: [first, second], pendingFiles: [{ path: second }, { path: fourth }] },
-      { handled: 1, decided: [fourth], pendingFiles: [{ path: second }] },
-    ];
-    fixture.renderer.window.crate.decidePendingBatch = async (_id, kind, targets) => {
-      sent.push([kind, [...targets]]);
-      return replies[sent.length - 1];
-    };
-    assert.equal(await fixture.renderer.submitAssetReviewBatchDecision(decision), true);
-    assert.deepEqual(sent, [[decision, [first, second, third, fourth]], [decision, [fourth]]]);
-    assert.deepEqual(toasts, [`2 assets ${decision === 'include' ? 'included' : 'excluded'}; 2 left unchanged`]);
-
-    fixture.renderer.window.crate.decidePendingBatch = async () => { sent.push('failed'); throw new Error('synthetic save failure'); };
-    assert.equal(await fixture.renderer.submitAssetReviewBatchDecision(decision), false);
-    assert.equal(sent.filter(item => item === 'failed').length, 1, 'a failed save is not retried row by row');
+  test(`Needs Review bulk ${decision} asks main for the whole list first and goes row by row when main declines`, async () => {
+    const label = decision === 'include' ? 'included' : 'excluded';
+    for (const [reply, rowCalls] of [[() => true, 0], [() => false, 4], [() => { throw new Error('synthetic save failure'); }, 4]]) {
+      const fixture = await loadPendingBatchFixture({ id: `pending-batch-list-${decision}` });
+      const targets = fixture.project.pendingFiles.map(file => file.path);
+      const lists = [], toasts = [];
+      fixture.renderer.showToast = message => toasts.push(message);
+      fixture.renderer.window.crate.decidePlainPending = async (projectId, kind, list) => {
+        lists.push([projectId, kind, [...list]]);
+        return reply();
+      };
+      assert.equal(await fixture.renderer.submitAssetReviewBatchDecision(decision), true);
+      assert.deepEqual(lists, [[fixture.project.id, decision, targets]]);
+      assert.equal(fixture.calls.length, rowCalls);
+      assert.deepEqual(toasts, [`4 assets ${label}`]);
+    }
   });
 }
 

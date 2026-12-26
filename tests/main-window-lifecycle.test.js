@@ -446,7 +446,7 @@ test('main window uses normal macOS app lifecycle', async () => {
       'projects:add-files',
       'projects:cancel-add-files',
       'projects:create',
-      'projects:decide-pending-batch',
+      'projects:decide-plain-pending',
       'projects:delete',
       'projects:delete-all',
       'projects:get-all',

@@ -3176,10 +3176,6 @@ function getPendingFilesFromDecisionResult(result, decision) {
   return Array.isArray(result) ? result : null;
 }
 
-function isPendingCandidateGone(candidate, remainingKeys) {
-  return ![candidate.target, candidate.stableTarget].some(key => key && remainingKeys.has(key));
-}
-
 // One Needs Review decision through the existing accept/reject IPC. It counts
 // as applied only when the reply no longer lists the candidate.
 async function applyPendingAssetDecision(project, candidate, decision) {
@@ -3187,8 +3183,10 @@ async function applyPendingAssetDecision(project, candidate, decision) {
     ? await window.crate.acceptPending(project.id, candidate.target)
     : await window.crate.rejectPending(project.id, candidate.target);
   const remainingPendingFiles = getPendingFilesFromDecisionResult(result, decision);
-  return Array.isArray(remainingPendingFiles) &&
-    isPendingCandidateGone(candidate, new Set(remainingPendingFiles.map(getPendingDecisionStableKey)));
+  const candidateTargets = new Set([candidate.target, candidate.stableTarget].filter(Boolean));
+  return Array.isArray(remainingPendingFiles) && !remainingPendingFiles.some(file => (
+    candidateTargets.has(getPendingDecisionStableKey(file))
+  ));
 }
 
 // Per-row [+] / [x] under Needs Review: the same guards and IPC as the batch,
@@ -3266,29 +3264,34 @@ async function submitPendingAssetsBatchDecision(decision, project, pendingCandid
     let appliedCount = 0;
     let failedCount = 0;
     try {
-      let remaining = pendingCandidates.filter(candidate => candidate.target);
-      failedCount = pendingCandidates.length - remaining.length;
-      // Main decides as many leading rows as one save can hold per call.
-      while (remaining.length > 0) {
-        let step = null;
+      // Main decides a list of ordinary assets in one save. Any other list is
+      // left as it was and decided row by row.
+      let decidedAll = false;
+      try {
+        decidedAll = await window.crate.decidePlainPending(
+          project.id, decision, pendingCandidates.map(candidate => candidate.target)
+        ) === true;
+      } catch (error) {
+        logRendererError('pending asset list failed', error);
+      }
+      if (decidedAll) appliedCount = pendingCandidates.length;
+      for (const candidate of decidedAll ? [] : pendingCandidates) {
+        if (!isCurrent()) return false;
+        if (!candidate.target) {
+          failedCount += 1;
+          continue;
+        }
+
         try {
-          step = await window.crate.decidePendingBatch(project.id, decision, remaining.map(candidate => candidate.target));
+          const applied = await applyPendingAssetDecision(project, candidate, decision);
+          if (!isCurrent()) return false;
+          if (applied) appliedCount += 1;
+          else failedCount += 1;
         } catch (error) {
           if (!isCurrent()) return false;
-          logRendererError('pending asset batch step failed', error);
+          logRendererError('pending asset batch item failed', error);
+          failedCount += 1;
         }
-        if (!isCurrent()) return false;
-        if (!Number.isInteger(step?.handled) || step.handled < 1) {
-          failedCount += remaining.length;
-          break;
-        }
-        const decided = new Set(Array.isArray(step.pendingFiles) ? step.decided : []);
-        const remainingKeys = new Set((step.pendingFiles || []).map(getPendingDecisionStableKey));
-        for (const candidate of remaining.slice(0, step.handled)) {
-          if (decided.has(candidate.target) && isPendingCandidateGone(candidate, remainingKeys)) appliedCount += 1;
-          else failedCount += 1;
-        }
-        remaining = remaining.slice(step.handled);
       }
 
       if (!isCurrent()) return false;

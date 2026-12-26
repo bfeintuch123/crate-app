@@ -37478,85 +37478,55 @@ registerTrustedIpcHandler('projects:remove-file', async (event, projectId, fileI
 
 // --- Tier 2: Accept / reject pending files ---
 
-// Matches a Needs Review row by its path or visual identity. Each identity is
-// computed once, so a whole list can be matched against many targets.
-function createPendingRowMatcher(projectId) {
-  const identities = new Map();
-  return (file, target) => {
-    if (file.path === target) return true;
-    if (!identities.has(file)) identities.set(file, createProjectFileVisualIdentity(projectId, file));
-    return identities.get(file) === target;
-  };
-}
-
-function isScanOnOpenFile(file) {
-  return SCAN_ON_OPEN_EXTENSIONS.has((file.ext || path.extname(file.path || '')).toLowerCase());
-}
-
-// The accept transition for one or more Needs Review rows inside one project
-// mutation. Targets that match no row, or that Illustrator scope refuses, stay
-// as they are. Returns null when no target was accepted.
-function acceptPendingFilesInProject(project, targets) {
-  const matches = createPendingRowMatcher(project.id);
-  const accepted = [];
-  let excludedEntries = null;
-  for (const target of targets) {
-    const idx = (project.pendingFiles || []).findIndex(file => matches(file, target));
+registerTrustedIpcHandler('projects:accept-pending', async (event, projectId, filePath) => {
+  const operation = captureProjectOperation(projectId); if (!operation) return null;
+  let acceptedSourceForScan = null;
+  try {
+    const result = mutateProject(projectId, (project) => {
+      if (!operation.current()) return null;
+      const idx = (project.pendingFiles || []).findIndex(f => (
+        f.path === filePath || createProjectFileVisualIdentity(project.id, f) === filePath
+      ));
     // Include from the Excluded tab replays this same accept transition for a
     // remembered Needs Review row. Pending rows keep their existing lookup.
-    let file = project.pendingFiles?.[idx];
+    let excludedEntry = null;
     if (idx === -1) {
-      excludedEntries ||= readExcludedPendingRecords(project).records.map(materializeExcludedPendingRecord);
-      file = excludedEntries.find(entry => matches(entry, target));
-      if (!file) continue;
+      excludedEntry = readExcludedPendingRecords(project).records.map(materializeExcludedPendingRecord).find(entry => (
+        entry.path === filePath || createProjectFileVisualIdentity(project.id, entry) === filePath
+      )) || null;
+      if (!excludedEntry) return null;
     }
-    if (!isIllustratorScopedFileAllowed(project, file)) continue;
-    if (idx !== -1) project.pendingFiles.splice(idx, 1);
-    accepted.push({ target, file });
-  }
-  if (!accepted.length) return null;
+    if (!isIllustratorScopedFileAllowed(project, excludedEntry || project.pendingFiles[idx])) return null;
 
-  const rememberedKeys = getTrackedFileKeySet(readExcludedPendingRecords(project).records);
-  for (const row of accepted) {
-    row.key = getTrackedFileDedupKey(row.file);
+    const [file] = excludedEntry ? [excludedEntry] : project.pendingFiles.splice(idx, 1);
     // Retire the record and its own exclusion key in this same mutation,
     // before any scan, so the file is never both Included and excluded.
-    if (rememberedKeys.has(row.key)) releaseExcludedPendingRecords(project, row.file);
-    clearFontRowExclusionChoice(project, row.file.path);
-  }
-  const acceptedPaths = getTrackedFileKeySet(project.files);
-  const added = [];
-  for (const { file, key } of accepted) {
-    if (acceptedPaths.has(key)) continue;
-    acceptedPaths.add(key);
-    const acceptedFile = {
-      ...createAcceptedPendingFile(file),
-    };
-    noteWorkingFileChoiceAdmission(project, acceptedFile, 'accepted-pending');
-    project.files.push(acceptedFile);
-    recordPendingFileDecision(project, acceptedFile, 'accepted');
-    added.push(acceptedFile);
-  }
-  if (added.length) {
-    project.files = deduplicateFiles(project.files);
-    lastFileActivity.set(project.id, Date.now());
-    inactivityNotified.delete(project.id);
-  }
-  return { added, targets: accepted.map(row => row.target) };
-}
+    releaseExcludedPendingRecords(project, file);
+    clearFontRowExclusionChoice(project, file.path);
+    const acceptedKey = getTrackedFileDedupKey(file);
+    const acceptedPaths = getTrackedFileKeySet(project.files);
 
-// Runs one accept mutation, then scans the design document it added, if any.
-async function acceptPendingFiles(projectId, accept) {
-  const operation = captureProjectOperation(projectId); if (!operation) return null;
-  try {
-    const result = mutateProject(projectId, project => (operation.current() ? accept(project) : null));
-    const acceptedSourceForScan = result?.added[0] || null;
+    if (!acceptedPaths.has(acceptedKey)) {
+      const acceptedFile = {
+        ...createAcceptedPendingFile(file),
+      };
+      noteWorkingFileChoiceAdmission(project, acceptedFile, 'accepted-pending');
+      project.files.push(acceptedFile);
+      recordPendingFileDecision(project, acceptedFile, 'accepted');
+      project.files = deduplicateFiles(project.files);
+      lastFileActivity.set(projectId, Date.now());
+      inactivityNotified.delete(projectId);
+      acceptedSourceForScan = acceptedFile;
+    }
+
+    return { files: project.files, pendingFiles: project.pendingFiles };
+  });
 
     if (!result || !operation.current()) return null;
 
     sendProjectFileStateToRenderer(projectId, operation.activationToken);
 
-    if (acceptedSourceForScan && isScanOnOpenFile(acceptedSourceForScan)) {
+    if (acceptedSourceForScan && SCAN_ON_OPEN_EXTENSIONS.has((acceptedSourceForScan.ext || path.extname(acceptedSourceForScan.path || '')).toLowerCase())) {
       const scanProject = getProjectByIdFast(projectId);
       const baselineSources = scanProject?.assetBaseline?.status === 'awaiting-first-scan'
         ? getProjectAssetBaselineSourcePaths(scanProject)
@@ -37577,11 +37547,7 @@ async function acceptPendingFiles(projectId, accept) {
     const view = getIllustratorScopedProjectView(getProjectByIdFast(projectId));
     return operation.current() && view ? { files: view.files, pendingFiles: view.pendingFiles } : null;
   } finally { operation.close(); }
-}
-
-registerTrustedIpcHandler('projects:accept-pending', (event, projectId, filePath) => (
-  acceptPendingFiles(projectId, project => acceptPendingFilesInProject(project, [filePath]))
-));
+});
 
 // The reject transition for one Needs Review row inside a project mutation.
 function rejectPendingFileInProject(project, filePath) {
@@ -37620,72 +37586,84 @@ registerTrustedIpcHandler('projects:reject-pending', (event, projectId, filePath
   return project ? getIllustratorScopedProjectView(project).pendingFiles : [];
 });
 
-// Every excluded row is checked against all remembered ones, so a long Exclude
-// All is saved in parts to keep the app responsive.
-const PENDING_EXCLUDE_BATCH_ROWS = 50;
+// Include All / Exclude All decide row by row, and every row is a save of the
+// whole project. This finds the lists where one save stores exactly the same:
+// every listed row is an ordinary asset waiting for a decision, and nothing in
+// the project is due for the clean-up that runs with each save. Any doubt
+// returns null, and the caller decides row by row. It never changes `project`.
+function findPlainPendingRows(project, decision, targets) {
+  const { files, pendingFiles } = project;
+  const remembered = readExcludedPendingRecords(project);
+  if (!Array.isArray(files) || !Array.isArray(pendingFiles) || !remembered.valid) return null;
 
-// Picks what one Include All / Exclude All save decides: how many leading
-// targets it handles, and which of those rows are still waiting. The list the
-// user clicked on can be out of date, so a row that is gone, needs saving, is
-// Crate's own output, is out of Illustrator scope or, for Include, is excluded
-// is handled but not decided. Only ordinary rows share a save. A row is decided
-// in a save of its own, in list order, when saving can change what comes next:
-// a design document to include is scanned, and a save cleans up rows that share
-// a file or an id with another row and rows only a weak signal saw.
-function takePendingBatch(project, decision, targets) {
-  const pendingFiles = project.pendingFiles || [];
-  const keysOf = file => new Set([getTrackedFileDedupKey(file), getAssetReviewExclusionKey(file)]);
-  const uses = new Map();
-  for (const file of [...(project.files || []), ...pendingFiles]) {
-    for (const key of keysOf(file)) uses.set(key, (uses.get(key) || 0) + 1);
+  // Every target names one row, and no two rows share a path or an identity.
+  const rowByTarget = new Map();
+  for (const file of pendingFiles) {
+    for (const key of new Set([file.path, createProjectFileVisualIdentity(project.id, file)])) {
+      if (rowByTarget.has(key)) return null;
+      rowByTarget.set(key, file);
+    }
   }
-  const outputPaths = getKnownPackageOutputPaths();
-  const matches = createPendingRowMatcher(project.id);
-  const excludedKeys = new Set(decision === 'include' ? project.excludedAssetKeys : []);
-  const batch = { handled: 0, targets: [] };
-  for (const target of decision === 'skip' ? targets.slice(0, PENDING_EXCLUDE_BATCH_ROWS) : targets) {
-    const file = pendingFiles.find(row => matches(row, target));
-    const waiting = !!file && isIllustratorScopedFileAllowed(project, file) &&
-      !isAutoCaptureExcludedPath(file.path, [], outputPaths) &&
-      ![LIVE_CAPTURE_STATES.NEEDS_SAVE, LIVE_CAPTURE_STATES.OBSERVED].includes(file.captureState) &&
-      !excludedKeys.has(getAssetReviewExclusionKey(file));
-    const alone = waiting && ((decision === 'include' && isScanOnOpenFile(file)) ||
-      isWeakBroadObserverFile(file) || [...keysOf(file)].some(key => uses.get(key) > 1));
-    if (alone && batch.targets.length) break;
-    batch.handled += 1;
-    if (waiting) batch.targets.push(target);
-    if (alone) break;
-  }
-  return batch;
+  const rows = targets.map(target => rowByTarget.get(target));
+  if (new Set(rows).size !== rows.length) return null;
+
+  // Design documents are scanned, and like files the user added they decide
+  // which other rows belong to the project. Those lists go row by row.
+  const excludedKeys = new Set(project.excludedAssetKeys);
+  const isDesignDocument = ext => SCAN_ON_OPEN_EXTENSIONS.has(String(ext || '').toLowerCase());
+  if (!rows.every(file => file && !isDesignDocument(file.ext) && !isDesignDocument(path.extname(file.path || '')) &&
+      !isExplicitUserCapturedFile(file) && !excludedKeys.has(getAssetReviewExclusionKey(file)))) return null;
+  if (decision === 'include') {
+    const projectFilePaths = createIllustratorProjectFilePathSnapshot(files);
+    if (!rows.every(file => isIllustratorScopedFileAllowed(project, file, { projectFilePaths }))) return null;
+  } else if (!rows.every(file => isValidExcludedPendingRecord(createExcludedPendingRecord(file)))) return null;
+
+  // The clean-up itself says whether it has work to do. It replaces the list of
+  // files but can add to the waiting list, so that one is a copy. It does not
+  // report a full evidence ledger, so that is checked here.
+  if (Object.keys(project.liveEvidenceLedger?.candidates || {}).length > MAX_LIVE_EVIDENCE_CANDIDATES) return null;
+  if (normalizeAutoCaptureProjectState({
+    ...project, pendingFiles: [...pendingFiles], liveEvidenceLedger: undefined,
+  })) return null;
+  // Nor may it have work once waiting rows have become project files.
+  const everyRow = [...files, ...pendingFiles];
+  if (deduplicateFiles(everyRow).length !== everyRow.length) return null;
+  const fileKeys = getTrackedFileKeySet(everyRow);
+  return remembered.records.some(record => fileKeys.has(getTrackedFileDedupKey(record))) ? null : rows;
 }
 
-// Include All / Exclude All. One call is one save. It reports how many leading
-// targets it handled, and the renderer asks again for the rest.
-registerTrustedIpcHandler('projects:decide-pending-batch', async (event, projectId, decision, targets) => {
+// Decides a whole plain list in one save, with the steps accept-pending and
+// reject-pending take for such a row. False means nothing was decided.
+registerTrustedIpcHandler('projects:decide-plain-pending', (event, projectId, decision, targets) => {
   if (typeof projectId !== 'string' || !['include', 'skip'].includes(decision) || !Array.isArray(targets) ||
-      !targets.length || !targets.every(target => typeof target === 'string' && target)) return null;
-  let batch = null;
-  if (decision === 'include') {
-    const result = await acceptPendingFiles(projectId, project => {
-      batch = takePendingBatch(project, decision, targets);
-      return acceptPendingFilesInProject(project, batch.targets);
-    });
-    return batch && { handled: batch.handled, decided: result ? batch.targets : [], pendingFiles: result ? result.pendingFiles : null };
-  }
-
-  const operation = captureProjectOperation(projectId); if (!operation) return null;
+      !targets.length || !targets.every(target => typeof target === 'string' && target)) return false;
+  const operation = captureProjectOperation(projectId); if (!operation) return false;
   try {
-    let decided = [];
-    mutateProject(projectId, project => {
-      if (!operation.current()) return null;
-      batch = takePendingBatch(project, decision, targets);
-      decided = batch.targets.filter(target => !rejectPendingFileInProject(project, target).refusal);
-      return null;
-    });
-    if (!batch) return null;
+    const result = mutateProject(projectId, project => {
+      const rows = operation.current() ? findPlainPendingRows(project, decision, targets) : null;
+      if (!rows) return { changed: false };
+      const decided = new Set(rows);
+      project.pendingFiles = project.pendingFiles.filter(file => !decided.has(file));
+      for (const file of rows) {
+        if (decision === 'include') {
+          clearFontRowExclusionChoice(project, file.path);
+          const acceptedFile = createAcceptedPendingFile(file);
+          project.files.push(acceptedFile);
+          recordPendingFileDecision(project, acceptedFile, 'accepted');
+        } else {
+          recordPendingFileDecision(project, file, 'rejected');
+          storeExcludedPendingRecord(project, { record: createExcludedPendingRecord(file), replaceIndex: -1 });
+        }
+      }
+      if (decision === 'include') {
+        lastFileActivity.set(projectId, Date.now());
+        inactivityNotified.delete(projectId);
+      }
+      return { changed: true };
+    }, { persistIfChanged: true, trustResultChanged: true });
+    if (!result?.changed) return false;
     sendProjectFileStateToRenderer(projectId, operation.activationToken);
-    const view = getIllustratorScopedProjectView(getProjectByIdFast(projectId));
-    return { handled: batch.handled, decided, pendingFiles: view ? view.pendingFiles : null };
+    return true;
   } finally { operation.close(); }
 });
 
