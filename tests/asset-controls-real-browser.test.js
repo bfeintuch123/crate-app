@@ -124,6 +124,12 @@ function bootstrap() {
       if (row) B.records.push(row);
       return clone(B.pending);
     },
+    decidePendingBatch: async (projectId, decision, [target]) => {
+      const result = decision === 'include'
+        ? (await window.crate.acceptPending(projectId, target))?.pendingFiles
+        : await window.crate.rejectPending(projectId, target);
+      return { handled: 1, decided: result ? [target] : [], pendingFiles: result || null };
+    },
     removeFile: async (projectId, identity) => {
       B.calls.push(['removeFile', identity]);
       B.inflight += 1;

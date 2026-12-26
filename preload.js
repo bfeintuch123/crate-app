@@ -92,6 +92,7 @@ contextBridge.exposeInMainWorld('crate', {
   // Tier 2 pending file decisions (reserved for future use)
   acceptPending: (projectId, filePath) => ipcRenderer.invoke('projects:accept-pending', projectId, filePath),
   rejectPending: (projectId, filePath) => ipcRenderer.invoke('projects:reject-pending', projectId, filePath),
+  decidePendingBatch: (projectId, decision, targets) => ipcRenderer.invoke('projects:decide-pending-batch', projectId, decision, targets),
 
   // V2 Quick Package
   v2BrowseFile: () => ipcRenderer.invoke('v2:browse-file'),
