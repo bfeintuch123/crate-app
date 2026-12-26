@@ -354,8 +354,8 @@ function getFigmaScanProgressText(progress, now = Date.now()) {
       if (!Number.isSafeInteger(total) || total <= 0 || !Number.isSafeInteger(current) || current < 0 || current > total) {
         return waiting ? 'Waiting for exports…' : 'Getting Figma files…';
       }
-      const files = formatCount(current) + ' of ' + formatCount(total) + (total === 1 ? ' file' : ' files');
-      return waiting ? files + ' retrieved · Waiting for exports…' : 'Retrieved ' + files;
+      if (waiting) return `Waiting for exports · ${formatCount(current)}/${formatCount(total)} fetched`;
+      return `Retrieved ${formatCount(current)} of ${formatCount(total)} ${total === 1 ? 'file' : 'files'}`;
     }
     case 'importing': {
       const total = Number.isSafeInteger(progress.total) && progress.total > 0 ? progress.total : null;

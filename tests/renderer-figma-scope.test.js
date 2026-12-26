@@ -10316,6 +10316,9 @@ test('PR-5: Figma scan progress row text and in-place updates', () => {
     `Importing ${(340).toLocaleString()} of ${(3400).toLocaleString()}`);
   assert.equal(renderer.getFigmaScanProgressText({ phase: 'importing', current: 0, total: null }, now), 'Importing Figma assets…');
   assert.equal(renderer.getFigmaScanProgressText({ phase: 'links', current: 1 }, now), 'Getting links for 1 image reference…');
+  assert.equal(renderer.getFigmaScanProgressText({ phase: 'exporting', current: 9999, total: 10000 }, now),
+    `Waiting for exports · ${(9999).toLocaleString()}/${(10000).toLocaleString()} fetched`);
+  assert.equal(renderer.getFigmaScanProgressText({ phase: 'exporting', current: 0, total: null }, now), 'Waiting for exports…');
   assert.equal(renderer.getFigmaScanProgressText({ phase: 'transferring', current: 0, total: 3 }, now), 'Retrieved 0 of 3 files');
   assert.equal(renderer.getFigmaScanProgressText({ phase: 'transferring', current: 1, total: 1 }, now), 'Retrieved 1 of 1 file');
   assert.equal(renderer.getFigmaScanProgressText({ phase: 'transferring', current: 4, total: 3 }, now), 'Getting Figma files…');
@@ -11089,7 +11092,7 @@ test('PR 2A: rate-limited click shows inline Waiting for Figma state without mod
 
   for (const [phase, current, total, text] of [
     ['links', 3, null, 'Getting links for 3 image references…'],
-    ['exporting', 1, 3, '1 of 3 files retrieved · Waiting for exports…'],
+    ['exporting', 1, 3, 'Waiting for exports · 1/3 fetched'],
     ['transferring', 2, 3, 'Retrieved 2 of 3 files'],
     ['idle', null, null, ''],
   ]) {
