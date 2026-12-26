@@ -968,3 +968,36 @@ test('Package Review font rows: keyboard Exclude, Include and licence confirmati
     assert.deepEqual(focusAfter.map(item => [item.active, item.messageShown]), Array(5).fill(['modal-package-review-message', true]), json(focusAfter));
   });
 });
+
+test('Figma export progress fits beside Version not checked at 1100x760', { skip, timeout: 60000 }, async () => {
+  await withPage({ width: 1100, height: 760 }, async page => {
+    await start(page, []);
+    const rows = await page.evaluate(`(async () => {
+      const project = state.projects[0];
+      project.figmaTrackedFiles = [{ key: 'sample' }];
+      project.figmaScopeMode = 'current-page';
+      closeAssetReviewWorkspace();
+      renderAssetWorkspace(project, { trackedFigmaFiles: [{
+        displayName: 'Sample file', figmaSourceIdentity: 'sample',
+        figmaScanStatus: 'waiting', figmaScanNote: 'version-not-checked',
+      }] }, []);
+      applyFigmaScanProgress({ projectId: project.id, phase: 'exporting', current: 9999, total: 10000 });
+      await document.fonts.ready;
+      const measure = list => {
+        const line = document.querySelector(list + ' .figma-scan-progress');
+        const badge = line.closest('.asset-file-row').querySelector('.file-status-badge');
+        return { list, text: line.textContent, badge: badge.textContent,
+          width: line.clientWidth, needed: line.scrollWidth,
+          separate: line.getBoundingClientRect().right <= badge.getBoundingClientRect().left };
+      };
+      const workspace = measure('#project-file-list');
+      openAssetReviewWorkspace();
+      return [workspace, measure('#working-assets-list')];
+    })()`);
+    for (const row of rows) {
+      assert.equal(row.badge, 'Version not checked', row.list);
+      assert.ok(row.width > 0 && row.needed <= row.width && row.separate, json(row));
+      assert.match(row.text, /^Waiting for exports · .+\/.+ fetched$/, row.list);
+    }
+  });
+});
