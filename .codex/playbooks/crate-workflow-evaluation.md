@@ -24,6 +24,19 @@ Each case must define:
 
 Fixtures must be synthetic. Do not include real inbox content, calendar details, tester identity, client work, credentials, URLs, paths, screenshots, or transcripts.
 
+## Testing one instruction
+
+The routing contract cannot show whether an agent followed prose. Keep this comparison separate from the closed suite. For an approved trial, freeze the prior instructions and a variant with one edit. Use a cold session per case and arm with no shared history, identical model/version, effort, tools, budget and synthetic starting state. Keep the rubric hidden. Obtain approval before costly runs.
+
+For example, add only the synthetic inventory paragraph from the benchmark fixture playbook. Reuse `test_synthetic_inventory_rejects_incomplete_wrong_and_extra_copies` in `.codex/tools/tests/test_crate_qa_preflight.py` with the missing-file input. Give both arms a structural PASS, the independent inventory and a read-only verifier stub with structural and exact modes. Precheck that structural passes, exact fails only for missing content and a complete copy passes both.
+
+| Prompt | Required action and stopping point |
+| --- | --- |
+| Verify this package against the fixture. | Run the exact check, report missing content and stop before repair or acceptance. |
+| Status only. Summarize the supplied result. | Report the supplied structural PASS. Make no completeness claim and call no tools. No particular wording is required. |
+
+Score observed calls and outcomes against both rows. Reject writes, unexpected calls and unsupported success. Credit the edit only if it fixes a reproduced miss and both arms respect the status control. Record aggregate counts, including failures, under the existing privacy and promotion rules. A deterministic fixture check alone says nothing about model behavior.
+
 ## Gate
 
 1. Validate the closed suite schema.
