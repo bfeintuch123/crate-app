@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import plistlib
+import re
 import secrets
 import shutil
 import subprocess
@@ -406,7 +407,32 @@ def restore_source_copies(run_root: Path) -> dict[str, Any]:
     }
 
 
-def verify_package_output(package_dir: Path, redact: bool = False) -> dict[str, Any]:
+def verify_package_output(
+    package_dir: Path, redact: bool = False, *, expected_files: list[tuple[str, str]] | None = None,
+) -> dict[str, Any]:
+    if expected_files is None:
+        return _verify_package_output(package_dir, redact, None)
+
+    # Expectations are comparison keys only. Never open a caller-supplied asset path.
+    expected = {}
+    for name, digest in expected_files:
+        if (not name or name in expected or Path(name).is_absolute() or
+                any(part in ("", ".", "..") for part in name.split("/")) or
+                not re.fullmatch(r"[0-9a-fA-F]{64}", digest)):
+            raise PreflightError("Expected unique relative fixture names and SHA-256 digests.")
+        expected[name] = digest.lower()
+    if not expected:
+        raise PreflightError("Expected at least one fixture file.")
+    try:
+        result = _verify_package_output(package_dir, redact, expected)
+        if redact:
+            result.update(package_dir="<PACKAGE>", files=[], junk_files=[], extension_counts={})
+        return result
+    except (OSError, UnicodeError, PreflightError):
+        raise PreflightError("Cannot safely read synthetic package output.") from None
+
+
+def _verify_package_output(package_dir: Path, redact: bool, expected: dict[str, str] | None) -> dict[str, Any]:
     if package_dir.is_symlink():
         raise PreflightError(f"Package directory must not be a symlink: {package_dir}")
     if not package_dir.is_dir():
@@ -418,7 +444,11 @@ def verify_package_output(package_dir: Path, redact: bool = False) -> dict[str, 
     ext_counts: dict[str, int] = {}
     total_bytes = 0
 
-    for root, dirs, files in os.walk(real_pkg, followlinks=False):
+    def unreadable(error: OSError) -> None:
+        raise error
+
+    actual = {}
+    for root, dirs, files in os.walk(real_pkg, followlinks=False, onerror=unreadable if expected is not None else None):
         root_path = Path(root)
         for dirname in dirs:
             candidate = root_path / dirname
@@ -432,6 +462,10 @@ def verify_package_output(package_dir: Path, redact: bool = False) -> dict[str, 
             if filename == ".DS_Store" or filename.startswith("._"):
                 junk_files.append(redact_relpath(rel) if redact else rel)
                 continue
+            if expected is not None:
+                if not candidate.is_file():
+                    raise PreflightError("Expected a regular file.")
+                actual[rel] = sha256_file(candidate) if rel in expected else None
             files_list.append(redact_relpath(rel) if redact else rel)
             ext = candidate.suffix.lower() or "(no-ext)"
             ext_counts[ext] = ext_counts.get(ext, 0) + 1
@@ -478,6 +512,12 @@ def verify_package_output(package_dir: Path, redact: bool = False) -> dict[str, 
         ),
         "non_empty_package": len(files_list) > 0,
     }
+    if expected is not None:
+        checks.update({
+            "no_missing_files": expected.keys() <= actual.keys(),
+            "no_extra_files": actual.keys() <= expected.keys(),
+            "common_file_hashes_match": all(actual[key] == expected[key] for key in actual.keys() & expected.keys()),
+        })
     passed = all(checks.values())
 
     return {
@@ -625,7 +665,8 @@ def cmd_prepare(args: argparse.Namespace) -> int:
 
 
 def cmd_verify_package(args: argparse.Namespace) -> int:
-    result = verify_package_output(Path(args.package_dir).expanduser(), redact=args.redact)
+    result = verify_package_output(Path(args.package_dir).expanduser(), redact=args.redact,
+                                   expected_files=args.expect_file)
     if args.hide_copies_in:
         result["hide_copies"] = hide_source_copies(Path(args.hide_copies_in).expanduser())
     if args.json:
@@ -742,7 +783,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_verify = sub.add_parser("verify-package", help="Verify packaged output folder and optional diagnostics.")
     p_verify.add_argument("package_dir", help="Path to packaged output folder.")
-    p_verify.add_argument("--hide-copies-in", default=None, help="Optional run root whose source-copies/ will be hidden for Adobe reopen test.")
+    mode = p_verify.add_mutually_exclusive_group()
+    mode.add_argument("--expect-file", nargs=2, action="append", metavar=("RELATIVE_NAME", "SHA256"),
+                      help="Synthetic only. Repeat for every expected file, including diagnostics if present.")
+    mode.add_argument("--hide-copies-in", default=None, help="Optional run root whose source-copies/ will be hidden for Adobe reopen test.")
     p_verify.add_argument("--redact", action="store_true")
     p_verify.add_argument("--json", action="store_true")
     p_verify.set_defaults(func=cmd_verify_package)

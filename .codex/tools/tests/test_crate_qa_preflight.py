@@ -1,4 +1,6 @@
+import hashlib
 import importlib.util
+import io
 import json
 import os
 import tempfile
@@ -190,6 +192,114 @@ class TestCrateQaPreflight(unittest.TestCase):
             bad_leak = preflight.verify_package_output(pkg, redact=True)
             self.assertFalse(bad_leak["passed"])
             self.assertTrue(bad_leak["diagnostics"]["home_path_leak"])
+
+    def test_synthetic_inventory_rejects_incomplete_wrong_and_extra_copies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp) / "synthetic-package"
+            (pkg / "links").mkdir(parents=True)
+            (pkg / "deck").write_bytes(b"deck")
+            asset = pkg / "links" / "hero.png"
+            expected = [("deck", hashlib.sha256(b"deck").hexdigest()),
+                        ("links/hero.png", hashlib.sha256(b"art").hexdigest())]
+            argv = ["verify-package", str(pkg), "--redact", "--json"]
+            for name, digest in expected:
+                argv.extend(["--expect-file", name, digest])
+
+            def check(failure=None):
+                # The original structural checks alone accept all four copies.
+                self.assertTrue(preflight.verify_package_output(pkg)["passed"])
+                with mock.patch("sys.stdout", new_callable=io.StringIO) as output:
+                    self.assertEqual(preflight.main(argv), 1 if failure else 0)
+                report = output.getvalue()
+                for private in (str(pkg), "hero", expected[1][1], "surplus"):
+                    self.assertNotIn(private, report)
+                checks = json.loads(report)["checks"]
+                self.assertEqual([key for key, ok in checks.items() if not ok], [failure] if failure else [])
+
+            check("no_missing_files")
+            asset.write_bytes(b"bad")
+            check("common_file_hashes_match")
+            asset.write_bytes(b"art")
+            check()
+            (pkg / "surplus").write_bytes(b"art")
+            check("no_extra_files")
+
+    def test_synthetic_inventory_rejects_invalid_expectations_and_unsafe_reads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp)
+            entry = ("asset", "0" * 64)
+            for invalid in ([], [entry, entry], [("../asset", entry[1])], [("asset", "invalid")]):
+                with self.assertRaises(preflight.PreflightError):
+                    preflight.verify_package_output(pkg, expected_files=invalid)
+            (pkg / "asset").symlink_to(pkg / "target")
+            with self.assertRaisesRegex(preflight.PreflightError, "^Cannot safely read synthetic package output[.]$"):
+                preflight.verify_package_output(pkg, redact=True, expected_files=[entry])
+
+    def test_synthetic_inventory_redacts_text_and_excludes_hide_copies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp)
+            (pkg / "hero.png").write_bytes(b"art")
+            digest = hashlib.sha256(b"art").hexdigest()
+            args = ["verify-package", str(pkg), "--redact", "--expect-file", "hero.png", digest]
+            with mock.patch("sys.stdout", new_callable=io.StringIO) as output:
+                self.assertEqual(preflight.main(args), 0)
+            self.assertIn("Package verification: PASS", output.getvalue())
+            for private in (str(pkg), "hero", ".png", digest):
+                self.assertNotIn(private, output.getvalue())
+
+            with mock.patch.object(preflight, "hide_source_copies") as hide, mock.patch("sys.stderr", io.StringIO()):
+                with self.assertRaises(SystemExit) as error:
+                    preflight.main(args + ["--hide-copies-in", str(pkg)])
+                self.assertEqual(error.exception.code, 2)
+                hide.assert_not_called()
+
+    def test_synthetic_inventory_still_checks_diagnostics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp)
+            (pkg / "deck").write_bytes(b"deck")
+            name = "Crate Diagnostics/crate-provenance.json"
+            (pkg / name).parent.mkdir()
+            args = ["verify-package", str(pkg), "--redact", "--json",
+                    "--expect-file", "deck", hashlib.sha256(b"deck").hexdigest()]
+
+            def check(data, listed, failure=None):
+                (pkg / name).write_bytes(data)
+                extra = ["--expect-file", name, hashlib.sha256(data).hexdigest()] if listed else []
+                with mock.patch("sys.stdout", new_callable=io.StringIO) as output:
+                    self.assertEqual(preflight.main(args + extra), 1 if failure else 0)
+                self.assertNotIn("private-synthetic", output.getvalue())
+                checks = json.loads(output.getvalue())["checks"]
+                self.assertEqual([key for key, ok in checks.items() if not ok], [failure] if failure else [])
+
+            check(b'{"nodes":[]}', False, "no_extra_files")
+            check(b'{"nodes":[]}', True)
+            with mock.patch.object(preflight.getpass, "getuser", return_value="private-synthetic"):
+                check(b'{"leak":"/Users/private-synthetic"}', True, "diagnostics_valid_if_present")
+
+    def test_synthetic_inventory_fails_closed_on_unreadable_subtrees_and_special_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp).resolve()
+            (pkg / "deck").write_bytes(b"deck")
+            args = ["verify-package", str(pkg), "--redact", "--expect-file", "deck", hashlib.sha256(b"deck").hexdigest()]
+            folder = pkg / "private-synthetic"
+            folder.mkdir()
+            scandir = os.scandir
+
+            def deny_folder(path):
+                if Path(path) == folder:
+                    raise PermissionError(str(folder))
+                return scandir(path)
+
+            def check():
+                with mock.patch("sys.stderr", new_callable=io.StringIO) as error:
+                    self.assertEqual(preflight.main(args), 2)
+                self.assertNotIn("private-synthetic", error.getvalue())
+                self.assertNotIn(str(pkg), error.getvalue())
+
+            with mock.patch.object(os, "scandir", deny_folder):
+                check()
+            os.mkfifo(folder / "pipe")
+            check()
 
     def test_load_run_manifest_refuses_unmanaged_directory(self):
         with tempfile.TemporaryDirectory() as tmp:
