@@ -7893,6 +7893,27 @@ test('welcome has no anonymous bypass and remains the default before script init
   assert.match(html, /id="app" class="account-onboarding"/);
   assert.match(html, /class="account-welcome"/);
 });
+test('Cancel sends one request while awaiting a reply and allows retry after failure', async () => {
+  const { document } = createInteractiveRendererDom();
+  const held = createDeferred();
+  let calls = 0;
+  const renderer = loadRendererHelpers(document, { crate: {
+    cancelAccountSignIn: () => ++calls === 1 ? held.promise : { revision: 3, state: 'signed_out', canUseWorkspace: false },
+  }});
+  renderer.acceptAccountSnapshot({ revision: 2, state: 'waiting', canUseWorkspace: false });
+  const cancel = () => renderer.runAccountAction('cancelAccountSignIn');
+  const first = cancel();
+  await new Promise(setImmediate);
+  const second = cancel();
+  held.reject(new Error('IPC unavailable'));
+  await Promise.all([first, second]);
+  assert.equal(calls, 1);
+  await cancel();
+  assert.equal(calls, 2);
+  await cancel();
+  assert.equal(calls, 2);
+});
+
 test('signed-out startup does not request workspace data; sign-in loads it and logout rejects late startup data', async () => {
   const { document, elements } = createInteractiveRendererDom();
   let changed, reads = 0;

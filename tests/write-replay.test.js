@@ -100,6 +100,34 @@ function cases() {
     assert.equal(testAccountSession.pending, null);
   });
 
+  replayTest('Cancel on separate turns at one timestamp retires only the intended sign-in', async t => {
+    accountFixture(t);
+    const waiting = await callIpcRaw('account:begin');
+    const before = testAccountSession.generation;
+    const now = Date.now();
+    t.mock.timers.enable({ apis: ['Date'], now });
+    try {
+      const first = await callIpcRaw('account:cancel');
+      await new Promise(setImmediate);
+      assert.equal(Date.now(), now);
+      const replayed = await callIpcRaw('account:cancel');
+      assert.equal(first.revision, waiting.revision + 1);
+      assert.deepEqual(replayed, first);
+      assert.equal(testAccountSession.generation, before + 1);
+
+      const next = await callIpcRaw('account:begin');
+      assert.equal((await callIpcRaw('account:cancel')).revision, next.revision + 1);
+      t.mock.timers.tick(1);
+      // Bare cancels must still retire workspace operations independently.
+      const generation = testAccountSession.generation;
+      await callIpcRaw('account:cancel');
+      await callIpcRaw('account:cancel');
+      assert.equal(testAccountSession.generation, generation + 2);
+    } finally {
+      t.mock.timers.reset();
+    }
+  });
+
   replayTest('duplicate account management opens one browser tab', async t => {
     const effects = accountFixture(t);
     await replay('account:manage');
@@ -461,6 +489,31 @@ function cases() {
     ]);
     assert.deepEqual(otherFamily.choices, []);
     assert.equal(sameFamily.choices.length, 1);
+  });
+
+  replayTest('installed font retries on a paused project get a fresh lookup after another watch starts', async t => {
+    const { id } = await fixture();
+    const request = { families: ['Replay'] };
+    let release;
+    const held = new Promise(resolve => { release = resolve; });
+    let lookups = 0;
+    t.after(metadataTestHooks.mockFontRegistry(async query => {
+      if (query.mode !== 'list') return { results: {} };
+      if (++lookups === 1) await held;
+      return { rows: [] };
+    }));
+    const old = callIpcRaw('fonts:add-installed', id, request);
+    assert.equal(lookups, 1);
+    const other = await createProject('Other');
+    assert.equal(other.status, 'watching');
+    assert.equal((await getProject(id)).status, 'paused');
+    const retries = replay('fonts:add-installed', id, request);
+    release();
+    assert.equal((await old).error, 'font_operation_stale');
+    const [first, second] = await retries;
+    assert.equal(lookups, 2);
+    assert.equal(first.success, true);
+    assert.deepEqual(second, first);
   });
 
   replayTest('one Figma connect verifies and stores once, and disconnect removes it once', async t => {

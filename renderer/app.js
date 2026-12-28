@@ -5378,6 +5378,7 @@ function renderPendingFiles(project, presentedPendingFiles = null) {
 
 // ===== Account (workspace access requires a verified session) =====
 let accountStatus = { revision: -1, state: 'checking', identity: null, message: '' };
+let cancellingSignInRevision = null;
 let accountStartupLoaded = false;
 let accountWorkspaceEpoch = 0;
 let accountWelcomeOpener = null;
@@ -5430,11 +5431,17 @@ function renderAccount() {
   }
 }
 async function runAccountAction(method) {
+  const cancelRevision = method === 'cancelAccountSignIn' ? accountStatus.revision : null;
+  if (cancelRevision !== null) {
+    if (!['waiting', 'verifying'].includes(accountStatus.state) || cancellingSignInRevision === cancelRevision) return;
+    cancellingSignInRevision = cancelRevision;
+  }
   if (method === 'beginAccountSignIn') {
     if ($('#account-welcome').classList.contains('hidden')) accountWelcomeOpener = document.activeElement;
   }
   try { const snapshot = await window.crate[method](); acceptAccountSnapshot(snapshot); }
   catch (_) { accountStatus = { ...accountStatus, message: 'Account request could not complete. Try again.' }; }
+  finally { if (cancelRevision !== null && cancellingSignInRevision === cancelRevision) cancellingSignInRevision = null; }
   renderAccount();
 }
 function acceptAccountSnapshot(snapshot) {

@@ -298,7 +298,12 @@ const sharedIpcScopes = new Map([
   ['projects:set-figma-link', (id, payload) => [
     id, payload?.action, payload?.url, payload?.scopeMode, getFigmaScopeRevision(id), figmaConnectionGeneration,
   ]],
-  ['fonts:add-installed', (id, request) => [id, watchingActivationTokens.get(id), ...requestedFontFamilies(request)]],
+  // Match the font operation's checks. Another watch invalidates even a
+  // paused project's lookup without changing that project's token.
+  ['fonts:add-installed', (id, request) => [
+    id, watchingActivationSequence, watchingActivationTokens.get(id),
+    illustratorActivationScopes.get(id)?.revision, packageInFlight, ...requestedFontFamilies(request),
+  ]],
   ['v2:browse-file', () => [null]],
   ['shell:open-folder', folder => [folder]],
   // Only compare candidates in memory for the outstanding request. Never
@@ -424,6 +429,7 @@ function initializeAccountSession() {
     }
     if (trayWindow && !trayWindow.isDestroyed()) trayWindow.webContents.send('account:changed', snapshot);
   });
+  const cancelledSignIns = new WeakMap();
   for (const [channel, method] of Object.entries({
     'account:get': 'snapshot', 'account:begin': 'begin', 'account:reopen': 'reopen',
     'account:cancel': 'cancel', 'account:logout': 'logout', 'account:manage': 'manage', 'account:refresh': 'refresh',
@@ -434,14 +440,26 @@ function initializeAccountSession() {
       if (method === 'snapshot' || method === 'refresh') return accountSession[method]();
       if (pending && pending.sender === event.sender && pending.generation === accountSession.generation &&
           pending.revision === accountSession.revision) return pending.result;
-      // A cancel outside a sign-in attempt is also used to fence workspace
-      // operations. Each such request must still advance the generation.
+      // Cancel completes before the next IPC turn. Remember only sign-in
+      // cancellations for this millisecond. Other cancels must still retire
+      // workspace operations independently.
+      const cancelAt = method === 'cancel' ? Date.now() : null;
       const share = method !== 'cancel' || accountSession.pending || accountSession.verifyingAttempt;
+      if (!share) {
+        const receipt = cancelledSignIns.get(event.sender);
+        if (receipt && receipt.generation === accountSession.generation &&
+            receipt.revision === accountSession.revision && receipt.at === cancelAt) {
+          return accountSession.snapshot();
+        }
+      }
       const result = accountSession[method]();
       if (share) {
         // begin, cancel and logout change the session synchronously. Bind to
         // that new state so an intervening session change permits a new action.
         const entry = { sender: event.sender, generation: accountSession.generation, revision: accountSession.revision, result };
+        if (method === 'cancel') {
+          cancelledSignIns.set(event.sender, { generation: entry.generation, revision: entry.revision, at: cancelAt });
+        }
         pending = entry;
         const release = () => { if (pending === entry) pending = null; };
         Promise.resolve(result).then(release, release);
