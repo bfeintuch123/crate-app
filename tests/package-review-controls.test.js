@@ -104,6 +104,59 @@ test('large Review contents yield while preserving order, focus and destinations
   assert.ok(visualRequests.every(id => Number(id.slice(7)) < 8));
 });
 
+function expandingReview() {
+  const { renderer, elements } = setup(1200);
+  const tasks = [];
+  renderer.window.scheduler = { postTask: task => tasks.push(task) };
+  const region = elements['package-review-contents'];
+  const toggle = elements['btn-toggle-package-contents'];
+  const list = elements['modal-file-list'];
+  let top = 0;
+  Object.defineProperties(region, {
+    scrollHeight: { get: () => list.children.length * 80 },
+    clientHeight: { value: 310 },
+    scrollTop: {
+      get: () => top,
+      set: value => { top = Math.max(0, Math.min(value, region.scrollHeight - region.clientHeight)); },
+    },
+  });
+  const press = (key, options = {}) => {
+    let prevented = false;
+    elements['modal-package'].dispatchEvent({
+      type: 'keydown', key, target: region, preventDefault() { prevented = true; }, ...options,
+    });
+    return prevented;
+  };
+  toggle.click();
+  return { region, toggle, tasks, press, finish() { while (tasks.length) tasks.shift()(); } };
+}
+
+test('End during expansion reaches the last Review file without forcing synchronous rendering', () => {
+  const { region, toggle, tasks, press, finish } = expandingReview();
+  assert.equal(press('End', { shiftKey: true }), false);
+  assert.equal(press('End', { target: toggle }), false);
+  assert.equal(press('End'), true);
+  assert.equal(region.scrollTop, 512 * 80 - region.clientHeight);
+  assert.equal(tasks.length, 1);
+  finish();
+  assert.equal(region.scrollTop, 1200 * 80 - region.clientHeight);
+  assert.equal(press('End'), false, 'the complete list uses native scrolling');
+});
+
+test('later navigation or a new expansion cancels the pending Review End jump', () => {
+  for (const action of ['Home', 'wheel', 'pointerdown', 'blur', 'scroll', 'reopen']) {
+    const { region, toggle, press, finish } = expandingReview();
+    assert.equal(press('End'), true);
+    if (action === 'Home') assert.equal(press('Home'), false);
+    else if (action === 'scroll') region.scrollTop = 70;
+    else if (action === 'reopen') { toggle.click(); toggle.click(); }
+    else region.dispatchEvent({ type: action });
+    const lastPosition = region.scrollTop;
+    finish();
+    assert.equal(region.scrollTop, lastPosition, action);
+  }
+});
+
 test('queued Review rows cannot survive collapse, replacement or close', () => {
   const { renderer, elements, project, review } = setup(1600);
   const tasks = [];

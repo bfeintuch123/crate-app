@@ -5931,9 +5931,29 @@ function changePackageReviewSelection() {
   openAssetReviewWorkspace();
 }
 
+function cancelPackageReviewEnd() {
+  if (packageReviewContents) packageReviewContents.endScrollTop = null;
+}
+
 function handlePackageReviewKeydown(event) {
   const modal = $('#modal-package');
   if (!modal || modal.classList.contains('hidden')) return;
+  const contents = packageReviewContents;
+  if (contents?.expanded && contents.pendingBatch) {
+    const region = $('#package-review-contents');
+    if (event.key === 'End' && region && event.target === region && document.activeElement === region &&
+        !event.defaultPrevented && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey) {
+      // Native End stops at the rows already present. Move there now and
+      // finish the jump once, when the last batch has been appended.
+      event.preventDefault();
+      region.scrollTop = region.scrollHeight;
+      contents.endScrollTop = region.scrollTop;
+      return;
+    }
+    if (['Home', 'PageUp', 'PageDown', 'ArrowUp', 'ArrowDown', ' ', 'Tab'].includes(event.key)) {
+      cancelPackageReviewEnd();
+    }
+  }
   if (event.key === 'Escape') {
     if (packageReviewConfirmationInFlight) return;
     event.preventDefault();
@@ -6163,6 +6183,7 @@ function renderPackageReviewContents() {
   const fileList = $('#modal-file-list');
   const region = $('#package-review-contents');
   if (!contents || !fileList) return;
+  contents.endScrollTop = null;
   fileList.innerHTML = '';
   fileList.classList.toggle('is-expanded', contents.expanded);
   const figmaContext = projectHasFigmaContext(contents.project);
@@ -6199,6 +6220,11 @@ function renderPackageReviewContents() {
     if (index === count) {
       contents.pendingBatch = null;
       fileList.setAttribute('aria-busy', 'false');
+      if (contents.endScrollTop !== null && region === document.activeElement &&
+          region.scrollTop === contents.endScrollTop) {
+        region.scrollTop = region.scrollHeight;
+      }
+      contents.endScrollTop = null;
     } else if (window.scheduler?.postTask) {
       window.scheduler.postTask(appendBatch);
     } else {
@@ -7848,6 +7874,9 @@ function setupEventListeners() {
   $('#btn-back-package')?.addEventListener('click', changePackageReviewSelection);
   $('#btn-toggle-package-contents')?.addEventListener('click', togglePackageReviewContents);
   $('#modal-package').addEventListener('keydown', handlePackageReviewKeydown);
+  for (const type of ['blur', 'wheel', 'pointerdown', 'touchstart']) {
+    $('#package-review-contents')?.addEventListener(type, cancelPackageReviewEnd, { passive: true });
+  }
 
   $('#btn-confirm-package').addEventListener('click', confirmPackage);
 

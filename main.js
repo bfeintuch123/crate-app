@@ -2621,9 +2621,30 @@ function areLiveAppStatusBreadcrumbsEquivalent(previous, next) {
   return JSON.stringify(previousSemantic) === JSON.stringify(nextSemantic);
 }
 
-// Remember only comparisons already proved to be no-ops by mutateProject.
+// Only remember statuses from a normalized, detached SQLite read.
 // A write (including read normalization) or rollback changes the revision.
 const verifiedLiveAppStatuses = new WeakMap();
+function latestLiveAppStatus(status, family) {
+  if (!status || typeof status !== 'object' || Array.isArray(status) ||
+      !status.apps || typeof status.apps !== 'object' || Array.isArray(status.apps)) return null;
+  const app = status.apps[family];
+  return app?.latest || (Array.isArray(app?.entries) ? app.entries.at(-1) : null);
+}
+
+function rememberPollStatuses(project, revision) {
+  // The poll already decoded the whole project. Reuse its three small status
+  // records so unchanged app checks don't each decode every photo again.
+  // Leave time-dependent cooldown normalization on the ordinary read path.
+  if (!Number.isSafeInteger(revision) || project.figmaSession?.rateLimitRetryAt ||
+      store.getProjectRevisionById(project.id) !== revision) return;
+  const byFamily = new Map();
+  for (const family of ['illustrator', 'photoshop', 'indesign']) {
+    const latest = latestLiveAppStatus(project.liveAppEvidenceStatus, family);
+    if (latest) byFamily.set(family, latest);
+  }
+  if (byFamily.size) verifiedLiveAppStatuses.set(store, { projectId: project.id, revision, byFamily });
+}
+
 function recordLiveAppStatusBreadcrumb(projectId, appFamily, input = {}) {
   const safeAppFamily = normalizeLiveCaptureReason(appFamily, 'live-app');
   const entry = buildLiveAppStatusBreadcrumb(safeAppFamily, input);
@@ -2640,17 +2661,7 @@ function recordLiveAppStatusBreadcrumb(projectId, appFamily, input = {}) {
   mutateProject(projectId, (project) => {
     if (!project || typeof project !== 'object') return null;
     const currentStatus = project.liveAppEvidenceStatus;
-    const currentApps = currentStatus && typeof currentStatus === 'object' && !Array.isArray(currentStatus) &&
-      currentStatus.apps && typeof currentStatus.apps === 'object' && !Array.isArray(currentStatus.apps)
-      ? currentStatus.apps
-      : {};
-    const currentAppStatus = currentApps[safeAppFamily];
-    const currentEntries = currentAppStatus && Array.isArray(currentAppStatus.entries)
-      ? currentAppStatus.entries
-      : [];
-    const currentLatest = currentAppStatus && currentAppStatus.latest
-      ? currentAppStatus.latest
-      : currentEntries[currentEntries.length - 1];
+    const currentLatest = latestLiveAppStatus(currentStatus, safeAppFamily);
     if (areLiveAppStatusBreadcrumbsEquivalent(currentLatest, entry)) {
       verified?.byFamily.set(safeAppFamily, currentLatest);
       return { changed: false };
@@ -29275,12 +29286,13 @@ async function pollPsForProjectCore(projectId, activationToken = null, watcherGe
   // question without decoding the entire project after each app query.
   const pollCurrent = () => accountCurrent() && isActiveWatchingProject(projectId, activationToken);
 
-  // mutateProject already normalized this exact revision before confirming
-  // a no-op. Only InDesign uses the entry snapshot, after its process query.
-  const verified = typeof store !== 'undefined' && store?.captureProjectReader && verifiedLiveAppStatuses.get(store);
+  // Only InDesign uses the entry snapshot, after its process query.
+  const pollStore = typeof store !== 'undefined' && store?.captureProjectReader ? store : null;
+  const verified = pollStore && verifiedLiveAppStatuses.get(pollStore);
   const readSnapshot = verified && verified.projectId === projectId && verified.byFamily.size
-    ? store.captureProjectReader(projectId, verified.revision)
+    ? pollStore.captureProjectReader(projectId, verified.revision)
     : null;
+  const revision = readSnapshot ? null : pollStore?.getProjectRevisionById?.(projectId);
   let project = readSnapshot ? null : getProjectByIdFast(projectId);
   if (!readSnapshot && !project) { clearIllustratorContinuationSnapshot(projectId, activationToken); return; }
   if (!isActiveWatchingProject(projectId, activationToken)) {
@@ -29298,6 +29310,7 @@ async function pollPsForProjectCore(projectId, activationToken = null, watcherGe
     return;
   }
 
+  if (pollStore && pollStore === store && project?.id === projectId) rememberPollStatuses(project, revision);
   psInProgress.add(projectId);
   const inProgressEntry = createPsInProgressEntry(activationToken);
   psInProgressEntries.set(projectId, inProgressEntry);
