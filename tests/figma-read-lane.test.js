@@ -465,7 +465,7 @@ test('a held commit is retried when preparation, the package scan or packaging e
     context.scanInFlight.add('P1');
     await lane.submitFigmaCommit('P1', pendingOutcome(lane, world, 'P1'));
     context.scanInFlight.delete('P1');
-    lane.retryPendingFigmaCommits('P1');
+    await require('./same-millisecond').twice(() => lane.retryPendingFigmaCommits('P1'));
     await settle();
     assert.equal(calls.filter(call => call[0].startsWith('write:')).length, 1, 'retried after the scan');
     const prePackage = MAIN.slice(MAIN.indexOf("registerTrustedIpcHandler('projects:pre-package-scan'"));
@@ -2020,7 +2020,7 @@ test('structural round: a first import\'s tail clears its record (or completes t
     assert.equal(lane.figmaPendingCommits.get('P1'), next, 'the next poll replaces the held job');
     assert.equal(world.firstImportCleared, undefined, 'the replaced job never reaches a tail');
     context.scanInFlight.delete('P1');
-    lane.retryPendingFigmaCommits('P1');
+    await require('./same-millisecond').twice(() => lane.retryPendingFigmaCommits('P1'));
     await turns(12);
     assert.ok(calls.some(call => call[0] === 'write:baseline'), "the next poll's complete tail finalizes them");
     assert.equal(world.firstImportCleared, undefined, 'through the baseline completion, which clears the record');

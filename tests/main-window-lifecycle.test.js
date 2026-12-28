@@ -384,8 +384,7 @@ test('main window uses normal macOS app lifecycle', async () => {
     });
     assert.equal(startupPhases().filter(phase => phase === 'renderer-first-render-complete').length, 0);
     for (const channel of diagnosticChannels) {
-      ipcEventHandlers.get(channel)(trustedEvent);
-      ipcEventHandlers.get(channel)(trustedEvent);
+      await require('./same-millisecond').twice(() => ipcEventHandlers.get(channel)(trustedEvent));
     }
     for (const channel of diagnosticChannels) {
       const phase = channel.slice('startup:'.length);

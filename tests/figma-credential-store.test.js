@@ -165,10 +165,7 @@ test('concurrent token reads share one legacy migration', async () => {
       return originalStoreToken(...args);
     };
 
-    assert.deepEqual(await Promise.all([
-      fixture.store.getToken(),
-      fixture.store.getToken(),
-    ]), [token, token]);
+    assert.deepEqual(await require('./same-millisecond').twice(() => fixture.store.getToken()), [token, token]);
     assert.equal(storeCalls, 1);
     assert.equal(fs.existsSync(fixture.legacyTokenPath), false);
   } finally {
