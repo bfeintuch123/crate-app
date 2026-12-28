@@ -1081,7 +1081,7 @@ function normalizeTrackedFilePath(filePath, watcherPaths = null) {
   if (typeof filePath !== 'string' || filePath.trim() === '') return '';
   const memo = normalizeTrackedFilePath.turnMemo;
   if (memo && memo.has(filePath)) return memo.get(filePath);
-  // Only the synchronous watcher passes supply this map. Keep the exact raw
+  // Only synchronous staging passes supply this map. Keep the exact raw
   // spelling as the key, and retry failed lookups (a volume may reappear).
   // Array.map also calls this function directly, with an index as argument 2.
   const paths = watcherPaths instanceof Map ? watcherPaths : null;
@@ -1518,6 +1518,63 @@ function createLiveObservedFileStageIndex(project, outputPaths, watcherPaths = n
     pendingKeys,
     firstFileByPath,
     protectedKeys,
+  };
+}
+
+// One saved PDF and new raster links can share a staging index until the
+// caller's final deduplication. Anything that needs a merge, eviction or
+// review decision must go through the ordinary per-link loop instead.
+function tryStagePdfImageLinks(project, links, observation, packageScan = null) {
+  const owner = observation.relationshipSourcePath;
+  if (links.length < 2 || path.extname(owner).toLowerCase() !== '.pdf' ||
+      hasWorkingSourceSelectionState(project) || project.workingFileDirtyHolds ||
+      project.excludedAssetKeys?.length || project.pendingFiles?.length) return null;
+  const remaining = MAX_LIVE_EVIDENCE_CANDIDATES - Object.keys(project.liveEvidenceLedger?.candidates || {}).length;
+  const isImage = filePath => /\.(?:png|jpe?g|webp|gif|tiff?)$/i.test(filePath);
+  if (links.length > remaining || !links.every(isImage) ||
+      !project.files.every(row => typeof row?.path === 'string' && path.isAbsolute(row.path) &&
+        row.source === 'manual-browse' && !row.embedded && !row.virtual &&
+        (row.path === owner || isImage(row.path)))) return null;
+
+  // Direct image adds append rows and update evidence. Keep both private
+  // until all disk checks have finished, so a fallback can replay from scratch.
+  const draft = {
+    ...project,
+    files: project.files.slice(),
+    pendingFiles: [],
+    liveEvidenceLedger: structuredClone(project.liveEvidenceLedger),
+  };
+  const paths = new Map();
+  const index = createLiveObservedFileStageIndex(draft, undefined, paths);
+  const isDirectPath = filePath => paths.get(filePath) === path.resolve(filePath).toLowerCase();
+  if (!paths.has(owner) || !draft.files.every(row => isDirectPath(row.path))) return null;
+  // The draft only appends. Its accepted PDF remains the owner for every link.
+  index.context.acceptedRelationshipSourcePath = owner;
+  index.batchDirectAdds = true;
+  for (const link of links) {
+    if (index.context.isExcluded(link)) return null;
+    const key = normalizeTrackedFilePath(link, paths);
+    if (!isDirectPath(link) || index.acceptedKeys.has(key)) return null;
+    if (packageScan && (packageScan.linkExisting.has(key) || packageScan.pendingPaths.has(key) ||
+        !fs.existsSync(link) || !packageScan.operationCurrent())) return null;
+    const row = buildAutoCaptureFileEntry(link, packageScan ? 'linked-asset' : 'scan-on-open');
+    if (packageScan && !noteDependencyOwner(row, owner)) return null;
+    const staged = stageLiveObservedFile(draft, row, observation, index);
+    if (!staged.changed || staged.decision !== LIVE_CAPTURE_DECISIONS.DIRECT_ADD || staged.normalizedPath !== key) return null;
+  }
+
+  // Deduplicate against fresh, successful resolutions. This also checks the
+  // macOS volume and Unicode aliases that differ from the stored path keys.
+  const fresh = new Map();
+  if (deduplicateFiles(draft.files, undefined, fresh).length !== draft.files.length) return null;
+  for (const { path: filePath } of draft.files) {
+    const key = paths.get(filePath);
+    if (!key || fresh.get(filePath) !== key) return null;
+  }
+  return {
+    updates: { files: draft.files, pendingFiles: draft.pendingFiles, liveEvidenceLedger: draft.liveEvidenceLedger },
+    added: draft.files.slice(project.files.length),
+    keys: links.map(link => paths.get(link)),
   };
 }
 
@@ -2659,7 +2716,8 @@ function normalizeLiveEvidence(project, fileEntry, observation = {}, normalizedP
     || evidence.filesystemSaved
     || evidence.projectScopedCloud;
   evidence.relationshipAccepted = relationshipSourcePath
-    ? isAcceptedProjectFilePath(project, relationshipSourcePath, stageContext?.watcherPaths)
+    ? stageContext?.acceptedRelationshipSourcePath === relationshipSourcePath ||
+      isAcceptedProjectFilePath(project, relationshipSourcePath, stageContext?.watcherPaths)
     : false;
   evidence.requiresSave = liveEvidence.requiresSave === true
     || observation.requiresSave === true
@@ -7419,6 +7477,34 @@ function beginWorkingSourceScan(projectId, filePath, parentCurrent, attempt = nu
   if (hasWorkingSourceSelectionState(project)) invalidatePackageReviewForProject(projectId);
   return { projectId, key, attempt, selectionRevision: selection.revision, file, current, ownsReceipt,
     previousReviewFacts: getDormantWorkingSourceReviewFacts(previous) };
+}
+
+// A PDF can have hundreds of access waits. The SQLite revision proves only
+// the stored row and attempt. Resolve the source again after every wait and
+// let the ordinary receipt check handle any uncertainty (including aliases).
+function createPdfLinkReceiptCheck(scan, filePath) {
+  const isSource = row => row?.path === filePath && row.source === 'manual-browse' && !row.embedded && !row.virtual;
+  if (!scan || !isSource(scan.file) || !CrateSqliteStore || !(store instanceof CrateSqliteStore)) return null;
+  const db = store;
+  const { projectId, key, file } = scan;
+  const expected = path.resolve(filePath).toLowerCase();
+  if (getAssetBaselineSourceRecoveryRouteKey({ id: projectId }, file, expected) !== key) return null;
+  let confirmedRevision = null;
+  return () => {
+    if (store !== db) return scan.current();
+    const revision = db.getProjectRevisionById(projectId);
+    if (confirmedRevision !== null && confirmedRevision === revision) {
+      const paths = new Map();
+      if (normalizeTrackedFilePath(filePath, paths) === expected && paths.has(filePath)) return true;
+    }
+    confirmedRevision = null;
+    const project = getProjectByIdFast(projectId);
+    if (!scan.ownsReceipt(project)) return false;
+    // A read can itself normalize and write the project.
+    if (Number.isSafeInteger(revision) && !hasWorkingSourceSelectionState(project) && project.files.some(isSource) &&
+        store === db && db.getProjectRevisionById(projectId) === revision) confirmedRevision = revision;
+    return true;
+  };
 }
 
 function collectWorkingSourceScanEvidence(paths, inventory = null) {
@@ -33980,10 +34066,11 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
     const checkRead = read ? projectCheckReadFor(read, projectId) : null;
     return checkRead ? checkRead.project : getProjectByIdFast(projectId);
   };
-  const isCurrent = (read = null) => parentCurrent(read) &&
+  const isCurrent = (read = null, pdfReceiptCurrent = null) => parentCurrent(read) &&
     (!baselineObserverOnly || !hasWorkingSourceSelectionState(checkedProject(read))) &&
     (!workingScan || (!options.workingSourceAttempt && options.verifySelectedSource !== true &&
-      !hasWorkingSourceSelectionState(checkedProject(read))) || workingScan.current(read)) &&
+      !hasWorkingSourceSelectionState(checkedProject(read))) ||
+      (pdfReceiptCurrent ? pdfReceiptCurrent() : workingScan.current(read))) &&
     (!baselineScan || (!baselineScan.cancelled && assetBaselineScans.get(projectId) === baselineScan.state));
   const ext = path.extname(filePath).toLowerCase();
   if (!SCAN_ON_OPEN_EXTENSIONS.has(ext)) { if (ownsOperation) operation?.close(); return; }
@@ -34212,6 +34299,9 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
   if (providerNote) scanEvidence.notes.push(providerNote);
   const latestProject = getProjectByIdFast(projectId);
   if (!latestProject || !isAcceptedProjectFilePath(latestProject, filePath)) return;
+  const manualPdf = ext === '.pdf' && options.addFilesScan === true && options.verifySelectedSource === true &&
+    !baselineScan && !options.workingSourceAttempt && !excludedPreparation && !hasWorkingSourceSelectionState(latestProject);
+  const pdfReceiptCurrent = manualPdf && linkedPaths.length > 1 ? createPdfLinkReceiptCheck(workingScan, filePath) : null;
 
   // Filter to existing files on disk with design-relevant extensions
   const validPaths = [];
@@ -34221,7 +34311,7 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
     if (!isAdmissibleLinkedAssetExtension(ext, pExt)) continue;
     try {
       await fs.promises.access(p, fs.constants.F_OK);
-      if (!isCurrent()) return;
+      if (!isCurrent(null, pdfReceiptCurrent)) return;
       validPaths.push(p);
     } catch (e) {
       // file doesn't exist — skip
@@ -34249,11 +34339,22 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
         !isAcceptedProjectFilePath(proj, filePath)
       ) return null;
       assertScanPublicationSource(linkedSourceReceipt);
-      // v2.4.0: normalize paths before comparing to prevent duplicates
-      const acceptedFiles = [];
-      let changed = false;
-
-      for (const linkedPath of validPaths) {
+      const observation = {
+        relationshipSourcePath: filePath,
+        appFamily: getPrimaryDesignAppFamilyForExt(ext) || 'generic',
+        reason: 'scan-on-open-source-relationship',
+        explicitBaselineRelationship: baselineScan?.allowPaused === true,
+      };
+      let batch = null;
+      if (manualPdf && validPaths.length > 1) {
+        batch = tryStagePdfImageLinks(proj, validPaths, observation);
+        if (!isCurrent()) return null;
+        assertScanPublicationSource(linkedSourceReceipt);
+        if (batch) Object.assign(proj, batch.updates);
+      }
+      const acceptedFiles = batch ? batch.added : [];
+      let changed = !!batch;
+      for (const linkedPath of batch ? [] : validPaths) {
         const fileEntry = buildAutoCaptureFileEntry(linkedPath, 'scan-on-open');
         let baselineMetadataChanged = false;
         if (baselineScan) {
@@ -34262,12 +34363,7 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
           if (baselineScan.allowPaused) fileEntry.assetBaselineSourcePath = filePath;
           baselineMetadataChanged = markExistingBaselineAssetMetadata(proj, fileEntry);
         }
-        const staged = stageLiveObservedFile(proj, fileEntry, {
-          relationshipSourcePath: filePath,
-          appFamily: getPrimaryDesignAppFamilyForExt(ext) || 'generic',
-          reason: 'scan-on-open-source-relationship',
-          explicitBaselineRelationship: baselineScan?.allowPaused === true,
-        });
+        const staged = stageLiveObservedFile(proj, fileEntry, observation);
         if (!staged.changed && !baselineMetadataChanged) continue;
         if (staged.decision === LIVE_CAPTURE_DECISIONS.DIRECT_ADD) {
           acceptedFiles.push(fileEntry);
@@ -38844,6 +38940,7 @@ end if`;
   const LINKED_ASSET_REGEX = /(?:\/Users\/|\/Volumes\/)[^\x00-\x1f\x22\x27]+\.(jpg|jpeg|png|gif|webp|svg|pdf|eps|ai|psd|tiff|tif|afdesign|afphoto|afpub|indd|idml|sketch|fig|heic|ttf|otf|woff2|woff|mp4|mov|avi|webm)/gi;
   const LINKABLE_EXTENSIONS = new Set(['.ai', '.indd', '.idml', '.pdf', '.afdesign', '.afpub', '.afphoto']);
   const linkableFiles = project.files.filter(f => LINKABLE_EXTENSIONS.has(f.ext));
+  const stagedPdfImages = new Set();
   if (linkableFiles.length > 0) {
     const linkExisting = getNormalizedPathSet(project.files);
     const skipLinkable = scanSkipper(project);
@@ -38867,10 +38964,37 @@ end if`;
         } else {
           continue;
         }
-        let match;
-        LINKED_ASSET_REGEX.lastIndex = 0;
-        while ((match = LINKED_ASSET_REGEX.exec(content)) !== null) {
-          const linkedPath = match[0];
+        const observation = {
+          relationshipSourcePath: designFile.path,
+          appFamily: getExplicitCaptureAppFamily(designFile) || 'generic',
+          reason: 'pre-package-linked-regex',
+        };
+        // Keep a bounded prefix for replay without scanning the document twice.
+        const matches = content.matchAll(LINKED_ASSET_REGEX);
+        const prefix = [];
+        if (designFile.ext === '.pdf') {
+          while (prefix.length <= MAX_LIVE_EVIDENCE_CANDIDATES) {
+            const match = matches.next();
+            if (match.done) break;
+            prefix.push(match.value[0]);
+          }
+          const batch = tryStagePdfImageLinks(project, prefix, observation, { linkExisting, pendingPaths, operationCurrent });
+          if (!operationCurrent()) return null;
+          if (batch) {
+            Object.assign(project, batch.updates);
+            for (const key of batch.keys) {
+              linkExisting.add(key);
+              existingPaths.add(key);
+            }
+            for (const row of batch.added) stagedPdfImages.add(row);
+            newCount += batch.added.length;
+            clearFileVisualProjectCache(projectId);
+            continue;
+          }
+        }
+        for (let i = 0; ; i++) {
+          const linkedPath = prefix[i] ?? matches.next().value?.[0];
+          if (!linkedPath) break;
           if (isAutoCaptureExcludedPath(linkedPath)) continue;
           const normalizedLinkedPath = normalizeTrackedFilePath(linkedPath);
           if (linkExisting.has(normalizedLinkedPath) || pendingPaths.has(normalizedLinkedPath)) { ownerNotes.push([linkedPath, designFile.path]); continue; }
@@ -38878,11 +39002,7 @@ end if`;
 
           const fileEntry = buildAutoCaptureFileEntry(linkedPath, 'linked-asset');
           noteDependencyOwner(fileEntry, designFile.path);
-          const staged = stagePrePackageFile(project, fileEntry, {
-            relationshipSourcePath: designFile.path,
-            appFamily: getExplicitCaptureAppFamily(designFile) || 'generic',
-            reason: 'pre-package-linked-regex',
-          });
+          const staged = stagePrePackageFile(project, fileEntry, observation);
           if (!staged || !staged.changed) { ownerNotes.push([linkedPath, designFile.path]); continue; }
           if (staged.decision === LIVE_CAPTURE_DECISIONS.DIRECT_ADD) {
             linkExisting.add(normalizedLinkedPath);
@@ -39026,6 +39146,12 @@ end if`;
     if (!operationCurrent()) return null;
     if (merged) {
       project.files = merged.files;
+      // An alias can change during the async double-check, or a watcher
+      // can admit the same image. Count only batch rows the merge kept.
+      if (stagedPdfImages.size) {
+        for (const row of merged.files) stagedPdfImages.delete(row);
+        newCount -= stagedPdfImages.size;
+      }
       clearFileVisualProjectCache(projectId);
     }
   }
