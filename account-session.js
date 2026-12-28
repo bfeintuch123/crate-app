@@ -32,10 +32,14 @@ class AccountSession extends EventEmitter {
   authorizeUntil(expiresAt) {
     this.accessExpiresAt = expiresAt; clearTimeout(this.accessTimer);
     const generation = this.generation, accessToken = this.accessToken;
-    this.accessTimer = setTimeout(() => {
+    const timer = setTimeout(() => {
+      if (this.accessTimer !== timer) return;
+      this.accessTimer = null;
       if (generation !== this.generation || accessToken !== this.accessToken || expiresAt !== this.accessExpiresAt || this.pending || this.verifyingAttempt) return;
       if (this.accessToken && this.record && this.now() >= expiresAt) this.publish('offline', 'Your session needs to be checked. Connect to the internet to continue.');
-    }, Math.max(1, expiresAt - this.now())); this.accessTimer.unref?.();
+    }, Math.max(1, expiresAt - this.now()));
+    this.accessTimer = timer;
+    timer.unref?.();
   }
   publish(state, message = '', identity = this.status.identity) { this.status = { revision: ++this.revision, state, identity, message }; this.emit('change', this.snapshot()); return this.snapshot(); }
   invalidate() { this.generation++; this.pending = null; clearTimeout(this.attemptTimer); clearTimeout(this.refreshTimer); clearTimeout(this.accessTimer); this.accessTimer = null; this.verifyingAttempt = null; this.refreshing = null; }
@@ -66,7 +70,11 @@ class AccountSession extends EventEmitter {
   async callback(input) {
     let parsed; try { parsed = parseCallback(input); } catch (_) { return this.snapshot(); }
     const attempt = this.pending;
-    if (!attempt) return ['signed_out','unconfigured'].includes(this.status.state) ? this.publish(this.status.state, 'This browser sign-in has no active request. Start sign-in again in Crate.') : this.snapshot();
+    if (!attempt) {
+      const message = 'This browser sign-in has no active request. Start sign-in again in Crate.';
+      if (!['signed_out', 'unconfigured'].includes(this.status.state) || this.status.message === message) return this.snapshot();
+      return this.publish(this.status.state, message);
+    }
     if (parsed.state !== attempt.state || this.now() >= attempt.expires) return this.snapshot();
     this.pending = null; clearTimeout(this.attemptTimer);
     const generation = this.generation;
@@ -93,6 +101,8 @@ class AccountSession extends EventEmitter {
     this.refreshTimer = setTimeout(() => { if (generation === this.generation && record === this.record) void this.refresh(); }, Math.max(1000, expiresAt - this.now() - 60000)); this.refreshTimer.unref?.();
   }
   async restore() {
+    // A second read would replace the record that the active refresh owns.
+    if (this.refreshing) return this.refreshing;
     if (!this.config) return this.snapshot();
     const generation = this.generation;
     try { this.record = this.credentials.read(); if (this.record) this.publish('checking', '', sanitizeIdentity(this.record.identity)); }

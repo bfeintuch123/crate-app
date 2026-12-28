@@ -288,14 +288,63 @@ function captureAccountAuthorization() {
   };
 }
 
+// Only these operations share a result. Commands with their own busy, cancel
+// or one-use token protocols must still reach their handlers independently.
+// The scope is sampled after dispatch because starting a watch allocates its
+// activation synchronously. A pause or project switch must break the match.
+const sharedIpcScopes = new Map([
+  ['projects:start-watching', id => [id, watchingActivationTokens.get(id)]],
+  ['projects:remove-file', (id, file, action) => [file, id, action, watchingActivationTokens.get(id)]],
+  ['projects:set-figma-link', (id, payload) => [
+    id, payload?.action, payload?.url, payload?.scopeMode, getFigmaScopeRevision(id), figmaConnectionGeneration,
+  ]],
+  // Match the font operation's checks. Another watch invalidates even a
+  // paused project's lookup without changing that project's token.
+  ['fonts:add-installed', (id, request) => [
+    id, watchingActivationSequence, watchingActivationTokens.get(id),
+    illustratorActivationScopes.get(id)?.revision, packageInFlight, ...requestedFontFamilies(request),
+  ]],
+  ['v2:browse-file', () => [null]],
+  ['shell:open-folder', folder => [folder]],
+  // Only compare candidates in memory for the outstanding request. Never
+  // serialize the IPC arguments or use a credential as a map key.
+  ['figma:connect', candidate => [null, figmaConnectionGeneration, candidate]],
+  ['figma:disconnect', () => [null, figmaConnectionGeneration]],
+]);
+
+function sharePendingIpc(handler, scope) {
+  const pending = new Map();
+  return (event, ...args) => {
+    const parts = scope(...args);
+    const key = parts[0];
+    const prior = pending.get(key);
+    if (prior && prior.sender === event.sender && prior.generation === accountSession.generation &&
+        prior.workspace === accountWorkspaceId &&
+        prior.parts.length === parts.length && parts.every((part, i) => part === prior.parts[i])) {
+      return prior.result;
+    }
+    const result = handler(event, ...args);
+    const entry = {
+      sender: event.sender, generation: accountSession.generation, workspace: accountWorkspaceId,
+      parts: scope(...args), result,
+    };
+    pending.set(key, entry);
+    const release = () => { if (pending.get(key) === entry) pending.delete(key); };
+    Promise.resolve(result).then(release, release);
+    return result;
+  };
+}
+
 function registerTrustedIpcHandler(channel, handler) {
+  const scope = sharedIpcScopes.get(channel);
+  const invoke = scope ? sharePendingIpc(handler, scope) : handler;
   ipcMain.handle(channel, (event, ...args) => {
     assertTrustedRendererIpc(event);
     if (!channel.startsWith('account:') && !accountSession?.canUseWorkspace()) {
       throw new Error('Sign in to Crate to use your workspace.');
     }
     const assertCurrent = channel.startsWith('account:') ? null : captureAccountAuthorization();
-    const result = handler(event, ...args);
+    const result = invoke(event, ...args);
     if (assertCurrent && result && typeof result.then === 'function') {
       return result.then(value => { assertCurrent(); return value; });
     }
@@ -380,13 +429,44 @@ function initializeAccountSession() {
     }
     if (trayWindow && !trayWindow.isDestroyed()) trayWindow.webContents.send('account:changed', snapshot);
   });
+  const cancelledSignIns = new WeakMap();
   for (const [channel, method] of Object.entries({
     'account:get': 'snapshot', 'account:begin': 'begin', 'account:reopen': 'reopen',
     'account:cancel': 'cancel', 'account:logout': 'logout', 'account:manage': 'manage', 'account:refresh': 'refresh',
-  })) registerTrustedIpcHandler(channel, (_event, ...args) => {
-    if (args.length) throw new Error('Invalid account request.');
-    return accountSession[method]();
-  });
+  })) {
+    let pending;
+    registerTrustedIpcHandler(channel, (event, ...args) => {
+      if (args.length) throw new Error('Invalid account request.');
+      if (method === 'snapshot' || method === 'refresh') return accountSession[method]();
+      if (pending && pending.sender === event.sender && pending.generation === accountSession.generation &&
+          pending.revision === accountSession.revision) return pending.result;
+      // Cancel completes before the next IPC turn. Remember only sign-in
+      // cancellations for this millisecond. Other cancels must still retire
+      // workspace operations independently.
+      const cancelAt = method === 'cancel' ? Date.now() : null;
+      const share = method !== 'cancel' || accountSession.pending || accountSession.verifyingAttempt;
+      if (!share) {
+        const receipt = cancelledSignIns.get(event.sender);
+        if (receipt && receipt.generation === accountSession.generation &&
+            receipt.revision === accountSession.revision && receipt.at === cancelAt) {
+          return accountSession.snapshot();
+        }
+      }
+      const result = accountSession[method]();
+      if (share) {
+        // begin, cancel and logout change the session synchronously. Bind to
+        // that new state so an intervening session change permits a new action.
+        const entry = { sender: event.sender, generation: accountSession.generation, revision: accountSession.revision, result };
+        if (method === 'cancel') {
+          cancelledSignIns.set(event.sender, { generation: entry.generation, revision: entry.revision, at: cancelAt });
+        }
+        pending = entry;
+        const release = () => { if (pending === entry) pending = null; };
+        Promise.resolve(result).then(release, release);
+      }
+      return result;
+    });
+  }
   // Packaged LaunchServices registration is declared in package.json. A source run
   // never takes over the installed app's protocol handler.
   void accountSession.restore().then(() => {
@@ -15687,6 +15767,7 @@ function scheduleWatcherStartupTimer(projectId, kind, delayMs, callback) {
   const previous = watcherStartupTimers.get(key);
   if (previous) clearTimeout(previous);
   const timerId = setTimeout(() => {
+    if (watcherStartupTimers.get(key) !== timerId) return;
     watcherStartupTimers.delete(key);
     callback();
   }, delayMs);
@@ -36141,6 +36222,7 @@ function showPackageCompleteNotification(projectName, fileCount, options = {}) {
       activeNativeNotifications.delete(notification);
     };
     const showNotification = () => {
+      if (deferShow && showTimer === null) return;
       showTimer = null;
       try {
         notification.show();
@@ -37566,7 +37648,10 @@ registerTrustedIpcHandler('projects:resolve-working-source-continuation', async 
   return await resolveWorkingSourceContinuation(projectId, request);
 });
 
-registerTrustedIpcHandler('projects:remove-file', async (event, projectId, fileIdOrPath) => {
+registerTrustedIpcHandler('projects:remove-file', async (event, projectId, fileIdOrPath, action) => {
+  if (action !== undefined && action !== 'include' && action !== 'exclude') {
+    throw new Error('Invalid asset action.');
+  }
   const assertAccountCurrent = captureAccountAuthorization();
   const currentProject = getProjectByIdFast(projectId);
   const currentFile = currentProject && currentProject.files.find(file => (
@@ -37589,6 +37674,7 @@ registerTrustedIpcHandler('projects:remove-file', async (event, projectId, fileI
     const removedFile = project.files.find(file => (
       matchesProjectFileIdentity(project.id, file, fileIdOrPath)
     ));
+    if (action !== undefined && (!removedFile || inferProjectFileRole(removedFile) !== 'asset')) return project.files;
     // Recheck the canonical record after the async recovery receipt lookup.
     // Exclude preserves an unanswered choice for Restore; deletion would leave
     // that obligation orphaned and invalidate the whole choice ledger.
@@ -37616,6 +37702,7 @@ registerTrustedIpcHandler('projects:remove-file', async (event, projectId, fileI
           ? getWorkingSourceMembership(project).facts.get(getTrackedFileDedupKey(removedFile)) : null;
         const withheld = fact?.excludedSourceOnly === true && fact.included !== true;
         const reviewExcluded = isAssetReviewFileExcluded(project, removedFile);
+        if (action !== undefined && (action === 'exclude') === (reviewExcluded || withheld)) return project.files;
         // An explicit per-asset choice resolves a pending choice review.
         delete removedFile.individualChoiceReview;
         if (reviewExcluded || withheld) {
@@ -41616,9 +41703,13 @@ async function confirmInstalledFontCandidate(postscriptName, candidate, fence) {
   };
 }
 
-async function addInstalledFontFamilies(projectId, request, fence) {
-  const families = Array.isArray(request?.families)
+function requestedFontFamilies(request) {
+  return Array.isArray(request?.families)
     ? [...new Set(request.families.filter(family => isStoredFontText(family)))].slice(0, MAX_FONT_REGISTRY_FAMILIES_PER_ADD) : [];
+}
+
+async function addInstalledFontFamilies(projectId, request, fence) {
+  const families = requestedFontFamilies(request);
   if (!families.length) return { error: 'font_request_invalid' };
   let registered;
   try { registered = await listRegisteredFonts(); } catch (_) { return { error: 'font_registry_unavailable' }; }
@@ -46285,26 +46376,30 @@ registerTrustedIpcHandler('settings:update', (event, key, value) => {
   // FIX 7 (M1): Whitelist allowed setting keys to prevent arbitrary store writes
   const ALLOWED_SETTINGS = new Set(["namingTemplate", "notifications", "existingAssetsNotifications", "needsSaveNotifications", "includeDiagnosticReport", "showPackageDetails", "packageOutputLayoutMode", "packagePortablePictures"]);
   if (!ALLOWED_SETTINGS.has(key)) return store.get('settings');
+  const settings = store.get('settings') || {};
+  const save = next => {
+    if (settings[key] !== next) store.set(`settings.${key}`, next);
+  };
   if (key === 'namingTemplate') {
-    store.set(`settings.${key}`, sanitizeNamingTemplate(value));
+    save(sanitizeNamingTemplate(value));
     return store.get('settings');
   }
   if (key === 'packagePortablePictures') {
     if (typeof value !== 'boolean') return store.get('settings');
-    const previous = store.get('settings.packagePortablePictures') === true;
-    store.set('settings.packagePortablePictures', value);
+    const previous = settings.packagePortablePictures === true;
+    save(value);
     if (previous !== value) invalidateAllPackageReviews();
     return store.get('settings');
   }
   if (key === 'packageOutputLayoutMode') {
-    const previousMode = getPackageOutputLayoutModeFromSettings(store.get('settings') || {});
+    const previousMode = getPackageOutputLayoutModeFromSettings(settings);
     const nextMode = normalizePackageOutputLayoutMode(value);
-    store.set(`settings.${key}`, nextMode);
+    save(nextMode);
     if (previousMode !== nextMode) invalidateAllPackageReviews();
     return store.get('settings');
   }
   if ((key === 'existingAssetsNotifications' || key === 'needsSaveNotifications') && typeof value !== 'boolean') return store.get('settings');
-  store.set(`settings.${key}`, value);
+  save(value);
   if ((key === 'notifications' || key === 'existingAssetsNotifications') && !existingAssetsNotificationsEnabled()) {
     closeExistingAssetsNotifications();
   }
@@ -46319,8 +46414,8 @@ registerTrustedIpcHandler('usage:get', () => {
   return getUsageSnapshot();
 });
 
-registerTrustedIpcHandler('shell:open-folder', (event, folderPath) => {
-  shell.openPath(folderPath);
+registerTrustedIpcHandler('shell:open-folder', async (event, folderPath) => {
+  await shell.openPath(folderPath);
 });
 
 // Inactivity responses

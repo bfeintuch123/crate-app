@@ -1260,3 +1260,23 @@ test('a script caller without a predicate runs as before, and a lapsed one gets 
   await assert.rejects(run({ timeout: 1, isCurrent: () => false }), { code: 'CRATE_SCRIPT_CANCELLED' });
   assert.deepEqual(calls, ['write a.js', 'remove /synthetic/private']);
 });
+
+for (const [file, event, expected] of [
+  [AI, 'change', ['open']],
+  [PSD, 'change', ['psd-save']],
+  [PSD, 'add', ['open']],
+  ...['.pptx', '.key'].flatMap(ext => ['add', 'change'].map(kind => [
+    '/synthetic/Deck' + ext, kind, ['open', 'embedded'],
+  ])),
+]) {
+  test('same-millisecond ' + event + ' replay schedules one scan per stage for ' + path.extname(file), async () => {
+    const f = fixture({ accepted: [file] });
+    const now = f.clock.now();
+    const replies = Promise.all([f.emit(event, file), f.emit(event, file)]);
+    assert.equal(f.clock.now(), now);
+    await f.clock.advance(10000);
+    await replies;
+    assert.deepEqual(f.kinds(), expected);
+    assert.equal(f.state.overlapped, false);
+  });
+}

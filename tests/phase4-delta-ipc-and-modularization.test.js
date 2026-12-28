@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
+const { twice } = require('./same-millisecond');
 
 const {
   ProjectIpcDeltaBridge,
@@ -23,6 +24,7 @@ const {
   formatNativeOpenFilesAsLsofF,
 } = require('../parsers/native-watcher-bridge');
 const {
+  ALLOWED_EVENT_TYPES,
   AdobePushBridge,
   sanitizeAdobePushEvent,
 } = require('../parsers/adobe-push-bridge');
@@ -174,14 +176,36 @@ test('Phase 4A: indexed SQLite single-project read stays O(1) vs full getProject
   assert.equal(all.length, 25);
 });
 
+test('two Adobe bridge starts bind one server and return the same endpoint', async t => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'crate-push-')));
+  const bridge = new AdobePushBridge({ runtimeDir: dir });
+  const servers = t.mock.method(net, 'createServer');
+  try {
+    const [first, second] = await twice(() => bridge.start());
+    assert.deepEqual(first, second);
+    assert.equal(servers.mock.callCount(), 1);
+  } finally {
+    await bridge.stop();
+    for (const { result } of servers.mock.calls) if (result.listening) result.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('Phase 4C: AdobePushBridge enforces owner-only Unix socket, token auth, sanitization, and clean teardown', async t => {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'crate-adobe-push-')));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
   const received = [];
+  let failNextDelivery = false;
   const bridge = new AdobePushBridge({
     runtimeDir: dir,
-    onEvent: evt => received.push(evt),
+    onEvent(evt) {
+      if (failNextDelivery) {
+        failNextDelivery = false;
+        throw new Error('synthetic failure');
+      }
+      received.push(evt);
+    },
   });
   const info = await bridge.start();
   t.after(() => bridge.stop());
@@ -250,6 +274,39 @@ test('Phase 4C: AdobePushBridge enforces owner-only Unix socket, token auth, san
   assert.equal(received[0].event, 'document-saved');
   assert.deepEqual(received[0].linkedPaths, ['/Users/designer/hero.png', '/Users/designer/logo.svg']);
   assert.equal(received[0].dirty, false);
+
+  // Deliver through independent sockets with the same producer timestamp.
+  // Different payloads at that timestamp are separate events.
+  const base = {
+    token: session.token, appFamily: 'illustrator', timestamp: Date.now(),
+    documentPath: '/synthetic/document.ai', dirty: false,
+  };
+  for (const event of ALLOWED_EVENT_TYPES) {
+    const next = received.length + 1;
+    const replies = await twice(() => sendLine(JSON.stringify({ ...base, event })));
+    assert.equal(received.length, next, event);
+    assert.deepEqual(replies, [{ ok: true, seq: next }, { ok: true, seq: next }]);
+  }
+  const count = received.length;
+  await sendLine(JSON.stringify({ ...base, event: 'dirty-state', dirty: true }));
+  await sendLine(JSON.stringify({ ...base, event: 'dirty-state', timestamp: base.timestamp + 1 }));
+  assert.equal(received.length, count + 2);
+
+  // With no producer timestamp the server samples the receipt time. Hold it
+  // steady until both sockets have actually delivered their frames.
+  const frame = JSON.stringify({ ...base, timestamp: undefined, event: 'document-saved' });
+  t.mock.timers.enable({ apis: ['Date'], now: base.timestamp + 2 });
+  try {
+    failNextDelivery = true;
+    assert.deepEqual(await sendLine(frame), { ok: false, error: 'delivery_failed' });
+    const replies = await Promise.all([sendLine(frame), sendLine(frame)]);
+    assert.deepEqual(replies, [{ ok: true, seq: count + 3 }, { ok: true, seq: count + 3 }]);
+    assert.equal(received.length, count + 3);
+    assert.equal(received.at(-1).timestamp, base.timestamp + 2);
+  } finally {
+    t.mock.timers.reset();
+  }
+  assert.equal(bridge.getConnectionInfo().eventCount, received.length);
 
   // 4. Clean teardown removes socket & session token file
   await bridge.stop();
