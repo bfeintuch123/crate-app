@@ -6166,8 +6166,8 @@ function renderPackageReviewContents() {
   fileList.innerHTML = '';
   fileList.classList.toggle('is-expanded', contents.expanded);
   const figmaContext = projectHasFigmaContext(contents.project);
-  const visibleFiles = contents.expanded ? contents.files : contents.files.slice(0, 8);
-  visibleFiles.forEach((file, index) => {
+  const count = contents.expanded ? contents.files.length : Math.min(8, contents.files.length);
+  function appendCard(file, index) {
     const item = document.createElement('div');
     item.className = 'modal-file-item package-review-file-card';
     item.setAttribute('role', 'listitem');
@@ -6186,7 +6186,28 @@ function renderPackageReviewContents() {
       item.appendChild(destination);
     }
     fileList.appendChild(item);
-  });
+  }
+
+  // Keep the complete semantic list, including wrapped names, but let the
+  // user scroll or close Review between groups. Each render owns its cursor.
+  const batchSize = 512;
+  let index = 0;
+  function appendBatch() {
+    if (contents !== packageReviewContents || contents.pendingBatch !== appendBatch) return;
+    const end = Math.min(index + batchSize, count);
+    for (; index < end; index++) appendCard(contents.files[index], index);
+    if (index === count) {
+      contents.pendingBatch = null;
+      fileList.setAttribute('aria-busy', 'false');
+    } else if (window.scheduler?.postTask) {
+      window.scheduler.postTask(appendBatch);
+    } else {
+      setTimeout(appendBatch, 0);
+    }
+  }
+  contents.pendingBatch = appendBatch;
+  if (count > batchSize) fileList.setAttribute('aria-busy', 'true');
+  appendBatch();
   const toggle = $('#btn-toggle-package-contents');
   if (toggle) {
     toggle.classList.toggle('hidden', contents.files.length <= 8);

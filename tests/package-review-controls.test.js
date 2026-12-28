@@ -73,6 +73,68 @@ for (const count of [0, 1, 8, 9, 13, 200]) test(`contents exposes exactly ${coun
   }
 });
 
+test('large Review contents yield while preserving order, focus and destinations', async () => {
+  const { renderer, elements, review, document, visualRequests } = setup(1600);
+  const tasks = [];
+  renderer.window.scheduler = { postTask: task => tasks.push(task) };
+  const list = elements['modal-file-list'];
+  const region = elements['package-review-contents'];
+  elements['btn-toggle-package-contents'].click();
+  assert.ok(list.children.length >= 8 && list.children.length < review.files.length);
+  assert.equal(document.activeElement, region);
+  assert.equal(list.getAttribute('aria-busy'), 'true');
+  region.scrollTop = 123;
+  while (tasks.length) {
+    assert.equal(tasks.length, 1);
+    const before = list.children.length;
+    tasks.shift()();
+    assert.ok(list.children.length > before && list.children.length - before <= 512);
+  }
+  assert.equal(list.children.length, review.files.length);
+  assert.equal(list.getAttribute('aria-busy'), 'false');
+  assert.equal(document.activeElement, region);
+  assert.equal(region.scrollTop, 123);
+  for (const [i, file] of review.files.entries()) {
+    const row = list.children[i];
+    assert.equal(row.getAttribute('role'), 'listitem');
+    assert.equal(row.children[1].textContent, file.name);
+    assert.equal(row.children.at(-1).textContent, file.packageFolder + ' folder');
+  }
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(visualRequests.every(id => Number(id.slice(7)) < 8));
+});
+
+test('queued Review rows cannot survive collapse, replacement or close', () => {
+  const { renderer, elements, project, review } = setup(1600);
+  const tasks = [];
+  renderer.window.scheduler = { postTask: task => tasks.push(task) };
+  const list = elements['modal-file-list'];
+  const toggle = elements['btn-toggle-package-contents'];
+  toggle.click();
+  assert.equal(tasks.length, 1);
+  toggle.click();
+  assert.equal(list.children.length, 8);
+  assert.equal(list.getAttribute('aria-busy'), 'false');
+  toggle.click();
+  const firstBatch = list.children.length;
+  tasks.shift()();
+  assert.equal(list.children.length, firstBatch);
+  assert.equal(tasks.length, 1);
+  const lease = renderer.claimModalLease('modal-package', { replaceVisible: true });
+  assert.equal(renderer.renderPackageReview(project, {
+    ...review, token: 'new-review', files: review.files.slice(1),
+  }, '', lease), true);
+  tasks.shift()();
+  assert.equal(list.children.length, 8);
+  assert.equal(tasks.length, 0);
+  toggle.click();
+  renderer.hidePackageReviewDialog();
+  tasks.shift()();
+  assert.equal(tasks.length, 0);
+  assert.equal(list.children.length, 8);
+  assert.equal(list.getAttribute('aria-busy'), 'false');
+});
+
 test('return controls preserve project selections, destination and organization and focus selection heading', () => {
   for (const id of ['btn-back-package', 'btn-cancel-package']) {
     const { renderer, elements, document, project } = setup();

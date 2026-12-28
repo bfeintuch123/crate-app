@@ -2446,7 +2446,9 @@ test('Figma-only Review yields after the initial and settled reads of a large ph
     return read.call(this, key, ...args);
   };
   const firstTurn = new Promise(resolve => setImmediate(() => resolve(reads)));
-  let readsAtDisplay, revision, review;
+  const initialRevision = store.getProjectRevisionById?.(id);
+  let readsAtIssue, readsAtDisplay, revision, review;
+  globalThis.__crateSfiBeforeIssue = () => { readsAtIssue = reads; };
   globalThis.__crateSfiDuringIssue = () => {
     readsAtDisplay = reads;
     revision = store.getProjectRevisionById?.(id);
@@ -2459,7 +2461,10 @@ test('Figma-only Review yields after the initial and settled reads of a large ph
     // Fallback also loads projects to confirm the sole Watching project.
     const limit = h.SFI_BACKEND === 'sqlite' ? 2 : 3;
     assert.ok(count > 0 && count <= limit, 'full project reads before yielding: ' + count);
-    assert.ok(readsAtDisplay >= count);
+    assert.ok(readsAtIssue >= count);
+    if (Number.isSafeInteger(initialRevision) && initialRevision === revision) {
+      assert.equal(readsAtDisplay, readsAtIssue, 'reuse the unchanged SQLite manifest read before display');
+    }
     if (h.SFI_BACKEND === 'sqlite' && revision === store.getProjectRevisionById(id)) {
       assert.equal(reads, readsAtDisplay, 'unchanged SQLite revision needs no final JSON parse');
     } else {
@@ -2467,6 +2472,7 @@ test('Figma-only Review yields after the initial and settled reads of a large ph
     }
   } finally {
     globalThis.__crateSfiDuringIssue = null;
+    globalThis.__crateSfiBeforeIssue = null;
     store[method] = read;
     preparing.disable();
     if (review?.token) await callIpcRaw('projects:package-review-closed', id, review.token);
@@ -2576,6 +2582,48 @@ test('Figma-only Review compares a file replaced before presentation to the orig
     assert.equal(review.error, 'package_review_changed');
     assert.equal(review.token, undefined);
     assert.equal(h.sfi().maps().reviewTokens.has(id), false);
+  } finally { globalThis.__crateSfiBeforeIssue = null; }
+});
+
+test('Figma-only Review rechecks the parent even when all photo bytes stay the same', async () => {
+  const { id } = await largePhotoReview();
+  const parent = path.dirname(stored(id).files[0].path);
+  const mode = fs.statSync(parent).mode & 0o777;
+  let changed = false;
+  globalThis.__crateSfiDuringIssue = () => {
+    fs.chmodSync(parent, mode ^ 0o020);
+    changed = true;
+  };
+  try {
+    const review = await callIpcRaw('projects:prepare-package-review', id);
+    assert.ok(changed);
+    assert.equal(review.error, 'package_review_changed');
+    assert.equal(review.token, undefined);
+    assert.equal(h.sfi().maps().reviewTokens.has(id), false);
+  } finally {
+    globalThis.__crateSfiDuringIssue = null;
+    fs.chmodSync(parent, mode);
+  }
+});
+
+test('Figma-only Review keeps Included photos when a new Needs Review row arrives at issuance', async () => {
+  const { api, id } = await largePhotoReview();
+  // Temporary directories are deliberately excluded from watcher admissions.
+  // This synthetic Needs Review row should never be opened or packaged.
+  const pending = '/Users/Example/Designs/observed-during-issue.png';
+  const start = api.requests.length;
+  globalThis.__crateSfiBeforeIssue = () => {
+    h.sfi().mutate(id, project => {
+      (project.pendingFiles ||= []).push({ source: 'manual-browse', path: pending, name: path.basename(pending), ext: '.png' });
+    });
+  };
+  try {
+    const review = await callIpcRaw('projects:prepare-package-review', id);
+    assert.ok(stored(id).pendingFiles.some(file => file.path === pending));
+    assert.ok(review.token, review.error);
+    exact(review.files.map(row => row.name), names(api, api.expected(1)), 'only Included photos');
+    assert.equal(api.requests.length, start);
+    await callIpcRaw('projects:package-review-closed', id, review.token);
   } finally { globalThis.__crateSfiBeforeIssue = null; }
 });
 
