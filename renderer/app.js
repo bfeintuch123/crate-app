@@ -3763,7 +3763,7 @@ function restoreRowActionFocus(snapshot) {
   return target;
 }
 
-// Included and Excluded asset rows toggle through the existing remove-file IPC.
+// Send the intended state so retrying a completed action cannot reverse it.
 async function submitAssetRowDecision(project, file, kind, button) {
   if (!button || button.disabled) return false;
   const displayName = file && file.name ? file.name : 'Asset';
@@ -3777,7 +3777,7 @@ async function submitAssetRowDecision(project, file, kind, button) {
   button.disabled = true;
   let confirmed = false;
   try {
-    await window.crate.removeFile(project.id, identity);
+    await window.crate.removeFile(project.id, identity, kind);
     if (!isCurrent()) return false;
     state.projects = await getAccountCurrentProjects();
     if (!isCurrent()) return false;

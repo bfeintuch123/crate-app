@@ -1,6 +1,7 @@
 'use strict';
 const { test } = require('node:test');
 const assert = require('./bounded-assert');
+const { twice } = require('./same-millisecond');
 const path = require('node:path');
 const { AccountSession, parseCallback } = require('../account-session');
 const { loadAccountConfig, CALLBACK, CALLBACK_SCHEME } = require('../account-config');
@@ -92,4 +93,59 @@ test('a transient outage can retain only a still-valid verified session; expiry 
   assert.equal(f.session.snapshot().canUseWorkspace,false);
   await f.session.logout();
   assert.equal(f.session.snapshot().canUseWorkspace,false);
+});
+
+test('two startup restores in the same millisecond keep the rotated session', async t => {
+  const f = fixture(t);
+  f.credentials.write({ refreshToken: 'saved', identity });
+  // Opening the stored record produces a fresh object on each read.
+  f.credentials.read = () => structuredClone(f.saved());
+  let refreshes = 0;
+  f.provider.refresh = async () => {
+    refreshes++;
+    return { ...f.tokens, refresh_token: 'rotated' };
+  };
+  const results = await twice(() => f.session.restore());
+  assert.equal(refreshes, 1);
+  assert.deepEqual(results.map(r => r.state), ['signed_in', 'signed_in']);
+  assert.equal(f.saved().refreshToken, 'rotated');
+  assert.equal(f.session.canUseWorkspace(), true);
+});
+
+test('replayed browser return with no attempt reports the problem only once', async t => {
+  const f = fixture(t);
+  const before = f.session.snapshot().revision;
+  await twice(() => f.session.callback(callback('a'.repeat(43))));
+  const result = f.session.snapshot();
+  assert.match(result.message, /no active request/);
+  assert.equal(result.revision, before + 1);
+  assert.equal(f.writes(), 0);
+});
+
+test('replayed sign-in timeout, scheduled refresh and access expiry each publish once', async t => {
+  const timers = [];
+  t.mock.method(global, 'setTimeout', (run, delay) => {
+    timers.push({ run, delay });
+    return {};
+  });
+  const f = fixture(t);
+  f.session.now = () => Date.now();
+  await f.session.begin();
+  const waiting = f.session.snapshot().revision;
+  await twice(timers[0].run, Date.now() + timers[0].delay);
+  assert.equal(f.session.snapshot().revision, waiting + 1);
+  assert.match(f.session.snapshot().message, /timed out/);
+
+  await login(f);
+  let refreshes = 0;
+  f.provider.refresh = async () => { refreshes++; return f.tokens; };
+  const refresh = timers.at(-1);
+  await twice(refresh.run, Date.now() + refresh.delay);
+  await f.session.refreshing;
+  assert.equal(refreshes, 1);
+  assert.equal(f.writes(), 3);
+  const before = f.session.snapshot().revision;
+  await twice(timers.at(-2).run, f.session.accessExpiresAt);
+  assert.equal(f.session.snapshot().state, 'offline');
+  assert.equal(f.session.snapshot().revision, before + 1);
 });

@@ -25,6 +25,7 @@ const path = require('node:path');
 
 const MAX_FRAME_BYTES = 256 * 1024;
 const MAX_LINKS_PER_EVENT = 2048;
+const MAX_RECENT_EVENTS = 256;
 const ALLOWED_APP_FAMILIES = new Set(['photoshop', 'illustrator', 'indesign']);
 const ALLOWED_EVENT_TYPES = new Set([
   'document-opened',
@@ -93,6 +94,8 @@ class AdobePushBridge {
     this.sessionFilePath = this.runtimeDir ? path.join(this.runtimeDir, 'crate-adobe-push.json') : null;
     this.token = crypto.randomBytes(32).toString('hex');
     this.server = null;
+    this.starting = null;
+    this.recentEvents = new Map();
     this.connections = new Set();
     this.started = false;
     this.eventCount = 0;
@@ -117,10 +120,11 @@ class AdobePushBridge {
   }
 
   start() {
+    if (this.starting) return this.starting;
     if (this.started) return Promise.resolve(this.getConnectionInfo());
     this._ensurePrivateRuntimeDir();
 
-    return new Promise((resolve, reject) => {
+    this.starting = new Promise((resolve, reject) => {
       const server = net.createServer(socket => this._handleConnection(socket));
       server.once('error', err => {
         if (!this.started) reject(err);
@@ -148,7 +152,8 @@ class AdobePushBridge {
           reject(err);
         }
       });
-    });
+    }).finally(() => { this.starting = null; });
+    return this.starting;
   }
 
   _handleConnection(socket) {
@@ -200,12 +205,24 @@ class AdobePushBridge {
       return;
     }
 
-    this.eventCount += 1;
+    // The protocol has no delivery ID. Match the complete normalized event,
+    // including its producer timestamp (receipt time if omitted). Retain only
+    // bounded digests and acknowledgments, never the paths or bearer token.
+    const key = crypto.createHash('sha256').update(JSON.stringify(sanitized)).digest('hex');
+    const prior = this.recentEvents.get(key);
+    if (prior !== undefined) {
+      socket.write(`${JSON.stringify({ ok: true, seq: prior })}\n`);
+      return;
+    }
     try {
       this.onEvent(sanitized);
     } catch (_) {
-      // Never leak handler errors across the socket boundary.
+      socket.write(`${JSON.stringify({ ok: false, error: 'delivery_failed' })}\n`);
+      return;
     }
+    this.eventCount += 1;
+    this.recentEvents.set(key, this.eventCount);
+    if (this.recentEvents.size > MAX_RECENT_EVENTS) this.recentEvents.delete(this.recentEvents.keys().next().value);
     socket.write(`${JSON.stringify({ ok: true, seq: this.eventCount })}\n`);
   }
 
@@ -219,7 +236,9 @@ class AdobePushBridge {
   }
 
   async stop() {
+    if (this.starting) await this.starting.catch(() => {});
     this.started = false;
+    this.recentEvents.clear();
     for (const conn of [...this.connections]) {
       try { conn.destroy(); } catch (_) {}
     }

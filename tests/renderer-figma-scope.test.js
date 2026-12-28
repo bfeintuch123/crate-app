@@ -2290,7 +2290,7 @@ test('per-file Existing Asset exclusion keeps the row available for Include All 
   removeButton.click();
   await new Promise(resolve => setImmediate(resolve));
 
-  assert.deepEqual(removals, [[project.id, existing.visualIdentity]]);
+  assert.deepEqual(removals, [[project.id, existing.visualIdentity, 'exclude']]);
   assert.equal(elements['existing-assets-list'].children.length, 1);
   assert.equal(elements['existing-assets-list'].children[0].className.includes('is-excluded'), true);
   assert.equal(elements['btn-include-all-existing'].disabled, false);
@@ -2345,7 +2345,7 @@ test('excluded Added While Working assets remain visible and restore without a f
   restoreButton.click();
   await new Promise(resolve => setImmediate(resolve));
 
-  assert.deepEqual(toggles, [[project.id, added.visualIdentity]]);
+  assert.deepEqual(toggles, [[project.id, added.visualIdentity, 'include']]);
   assert.equal(elements['filter-count-excluded'].textContent, '0');
   assert.equal(elements['added-assets-list'].children.length, 0);
 });
