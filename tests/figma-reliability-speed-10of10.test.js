@@ -4,6 +4,7 @@
 // as the SFI integration tests. Only the account, desktop and HTTP are synthetic.
 // Run again with CRATE_SFI_BACKEND=sqlite to exercise the other project store.
 const test = require('node:test');
+const { AsyncLocalStorage } = require('node:async_hooks');
 const assert = require('./bounded-assert');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -62,6 +63,9 @@ try {
         resetUsage: () => store.set('usage', { ...store.get('usage'), packagesThisMonth: 0 }),
         stateStore: () => getFigmaScanStateStore(),
         projectStore: () => store,
+        scanInFlight, advanceFigmaScopeRevision, classifyLiveObservedFile,
+        signatureTools: { getPackageSelectionInputSignature, getIllustratorScopedProjectView,
+          getIllustratorActivationScope, normalizeTrackedFilePath },
         busy: id => figmaManualScanInFlight.has(id) || figmaInProgress.has(id) ||
           figmaPendingCommits.has(id) || figmaFirstImportRuns.has(id) ||
           figmaFirstImportPendingEffectRuns.has(id) || figmaHydrationRuns.has(id) ||
@@ -74,7 +78,8 @@ try {
   Module.prototype._compile = compile;
 }
 const { busy, progressPending, scheduler, pendingScan, forgetSummaries, restart, clearDeferredLinks, forgetFacts, onceReadNumbered, keptDocument,
-  clearRequestState, reconnectDuringDiscovery, resetUsage, stateStore, projectStore } = globalThis.__figmaReliability;
+  clearRequestState, reconnectDuringDiscovery, resetUsage, stateStore, projectStore, scanInFlight, advanceFigmaScopeRevision, classifyLiveObservedFile,
+  signatureTools } = globalThis.__figmaReliability;
 delete globalThis.__figmaReliability;
 const { FigmaParser, configureFigmaStreamReaderLauncher } = require('../parsers/figma');
 const { startFigmaStreamWorkerProcess } = require('../parsers/figma-stream-worker');
@@ -2371,6 +2376,285 @@ async function baseline(api, n) {
   inventory(id, api, api.expected(n), { n });
   return id;
 }
+
+test('Figma-only Review cannot replace a newer token when the older prepare resumes', async () => {
+  const api = fixture();
+  const id = await baseline(api, 1);
+  const output = fs.mkdtempSync(path.join(h.TEST_HOME, 'latest-'));
+  const prepare = () => callIpcRaw('projects:prepare-package-review', id, output);
+  let newer;
+  globalThis.__crateSfiBeforeIssue = async () => { newer = await prepare(); };
+  try {
+    const older = await prepare();
+    assert.ok(newer?.token, newer?.error);
+    assert.equal(older.error, 'package_review_changed');
+    assert.equal(older.token, undefined);
+    const result = await callIpcRaw('projects:package', id, output, newer.token);
+    assert.equal(result.success, true, result.error);
+    checkPackageFiles(result.folderPath, api, api.expected(1));
+  } finally {
+    globalThis.__crateSfiBeforeIssue = null;
+    fs.rmSync(output, { recursive: true, force: true });
+  }
+});
+
+async function largePhotoReview() {
+  const api = fixture();
+  for (let i = 0; i < 256; i++) api.add(1, 'Landscape ' + i);
+  const id = await baseline(api, 1);
+  scheduler.unregister(id);
+  return { api, id };
+}
+
+for (const included of [true, false]) {
+  test('Figma-only Review uses the settled scan when a local asset enters ' + (included ? 'Included' : 'Needs Review'), async () => {
+    const { id, api } = await largePhotoReview();
+    const local = path.join(h.TEST_HOME, 'settled-local.png');
+    fs.writeFileSync(local, png('local photo', 8));
+    const row = { source: 'manual-browse', path: local, name: path.basename(local), ext: '.png' };
+    const expected = names(api, api.expected(1));
+    if (included) expected.push(row.name);
+    let request;
+    scanInFlight.add(id);
+    try {
+      request = callIpcRaw('projects:prepare-package-review', id);
+      h.sfi().mutate(id, project => {
+        const rows = included ? project.files : (project.pendingFiles ||= []);
+        rows.push(row);
+      });
+    } finally {
+      scanInFlight.delete(id);
+    }
+    const review = await request;
+    assert.ok(review.token, review.error);
+    exact(review.files.map(file => file.name), expected, 'first Review after scan');
+    await callIpcRaw('projects:package-review-closed', id, review.token);
+  });
+}
+
+test('Figma-only Review yields after the initial and settled reads of a large photo list', async () => {
+  const { api, id } = await largePhotoReview();
+  // Count reads made by this prepare only. A startup poll can run between
+  // batches and read the same project, even without changing its revision.
+  const preparing = new AsyncLocalStorage();
+  const store = projectStore();
+  const method = h.SFI_BACKEND === 'sqlite' ? 'getProjectById' : 'get';
+  const read = store[method];
+  let reads = 0;
+  store[method] = function (key, ...args) {
+    if (preparing.getStore() && (key === id || key === 'projects')) reads++;
+    return read.call(this, key, ...args);
+  };
+  const firstTurn = new Promise(resolve => setImmediate(() => resolve(reads)));
+  let readsAtDisplay, revision, review;
+  globalThis.__crateSfiDuringIssue = () => {
+    readsAtDisplay = reads;
+    revision = store.getProjectRevisionById?.(id);
+  };
+  try {
+    review = await preparing.run(true, callIpcRaw, 'projects:prepare-package-review', id);
+    assert.ok(review.token, review.error);
+    exact(review.files.map(row => row.name), names(api, api.expected(1)), 'large cached Review');
+    const count = await firstTurn;
+    // Fallback also loads projects to confirm the sole Watching project.
+    const limit = h.SFI_BACKEND === 'sqlite' ? 2 : 3;
+    assert.ok(count > 0 && count <= limit, 'full project reads before yielding: ' + count);
+    assert.ok(readsAtDisplay >= count);
+    if (h.SFI_BACKEND === 'sqlite' && revision === store.getProjectRevisionById(id)) {
+      assert.equal(reads, readsAtDisplay, 'unchanged SQLite revision needs no final JSON parse');
+    } else {
+      assert.ok(reads > readsAtDisplay, 'a changed or unversioned project must be read again');
+    }
+  } finally {
+    globalThis.__crateSfiDuringIssue = null;
+    store[method] = read;
+    preparing.disable();
+    if (review?.token) await callIpcRaw('projects:package-review-closed', id, review.token);
+  }
+});
+
+test('Figma-only Review handles other work before issuance and preserves the full package', async () => {
+  const { api, id } = await largePhotoReview();
+  const start = api.requests.length;
+  let turns = 0, beforeIssue = 0;
+  const tick = () => { turns++; timer = setImmediate(tick); };
+  let timer = setImmediate(tick);
+  globalThis.__crateSfiBeforeIssue = () => { beforeIssue = turns; };
+  try {
+    await checkPackage(id, api, api.expected(1));
+    assert.ok(beforeIssue >= 2, 'large cached Review should yield during preparation');
+    assert.equal(api.requests.length, start);
+  } finally {
+    clearImmediate(timer);
+    globalThis.__crateSfiBeforeIssue = null;
+  }
+});
+
+for (const change of ['pause', 'relink', 'account', 'exclude', 'reading', 'transfer', 'page lock']) {
+  test('Figma-only Review refuses an interrupted photo list on ' + change, async () => {
+    const { id } = await largePhotoReview();
+    const first = stored(id).files[0];
+    let interrupted = false;
+    globalThis.__crateSfiDuringIssue = async () => {
+      if (change === 'pause') await callIpcRaw('projects:pause', id);
+      if (change === 'relink') await setLink(id, 2);
+      if (change === 'account') h.bumpAccountGeneration();
+      if (change === 'exclude') await callIpc('projects:remove-file', id, first.fileId);
+      if (change === 'page lock') {
+        h.sfi().mutate(id, project => { project.figmaSession.trackedFiles[0].lockStatus = 'unresolved'; });
+      }
+      if (change === 'reading' || change === 'transfer') {
+        h.sfi().maps().transferBlocks.set(id, change === 'reading' ? 'figma_still_reading' : refusal);
+        advanceFigmaScopeRevision(id);
+      }
+      interrupted = true;
+    };
+    try {
+      const result = callIpcRaw('projects:prepare-package-review', id);
+      if (change === 'account') {
+        await assert.rejects(result, /Sign in to Crate/);
+      } else {
+        const review = await result;
+        if (change === 'reading') assert.equal(review.error, 'figma_still_reading');
+        else if (change === 'transfer' || change === 'relink' || change === 'page lock') assert.equal(review.error, refusal);
+        else assert.equal(review.error, 'package_review_changed');
+        assert.equal(review.token, undefined);
+      }
+      assert.ok(interrupted);
+      assert.equal(h.sfi().maps().reviewTokens.has(id), false);
+    } finally {
+      if (change === 'reading' || change === 'transfer') h.sfi().maps().transferBlocks.delete(id);
+      globalThis.__crateSfiDuringIssue = null;
+    }
+  });
+}
+
+test('Figma-only Review tolerates a watcher observation but refuses an edited Included row', async () => {
+  const { api, id } = await largePhotoReview();
+  const file = path.join(h.TEST_HOME, 'observed.png');
+  fs.writeFileSync(file, png('observation', 8));
+  const entry = { path: file, source: 'lsof', name: path.basename(file), ext: '.png' };
+  let recorded = false;
+  const start = api.requests.length;
+  globalThis.__crateSfiDuringIssue = () => {
+    h.sfi().mutate(id, project => {
+      const classification = classifyLiveObservedFile(project, entry, {
+        forcePending: true, reason: 'app-file-observed', captureReason: 'app-file-observed', appFamily: 'generic',
+      });
+      recorded = h.sfi().recordEvidence(project, entry, classification);
+    });
+  };
+  try {
+    const review = await callIpcRaw('projects:prepare-package-review', id);
+    assert.ok(recorded);
+    assert.ok(review.token, review.error);
+    exact(review.files.map(row => row.name), names(api, api.expected(1)), 'unchanged Included files');
+    await callIpcRaw('projects:package-review-closed', id, review.token);
+
+    globalThis.__crateSfiDuringIssue = () => {
+      h.sfi().mutate(id, project => { project.files[0].name += ' edited'; });
+    };
+    const changed = await callIpcRaw('projects:prepare-package-review', id);
+    assert.equal(changed.error, 'package_review_changed');
+    assert.equal(changed.token, undefined);
+    assert.equal(h.sfi().maps().reviewTokens.has(id), false);
+    assert.equal(api.requests.length, start);
+  } finally { globalThis.__crateSfiDuringIssue = null; }
+});
+
+test('Figma-only Review compares a file replaced before presentation to the original manifest', async () => {
+  const { id } = await largePhotoReview();
+  const first = stored(id).files[0].path;
+  let replaced = false;
+  globalThis.__crateSfiBeforeIssue = () => {
+    fs.writeFileSync(first, png('replacement before presentation', 8));
+    replaced = true;
+  };
+  try {
+    const review = await callIpcRaw('projects:prepare-package-review', id);
+    assert.ok(replaced);
+    assert.equal(review.error, 'package_review_changed');
+    assert.equal(review.token, undefined);
+    assert.equal(h.sfi().maps().reviewTokens.has(id), false);
+  } finally { globalThis.__crateSfiBeforeIssue = null; }
+});
+
+test('Figma-only Review bounds concurrent file work and refuses a late replacement', async () => {
+  const { id } = await largePhotoReview();
+  const files = stored(id).files;
+  const paths = new Set(files.map(file => file.path));
+  const last = files.at(-1).path;
+  const original = fs.promises.lstat;
+  let active = 0, peak = 0, started = 0;
+  fs.promises.lstat = async function (file, ...args) {
+    if (!paths.has(file)) return original.call(this, file, ...args);
+    peak = Math.max(peak, ++active);
+    try {
+      if (++started === paths.size) fs.writeFileSync(last, png('changed during Review', 8));
+      return await original.call(this, file, ...args);
+    } finally { active--; }
+  };
+  try {
+    const review = await callIpcRaw('projects:prepare-package-review', id);
+    assert.equal(review.token, undefined);
+    assert.equal(review.error, 'package_review_changed');
+    assert.equal(started, paths.size);
+    assert.ok(peak <= 64, 'all photo checks were queued together');
+    assert.equal(h.sfi().maps().reviewTokens.has(id), false);
+  } finally { fs.promises.lstat = original; }
+});
+
+test('Figma-only Review signatures avoid path lookups without bypassing scoped files', async () => {
+  const api = fixture();
+  const id = await baseline(api, 1);
+  const project = structuredClone(stored(id));
+  const { getPackageSelectionInputSignature: signature, getIllustratorScopedProjectView: view,
+    getIllustratorActivationScope, normalizeTrackedFilePath } = signatureTools;
+
+  function check(input, reviewed, expectLookups) {
+    const expected = signature(input, reviewed, view(input));
+    assert.ok(expected);
+    const counter = { count: 0 };
+    const previous = normalizeTrackedFilePath.realpathCounter;
+    normalizeTrackedFilePath.realpathCounter = counter;
+    try {
+      assert.equal(signature(input, reviewed), expected);
+    } finally {
+      normalizeTrackedFilePath.realpathCounter = previous;
+    }
+    assert.equal(counter.count > 0, expectLookups, 'path lookups while computing the signature');
+    return expected;
+  }
+
+  check(project, false, false);
+  const original = check(project, true, false);
+  const [first, ...rest] = project.files;
+  const withoutFirst = { ...project, files: rest };
+  assert.equal(signature(project, true, withoutFirst), signature(withoutFirst, true));
+  first.name += ' edited';
+  assert.notEqual(check(project, true, false), original);
+  check({ ...project, pendingFiles: [first] }, true, true);
+  for (const change of [{ source: 'manual-browse' }, { captureEvidence: { appFamily: 'illustrator' } },
+    { assetBaselineSourcePath: path.join(h.TEST_HOME, 'missing.ai') }]) {
+    check({ ...project, files: [{ ...first, ...change }, ...rest] }, true, true);
+  }
+  const scope = getIllustratorActivationScope(id);
+  const hidden = normalizeTrackedFilePath(first.path);
+  const mixed = { ...project, files: [{ ...first, source: 'ai-linked', captureEvidence: { appFamily: 'illustrator' } }, ...rest] };
+  for (const paths of [scope.excludedLinkedPaths, scope.baselineDocumentPaths]) {
+    assert.equal(paths.has(hidden), false);
+    paths.add(hidden);
+    try {
+      assert.ok(view(project).files.some(file => file.path === first.path), 'Figma owns this photo independently');
+      assert.ok(!view(mixed).files.some(file => file.path === first.path), 'Illustrator excluded this link');
+      check(project, true, true);
+      check(mixed, true, true);
+    } finally {
+      paths.delete(hidden);
+    }
+  }
+  await checkPackage(id, api, api.expected(1));
+});
 
 for (const n of [0, 1]) {
   for (const depth of [false, true]) {

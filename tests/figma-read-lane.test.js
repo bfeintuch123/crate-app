@@ -1885,7 +1885,7 @@ test('structural round: provisional first-import rows are decided by a record on
   // transfer message when one is set, else "still reading"; never a token.
   // PR #385: plus a Package click's blocked incomplete first import.
   // Correction 1 (F5): then the one main-side predicate, before any token.
-  assert.match(issue, /if \(hasProvisionalFigmaImportRows\(manifest\.project\) \|\|\s*hasProvisionalFigmaImportRows\(getProjectByIdFast\(projectId\)\) \|\|\s*isFigmaFirstImportSubsetBlocked\(getProjectByIdFast\(projectId\)\)\) \{[\s\S]{0,300}?return \{ error: figmaPackageTransferBlocks\.get\(projectId\) \|\| FIGMA_STILL_READING_ERROR \};\s*\}\s*(?:\/\/[^\n]*\n\s*)*const figmaFirstImportRefusal = getFigmaFirstImportReviewRefusal\(getProjectByIdFast\(projectId\)\);\s*if \(figmaFirstImportRefusal\) return figmaFirstImportRefusal;\s*cleanExpiredPackageReviewTokens\(\);/);
+  assert.match(issue, /const issuanceProject = getProjectByIdFast\(projectId\);\s*if \(hasProvisionalFigmaImportRows\(manifest\.project\) \|\|\s*hasProvisionalFigmaImportRows\(issuanceProject\) \|\|\s*isFigmaFirstImportSubsetBlocked\(issuanceProject\)\) \{[\s\S]{0,300}?return \{ error: figmaPackageTransferBlocks\.get\(projectId\) \|\| FIGMA_STILL_READING_ERROR \};\s*\}\s*(?:\/\/[^\n]*\n\s*)*const figmaFirstImportRefusal = getFigmaFirstImportReviewRefusal\(issuanceProject\);\s*if \(figmaFirstImportRefusal\) return figmaFirstImportRefusal;\s*cleanExpiredPackageReviewTokens\(\);/);
   // Prepare and projects:package refuse through the same predicate, before
   // any review is built or any package is written.
   const handlerSource = (channel) => {
@@ -1894,7 +1894,8 @@ test('structural round: provisional first-import rows are decided by a record on
     return MAIN.slice(start, MAIN.indexOf('\nregisterTrustedIpcHandler(', start + 1));
   };
   const prepare = handlerSource('projects:prepare-package-review');
-  assert.match(prepare, /const figmaFirstImportRefusal = getFigmaFirstImportReviewRefusal\(getProjectByIdFast\(projectId\), reviewWait\);\s*if \(figmaFirstImportRefusal\) \{[^{}]*return figmaFirstImportRefusal;\s*\}/);
+  assert.match(prepare, /let initialProject = getProjectByIdFast\(projectId\);\s*if \(Number\.isSafeInteger\(initialProject\?\.figmaFirstImportEffectsPendingAt\)\) \{\s*completeFigmaFirstImportDecisionEffects\(projectId\);\s*initialProject = getProjectByIdFast\(projectId\);/);
+  assert.match(prepare, /const figmaFirstImportRefusal = getFigmaFirstImportReviewRefusal\(initialProject, reviewWait\);\s*if \(figmaFirstImportRefusal\) \{[^{}]*return figmaFirstImportRefusal;\s*\}/);
   assert.ok(prepare.indexOf('getFigmaFirstImportReviewRefusal(') < prepare.indexOf('capturePackageReviewAuthorization()'),
     'prepare refuses before it builds a review');
   const settledCheck = prepare.indexOf('getFigmaFirstImportReviewRefusal(getProjectByIdFast(projectId))');

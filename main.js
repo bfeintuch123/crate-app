@@ -1161,7 +1161,7 @@ function normalizeTrackedFilePath(filePath, watcherPaths = null) {
   if (typeof filePath !== 'string' || filePath.trim() === '') return '';
   const memo = normalizeTrackedFilePath.turnMemo;
   if (memo && memo.has(filePath)) return memo.get(filePath);
-  // Only synchronous staging passes supply this map. Keep the exact raw
+  // Only synchronous passes supply this map. Keep the exact raw
   // spelling as the key, and retry failed lookups (a volume may reappear).
   // Array.map also calls this function directly, with an index as argument 2.
   const paths = watcherPaths instanceof Map ? watcherPaths : null;
@@ -16787,16 +16787,19 @@ const FIGMA_COMMIT_RETRY_BACKOFF_MS = 1000;
 const figmaPendingCommits = new Map(); // projectId -> outcome
 const figmaCommitInProgress = new Set();
 const figmaCommitRetryTimers = new Map(); // projectId -> { timerId, at }
-const packageReviewPreparing = new Map(); // projectId -> depth
+const packageReviewPreparing = new Map();
 
+// All prepares hold back Figma commits. Only the latest may replace the
+// project's token, even if it finishes while an older prepare is suspended.
 function beginPackageReviewPreparing(projectId) {
-  packageReviewPreparing.set(projectId, (packageReviewPreparing.get(projectId) || 0) + 1);
+  const request = { depth: (packageReviewPreparing.get(projectId)?.depth || 0) + 1 };
+  packageReviewPreparing.set(projectId, request);
+  return () => packageReviewPreparing.get(projectId) === request;
 }
 
 function endPackageReviewPreparing(projectId) {
-  const depth = (packageReviewPreparing.get(projectId) || 0) - 1;
-  if (depth > 0) packageReviewPreparing.set(projectId, depth);
-  else packageReviewPreparing.delete(projectId);
+  const latest = packageReviewPreparing.get(projectId);
+  if (latest && --latest.depth === 0) packageReviewPreparing.delete(projectId);
   retryPendingFigmaCommits(projectId);
 }
 
@@ -16813,7 +16816,7 @@ function getOpenPackageReviewSnapshot(projectId, now = Date.now()) {
 // the commit's writes.
 function isFigmaCommitBlockedByPackage(projectId, now = Date.now()) {
   if (scanInFlight.has(projectId) || packageInFlight) return true;
-  if ((packageReviewPreparing.get(projectId) || 0) > 0) return true;
+  if (packageReviewPreparing.has(projectId)) return true;
   const coordinator = watcherCoordinators.get(projectId);
   if (coordinator && coordinator.snapshot(projectId).packageScanActive) return true;
   return !!getOpenPackageReviewSnapshot(projectId, now);
@@ -22403,7 +22406,7 @@ function getFigmaFirstImportStartRefusal(projectId, project, { ignoreRun = null 
   if (isFigmaScopeUpdatePending(projectId)) return { outcome: 'refused', reason: 'link-updating' };
   const retryAt = getFigmaRateLimitRetryAt(projectId, project);
   if (retryAt > Date.now()) return { outcome: 'refused', reason: 'rate-limited', retryAt };
-  if (scanInFlight.has(projectId) || (packageReviewPreparing.get(projectId) || 0) > 0 ||
+  if (scanInFlight.has(projectId) || packageReviewPreparing.has(projectId) ||
       (packageInFlight && packageInFlightProjectId === projectId)) {
     return { outcome: 'refused', reason: 'package-in-progress' };
   }
@@ -40332,8 +40335,10 @@ function findEmbeddedPsdLinkedFileMatch(file, linkedFiles) {
 // Use the owners' lifetimes, not the replaceable source lease or a snapshot
 // of its promise. In particular the inner workingSourceScanOperations entry
 // survives a bounded scan's timeout/cancellation until its work settles.
-function hasActivePackageInputMutation(projectId, { preScan = false, pendingReviewDeckKeys = null } = {}) {
-  const refresh = psInProgressEntries.get(projectId);
+function hasActivePackageInputMutation(projectId, {
+  preScan = false, pendingReviewDeckKeys = null, includeLiveAppPoll = true,
+} = {}) {
+  const refresh = includeLiveAppPoll && psInProgressEntries.get(projectId);
   if ((refresh && !(preScan && refresh.awaitingRecoveryRead)) || workingFileChoiceOperations.has(projectId) ||
       (activeAddFilesOperations.has(projectId) && !pendingNativeAddFilesPickers.has(projectId))) return true;
   for (const operation of workingSourceScanOperations) {
@@ -40358,17 +40363,18 @@ function hasActivePackageInputMutation(projectId, { preScan = false, pendingRevi
 
 // Background Figma reads only hold the drain during their short commit.
 // A Package click's own read is part of its pre-scan (scanInFlight).
-function hasInFlightPackageInputScan(projectId, pendingReviewDeckKeys = null) {
+function hasInFlightPackageInputScan(projectId, options) {
   return scanInFlight.has(projectId) ||
     hasInFlightAssetBaselineScan(projectId) ||
     figmaCommitInProgress.has(projectId) ||
-    (typeof hasActivePackageInputMutation === 'function' && hasActivePackageInputMutation(projectId, { pendingReviewDeckKeys }));
+    (typeof hasActivePackageInputMutation === 'function' && hasActivePackageInputMutation(projectId, options));
 }
 
 async function waitForPackageInputScans(projectId, timeoutMs = PACKAGE_SCAN_WAIT_TIMEOUT_MS, review = null) {
   let deadlineAt = Date.now() + timeoutMs;
   let privateOwner = null;
-  while (hasInFlightPackageInputScan(projectId, review?.pendingReviewDeckKeys) || review?.figmaPending?.() ||
+  while (hasInFlightPackageInputScan(projectId, { pendingReviewDeckKeys: review?.pendingReviewDeckKeys }) ||
+      review?.figmaPending?.() ||
       (privateOwner && (figmaPostScanHandoffs.has(projectId) || figmaHydrationRuns.has(projectId)))) {
     // Review can report an existing refusal without waiting for cleanup.
     // A pre-scan still settling retains precedence, even after its deadline.
@@ -40499,7 +40505,9 @@ function getPackageReviewSourceFingerprint(sourcePath, options = null) {
   }
 }
 
-function getPackageReviewManifestEntry(file) {
+function getPackageReviewManifestEntry(file, options = null) {
+  // Also used as an Array.map callback, where the second argument is an index.
+  const pathOf = options?.pathOf || normalizeTrackedFilePath;
   const embeddedPsd = isScanOnSaveEmbeddedPsdFile(file);
   const sourcePath = embeddedPsd ? (file.parentPsd || file.path) : file && file.path;
   const displayName = getPackageFileDisplayName(file);
@@ -40507,13 +40515,13 @@ function getPackageReviewManifestEntry(file) {
   const identity = embeddedPsd
     ? {
         kind: 'embedded-psd',
-        parentPath: normalizeTrackedFilePath(sourcePath),
+        parentPath: pathOf(sourcePath),
         embeddedIndex: Number.isInteger(file.embeddedIndex) ? file.embeddedIndex : null,
         embeddedOriginalName: typeof file.embeddedOriginalName === 'string' ? file.embeddedOriginalName : '',
         outputName: displayName,
       }
     : (typeof sourcePath === 'string' && sourcePath.trim()
-      ? { kind: 'file', normalizedPath: normalizeTrackedFilePath(sourcePath) }
+      ? { kind: 'file', normalizedPath: pathOf(sourcePath) }
       : {
           kind: 'virtual',
           source: getFileCaptureSource(file) || 'unknown',
@@ -40523,7 +40531,7 @@ function getPackageReviewManifestEntry(file) {
 
   return {
     identity,
-    sourceFingerprint: getPackageReviewSourceFingerprint(sourcePath),
+    sourceFingerprint: getPackageReviewSourceFingerprint(sourcePath, options),
     displayName,
     ext,
     embedded: embeddedPsd,
@@ -42229,11 +42237,29 @@ function getReviewedPackageFolderName(project, packageSettings, now = new Date()
   );
 }
 
+function hasOnlyFigmaPackageFiles(project, scope) {
+  if (!Array.isArray(project.files) || !project.files.length) return false;
+  if (project.pendingFiles != null && !Array.isArray(project.pendingFiles)) return false;
+  if (scope && (scope.baselineDocumentPaths.size || scope.excludedLinkedPaths.size)) return false;
+  for (const file of project.files) {
+    if (file?.source !== 'figma-auto' || typeof file.assetBaselineSourcePath === 'string' ||
+        getExplicitCaptureAppFamily(file) !== 'figma') return false;
+  }
+  return true;
+}
+
+// Needs Review rows can affect Illustrator scope. When present, compute the
+// full scoped view before comparing the package inputs.
+function canUseFigmaFilesForPackageSignature(project, scope) {
+  return !project.pendingFiles?.length && hasOnlyFigmaPackageFiles(project, scope);
+}
+
 function getPackageSelectionInputSignature(project, reviewedSemantics = false, scopedProjectOverride = null) {
   if (!project) return null;
-  const scopedProject = scopedProjectOverride || getIllustratorScopedProjectView(project);
-  if (!scopedProject) return null;
   const illustratorScope = getIllustratorActivationScope(project.id);
+  const scopedProject = scopedProjectOverride || (canUseFigmaFilesForPackageSignature(project, illustratorScope)
+    ? project : getIllustratorScopedProjectView(project));
+  if (!scopedProject) return null;
   const acceptedPendingNodeIds = (project.provenance?.observations || [])
     .filter(observation => observation?.observer?.method === 'projects:accept-pending')
     .map(observation => observation.objectNodeId)
@@ -42378,14 +42404,115 @@ function getMismatchedPsdOutputEntries(project, files, entries) {
   return mismatched;
 }
 
+// A poll can add a Needs Review row between batches without changing any
+// Included photo. Let the scoped signature decide whether the inputs changed.
+function canContinueFigmaPhotoReview(project) {
+  return hasOnlyFigmaPackageFiles(project, getIllustratorActivationScope(project.id)) &&
+    project.files.every(file => !isWorkingSourceFile(file) && !linkedFigmaRenderId(project, file));
+}
+
+function isFigmaPhotoList(project) {
+  return !project.pendingFiles?.length && canContinueFigmaPhotoReview(project);
+}
+
+// Each group takes fresh parent and path readings. A later pass compares
+// every fingerprint again, including a synchronous check before returning.
+async function readFigmaReviewEntries(files, work) {
+  const entries = [];
+  const groupSize = 512;
+  for (let i = 0; i < files.length; i += groupSize) {
+    if (!await work.next()) return null;
+    const paths = new Map();
+    const options = { parentCache: new Map(), pathOf: raw => normalizeTrackedFilePath(raw, paths) };
+    for (let j = i; j < Math.min(i + groupSize, files.length); j++) {
+      entries.push(getPackageReviewManifestEntry(files[j], options));
+    }
+  }
+  return entries;
+}
+
+// An unchanged SQLite revision identifies the same stored JSON, even
+// across rollbacks. Never reuse live scope, authorization or disk facts.
+function unchangedReviewProject(project) {
+  const source = store;
+  const revision = source?.getProjectRevisionById?.(project.id);
+  if (!Number.isSafeInteger(revision)) return null;
+  return () => source === store && source.getProjectRevisionById(project.id) === revision ? project : null;
+}
+
+// Only the interactive Review can yield here. Package rebuilds the same
+// manifest during publication and must keep its own ordering and checks.
+function largeFigmaReviewWork(project, isLatest, authorization) {
+  const { id: projectId, name } = project;
+  const scope = getFigmaScopeRevision(projectId);
+  const connection = figmaConnectionGeneration;
+  const checks = figmaPackageAssetChecks.get(projectId);
+  const activation = watchingActivationTokens.get(projectId);
+  const sequence = watchingActivationSequence;
+  // A background observation can advance SQLite's revision without changing
+  // the package. Check the actual inputs once per new revision. The project
+  // name also matters for the output folder and is outside the signature.
+  const reviewStore = store;
+  let revision = reviewStore?.getProjectRevisionById?.(projectId);
+  const signature = Number.isSafeInteger(revision) ? getPackageSelectionInputSignature(project) : null;
+  function selectionCurrent() {
+    const nextRevision = store?.getProjectRevisionById?.(projectId);
+    if (nextRevision === revision) return true;
+    if (!Number.isSafeInteger(nextRevision) || !signature) return false;
+    const latest = getProjectByIdFast(projectId);
+    if (!latest || latest.name !== name || !canContinueFigmaPhotoReview(latest) ||
+        getPackageSelectionInputSignature(latest) !== signature) return false;
+    revision = nextRevision;
+    return true;
+  }
+  const ownsRequest = () => isLatest() && store === reviewStore && isPackageReviewAuthorizationCurrent(authorization);
+  // The initial drain and publication still wait for live apps. A poll
+  // starting between batches need not stop Review. The selection and
+  // final manifest checks cover any package inputs it changes.
+  const current = () => ownsRequest() &&
+    getFigmaScopeRevision(projectId) === scope && figmaConnectionGeneration === connection &&
+    figmaPackageAssetChecks.get(projectId) === checks && watchingActivationSequence === sequence &&
+    watchingActivationTokens.get(projectId) === activation &&
+    !packageInFlight && !hasInFlightPackageInputScan(projectId, { includeLiveAppPoll: false }) &&
+    !incompletePackageScans.has(projectId) && !figmaFirstImportRuns.has(projectId) &&
+    !figmaPostScanHandoffs.has(projectId) && !figmaHydrationRuns.has(projectId) && selectionCurrent();
+
+  // Only the latest authorized request can look up why its work stopped.
+  function interrupted() {
+    const changed = { error: 'package_review_changed' };
+    if (!ownsRequest()) return changed;
+    if (packageInFlight) return { error: 'package_in_flight' };
+    if (figmaHydrationRuns.has(projectId) && !figmaFirstImportRuns.has(projectId)) return figmaStillReadingResult(0);
+    const latest = getProjectByIdFast(projectId);
+    const refusal = getFigmaFirstImportReviewRefusal(latest);
+    if (refusal) return refusal;
+    if (hasProvisionalFigmaImportRows(latest) || isFigmaFirstImportSubsetBlocked(latest)) {
+      return { error: figmaPackageTransferBlocks.get(projectId) || FIGMA_STILL_READING_ERROR };
+    }
+    return changed;
+  }
+  return {
+    current,
+    interrupted,
+    firstRead: unchangedReviewProject(project),
+    async next() {
+      await new Promise(resolve => setImmediate(resolve));
+      return current();
+    },
+  };
+}
+
 async function buildCanonicalPackageReviewManifest(projectId, {
+  work = null,
   pendingReviewDeckKeys = null,
   actionProofHandoff = null,
   invocationProofEntries = null,
 } = {}) {
   const accountAuthorization = capturePackageReviewAuthorization();
-  await refreshWorkingSourceLocators(projectId);
-  const reviewOperation = captureProjectOperation(projectId);
+  // Locator refresh only operates on local working files. The photo path
+  // rechecks that none were added before processing this attempt.
+  if (!work) await refreshWorkingSourceLocators(projectId);
+  let reviewOperation = work ? null : captureProjectOperation(projectId);
   const retainedProofEntries = invocationProofEntries instanceof Map
     ? invocationProofEntries
     : new Map(actionProofHandoff instanceof Map ? actionProofHandoff : []);
@@ -42396,7 +42523,8 @@ async function buildCanonicalPackageReviewManifest(projectId, {
   }
   try {
   for (let attempt = 0; attempt < 4; attempt++) {
-    let project = getProjectByIdFast(projectId);
+    let project = work?.firstRead?.() || getProjectByIdFast(projectId);
+    if (work) work.firstRead = null;
     if (!project) return { error: 'not_found' };
     if (projectHasUnresolvedLocalAssetBaseline(project)) {
       return { error: 'asset_baseline_scan_incomplete' };
@@ -42406,7 +42534,13 @@ async function buildCanonicalPackageReviewManifest(projectId, {
     }
     const verifiedDeterministicUnavailable = new Map();
     const verifiedCurrentProofs = new Map();
-    if (!hasWorkingSourceSelectionState(project) && reviewOperation) {
+    if (work && !canContinueFigmaPhotoReview(project)) return { error: 'package_review_changed' };
+    // Skip the extra reads only when the same legacy proof selector finds
+    // nothing to refresh on this fresh project, before any intervening await.
+    const needsProof = !hasWorkingSourceSelectionState(project) &&
+      (!work || getProofDependentLegacyPsdFiles(project, { requireActiveHiddenOwner: true }).length);
+    if (work && needsProof) reviewOperation ||= captureProjectOperation(projectId);
+    if (needsProof && reviewOperation) {
       const proofRefresh = await refreshProofDependentLegacyPsdsForReview(
         projectId,
         reviewOperation,
@@ -42420,6 +42554,7 @@ async function buildCanonicalPackageReviewManifest(projectId, {
       project = getProjectByIdFast(projectId);
       if (!project) return { error: 'not_found' };
     }
+    if (work && !await work.next()) return { error: 'package_review_changed' };
     const summaries = typeof primePsdReview === 'function'
       ? await primePsdReview(project.files || [], () => isPackageReviewAuthorizationCurrent(accountAuthorization)) : null;
     const inputSignature = getPackageSelectionInputSignature(project);
@@ -42428,7 +42563,18 @@ async function buildCanonicalPackageReviewManifest(projectId, {
     const packageSettingsKey = JSON.stringify(packageSettings);
     if (!inputSignature) return { error: 'package_review_unavailable' };
 
-    const selected = await selectProjectFilesForPackaging(project);
+    if (work && !await work.next()) return { error: 'package_review_changed' };
+    // Both verification and scope projection are no-ops for a plain photo
+    // list with no working-source state or Photoshop files. Run the same
+    // selection and membership logic, including all exclusions.
+    const plainPhotos = work && !hasWorkingSourceSelectionState(project) &&
+      !project.workingSourceRecoveryGuards && !project.workingSourceRecoveryHistory &&
+      !project.files.some(file => ['.psd', '.psb'].includes(path.extname(file.path || '').toLowerCase())) &&
+      isFigmaPhotoList(project);
+    const selected = await (plainPhotos
+      ? selectProjectFilesForPackagingSnapshot(project, { scopedProject: project })
+      : selectProjectFilesForPackaging(project));
+    if (work && !await work.next()) return { error: 'package_review_changed' };
     const currentProject = getProjectByIdFast(projectId);
     if (!currentProject) return { error: 'not_found' };
     if (inputSignature !== getPackageSelectionInputSignature(currentProject)) continue;
@@ -42452,9 +42598,12 @@ async function buildCanonicalPackageReviewManifest(projectId, {
     if (sourceContinuation.candidates.length) {
       return { error: 'working_source_continuation_choice_required', projectId: currentProject.id, sourceContinuation };
     }
-    const entries = files.map(getPackageReviewManifestEntry);
+    const entries = work ? await readFigmaReviewEntries(files, work) : files.map(getPackageReviewManifestEntry);
+    if (!entries || (work && !await work.next())) return { error: 'package_review_changed' };
     const proofSources = captureProofDependentLegacyPsdSources(currentProject);
-    const membership = getWorkingSourceMembership(currentProject, files);
+    const membership = getWorkingSourceMembership(currentProject, files,
+      work && canUseFigmaFilesForPackageSignature(currentProject, getIllustratorActivationScope(projectId))
+        ? { scopedProject: currentProject } : null);
     bindEmbeddedPsdPackageReviewResources(files, entries, summaries);
     const entryStatuses = entries.map(getPackageReviewEntryStatus);
     // A font row that is missing or changed is skipped and reported by the
@@ -42497,6 +42646,7 @@ async function buildCanonicalPackageReviewManifest(projectId, {
           : 'Crate is still checking this presentation. It cannot carry your earlier Include or Exclude to changed media. Open Package Review again when the check finishes.',
       };
     }
+    if (work && !await work.next()) return { error: 'package_review_changed' };
     const unavailableOutputs = getUnsatisfiedWorkingPsdOutputEntries(currentProject, membership, files, entries);
     for (const index of getMismatchedPsdOutputEntries(currentProject, files, entries)) unavailableOutputs.add(index);
     if (unavailableOutputs.size > 0) return {
@@ -42516,6 +42666,7 @@ async function buildCanonicalPackageReviewManifest(projectId, {
     };
     let plan;
     const presentationMediaByEntry = new Map();
+    if (work && !await work.next()) return { error: 'package_review_changed' };
     const fontReview = evaluateFontHandoff(currentProject, files);
     try {
       plan = await buildAuthoritativePackagePlan(
@@ -42555,10 +42706,12 @@ async function buildCanonicalPackageReviewManifest(projectId, {
       reviewedInputSignature, reviewedSettingsKey: packageSettingsKey, materializable: false,
       packageMessage: 'A presentation changed while Crate was not capturing it, and Crate could not list its new media. Open Package Review again; Crate lists them so you can choose Include or Exclude for each.',
     };
+    if (work && !await work.next()) return { error: 'package_review_changed' };
     const finalProject = getProjectByIdFast(projectId);
     if (!finalProject || inputSignature !== getPackageSelectionInputSignature(finalProject)) continue;
     if (packageSettingsKey !== JSON.stringify(getRelevantPackageReviewSettings())) continue;
-    const finalEntries = files.map(getPackageReviewManifestEntry);
+    const finalEntries = work ? await readFigmaReviewEntries(files, work) : files.map(getPackageReviewManifestEntry);
+    if (!finalEntries) return { error: 'package_review_changed' };
     bindEmbeddedPsdPackageReviewResources(files, finalEntries, summaries);
     if (!packageReviewFingerprintsMatch(entries, finalEntries)) continue;
     const finalProofSources = captureProofDependentLegacyPsdSources(finalProject);
@@ -42662,7 +42815,9 @@ function isPackageReviewAuthorizationCurrent(authorization) {
 }
 
 function getPackageReviewEntryFolder(plan, entryIndex) {
-  const reviewedSource = plan.reviewedSourceInputs.find(item => item.entryIndex === entryIndex);
+  const indexed = plan.reviewedSourceInputs[entryIndex];
+  const reviewedSource = indexed?.entryIndex === entryIndex
+    ? indexed : plan.reviewedSourceInputs.find(item => item.entryIndex === entryIndex);
   let relativePath = reviewedSource?.relativePath || null;
   if (!relativePath) {
     const derivedOutput = plan.deterministicDerivedOutputs
@@ -42676,12 +42831,58 @@ function getPackageReviewEntryFolder(plan, entryIndex) {
   return directory && directory !== '.' ? directory : 'Package root';
 }
 
-async function issuePackageReviewSnapshot(projectId, manifest, destinationBinding = null) {
+// Resolve paths once within this synchronous phase. Always start over
+// after presentation, including a fresh read of each file and its parent.
+function reviewDiskInputs(project, manifest, exclusionContext, work) {
+  const { files, entries } = manifest;
+  const paths = new Map();
+  const pathOf = work ? raw => normalizeTrackedFilePath(raw, paths) : null;
+  const scopedProject = work && canUseFigmaFilesForPackageSignature(project, getIllustratorActivationScope(project.id))
+    ? project : null;
+  const membership = getWorkingSourceMembership(project, files, { pathOf, scopedProject, exclusionContext });
+  // With one ordinary source per entry and no extra dependencies, the
+  // manifest itself is the common reference for both disk checks. Compare
+  // each reading immediately instead of serializing the entire list twice.
+  if (work && !membership.requiredByPath.size && entries.length === files.length &&
+      entries.every((entry, i) => !entry.embedded && typeof files[i].path === 'string' && path.isAbsolute(files[i].path))) {
+    const options = { parentCache: new Map(), pathOf };
+    const matches = entries.every((entry, i) => packageReviewFingerprintsMatch(
+      entry.sourceFingerprint, getPackageReviewSourceFingerprint(files[i].path, options)));
+    const diskInput = matches ? JSON.stringify({
+      facts: [...membership.facts], counts: membership.counts, blocked: membership.blocked,
+    }) : null;
+    return { membership, diskInput, scopedProject, comparedEntries: true };
+  }
+  const diskInput = captureWorkingSourcePresentationDiskInput(files, membership, pathOf);
+  return { membership, diskInput, scopedProject, comparedEntries: false };
+}
+
+async function presentFigmaReviewFiles(manifest, membership, attribution, exclusionContext, work, formatRow) {
+  const options = { exclusionContext, figmaSourceIdentityCache: new Map() };
+  const present = file => createRendererFilePresentation(manifest.project, file, membership, attribution, options);
+
+  // Use a private batch, so overlapping Reviews never wait on each other's slots.
+  const rows = [];
+  const batchSize = 64;
+  for (let i = 0; i < manifest.files.length; i += batchSize) {
+    if (!await work.next()) return null;
+    const batch = manifest.files.slice(i, i + batchSize);
+    const presentations = await Promise.all(batch.map(present));
+    for (const [offset, presentation] of presentations.entries()) {
+      rows.push(formatRow(presentation, i + offset));
+    }
+  }
+  return rows;
+}
+
+async function issuePackageReviewSnapshot(projectId, manifest, destinationBinding = null, preparation = null) {
+  const { isLatest, work } = preparation || {};
   if (!manifest.materializable || !manifest.plan || !manifest.manifestKey) {
     throw new Error('Cannot issue an unmaterializable package review');
   }
   const accountAuthorization = manifest.accountAuthorization;
-  if (!isPackageReviewAuthorizationCurrent(accountAuthorization)) return { error: 'package_review_changed' };
+  if (isLatest?.() === false || !isPackageReviewAuthorizationCurrent(accountAuthorization)) return { error: 'package_review_changed' };
+  if (work && !work.current()) return work.interrupted();
   // Structural round (Bryant, 2026-12-03): every review token is issued
   // here, and provisional rows of a first Figma import never authorize one,
   // however that import ended (running, yielding before its tail, paused,
@@ -42689,16 +42890,17 @@ async function issuePackageReviewSnapshot(projectId, manifest, destinationBindin
   // hasProvisionalFigmaImportRows): the state the manifest was built from and
   // the state now are both checked.  A first scan that reached its tail
   // without a complete snapshot left no record (v2.4.x behaviour).
+  const issuanceProject = getProjectByIdFast(projectId);
   if (hasProvisionalFigmaImportRows(manifest.project) ||
-      hasProvisionalFigmaImportRows(getProjectByIdFast(projectId)) ||
-      isFigmaFirstImportSubsetBlocked(getProjectByIdFast(projectId))) {
+      hasProvisionalFigmaImportRows(issuanceProject) ||
+      isFigmaFirstImportSubsetBlocked(issuanceProject)) {
     // Follow-up round (Astra r5 High 4): after a package scan that could not
     // read everything, its own message (the package would be refused for it
     // anyway); otherwise Crate is still reading the file.
     return { error: figmaPackageTransferBlocks.get(projectId) || FIGMA_STILL_READING_ERROR };
   }
   // Correction 1 (F5): the same predicate as prepare and projects:package.
-  const figmaFirstImportRefusal = getFigmaFirstImportReviewRefusal(getProjectByIdFast(projectId));
+  const figmaFirstImportRefusal = getFigmaFirstImportReviewRefusal(issuanceProject);
   if (figmaFirstImportRefusal) return figmaFirstImportRefusal;
   cleanExpiredPackageReviewTokens();
   invalidatePackageReviewForProject(projectId);
@@ -42712,34 +42914,58 @@ async function issuePackageReviewSnapshot(projectId, manifest, destinationBindin
   };
   packageReviewSnapshots.set(token, snapshot);
   currentPackageReviewTokenByProject.set(projectId, token);
+  const issuanceRead = work && issuanceProject ? unchangedReviewProject(issuanceProject) : null;
   const inputSignature = manifest.reviewedInputSignature;
   const settingsKey = manifest.reviewedSettingsKey;
   // One list of excluded images for the whole response. Without it every file
   // builds its own from every excluded file. The check after the await below
   // starts from the disk again.
   const exclusionContext = createAssetReviewExclusionContext(manifest.project);
-  const membership = getWorkingSourceMembership(manifest.project, manifest.files, { exclusionContext });
-  const diskInput = captureWorkingSourcePresentationDiskInput(manifest.files, membership);
-  const attribution = getCurrentWorkingFileAttribution(manifest.project);
-  const presentations = await Promise.all(
-    manifest.files.map(file => createRendererFilePresentation(manifest.project, file, membership, attribution, { exclusionContext }))
-  );
-  const currentProject = getProjectByIdFast(projectId);
-  const diskCurrent = currentProject && diskInput === captureWorkingSourcePresentationDiskInput(manifest.files,
-    getWorkingSourceMembership(currentProject, manifest.files)) && manifest.entries.every((entry, index) =>
-      packageReviewFingerprintsMatch(entry.sourceFingerprint, getPackageReviewManifestEntry(manifest.files[index]).sourceFingerprint)) &&
+  const { membership, diskInput, scopedProject, comparedEntries } = reviewDiskInputs(manifest.project, manifest, exclusionContext, work);
+  const attribution = getCurrentWorkingFileAttribution(manifest.project, scopedProject);
+  // Build display rows in the same batches as the photo presentations so
+  // formatting thousands of rows does not extend the final disk check.
+  function formatRow(presentation, index) {
+    if (isGatedFontFile(manifest.files[index])) return null;
+    const entry = manifest.entries[index];
+    return {
+      ...presentation,
+      projectRole: hasWorkingSourceSelectionState(manifest.project)
+        ? presentation.effectiveRole : presentation.projectRole,
+      name: entry.displayName,
+      ext: entry.ext,
+      embedded: entry.embedded,
+      packageFolder: getPackageReviewEntryFolder(manifest.plan, index),
+      status: 'ready',
+    };
+  }
+  const presentations = work
+    ? await presentFigmaReviewFiles(manifest, membership, attribution, exclusionContext, work, formatRow)
+    : await Promise.all(manifest.files.map(file =>
+      createRendererFilePresentation(manifest.project, file, membership, attribution, { exclusionContext })));
+  // Even an interrupted batch can have a specific Figma refusal. Only the
+  // latest authorized prepare may read that state on behalf of its caller.
+  const interrupted = work && (!presentations || !work.current());
+  const currentProject = !interrupted && isLatest?.() !== false && isPackageReviewAuthorizationCurrent(accountAuthorization)
+    ? issuanceRead?.() || getProjectByIdFast(projectId) : null;
+  const fresh = presentations && currentProject && reviewDiskInputs(currentProject, manifest, null, work);
+  const diskCurrent = fresh && diskInput !== null && diskInput === fresh.diskInput &&
+    comparedEntries === fresh.comparedEntries &&
+    (comparedEntries || manifest.entries.every((entry, index) => packageReviewFingerprintsMatch(
+      entry.sourceFingerprint, getPackageReviewManifestEntry(manifest.files[index]).sourceFingerprint))) &&
     (manifest.proofSources || []).every(ps =>
       packageReviewFingerprintsMatch(ps.sourceFingerprint, getPackageReviewSourceFingerprint(ps.path)));
-  // A version check can finish while the file presentations are being built.
-  const authorizationCurrent = isPackageReviewAuthorizationCurrent(accountAuthorization);
-  const figmaRefusal = authorizationCurrent && getFigmaFirstImportReviewRefusal(currentProject);
-  if (figmaRefusal || !authorizationCurrent || membership.blocked || membership.choiceReviewNames.length > 0 || !diskCurrent || !inputSignature || inputSignature !== getPackageSelectionInputSignature(currentProject, true) ||
+  const figmaRefusal = currentProject && getFigmaFirstImportReviewRefusal(currentProject);
+  if (!currentProject || figmaRefusal ||
+      membership.blocked || membership.choiceReviewNames.length > 0 || !diskCurrent ||
+      !inputSignature || inputSignature !== getPackageSelectionInputSignature(currentProject, true) ||
       settingsKey !== JSON.stringify(getRelevantPackageReviewSettings()) ||
       packageReviewSnapshots.get(token) !== snapshot || currentPackageReviewTokenByProject.get(projectId) !== token ||
       snapshot.expiresAt <= Date.now()) {
     // Retire only this response's token. A newer review may already own one.
     packageReviewSnapshots.delete(token);
     if (currentPackageReviewTokenByProject.get(projectId) === token) currentPackageReviewTokenByProject.delete(projectId);
+    if (interrupted) return work.interrupted();
     return figmaRefusal || { error: 'package_review_changed' };
   }
   const additionalMedia = manifest.plan.deterministicDerivedOutputs
@@ -42755,16 +42981,7 @@ async function issuePackageReviewSnapshot(projectId, manifest, destinationBindin
         ? 'Package root' : path.posix.dirname(output.relativePath),
       status: 'ready',
     })));
-  const ordinaryFiles = manifest.entries.map((entry, index) => ({
-    ...presentations[index],
-    projectRole: hasWorkingSourceSelectionState(manifest.project)
-      ? presentations[index].effectiveRole : presentations[index].projectRole,
-    name: entry.displayName,
-    ext: entry.ext,
-    embedded: entry.embedded,
-    packageFolder: getPackageReviewEntryFolder(manifest.plan, index),
-    status: 'ready',
-  })).filter((_, index) => !isGatedFontFile(manifest.files[index]));
+  const ordinaryFiles = (work ? presentations : presentations.map(formatRow)).filter(Boolean);
   const fonts = presentFontReview(manifest.fontReview, manifest.plan);
   // Follow-up round (route A): never a silent omission.
   const unfinishedNotice = getFigmaUnlinkedUnfinishedImportNotice(manifest.project);
@@ -42837,9 +43054,9 @@ async function createUnavailablePackageReview(projectId, manifest) {
   };
 }
 
-async function createPackageReviewResponse(projectId, manifest, destinationBinding = null) {
+async function createPackageReviewResponse(projectId, manifest, destinationBinding = null, preparation = null) {
   return manifest.materializable
-    ? await issuePackageReviewSnapshot(projectId, manifest, destinationBinding)
+    ? await issuePackageReviewSnapshot(projectId, manifest, destinationBinding, preparation)
     : await createUnavailablePackageReview(projectId, manifest);
 }
 
@@ -42884,7 +43101,7 @@ async function refreshedPackageReviewChangedResult(projectId, isCurrent = null, 
 
 registerTrustedIpcHandler('projects:prepare-package-review', async (event, projectId, outputPath, preScanProofToken) => {
   // While a review is prepared, Figma commits for this project wait.
-  beginPackageReviewPreparing(projectId);
+  const isLatest = beginPackageReviewPreparing(projectId);
   try {
   // PR #385: never a review that silently leaves out a first import that is
   // still running (inventory-free, existing "still reading" result).
@@ -42902,16 +43119,23 @@ registerTrustedIpcHandler('projects:prepare-package-review', async (event, proje
   // a process that stopped in between): they run now, so the Existing Assets
   // choice exists, and no effect lands on the review, before it is built.
   flushFigmaFirstImportEffects(projectId);
-  if (Number.isSafeInteger(getProjectByIdFast(projectId)?.figmaFirstImportEffectsPendingAt)) {
+  let initialProject = getProjectByIdFast(projectId);
+  if (Number.isSafeInteger(initialProject?.figmaFirstImportEffectsPendingAt)) {
     completeFigmaFirstImportDecisionEffects(projectId);
+    initialProject = getProjectByIdFast(projectId);
   }
   const pendingReviewDeckKeys = new Set();
   const reviewWait = { pendingReviewDeckKeys };
-  const figmaFirstImportRefusal = getFigmaFirstImportReviewRefusal(getProjectByIdFast(projectId), reviewWait);
+  const figmaFirstImportRefusal = getFigmaFirstImportReviewRefusal(initialProject, reviewWait);
   if (figmaFirstImportRefusal) {
     if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(projectId, preScanProofToken);
     return figmaFirstImportRefusal;
   }
+  const photosAtStart = initialProject?.files?.length >= 256 && isFigmaPhotoList(initialProject);
+  // Do not hold a large project while an input scan is running.
+  let initialRead = photosAtStart && !reviewWait.figmaPending && !hasInFlightPackageInputScan(projectId)
+    ? unchangedReviewProject(initialProject) : null;
+  initialProject = null;
   const accountAuthorization = capturePackageReviewAuthorization();
   if (packageInFlight) {
     if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(projectId, preScanProofToken);
@@ -42921,6 +43145,9 @@ registerTrustedIpcHandler('projects:prepare-package-review', async (event, proje
   // An active reader with earlier media choices gets the existing blocked
   // review. The pinned deck forces a non-materializable manifest, never a token.
   const drained = await waitForPackageInputScans(projectId, PACKAGE_SCAN_WAIT_TIMEOUT_MS, reviewWait);
+  // Consuming even a mismatched token retires the project's handoff.
+  // After each wait, leave a newer prepare's verification untouched.
+  if (isLatest?.() === false) return { error: 'package_review_changed' };
   if (incompletePackageScans.has(projectId) && !scanInFlight.has(projectId)) {
     clearVerifiedPsdProofHandoffsForProject(projectId);
     return createPackageReviewErrorResult(projectId, 'package_scan_incomplete');
@@ -42958,12 +43185,23 @@ registerTrustedIpcHandler('projects:prepare-package-review', async (event, proje
       return refusal;
     }
   }
-  // List changed presentation media for review. If a capture already owns
-  // the deck, block this review without waiting for it or reading it twice.
-  const captureOperation = captureProjectOperation(projectId);
+  // The initial list is only a hint. Recheck after the scan. A list made
+  // entirely of photos has no working presentation to capture.
+  function settledPhotoWork() {
+    const project = initialRead?.() || getProjectByIdFast(projectId);
+    return project?.files?.length >= 256 && isFigmaPhotoList(project)
+      ? largeFigmaReviewWork(project, isLatest, accountAuthorization) : null;
+  }
+  let work = photosAtStart ? settledPhotoWork() : null;
+  initialRead = null;
+  // If a capture already owns the deck, block this review without waiting
+  // for it or reading it twice.
+  const captureOperation = work ? null : captureProjectOperation(projectId);
   if (captureOperation) {
     try {
-      if (await captureChoiceChangedPresentations(projectId, captureOperation, pendingReviewDeckKeys) === null) {
+      const captured = await captureChoiceChangedPresentations(projectId, captureOperation, pendingReviewDeckKeys);
+      if (isLatest?.() === false) return { error: 'package_review_changed' };
+      if (captured === null) {
         if (preScanProofToken !== undefined) consumeVerifiedPsdProofActionHandoff(projectId, preScanProofToken);
         return { error: 'package_scan_in_flight' };
       }
@@ -42974,7 +43212,15 @@ registerTrustedIpcHandler('projects:prepare-package-review', async (event, proje
     return { error: 'package_in_flight' };
   }
   const actionProofHandoff = consumeVerifiedPsdProofActionHandoff(projectId, preScanProofToken);
-  const manifest = await buildCanonicalPackageReviewManifest(projectId, { actionProofHandoff, pendingReviewDeckKeys });
+  // A completed capture or a scan that grew the list can also qualify.
+  work ||= settledPhotoWork();
+  if (isLatest?.() === false || !isPackageReviewAuthorizationCurrent(accountAuthorization)) return { error: 'package_review_changed' };
+  if (work && (!work.current() || !await work.next())) return work.interrupted();
+  const manifest = await buildCanonicalPackageReviewManifest(projectId, { actionProofHandoff, pendingReviewDeckKeys, work });
+  if (isLatest?.() === false) return { error: 'package_review_changed' };
+  if (work && (manifest.error === 'package_review_changed' || !work.current() || !await work.next())) {
+    return work.interrupted();
+  }
   if (manifest.error) {
     if (['working_source_continuation_choice_required', 'working_file_choice_required'].includes(manifest.error)) {
       invalidatePackageReviewForProject(projectId);
@@ -42990,12 +43236,12 @@ registerTrustedIpcHandler('projects:prepare-package-review', async (event, proje
     if (typeof outputPath !== 'string' || !outputPath) return { error: 'package_output_changed' };
     try {
       const destination = inspectPrivatePackageDestination(outputPath, manifest.plan.destinationFolderName);
-      return await createPackageReviewResponse(projectId, manifest, getPrivatePackageDestinationBinding(destination));
+      return await createPackageReviewResponse(projectId, manifest, getPrivatePackageDestinationBinding(destination), { isLatest, work });
     } catch (_) {
       return { error: 'package_output_changed' };
     }
   }
-  return await createPackageReviewResponse(projectId, manifest);
+  return await createPackageReviewResponse(projectId, manifest, null, { isLatest, work });
   } finally {
     endPackageReviewPreparing(projectId);
   }
