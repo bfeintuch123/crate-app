@@ -30809,6 +30809,198 @@ test('a failed scan during Package still returns the scan refusal and consumes n
   }
 });
 
+// Exercise the real handlers and SQLite store. Model only the /Users paths in
+// the PDF so the same synthetic links work on macOS and the Linux fast lane.
+async function withPdfImageLinks(run, { prePackage = false } = {}) {
+  resetTestHomeWorkspace();
+  setChildProcessHandler(() => ({ stdout: '' }));
+  const { id } = await createProject('PDF image links');
+  await callIpcRaw('projects:pause', id);
+  clearTrackedTimers();
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(TEST_HOME, 'Desktop', 'linked-')));
+  const existing = Array.from({ length: 32 }, (_, i) => {
+    const file = path.join(root, 'existing-' + i + '.png');
+    fs.writeFileSync(file, 'image');
+    return makePendingFile(file, 'manual-browse');
+  });
+  const pdf = path.join(root, 'layout.pdf');
+  // More links than the fixed receipt, baseline and publication checks, so
+  // even one extra pass over all existing rows per link breaks the budget.
+  const links = Array.from({ length: 64 }, (_, i) => '/Users/CrateQA/placed-' + i + '.png');
+  writeSyntheticPdfFile(pdf, links.join('\n'));
+  if (prePackage) existing.push(makePendingFile(pdf, 'manual-browse'));
+  await setProjectFiles(id, { files: existing });
+  const { CrateSqliteStore } = require(path.join(MAIN_UNDER_TEST_ROOT, 'parsers/sqlite-store'));
+  const db = new CrateSqliteStore({ userDataRealPath: fs.realpathSync.native(fs.mkdtempSync(path.join(TEST_HOME, 'pdf-db-'))) });
+  db.set(storeInstance.data);
+  const restore = metadataTestHooks.useTemporaryProjectStore(db);
+  const { access } = fs.promises, { existsSync } = fs, { native } = fs.realpathSync;
+  const targets = new Map(links.map(link => [link, link]));
+  let lookups = 0;
+  const add = () => {
+    manualDialogFor([pdf]);
+    return callIpcRaw('projects:add-files', id, 'pdf-linked-images');
+  };
+  try {
+    fs.promises.access = async (file, ...args) => targets.has(file) ? undefined : access(file, ...args);
+    fs.existsSync = file => targets.has(file) || existsSync(file);
+    fs.realpathSync.native = (file, ...args) => {
+      if (file === existing[0].path) lookups++;
+      return targets.get(file) || native(file, ...args);
+    };
+    const scan = () => callIpcRaw('projects:pre-package-scan', id);
+    await run({ id, db, pdf, links, existing, targets, add, scan, lookups: () => lookups });
+  } finally {
+    fs.promises.access = access;
+    fs.existsSync = existsSync;
+    fs.realpathSync.native = native;
+    restore();
+    clearTrackedTimers();
+    db.close();
+    setChildProcessHandler(null);
+  }
+}
+
+test('Add Files checks PDF image links with at most one project read per revision', () =>
+  withPdfImageLinks(async ({ id, db, links, add }) => {
+    const { access } = fs.promises;
+    const read = db.getProjectById.bind(db);
+    let checked = 0, reads = 0;
+    fs.promises.access = async (file, ...args) => {
+      if (links.includes(file)) checked++;
+      if (file === links[links.length / 2]) {
+        const edited = read(id);
+        edited.name = 'Renamed during discovery';
+        db.upsertProject(edited);
+      }
+      return access(file, ...args);
+    };
+    db.getProjectById = key => {
+      if (key === id && checked > 0 && checked < links.length) reads++;
+      return read(key);
+    };
+    const result = await add();
+    assert.ok(Array.isArray(result), result?.error);
+    const saved = read(id);
+    assert.equal(saved.name, 'Renamed during discovery');
+    assert.deepEqual(saved.files.slice(-links.length).map(file => file.path), links);
+    assert.equal(checked, links.length);
+    assert.ok(reads <= 2, 'full project reads between linked file checks: ' + reads);
+  }));
+
+for (const interruption of ['cancel', 'supersede', 'exclude', 'retarget']) {
+  test('Add Files stops checking PDF image links when interrupted during access: ' + interruption, () =>
+    withPdfImageLinks(async ({ id, db, pdf, links, add }) => {
+      const { access } = fs.promises;
+      let interrupted = false, after = 0;
+      fs.promises.access = async (file, ...args) => {
+        const result = await access(file, ...args);
+        if (interrupted && links.includes(file)) after++;
+        if (file === links.at(-2)) {
+          if (interruption === 'cancel') {
+            assert.equal(await callIpcRaw('projects:cancel-add-files', id, 'pdf-linked-images'), true);
+          } else if (interruption === 'retarget') {
+            const moved = pdf + '.moved';
+            fs.renameSync(pdf, moved);
+            fs.symlinkSync(moved, pdf);
+          } else {
+            const project = db.getProjectById(id);
+            const [key, receipt] = Object.entries(project.workingSourceVerification)[0];
+            if (interruption === 'supersede') receipt.attempt = crypto.randomUUID();
+            else project.workingSourceSelections = { [key]: { state: 'excluded', reason: 'user-excluded', revision: 1 } };
+            db.upsertProject(project);
+          }
+          interrupted = true;
+        }
+        return result;
+      };
+      const result = await add();
+      assert.equal(interrupted, true);
+      assert.equal(after, 0);
+      if (interruption === 'cancel') assert.equal(result, null);
+      const saved = db.getProjectById(id);
+      assert.ok(!saved.files.some(file => links.includes(file.path)));
+      assert.equal(saved.pendingFiles.length, 0);
+    }));
+}
+
+test('pre-package discovers PDF image links once without looking up existing images for each link', () =>
+  withPdfImageLinks(async ({ id, db, pdf, links, existing, scan, lookups }) => {
+    const result = await scan();
+    assert.equal(result?.newCount, links.length, result?.error);
+    const saved = db.getProjectById(id);
+    const added = saved.files.slice(existing.length);
+    assert.deepEqual(added.map(row => row.path), links);
+    assert.ok(added.every(row => row.source === 'linked-asset' && row.projectRole === 'asset' &&
+      row.dependencyOwners?.length === 1 && row.dependencyOwners[0] === pdf));
+    assert.equal(saved.pendingFiles.length, 0);
+    assert.ok(lookups() < links.length, 'lookups of the first existing image: ' + lookups());
+    assert.equal((await scan()).newCount, 0);
+  }, { prePackage: true }));
+
+test('Add Files admits PDF image links in order without resolving every existing image per link', () =>
+  withPdfImageLinks(async ({ id, db, links, add, lookups }) => {
+    const result = await add();
+    assert.ok(Array.isArray(result), result?.error);
+    const saved = db.getProjectById(id);
+    const added = saved.files.slice(-links.length);
+    assert.deepEqual(added.map(row => row.path), links);
+    assert.ok(added.every(row => row.source === 'scan-on-open' && row.projectRole === 'asset'));
+    assert.equal(Object.keys(saved.liveEvidenceLedger.candidates).length, links.length);
+    assert.equal(Object.values(saved.workingSourceVerification)[0].status, 'scanned');
+    assert.equal(saved.pendingFiles.length, 0);
+    assert.ok(lookups() < links.length, 'lookups of the first existing image: ' + lookups());
+  }));
+
+test('pre-package replays PDF image links if an earlier image becomes an alias during discovery', () =>
+  withPdfImageLinks(async ({ id, db, pdf, links, targets, existing, scan }) => {
+    const { existsSync } = fs;
+    const later = links.at(-2);
+    fs.existsSync = file => {
+      if (file === later) targets.set(links[0], later);
+      return existsSync(file);
+    };
+    const result = await scan();
+    assert.equal(targets.get(links[0]), later);
+    assert.equal(result.newCount, links.length - 1);
+    const added = db.getProjectById(id).files.slice(existing.length);
+    assert.deepEqual(added.map(row => row.path), links.filter(link => link !== later));
+    assert.deepEqual(added[0].dependencyOwners, [pdf]);
+  }, { prePackage: true }));
+
+test('pre-package keeps PDF image links beyond the evidence limit and respects exclusions', () =>
+  withPdfImageLinks(async ({ id, db, pdf, links, existing, scan }) => {
+    const [first, excluded, last] = links;
+    const project = db.getProjectById(id);
+    project.excludedAssetKeys = [excluded];
+    db.upsertProject(project);
+    writeSyntheticPdfFile(pdf, [
+      ...Array(EXPECTED_LIVE_EVIDENCE_CANDIDATE_CAP + 1).fill(first), excluded, last,
+    ].join('\n'));
+    const result = await scan();
+    assert.equal(result.newCount, 2);
+    const saved = db.getProjectById(id);
+    assert.deepEqual(saved.files.slice(existing.length).map(row => row.path), [first, last]);
+    assert.deepEqual(saved.excludedAssetKeys, [excluded]);
+  }, { prePackage: true }));
+
+test('pre-package counts only PDF image links that survive an alias change before the final merge', () =>
+  withPdfImageLinks(async ({ id, db, pdf, links, targets, existing, scan }) => {
+    const { existsSync } = fs;
+    let checkedLast = false;
+    fs.existsSync = file => {
+      if (file === links.at(-1)) checkedLast = true;
+      // The independent double-check opens the PDF again after staging.
+      if (file === pdf && checkedLast) targets.set(links[0], links.at(-1));
+      return existsSync(file);
+    };
+    const result = await scan();
+    assert.equal(targets.get(links[0]), links.at(-1));
+    const added = db.getProjectById(id).files.slice(existing.length);
+    assert.deepEqual(added.map(row => row.path), links.slice(0, -1));
+    assert.equal(result.newCount, added.length);
+  }, { prePackage: true }));
+
 for (const stage of ['scan wait', 'presentation check']) {
   test('overlapping Reviews keep the newer PSD verification during the ' + stage, async () => {
     const f = await runMixedOriginSharedSession('OverlappingPsdReviews', { acceptedPlacesShared: false });

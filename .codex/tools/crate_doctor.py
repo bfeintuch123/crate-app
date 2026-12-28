@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
-ROOT = Path(os.environ.get("CRATE_REPO", "/Users/bryantfeintuchclaw/Projects")).expanduser().resolve()
+ROOT = Path(os.environ.get("CRATE_REPO") or Path(__file__).resolve().parents[2]).expanduser().resolve()
 EXPECTED_REMOTE = "bfeintuch123/crate-app"
 EXPECTED_BRANCH = "v2.4.x"
 KEYCHAIN_SERVICE = "crate-cloudflare-api-token"
@@ -181,7 +181,7 @@ def check_repo() -> list[Check]:
     if EXPECTED_REMOTE in remote_url:
         checks.append(ok("repo.remote", "origin matches crate-app"))
     else:
-        checks.append(fail("repo.remote", f"origin is {remote_url or 'unknown'}"))
+        checks.append(fail("repo.remote", "origin missing or does not match crate-app"))
 
     branch = run(["git", "branch", "--show-current"]).stdout.strip()
     if branch == EXPECTED_BRANCH:
