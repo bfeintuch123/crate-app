@@ -1880,12 +1880,18 @@ test('structural round: provisional first-import rows are decided by a record on
   assert.equal(context.provisional(null), false);
   // Every token is issued here: the gate reads the project the manifest was
   // built from and the project now, and nothing about a job.
+  // Large Reviews may reuse the project only if the same store still
+  // reports the exact revision captured before reading the last entries.
+  const build = extractTopLevelFunction('buildCanonicalPackageReviewManifest');
+  assert.match(build, /if \(work\) work\.issuanceRead = unchangedReviewProject\(finalProject\);\s*const finalEntries = work \? await readFigmaReviewEntries/);
+  const reuse = extractTopLevelFunction('unchangedReviewProject');
+  assert.match(reuse, /if \(!Number\.isSafeInteger\(revision\)\) return null;\s*return \(\) => source === store && source\.getProjectRevisionById\(project\.id\) === revision \? project : null;/);
   const issue = extractTopLevelFunction('issuePackageReviewSnapshot');
   // Follow-up round (Astra r5 High 4): it refuses with the package scan's own
   // transfer message when one is set, else "still reading"; never a token.
   // PR #385: plus a Package click's blocked incomplete first import.
   // Correction 1 (F5): then the one main-side predicate, before any token.
-  assert.match(issue, /const issuanceProject = getProjectByIdFast\(projectId\);\s*if \(hasProvisionalFigmaImportRows\(manifest\.project\) \|\|\s*hasProvisionalFigmaImportRows\(issuanceProject\) \|\|\s*isFigmaFirstImportSubsetBlocked\(issuanceProject\)\) \{[\s\S]{0,300}?return \{ error: figmaPackageTransferBlocks\.get\(projectId\) \|\| FIGMA_STILL_READING_ERROR \};\s*\}\s*(?:\/\/[^\n]*\n\s*)*const figmaFirstImportRefusal = getFigmaFirstImportReviewRefusal\(issuanceProject\);\s*if \(figmaFirstImportRefusal\) return figmaFirstImportRefusal;\s*cleanExpiredPackageReviewTokens\(\);/);
+  assert.match(issue, /const issuanceProject = work\?\.issuanceRead\?\.\(\) \|\| getProjectByIdFast\(projectId\);\s*if \(hasProvisionalFigmaImportRows\(manifest\.project\) \|\|\s*hasProvisionalFigmaImportRows\(issuanceProject\) \|\|\s*isFigmaFirstImportSubsetBlocked\(issuanceProject\)\) \{[\s\S]{0,300}?return \{ error: figmaPackageTransferBlocks\.get\(projectId\) \|\| FIGMA_STILL_READING_ERROR \};\s*\}\s*(?:\/\/[^\n]*\n\s*)*const figmaFirstImportRefusal = getFigmaFirstImportReviewRefusal\(issuanceProject\);\s*if \(figmaFirstImportRefusal\) return figmaFirstImportRefusal;\s*cleanExpiredPackageReviewTokens\(\);/);
   // Prepare and projects:package refuse through the same predicate, before
   // any review is built or any package is written.
   const handlerSource = (channel) => {

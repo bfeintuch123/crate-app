@@ -39,7 +39,7 @@ process.on('uncaughtExceptionMonitor', () => {
 const Store = require('electron-store');
 const chokidar = require('chokidar');
 const { execSync, exec, execFile, execFileSync } = require('child_process');
-const { promisify } = require('util');
+const { promisify, isDeepStrictEqual } = require('util');
 const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
 const crypto = require('crypto');
@@ -2621,9 +2621,30 @@ function areLiveAppStatusBreadcrumbsEquivalent(previous, next) {
   return JSON.stringify(previousSemantic) === JSON.stringify(nextSemantic);
 }
 
-// Remember only comparisons already proved to be no-ops by mutateProject.
+// Only remember statuses from a normalized, detached SQLite read.
 // A write (including read normalization) or rollback changes the revision.
 const verifiedLiveAppStatuses = new WeakMap();
+function latestLiveAppStatus(status, family) {
+  if (!status || typeof status !== 'object' || Array.isArray(status) ||
+      !status.apps || typeof status.apps !== 'object' || Array.isArray(status.apps)) return null;
+  const app = status.apps[family];
+  return app?.latest || (Array.isArray(app?.entries) ? app.entries.at(-1) : null);
+}
+
+function rememberPollStatuses(project, revision) {
+  // The poll already decoded the whole project. Reuse its three small status
+  // records so unchanged app checks don't each decode every photo again.
+  // Leave time-dependent cooldown normalization on the ordinary read path.
+  if (!Number.isSafeInteger(revision) || project.figmaSession?.rateLimitRetryAt ||
+      store.getProjectRevisionById(project.id) !== revision) return;
+  const byFamily = new Map();
+  for (const family of ['illustrator', 'photoshop', 'indesign']) {
+    const latest = latestLiveAppStatus(project.liveAppEvidenceStatus, family);
+    if (latest) byFamily.set(family, latest);
+  }
+  if (byFamily.size) verifiedLiveAppStatuses.set(store, { projectId: project.id, revision, byFamily });
+}
+
 function recordLiveAppStatusBreadcrumb(projectId, appFamily, input = {}) {
   const safeAppFamily = normalizeLiveCaptureReason(appFamily, 'live-app');
   const entry = buildLiveAppStatusBreadcrumb(safeAppFamily, input);
@@ -2640,17 +2661,7 @@ function recordLiveAppStatusBreadcrumb(projectId, appFamily, input = {}) {
   mutateProject(projectId, (project) => {
     if (!project || typeof project !== 'object') return null;
     const currentStatus = project.liveAppEvidenceStatus;
-    const currentApps = currentStatus && typeof currentStatus === 'object' && !Array.isArray(currentStatus) &&
-      currentStatus.apps && typeof currentStatus.apps === 'object' && !Array.isArray(currentStatus.apps)
-      ? currentStatus.apps
-      : {};
-    const currentAppStatus = currentApps[safeAppFamily];
-    const currentEntries = currentAppStatus && Array.isArray(currentAppStatus.entries)
-      ? currentAppStatus.entries
-      : [];
-    const currentLatest = currentAppStatus && currentAppStatus.latest
-      ? currentAppStatus.latest
-      : currentEntries[currentEntries.length - 1];
+    const currentLatest = latestLiveAppStatus(currentStatus, safeAppFamily);
     if (areLiveAppStatusBreadcrumbsEquivalent(currentLatest, entry)) {
       verified?.byFamily.set(safeAppFamily, currentLatest);
       return { changed: false };
@@ -7017,7 +7028,10 @@ function getWorkingSourceMembership(project, packageFiles = null, options = null
     return routeKeys.get(sourceKey);
   };
   const selectionOf = file => getWorkingSourceSelection(project, file, routeKeyOf(file));
-  const verificationOf = file => getWorkingSourceVerification(project, file, routeKeyOf(file));
+  // Plain photo lists have no verification records. Don't compute a route
+  // hash for each asset just to look it up in an absent table.
+  const verificationOf = file => project?.workingSourceVerification == null
+    ? null : getWorkingSourceVerification(project, file, routeKeyOf(file));
   const scopedProject = options?.scopedProject || getIllustratorScopedProjectView(project, pathOf);
   const exclusionContext = options?.exclusionContext?.project === project
     ? options.exclusionContext
@@ -7031,8 +7045,9 @@ function getWorkingSourceMembership(project, packageFiles = null, options = null
   const recoveryGuardPaths = new Set();
   let recoveryGuardInvalid = recoveryGuardKeys === null;
   const sources = files.filter(isWorkingSourceFile);
+  // Only an invalid working-source selection can need recovery actions.
   const canonicalSourceCounts = new Map();
-  for (const file of project?.files || []) {
+  if (sources.length && engaged) for (const file of project?.files || []) {
     const key = routeKeyOf(file);
     canonicalSourceCounts.set(key, (canonicalSourceCounts.get(key) || 0) + 1);
   }
@@ -7334,7 +7349,8 @@ function getWorkingSourceMembership(project, packageFiles = null, options = null
       : ((!isReviewExcluded(file) && !withheld) || includedAsDependency);
     const included = eligible && (!packageKeys || packageKeys.has(dedupKeyOf(file)));
     const verification = verificationOf(file);
-    const persistedVerification = Object.hasOwn(project.workingSourceVerification || {}, routeKeyOf(file));
+    const persistedVerification = project.workingSourceVerification != null &&
+      Object.hasOwn(project.workingSourceVerification, routeKeyOf(file));
     // An untouched root with no concrete scan obligation keeps legacy readiness.
     // Known scan results and required roles consume their actual obligations,
     // never an invented demand for exhaustive inventory certification.
@@ -29270,12 +29286,13 @@ async function pollPsForProjectCore(projectId, activationToken = null, watcherGe
   // question without decoding the entire project after each app query.
   const pollCurrent = () => accountCurrent() && isActiveWatchingProject(projectId, activationToken);
 
-  // mutateProject already normalized this exact revision before confirming
-  // a no-op. Only InDesign uses the entry snapshot, after its process query.
-  const verified = typeof store !== 'undefined' && store?.captureProjectReader && verifiedLiveAppStatuses.get(store);
+  // Only InDesign uses the entry snapshot, after its process query.
+  const pollStore = typeof store !== 'undefined' && store?.captureProjectReader ? store : null;
+  const verified = pollStore && verifiedLiveAppStatuses.get(pollStore);
   const readSnapshot = verified && verified.projectId === projectId && verified.byFamily.size
-    ? store.captureProjectReader(projectId, verified.revision)
+    ? pollStore.captureProjectReader(projectId, verified.revision)
     : null;
+  const revision = readSnapshot ? null : pollStore?.getProjectRevisionById?.(projectId);
   let project = readSnapshot ? null : getProjectByIdFast(projectId);
   if (!readSnapshot && !project) { clearIllustratorContinuationSnapshot(projectId, activationToken); return; }
   if (!isActiveWatchingProject(projectId, activationToken)) {
@@ -29293,6 +29310,7 @@ async function pollPsForProjectCore(projectId, activationToken = null, watcherGe
     return;
   }
 
+  if (pollStore && pollStore === store && project?.id === projectId) rememberPollStatuses(project, revision);
   psInProgress.add(projectId);
   const inProgressEntry = createPsInProgressEntry(activationToken);
   psInProgressEntries.set(projectId, inProgressEntry);
@@ -42647,7 +42665,10 @@ async function buildCanonicalPackageReviewManifest(projectId, {
       };
     }
     if (work && !await work.next()) return { error: 'package_review_changed' };
-    const unavailableOutputs = getUnsatisfiedWorkingPsdOutputEntries(currentProject, membership, files, entries);
+    // Without producer records there are no required embedded outputs.
+    // Avoid resolving every photo path again to build an unused index.
+    const unavailableOutputs = work && currentProject.workingSourceVerification == null
+      ? new Set() : getUnsatisfiedWorkingPsdOutputEntries(currentProject, membership, files, entries);
     for (const index of getMismatchedPsdOutputEntries(currentProject, files, entries)) unavailableOutputs.add(index);
     if (unavailableOutputs.size > 0) return {
       project: currentProject, files, entries, proofSources,
@@ -42710,6 +42731,9 @@ async function buildCanonicalPackageReviewManifest(projectId, {
     const finalProject = getProjectByIdFast(projectId);
     if (!finalProject || inputSignature !== getPackageSelectionInputSignature(finalProject)) continue;
     if (packageSettingsKey !== JSON.stringify(getRelevantPackageReviewSettings())) continue;
+    // Bind the read to its revision before yielding. A later store write
+    // (or an unversioned store) still requires a fresh read at issuance.
+    if (work) work.issuanceRead = unchangedReviewProject(finalProject);
     const finalEntries = work ? await readFigmaReviewEntries(files, work) : files.map(getPackageReviewManifestEntry);
     if (!finalEntries) return { error: 'package_review_changed' };
     bindEmbeddedPsdPackageReviewResources(files, finalEntries, summaries);
@@ -42719,6 +42743,7 @@ async function buildCanonicalPackageReviewManifest(projectId, {
     if (!areProofDependentLegacyPsdsConsistentForReview(finalProject, finalProofSources, verifiedDeterministicUnavailable, verifiedCurrentProofs)) continue;
     // The full signature above fences asynchronous construction. A settled
     // dormant scan's private attempt is not a new reviewed package.
+    if (work && !await work.next()) return { error: 'package_review_changed' };
     const reviewedSignature = getPackageSelectionInputSignature(finalProject, true);
     const manifestKey = crypto.createHash('sha256').update(JSON.stringify({
       entries,
@@ -42846,7 +42871,9 @@ function reviewDiskInputs(project, manifest, exclusionContext, work) {
   if (work && !membership.requiredByPath.size && entries.length === files.length &&
       entries.every((entry, i) => !entry.embedded && typeof files[i].path === 'string' && path.isAbsolute(files[i].path))) {
     const options = { parentCache: new Map(), pathOf };
-    const matches = entries.every((entry, i) => packageReviewFingerprintsMatch(
+    // Both sides are in-memory fingerprints with string fields. Compare
+    // the entire records, including the parent, without encoding them.
+    const matches = entries.every((entry, i) => isDeepStrictEqual(
       entry.sourceFingerprint, getPackageReviewSourceFingerprint(files[i].path, options)));
     const diskInput = matches ? JSON.stringify({
       facts: [...membership.facts], counts: membership.counts, blocked: membership.blocked,
@@ -42872,7 +42899,9 @@ async function presentFigmaReviewFiles(manifest, membership, attribution, exclus
       rows.push(formatRow(presentation, i + offset));
     }
   }
-  return rows;
+  // Give the last group its own turn before the uninterrupted disk and
+  // authorization checks that decide whether this token can be returned.
+  return await work.next() ? rows : null;
 }
 
 async function issuePackageReviewSnapshot(projectId, manifest, destinationBinding = null, preparation = null) {
@@ -42890,7 +42919,7 @@ async function issuePackageReviewSnapshot(projectId, manifest, destinationBindin
   // hasProvisionalFigmaImportRows): the state the manifest was built from and
   // the state now are both checked.  A first scan that reached its tail
   // without a complete snapshot left no record (v2.4.x behaviour).
-  const issuanceProject = getProjectByIdFast(projectId);
+  const issuanceProject = work?.issuanceRead?.() || getProjectByIdFast(projectId);
   if (hasProvisionalFigmaImportRows(manifest.project) ||
       hasProvisionalFigmaImportRows(issuanceProject) ||
       isFigmaFirstImportSubsetBlocked(issuanceProject)) {
