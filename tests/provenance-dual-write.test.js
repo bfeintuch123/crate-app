@@ -30808,3 +30808,48 @@ test('a failed scan during Package still returns the scan refusal and consumes n
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+for (const stage of ['scan wait', 'presentation check']) {
+  test('overlapping Reviews keep the newer PSD verification during the ' + stage, async () => {
+    const f = await runMixedOriginSharedSession('OverlappingPsdReviews', { acceptedPlacesShared: false });
+    const open = fs.promises.open;
+    try {
+      await runPsdOnlySetupChecks(f);
+      await f.reWatch(f.bothOpen);
+      const id = f.project.id;
+      await callIpc('projects:pause', id);
+      currentPsdFixture = { children: [{ linkedFile: { fullPath: f.sharedLink } }], linkedFiles: [] };
+      fs.writeFileSync(f.psdSource, 'paused PSD retaining the shared image');
+      const first = await callIpcRaw('projects:pre-package-scan', id);
+      const second = await callIpcRaw('projects:pre-package-scan', id);
+      assert.ok(first.proofHandoffToken && second.proofHandoffToken);
+      assert.notEqual(first.proofHandoffToken, second.proofHandoffToken);
+
+      let reads = 0;
+      fs.promises.open = function (file, ...args) {
+        if (file === f.psdSource) reads++;
+        return open.call(this, file, ...args);
+      };
+      const prepare = scan => callIpcRaw('projects:prepare-package-review', id, undefined, scan.proofHandoffToken);
+      const older = prepare(first);
+      // With no scans or decks left to drain, the first await settles on
+      // the next microtask. Let the older call reach the second await too.
+      if (stage === 'presentation check') await Promise.resolve();
+      const [stale, review] = await Promise.all([older, prepare(second)]);
+      assert.equal(stale.error, 'package_review_changed');
+      assert.equal(stale.token, undefined);
+      assert.ok(review.token, review.error);
+      assert.ok(review.files.some(row => row.name === path.basename(f.sharedLink)));
+      assert.equal(reads, 0, 'the latest action should reuse its own verification');
+
+      await callIpcRaw('projects:package-review-closed', id, review.token);
+      const replay = await prepare(second);
+      assert.ok(replay.token, replay.error);
+      assert.equal(reads, 1, 'the verification is single-use');
+      await callIpcRaw('projects:package-review-closed', id, replay.token);
+    } finally {
+      fs.promises.open = open;
+      f.restore();
+    }
+  });
+}
