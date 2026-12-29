@@ -75,6 +75,17 @@ Each fixture definition should document:
 - expected omitted data
 - expected confirmed, likely, candidate, and weak evidence
 
+For a deterministic synthetic package, pin every relative file name and SHA-256 from independent fixture inputs or reference bytes before running. Repeat `--expect-file NAME SHA256` on `python3 .codex/tools/crate_qa_preflight.py verify-package PACKAGE --redact` for each file. Disable diagnostics for exact comparisons because generated reports use random IDs. Only include diagnostics when the fixture supplies fixed report bytes and an independent expected hash. A missing, extra or changed file fails. This checks the artifact. App recovery and live relinking need separate evidence.
+
+## Comparing timings
+
+- Pin both revisions and the timing boundary. Match build mode, machine, OS, background load, warmup and cache reset policy. Separate cold and warm results.
+- Verify equal inputs, scope, completed work and expected outputs on every run. Record errors, skips and retries. Unequal work, failed checks or unmatched conditions invalidate the comparison.
+- To select a winner, alternate A/B for at least five pairs. Report run order, sample counts, median, min-max and errors per side. Treat overlapping ranges as inconclusive here.
+- Label synthetic versus real inputs and helper versus native full-app execution separately. Identify the measured bottleneck and its share of end-to-end time. Claim user-visible gains only with matching end-to-end evidence.
+
+For a synthetic example, alternate A = 12,11,13,12,12 and B = 8,9,8,7,8 ms with equal work and zero errors. B wins this step (median 8, range 7-9 vs 12, range 11-13). Change one B run to 11, omit one pair or skip one asset and there is no winner.
+
 ## Evidence Expectations
 - Confirmed evidence:
   - Crate copied a file into a package

@@ -1031,6 +1031,74 @@ function importJob(lane, world, projectId, count, extra = {}) {
   };
 }
 
+test('bounded replay: a held scan merges only if no newer Package write superseded its file', async () => {
+  // One actual read, stable activation/scope/connection, no notices or chunks.
+  // readFigmaScanOutcome numbers the start. The pre-package handler numbers
+  // each merge in the same turn. Model writes at the read ledger boundary,
+  // independent of scanInFlight. Hold through submission, retry once and
+  // defer the coordinator callback until the last event. commitFigmaScanResult
+  // runs synchronously inside that slot. No scheduler/liveness claim.
+  const insert = (events, event) => Array.from({ length: events.length + 1 },
+    (_, i) => [...events.slice(0, i), event, ...events.slice(i)]);
+  const traces = insert(['start', 'submit', 'retry'], 'same').flatMap(events => insert(events, 'other'));
+  const violations = new Set();
+  for (const other of [['P2', 'K'], ['P1', 'X']]) {
+    for (const events of traces) {
+      const trace = `${other.join('/')} ${events.join(' ')} slot`;
+      const { lane, context, calls, world } = loadLane();
+      const slot = deferred();
+      let retry;
+      let job;
+      let latest = 0;
+      let freshAtSubmit;
+      for (const event of events) {
+        if (event === 'start') {
+          job = importJob(lane, world, 'P1', 0, { readSequence: lane.nextFigmaReadSequence() });
+        } else if (event === 'submit') {
+          freshAtSubmit = latest < job.readSequence;
+          context.scanInFlight.add('P1');
+          await lane.submitFigmaCommit('P1', job);
+          assert.equal(writes(calls).length, 0, trace);
+        } else if (event === 'retry') {
+          context.scanInFlight.delete('P1');
+          let queued = false;
+          context.runBackgroundWatcherOperation = async (projectId, kind, work) => {
+            queued = true;
+            await slot.promise;
+            return work(1);
+          };
+          retry = lane.attemptFigmaCommit('P1');
+          assert.equal(queued, latest < job.readSequence, trace);
+        } else {
+          const [project, file] = event === 'same' ? ['P1', 'K'] : other;
+          const sequence = lane.nextFigmaReadSequence();
+          lane.noteFigmaReadWritten(project, [[file, 'scope:current-page']], sequence);
+          if (event === 'same') latest = sequence;
+        }
+      }
+      // Independent history property vs sequence model and the real commit.
+      // Mutant: trust the initial freshness decision across the hold.
+      const expected = events.indexOf('same') < events.indexOf('start');
+      assert.equal(latest < job.readSequence, expected, trace);
+      if (freshAtSubmit !== expected) violations.add(trace);
+      assert.equal(writes(calls).length, 0, trace);
+      slot.resolve();
+      await retry;
+      if (expected) {
+        assert.deepEqual(writes(calls).filter(([op]) => op === 'write:merge'), [['write:merge', 'P1']], trace);
+      } else {
+        assert.deepEqual(writes(calls), [], trace);
+      }
+      assert.deepEqual((world.mergedEntries || []).flat().map(entry => entry.primaryKey),
+        expected ? ['K'] : [], trace);
+      assert.equal(lane.figmaPendingCommits.has('P1'), false, trace);
+    }
+  }
+  assert.equal(traces.length, 20);
+  assert.equal(violations.size, 20);
+  assert.ok(violations.has('P2/K start submit retry same other slot'));
+});
+
 test('an import job writes its rows in chunks, one write per turn, each through the gate, then its tail', async () => {
   const { lane, calls, world } = loadLane();
   world.chunkSize = 2;
