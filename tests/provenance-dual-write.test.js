@@ -31046,46 +31046,6 @@ for (const stage of ['scan wait', 'presentation check']) {
   });
 }
 
-test('active watch checks three unchanged app statuses from one read after an unrelated edit', () =>
-  withActiveWatchTestStore('Review during a poll', ['photo.png'], async ({ db, id, token }) => {
-    const poll = () => metadataTestHooks.pollPsForProject(id, token);
-    await poll();
-    const read = db.getProjectById.bind(db);
-    const saved = read(id);
-    for (const family of ['illustrator', 'photoshop', 'indesign']) {
-      assert.equal(saved.liveAppEvidenceStatus.apps[family].latest.appRunning, false);
-    }
-    db.upsertProject({ ...saved, name: 'New project name' });
-    const revision = db.getProjectRevisionById(id);
-    let reads = 0;
-    db.getProjectById = key => {
-      if (key === id) reads++;
-      return read(key);
-    };
-    await poll();
-    assert.equal(reads, 1);
-    assert.equal(db.getProjectRevisionById(id), revision);
-    assert.deepEqual(read(id).liveAppEvidenceStatus, saved.liveAppEvidenceStatus);
-
-    // A change after the poll read must defeat reuse before the status comparison.
-    db.upsertProject({ ...saved, name: 'Before detection' });
-    let changed = false;
-    setChildProcessHandler(({ command }) => {
-      if (!changed && command.includes('Adobe Photoshop')) {
-        changed = true;
-        const current = read(id);
-        current.liveAppEvidenceStatus.apps.photoshop.latest.appRunning = true;
-        db.upsertProject({ ...current, name: 'Edited during detection' });
-      }
-      return { stdout: '' };
-    });
-    await poll();
-    assert.equal(changed, true);
-    const current = read(id);
-    assert.equal(current.name, 'Edited during detection');
-    assert.equal(current.liveAppEvidenceStatus.apps.photoshop.latest.appRunning, false);
-  }));
-
 function countInactivityReads(db) {
   const counts = { projects: 0, settings: 0 };
   const get = db.get.bind(db);
@@ -31250,4 +31210,44 @@ test('inactivity checker falls back for untrusted revisions and changes during a
       await runTrackedIntervalCallbacks(2);
       assert.equal(reads.projects, before + 2);
     } finally { restore(); }
+  }));
+
+test('active watch checks three unchanged app statuses from one read after an unrelated edit', () =>
+  withActiveWatchTestStore('Review during a poll', ['photo.png'], async ({ db, id, token }) => {
+    const poll = () => metadataTestHooks.pollPsForProject(id, token);
+    await poll();
+    const read = db.getProjectById.bind(db);
+    const saved = read(id);
+    for (const family of ['illustrator', 'photoshop', 'indesign']) {
+      assert.equal(saved.liveAppEvidenceStatus.apps[family].latest.appRunning, false);
+    }
+    db.upsertProject({ ...saved, name: 'New project name' });
+    const revision = db.getProjectRevisionById(id);
+    let reads = 0;
+    db.getProjectById = key => {
+      if (key === id) reads++;
+      return read(key);
+    };
+    await poll();
+    assert.equal(reads, 1);
+    assert.equal(db.getProjectRevisionById(id), revision);
+    assert.deepEqual(read(id).liveAppEvidenceStatus, saved.liveAppEvidenceStatus);
+
+    // A change after the poll read must defeat reuse before the status comparison.
+    db.upsertProject({ ...saved, name: 'Before detection' });
+    let changed = false;
+    setChildProcessHandler(({ command }) => {
+      if (!changed && command.includes('Adobe Photoshop')) {
+        changed = true;
+        const current = read(id);
+        current.liveAppEvidenceStatus.apps.photoshop.latest.appRunning = true;
+        db.upsertProject({ ...current, name: 'Edited during detection' });
+      }
+      return { stdout: '' };
+    });
+    await poll();
+    assert.equal(changed, true);
+    const current = read(id);
+    assert.equal(current.name, 'Edited during detection');
+    assert.equal(current.liveAppEvidenceStatus.apps.photoshop.latest.appRunning, false);
   }));
