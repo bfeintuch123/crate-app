@@ -18193,6 +18193,20 @@ function normalizeProjectCacheIds(projectIds) {
   return ids;
 }
 
+// Keep legacy IDs on the full reader, including IDs shaped like quarantines.
+function verifiedStartupProjectCacheIds() {
+  try {
+    const verified = CrateSqliteStore?.getVerifiedProjectIds(store);
+    return verified?.every(isCrateProjectCacheName) ? normalizeProjectCacheIds(verified) : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function startupProjectCacheIds() {
+  return verifiedStartupProjectCacheIds() ?? safeStoredProjectCacheIds();
+}
+
 function existingSafeCacheCategory(category) {
   let safeCategory;
   try {
@@ -18401,6 +18415,11 @@ async function quarantineAndRemoveProjectCache(categoryRealPath, projectId) {
 }
 
 async function processProjectCacheCandidate(categoryRealPath, candidate) {
+  // Only a fresh positive match can skip the full read. Absence, quarantine
+  // and ordinary deletions must always go through the live checks below.
+  if (candidate.activeAtStartup && verifiedStartupProjectCacheIds()?.has(candidate.name)) {
+    return hardenActiveProjectCache(categoryRealPath, candidate.name);
+  }
   const currentActiveIds = safeStoredProjectCacheIds();
   if (currentActiveIds === null) return false;
   if (currentActiveIds.has(candidate.name)) {
@@ -18422,8 +18441,8 @@ async function processProjectCacheBatch(categoryRealPath, batch) {
   return allSucceeded;
 }
 
-async function runProjectCacheCleanup(requestedIds, removeOrphans) {
-  const activeIds = safeStoredProjectCacheIds();
+async function runProjectCacheCleanup(requestedIds, removeOrphans, startup) {
+  const activeIds = startup ? startupProjectCacheIds() : safeStoredProjectCacheIds();
   if (activeIds === null) return false;
 
   let allSucceeded = true;
@@ -18462,7 +18481,7 @@ async function runProjectCacheCleanup(requestedIds, removeOrphans) {
       for await (const entry of directory) {
         let candidate = null;
         if (activeIds.has(entry.name)) {
-          candidate = { name: entry.name, quarantined: false };
+          candidate = { name: entry.name, quarantined: false, activeAtStartup: startup };
         } else if (isCrateCacheQuarantineName(entry.name)) {
           candidate = { name: entry.name, quarantined: true };
         } else if (isCrateProjectCacheName(entry.name)) {
@@ -18490,7 +18509,7 @@ async function runProjectCacheCleanup(requestedIds, removeOrphans) {
 
 let projectCacheCleanupQueue = Promise.resolve();
 
-function scheduleProjectCacheCleanup({ projectIds = [], removeOrphans = false } = {}) {
+function scheduleProjectCacheCleanup({ projectIds = [], removeOrphans = false, startup = false } = {}) {
   const requestedIds = normalizeProjectCacheIds(projectIds);
   if (!requestedIds) {
     console.warn('[crate][cache] deferred cache cleanup could not complete');
@@ -18499,7 +18518,7 @@ function scheduleProjectCacheCleanup({ projectIds = [], removeOrphans = false } 
 
   const cleanupTask = projectCacheCleanupQueue
     .catch(() => {})
-    .then(() => runProjectCacheCleanup(requestedIds, removeOrphans))
+    .then(() => runProjectCacheCleanup(requestedIds, removeOrphans, startup))
     .then((succeeded) => {
       if (!succeeded) {
         console.warn('[crate][cache] deferred cache cleanup could not complete');
@@ -46792,10 +46811,11 @@ app.whenReady().then(async () => {
     initializeAccountSession();
     migrateFigmaCredentialStorageInBackground();
 
-    const activeProjectCacheIds = safeStoredProjectCacheIds();
+    const activeProjectCacheIds = startupProjectCacheIds();
     if (activeProjectCacheIds !== null) {
       scheduleProjectCacheCleanup({
         removeOrphans: true,
+        startup: true,
       });
     }
 
