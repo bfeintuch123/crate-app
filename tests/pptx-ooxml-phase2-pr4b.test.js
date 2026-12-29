@@ -115,8 +115,7 @@ function loadMain(parserOverrides = null) {
     require: request => (parserOverrides && request === './parsers/ooxml-links' ? { ...realRequire(request), ...parserOverrides } : realRequire(request)),
     MAX_PARSE_FILE_SIZE: 300 * 1024 * 1024, EMBEDDED_MEDIA_EXTENSIONS: new Set(),
     runAddFilesRegexWorker: () => { throw new Error('unexpected-worker-call'); },
-    isGatedFontFile: () => false, isGatedFontPath: () => false, planFontOutputs: () => null, extractEmbeddedMedia: async () => [],
-    normalizeTrackedFilePath: value => path.resolve(value).normalize('NFC').toLowerCase(),
+    fontHandoff: realRequire('./parsers/font-handoff'), planFontOutputs: () => null, extractEmbeddedMedia: async () => [],
     ...packageSafety,
   });
   vm.runInContext([
@@ -128,6 +127,8 @@ function loadMain(parserOverrides = null) {
     ...['PackageReviewChangedError', 'PackageTransactionInvariantError', 'PresentationFontLinkError'].map(name => topLevel(new RegExp(`^class ${name} `, 'm'), '\n}\n')),
     ...['extractLinkedAssets', 'extractLinkedAssetsRegex', 'extractLinkedAssetsLegacyPowerPoint', 'extractLinkedAssetsZipMedia',
       'isAdmissibleLinkedAssetExtension', 'packageReviewStatValue', 'serializePackageReviewStat', 'serializePackageReviewIdentityStat',
+      'normalizeTrackedFilePath', 'getPackageFileDisplayName', 'isScanOnSaveEmbeddedPsdFile', 'getPackageReviewManifestEntry',
+      'getFontRelevantNames', 'isGatedFontFile', 'isGatedFontPath',
       'getPackageReviewParentFingerprint', 'getPackageReviewSourceFingerprint', 'readStablePackageReviewBuffer', 'withReviewedPresentationArchive',
       'packageReviewFingerprintsMatch', 'assertReviewedPackageSource', 'assertReviewedPackageSourceHandle', 'withStableReviewedPackageSource',
       'openPrivatePackageSpool', 'readPackageSpool', 'materializeRelinkedPresentation', 'isPackageContentFingerprint',
@@ -160,6 +161,7 @@ function discovery(file) {
   const context = vm.createContext({
     ...main, project, projectId: project.id, SCAN_ON_OPEN_EXTENSIONS: new Set(main.set('SCAN_ON_OPEN_EXTENSIONS')),
     fs: { constants: fs.constants, promises: { access: noop }, existsSync: current },
+    normalizeTrackedFilePath: value => path.resolve(value).normalize('NFC').toLowerCase(),
     getProjects: () => [project], getProjectByIdFast: () => project, mutateProject: (_, change) => change(project),
     isBoundWatchingActivationCurrent: current, isAcceptedProjectFilePath: current,
     isScanOnSaveEmbeddedPsdFile: () => false, hasWorkingSourceSelectionState: () => false,
@@ -188,11 +190,8 @@ function discovery(file) {
 
 async function reviewPlan(files, portablePictures = false, context = main) {
   const rows = files.map(file => ({ path: file, name: path.basename(file), ext: path.extname(file) }));
-  const entries = rows.map(row => ({
-    identity: { kind: 'file', normalizedPath: context.normalizeTrackedFilePath(row.path) },
-    sourceFingerprint: context.getPackageReviewSourceFingerprint(row.path), displayName: row.name, ext: row.ext, embedded: false,
-  }));
-  const plan = await context.buildAuthoritativePackagePlan(rows, entries, { outputLayoutMode: 'organized', portablePictures }, 'Out');
+  const entries = rows.map(context.getPackageReviewManifestEntry);
+  const plan = await context.buildAuthoritativePackagePlan(rows, entries, { outputLayoutMode: 'flat', portablePictures }, 'Out');
   return { fingerprint: entries[0].sourceFingerprint, references: plan.reviewedSourceInputs[0].portableReferences };
 }
 
@@ -377,6 +376,68 @@ test('review and package match the buffered rewrite, with persisted portable pic
       assert.equal(Buffer.compare(fs.readFileSync(file), source), 0, 'the source is unchanged');
     }
   }
+});
+
+test('PowerPoint review resolves each non-font link once even when two links use the same alias', async t => {
+  const dir = tempDir(t), file = path.join(dir, 'Deck.pptx'), png = path.join(dir, 'a b.png'), alias = path.join(dir, 'alias.png');
+  fs.writeFileSync(png, PNG);
+  fs.symlinkSync(png, alias);
+  const context = loadMain();
+  const counter = { count: 0 };
+  context.normalizeTrackedFilePath.realpathCounter = counter;
+  const review = (...links) => {
+    fs.writeFileSync(file, buildZip(deck(...links)));
+    counter.count = 0;
+    return reviewPlan([file, png], false, context);
+  };
+  // The same reviewed files without links account for the independent fingerprint checks.
+  await review();
+  const control = counter.count;
+  const linked = await review(rel('rId1', 'image', 'alias.png'), rel('rId2', 'image', 'alias.png'));
+  assert.equal(linked.references.replacements[alias], 'a%20b.png');
+  assert.equal(counter.count - control, 2);
+  await assert.rejects(review(rel('rId1', 'oleObject', 'font.otf')), { code: 'presentation_font_link' });
+  assert.equal(counter.count - control, 0);
+});
+
+test('PowerPoint review matches only a unique ordinary input and keeps its portable picture index', async t => {
+  const dir = tempDir(t), file = path.join(dir, 'Deck.pptx'), png = path.join(dir, 'photo.png');
+  const alias = path.join(dir, 'alias.png'), font = path.join(dir, 'font.otf'), other = path.join(dir, 'other.png');
+  fs.writeFileSync(png, PNG);
+  fs.writeFileSync(other, PNG);
+  fs.symlinkSync(png, alias);
+  fs.symlinkSync(png, font);
+  fs.writeFileSync(file, buildZip(deck(rel('rId1', 'image', 'alias.png'))));
+
+  // The font-named alias is gated. Duplicates of an unrelated file do not block this link.
+  for (const files of [[file, png, other], [file, font, other, other, png]]) {
+    const { references } = await reviewPlan(files, true);
+    assert.equal(references.replacements[alias], 'photo.png');
+    assert.deepEqual(Array.from(references.pictureInputs, input => [input.path, input.entryIndex]), [[alias, files.indexOf(png)]]);
+  }
+  for (const files of [[file, other], [file, font], [file, png, alias], [file, png, png, png]]) {
+    await assert.rejects(reviewPlan(files, true), isChanged);
+  }
+});
+
+test('PowerPoint review checks the same link and portable picture again after opening a second deck', async t => {
+  const dir = tempDir(t), first = path.join(dir, 'One.pptx'), second = path.join(dir, 'Two.pptx');
+  const png = path.join(dir, 'photo.png'), alias = path.join(dir, 'alias.png');
+  fs.writeFileSync(png, PNG);
+  fs.symlinkSync(png, alias);
+  fs.writeFileSync(first, buildZip(deck(rel('rId1', 'image', 'alias.png'))));
+  fs.copyFileSync(first, second);
+  const files = [first, png, second];
+  const duringSecond = change => loadMain({
+    async inspectLinksFromArchive(archive, file) {
+      const links = await inspectLinksFromArchive(archive, file);
+      if (file === second) change();
+      return links;
+    },
+  });
+  await reviewPlan(files, true);
+  await assert.rejects(reviewPlan(files, true, duringSecond(() => fs.appendFileSync(png, 'changed'))), isChanged);
+  await assert.rejects(reviewPlan(files, false, duringSecond(() => fs.unlinkSync(alias))), isChanged);
 });
 
 test('review planning and packaging refuse changed sources and strict violations before writing', async t => {

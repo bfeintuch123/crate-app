@@ -490,16 +490,24 @@ async function fetchStreamWithLimits({
   const controller = new AbortController();
   let activeResponse = null;
   let callerAborted = false;
-  let rejectOnAbort;
-  // Every wait also races the caller's abort, so an abort is never left to
-  // a first-byte or stall timer.
-  const abortRace = new Promise((_, reject) => { rejectOnAbort = reject; });
-  abortRace.catch(() => {});
+  let rejectOnAbort = null;
+  // The steps are serial. Racing one pending promise on every step would
+  // keep every race result (including each chunk) alive until the end.
+  const raceWithAbort = (...promises) => {
+    if (signal != null) {
+      promises.push(new Promise((_, reject) => {
+        rejectOnAbort = reject;
+        // A step such as onChunk can abort before it returns its promise.
+        if (callerAborted) reject(new FigmaNetworkError('timeout'));
+      }));
+    }
+    return Promise.race(promises);
+  };
   const onCallerAbort = () => {
     callerAborted = true;
     controller.abort();
     destroyResponseBody(activeResponse);
-    rejectOnAbort(new FigmaNetworkError('timeout'));
+    rejectOnAbort?.(new FigmaNetworkError('timeout'));
   };
   if (signal != null) {
     if (typeof signal !== 'object' || typeof signal.addEventListener !== 'function' || typeof signal.aborted !== 'boolean') {
@@ -528,7 +536,7 @@ async function fetchStreamWithLimits({
         reject(new FigmaNetworkError('timeout'));
       }, remaining);
     });
-    return Promise.race([promise, timeout, abortRace]).finally(() => clearTimeout(timer));
+    return raceWithAbort(promise, timeout).finally(() => clearTimeout(timer));
   };
 
   // A caller tracking its signal learns when this request has really
@@ -602,7 +610,7 @@ async function fetchStreamWithLimits({
       if (whole.length > 0) {
         if (callerAborted) throw new FigmaNetworkError('timeout');
         // An abort also interrupts a consumer that is applying backpressure.
-        await Promise.race([onChunk(whole), abortRace]);
+        await raceWithAbort(onChunk(whole));
         if (callerAborted) throw new FigmaNetworkError('timeout');
       }
       activeResponse = null;
@@ -627,7 +635,7 @@ async function fetchStreamWithLimits({
       }
       if (callerAborted) throw new FigmaNetworkError('timeout');
       // An abort also interrupts a consumer that is applying backpressure.
-      await Promise.race([onChunk(chunk), abortRace]);
+      await raceWithAbort(onChunk(chunk));
       if (callerAborted) throw new FigmaNetworkError('timeout');
     }
     // A body destroyed by an abort can end "cleanly"; it is still an abort.
@@ -649,6 +657,7 @@ async function fetchStreamWithLimits({
     if (error && error._crateFigmaReaderSafe) throw error;
     throw new FigmaNetworkError('request-failed');
   } finally {
+    rejectOnAbort = null;
     if (signal != null) signal.removeEventListener('abort', onCallerAbort);
     callSettled = true;
     settleIfDone();
