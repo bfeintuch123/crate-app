@@ -87,6 +87,7 @@ function heldPsdFixture(selected) {
     psdParseDebounce: new Map(), getPsdExternalLinkProof: noop, invalidatePsdExternalLinkProof: noop,
     getAddFilesCurrentSourceDigest: async () => 'a'.repeat(64),
     acquireAddFilesPsdTransferSlot: async () => noop,
+    createPsdProjectCheckReader: () => noop,
     createAddFilesPsdTransaction: () => ({ finish: noop, check: noop }),
     assertDependableAssetBaselineSource: async () => ({ sourceIdentity: { size: 42 }, sourceDigest: 'a'.repeat(64) }),
     extractions: [], extractPsdAssets: async (_file, _id, _current, options) => {
