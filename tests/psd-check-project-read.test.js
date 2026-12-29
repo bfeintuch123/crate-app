@@ -2,9 +2,9 @@
 
 // PSD transaction checks: one project read per synchronous check, with no loss
 // of liveness or new-asset detection. Reuses the real IPC/store/observer
-// harness (Electron, utilityProcess transport and electron-store are modeled;
-// the real PSD worker parse code and main.js consumer run). store.get applies
-// conf-style copy semantics. Store-read counters are harness counts, not
+// harness (Electron and utilityProcess transport are modeled; the real PSD
+// worker parse code and main.js consumer run). Covers real SQLite and an
+// electron-store double with conf-style copies. Store-read counts are not
 // native timing, and passing here is not native acceptance.
 const fs = require('fs');
 const path = require('path');
@@ -22,6 +22,22 @@ replaceExactlyOnce("const test = require('node:test');",
 // sibling of this checkout, never the user's actual HOME or private projects.
 replaceExactlyOnce("fs.mkdtempSync(path.join(os.tmpdir(), 'crate-provenance-dual-write-home-'))",
   "fs.mkdtempSync(path.join(path.dirname(MAIN_UNDER_TEST_ROOT), 'psd-check-read-synthetic-home-'))");
+// Count row parses inside the SQLite module only. Overriding store.get would
+// make this a custom reader and prevent verification of the real SQLite rows.
+replaceExactlyOnce('let metadataTestHooks;', `
+const sqlite = { exports: {} };
+require('node:vm').compileFunction(fs.readFileSync(require.resolve('../parsers/sqlite-store'), 'utf8'),
+  ['require', 'module', 'JSON'])(require, sqlite, {
+    stringify: JSON.stringify,
+    parse(raw) {
+      const value = JSON.parse(raw);
+      const probe = global.__cratePsdCheckProbe;
+      if (probe?.depth && value?.id) probe.onSqliteRow?.(value.id, probe.checks);
+      return value;
+    },
+  });
+setStub('./parsers/sqlite-store', () => sqlite.exports);
+let metadataTestHooks;`);
 // Bracket every PSD transaction check() with a test probe. This instruments the
 // loaded source only; it does not change the check body under test.
 replaceExactlyOnce('  return module._compile(`${source}',
@@ -37,6 +53,7 @@ replaceExactlyOnce('  return module._compile(`${source}',
   '  return module._compile(`${source}');
 replaceExactlyOnce('  captureProjectOperation,\n  runScanOnOpen',
   '  getWorkingSourceVerification, getAssetBaselineSourceRecoveryRouteKey,\n' +
+  '  useProjectStore(db) { const prior = store; store = db; return () => { store = prior; }; },\n' +
   '  getWorkingScanLifetime() { return { operations: workingSourceScanOperations.size, leases: workingSourceScanLeases.size }; },\n' +
   '  pauseWorkingPsdPublicationSource(wait) { const prepare = prepareWorkingPsdReconciliation, digest = getAddFilesCurrentSourceDigest; let prepared = false; prepareWorkingPsdReconciliation = async (...args) => { const result = await prepare(...args); prepared = true; return result; }; getAddFilesCurrentSourceDigest = async (...args) => { if (prepared) { prepared = false; await wait(); } return digest(...args); }; return () => { prepareWorkingPsdReconciliation = prepare; getAddFilesCurrentSourceDigest = digest; }; },\n' +
   '  clearPsdParseDebounce(filePath) { psdParseDebounce.delete(filePath); },\n' +
@@ -75,7 +92,10 @@ function checkReadCases() {
     return paths;
   }
   function writePsd(filePath, linkPaths) {
-    fs.writeFileSync(filePath, Buffer.from(agPsd.writePsdBuffer({ width: 1, height: 1, linkedFiles: linkPaths.map(linkRecord) })));
+    const psb = path.extname(filePath) === '.psb';
+    fs.writeFileSync(filePath, Buffer.from(agPsd.writePsdBuffer({
+      width: 1, height: 1, linkedFiles: linkPaths.map(linkRecord),
+    }, { psb })));
   }
 
   // One probe per test: conf-style copies on store.get('projects'), read/write
@@ -85,7 +105,11 @@ function checkReadCases() {
     const probe = {
       depth: 0, armed: false, checks: 0, getsInCheck: [], setsInCheck: 0, gets: 0, sets: 0,
       afterCheck: null, onFirstGetInCheck: null, current: 0,
-      enter() { this.depth++; if (this.depth === 1) { this.checks++; this.current = 0; } },
+      enter() {
+        if (!this.depth) this.beforeCheck?.(this.checks + 1);
+        this.depth++;
+        if (this.depth === 1) { this.checks++; this.current = 0; }
+      },
       exit() {
         this.depth--;
         if (this.depth !== 0) return;
@@ -96,7 +120,7 @@ function checkReadCases() {
         if (hook) queueMicrotask(() => hook(index));
       },
       reset() {
-        Object.assign(this, { checks: 0, getsInCheck: [], setsInCheck: 0, gets: 0, sets: 0, afterCheck: null, onFirstGetInCheck: null });
+        Object.assign(this, { checks: 0, getsInCheck: [], setsInCheck: 0, gets: 0, sets: 0, beforeCheck: null, afterCheck: null, onFirstGetInCheck: null });
       },
       get maxGetsPerCheck() { return this.getsInCheck.reduce((max, value) => Math.max(max, value), 0); },
     };
@@ -167,7 +191,7 @@ function checkReadCases() {
   }
   const refNames = paths => paths.map(item => path.basename(item)).sort();
 
-  async function addPsdProject(probe, { links = 10, name = 'Synthetic.psd', arm = true, before } = {}) {
+  async function addPsdProject(probe, { links = 10, name = 'Synthetic.psd', arm = true, before, operationId } = {}) {
     resetTestHomeWorkspace(); setChildProcessHandler(() => ({ stdout: '' }));
     const linkPaths = writeLinks(links);
     const psdPath = path.join(desk(), name);
@@ -178,7 +202,7 @@ function checkReadCases() {
     probe.reset(); probe.armed = arm;
     before?.(project, psdPath, linkPaths);
     let result;
-    try { result = await callIpcRaw('projects:add-files', project.id, crypto.randomUUID()); }
+    try { result = await callIpcRaw('projects:add-files', project.id, operationId || crypto.randomUUID()); }
     catch (error) { result = { thrown: error.message }; }
     probe.armed = false;
     return { project, psdPath, linkPaths, result };
@@ -226,6 +250,215 @@ function checkReadCases() {
   }
 
   // ---------------------------------------------------------------- read budget
+  function withSqlite(name, body) {
+    withProbe('SQLite PSD checks: ' + name, {}, async probe => {
+      const root = fs.realpathSync.native(fs.mkdtempSync(path.join(TEST_HOME, 'sqlite-')));
+      const db = new sqlite.exports.CrateSqliteStore({ userDataRealPath: root, defaults: storeInstance.options.defaults });
+      const restoreStore = metadataTestHooks.useProjectStore(db);
+      try {
+        const other = await createProject('Paused');
+        const activeReads = [], otherReads = [];
+        probe.onSqliteRow = (id, check) => (id === other.id ? otherReads : activeReads).push(check);
+        await body({ probe, db, otherId: other.id, activeReads, otherReads });
+      } finally {
+        restoreStore();
+        db.close();
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    });
+  }
+
+  for (const ext of ['psd', 'psb']) {
+    withSqlite(`.${ext} rereads the active row every time without repeatedly parsing a paused project`, async ({
+      probe, db, otherId, activeReads, otherReads,
+    }) => {
+      const added = await addPsdProject(probe, { links: 8, name: 'Synthetic.' + ext });
+      assert.ok(Array.isArray(added.result), JSON.stringify(added.result).slice(0, 300));
+      const project = db.getProjectById(added.project.id);
+      const row = project.files.find(file => file.path === added.psdPath);
+      const receipt = metadataTestHooks.getWorkingSourceVerification(project, row);
+      assert.equal(receipt.status, 'scanned');
+      assert.equal(receipt.sourceFingerprint, sha256(added.psdPath));
+      assert.deepEqual(refNames(receipt.requiredReferences.map(ref => ref.path)), refNames(added.linkPaths));
+      assert.equal(db.getProjectById(otherId).status, 'paused');
+      assert.equal(probe.checks, 18 * 8 + 17);
+      assert.deepEqual(activeReads, Array.from({ length: probe.checks }, (_, i) => i + 1));
+      assert.equal(otherReads[0], 1, 'first check must read every project');
+      assert.ok(otherReads.length <= 3, `paused project parsed ${otherReads.length} times`);
+    });
+  }
+
+  withSqlite('rechecks order, revisions, rollback and custom readers before reusing a clean read', async ({
+    probe, db, otherId, otherReads,
+  }) => {
+    let revision;
+    const added = await addPsdProject(probe, { links: 8, before() {
+      probe.beforeCheck = check => {
+        if (check === 10) db.projectOrder.reverse(); // no revision change
+        if (check === 20) {
+          assert.throws(() => db.transaction(() => {
+            db.upsertProject({ ...db.getProjectById(otherId), status: 'watching' });
+            throw Error('rollback');
+          }), /rollback/);
+        }
+        if (check === 30) {
+          db.upsertProject({ ...db.getProjectById(otherId), name: 'Renamed' });
+          db.get('projects'); // already verified, but a new revision
+        }
+        if (check === 40) {
+          revision = db.getProjectRevisionById(otherId);
+          db.projectRevisionById.set(otherId, Number.MAX_SAFE_INTEGER + 1);
+        }
+        if (check === 43) db.projectRevisionById.set(otherId, revision);
+        if (check === 50) db.get = db.get.bind(db);
+        if (check === 53) delete db.get;
+        if (check === 60) db.getProjectRevisionById = () => { throw Error('unavailable revision'); };
+        if (check === 63) delete db.getProjectRevisionById;
+        if (check === 70) db.captureProjectReader = () => { throw Error('custom reader'); };
+        if (check === 73) delete db.captureProjectReader;
+        if (check === 80) {
+          const get = db.projectRevisionById.get.bind(db.projectRevisionById);
+          let calls = 0;
+          db.projectRevisionById.get = id => {
+            if (++calls > 2) throw Error('lost revision after verifying the rows');
+            return get(id);
+          };
+        }
+        if (check === 81) delete db.projectRevisionById.get;
+      };
+    } });
+    assert.ok(Array.isArray(added.result));
+    assert.equal(db.getProjectById(otherId).name, 'Renamed');
+    assert.deepEqual(otherReads.filter(i => i >= 10 && i <= 90),
+      [10, 20, 30, 40, 41, 42, 43, 50, 51, 52, 53, 60, 61, 62, 63, 70, 71, 72, 73, 80, 81]);
+  });
+
+  for (const kind of ['failed source alias', 'expired cooldown']) {
+    withSqlite(kind + ' is normalized on the next check without a project edit', async ({
+      probe, db, otherId, otherReads,
+    }) => {
+      const now = Date.now;
+      const sourcePath = path.join(desk(), 'Earlier.ai');
+      let before, after;
+      try {
+        const added = await addPsdProject(probe, { links: 8, before() {
+          probe.beforeCheck = check => {
+            if (check === 10) {
+              const other = db.getProjectById(otherId);
+              if (kind === 'failed source alias') {
+                fs.writeFileSync(sourcePath, 'earlier');
+                const file = { path: sourcePath, name: 'Earlier.ai', ext: '.ai', source: 'manual-browse',
+                  projectRole: 'source', assetOrigin: 'added' };
+                other.files.push(file);
+                other.assetBaseline.failedRequiredSources = [{ schemaVersion: 1,
+                  sourceKeyHash: metadataTestHooks.getAssetBaselineSourceRecoveryRouteKey(other, file),
+                  physicalIdentityHash: 'a'.repeat(64) }];
+              } else {
+                other.figmaSession = { ...other.figmaSession, rateLimitRetryAt: now() + 60000 };
+              }
+              db.upsertProject(other);
+            }
+            if (check === 20) {
+              before = db.getProjectById(otherId);
+              if (kind === 'failed source alias') {
+                fs.renameSync(sourcePath, sourcePath + '.moved');
+                fs.symlinkSync(sourcePath + '.moved', sourcePath);
+              } else {
+                Date.now = () => now() + 60001;
+              }
+            }
+            if (check === 21) {
+              Date.now = now;
+              after = db.getProjectById(otherId);
+            }
+          };
+        } });
+        assert.ok(Array.isArray(added.result));
+      } finally { Date.now = now; }
+      const dynamic = p => kind === 'failed source alias' ? p.assetBaseline.failedRequiredSources : p.figmaSession.rateLimitRetryAt;
+      assert.ok(dynamic(before));
+      assert.equal(dynamic(after), undefined);
+      assert.ok(otherReads.includes(19) && otherReads.includes(20) && otherReads.includes(21),
+        'no reuse while dynamic or immediately after normalization wrote the library');
+    });
+  }
+
+  withSqlite('malformed JSON at an unchanged revision still fails the scan', async ({ probe, db, otherId }) => {
+    const added = await addPsdProject(probe, { links: 8, before() {
+      probe.beforeCheck = check => {
+        if (check !== 30) return;
+        const previous = db.projectJsonById.get(otherId);
+        db.projectJsonById.set(otherId, '{');
+        probe.afterCheck = () => { db.projectJsonById.set(otherId, previous); };
+      };
+    } });
+    assert.equal(probe.checks, 30);
+    assert.equal(added.result?.error, 'add_files_partial_scan_failure');
+    assert.equal(db.getProjectById(added.project.id).files.length, 1);
+    assert.equal(metadataTestHooks.getWorkingScanLifetime().leases, 0);
+  });
+
+  withSqlite('a one-use custom reader cannot certify the SQLite Watching state', async ({ probe, db, otherId }) => {
+    const added = await addPsdProject(probe, { links: 8, before() {
+      probe.beforeCheck = check => {
+        if (check !== 30) return;
+        const other = db.getProjectById(otherId);
+        db.upsertProject({ ...other, toJSON: () => ({ ...other, status: 'watching' }) });
+        const get = db.get.bind(db);
+        db.get = (...args) => {
+          delete db.get;
+          const projects = get(...args);
+          projects.find(p => p.id === otherId).status = 'paused';
+          return projects;
+        };
+      };
+    } });
+    assert.equal(probe.checks, 31, 'the very next check reads the actual second watcher');
+    assert.equal(added.result?.error, 'add_files_partial_scan_failure');
+  });
+
+  for (const reason of ['second Watching project', 'replaced attempt', 'cancellation', 'account change']) {
+    withSqlite(reason + ' stops the next check before publication', async ({ probe, db, otherId, otherReads }) => {
+      const operationId = crypto.randomUUID();
+      let cancelled;
+      const added = await addPsdProject(probe, { links: 8, operationId, before(project) {
+        probe.beforeCheck = check => {
+          if (check !== 30) return;
+          if (reason === 'second Watching project') {
+            // The status column says paused. Only the JSON has the second watcher.
+            const other = db.getProjectById(otherId);
+            db.upsertProject({ ...other, toJSON: () => ({ ...other, status: 'watching' }) });
+          } else if (reason === 'replaced attempt') {
+            const active = db.getProjectById(project.id);
+            active.workingSourceSelections = {};
+            Object.values(active.workingSourceVerification)[0].attempt = 'new-owner';
+            db.upsertProject(active);
+          } else if (reason === 'account change') {
+            testAccountSession.generation++;
+          } else {
+            cancelled = callIpcRaw('projects:cancel-add-files', project.id, operationId);
+          }
+        };
+      } });
+      if (reason === 'cancellation') {
+        assert.equal(await cancelled, true);
+        assert.equal(added.result, null);
+      } else if (reason === 'account change') {
+        assert.equal(added.result?.thrown, 'Sign in to Crate to use your workspace.');
+        assert.equal(otherReads.at(-1), 30);
+      } else {
+        assert.equal(added.result?.error, 'add_files_partial_scan_failure');
+        assert.equal(otherReads.at(-1), 30);
+      }
+      assert.equal(probe.checks, 30);
+      const active = db.getProjectById(added.project.id);
+      assert.deepEqual(active.files.map(file => file.path), [added.psdPath]);
+      assert.equal(Object.values(active.workingSourceVerification)[0].status,
+        reason === 'second Watching project' ? 'failed' : 'pending');
+      assert.equal(metadataTestHooks.getWorkingScanLifetime().leases, 0);
+    });
+  }
+
   // Failure-first: b1ed6fb re-reads and re-parses the whole store for every
   // predicate in a check (about 5 reads per Add Files check, 13 per Restore).
   withProbe('read budget: each PSD transaction check reads the project store at most once', {}, async probe => {

@@ -13359,17 +13359,87 @@ function readProjectsFromStore() {
 // reads fresh, exactly as without a read.
 const projectCheckReads = new WeakSet();
 
-function openProjectCheckRead(projectId) {
+// Remember only the sole Watching ID from a complete, clean JSON read and
+// the revisions that prove it still applies. Never retain a project, path
+// lookup or receipt between checks. The SQL status column can disagree.
+function createPsdProjectCheckReader(projectId) {
+  const db = store;
+  const session = accountSession;
+  const generation = session?.generation;
+  // With one project there is no other row to skip.
+  if (!Number.isSafeInteger(generation) || typeof CrateSqliteStore !== 'function' ||
+      !(db instanceof CrateSqliteStore) || db.projectOrder?.length === 1) {
+    return () => openProjectCheckRead(projectId);
+  }
+  const { captureProjectReader, getProjectRevisionById } = CrateSqliteStore.prototype;
+  const workspace = accountWorkspaceId;
+  let verified = null;
+
+  function verifiedRows() {
+    try {
+      if (store !== db || accountSession !== session || session.generation !== generation ||
+          accountWorkspaceId !== workspace || db.inTransaction ||
+          db.getProjectRevisionById !== getProjectRevisionById || db.captureProjectReader !== captureProjectReader ||
+          db.projectRevisionById.get !== Map.prototype.get) return null;
+      const ids = CrateSqliteStore.getVerifiedProjectIds(db);
+      if (!ids || ids.length < 2 || !ids.includes(projectId) || new Set(ids).size !== ids.length) return null;
+      const rows = ids.map(id => ({ id, revision: db.getProjectRevisionById(id) }));
+      return rows.every(row => Number.isSafeInteger(row.revision) && row.revision > 0) ? rows : null;
+    } catch (_) {
+      // A failed revision lookup must not replace the ordinary projects read.
+      return null;
+    }
+  }
+
+  function sameRows(rows, other) {
+    return rows && other && rows.length === other.length && rows.every(({ id, revision }, i) =>
+      id === other[i].id && revision === other[i].revision);
+  }
+
+  return () => {
+    const rows = verifiedRows();
+    if (sameRows(rows, verified?.rows)) {
+      // Capture and consume a fresh reader here, never across an await.
+      const active = rows.find(row => row.id === projectId);
+      let project;
+      try { project = db.captureProjectReader(projectId, active.revision)?.(); }
+      catch (_) { /* Fall through to the full reader, including its errors. */ }
+      if (project?.id === projectId) return makeProjectCheckRead(projectId, project, verified.soleWatchingProjectId);
+      verified = null;
+      return openProjectCheckRead(projectId);
+    }
+    verified = null;
+    if (!rows) return openProjectCheckRead(projectId);
+    return openProjectCheckRead(projectId, (projects, soleWatchingProjectId) => {
+      // Verify both sides of the full read. A custom reader can uninstall
+      // itself, and a write or rollback can change revisions during a read.
+      // Failed-source aliases and Figma cooldowns can change without a write.
+      const stable = projects.length === rows.length && projects.every((project, i) =>
+        project?.id === rows[i].id && typeof project.status === 'string' && Array.isArray(project.files) &&
+        project.assetBaseline?.status !== 'invalid' && !project.assetBaseline?.failedRequiredSources &&
+        !project.figmaSession?.rateLimitRetryAt);
+      if (stable && sameRows(rows, verifiedRows())) verified = { rows, soleWatchingProjectId };
+    });
+  };
+}
+
+function openProjectCheckRead(projectId, remember = null) {
   const { projects, normalized } = readProjectsFromStore();
   if (normalized) return null;
   const project = projects.find(item => item && item.id === projectId);
   const watching = projects.filter(item => item && item.status === 'watching');
+  const soleWatchingProjectId = watching.length === 1 ? watching[0].id : undefined;
+  remember?.(projects, soleWatchingProjectId);
+  return makeProjectCheckRead(projectId, project, soleWatchingProjectId);
+}
+
+function makeProjectCheckRead(projectId, project, soleWatchingProjectId) {
   let open = true;
   const read = Object.freeze({
     projectId,
     get open() { return open; },
     get project() { return open ? project : undefined; },
-    get soleWatchingProjectId() { return open && watching.length === 1 ? watching[0].id : undefined; },
+    get soleWatchingProjectId() { return open ? soleWatchingProjectId : undefined; },
     close() { open = false; },
   });
   projectCheckReads.add(read);
@@ -34286,7 +34356,7 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
     const releaseSlot = await acquireAddFilesPsdTransferSlot(options.addFilesAttempt);
     try {
       psdTransaction = createAddFilesPsdTransaction(projectId, options.addFilesAttempt, isCurrent, releaseSlot,
-        () => openProjectCheckRead(projectId));
+        createPsdProjectCheckReader(projectId));
     }
     catch (error) { releaseSlot(); throw error; }
   }
