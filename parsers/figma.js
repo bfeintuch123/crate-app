@@ -34,6 +34,7 @@ const {
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const https = require('node:https');
 
 // Try to load the optional fetch implementation.
 let fetch = null;
@@ -151,6 +152,67 @@ function observedFigmaFetch(rawUrl, options, observation = null) {
     );
   }
   return response;
+}
+
+// node-fetch 2 can leave its body open when a fixed-length reply closes
+// early. Observe only this request, leaving sockets with the usual Agent.
+async function fetchFigmaSummaryStream(options) {
+  const base = https.globalAgent;
+  const agent = Object.create(base);
+  const stop = new AbortController();
+  let signal;
+  let body;
+  let incomplete = false;
+  let immediate;
+  let timer;
+
+  function abortAfterDrain(delay = 1) {
+    if (signal.aborted || body?.destroyed) return;
+    // The decoder may still have input or output queued behind reader
+    // backpressure. Check only after a confirmed loss, for at most 11
+    // waits (~2 s). If still busy, leave the normal limits in charge.
+    if (body?.readableLength || body?.writableLength || body?.writableNeedDrain) {
+      if (delay <= 1024) {
+        timer = setTimeout(abortAfterDrain, delay, delay * 2);
+        timer.unref();
+      }
+      return;
+    }
+    stop.abort();
+    body?.destroy();
+  }
+
+  agent.addRequest = (request, requestOptions) => {
+    // Keep the per-request adapter out of the Agent's pooled socket options.
+    request.agent = base;
+    requestOptions.agent = undefined;
+    request.once('response', incoming => {
+      if (incoming.statusCode !== 200 || incoming.headers['content-length'] == null) return;
+      incoming.once('close', () => {
+        if (incoming.complete !== false || !incoming.readableAborted || request.aborted || signal.aborted) return;
+        // Let fetch deliver its own errors first. Deflate can still be
+        // waiting for the first wire byte before it exposes a Response.
+        incomplete = true;
+        immediate = setImmediate(abortAfterDrain);
+      });
+    });
+    return base.addRequest(request, requestOptions);
+  };
+
+  const fetchImpl = async (url, init) => {
+    signal = AbortSignal.any([init.signal, stop.signal]);
+    const response = await options.fetchImpl(url, { ...init, agent, signal });
+    body = response?.body;
+    return response;
+  };
+  try {
+    const result = await fetchStreamWithLimits({ ...options, fetchImpl });
+    if (incomplete) throw new FigmaNetworkError('timeout');
+    return result;
+  } finally {
+    clearImmediate(immediate);
+    clearTimeout(timer);
+  }
 }
 
 // PR-7 round 9 (Bryant, 2026-12-03): a background or automatic request is
@@ -2990,7 +3052,7 @@ class FigmaParser extends BaseParser {
       const reader = startFigmaReader(scopeEntry, { deadlineAt, signal });
       const dispatch = createFigmaDispatch(dispatchGate);
       try {
-        const { response, errorBody } = await fetchStreamWithLimits({
+        const { response, errorBody } = await fetchFigmaSummaryStream({
           fetchImpl: figmaDispatchFetch(observedFigmaFetch, dispatch),
           url: `${FIGMA_API_BASE}${endpoint}`,
           headers: { 'X-Figma-Token': token },
