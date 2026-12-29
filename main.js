@@ -8908,9 +8908,16 @@ function getWorkingFileChoicePresentation(project) {
     return { ...presentations.get(file) };
   };
   const predecessorChecks = new Map();
-  const isSelectedExplicitPredecessor = file => {
+  const isSelectedExplicitPredecessor = (file, key) => {
     if (!predecessorChecks.has(file)) {
-      predecessorChecks.set(file, getWorkingSourceSelection(project, file).state === 'selected' && getExplicitWorkingFileIdentity(project, file));
+      const identity = getWorkingSourceSelection(project, file, key).state === 'selected' && getExplicitWorkingFileIdentity(project, file);
+      // An in-place save keeps the physical identity. A current receipt is
+      // already in the input signature. Bind any other disk state (including
+      // an unavailable snapshot) without changing predecessor eligibility.
+      const disk = identity && getWorkingSourceDiskIdentity(file);
+      const saved = disk && getWorkingSourceVerification(project, file, key)?.sourceIdentity;
+      const current = saved && Object.keys(disk).every(field => disk[field] === saved[field]);
+      predecessorChecks.set(file, identity && !current ? [identity, disk] : identity);
     }
     return predecessorChecks.get(file);
   };
@@ -8920,7 +8927,8 @@ function getWorkingFileChoicePresentation(project) {
     if (choices.length >= 128) break;
     const source = find(key);
     if (!source || getWorkingSourceSelection(project, source).state !== 'selected') continue;
-    const predecessors = event.priorKeys.map(find).filter(file => file && file !== source && isSelectedExplicitPredecessor(file));
+    const predecessors = event.priorKeys.map(find).filter((file, index) =>
+      file && file !== source && isSelectedExplicitPredecessor(file, event.priorKeys[index]));
     const receipt = getWorkingSourceVerification(project, source);
     const identity = getExplicitWorkingFileIdentity(project, source);
     const inDesignDependenciesAvailable = path.extname(source.path || '').toLowerCase() !== '.indd' ||
@@ -9155,6 +9163,19 @@ async function recoverInvalidInDesignReceipt(projectId, source, operation) {
 }
 
 const workingFileChoiceOperations = new Set();
+
+function resolveWorkingFileChoiceTarget(projectId, visualIdentity, project) {
+  const owned = resolveProjectOwnedFileVisualRecord(projectId, visualIdentity, project);
+  if (!owned) return null;
+  // A workspace cache retains just one row per identity. Never let its
+  // insertion order decide which file to verify or replace.
+  const scoped = getIllustratorScopedProjectView(project);
+  const matches = file => createProjectFileVisualIdentity(projectId, file) === visualIdentity;
+  const targets = scoped.files.filter(matches);
+  if (targets.length !== 1 || scoped.pendingFiles?.some(matches)) return null;
+  return targets[0].path === owned.path ? targets[0] : null;
+}
+
 async function resolveWorkingFileChoice(projectId, request) {
   const keys = ['id', 'revision', 'choice', 'predecessorIdentity'];
   if (!request || typeof request !== 'object' || Array.isArray(request) || Object.keys(request).length !== keys.length ||
@@ -9191,7 +9212,8 @@ async function resolveWorkingFileChoice(projectId, request) {
     }
     const choice = getWorkingFileChoicePresentation(project).choices.find(item => item.id === request.id && item.revision === request.revision);
     if (!choice || (!choice.ready && request.choice !== 'retry') || !operation.current()) return { success: false, error: 'working_file_choice_stale' };
-    const source = resolveProjectOwnedFileVisualRecord(projectId, choice.source.visualIdentity, project);
+    const source = resolveWorkingFileChoiceTarget(projectId, choice.source.visualIdentity, project);
+    if (!source) return { success: false, error: 'working_file_choice_stale' };
     if (request.choice === 'retry') {
       if (hasWorkingSourceRecoveryRecord(project, source) && !hasInvalidWorkingSourceReceipt(project, source)) return { success: false, error: 'working_source_recovery_required' };
       if (hasInvalidWorkingSourceReceipt(project, source)) {
@@ -9244,7 +9266,7 @@ async function resolveWorkingFileChoice(projectId, request) {
     if (request.choice === 'replace') {
       if (hasWorkingSourceRecoveryHold(latest)) return { success: false, error: 'working_source_recovery_required' };
       const predecessorPresentation = choice.predecessors.find(item => item.visualIdentity === request.predecessorIdentity);
-      const predecessor = predecessorPresentation && resolveProjectOwnedFileVisualRecord(projectId, request.predecessorIdentity, latest);
+      const predecessor = predecessorPresentation && resolveWorkingFileChoiceTarget(projectId, request.predecessorIdentity, latest);
       if (!predecessor) return { success: false, error: 'working_file_choice_stale' };
       const successorKey = getAssetBaselineSourceRecoveryRouteKey(latest, source);
       const predecessorKey = getAssetBaselineSourceRecoveryRouteKey(latest, predecessor);

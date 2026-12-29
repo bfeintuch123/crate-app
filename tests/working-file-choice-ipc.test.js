@@ -1731,4 +1731,132 @@ function cases() {
     assert.equal(skipped.identities, 0);
     assert.equal(skipped.sanitizations, 0);
   });
+  function choiceState(project) {
+    const { workingFileChoices, workingSourceSelections, workingSourceContinuations, workingSourceVerification } = project;
+    return structuredClone({ workingFileChoices, workingSourceSelections, workingSourceContinuations, workingSourceVerification });
+  }
+  choiceTest('choice revisions reject edits in place and missing predecessors before a workspace refresh', async () => {
+    const f = await setup();
+    await f.add('Next.ai');
+    const [displayed] = (await f.workspace()).workingFileChoices.choices;
+    const target = displayed.predecessors.find(row => row.name === 'A.ai').visualIdentity;
+    const current = () => metadataTestHooks.getWorkingFileChoicePresentation(f.stored()).choices[0];
+    const before = choiceState(f.stored());
+    const stale = { success: false, error: 'working_file_choice_stale' };
+    fs.appendFileSync(f.a, 'A');
+    assert.deepEqual(await f.resolve(displayed, 'replace', target), stale);
+    const edited = current();
+    assert.notEqual(edited.revision, displayed.revision);
+    assert.deepEqual(edited.predecessors, displayed.predecessors);
+    // The saved receipt is already stale. A second edit at the same size
+    // must invalidate this card too, even on a coarse timestamp filesystem.
+    fs.writeFileSync(f.a, fs.readFileSync(f.a, 'utf8').slice(0, -1) + 'B');
+    fs.utimesSync(f.a, 1700000000, 1700000000);
+    assert.deepEqual(await f.resolve(edited), stale);
+    const rewritten = current();
+    assert.notEqual(rewritten.revision, edited.revision);
+    fs.unlinkSync(f.a);
+    assert.deepEqual(await f.resolve(rewritten, 'replace', target), stale);
+    assert.deepEqual(choiceState(f.stored()), before);
+    const missing = current();
+    assert.deepEqual(missing.predecessors.map(row => row.name), ['C.ai']);
+    assert.equal((await f.resolve(missing)).success, true, 'the current card can still be acknowledged');
+  });
+  choiceTest('choice revisions bind every displayed predecessor even without a saved receipt', async () => {
+    const f = await setup();
+    await f.add('Next.ai');
+    const project = f.stored();
+    const other = project.files.find(file => file.path === f.c);
+    delete project.workingSourceVerification[metadataTestHooks.getAssetBaselineSourceRecoveryRouteKey(project, other)];
+    const [card] = metadataTestHooks.getWorkingFileChoicePresentation(project).choices;
+    assert.deepEqual(card.predecessors.map(row => row.name), ['A.ai', 'C.ai']);
+    const before = choiceState(project);
+    fs.appendFileSync(f.c, 'changed');
+    const result = await f.resolve(card, 'replace', card.predecessors[0].visualIdentity);
+    assert.deepEqual(result, { success: false, error: 'working_file_choice_stale' });
+    assert.deepEqual(choiceState(f.stored()), before);
+  });
+  choiceTest('choice revisions detect an unavailable disk snapshot without dropping an identified predecessor', async () => {
+    const f = await setup();
+    await f.add('Next.ai');
+    await f.add('Last.ai');
+    const show = () => metadataTestHooks.getWorkingFileChoicePresentation(f.stored()).choices;
+    const displayed = show();
+    const stat = fs.statSync;
+    let reads = 0, unavailable;
+    try {
+      fs.statSync = function (target, ...args) {
+        if (target === f.a) { reads++; throw new Error('synthetic stat failure'); }
+        return stat.call(this, target, ...args);
+      };
+      unavailable = show();
+    } finally { fs.statSync = stat; }
+    assert.equal(reads, 1, 'one snapshot attempt for the shared predecessor');
+    for (const [i, card] of displayed.entries()) {
+      assert.deepEqual(unavailable[i].predecessors, card.predecessors);
+      assert.notEqual(unavailable[i].revision, card.revision);
+    }
+    assert.deepEqual(show(), displayed, 'no failure cached across calls');
+  });
+  for (const alias of ['predecessor', 'source', 'asset']) {
+    choiceTest('choice targets reject a shared visual identity with or without the workspace cache (' + alias + ')', async () => {
+      const f = await setup();
+      const next = await f.add('Next.ai');
+      const other = alias === 'asset' ? await f.add('Other.png') : alias === 'source' ? next : f.c;
+      for (const file of f.stored().files) {
+        if (file.path === f.a || file.path === other) file.fileId = 'shared-visual-key';
+      }
+      const workspace = await f.workspace();
+      const [card] = workspace.workingFileChoices.choices;
+      const target = card.predecessors.find(row => row.name === 'A.ai').visualIdentity;
+      assert.equal(workspace.files.filter(row => row.visualIdentity === target).length, 2);
+      const before = choiceState(f.stored());
+      for (const cold of [false, true]) {
+        if (cold) metadataTestHooks.clearFileVisualProjectCache();
+        const result = alias === 'source' ? await f.resolve(card) : await f.resolve(card, 'replace', target);
+        assert.deepEqual(result, { success: false, error: 'working_file_choice_stale' });
+        assert.deepEqual(choiceState(f.stored()), before);
+      }
+      if (alias !== 'source') assert.equal((await f.resolve(card)).success, true, 'Keep both needs only a unique source');
+    });
+  }
+  choiceTest('choice targets reject an identity that becomes ambiguous in pending files after display', async () => {
+    const f = await setup();
+    await f.add('Next.ai');
+    const [card] = (await f.workspace()).workingFileChoices.choices;
+    const target = card.predecessors.find(row => row.name === 'A.ai').visualIdentity;
+    const project = f.stored();
+    const a = project.files.find(file => file.path === f.a);
+    project.pendingFiles.push({ ...a, fileId: a.fileId || a.path, path: path.join(TEST_HOME, 'Desktop', 'Pending.ai'), name: 'Pending.ai' });
+    const before = choiceState(project);
+    assert.deepEqual(await f.resolve(card, 'replace', target), { success: false, error: 'working_file_choice_stale' });
+    assert.deepEqual(choiceState(f.stored()), before);
+  });
+  choiceTest('choice labels and revisions follow the current rows through reorder, malformed names and restoration', async () => {
+    const f = await setup();
+    await f.add('Next.ai');
+    const project = structuredClone(f.stored());
+    const show = () => metadataTestHooks.getWorkingFileChoicePresentation(project).choices[0];
+    const first = show();
+    const [a, c] = project.files;
+    a.name = '  Résumé.ai ';
+    c.name = 'Résumé.ai';
+    const trimmed = show();
+    assert.deepEqual(trimmed.predecessors.map(row => row.name), ['Résumé.ai', 'Résumé.ai']);
+    assert.equal(new Set(trimmed.predecessors.map(row => row.folder)).size, 2);
+    project.files.reverse();
+    const reversed = show();
+    assert.deepEqual(reversed.predecessors, trimmed.predecessors);
+    assert.notEqual(reversed.revision, trimmed.revision, 'the package signature binds row order');
+    project.files.reverse();
+    a.name = 'private/path';
+    c.name = 7;
+    assert.deepEqual(show().predecessors.map(row => row.name), [null, null]);
+    a.name = '  Résumé.ai ';
+    c.name = 'Résumé.ai';
+    assert.deepEqual(show(), trimmed);
+    a.name = 'A.ai';
+    c.name = 'C.ai';
+    assert.deepEqual(show(), first);
+  });
 }
