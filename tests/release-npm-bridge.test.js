@@ -32,6 +32,7 @@ const {
 } = require('../scripts/verify-app-contents');
 const {
   NATIVE_HELPER_SOURCE_FILES,
+  npmCacheContentPath,
 } = require('../scripts/verify-macos-release-app');
 
 const CANONICAL_NODE = fs.realpathSync(process.execPath);
@@ -56,6 +57,19 @@ function stageInventory(root) {
   };
   visit(root);
   return entries;
+}
+
+// Read the expected ZIP digest independently of the launcher's installed checksums.
+function lockedElectronArm64Digest({ version, integrity }) {
+  const tarball = fs.readFileSync(npmCacheContentPath(integrity));
+  assert.equal('sha512-' + crypto.createHash('sha512').update(tarball).digest('base64'), integrity);
+  const result = spawnSync('/usr/bin/tar', ['-xzOf', '-', 'package/checksums.json'], {
+    input: tarball, encoding: 'utf8', env: { PATH: '/usr/bin:/bin:/usr/sbin:/sbin' },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const digest = JSON.parse(result.stdout)[`electron-v${version}-darwin-arm64.zip`];
+  assert.match(digest, /^[a-f0-9]{64}$/u);
+  return digest;
 }
 
 function archiveFixture(t) {
@@ -213,6 +227,8 @@ test('release launcher passes only the authenticated local ZIP directory to the 
   let snapshotFiles = null;
   const result = await invokeFixture(fixture, REQUIRED_ARGS, {}, async options => {
     snapshotFiles = fs.readdirSync(options.config.electronDist).sort();
+    const snapshot = path.join(options.config.electronDist, path.basename(fixture.archive));
+    assert.equal(sha256(snapshot), lockedElectronArm64Digest(fixture.lock.packages['node_modules/electron']));
     return [];
   });
   assert.equal(result.error, undefined);
@@ -672,10 +688,11 @@ test('release launcher authenticates the retained real Electron ZIP when explici
   skip: !process.env.CRATE_TEST_RETAINED_ELECTRON_ARCHIVE,
 }, () => {
   const archive = process.env.CRATE_TEST_RETAINED_ELECTRON_ARCHIVE;
-  assert.equal(sha256(archive), '89713813621bfcc60fdb8eaba13b6ca42ea859721f65273370228174146f546c');
+  const expectedDigest = lockedElectronArm64Digest(require('../package-lock.json').packages['node_modules/electron']);
+  assert.equal(sha256(archive), expectedDigest);
   const authenticated = authenticateElectronArchive(archive);
-  assert.equal(authenticated.digest, '89713813621bfcc60fdb8eaba13b6ca42ea859721f65273370228174146f546c');
-  assert.equal(crypto.createHash('sha256').update(authenticated.bytes).digest('hex'), authenticated.digest);
+  assert.equal(authenticated.digest, expectedDigest);
+  assert.equal(crypto.createHash('sha256').update(authenticated.bytes).digest('hex'), expectedDigest);
 });
 
 test('release launcher requires local update metadata without publishing', () => {
