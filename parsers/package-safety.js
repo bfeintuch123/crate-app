@@ -216,12 +216,17 @@ function createPackageNameAllocator(existingNames = [], options = {}) {
   const maxAttempts = Number.isSafeInteger(options.maxAttempts) && options.maxAttempts > 0
     ? options.maxAttempts
     : MAX_PACKAGE_NAME_ALLOCATION_ATTEMPTS;
+  const maxSuffixLength = `_${maxAttempts - 1}`.length;
+  const nextCounterByName = new Map();
+  // Keep just one unsuffixed spelling so unique names don't fill a second collection.
+  let lastUnsuffixedName;
   return rawName => {
     const safeName = sanitizePackageFileName(rawName, 'file');
     const ext = path.extname(safeName);
     const base = path.basename(safeName, ext);
     const attemptedKeys = new Set();
-    for (let counter = 0; counter < maxAttempts; counter++) {
+    const start = nextCounterByName.get(safeName) ?? (safeName === lastUnsuffixedName ? 1 : 0);
+    for (let counter = start; counter < maxAttempts; counter++) {
       const suffix = counter === 0 ? '' : `_${counter}`;
       const maxBaseLength = MAX_PACKAGE_NAME_LENGTH - ext.length - suffix.length;
       const maxBaseBytes = MAX_PACKAGE_COMPONENT_BYTES -
@@ -239,6 +244,13 @@ function createPackageNameAllocator(existingNames = [], options = {}) {
       attemptedKeys.add(collisionKey);
       if (usedKeys.has(collisionKey)) continue;
       usedKeys.add(collisionKey);
+      // Occupied keys never leave. Resume only for this exact spelling and only
+      // when no suffix can truncate the base and repeat an earlier attempted key.
+      if (safeName.length + maxSuffixLength <= MAX_PACKAGE_NAME_LENGTH &&
+          Buffer.byteLength(safeName, 'utf8') + maxSuffixLength <= MAX_PACKAGE_COMPONENT_BYTES) {
+        if (counter === 0) lastUnsuffixedName = safeName;
+        else nextCounterByName.set(safeName, counter + 1);
+      }
       return outputName;
     }
     throw new PackageNameAllocationError();
