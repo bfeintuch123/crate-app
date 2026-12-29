@@ -11292,7 +11292,7 @@ const assetContentFingerprintCache = new Map();
 // this cache drops its oldest entry, so a pass over more files than it holds
 // misses on every file and rereads and rehashes all of them on the main thread.
 const ASSET_CONTENT_FINGERPRINT_CACHE_LIMIT = 16384;
-function getAssetReviewContentFingerprint(file, onRead = null, getReadBuffer = null) {
+function getAssetReviewContentFingerprint(file, onRead = null, scratch = null) {
   if (!file || inferProjectFileRole(file) !== 'asset' || isDeferredFigmaAssetFile(file)) return null;
   if (!file.embedded && !EMBEDDED_MEDIA_EXTENSIONS.has(path.extname(file.path || file.name || '').toLowerCase())) return null;
   onRead?.();
@@ -11315,7 +11315,7 @@ function getAssetReviewContentFingerprint(file, onRead = null, getReadBuffer = n
     if (fingerprint.state !== 'present' || BigInt(fingerprint.source.size) > BigInt(MAX_PARSE_FILE_SIZE)) return null;
     const key = JSON.stringify(fingerprint);
     if (assetContentFingerprintCache.has(key)) return assetContentFingerprintCache.get(key);
-    const value = getStablePackageReviewSourceContentFingerprint(file.path, fingerprint, MAX_PARSE_FILE_SIZE, getReadBuffer);
+    const value = getStablePackageReviewSourceContentFingerprint(file.path, fingerprint, MAX_PARSE_FILE_SIZE, scratch);
     rememberAssetContentFingerprint(key, value);
     return value;
   } catch (_) { return null; }
@@ -11347,10 +11347,27 @@ function isPersistedAssetContentFingerprintCurrent(value, source, liveStat) {
     value.startsWith(`${source.size}:`);
 }
 
-async function getStablePackageReviewSourceContentFingerprintAsync(sourcePath, expectedFingerprint, maxBytes, isCurrent, getReadBuffer = null) {
+// Keep one idle buffer per Add Files operation. Take it out of circulation
+// before reading so even a nested read cannot overwrite an unhashed chunk.
+function createAddFilesReadBuffer() {
+  let available = null;
+  return {
+    take() {
+      const buffer = available;
+      available = null;
+      return buffer ?? Buffer.allocUnsafe(1024 * 1024);
+    },
+    release(buffer) {
+      available ??= buffer;
+    },
+  };
+}
+
+async function getStablePackageReviewSourceContentFingerprintAsync(sourcePath, expectedFingerprint, maxBytes, isCurrent, scratch = null) {
   if (!packageReviewFingerprintsMatch(expectedFingerprint, getPackageReviewSourceFingerprint(sourcePath))) return null;
   const noFollow = Number.isInteger(fs.constants.O_NOFOLLOW) ? fs.constants.O_NOFOLLOW : 0;
   let handle = null;
+  let buffer = null;
   try {
     handle = await fs.promises.open(sourcePath, fs.constants.O_RDONLY | noFollow);
     const beforeStat = await handle.stat({ bigint: true });
@@ -11358,7 +11375,7 @@ async function getStablePackageReviewSourceContentFingerprintAsync(sourcePath, e
         !packageReviewFingerprintsMatch(expectedFingerprint.source, serializePackageReviewStat(beforeStat)) ||
         beforeStat.size > BigInt(maxBytes)) return null;
     const hash = crypto.createHash('sha256');
-    const buffer = getReadBuffer ? getReadBuffer() : Buffer.allocUnsafe(1024 * 1024);
+    buffer = scratch ? scratch.take() : Buffer.allocUnsafe(1024 * 1024);
     let size = 0;
     for (let chunk = 0; ; chunk += 1) {
       // A full lease check per chunk would reread the project store per MiB.
@@ -11379,11 +11396,12 @@ async function getStablePackageReviewSourceContentFingerprintAsync(sourcePath, e
   } catch (_) {
     return null;
   } finally {
+    if (buffer) scratch?.release(buffer);
     if (handle) { try { await handle.close(); } catch (_) {} }
   }
 }
 
-async function primeAssetReviewContentFingerprints(filePaths, isCurrent = () => true, getReadBuffer = null) {
+async function primeAssetReviewContentFingerprints(filePaths, isCurrent = () => true, scratch = null) {
   const primed = [];
   for (const filePath of (Array.isArray(filePaths) ? filePaths : []).slice(0, ASSET_REVIEW_CONTENT_FINGERPRINT_PRIME_LIMIT)) {
     if (!isCurrent()) return primed;
@@ -11405,7 +11423,7 @@ async function primeAssetReviewContentFingerprints(filePaths, isCurrent = () => 
         primed.push('persisted');
         continue;
       }
-      const hashed = await getStablePackageReviewSourceContentFingerprintAsync(filePath, fingerprint, MAX_PARSE_FILE_SIZE, isCurrent, getReadBuffer);
+      const hashed = await getStablePackageReviewSourceContentFingerprintAsync(filePath, fingerprint, MAX_PARSE_FILE_SIZE, isCurrent, scratch);
       // Re-check after the await, immediately before either cache is written,
       // so a cleared or switched account never gets this path and hash back.
       if (!isCurrent()) return primed;
@@ -37968,14 +37986,11 @@ registerTrustedIpcHandler('projects:add-files', async (event, projectId, request
         .filter(([normalizedPath, filePath]) => normalizedPath && typeof filePath === 'string' && filePath)
     ).values()];
     const newSourcePaths = [];
-    // Priming awaits each file before starting the next, then the write reads
-    // any misses synchronously. Only this operation can use this buffer.
-    let readBuffer = null;
-    const getReadBuffer = () => (readBuffer ??= Buffer.allocUnsafe(1024 * 1024));
+    let scratch = createAddFilesReadBuffer();
     // Hash selected media off the main thread before the synchronous write
     // below. A selection with no media file keeps its previous timing exactly.
     const primeCandidates = filePaths.filter(filePath => EMBEDDED_MEDIA_EXTENSIONS.has(path.extname(filePath).toLowerCase()));
-    if (primeCandidates.length > 0) await primeAssetReviewContentFingerprints(primeCandidates, () => operation.current(), getReadBuffer);
+    if (primeCandidates.length > 0) await primeAssetReviewContentFingerprints(primeCandidates, () => operation.current(), scratch);
     const result = mutateProject(projectId, (project) => {
       if (!operation.current()) return null;
       const acceptedByKey = new Map();
@@ -38000,7 +38015,7 @@ registerTrustedIpcHandler('projects:add-files', async (event, projectId, request
         const key = getTrackedFileDedupKey(fileEntry);
         const existingFile = acceptedByKey.get(key);
         const authorizedFile = existingFile ? grantExplicitUserAuthority(existingFile) : fileEntry;
-        const includedFingerprint = getAssetReviewContentFingerprint(authorizedFile, null, getReadBuffer);
+        const includedFingerprint = getAssetReviewContentFingerprint(authorizedFile, null, scratch);
         if (includedFingerprint) authorizedFile.individualContentInclude = includedFingerprint;
         delete authorizedFile.individualContentExclusion;
         if (!pendingByKey) {
@@ -38042,7 +38057,7 @@ registerTrustedIpcHandler('projects:add-files', async (event, projectId, request
       project.excludedAssetKeys = [...excludedKeys];
       return project.files;
     });
-    readBuffer = null; // Release the scratch space before any source scans.
+    scratch = null; // Release the scratch space before any source scans.
 
     if (!result || !operation.current()) return null;
     const revisedScope = admitIllustratorSourcesForProject(projectId, filePaths);
@@ -40640,7 +40655,7 @@ function readStablePsdForPackageReview(sourcePath, expectedFingerprint, { includ
   return includeBuffer ? { descriptor, buffer } : descriptor;
 }
 
-function getStablePackageReviewSourceContentFingerprint(sourcePath, expectedFingerprint, maxBytes = Infinity, getReadBuffer = null) {
+function getStablePackageReviewSourceContentFingerprint(sourcePath, expectedFingerprint, maxBytes = Infinity, scratch = null) {
   const beforeFingerprint = getPackageReviewSourceFingerprint(sourcePath);
   if (!packageReviewFingerprintsMatch(expectedFingerprint, beforeFingerprint)) {
     throw new PackageReviewChangedError();
@@ -40648,6 +40663,7 @@ function getStablePackageReviewSourceContentFingerprint(sourcePath, expectedFing
 
   const noFollow = Number.isInteger(fs.constants.O_NOFOLLOW) ? fs.constants.O_NOFOLLOW : 0;
   let fd = null;
+  let buffer = null;
   try {
     fd = fs.openSync(sourcePath, fs.constants.O_RDONLY | noFollow);
     const beforeStat = fs.fstatSync(fd, { bigint: true });
@@ -40666,7 +40682,7 @@ function getStablePackageReviewSourceContentFingerprint(sourcePath, expectedFing
       : verifiedPsdOutputDigests.get(JSON.stringify([sourcePath, expectedFingerprint]));
     if (digest) return `${beforeStat.size}:${digest}`;
     const hash = crypto.createHash('sha256');
-    const buffer = getReadBuffer ? getReadBuffer() : Buffer.allocUnsafe(1024 * 1024);
+    buffer = scratch ? scratch.take() : Buffer.allocUnsafe(1024 * 1024);
     let size = 0;
     while (true) {
       const bytesRead = fs.readSync(fd, buffer, 0, buffer.length, null);
@@ -40682,6 +40698,7 @@ function getStablePackageReviewSourceContentFingerprint(sourcePath, expectedFing
     }
     return `${size}:${hash.digest('hex')}`;
   } finally {
+    if (buffer) scratch?.release(buffer);
     if (fd !== null) fs.closeSync(fd);
     if (!packageReviewFingerprintsMatch(expectedFingerprint, getPackageReviewSourceFingerprint(sourcePath))) {
       throw new PackageReviewChangedError();
