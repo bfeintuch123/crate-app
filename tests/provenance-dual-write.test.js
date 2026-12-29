@@ -31085,3 +31085,97 @@ test('active watch checks three unchanged app statuses from one read after an un
     assert.equal(current.name, 'Edited during detection');
     assert.equal(current.liveAppEvidenceStatus.apps.photoshop.latest.appRunning, false);
   }));
+
+test('Add Files uses one 1 MiB read buffer across 500 cold images and none on a warm repeat', async () => {
+  const { id } = await createProject('Image fingerprints');
+  await callIpcRaw('projects:pause', id);
+  const root = fs.mkdtempSync(path.join(TEST_HOME, 'Desktop', 'fingerprints-'));
+  const expected = Array.from({ length: 500 }, (_, i) => {
+    const file = path.join(root, `image-${i}.png`);
+    const bytes = Buffer.concat([createSyntheticPngBytes(), Buffer.from(String(i)), Buffer.alloc(8192, i % 256)]);
+    fs.writeFileSync(file, bytes);
+    return [file, `${bytes.length}:${crypto.createHash('sha256').update(bytes).digest('hex')}`];
+  });
+  // Only the first 256 images can be primed. The rest are hashed in the write.
+  const { allocUnsafe } = Buffer;
+  let allocations = 0;
+  try {
+    Buffer.allocUnsafe = size => {
+      if (size === 1024 * 1024) allocations++;
+      return allocUnsafe(size);
+    };
+    for (const cold of [true, false]) {
+      allocations = 0;
+      manualDialogFor(expected.map(([file]) => file));
+      const rows = await callIpcRaw('projects:add-files', id);
+      assert.deepEqual(rows.map(row => [row.path, row.individualContentInclude]), expected);
+      assert.equal(allocations, cold ? 1 : 0, cold ? 'cold selection' : 'warm repeat');
+    }
+  } finally {
+    Buffer.allocUnsafe = allocUnsafe;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Add Files isolates overlapping short reads and reuses the interrupted read buffer for fallback', async () => {
+  const root = fs.mkdtempSync(path.join(TEST_HOME, 'Desktop', 'overlap-'));
+  async function fixture(name, bytes) {
+    const { id } = await createProject(name);
+    await callIpcRaw('projects:pause', id);
+    const file = path.join(root, name + '.png');
+    fs.writeFileSync(file, bytes);
+    return { file, id, hash: `${bytes.length}:${crypto.createHash('sha256').update(bytes).digest('hex')}` };
+  }
+  const first = await fixture('First', Buffer.alloc(23, 1));
+  const second = await fixture('Second', Buffer.alloc(17, 2));
+  const add = ({ file, id }) => {
+    manualDialogFor([file]);
+    return callIpcRaw('projects:add-files', id);
+  };
+  const { open } = fs.promises;
+  const { openSync, readSync } = fs;
+  let firstBuffer, secondBuffer, fallbackFd, fallbackBuffer, secondRows;
+  try {
+    fs.promises.open = async (file, ...args) => {
+      const handle = await open(file, ...args);
+      if (file !== first.file && file !== second.file) return handle;
+      const read = handle.read.bind(handle);
+      handle.read = async (buffer, offset, length, position) => {
+        const result = await read(buffer, offset, Math.min(length, 7), position);
+        if (file === first.file && !firstBuffer) {
+          // Finish the other operation while these bytes are still waiting to be hashed.
+          firstBuffer = buffer;
+          secondRows = await add(second);
+        } else if (file === second.file) {
+          if (secondBuffer) throw new Error('synthetic interrupted read');
+          secondBuffer = buffer;
+        }
+        return result;
+      };
+      return handle;
+    };
+    fs.openSync = (file, ...args) => {
+      const fd = openSync(file, ...args);
+      if (file === second.file) fallbackFd = fd;
+      return fd;
+    };
+    fs.readSync = (fd, buffer, offset, length, position) => {
+      if (fd !== fallbackFd) return readSync(fd, buffer, offset, length, position);
+      fallbackBuffer = buffer;
+      const bytesRead = readSync(fd, buffer, offset, Math.min(length, 5), position);
+      if (!bytesRead) fallbackFd = undefined;
+      return bytesRead;
+    };
+    const firstRows = await add(first);
+    assert.equal(firstRows[0].individualContentInclude, first.hash);
+    assert.equal(secondRows[0].individualContentInclude, second.hash);
+    assert.equal(firstBuffer.length, 1024 * 1024);
+    assert.equal(secondBuffer.length, 1024 * 1024);
+    assert.ok(firstBuffer.buffer !== secondBuffer.buffer, 'overlapping projects must own separate buffers');
+    assert.ok(fallbackBuffer === secondBuffer, 'the retry reuses its own buffer');
+  } finally {
+    fs.promises.open = open;
+    Object.assign(fs, { openSync, readSync });
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
