@@ -40661,7 +40661,7 @@ function getStablePackageReviewSourceContentFingerprint(sourcePath, expectedFing
       : verifiedPsdOutputDigests.get(JSON.stringify([sourcePath, expectedFingerprint]));
     if (digest) return `${beforeStat.size}:${digest}`;
     const hash = crypto.createHash('sha256');
-    const buffer = Buffer.allocUnsafe(1024 * 1024);
+    const buffer = Buffer.allocUnsafe(Math.max(16 * 1024, Math.min(1024 * 1024, Number(beforeStat.size))));
     let size = 0;
     while (true) {
       const bytesRead = fs.readSync(fd, buffer, 0, buffer.length, null);
