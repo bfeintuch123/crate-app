@@ -42066,21 +42066,28 @@ async function buildAuthoritativePackagePlan(
       const pictureData = Object.create(null);
       // Package Review offers portable pictures only for .pptx, even in a mixed package.
       const portablePictures = entries[index].ext === '.pptx' && packageSettings.portablePictures === true;
+      // Index only reviewed identities for this deck. A duplicate path stays
+      // ambiguous, but blocks the review only if a link targets it.
+      const inputByPath = new Map();
+      for (const candidate of reviewedSourceInputs) {
+        const key = entries[candidate.entryIndex].identity.normalizedPath;
+        inputByPath.set(key, inputByPath.has(key) ? null : candidate);
+      }
       for (const link of links) {
         // A linked font is never an ordinary output, and every link must be
         // rewritten to a packaged copy, so the presentation cannot be packaged.
         if (isGatedFontPath(link.resolvedPath)) throw new PresentationFontLinkError();
-        const matches = reviewedSourceInputs.filter(candidate =>
-          entries[candidate.entryIndex].identity.normalizedPath === normalizeTrackedFilePath(link.resolvedPath));
-        if (matches.length !== 1) throw new PackageReviewChangedError();
-        const relative = path.posix.relative(path.posix.dirname(input.relativePath), matches[0].relativePath);
+        const match = inputByPath.get(normalizeTrackedFilePath(link.resolvedPath));
+        if (!match) throw new PackageReviewChangedError();
+        const relative = path.posix.relative(path.posix.dirname(input.relativePath), match.relativePath);
         replacements[link.resolvedPath] = relative.split('/').map(encodeURIComponent).join('/');
         if (portablePictures && /\/image$/.test(link.type)) {
-          const linkedIndex = matches[0].entryIndex;
+          const linkedIndex = match.entryIndex;
           pictureData[link.resolvedPath] = readStablePackageReviewBuffer(files[linkedIndex].path, entries[linkedIndex].sourceFingerprint);
           pictureInputs.push({ path: link.resolvedPath, entryIndex: linkedIndex });
         }
       }
+      inputByPath.clear();
       // Computes the rewritten file's fingerprint without keeping or writing it.
       const { contentFingerprint } = await rewriteOoxmlLinksToStream(
         archive, files[index].path, replacements, null, { portablePictures, pictureData });
