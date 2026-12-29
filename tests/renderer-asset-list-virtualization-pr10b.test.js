@@ -129,6 +129,63 @@ test('500 review rows scroll synchronously, retain keyboard focus and selection,
   }
 });
 
+function countSearches(renderer) {
+  let calls = 0;
+  const searchText = renderer.getAssetReviewSearchText;
+  renderer.getAssetReviewSearchText = file => {
+    calls++;
+    return searchText(file);
+  };
+  return () => calls;
+}
+
+test('Review Assets searches grouped and standalone assets once per input and keeps the flat fallback', async () => {
+  const grouped = assets(40, 'grouped').map(file => ({
+    ...file, assetOrigin: 'existing', requiredSourceIdentities: ['source-0'],
+  }));
+  const f = fixture([...sources(1), ...grouped, ...assets(40)]);
+  f.renderer.setupEventListeners();
+  await f.renderer.renderFiles();
+  const search = f.elements['asset-review-search'];
+  const type = value => {
+    search.value = value;
+    search.dispatchEvent({ type: 'input', target: search });
+  };
+  const calls = countSearches(f.renderer);
+  // A miss mounts no new rows, so only filtering builds search text.
+  type('absent');
+  assert.equal(calls(), 81, '80 assets and the working file');
+  assert.equal(f.elements['asset-review-empty'].classList.contains('hidden'), false);
+  type('  -39.PNG  ');
+  const nested = f.elements['working-assets-list'].querySelector('.working-source-assets');
+  assert.equal(nested.children[0].dataset.renderKey, 'visual:grouped-39');
+  assert.equal(f.list.children[0].dataset.renderKey, 'visual:asset-39');
+  assert.equal(f.elements['existing-assets-list'].children.length, 0);
+  f.evaluate('state.projects = []');
+  type('grouped-7.png');
+  assert.equal(f.elements['existing-assets-list'].children[0].dataset.renderKey, 'visual:grouped-7');
+  assert.equal(f.list.children.length, 0);
+});
+
+test('Excluded stops the section check on the first match and still finds late matches', async () => {
+  const f = fixture(assets(40).map(file => ({ ...file, included: false, excluded: true })));
+  const section = f.document.getElementById('added-assets-section');
+  section.appendChild(f.list);
+  await f.renderer.renderFiles();
+  const calls = countSearches(f.renderer);
+  f.evaluate("state.assetReviewFilter = 'excluded'; state.assetReviewQuery = 'asset'; applyAssetReviewFilter()");
+  assert.equal(calls(), 41, 'one section match plus the full list');
+  assert.equal(section.classList.contains('filtered-out'), false);
+  verifyRows(f.list, 40);
+  f.evaluate("state.assetReviewQuery = 'absent'; applyAssetReviewFilter()");
+  assert.equal(section.classList.contains('filtered-out'), true);
+  assert.equal(f.list.children.length, 0);
+  f.evaluate("state.assetReviewQuery = 'asset-39.png'; applyAssetReviewFilter()");
+  assert.equal(section.classList.contains('filtered-out'), false);
+  assert.equal(f.list.children[0].dataset.renderKey, 'visual:asset-39');
+  assert.equal(f.list.children[0].getAttribute('aria-setsize'), '1');
+});
+
 test('40 pending decisions plus one other row stay windowed', async () => {
   const pending = assets(41, 'pending').map((file, index) => ({
     ...file, captureState: index === 40 ? 'observed' : 'pending',

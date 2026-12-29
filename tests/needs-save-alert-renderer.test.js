@@ -96,6 +96,41 @@ test('search: the alert follows the Needs Save rows the search leaves visible', 
   assert.match(alertText(f.elements), /^Needs Save Save Working\.ai in Illustrator/);
 });
 
+for (const [filter, label] of [['all', 'All'], ['missing', 'Needs Review']]) test(`Needs Save reuses search matches on ${label}`, async () => {
+  const project = projectWith('search-once', structuredClone(wordingCases[0].rows));
+  const f = await loadPendingBatchFixture({ project });
+  const searchText = f.renderer.getAssetReviewSearchText;
+  let calls = 0;
+  f.renderer.getAssetReviewSearchText = file => {
+    if (file.captureState === 'needs-save') calls++;
+    return searchText(file);
+  };
+  setQuery(f.renderer, '  LINKED_  ', filter);
+  assert.equal(calls, 2);
+  assert.equal(alertText(f.elements), `Needs Save ${wordingCases[0].alert}`);
+  assert.equal(f.elements['pending-file-list'].children.length, 2);
+});
+
+test('Needs Save ignores excluded rows and keeps the hidden sentence current without re-announcing it', async () => {
+  const project = projectWith('hidden-search', structuredClone(wordingCases[0].rows));
+  const f = await loadPendingBatchFixture({ project });
+  const alert = f.elements['needs-save-alert'];
+  // A retained row can become excluded before the next workspace arrives.
+  f.elements['pending-file-list'].__assetReviewAllItems[0].excluded = true;
+  setQuery(f.renderer, 'linked_', 'all');
+  assert.equal(alertText(f.elements), `Needs Save ${wordingCases[1].alert}`);
+  setQuery(f.renderer, 'linked_1', 'existing');
+  assert.equal(alert.children.length, 0);
+  setQuery(f.renderer, 'linked_2', 'excluded');
+  assert.equal(f.elements['pending-section'].classList.contains('filtered-out'), true);
+  assert.equal(alertText(f.elements), `Needs Save ${wordingCases[1].alert}`);
+  const sentence = alert.children[1];
+  for (const filter of ['added', 'missing', 'all']) {
+    setQuery(f.renderer, 'linked_2', filter);
+    assert.equal(alert.children[1], sentence);
+  }
+});
+
 test('unchanged text is not rewritten: filter switches and re-renders do not re-announce', async () => {
   const project = projectWith('stable-needs-save', structuredClone(wordingCases[0].rows));
   const f = await loadPendingBatchFixture({ project });
