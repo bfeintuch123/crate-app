@@ -45838,6 +45838,34 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
     let fontFileCount = 0;
     if (manifest.plan.fonts) {
       const fontPlan = manifest.plan.fonts;
+      // A revision covers stored JSON only. Cooldown expiry and failed-source
+      // recovery can normalize that JSON on read as time or disk facts change.
+      let fontSnapshot = null;
+      function fontProjectRevision(source) {
+        if (typeof source?.getProjectById !== 'function' || typeof source.upsertProject !== 'function') return null;
+        try {
+          const revision = source.getProjectRevisionById?.(id);
+          return source === store && Number.isSafeInteger(revision) ? revision : null;
+        } catch {
+          return null;
+        }
+      }
+      function projectForFontExclusion() {
+        const source = store;
+        const revision = fontProjectRevision(source);
+        if (fontSnapshot && fontSnapshot.source === source && fontSnapshot.revision === revision) {
+          return fontSnapshot.project;
+        }
+        fontSnapshot = null;
+        const project = getProjectByIdFast(id);
+        // The read itself can write a migration. Never bind the result to a newer revision.
+        if (revision !== null && project?.id === id && !project.figmaSession?.rateLimitRetryAt &&
+            !project.assetBaseline?.failedRequiredSources?.length && source === store &&
+            fontProjectRevision(source) === revision) {
+          fontSnapshot = { source, revision, project };
+        }
+        return project;
+      }
       for (const input of fontPlan.inputs) {
         const staleFontResult = await abortStalePackage(); if (staleFontResult) return staleFontResult;
         const allocatedOutputName = outputAllocator.reserveGroupedOutputName(input.rawName, 'fonts');
@@ -45845,7 +45873,7 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
           throw new PackageReviewChangedError();
         }
         if (input.selectedInPackageReview !== false &&
-            isFontPathAssetExcluded(getProjectByIdFast(id), input.sourcePath)) {
+            isFontPathAssetExcluded(projectForFontExclusion(), input.sourcePath)) {
           throw new PackageReviewChangedError();
         }
         const { buffer, mode } = readGatedFontForPackaging(input, layoutMode);
