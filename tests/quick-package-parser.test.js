@@ -170,6 +170,42 @@ test('package safety shares case-insensitive Unicode-normalized collision alloca
   }
 });
 
+test('repeated package filenames need only linear Unicode normalization work', t => {
+  const allocate = createPackageNameAllocator();
+  // Count normalization work instead of timing the host. Each collision key uses two NFC passes.
+  const normalize = t.mock.method(String.prototype, 'normalize');
+  const names = Array.from({ length: 64 }, (_, i) => allocate(i % 2 ? 'image.png' : 'Image.png'));
+  const calls = normalize.mock.callCount();
+  normalize.mock.restore();
+
+  assert.equal(names[0], 'Image.png');
+  for (let i = 1; i < names.length; i++) {
+    assert.equal(names[i], `${i % 2 ? 'image' : 'Image'}_${i}.png`);
+  }
+  assert.ok(calls <= 4 * names.length, `${calls} normalizations for ${names.length} names`);
+});
+
+test('package suffixes fill gaps, honor interleaved reservations and keep the original attempt cap', () => {
+  const allocate = createPackageNameAllocator(['logo.PNG', 'Logo_2.png'], { maxAttempts: 6 });
+  assert.equal(allocate('Logo.png'), 'Logo_1.png');
+  assert.equal(allocate('LOGO_3.PNG'), 'LOGO_3.PNG');
+  assert.equal(allocate('Logo.png'), 'Logo_4.png');
+  assert.equal(allocate('logo.png'), 'logo_5.png');
+  assert.throws(() => allocate('Logo.png'), PackageNameAllocationError);
+  assert.throws(() => allocate('logo.png'), PackageNameAllocationError);
+  assert.equal(createPackageNameAllocator()('Logo.png'), 'Logo.png');
+});
+
+test('a truncated suffix that repeats the unsuffixed name still exhausts allocation', () => {
+  for (const prefix of ['a'.repeat(174), '界'.repeat(83)]) {
+    const allocate = createPackageNameAllocator();
+    const name = `${prefix}_2.png`;
+    assert.equal(allocate(name), name);
+    assert.equal(allocate(name), `${prefix}_1.png`);
+    assert.throws(() => allocate(name), PackageNameAllocationError);
+  }
+});
+
 test('package filename planning preserves code points and enforces UTF-8 component limits', () => {
   const exactAstral = createPackageNameAllocator()(`${'a'.repeat(174)}\u{1F600}.ppt`);
   const splitAstral = createPackageNameAllocator()(`${'a'.repeat(175)}\u{1F600}tail.ppt`);

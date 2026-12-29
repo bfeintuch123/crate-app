@@ -200,6 +200,24 @@ function deleteNestedValue(root, parts) {
   return target;
 }
 
+// A key alone cannot establish the ID inside a row. Keep only references to
+// immutable strings already parsed by hydration or a full projects read.
+const verifiedProjectJson = new WeakMap();
+
+function parseProjectRow(store, id, json) {
+  const project = JSON.parse(json);
+  if (typeof id === 'string' && typeof json === 'string' && isPlainObject(project) &&
+      Object.hasOwn(project, 'id') && project.id === id) {
+    verifiedProjectJson.get(store)?.set(id, json);
+  }
+  return project;
+}
+
+function replaceProjectJson(store, id, json) {
+  verifiedProjectJson.get(store)?.delete(id);
+  store.projectJsonById.set(id, json);
+}
+
 class CrateSqliteStore {
   constructor({
     userDataRealPath,
@@ -337,6 +355,7 @@ class CrateSqliteStore {
     // Every public getter returns a fresh clone so caller mutations before commit
     // can never corrupt persisted state (matching electron-store's isolation contract).
     this.projectJsonById = new Map();
+    verifiedProjectJson.set(this, new Map());
     // Each project's `status` column, kept in step with projectJsonById on
     // load, save, replace, delete and rollback reload. Liveness checks that
     // need only existence and status read it without parsing project JSON.
@@ -362,6 +381,7 @@ class CrateSqliteStore {
   }
 
   _hydrateMemoryCache() {
+    verifiedProjectJson.get(this)?.clear();
     this.projectJsonById.clear();
     this.projectStatusById.clear();
     this.projectRevisionById.clear();
@@ -377,7 +397,7 @@ class CrateSqliteStore {
       let outputPath = null;
       let hasWorkingSourceLocators = false;
       try {
-        const parsed = JSON.parse(row.data_json);
+        const parsed = parseProjectRow(this, row.id, row.data_json);
         if (parsed && typeof parsed.outputPath === 'string' && parsed.outputPath.trim()) {
           outputPath = parsed.outputPath;
         }
@@ -559,7 +579,7 @@ class CrateSqliteStore {
           now,
           json
         );
-        this.projectJsonById.set(project.id, json);
+        replaceProjectJson(this, project.id, json);
         this.projectStatusById.set(project.id, status);
         this.projectRevisionById.set(project.id, ++this._projectRevisionSeq);
         this.projectOutputPathById.set(project.id, outputPath);
@@ -570,6 +590,7 @@ class CrateSqliteStore {
     for (const existingId of this.projectOrder) {
       if (!seenIds.has(existingId)) {
         this.stmts.deleteProjectById.run(existingId);
+        verifiedProjectJson.get(this)?.delete(existingId);
         this.projectJsonById.delete(existingId);
         this.projectStatusById.delete(existingId);
         this.projectRevisionById.delete(existingId);
@@ -720,7 +741,7 @@ class CrateSqliteStore {
         json
       );
       if (existingIndex < 0) this.projectOrder.push(project.id);
-      this.projectJsonById.set(project.id, json);
+      replaceProjectJson(this, project.id, json);
       this.projectStatusById.set(project.id, status);
       this.projectRevisionById.set(project.id, ++this._projectRevisionSeq);
       this.projectOutputPathById.set(project.id, outputPath);
@@ -729,12 +750,35 @@ class CrateSqliteStore {
     return true;
   }
 
+  // Match the live order and every exact row used by get('projects'). A
+  // different reader or even one unverified row requires the full read.
+  static getVerifiedProjectIds(store) {
+    const verified = verifiedProjectJson.get(store);
+    if (!verified || store.closed || Object.getPrototypeOf(store) !== CrateSqliteStore.prototype) return null;
+    const reader = Object.getOwnPropertyDescriptor(CrateSqliteStore.prototype, 'get');
+    if (Object.hasOwn(store, 'get') || reader?.value !== originalSqliteGet) return null;
+    const { projectOrder, projectJsonById } = store;
+    if (!Array.isArray(projectOrder) || !projectJsonById ||
+        Object.getPrototypeOf(projectJsonById) !== Map.prototype || Object.hasOwn(projectJsonById, 'get')) {
+      return null;
+    }
+    const ids = [];
+    for (let i = 0; i < projectOrder.length; i += 1) {
+      const id = projectOrder[i];
+      const json = projectJsonById.get(id);
+      if (typeof json !== 'string' || verified.get(id) !== json) return null;
+      ids.push(id);
+    }
+    return ids;
+  }
+
   get(key, defaultValue) {
     if (this.closed) throw new Error('SQLite store is closed.');
     if (key === 'projects') {
       const list = new Array(this.projectOrder.length);
       for (let i = 0; i < this.projectOrder.length; i += 1) {
-        list[i] = JSON.parse(this.projectJsonById.get(this.projectOrder[i]));
+        const id = this.projectOrder[i];
+        list[i] = parseProjectRow(this, id, this.projectJsonById.get(id));
       }
       return list;
     }
@@ -790,6 +834,7 @@ class CrateSqliteStore {
     this.transaction(() => {
       if (key === 'projects') {
         this.stmts.deleteAllProjects.run();
+        verifiedProjectJson.get(this)?.clear();
         this.projectJsonById.clear();
         this.projectStatusById.clear();
         this.projectRevisionById.clear();
@@ -1091,11 +1136,14 @@ class CrateSqliteStore {
   close() {
     if (this.closed) return;
     this.closed = true;
+    verifiedProjectJson.delete(this);
     this.watcherPathIndex = null;
     try { this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch (_) {}
     try { this.db.close(); } catch (_) {}
   }
 }
+
+const originalSqliteGet = CrateSqliteStore.prototype.get;
 
 module.exports = {
   CrateSqliteStore,

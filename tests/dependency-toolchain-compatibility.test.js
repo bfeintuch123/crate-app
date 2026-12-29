@@ -112,9 +112,9 @@ test('top-level glob and minimatch keep brace patterns', () => {
 const childProcess = require('node:child_process');
 
 const TAR_OVERRIDE = Object.freeze({
-  version: '8.0.5',
-  resolved: 'https://registry.npmjs.org/tar/-/tar-8.0.5.tgz',
-  integrity: 'sha512-iYroSHv/iVs5Bfy7uXCZVTye64oecqEETP3jvxksDcJlf8E3hreHYyhT+Qu7b+JgniditLaQbk4ZujNAnPEX9w==',
+  version: '8.2.3',
+  resolved: 'https://registry.npmjs.org/tar/-/tar-8.2.3.tgz',
+  integrity: 'sha512-we+Kl9CewW7UKfWyucbG0RaTM19pAroyV7nb1+/nW39rv04rj3Re08IAdsSACxGDbQLWbwTDuToWT0nWVJHBeQ==',
 });
 
 function readSource(relativePath) {
