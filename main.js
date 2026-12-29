@@ -31801,18 +31801,19 @@ async function readInProcessZipTextEntry(archive, filePath, entry) {
 
 // Reads one embedded media entry, with its content fingerprint computed in the
 // same pass. Two entries with one name are refused, as Quick Package does.
-async function readInProcessZipMediaEntry(archive, filePath, entry, getRetryPattern = null) {
+async function readInProcessZipMediaEntry(archive, filePath, entry, getRetryPattern = null, fingerprintOnly = false) {
   if (archive.hasAmbiguousPath(entry.path)) throw new Error('zip_ambiguous_entry_name');
   const maxOutputBytes = ADMISSION_LIMITS.presentationMediaEntryBytes;
   if (entry.size > maxOutputBytes) throw admissionError(ZIP_INSPECTION_MESSAGE);
-  const data = Buffer.allocUnsafe(entry.size);
+  // Planning can use the verified stream result without keeping a second copy of every chunk.
+  const data = fingerprintOnly ? null : Buffer.allocUnsafe(entry.size);
   let offset = 0;
   try {
-    const { contentFingerprint } = await archive.streamEntryToHashAndWriter(entry, {
+    const { size, contentFingerprint } = await archive.streamEntryToHashAndWriter(entry, {
       maxOutputBytes,
-      writer: chunk => { offset += chunk.copy(data, offset); },
+      writer: data ? chunk => { offset += chunk.copy(data, offset); } : null,
     });
-    return { data, contentFingerprint };
+    return { data, size, contentFingerprint };
   } catch (error) {
     if (!isUnsupportedZipMethodError(error, entry)) throw error;
     const unzipped = await readUnsupportedZipEntryWithUnzip(filePath, entry, maxOutputBytes, getRetryPattern);
@@ -39945,7 +39946,7 @@ function parseUnzipListing(listing) {
   return entries;
 }
 
-async function extractEmbeddedArchiveEntryData(presentationPath, zipPath, ext, listedZipPaths, zipArchive = null, zipEntry = null) {
+async function extractEmbeddedArchiveEntryData(presentationPath, zipPath, ext, listedZipPaths, zipArchive = null, zipEntry = null, fingerprintOnly = false) {
   if (zipEntry) {
     // Keynote names that unzip cannot match directly keep their unique-tail
     // retry, but only while the pattern selects exactly one archive member.
@@ -39956,10 +39957,10 @@ async function extractEmbeddedArchiveEntryData(presentationPath, zipPath, ext, l
       if (matches.length !== 1 || matches[0] !== zipEntry) throw new Error('zip_ambiguous_entry_name');
       return fallback.wildcardPath;
     };
-    const { data, contentFingerprint } = await readInProcessZipMediaEntry(
-      zipArchive, presentationPath, zipEntry, ext === '.key' ? getUniqueTailPattern : null
+    const { data, size, contentFingerprint } = await readInProcessZipMediaEntry(
+      zipArchive, presentationPath, zipEntry, ext === '.key' ? getUniqueTailPattern : null, fingerprintOnly
     );
-    return { data, contentFingerprint, outputTail: ext === '.key' ? getKeynoteArchiveEntryOutputTail(zipPath) : null };
+    return { data, size, contentFingerprint, outputTail: ext === '.key' ? getKeynoteArchiveEntryOutputTail(zipPath) : null };
   }
   try {
     const { stdout: data } = await execFileAsync('/usr/bin/unzip', ['-p', presentationPath, zipPath], {
@@ -40154,16 +40155,17 @@ async function extractEmbeddedMedia(presentationPath, destFolder, projectFiles, 
       }
 
       try {
-        const { data, outputTail, contentFingerprint } = await extractEmbeddedArchiveEntryData(
-          presentationPath, zipPath, ext, listedZipPaths, zipArchive, zipEntry
+        const fingerprintOnly = options.planOnly === true && !options.displayAttribution;
+        const { data, size, outputTail, contentFingerprint } = await extractEmbeddedArchiveEntryData(
+          presentationPath, zipPath, ext, listedZipPaths, zipArchive, zipEntry, fingerprintOnly
         );
+        const extractedSize = size ?? data.length;
         options.displayAttribution?.used(data);
         let extractedFingerprint = null;
 
         // v1.3.18: Content-based dedup for presentation media — skip if
         // identical to a captured file.
         if (ext === '.pptx' || ext === '.key') {
-          const extractedSize = data.length;
           extractedFingerprint = contentFingerprint || getPackageContentFingerprint(data);
           if (typeof options.onCandidate === 'function') {
             options.onCandidate({
@@ -40206,8 +40208,8 @@ async function extractEmbeddedMedia(presentationPath, destFolder, projectFiles, 
           relativePath: typeof options.getOutputRelativePath === 'function'
             ? options.getOutputRelativePath(reservedOutputName)
             : reservedOutputName,
-          size: data.length,
-          // extractedFingerprint is `${data.length}:${sha256(data)}`; reuse its digest.
+          size: extractedSize,
+          // The fingerprint already contains the SHA-256 of the verified bytes.
           sha256: isPackageContentFingerprint(extractedFingerprint)
             ? extractedFingerprint.slice(extractedFingerprint.indexOf(':') + 1)
             : crypto.createHash('sha256').update(data).digest('hex'),
