@@ -5,8 +5,11 @@
 
 const test = require('node:test');
 const assert = require('./bounded-assert');
+const { getEventListeners } = require('node:events');
 const Module = require('node:module');
 const { Readable } = require('node:stream');
+const { setImmediate: nextTurn } = require('node:timers/promises');
+const { promiseHooks } = require('node:v8');
 
 const {
   FIGMA_READER_LIMITS,
@@ -237,6 +240,116 @@ function streamResponse({ status = 200, chunks = [], headers = {}, body = null }
     body: body || Readable.from(chunks.map(chunk => Buffer.from(chunk))),
   };
 }
+
+test('streaming does not accumulate a pending abort handler per read or chunk', async () => {
+  const signal = new AbortController().signal;
+  const chunks = Array(64).fill('x');
+  // A pending promise retains every attached reaction and its race result.
+  // Count those reactions directly, without depending on when GC runs.
+  const pending = new WeakMap();
+  let mostHandlers = 0;
+  const stop = promiseHooks.createHook({
+    init(promise, parent) {
+      pending.set(promise, 0);
+      if (!pending.has(parent)) return;
+      const handlers = pending.get(parent) + 1;
+      pending.set(parent, handlers);
+      mostHandlers = Math.max(mostHandlers, handlers);
+    },
+    settled(promise) { pending.delete(promise); },
+  });
+  let delivered = 0;
+  try {
+    const result = await fetchStreamWithLimits({
+      fetchImpl: async () => streamResponse({ chunks }), url: 'https://api.figma.test/v1/files/K',
+      signal, async onChunk() { delivered++; },
+    });
+    assert.equal(result.bytes, chunks.length);
+    assert.equal(delivered, chunks.length);
+  } finally {
+    stop();
+  }
+  assert.ok(mostHandlers < chunks.length, `${mostHandlers} handlers on one pending promise`);
+  assert.equal(getEventListeners(signal, 'abort').length, 0);
+});
+
+test('a pre-aborted stream never starts a request', async () => {
+  const controller = new AbortController();
+  controller.abort();
+  let requests = 0;
+  await assert.rejects(fetchStreamWithLimits({
+    fetchImpl: async () => { requests++; return streamResponse(); },
+    url: 'https://api.figma.test/v1/files/K', signal: controller.signal, onChunk() {},
+  }), { reason: 'timeout', aborted: true });
+  assert.equal(requests, 0);
+  assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
+});
+
+test('a synchronous abort inside fetch still releases an already available response', async () => {
+  const controller = new AbortController();
+  const response = streamResponse({ chunks: ['abc'] });
+  let delivered = 0;
+  await assert.rejects(fetchStreamWithLimits({
+    fetchImpl: async () => { controller.abort(); return response; },
+    url: 'https://api.figma.test/v1/files/K', signal: controller.signal, onChunk() { delivered++; },
+  }), { reason: 'timeout', aborted: true });
+  assert.equal(delivered, 0);
+  assert.equal(response.body.destroyed, true);
+});
+
+test('a deadline reached inside next() wins even when the read is already fulfilled', async t => {
+  let now = Date.now();
+  const deadlineAt = now + 100;
+  t.mock.method(Date, 'now', () => now);
+  const body = {
+    [Symbol.asyncIterator]() { return this; },
+    next() { now = deadlineAt; return Promise.resolve({ done: true }); },
+    destroy() { this.destroyed = true; },
+  };
+  await assert.rejects(fetchStreamWithLimits({
+    fetchImpl: async () => streamResponse({ body }), url: 'https://api.figma.test/v1/files/K',
+    deadlineAt, onChunk() {},
+  }), error => error.reason === 'timeout' && !error.aborted);
+  assert.equal(body.destroyed, true);
+});
+
+test('abort interrupts a stuck read or a consumer that aborts before returning its promise', async () => {
+  for (const stage of ['read', 'stream consumer', 'buffered consumer']) {
+    const controller = new AbortController();
+    const blocked = Promise.withResolvers();
+    const body = {
+      [Symbol.asyncIterator]() { return this; },
+      next() {
+        if (stage !== 'read') return Promise.resolve({ value: Buffer.from('x'), done: false });
+        queueMicrotask(() => controller.abort());
+        return blocked.promise;
+      },
+      destroy() { this.destroyed = true; },
+    };
+    const response = stage === 'buffered consumer'
+      ? { ok: true, status: 200, buffer: async () => Buffer.from('x') }
+      : streamResponse({ body });
+    let delivered = 0;
+    const request = fetchStreamWithLimits({
+      fetchImpl: async () => response, url: 'https://api.figma.test/v1/files/K', signal: controller.signal,
+      onChunk() {
+        delivered++;
+        controller.abort();
+        return blocked.promise;
+      },
+    });
+    try {
+      await assert.rejects(Promise.race([request, nextTurn()]), { reason: 'timeout', aborted: true }, stage);
+    } finally {
+      // The abandoned step must still have a rejection handler.
+      blocked.reject(new Error('late failure'));
+    }
+    await nextTurn();
+    assert.equal(delivered, stage === 'read' ? 0 : 1);
+    if (response.body) assert.equal(response.body.destroyed, true);
+    assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
+  }
+});
 
 test('stream limits: first byte, stall and the 2 GB decoded fuse; backpressure is not a stall', async () => {
   const url = 'https://api.figma.test/v1/files/K';
