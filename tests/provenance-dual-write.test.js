@@ -31085,3 +31085,169 @@ test('active watch checks three unchanged app statuses from one read after an un
     assert.equal(current.name, 'Edited during detection');
     assert.equal(current.liveAppEvidenceStatus.apps.photoshop.latest.appRunning, false);
   }));
+
+function countInactivityReads(db) {
+  const counts = { projects: 0, settings: 0 };
+  const get = db.get.bind(db);
+  db.get = (key, ...args) => {
+    if (Object.hasOwn(counts, key)) counts[key]++;
+    return get(key, ...args);
+  };
+  return counts;
+}
+
+test('inactivity checker reads seven unchanged paused projects once per interval start', () =>
+  withActiveWatchTestStore('Paused library', [], async ({ db, id }) => {
+    const files = Array.from({ length: 1000 }, (_, i) => ({
+      ...makePendingFile(path.join(TEST_HOME, 'Desktop', i + '.png'), 'manual-browse'),
+      projectRole: 'asset', assetOrigin: 'added',
+    }));
+    const original = db.getProjectById(id);
+    db.set('projects', Array.from({ length: 7 }, (_, i) => ({
+      ...original, id: crypto.randomUUID(), status: 'paused', files,
+    })));
+    const reads = countInactivityReads(db);
+    metadataTestHooks.startInactivityChecker();
+    await runTrackedIntervalCallbacks(60);
+    assert.deepEqual(reads, { projects: 1, settings: 60 });
+    metadataTestHooks.startInactivityChecker();
+    await runTrackedIntervalCallbacks(2);
+    assert.deepEqual(reads, { projects: 2, settings: 62 });
+
+    const rows = db.get('projects');
+    db.set('projects', rows.reverse());
+    await runTrackedIntervalCallbacks(2);
+    assert.equal(reads.projects, 4); // One explicit read and one after reordering.
+    assert.throws(() => db.transaction(() => {
+      db.upsertProject({ ...rows[0], status: 'watching' });
+      throw Error('rollback');
+    }), /rollback/);
+    await runTrackedIntervalCallbacks(2);
+    assert.equal(reads.projects, 5);
+  }));
+
+test('inactivity checker rechecks createdAt and live activity after a same-revision store swap', () =>
+  withActiveWatchTestStore('Timer swap', [], async ({ db, id }) => {
+    const originalNow = Date.now;
+    let now = originalNow();
+    const timeout = 180 * 60_000;
+    const project = { ...db.getProjectById(id), id: crypto.randomUUID(), createdAt: now, status: 'paused',
+      files: [{ ...makePendingFile(path.join(TEST_HOME, 'Desktop', 'layout.ai'), 'manual-browse'),
+        assetOrigin: 'added', projectRole: 'source' }] };
+    const root = fs.realpathSync.native(makeTempDir());
+    const second = new db.constructor({ userDataRealPath: root });
+    let restore;
+    try {
+      Date.now = () => now;
+      testMainWindowVisible = false;
+      testNotificationSupported = true;
+      db.set('projects', [project]);
+      second.upsertProject({ ...project, name: 'Earlier' });
+      second.upsertProject({ ...project, status: 'watching' });
+      metadataTestHooks.startInactivityChecker();
+      await runTrackedIntervalCallbacks(2);
+      assert.equal(second.getProjectRevisionById(project.id), db.getProjectRevisionById(project.id));
+      restore = metadataTestHooks.useTemporaryProjectStore(second);
+      const reads = countInactivityReads(second);
+      await runTrackedIntervalCallbacks();
+      now += timeout - 1;
+      await runTrackedIntervalCallbacks();
+      assert.equal(reads.projects, 1);
+      assert.equal(testNotifications.length, 0);
+      now++;
+      await runTrackedIntervalCallbacks(2);
+      assert.equal(testNotifications.length, 1);
+      assert.equal(reads.projects, 2);
+      testNotifications[0].handlers.get('click')();
+      now += timeout - 1;
+      await runTrackedIntervalCallbacks();
+      assert.equal(testNotifications.length, 1);
+      now++;
+      await runTrackedIntervalCallbacks();
+      assert.equal(testNotifications.length, 2);
+      testNotifications[1].handlers.get('click')();
+    } finally {
+      Date.now = originalNow;
+      restore?.();
+      second.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }));
+
+test('inactivity checker requires a clean read and keeps clock and path normalization live', () =>
+  withActiveWatchTestStore('Time and paths', ['layout.ai'], async ({ db, id, write }) => {
+    const originalNow = Date.now;
+    let now = originalNow();
+    try {
+      Date.now = () => now;
+      const project = db.getProjectById(id);
+      project.status = 'paused';
+      project.figmaSession = { ...project.figmaSession, rateLimitRetryAt: now + 60_000 };
+      project.files[0].currentSessionFilesystemEvidence = true;
+      db.upsertProject(project);
+      const reads = countInactivityReads(db);
+      metadataTestHooks.startInactivityChecker();
+      await runTrackedIntervalCallbacks(3);
+      const saved = db.getProjectById(id);
+      assert.equal(saved.files[0].currentSessionFilesystemEvidence, undefined);
+      assert.equal(saved.figmaSession.rateLimitRetryAt, now + 60_000);
+      now += 60_000;
+      await runTrackedIntervalCallbacks(3);
+      assert.equal(db.getProjectById(id).figmaSession.rateLimitRetryAt, undefined);
+      assert.equal(reads.projects, 5, 'expiry writes back, next clean tick permits reuse');
+
+      const current = db.getProjectById(id);
+      const file = current.files[0];
+      const sourceKeyHash = metadataTestHooks.assetBaselineSourceRecoveryRouteKey(current, file);
+      current.assetBaseline = { schemaVersion: 1, status: 'awaiting-first-scan', decision: null, establishedAt: null,
+        failedRequiredSources: [{ schemaVersion: 1, sourceKeyHash, physicalIdentityHash: 'b'.repeat(64) }] };
+      db.upsertProject(current);
+      await runTrackedIntervalCallbacks(2);
+      assert.equal(db.getProjectById(id).assetBaseline.failedRequiredSources.length, 1);
+      fs.unlinkSync(file.path);
+      fs.symlinkSync(write('Desktop', 'other.ai'), file.path);
+      await runTrackedIntervalCallbacks();
+      assert.equal(db.getProjectById(id).assetBaseline.failedRequiredSources, undefined);
+    } finally {
+      Date.now = originalNow;
+    }
+  }));
+
+test('inactivity checker falls back for untrusted revisions and changes during a read', () =>
+  withActiveWatchTestStore('Revision guards', [], async ({ db, id }) => {
+    const reads = countInactivityReads(db);
+    const get = db.get;
+    db.get = (key, ...args) => {
+      const value = get(key, ...args);
+      if (key === 'projects') {
+        db.get = get;
+        db.upsertProject({ ...value[0], name: 'Changed during read' });
+      }
+      return value;
+    };
+    metadataTestHooks.startInactivityChecker();
+    await runTrackedIntervalCallbacks(3);
+    assert.equal(reads.projects, 2);
+    const stale = db.getProjectRevisionById(id);
+    db.getProjectRevisionById = () => stale;
+    db.upsertProject({ ...db.getProjectById(id), status: 'paused' });
+    await runTrackedIntervalCallbacks(2);
+    assert.equal(reads.projects, 4);
+    db.getProjectRevisionById = undefined;
+    await runTrackedIntervalCallbacks(2);
+    assert.equal(reads.projects, 6);
+    delete db.getProjectRevisionById;
+    for (const revision of [null, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+      db.projectRevisionById.set(id, revision);
+      const before = reads.projects;
+      await runTrackedIntervalCallbacks(2);
+      assert.equal(reads.projects, before + 2);
+    }
+    const legacy = { get, projectOrder: [id], getProjectRevisionById: () => stale };
+    const restore = metadataTestHooks.useTemporaryProjectStore(legacy);
+    try {
+      const before = reads.projects;
+      await runTrackedIntervalCallbacks(2);
+      assert.equal(reads.projects, before + 2);
+    } finally { restore(); }
+  }));
