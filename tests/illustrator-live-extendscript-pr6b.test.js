@@ -20,6 +20,7 @@ replaceOnce('  isLsofPollInProgress(projectId) {', `
   buildIllustratorActiveSessionScripts, parseIllustratorActiveSessionOutput, getIllustratorSnapshotFailureReason,
   normalizeIllustratorHfsPath, normalizeIllustratorEvidencePath, normalizeTrackedFilePath,
   getIllustratorScopedProjectView, illustratorActivationScopes, reviseIllustratorActivationScope,
+  collectIllustratorScopedHiddenPathsForProof, recordPendingFileDecision,
   watchingActivationTokens, currentSessionFilesystemEvidenceByProject, withRealpathTurnMemo,
   isLsofPollInProgress(projectId) {`);
 const compiled = new Module(filename, module);
@@ -274,4 +275,158 @@ test('custom and nested path resolvers bypass reuse, and symlink retargeting inv
   fs.unlinkSync(alias);
   fs.writeFileSync(alias, '');
   assert.equal(view(project).metadata.path, alias);
+});
+
+// Count reads of unrelated history without relying on elapsed time. An empty
+// hidden set keeps unrelated graph filtering out of the count.
+function countHistoryVisits(project, scope, length = 1) {
+  scope.baselineDocumentPaths.clear();
+  let visits = 0;
+  project.provenance = { observations: Array.from({ length }, () => ({
+    get objectNodeId() { visits++; return 'unrelated'; },
+  })) };
+  return () => visits;
+}
+
+test('a matching watch session skips history only for display, including while paused', t => {
+  const { project, scope } = fixture(t);
+  const visits = countHistoryVisits(project, scope);
+  project.watchStartedAt = 10;
+  project.watchSessionId = ' live';
+  const row = { path: '/Synthetic/Current.png', source: 'indd-poll', captureSessionId: 'live ', addedAt: 5 };
+  project.pendingFiles.push(row);
+  for (const status of ['watching', 'paused']) {
+    project.status = status;
+    assert.deepEqual(view(project).pendingFiles, [row]);
+  }
+  // A resolver populated before the view still needs the per-turn alias check.
+  const resolved = new Map([project.files[0], row].map(file => [file.path, normalize(file.path)]));
+  const lookup = t.mock.method(fs.realpathSync, 'native');
+  assert.deepEqual(view(project, raw => resolved.get(raw)).pendingFiles, [row]);
+  assert.equal(lookup.mock.calls.filter(call => call.arguments[0] === row.path).length, 1);
+  t.mock.restoreAll();
+  assert.equal(visits(), 0);
+  assert.equal(api.collectIllustratorScopedHiddenPathsForProof(project, scope).size, 0);
+  assert.equal(visits(), 1);
+  project.watchSessionId = row.captureSessionId = ' ';
+  assert.deepEqual(view(project).pendingFiles, [], 'blank IDs still use the legacy date');
+});
+
+test('display keeps explicit and accepted rows from earlier sessions and checks legacy dates', t => {
+  const { project, scope } = fixture(t);
+  project.watchStartedAt = 10;
+  function add(name, fields) {
+    const row = { name, path: '/Synthetic/' + name, source: 'ai-linked', captureSessionId: 'old', ...fields };
+    project.pendingFiles.push(row);
+    scope.allowedLinkedPaths.add(normalize(row.path));
+    return row;
+  }
+  add('stale.png', { addedAt: 20 });
+  add('manual.png', { source: 'manual-browse' });
+  add('flag.png', { acceptedPending: true });
+  api.recordPendingFileDecision(project, add('accepted.png'), 'accepted');
+  add('before.png', { captureSessionId: '', addedAt: 9 });
+  add('start.png', { captureSessionId: null, addedAt: 10 });
+  add('unknown.png', { captureSessionId: ' ', addedAt: 'unknown' });
+  assert.deepEqual(view(project).pendingFiles.map(row => row.name),
+    ['manual.png', 'flag.png', 'accepted.png', 'start.png', 'unknown.png']);
+});
+
+test('displaying 1,001 current Illustrator links visits no acceptance history', t => {
+  const { project, scope } = fixture(t);
+  const visits = countHistoryVisits(project, scope, 1001);
+  scope.admittedDocumentPaths.add(normalize(project.files[0].path));
+  for (let i = 0; i < 1000; i++) {
+    project.files.push({ path: '/Synthetic/Artwork-' + i + '.png', source: 'manual-browse' });
+  }
+  for (let i = 0; i < 1001; i++) {
+    const path = '/Synthetic/Link-' + i + '.png';
+    project.pendingFiles.push({ path, source: 'ai-linked', captureSessionId: 'live' });
+    scope.allowedLinkedPaths.add(normalize(path));
+  }
+  const expected = project.pendingFiles.map(row => row.path);
+  assert.deepEqual(view(project).pendingFiles.map(row => row.path), expected);
+  assert.equal(visits(), 0);
+});
+
+test('only a ready display with standard Sets skips history for an admitted document', t => {
+  const { project, scope } = fixture(t);
+  const visits = countHistoryVisits(project, scope);
+  const row = { path: '/Synthetic/Doc.ai', source: 'app-opened', captureEvidence: { appFamily: 'illustrator' },
+    captureSessionId: 'live' };
+  project.pendingFiles.push(row);
+  scope.admittedDocumentPaths.add(normalize(row.path));
+  assert.deepEqual(view(project).pendingFiles, [row]);
+  assert.equal(visits(), 0);
+  assert.equal(api.collectIllustratorScopedHiddenPathsForProof(project, scope).size, 0);
+  assert.equal(visits(), 2, 'proof still checks both session and scope authority');
+  scope.status = 'initializing';
+  assert.deepEqual(view(project).pendingFiles, [row]);
+  assert.equal(visits(), 3);
+  scope.status = 'ready';
+  for (const key of ['allowedLinkedPaths', 'admittedDocumentPaths']) {
+    const before = visits();
+    scope[key].has = () => true;
+    assert.deepEqual(view(project).pendingFiles, [row]);
+    assert.equal(visits(), before + 1, key);
+    delete scope[key].has;
+  }
+});
+
+test('malformed scope sets preserve earlier acceptance and the original lookup errors', t => {
+  const { project, scope } = fixture(t);
+  scope.baselineDocumentPaths.clear();
+  const row = { path: '/Synthetic/Link.png', source: 'ai-linked', captureSessionId: 'live' };
+  project.pendingFiles.push(row);
+  // Use the caller-supplied resolver so the cache snapshot does not inspect the malformed set.
+  const read = () => view(project, raw => normalize(raw)).pendingFiles;
+  const overridden = Object.defineProperty(new Set(), 'has', {
+    get() { throw new TypeError('unexpected lookup'); },
+  });
+  for (const malformed of [null, {}, Object.create(Set.prototype), overridden]) {
+    for (const key of ['allowedLinkedPaths', 'admittedDocumentPaths']) {
+      scope[key] = malformed;
+      row.acceptedPending = true;
+      assert.deepEqual(read(), [row]);
+      delete row.acceptedPending;
+      assert.throws(read, TypeError);
+      scope[key] = new Set();
+    }
+  }
+  Object.defineProperty(scope, 'allowedLinkedPaths', { get() { throw new TypeError('unavailable'); } });
+  row.acceptedPending = true;
+  assert.deepEqual(read(), [row]);
+  delete row.acceptedPending;
+  assert.throws(read, TypeError);
+});
+
+test('proof still hides an alias that leaves the allowed set between session and scope checks', t => {
+  const { project, scope } = fixture(t);
+  scope.baselineDocumentPaths.clear();
+  scope.allowedLinkedPaths.add('/synthetic/first.png');
+  const row = { path: '/Synthetic/Alias.png', source: 'ai-linked', captureSessionId: 'live' };
+  project.pendingFiles.push(row);
+  project.provenance = { observations: [{}] };
+  const native = fs.realpathSync.native;
+  let reads = 0;
+  t.mock.method(fs.realpathSync, 'native', raw => {
+    if (raw !== row.path) return native(raw);
+    return ++reads <= 2 ? '/Synthetic/First.png' : '/Synthetic/Second.png';
+  });
+  assert.deepEqual([...api.collectIllustratorScopedHiddenPathsForProof(project, scope)], ['/synthetic/first.png']);
+  assert.equal(reads, 4);
+});
+
+test('a live link still needs its recorded baseline owner, and a scope miss still hides it', t => {
+  const { project, scope } = fixture(t);
+  const row = { path: '/Synthetic/Link.png', source: 'ai-linked', captureSessionId: 'live',
+    assetBaselineSourcePath: '/Synthetic/Missing.ai' };
+  project.pendingFiles.push(row);
+  scope.allowedLinkedPaths.add(normalize(row.path));
+  assert.deepEqual(view(project).pendingFiles, []);
+  row.assetBaselineSourcePath = project.files[0].path;
+  assert.deepEqual(view(project).pendingFiles, [row]);
+  delete row.assetBaselineSourcePath;
+  scope.allowedLinkedPaths.clear();
+  assert.deepEqual(view(project).pendingFiles, []);
 });

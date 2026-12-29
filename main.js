@@ -39,7 +39,7 @@ process.on('uncaughtExceptionMonitor', () => {
 const Store = require('electron-store');
 const chokidar = require('chokidar');
 const { execSync, exec, execFile, execFileSync } = require('child_process');
-const { promisify, isDeepStrictEqual } = require('util');
+const { promisify, isDeepStrictEqual, types: utilTypes } = require('util');
 const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
 const crypto = require('crypto');
@@ -1935,12 +1935,23 @@ function startWatchSession(project) {
   return project.watchSessionId;
 }
 
-function isCurrentWatchSessionPendingFile(project, file) {
+function isCurrentWatchSessionPendingFile(project, file, forDisplay = false) {
   if (!project || !file || (project.status !== 'watching' && project.status !== 'paused')) return true;
-  if (isExplicitUserCapturedFile(file) || isAcceptedPendingCapturedFile(project, file)) return true;
+  if (isExplicitUserCapturedFile(file)) return true;
+  // Proof collection must keep its original acceptance and alias lookup order.
+  if (!forDisplay && isAcceptedPendingCapturedFile(project, file)) return true;
 
   const sessionId = typeof project.watchSessionId === 'string' ? project.watchSessionId.trim() : '';
   const fileSessionId = typeof file.captureSessionId === 'string' ? file.captureSessionId.trim() : '';
+  if (forDisplay && sessionId && fileSessionId === sessionId) {
+    if (file.acceptedPending === true) return true;
+    // A caller's cached path may predate this view. Keep the acceptance
+    // lookup's per-turn realpath check, even when we can skip its history scan.
+    const observations = project.provenance?.observations;
+    if (Array.isArray(observations) && observations.length) normalizeTrackedFilePath(file.path);
+    return true;
+  }
+  if (forDisplay && isAcceptedPendingCapturedFile(project, file)) return true;
   if (sessionId && fileSessionId) {
     return fileSessionId === sessionId;
   }
@@ -28065,7 +28076,19 @@ function getIllustratorRelationshipSourcePath(fileEntry, observation = {}) { con
 // A snapshot passed as observation.projectFilePaths is checked against the project (same length, same file
 // objects, same raw paths) the first time a call needs a project file's path, and never for a file that needs none.
 function createIllustratorProjectFilePathSnapshot(projectFiles, normalizePath = normalizeTrackedFilePath) { const files = Array.isArray(projectFiles) ? projectFiles : []; const resolve = typeof normalizePath === 'function' ? normalizePath : normalizeTrackedFilePath; return { entries: files.map(file => ({ file, rawPath: file && file.path })), paths: files.map(file => resolve(file && file.path)) }; }
-function isIllustratorScopedFileAllowed(project, fileEntry, observation = {}) { if (!project || !fileEntry) return true; if (isExplicitUserCapturedFile(fileEntry)) return true; const projectFiles = Array.isArray(project.files) ? project.files : []; const projectFilePathSnapshot = observation.projectFilePaths && !Array.isArray(observation.projectFilePaths) ? observation.projectFilePaths : null; let projectFilePaths; const validProjectFilePaths = () => projectFilePathSnapshot && Array.isArray(projectFilePathSnapshot.entries) && Array.isArray(projectFilePathSnapshot.paths) && projectFilePathSnapshot.entries.length === projectFiles.length && projectFilePathSnapshot.paths.length === projectFiles.length && projectFilePathSnapshot.entries.every((entry, index) => entry && entry.file === projectFiles[index] && entry.rawPath === (projectFiles[index] && projectFiles[index].path)) ? projectFilePathSnapshot.paths : null; const projectFilePathAt = index => { if (projectFilePaths === undefined) projectFilePaths = validProjectFilePaths(); return projectFilePaths ? projectFilePaths[index] : normalizeTrackedFilePath(projectFiles[index] && projectFiles[index].path); }; const hasPersistedBaselineSource = typeof fileEntry.assetBaselineSourcePath === 'string'; if (observation.explicitBaselineRelationship === true || hasPersistedBaselineSource) { const sourcePath = normalizeTrackedFilePath(fileEntry.assetBaselineSourcePath) || getIllustratorRelationshipSourcePath(fileEntry, observation); const acceptedSource = projectFiles.find((file, index) => projectFilePathAt(index) === sourcePath); return !!acceptedSource && isProjectAssetBaselineSource(acceptedSource); } if (getScopedFileAppFamily(project, fileEntry, observation) !== 'illustrator') return true; const normalizedPath = normalizeTrackedFilePath(fileEntry.path), scope = getIllustratorActivationScope(project.id);
+function getIllustratorDisplayPathSet(scope, key) {
+  // Do not invoke custom lookups or getters before the usual acceptance checks.
+  const paths = Object.getOwnPropertyDescriptor(scope, key)?.value;
+  if (!utilTypes.isSet(paths) || Object.getPrototypeOf(paths) !== Set.prototype ||
+      Object.getOwnPropertyDescriptor(paths, 'has')?.get) return null;
+  return paths.has === Set.prototype.has ? paths : null;
+}
+function isIllustratorScopedFileAllowed(project, fileEntry, observation = {}, forDisplay = false) { if (!project || !fileEntry) return true; if (isExplicitUserCapturedFile(fileEntry)) return true; const projectFiles = Array.isArray(project.files) ? project.files : []; const projectFilePathSnapshot = observation.projectFilePaths && !Array.isArray(observation.projectFilePaths) ? observation.projectFilePaths : null; let projectFilePaths; const validProjectFilePaths = () => projectFilePathSnapshot && Array.isArray(projectFilePathSnapshot.entries) && Array.isArray(projectFilePathSnapshot.paths) && projectFilePathSnapshot.entries.length === projectFiles.length && projectFilePathSnapshot.paths.length === projectFiles.length && projectFilePathSnapshot.entries.every((entry, index) => entry && entry.file === projectFiles[index] && entry.rawPath === (projectFiles[index] && projectFiles[index].path)) ? projectFilePathSnapshot.paths : null; const projectFilePathAt = index => { if (projectFilePaths === undefined) projectFilePaths = validProjectFilePaths(); return projectFilePaths ? projectFilePaths[index] : normalizeTrackedFilePath(projectFiles[index] && projectFiles[index].path); }; const hasPersistedBaselineSource = typeof fileEntry.assetBaselineSourcePath === 'string'; if (observation.explicitBaselineRelationship === true || hasPersistedBaselineSource) { const sourcePath = normalizeTrackedFilePath(fileEntry.assetBaselineSourcePath) || getIllustratorRelationshipSourcePath(fileEntry, observation); const acceptedSource = projectFiles.find((file, index) => projectFilePathAt(index) === sourcePath); return !!acceptedSource && isProjectAssetBaselineSource(acceptedSource); } if (getScopedFileAppFamily(project, fileEntry, observation) !== 'illustrator') return true; const normalizedPath = normalizeTrackedFilePath(fileEntry.path), scope = getIllustratorActivationScope(project.id);
+  if (forDisplay && normalizedPath && scope?.status === 'ready' && !utilTypes.isProxy(scope)) {
+    const allowed = getIllustratorDisplayPathSet(scope, 'allowedLinkedPaths');
+    const admitted = getIllustratorDisplayPathSet(scope, 'admittedDocumentPaths');
+    if (allowed && admitted && (allowed.has(normalizedPath) || admitted.has(normalizedPath))) return true;
+  }
   if (isExplicitUserCapturedFile(fileEntry) || isAcceptedPendingCapturedFile(project, fileEntry) || projectFiles.some((file, index) => projectFilePathAt(index) === normalizedPath && isAcceptedIllustratorProjectFile(project, file))) return true; if (!scope || !normalizedPath) return false; if (scope.allowedLinkedPaths.has(normalizedPath) || scope.admittedDocumentPaths.has(normalizedPath)) return true; if (scope.status !== 'ready' || scope.excludedLinkedPaths.has(normalizedPath) || scope.baselineDocumentPaths.has(normalizedPath)) return false; const sourcePath = getIllustratorRelationshipSourcePath(fileEntry, observation); return sourcePath ? scope.admittedDocumentPaths.has(sourcePath) : (!isWeakBroadObserverFile(fileEntry) && ILLUSTRATOR_SOURCE_EXTENSIONS.has(path.extname(fileEntry.path || '').toLowerCase())); }
 function getScopedRecordAppFamily(value) { const normalized = normalizeLiveCaptureReason(value, ''); if (!normalized) return null; if (CAPTURE_SOURCE_APP_FAMILY.has(normalized)) return CAPTURE_SOURCE_APP_FAMILY.get(normalized); if (normalized === 'illustrator' || normalized.startsWith('ai-') || normalized.includes('illustrator')) return 'illustrator'; if (normalized === 'photoshop' || normalized.startsWith('psd-') || normalized.startsWith('ps-') || normalized.includes('photoshop')) return 'photoshop'; if (normalized === 'indesign' || normalized.startsWith('indd-') || normalized.includes('indesign')) return 'indesign'; if (normalized === 'figma' || normalized.startsWith('fig-') || normalized.includes('figma')) return 'figma'; if (normalized.includes('powerpoint') || normalized.includes('keynote') || normalized.includes('presentation')) return 'presentation'; if (normalized === 'generic' || normalized.startsWith('lastused-') || normalized === 'manual-browse' || normalized === 'lsof') return 'generic'; return null; } function getScopedRecordFamilies(record) { const values = [record?.appFamily, record?.source, record?.explicitUserAuthority?.source, record?.captureEvidence?.appFamily, record?.captureEvidence?.source, record?.captureEvidence?.observerMethod, record?.latest?.appFamily, record?.latest?.source, record?.latest?.observerMethod, record?.observer?.appFamily, record?.observer?.method, record?.payload?.appFamily, record?.payload?.source, record?.payload?.authoritySource, record?.payload?.observer?.method]; return new Set(values.map(getScopedRecordAppFamily).filter(Boolean)); }
 const SCOPED_PRIMARY_PATH_FIELDS = ['path', 'filePath', 'localPath', 'normalizedPath']; function isScopedRecord(value) { return isRecord(value) && ['id', 'fileId', 'evidenceKey', 'path', 'source', 'appFamily', 'captureEvidence', 'latest', 'observer', 'relationType', 'subjectNodeId', 'objectNodeId', 'type'].some(key => Object.prototype.hasOwnProperty.call(value, key)); } function scopedRecordIdentities(entry) { const item = entry.item, ids = [item.id, item.fileId, item.evidenceKey]; if (!Array.isArray(entry.parent) && typeof entry.key === 'string' && !['captureEvidence', 'latest', 'observer', 'payload', 'metadata'].includes(entry.key)) ids.push(entry.key); return ids.filter(value => typeof value === 'string'); } function scopedRecordPrimaryPath(record, key, nodePaths, ledgerPaths) { const values = [...SCOPED_PRIMARY_PATH_FIELDS.map(field => record?.[field]), ...SCOPED_PRIMARY_PATH_FIELDS.map(field => record?.latest?.[field]), ...SCOPED_PRIMARY_PATH_FIELDS.map(field => record?.payload?.[field])]; for (const value of values) { const normalized = typeof value === 'string' && (path.isAbsolute(value) || /normalizedPath/.test(key || '')) ? normalizeTrackedFilePath(value) : null; if (normalized) return normalized; } return ledgerPaths.get(key) || nodePaths.get(record?.objectNodeId) || (typeof key === 'string' && path.isAbsolute(key) ? normalizeTrackedFilePath(key) : null); }
@@ -28273,11 +28296,11 @@ function buildIllustratorScopedProjectView(project, pathOf, scope) {
   for (const file of [...(project.files || []), ...(project.pendingFiles || [])]) {
     const known = projectFilePaths.entries[fileIndex], knownPath = projectFilePaths.paths[fileIndex++];
     const filePath = known && known.file === file && known.rawPath === file?.path ? knownPath : pathOf(file?.path);
-    if ((project.pendingFiles || []).includes(file) && !isCurrentWatchSessionPendingFile(project, file)) {
+    if ((project.pendingFiles || []).includes(file) && !isCurrentWatchSessionPendingFile(project, file, true)) {
       hiddenPaths.add(filePath);
       hiddenPendingPaths.add(filePath);
       stalePendingFiles.add(file);
-    } else if (!isIllustratorScopedFileAllowed(project, file, scopeObservation) && !isShownWhileReadingsFail(failedReadingView, scope, file)) {
+    } else if (!isIllustratorScopedFileAllowed(project, file, scopeObservation, true) && !isShownWhileReadingsFail(failedReadingView, scope, file)) {
       hiddenPaths.add(filePath);
     } else if (hiddenPaths.has(filePath) && !hiddenPendingPaths.has(filePath) && getScopedFileAppFamily(project, file) === 'illustrator') {
       scopeAllowedPaths.add(filePath);
