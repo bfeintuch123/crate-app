@@ -10385,7 +10385,9 @@ async function createRendererFilePresentation(project, file, membership = getWor
     sourceRecoveryAllowed: await isFailedRequiredAssetBaselineSource(project, file),
     excluded: isAssetReviewFileExcluded(project, file, exclusionContext),
     visualIdentity: createProjectFileVisualIdentity(project.id, file),
-    visualRevision: await createProjectFileVisualRevision(project.id, file, options?.revisionMemo),
+    visualRevision: options?.excludedPending === true
+      ? null
+      : await createProjectFileVisualRevision(project.id, file, options?.revisionMemo),
   };
 }
 
@@ -10522,8 +10524,10 @@ async function getProjectAssetWorkspace(projectId, retryCount = 0) {
   // Excluded Needs Review records: Excluded rows of Added origin with one [+].
   // They are never working files or package members until Include accepts them.
   const excludedPendingEntries = getProjectedExcludedPendingEntries(project, scopedProject);
+  // These rows use a type badge. Keep their identity for Include, but skip the visual revision.
+  const excludedPendingOptions = { ...presentationOptions, excludedPending: true };
   const excludedPendingFiles = await mapWorkspaceRows(excludedPendingEntries, async (entry, sourceIndex) => ({
-    ...(await createRendererFilePresentation(project, entry, membership, null, presentationOptions)),
+    ...(await createRendererFilePresentation(project, entry, membership, null, excludedPendingOptions)),
     assetOrigin: 'added',
     projectRole: 'asset',
     protectedSource: false,
@@ -10531,9 +10535,6 @@ async function getProjectAssetWorkspace(projectId, retryCount = 0) {
     included: false,
     excluded: true,
     excludedPending: true,
-    // File visuals stay limited to project and Needs Review files; the row
-    // shows its type badge instead of a thumbnail.
-    visualRevision: null,
     sourceIndex,
   }));
   const visualRecords = new Map();
@@ -10607,9 +10608,11 @@ async function getProjectAssetWorkspace(projectId, retryCount = 0) {
       epoch: cacheEpoch,
       generation: cacheGeneration,
       projectRevision,
-      project,
-      files: projectFiles,
-      pendingFiles: projectPendingFiles,
+      // SQLite validates by revision and compares project ids after async visual work.
+      // Legacy stores still compare the original project and both arrays by reference.
+      ...(Number.isSafeInteger(projectRevision) && typeof store?.getProjectById === 'function'
+        ? { project: { id: project.id } }
+        : { project, files: projectFiles, pendingFiles: projectPendingFiles }),
       illustratorScope,
       accountGeneration: workspaceAccountGeneration,
       revisions: revisionMemo.next,

@@ -20,6 +20,7 @@ replaceOnce('  captureProjectOperation,\n  runScanOnOpen',
   '  stageLiveObservedFileForTest(projectId, fileEntry, observation) { let staged = null; mutateProject(projectId, project => { staged = stageLiveObservedFile(project, fileEntry, observation); return staged; }); return staged; },\n' +
   '  mutateProjectForTest(projectId, fn) { return mutateProject(projectId, fn); },\n' +
   '  getProjectsForTest() { return getProjects(); },\n' +
+  '  getCurrentFileVisualProjectCache,\n' +
   '  getAssetReviewExclusionKeyForTest(file) { return getAssetReviewExclusionKey(file); },\n' +
   '  getPresentationMediaSuppressionForTest(project) { return getSkippedExistingPresentationMediaSuppression(project); },\n' +
   '  onReviewPresentationForTest(before) { const present = createRendererFilePresentation; createRendererFilePresentation = async (...args) => { before(); return present(...args); }; return () => { createRendererFilePresentation = present; }; },\n' +
@@ -113,6 +114,95 @@ function excludedCases() {
     return { fileId: name, path: desk(name), name, ext: '.png', projectRole: 'asset', source: 'manual-browse', addedAt: Date.now(), ...extra };
   };
   const contentFingerprint = bytes => `${Buffer.byteLength(bytes)}:${crypto.createHash('sha256').update(bytes).digest('hex')}`;
+
+  excludedTest('workspace visuals skip revisions only for rows excluded from Needs Review', async () => {
+    const f = await fixture('Visual revisions', {
+      sources: [], pending: [pendingRow('Pending.png'), pendingRow('Remembered.png'), pendingRow('Notes.pdf')],
+    });
+    const excluded = asset('Excluded.png', 'excluded project asset');
+    f.current().files.push(asset('Included.png', 'included project asset'), excluded);
+    f.current().excludedAssetKeys = [metadataTestHooks.getAssetReviewExclusionKeyForTest(excluded)];
+    const before = await f.workspace();
+    const rejected = before.pendingFiles.slice(1);
+    assert.equal(rejected.length, 2);
+    for (const row of rejected) assert.ok(Array.isArray(await f.reject(row.visualIdentity)));
+
+    const { responses: workspace, lstat } = await measureProjectFileVisualRequests(f.workspace);
+    assert.equal(lstat, 3, 'only the two project images and the remaining Needs Review image need a revision check');
+    assert.equal(workspace.files[1].excluded, true);
+    assert.deepEqual(workspace.files, before.files);
+    assert.deepEqual(workspace.pendingFiles, before.pendingFiles.slice(0, 1));
+    const cache = metadataTestHooks.getCurrentFileVisualProjectCache(f.id, f.current());
+    assert.equal(cache.revisions.size, 3, 'neither remembered row uses a revision slot');
+    assert.equal(cache.visualRecords.size, 3);
+    assert.equal(workspace.excludedPendingFiles.length, rejected.length);
+    for (const [i, row] of workspace.excludedPendingFiles.entries()) {
+      assert.equal(row.visualIdentity, rejected[i].visualIdentity);
+      assert.equal(row.visualRevision, null);
+      assert.deepEqual(await callIpcRaw('projects:get-file-visual', f.id, row.visualIdentity, rejected[i].visualRevision),
+        { error: 'not_found' });
+    }
+  });
+
+  excludedTest('workspace visuals drop the SQLite project snapshot and reject a thumbnail after file removal', async () => {
+    const f = await fixture('SQLite visuals', {
+      sources: [], pending: [pendingRow('Pending.png'), pendingRow('Remembered.png')],
+    });
+    f.current().files.push(asset('Included.png', createSyntheticPngBytes()));
+    assert.ok(Array.isArray(await f.reject(desk('Remembered.png'))));
+    const { CrateSqliteStore } = require(path.join(MAIN_UNDER_TEST_ROOT, 'parsers/sqlite-store'));
+    const root = fs.realpathSync.native(fs.mkdtempSync(path.join(TEST_HOME, 'visual-store-')));
+    const db = new CrateSqliteStore({ userDataRealPath: root });
+    const restore = metadataTestHooks.useTemporaryProjectStore(db);
+    try {
+      db.upsertProject(f.current());
+      const workspace = await f.workspace();
+      const clone = db.getProjectById(f.id);
+      const cache = metadataTestHooks.getCurrentFileVisualProjectCache(f.id, clone);
+      assert.deepEqual(Object.keys(cache.project), ['id']);
+      assert.equal(cache.project.id, f.id);
+      assert.equal(cache.files, undefined);
+      assert.equal(cache.pendingFiles, undefined);
+      const read = db.getProjectById.bind(db);
+      let reads = 0;
+      db.getProjectById = id => { reads++; return read(id); };
+      const visual = row => callIpcRaw('projects:get-file-visual', f.id, row.visualIdentity, row.visualRevision);
+      testNativeFileVisualImage = createTestNativeImage();
+      assert.equal((await visual(workspace.files[0])).kind, 'thumbnail');
+      assert.deepEqual(await visual(workspace.pendingFiles[0]), { kind: 'fallback' });
+      assert.deepEqual(await visual(workspace.excludedPendingFiles[0]), { error: 'not_found' });
+      assert.equal(reads, 0, 'a current cache handles hits and misses without parsing project JSON');
+
+      fs.appendFileSync(desk('Included.png'), 'changed bytes');
+      assert.deepEqual(await visual(workspace.files[0]), { error: 'stale_visual' });
+      const refreshed = await f.workspace();
+      testBeforeNativeThumbnailResolve = () => db.upsertProject({ ...clone, files: [] });
+      assert.deepEqual(await visual(refreshed.files[0]), { error: 'not_found' });
+      assert.equal(metadataTestHooks.getCurrentFileVisualProjectCache(f.id, null), null);
+      assert.deepEqual(await visual(workspace.pendingFiles[0]), { kind: 'fallback' });
+    } finally {
+      testBeforeNativeThumbnailResolve = null;
+      restore();
+      db.close();
+    }
+  });
+
+  excludedTest('workspace visuals require the original project and arrays when the store lacks project revisions', async () => {
+    const f = await fixture('Legacy visuals', { sources: [], pending: [pendingRow('Pending.png')] });
+    f.current().files.push(asset('Included.png', 'fixture'));
+    await f.workspace();
+    const project = f.current();
+    const current = value => metadataTestHooks.getCurrentFileVisualProjectCache(f.id, value);
+    assert.ok(current(project));
+    assert.equal(current({ ...project }), null);
+    for (const key of ['files', 'pendingFiles']) {
+      const original = project[key];
+      project[key] = original.slice();
+      assert.equal(current(project), null);
+      project[key] = original;
+      assert.ok(current(project));
+    }
+  });
 
   excludedTest('the slide picture of an excluded image does not exclude another project image with the same bytes', { timeout: 30000 }, async () => {
     const f = await fixture('Shared exclusion list');
@@ -351,8 +441,9 @@ function excludedCases() {
       assert.equal(record.excludedRecordVersion, 1);
       assert.equal(record.excludedAppFamily, 'indesign');
     });
-    const workspace = await f.workspace();
+    const { responses: workspace, lstat } = await measureProjectFileVisualRequests(f.workspace);
     assert.equal(workspace.excludedPendingFiles.length, count + 1, 'every record is projected');
+    assert.equal(lstat, 0, 'all 1,002 images are excluded from Needs Review and the only project file is Original.ai');
     assert.equal(workspace.excludedPendingFiles.some(file => file.name === 'Legacy-only.png'), false, 'the legacy key is not shown');
     for (const index of [0, 499, 1000]) {
       const target = workspace.excludedPendingFiles[index].visualIdentity;
