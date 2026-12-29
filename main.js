@@ -8851,18 +8851,46 @@ function getWorkingFileChoicePresentation(project) {
   }
   const find = key => byKey.get(key);
   const inputSignature = getPackageSelectionInputSignature(project);
+  // A folder collision can compare the same file many times, including peers
+  // without a card. Share the card's identity only within this synchronous call.
+  const visualIdentities = new Map();
+  const visualIdentity = file => {
+    if (!visualIdentities.has(file)) visualIdentities.set(file, createProjectFileVisualIdentity(project.id, file));
+    return visualIdentities.get(file);
+  };
+  const folders = new Map();
+  const folderParts = file => {
+    if (!folders.has(file)) {
+      folders.set(file, path.dirname(file.path).split(path.sep).filter(Boolean)
+        .slice(-4).map(part => (sanitizeRendererSourceName(part) || 'Folder').slice(0, 24)));
+    }
+    return folders.get(file);
+  };
   // Only project-owned folder names are exposed, never absolute paths. Expand
   // identical immediate folders to the shortest distinct suffix (at most four).
-  const folderParts = file => path.dirname(file.path).split(path.sep).filter(Boolean)
-    .slice(-4).map(part => (sanitizeRendererSourceName(part) || 'Folder').slice(0, 24));
+  let peersByFile;
   const folderLabel = file => {
-    const parts = folderParts(file), peers = files.filter(other => other !== file &&
-      sanitizeRendererSourceName(other.name || path.basename(other.path)) === sanitizeRendererSourceName(file.name || path.basename(file.path)));
+    const parts = folderParts(file);
+    // Group scoped rows only when a label needs peers. An unrelated asset can
+    // supply a name without ever needing a folder or a visual identity.
+    if (!peersByFile && files.length > 1) {
+      peersByFile = new Map();
+      const groups = Map.groupBy(files, row => sanitizeRendererSourceName(row.name || path.basename(row.path)));
+      for (const group of groups.values()) {
+        if (group.length < 2) continue;
+        for (const row of group) peersByFile.set(row, group);
+      }
+    }
+    const peers = peersByFile?.get(file)?.filter(other => other !== file) || [];
     let depth = 1;
-    while (depth < parts.length && peers.some(other => folderParts(other).slice(-depth).join(' › ') === parts.slice(-depth).join(' › '))) depth++;
-    const label = parts.slice(-depth).join(' › ');
+    let label = parts.slice(-depth).join(' › ');
+    while (depth < parts.length && peers.some(other => folderParts(other).slice(-depth).join(' › ') === label)) {
+      depth++;
+      label = parts.slice(-depth).join(' › ');
+    }
+    // Start with the displayed file so it stays first among equal identities.
     const collisions = [file, ...peers.filter(other => folderParts(other).slice(-depth).join(' › ') === label)]
-      .sort((a, b) => createProjectFileVisualIdentity(project.id, a).localeCompare(createProjectFileVisualIdentity(project.id, b)));
+      .sort((a, b) => visualIdentity(a).localeCompare(visualIdentity(b)));
     return collisions.length > 1 ? `${label} · File ${collisions.indexOf(file) + 1}` : label;
   };
   // Each card lists every earlier selected source, so one call meets the same
@@ -8872,7 +8900,7 @@ function getWorkingFileChoicePresentation(project) {
   const presentations = new Map();
   const present = file => {
     if (!presentations.has(file)) {
-      presentations.set(file, { visualIdentity: createProjectFileVisualIdentity(project.id, file),
+      presentations.set(file, { visualIdentity: visualIdentity(file),
         name: sanitizeWorkingFileChoiceName(file.name || path.basename(file.path)),
         folder: folderLabel(file),
         selectionRevision: getWorkingSourceSelection(project, file).revision });

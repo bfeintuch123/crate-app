@@ -9,6 +9,19 @@ harness = harness.replace("fs.mkdtempSync(path.join(os.tmpdir(), 'crate-provenan
 harness = harness.replace('  captureProjectOperation,\n  runScanOnOpen', '  refreshWorkingSourceLocators, clearDocumentIdentityCache() { workingSourceDocumentIdentityCache.clear(); }, getAssetBaselineSourceRecoveryRouteKey, stageLiveObservedFile, mutateProject, pollPsForProject, readOwnerOnlyCacheFileSync, hardenOwnerOnlyCacheFileSync, ensurePresentationAssetsDir, getWorkingSourceSelection, getWorkingSourceVerification, getWorkingFileChoicePresentation, getWorkingSourceMembership,\n  captureProjectOperation,\n  runScanOnOpen');
 harness = harness.replace('                  psd: fixture,', '                  psd: fixture, framing: require("../parsers/add-files-psd-worker").inspectPsdLinkFraming(fs.readFileSync(filePath)),');
 harness = harness.replace('  captureProjectOperation,\n  runScanOnOpen', `
+  measureChoicePresentation(project) {
+    const identity = createProjectFileVisualIdentity, sanitize = sanitizeRendererSourceName;
+    let identities = 0, sanitizations = 0;
+    try {
+      createProjectFileVisualIdentity = (...args) => { identities++; return identity(...args); };
+      sanitizeRendererSourceName = value => { sanitizations++; return sanitize(value); };
+      const presentation = getWorkingFileChoicePresentation(project);
+      return { presentation, identities, sanitizations };
+    } finally {
+      createProjectFileVisualIdentity = identity;
+      sanitizeRendererSourceName = sanitize;
+    }
+  },
   delayInDesignPublication(filePath) {
     const original = refreshWorkingSourceLocators;
     let enter, release, held = false;
@@ -22,9 +35,9 @@ harness = harness.replace('  captureProjectOperation,\n  runScanOnOpen', `
   },
   captureProjectOperation,
   runScanOnOpen`);
-// Equivalence check for the per-call caches in getWorkingFileChoicePresentation:
-// compile beside it a twin with both cache lookups disabled, so every file is
-// presented and checked afresh for each card. Each anchor must occur once.
+// The twin bypasses the presentation and predecessor caches for each card.
+// Both versions still compute their own per-call label and identity lookups.
+// Each anchor must occur once.
 const presentationLoaderAnchor = "  let source = fs.readFileSync(filename, 'utf8');";
 require('./bounded-assert').equal(harness.split(presentationLoaderAnchor).length - 1, 1, 'harness main.js loader anchor');
 harness = harness.replace(presentationLoaderAnchor, "  let source = global.__crateUncachedPresentationTwin(fs.readFileSync(filename, 'utf8'));");
@@ -881,11 +894,8 @@ function cases() {
     assert.ok(few.calls > 0, 'the count observes path resolution');
     assert.equal(many.calls, few.calls, `A resolved ${few.calls} times with 3 cards and ${many.calls} with 9`);
   });
-  choiceTest('presentation with its per-call caches equals the same code without them, revisions included', async () => {
-    // Compares against an uncached twin of the current function, compiled by
-    // the loader replacement at the top of this file: the caches must change
-    // nothing for files that do not change during a call. This is not a
-    // comparison with the code before the caches were added.
+  choiceTest('reusing presentations and predecessor checks matches fresh cards, revisions included', async () => {
+    // Compare two variants of the current function with the same files.
     const f = await setup();
     const uncached = global.__crateUncachedWorkingFileChoicePresentation;
     assert.equal(typeof uncached, 'function', 'uncached twin compiled');
@@ -1650,5 +1660,75 @@ function cases() {
     await select('A-Moved.ai', 'restore');
     await select('A-Moved.ai', 'exclude');
     assert.equal((await xRow()).included, false, 'a later exclusion withholds it again');
+  });
+  choiceTest('choice labels compute each visual identity once even when four parent folders match', async () => {
+    const f = await setup();
+    const paths = Array.from({ length: 8 }, (_, i) =>
+      path.join(TEST_HOME, 'Desktop', 'Version-' + i, 'Assets', 'Files', 'Print', 'Work', 'Layout.ai'));
+    for (const target of paths) {
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      writeSyntheticAiFile(target, 'saved source');
+    }
+    manualDialogFor(paths);
+    await callIpcRaw('projects:add-files', f.id);
+    const workspace = await f.workspace(); // refresh locators and receipts before comparing revisions
+    const { presentation, identities } = metadataTestHooks.measureChoicePresentation(f.stored());
+    assert.equal(presentation.choices.length, paths.length);
+    const rows = presentation.choices.map(card => card.source);
+    rows.sort((a, b) => a.visualIdentity.localeCompare(b.visualIdentity));
+    assert.deepEqual(rows.map(row => row.folder), paths.map((_, i) => 'Assets › Files › Print › Work · File ' + (i + 1)));
+    assert.deepEqual(presentation, workspace.workingFileChoices);
+    assert.equal(identities, paths.length + 2, 'one per working file, including A and C');
+  });
+  choiceTest('choice labels group by sanitized names once and keep each file first among identity ties', async () => {
+    const f = await setup();
+    await f.add('Next.ai');
+    const project = structuredClone(f.stored());
+    // The peer name stops at 120 characters. The picker name keeps the suffix.
+    const prefix = 'x'.repeat(120);
+    for (const file of project.files) {
+      file.name = prefix + file.name;
+      file.fileId = 'shared-visual-key';
+    }
+    for (let i = 0; i < 40; i++) {
+      const name = 'Image-' + i + '.png';
+      project.files.push({ name, path: path.join(TEST_HOME, 'Desktop', name), projectRole: 'asset' });
+    }
+    const { presentation, identities, sanitizations } = metadataTestHooks.measureChoicePresentation(project);
+    const [card] = presentation.choices;
+    const rows = [...card.predecessors, card.source];
+    assert.deepEqual(rows.map(row => row.name), ['A.ai', 'C.ai', 'Next.ai'].map(name => prefix + name));
+    assert.equal(new Set(rows.map(row => row.visualIdentity)).size, 1);
+    assert.ok(rows.every(row => row.folder.endsWith('Desktop · File 1')));
+    assert.equal(identities, rows.length, 'unrelated assets need no identity');
+    assert.ok(sanitizations > 0 && sanitizations <= project.files.length + 4 * rows.length,
+      'one name per row and at most four parts per matching folder, got ' + sanitizations);
+    project.files.find(file => file.name === card.source.name).fileId = 'new-visual-key';
+    assert.notEqual(metadataTestHooks.getWorkingFileChoicePresentation(project).choices[0].source.visualIdentity,
+      card.source.visualIdentity, 'recompute identities on the next call');
+  });
+  choiceTest('choice labels include asset peers but skip unused folders and unshown choices', async () => {
+    const f = await setup();
+    await f.add('Next.ai');
+    const project = structuredClone(f.stored());
+    const peer = { name: ' Next.ai ', path: path.join(TEST_HOME, 'Other', 'Desktop', 'preview.png'), projectRole: 'asset' };
+    const unrelated = { name: 'Other.png', projectRole: 'asset' }; // No path to use as a folder.
+    project.files.push(peer, unrelated);
+    const measure = () => metadataTestHooks.measureChoicePresentation(project);
+    const first = measure();
+    assert.ok(first.presentation.choices[0].source.folder.endsWith(' › Desktop'));
+    assert.equal(first.identities, 3, 'the asset is distinguished by folder alone');
+    peer.name = 'Other.png';
+    assert.equal(measure().presentation.choices[0].source.folder, 'Desktop', 'recompute peers on the next call');
+    unrelated.name = 'Next.ai';
+    assert.throws(measure, { code: 'ERR_INVALID_ARG_TYPE' }, 'a matching peer still requires a folder path');
+
+    project.workingSourceSelections = null; // Pending but not selected, so no card can be shown.
+    delete unrelated.name;
+    const skipped = measure();
+    assert.equal(skipped.presentation.remaining, 1);
+    assert.deepEqual(skipped.presentation.choices, []);
+    assert.equal(skipped.identities, 0);
+    assert.equal(skipped.sanitizations, 0);
   });
 }
