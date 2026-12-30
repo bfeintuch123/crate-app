@@ -76,13 +76,13 @@ test('an incomplete Figma response reaches the retry policy without a stall time
   assert.deepEqual(result.assets, []);
 });
 
-async function readToGzipPadding(t, signal) {
+async function readToGzipPadding(t, { signal, remaining = 1 } = {}) {
   const json = Buffer.from('{"document":{"type":"DOCUMENT","children":[]}}');
-  // Gunzip reaches EOF on the first padding byte. The second is still due.
+  // Gunzip reaches EOF on the first padding byte, with more still due.
   const padded = Buffer.concat([gzipSync(json), Buffer.alloc(1)]);
   const decoded = Promise.withResolvers();
   const read = await startRead(t, {
-    'content-length': String(padded.length + 1), 'content-encoding': 'gzip',
+    'content-length': String(padded.length + remaining), 'content-encoding': 'gzip',
   }, { signal, onProgress: decoded.resolve });
   read.incoming.write(padded);
   await Promise.race([decoded.promise, read.pending]);
@@ -106,8 +106,16 @@ test('a gzip decoder ending before the declared HTTP length cannot complete a Fi
   assert.equal(send.mock.callCount(), 1);
 });
 
-test('a complete padded Figma response can finish at HTTP end without waiting for close', async t => {
-  const { incoming, counts, pending } = await readToGzipPadding(t);
+test('after decoder EOF a Figma read drains padding and finishes at HTTP end without waiting for close', async t => {
+  const chunk = Buffer.alloc(16 * 1024);
+  const { incoming, counts, pending } = await readToGzipPadding(t, { remaining: 64 * chunk.length + 1 });
+  // More than node-fetch's intermediate stream can buffer on its own.
+  for (let i = 0; i < 64; i++) {
+    incoming.write(chunk);
+    await nextTurn();
+    assert.equal(incoming.readableLength, 0);
+  }
+  assert.equal(counts.ends, 0);
   incoming.complete = true;
   incoming.end(Buffer.alloc(1));
   assert.equal((await pending).scope.fileFetchStatus, 'success');
@@ -120,7 +128,7 @@ test('a complete padded Figma response can finish at HTTP end without waiting fo
 test('a padded Figma read remains tracked and cancellable after decoder EOF', async t => {
   const caller = new AbortController();
   const settlement = trackFigmaNetworkOperation(caller.signal);
-  const { incoming, counts, pending } = await readToGzipPadding(t, caller.signal);
+  const { incoming, counts, pending } = await readToGzipPadding(t, { signal: caller.signal });
   let settled = false;
   settlement.then(() => { settled = true; });
   finalizeFigmaNetworkOperationTracking(caller.signal);

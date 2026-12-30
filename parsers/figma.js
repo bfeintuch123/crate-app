@@ -223,6 +223,11 @@ async function fetchFigmaSummaryStream(options) {
     body = response?.body;
     if (!encodedReply || encodedReply.incoming.complete) return response;
     const { request, incoming } = encodedReply;
+    // After decoder EOF, trailing padding can fill node-fetch's detached
+    // input stream and prevent the native reply from reaching HTTP end.
+    body.once('unpipe', input => {
+      if (body.readableEnded && !incoming.complete && !incoming.destroyed && !signal.aborted) input.resume();
+    });
     const guardedBody = {
       get destroyed() { return body.destroyed; },
       destroy: () => body.destroy(),
