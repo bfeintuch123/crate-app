@@ -10738,7 +10738,7 @@ function encodeBoundedFileVisual(image) {
   }
 }
 
-function resolveProjectOwnedFileVisualRecord(projectId, visualIdentity, projectOverride = null) {
+function resolveProjectOwnedFileVisualRecord(projectId, visualIdentity, projectOverride = null, freshRead = false) {
   if (
     typeof projectId !== 'string' || projectId.length === 0 || projectId.length > 128 ||
     typeof visualIdentity !== 'string' || !FILE_VISUAL_ID_PATTERN.test(visualIdentity)
@@ -10750,7 +10750,11 @@ function resolveProjectOwnedFileVisualRecord(projectId, visualIdentity, projectO
   const project = projectOverride || getProjectByIdFast(projectId);
   const cached = getCurrentFileVisualProjectCache(projectId, project);
   if (cached) return cached.visualRecords.get(visualIdentity)?.file || null;
-  const scopedProject = project && getIllustratorScopedProjectView(project);
+  // SQLite parses a new project for each of the thumbnail's checks. No other
+  // reader gets that object. Other stores and caller-owned projects can reuse it.
+  const singleUse = freshRead && CrateSqliteStore && store && !utilTypes.isProxy(store) &&
+    Object.getPrototypeOf(store) === CrateSqliteStore.prototype && !Object.hasOwn(store, 'getProjectById');
+  const scopedProject = project && getIllustratorScopedProjectView(project, null, singleUse);
   if (!scopedProject) return null;
   return [...(scopedProject.files || []), ...(scopedProject.pendingFiles || [])].find(file => (
     createProjectFileVisualIdentity(projectId, file) === visualIdentity
@@ -11201,7 +11205,7 @@ function getProjectOwnedFileVisualRequestError({
     }
   }
   if (!currentProject) return { error: 'not_found' };
-  const currentFile = resolveProjectOwnedFileVisualRecord(projectId, visualIdentity, currentProject);
+  const currentFile = resolveProjectOwnedFileVisualRecord(projectId, visualIdentity, currentProject, true);
   if (!currentFile) return { error: 'not_found' };
   const identityChanged = usesPerProjectStore
     ? (
@@ -11239,7 +11243,7 @@ async function getProjectOwnedFileVisual(projectId, visualIdentity, visualRevisi
   const cachedRecord = cached?.visualRecords.get(visualIdentity) || null;
   const file = cachedRecord
     ? cachedRecord.file
-    : resolveProjectOwnedFileVisualRecord(projectId, visualIdentity, project);
+    : resolveProjectOwnedFileVisualRecord(projectId, visualIdentity, project, !cached);
   if (!file) return { error: 'not_found' };
   const requestEpoch = getFileVisualProjectCacheEpoch(projectId);
   if (
@@ -28216,7 +28220,7 @@ function keepEligibleOwnerSourceNames(record, allowed) {
 // nested rows in place, and the filter follows references anywhere in the
 // graph. Compare ordered keys, identities (including aliases) and values.
 // Bypass unusual or oversized graphs instead of trusting a partial snapshot.
-function illustratorViewSnapshot(project, scope, view) {
+function illustratorViewSnapshot(project, scope, view, singleUse = false) {
   const state = [scope, scope?.revision, scope?.activationToken, scope?.status, scope?.baselineFlag];
   if (scope) {
     for (const key of ILLUSTRATOR_SCOPE_SET_KEYS) {
@@ -28233,6 +28237,10 @@ function illustratorViewSnapshot(project, scope, view) {
     ? undefined : store.get('projects', []));
   state.push(outputs.length);
   for (const output of outputs) state.push(output);
+
+  // Keep the projection, alias lookups and scope checks in their original
+  // order. Only skip recording a graph that cannot be looked up again.
+  if (singleUse && view === project && canUseManualProjectView(project, scope)) return null;
 
   const seen = new Set();
   function record(value, depth) {
@@ -28256,7 +28264,7 @@ function illustratorViewSnapshot(project, scope, view) {
 
 function memoizeIllustratorViews(build, runWithRealpaths) {
   const views = new WeakMap();
-  function readDefault(project, scope) {
+  function readDefault(project, scope, singleUse) {
     const previous = views.get(project);
     if (previous) {
       const state = illustratorViewSnapshot(project, scope, previous.view);
@@ -28275,22 +28283,19 @@ function memoizeIllustratorViews(build, runWithRealpaths) {
     const view = build(project, normalizeTrackedFilePath, scope);
     // Retain only a comparison snapshot. Never install it as a resolver.
     const paths = Array.from(normalizeTrackedFilePath.turnMemo);
-    const state = illustratorViewSnapshot(project, scope, view);
+    const state = illustratorViewSnapshot(project, scope, view, singleUse && !previous);
     if (state) views.set(project, { state, paths, view });
     return view;
   }
   // Share fresh alias checks with a rebuild in this synchronous call. Membership's
   // resolver also needs this memo for helpers that normalize paths directly,
   // but its closure must never share a projected view across calls.
-  return {
-    read: (project, scope, pathOf) => runWithRealpaths(() => pathOf === normalizeTrackedFilePath
-      ? readDefault(project, scope)
-      : build(project, pathOf, scope)),
-    forget: project => views.delete(project),
-  };
+  return (project, scope, pathOf, singleUse) => runWithRealpaths(() => pathOf === normalizeTrackedFilePath
+    ? readDefault(project, scope, singleUse)
+    : build(project, pathOf, scope));
 }
 
-const illustratorViews = memoizeIllustratorViews(buildIllustratorScopedProjectView, withRealpathTurnMemo);
+const readIllustratorScopedView = memoizeIllustratorViews(buildIllustratorScopedProjectView, withRealpathTurnMemo);
 
 function canUseManualProjectView(project, scope) {
   // Inspect stored data only. Accessors and custom iterators must keep the
@@ -28324,7 +28329,7 @@ function canUseManualProjectView(project, scope) {
   return true;
 }
 
-function getIllustratorScopedProjectView(project, pathOfOverride = null) {
+function getIllustratorScopedProjectView(project, pathOfOverride = null, singleUse = false) {
   if (!project) return project;
   const scope = getIllustratorActivationScope(project.id);
   const pathOf = typeof pathOfOverride === 'function' ? pathOfOverride : normalizeTrackedFilePath;
@@ -28332,12 +28337,9 @@ function getIllustratorScopedProjectView(project, pathOfOverride = null) {
   if (normalizeTrackedFilePath.turnMemo) {
     return buildIllustratorScopedProjectView(project, pathOf, scope);
   }
-  if (pathOfOverride === null && canUseManualProjectView(project, scope)) {
-    // An intervening unfiltered read invalidates any earlier filtered copy.
-    illustratorViews.forget(project);
-    return project;
-  }
-  return illustratorViews.read(project, scope, pathOf);
+  // Even an unfiltered view must sample paths here. Skipping lookups shifts
+  // transient failures into later Package Review selection and deduplication.
+  return readIllustratorScopedView(project, scope, pathOf, singleUse && pathOfOverride === null);
 }
 
 function buildIllustratorScopedProjectView(project, pathOf, scope) {
