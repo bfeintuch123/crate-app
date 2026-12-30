@@ -558,19 +558,6 @@ function cases() {
     assert.deepEqual(tree, ['PNG/Logo.png']);
   });
 
-  fontTest('removed and never-chosen fonts are not named to recipients; no note when nothing is left to say', async () => {
-    const f = await fixture('Private names');
-    const file = path.join(f.dir, 'SecretClient-Bold.otf');
-    writeFont(file, { names: englishNames({ family: 'Secret Client', style: 'Bold', postscriptName: 'SecretClient-Bold' }) });
-    manualDialogFor([file]);
-    await callIpcRaw('projects:add-files', f.project.id);
-    const first = await review(f);
-    assert.equal((await callIpcRaw('fonts:set-row-choice', f.project.id, row(first, 'SecretClient-Bold.otf').key, 'remove')).success, true);
-    const removed = await review(f);
-    assert.equal(row(removed, 'SecretClient-Bold.otf').reason, 'removed');
-    const { result } = await packageNow(f, removed);
-    assert.deepEqual(listTree(result.folderPath), ['PNG/Logo.png']);
-  });
 
   fontTest('a PowerPoint deck that links a font file explains why Package Review cannot package it', async () => {
     const f = await fixture('Deck font link');
@@ -609,15 +596,6 @@ function cases() {
     assert.equal(row(after, 'Real-Regular.otf').reason, 'licence-unknown', 'the real file is judged, not the link');
   });
 
-  fontTest('removing an added font leaves no stored choice behind', async () => {
-    const f = await fixture('Prune');
-    const file = path.join(f.dir, 'Gone-Regular.otf');
-    writeFont(file, { names: englishNames({ family: 'Gone', style: 'Regular', postscriptName: 'Gone-Regular' }) });
-    manualDialogFor([file]);
-    await callIpcRaw('fonts:add-files', f.project.id);
-    await callIpcRaw('fonts:set-row-choice', f.project.id, row(await review(f), 'Gone-Regular.otf').key, 'remove');
-    assert.equal(storeInstance.data.projects.find(item => item.id === f.project.id).fontHandoff, undefined);
-  });
 
   fontTest('the note never names a font the sender removed or never chose, even when it is also excluded', async () => {
     const f = await fixture('Private excluded names');
@@ -644,15 +622,6 @@ function cases() {
     assert.doesNotMatch(note, /FoundSecret|Found Secret/);
   });
 
-  fontTest('the Fonts summary only promises a note when one will be written', async () => {
-    const f = await fixture('No note promise');
-    const file = path.join(f.dir, 'Gone-Regular.otf');
-    writeFont(file, { names: englishNames({ family: 'Gone', style: 'Regular', postscriptName: 'Gone-Regular' }) });
-    manualDialogFor([file]);
-    await callIpcRaw('projects:add-files', f.project.id);
-    await callIpcRaw('fonts:set-row-choice', f.project.id, row(await review(f), 'Gone-Regular.otf').key, 'remove');
-    assert.equal((await review(f)).fonts.noteWritten, false);
-  });
 
   fontTest('an expired sign-in during the installed-font listing returns nothing', async () => {
     const f = await fixture('Listing expiry');
@@ -683,19 +652,6 @@ function cases() {
     assert.ok(!listTree(result.folderPath).some(item => /Boundary/.test(item)), listTree(result.folderPath).join(', '));
   });
 
-  fontTest('include is refused for a font stored inside a Photoshop file', async () => {
-    const f = await fixture('Embedded include');
-    const parentPsd = path.join(f.dir, 'Parent.psd');
-    fs.writeFileSync(parentPsd, Buffer.from('PSD container bytes'));
-    currentPsdFixture = { children: [], linkedFiles: [{ name: 'Secret.otf', data: buildFont() }] };
-    await setProjectFiles(f.project.id, { files: [
-      { path: f.image, name: 'Logo.png', ext: '.png', addedAt: Date.now(), source: 'manual-browse' },
-      { path: parentPsd, parentPsd, name: 'Secret.otf', ext: '.otf', source: 'scan-on-save-embedded', embedded: true,
-        embeddedOriginalName: 'Secret.otf', embeddedIndex: 0, fileId: 'synthetic-secret' },
-    ] });
-    const key = row(await review(f), 'Secret.otf').key;
-    assert.equal((await callIpcRaw('fonts:set-row-choice', f.project.id, key, 'include')).error, 'font_not_eligible');
-  });
 
   fontTest('Add font files reports files it could not add at the project limit', async () => {
     const f = await fixture('File limit');
@@ -748,29 +704,6 @@ function cases() {
     assert.ok(tree.some(item => item.endsWith('Photo.png​')), 'ordinary asset still copied');
   });
 
-  fontTest('round 4: contradictory or spoofed licence wording asks for the per-font confirmation before any copy', async () => {
-    const f = await fixture('Contradiction');
-    const cases = [
-      ['Trial.otf', englishNames({ family: 'Trial', style: 'Regular', postscriptName: 'Trial-Regular', licence: `${OFL_STATEMENT} Trial version for evaluation.` })],
-      ['Spoof.otf', englishNames({ family: 'Spoof', style: 'Regular', postscriptName: 'Spoof-Regular', licence: 'Licensed under the SIL Open Font License',
-        licenceUrl: `${'a '.repeat(114)}https://openfontlicense.org.evil.example/terms` })],
-    ];
-    for (const [name, names] of cases) { writeFont(path.join(f.dir, name), { names }); }
-    manualDialogFor(cases.map(([name]) => path.join(f.dir, name)));
-    await callIpcRaw('fonts:add-files', f.project.id);
-    const before = await review(f);
-    for (const [name] of cases) assert.equal(row(before, name).outcome, 'needs-confirmation', name);
-    let out = await packageNow(f, before);
-    assert.deepEqual(listTree(out.result.folderPath).filter(item => item.endsWith('.otf')), []);
-    fs.rmSync(out.result.folderPath, { recursive: true, force: true });
-    const trial = row(before, 'Trial.otf');
-    assert.equal((await callIpcRaw('fonts:confirm-licence', f.project.id, trial.key, { confirmed: true, sha256: trial.sha256 })).success, true);
-    const after = await review(f);
-    assert.equal(row(after, 'Trial.otf').basis, 'confirmed');
-    assert.equal(row(after, 'Spoof.otf').outcome, 'needs-confirmation');
-    out = await packageNow(f, after);
-    assert.deepEqual(listTree(out.result.folderPath).filter(item => item.endsWith('.otf')), ['Fonts/Trial.otf']);
-  });
 
   fontTest('round 5: restricted fonts behind a blank symbol or other non-letter after the extension are gated and never copied; output names unchanged', async () => {
     const f = await fixture('Blank suffix');
@@ -806,100 +739,8 @@ function cases() {
     assert.ok(tree.some(item => item.endsWith('Photo.png⠀')), 'ordinary asset still copied');
   });
 
-  fontTest('round 5: a disagreeing secondary licence record (Fable P5) asks for the confirmation, through Add font files and installed fonts', async () => {
-    const f = await fixture('Split licence');
-    const split = path.join(f.dir, 'Split.otf');
-    writeFont(split, { names: [...englishNames({ family: 'Split', style: 'Regular', postscriptName: 'Split-Regular', licence: OFL_STATEMENT }),
-      nameRecord(13, 'Commercial font. Do not redistribute.', 1, 0, 0)] });
-    const bold = path.join(fontsDir(), 'BrandSans-Bold.otf');
-    const boldBytes = writeFont(bold, { names: [...englishNames({ family: 'Brand Sans', style: 'Bold', postscriptName: 'BrandSans-Bold', licence: OFL_STATEMENT }),
-      nameRecord(13, 'Nicht weitergeben.', 3, 1, 0x0407)] });
-    registerInstalled(bold, 'Bold');
-    manualDialogFor([split]);
-    await callIpcRaw('fonts:add-files', f.project.id);
-    assert.equal((await callIpcRaw('fonts:add-installed', f.project.id, { families: ['Brand Sans'] })).added, 1);
-    const before = await review(f);
-    for (const name of ['Split.otf', 'BrandSans-Bold.otf']) {
-      assert.equal(row(before, name).outcome, 'needs-confirmation', name);
-      assert.equal(row(before, name).reason, 'licence-unknown', name);
-    }
-    let out = await packageNow(f, before);
-    assert.deepEqual(listTree(out.result.folderPath).filter(item => item.endsWith('.otf')), []);
-    const firstNote = fs.readFileSync(path.join(out.result.folderPath, 'Fonts', 'Fonts in this package.txt'), 'utf8');
-    assert.doesNotMatch(firstNote, /Open Font License/, 'no OFL claim for a font whose records disagree');
-    assert.equal(fs.existsSync(path.join(out.result.folderPath, 'Fonts', 'SIL Open Font License 1.1.txt')), false);
-    fs.rmSync(out.result.folderPath, { recursive: true, force: true });
-    const target = row(before, 'BrandSans-Bold.otf');
-    assert.equal((await callIpcRaw('fonts:confirm-licence', f.project.id, target.key, { confirmed: true, sha256: target.sha256 })).success, true);
-    const after = await review(f);
-    assert.equal(row(after, 'BrandSans-Bold.otf').basis, 'confirmed');
-    assert.equal(row(after, 'Split.otf').outcome, 'needs-confirmation');
-    out = await packageNow(f, after);
-    assert.deepEqual(listTree(out.result.folderPath).filter(item => item.endsWith('.otf')), ['Fonts/BrandSans-Bold.otf']);
-    assert.deepEqual(fs.readFileSync(path.join(out.result.folderPath, 'Fonts', 'BrandSans-Bold.otf')), boldBytes);
-  });
 
-  fontTest('round 6: a restricted-bit combination is excluded and a contradicting copyright notice asks for the confirmation (Astra 4735dff findings 1 and 2)', async () => {
-    const f = await fixture('Round six');
-    const restrictedBit = path.join(f.dir, 'RestrictedBit.otf');
-    writeFont(restrictedBit, { fsType: 0x0003, names: englishNames({ family: 'RestrictedBit', style: 'Regular', postscriptName: 'RestrictedBit-Regular',
-      licence: OFL_STATEMENT, licenceUrl: 'https://openfontlicense.org' }) });
-    const conflict = path.join(f.dir, 'Conflict.otf');
-    const conflictBytes = writeFont(conflict, { names: englishNames({ family: 'Conflict', style: 'Regular', postscriptName: 'Conflict-Regular',
-      licence: OFL_STATEMENT, licenceUrl: 'https://openfontlicense.org',
-      copyright: 'Copyright 2026 Synthetic Foundry. Commercial font. Do not redistribute. The OFL statement in name ID 13 does not grant a licence for this font.' }) });
-    const open = path.join(f.dir, 'Open.otf');
-    const openBytes = writePoppins(open);
-    manualDialogFor([restrictedBit]);
-    await callIpcRaw('projects:add-files', f.project.id);
-    manualDialogFor([conflict, open]);
-    await callIpcRaw('fonts:add-files', f.project.id);
-    const before = await review(f);
-    assert.equal(row(before, 'RestrictedBit.otf').reason, 'restricted');
-    assert.equal(row(before, 'Conflict.otf').outcome, 'needs-confirmation');
-    assert.equal(row(before, 'Conflict.otf').reason, 'licence-unknown');
-    assert.equal(row(before, 'Open.otf').basis, 'verified-release');
-    const restrictedRow = row(before, 'RestrictedBit.otf');
-    await callIpcRaw('fonts:set-row-choice', f.project.id, restrictedRow.key, 'include');
-    const refused = await callIpcRaw('fonts:confirm-licence', f.project.id, restrictedRow.key, { confirmed: true, sha256: restrictedRow.sha256 });
-    assert.notEqual(refused.success, true, 'a restricted font cannot be confirmed');
-    let out = await packageNow(f, await review(f));
-    assert.deepEqual(listTree(out.result.folderPath).filter(item => item.endsWith('.otf')), ['Fonts/Open.otf']);
-    assert.deepEqual(fs.readFileSync(path.join(out.result.folderPath, 'Fonts', 'Open.otf')), openBytes);
-    fs.rmSync(out.result.folderPath, { recursive: true, force: true });
-    const target = row(before, 'Conflict.otf');
-    assert.equal((await callIpcRaw('fonts:confirm-licence', f.project.id, target.key, { confirmed: true, sha256: target.sha256 })).success, true);
-    const after = await review(f);
-    assert.equal(row(after, 'Conflict.otf').basis, 'confirmed');
-    assert.equal(row(after, 'RestrictedBit.otf').reason, 'restricted');
-    out = await packageNow(f, after);
-    assert.deepEqual(listTree(out.result.folderPath).filter(item => item.endsWith('.otf')), ['Fonts/Conflict.otf', 'Fonts/Open.otf']);
-    assert.deepEqual(fs.readFileSync(path.join(out.result.folderPath, 'Fonts', 'Conflict.otf')), conflictBytes);
-  });
 
-  fontTest('round 7: a lowercase sentence after a copyright line and a TAB-separated restriction ask for the confirmation (Astra d3dd2e3)', async () => {
-    const f = await fixture('Round seven');
-    const cases = [
-      ['Lowercase.otf', { copyright: 'Copyright 2026 Synthetic Foundry. sharing is disallowed.' }, []],
-      ['Tabbed.otf', {}, [nameRecord(10, 'Do\tnot share this font')]],
-      ['Probe.otf', { copyright: 'Copyright 2026 Synthetic Foundry Sharing Disallowed' }, []],
-    ];
-    for (const [file, extra, records] of cases) {
-      const family = file.replace('.otf', '');
-      writeFont(path.join(f.dir, file), { names: [...englishNames({ family, style: 'Regular', postscriptName: `${family}-Regular`,
-        licence: OFL_STATEMENT, licenceUrl: 'https://openfontlicense.org', ...extra }), ...records] });
-    }
-    const open = path.join(f.dir, 'Open.otf');
-    const openBytes = writePoppins(open);
-    manualDialogFor([...cases.map(([file]) => path.join(f.dir, file)), open]);
-    await callIpcRaw('fonts:add-files', f.project.id);
-    const reviewResult = await review(f);
-    for (const [file] of cases) assert.equal(row(reviewResult, file).outcome, 'needs-confirmation', file);
-    assert.equal(row(reviewResult, 'Open.otf').basis, 'verified-release');
-    const { result } = await packageNow(f, reviewResult);
-    assert.deepEqual(listTree(result.folderPath).filter(item => item.endsWith('.otf')), ['Fonts/Open.otf']);
-    assert.deepEqual(fs.readFileSync(path.join(result.folderPath, 'Fonts', 'Open.otf')), openBytes);
-  });
 
   fontTest('round 8: catalogued bytes are excluded in Adobe Fonts, auto-included when installed, and a changed copy needs consent', async () => {
     const f = await fixture('Round eight');

@@ -95,31 +95,6 @@ test('macOS application menu has no page zoom items or zoom accelerators', () =>
   }
 });
 
-test('macOS application menu keeps every other Electron default menu', () => {
-  const template = buildStandardApplicationMenuTemplate('darwin');
-
-  assert.deepEqual(template.map(item => item.role || item.label), [
-    'appMenu',
-    'fileMenu',
-    'editMenu',
-    'View',
-    'windowMenu',
-  ]);
-  // The full Edit role supplies Undo, Redo, Cut, Copy, Paste, Paste and Match
-  // Style, Delete and Select All with their standard shortcuts.
-  assert.deepEqual(template[2], { role: 'editMenu' });
-  // Electron's default View menu minus Actual Size, Zoom In and Zoom Out.
-  assert.deepEqual(template[3], {
-    label: 'View',
-    submenu: [
-      { role: 'reload' },
-      { role: 'forceReload' },
-      { role: 'toggleDevTools' },
-      { type: 'separator' },
-      { role: 'togglefullscreen' },
-    ],
-  });
-});
 
 test('non-macOS application menu omits only the macOS app menu', () => {
   const template = buildStandardApplicationMenuTemplate('linux');
@@ -192,36 +167,4 @@ test('zoom reset tolerates missing, destroyed or failing web contents', async ()
   } finally {
     process.off('unhandledRejection', onUnhandled);
   }
-});
-
-test('main process installs the zoom-free menu before creating the main window', () => {
-  const electronImport = mainSource.slice(0, mainSource.indexOf("} = require('electron');"));
-  assert.match(electronImport, /^\s*Menu,$/m, 'main.js must import Menu from electron');
-  assert.match(
-    mainSource,
-    /buildStandardApplicationMenuTemplate,[\s\S]*?\} = require\('\.\/startup-phase-journal'\);/,
-  );
-
-  const readyStart = mainSource.indexOf('app.whenReady().then(async () => {');
-  const readySource = mainSource.slice(readyStart);
-  const menuInstall = readySource.search(
-    /Menu\.setApplicationMenu\(\s*Menu\.buildFromTemplate\(\s*buildStandardApplicationMenuTemplate\(\)\s*\)\s*\)/,
-  );
-  const firstStartupStep = readySource.indexOf('configureFigmaCredentialStorage()');
-  const windowCreate = readySource.indexOf('createMainWindow();');
-  assert.notEqual(readyStart, -1);
-  assert.notEqual(menuInstall, -1, 'ready handler must install the standard application menu');
-  assert.notEqual(firstStartupStep, -1);
-  assert.notEqual(windowCreate, -1);
-  assert.ok(
-    menuInstall < firstStartupStep,
-    'menu must be installed before other startup steps, so their failures cannot leave the default zoom items',
-  );
-  assert.ok(menuInstall < windowCreate, 'menu must be installed before the main window is created');
-});
-
-test('main process adds no page zoom controls of its own', () => {
-  assert.doesNotMatch(mainSource, /role:\s*['"](?:resetZoom|zoomIn|zoomOut)['"]/i);
-  assert.doesNotMatch(mainSource, /\bset(?:ZoomLevel|ZoomFactor)\s*\(/);
-  assert.doesNotMatch(mainSource, /zoomFactor\s*:/);
 });

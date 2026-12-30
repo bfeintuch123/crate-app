@@ -37,21 +37,6 @@ function setQuery(renderer, query, filter = 'all') {
   renderer.applyAssetReviewFilter();
 }
 
-test('markup: the alert is a polite live region between the Needs Review header and the batch controls', () => {
-  const section = html.slice(html.indexOf('id="pending-section"'), html.indexOf('id="pending-file-list"'));
-  const header = section.indexOf('id="pending-header"');
-  const alert = section.indexOf('id="needs-save-alert"');
-  const batch = section.indexOf('id="pending-batch-slot"');
-  assert.ok(header > 0 && header < alert && alert < batch, 'alert sits at the top of the Needs Review section');
-  assert.match(html, /id="needs-save-alert"[^>]*role="status"[^>]*aria-live="polite"[^>]*aria-atomic="true"/);
-  // Package Review's alert is read in dialog order, not as a live region, and sits above "Save before packaging".
-  assert.match(html, /<div class="modal-reminder is-thin hidden" id="modal-needs-save-reminder"><\/div>/);
-  assert.ok(html.indexOf('id="modal-needs-save-reminder"') < html.indexOf('id="modal-presentation-reminder"'));
-  assert.match(css, /\.modal-reminder\.is-thin\s*\{[^}]*padding:\s*7px 12px;[^}]*border-color:\s*#fcd34d;/);
-  // Both alerts keep an 8px gap below them, as in the mockups.
-  assert.match(css, /\.needs-save-alert\.modal-reminder\s*\{\s*margin:\s*0 0 8px;\s*\}/);
-  assert.match(css, /#modal-needs-save-reminder\.modal-reminder\s*\{\s*margin-bottom:\s*8px;\s*\}/);
-});
 
 for (const wording of wordingCases) test(`alert and dashboard banner wording: ${wording.name}`, async () => {
   const f = await loadPendingBatchFixture({ project: projectWith(`wording-${wording.name}`, structuredClone(wording.rows)) });

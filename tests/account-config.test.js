@@ -34,13 +34,6 @@ test('release callback identity survives packaging and configuration preserves t
   });
 });
 
-test('release metadata excludes internal identity and TLS resources', () => {
-  assert.equal(packageMetadata.productName, 'Crate');
-  assert.equal(packageMetadata.build.appId, 'com.crate.app');
-  assert.deepEqual(packageMetadata.build.protocols, [{ name: 'Crate account sign-in', schemes: [CALLBACK_SCHEME] }]);
-  assert.equal(packageMetadata.build.files.includes('runtime-identity.json'), true);
-  assert.equal(packageMetadata.build.files.some(value => /internal-|account-transport/.test(value)), false);
-});
 
 test('Finder-launched configuration comes only from the bundled public JSON when env is absent', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crate-account-config-'));

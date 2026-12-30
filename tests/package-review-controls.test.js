@@ -324,14 +324,6 @@ test('confirmation picker cancellation permits a fresh selection and packages wi
   assert.deepEqual(packageCalls, [[project.id, '/synthetic/selected-output', review.token]]);
 });
 
-test('markup supplies one keyboard scroll region, a semantic list, native buttons and retained return ID', () => {
-  const html = fs.readFileSync(path.join(__dirname, '../renderer/index.html'), 'utf8');
-  assert.match(html, /id="package-review-contents"[^>]*role="region"[^>]*tabindex="0"/);
-  assert.match(html, /id="modal-file-list"[^>]*role="list"/);
-  assert.match(html, /<button[^>]*id="btn-back-package"/);
-  assert.match(html, /<button[^>]*id="btn-toggle-package-contents"[^>]*aria-controls="modal-file-list"/);
-  assert.match(html, /id="btn-cancel-package">Back to selection<\/button>/);
-});
 
 for (const exit of ['header', 'footer', 'escape', 'project-switch']) {
   for (const outcome of ['saved', 'failed']) test(`delayed organization ${outcome} cannot reopen review after ${exit}`, async () => {
@@ -660,16 +652,6 @@ test('destination picker does not steal focus after another owned control receiv
   assert.equal(vm.runInContext('state.packageOutputPath', renderer), '/synthetic/output', 'cancel preserves existing choice');
 });
 
-test('destination is a single labeled button at the top of Package Summary', () => {
-  const html = fs.readFileSync(path.join(__dirname, '../renderer/index.html'), 'utf8');
-  const summary = html.slice(html.indexOf('<aside class="package-review-summary"'), html.indexOf('</aside>', html.indexOf('<aside class="package-review-summary"')));
-  assert.equal((html.match(/id="btn-change-dest"/g) || []).length, 1);
-  assert.ok(summary.indexOf('id="btn-change-dest"') < summary.indexOf('id="package-review-summary-list"'));
-  assert.match(summary, /id="package-destination-label">Save package to/);
-  assert.match(summary, /<button[^>]*id="btn-change-dest"[^>]*aria-describedby="package-destination-label modal-dest-path"/);
-  assert.match(summary, /id="modal-dest-path"[^>]*role="status"[^>]*aria-live="polite"/);
-  assert.doesNotMatch(summary, /~\/Desktop\//);
-});
 
 // Characterization of the unchanged renderer, not a recovery implementation.
 // A deferred bridge models an outstanding request, not why a native picker

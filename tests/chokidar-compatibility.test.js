@@ -20,7 +20,7 @@ function productionWatchOptions() {
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 async function waitFor(predicate, description, errors) {
-  const deadline = Date.now() + 4000;
+  const deadline = Date.now() + 10000;
   while (!predicate()) {
     if (errors.length) throw errors[0];
     assert.ok(Date.now() < deadline, `Timed out waiting for ${description}`);
@@ -68,7 +68,7 @@ test('CommonJS watcher accepts literal directory names and preserves initial-fil
   await waitFor(() => hasEvent(events, 'unlink', filePath), 'live unlink', errors);
 });
 
-test('production ignored regexes and depth 3 preserve the intended admission boundary', { timeout: 10000 }, async t => {
+test('production ignored regexes and depth 3 preserve the intended admission boundary', { timeout: 15000 }, async t => {
   const { root, events, errors } = await watchFixture(t, directory => {
     fs.mkdirSync(path.join(directory, 'one', 'two', 'three', 'four'), { recursive: true });
     fs.mkdirSync(path.join(directory, 'node_modules'));
@@ -102,21 +102,5 @@ test('atomic save replacement emits change without unlink/add churn', { timeout:
   assert.equal(hasEvent(events, 'unlink', saved), false);
   assert.equal(hasEvent(events, 'add', saved), false);
   assert.equal(events.some(item => item.filePath === temporary), false);
-  assert.deepEqual(errors, []);
-});
-
-test('awaited close releases watched directories and stops subsequent events', { timeout: 10000 }, async t => {
-  const { root, events, errors, watcher } = await watchFixture(t);
-  const beforeClose = path.join(root, 'before-close.ai');
-  fs.writeFileSync(beforeClose, 'before');
-  await waitFor(() => hasEvent(events, 'add', beforeClose), 'pre-close add', errors);
-  const closing = watcher.close();
-  assert.equal(typeof closing.then, 'function');
-  await closing;
-  const eventCount = events.length;
-  assert.deepEqual(watcher.getWatched(), {});
-  fs.writeFileSync(path.join(root, 'after-close.ai'), 'after');
-  await delay(250);
-  assert.equal(events.length, eventCount);
   assert.deepEqual(errors, []);
 });

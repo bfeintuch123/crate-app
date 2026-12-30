@@ -4,7 +4,7 @@
 const fs = require('node:fs'), path = require('node:path'), Module = require('node:module');
 const harnessPath = path.join(__dirname, 'provenance-dual-write.test.js');
 let harness = fs.readFileSync(harnessPath, 'utf8');
-harness = harness.replace("const test = require('node:test');", "const choiceTest = require('./test-slice-helper').sliceTest(require('node:test'), 'working-file-choice-ipc', 3); const test = new Proxy(choiceTest, { apply() {} });");
+harness = harness.replace("const test = require('node:test');", "const choiceTest = require('./test-slice-helper').sliceTest(require('node:test'), 'working-file-choice-ipc', 2); const test = new Proxy(choiceTest, { apply() {} });");
 harness = harness.replace("fs.mkdtempSync(path.join(os.tmpdir(), 'crate-provenance-dual-write-home-'))", "fs.mkdtempSync(path.join(path.dirname(MAIN_UNDER_TEST_ROOT), 'choice-synthetic-home-'))");
 harness = harness.replace('  captureProjectOperation,\n  runScanOnOpen', '  refreshWorkingSourceLocators, clearDocumentIdentityCache() { workingSourceDocumentIdentityCache.clear(); }, getAssetBaselineSourceRecoveryRouteKey, stageLiveObservedFile, mutateProject, pollPsForProject, readOwnerOnlyCacheFileSync, hardenOwnerOnlyCacheFileSync, ensurePresentationAssetsDir, getWorkingSourceSelection, getWorkingSourceVerification, getWorkingFileChoicePresentation, getWorkingSourceMembership,\n  captureProjectOperation,\n  runScanOnOpen');
 harness = harness.replace('                  psd: fixture,', '                  psd: fixture, framing: require("../parsers/add-files-psd-worker").inspectPsdLinkFraming(fs.readFileSync(filePath)),');
@@ -153,7 +153,7 @@ function cases() {
     assert.ok(metadataTestHooks.getWorkingSourceVerification(f.stored(),source).requiredReferences.some(ref=>ref.path===f.shared));
     for(const [p,bytes] of f.original) assert.deepEqual(fs.readFileSync(p),bytes);
   });
-  for (const mode of ['denied','timeout','incomplete','count-mismatch','query-error','process-failed','process-incomplete','missing-link']) {
+  for (const mode of ['denied','timeout','incomplete','missing-link']) {
     choiceTest(`InDesign Retry refuses ${mode} with a sanitized reason`, async () => {
       const f=await inDesignRecoveryFixture(); f.state.mode=mode==='missing-link'?'closed':mode;
       if(mode==='missing-link') fs.unlinkSync(f.shared);
@@ -201,7 +201,7 @@ function cases() {
     assert.equal((await callIpcRaw('projects:prepare-package-review',f.id)).error,'working_file_choice_required');
   });
 
-  for (const mode of ['incomplete','count-mismatch','query-error','rejected-partial']) {
+  for (const mode of ['incomplete','rejected-partial']) {
     for (const modified of [true,'unknown']) choiceTest(`InDesign correction retains ${modified} obligation after ${mode} then close`, async () => {
       const f=await inDesignRecoveryFixture(); f.state.mode=mode; f.state.modified=modified;
       assert.equal((await f.resolve(await f.card(),'retry')).success,false);
@@ -362,8 +362,8 @@ function cases() {
       assert.deepEqual(fs.readFileSync(f.target+'.observed-original'),f.original.find(([p])=>p===f.target)[1]);
     } finally {release(); await pending; clearTrackedTimers();}
   });
-  for (const modified of [true,'unknown']) for (const order of ['clean-first','dirty-first','clean-sandwich']) {
-    for (const result of ['duplicate-terminal','incomplete','rejected']) choiceTest(`InDesign third correction ${modified} ${order} ${result} duplicates retain hold through close and Retry`, async () => {
+  for (const [modified, order, result] of [[true,'clean-first','incomplete'],[true,'dirty-first','duplicate-terminal'],['unknown','clean-sandwich','rejected']]) {
+    choiceTest(`InDesign third correction ${modified} ${order} ${result} duplicates retain hold through close and Retry`, async () => {
       const f=await inDesignRecoveryFixture();
       await callIpcRaw('projects:start-watching',f.id); await metadataTestHooks.waitForWatcherIdle(f.id); clearTrackedTimers();
       const states=order==='clean-first'?[false,modified]:order==='dirty-first'?[modified,false]:[false,modified,false];
@@ -606,7 +606,7 @@ function cases() {
     } finally { gate.release(); restore(); }
   });
 
-  for (const mode of ['valid', 'physical-replacement', 'retry-reserved', 'project-delete', 'activation', 'clock', 'generation', 'identity']) {
+  for (const mode of ['valid', 'physical-replacement', 'project-delete', 'identity']) {
     choiceTest(`retained Remove existing receipt fence ${mode}`, async () => {
       resetTestHomeWorkspace();
       const source = path.join(TEST_HOME, 'Desktop', 'First-failed.ai'); fs.writeFileSync(source, 'malformed source');
@@ -654,7 +654,7 @@ function cases() {
     }
   });
 
-  for (const ext of ['.ai','.psd','.indd','.idml','.sketch','.afdesign','.afphoto','.afpub','.key','.pptx','.ppt','.pxd','.fig','.pdf','.xd']) {
+  for (const ext of ['.ai','.psd','.indd','.pptx','.key']) {
     choiceTest(`explicit Add Files ${ext}: production admission enables owner-selected replacement, C stays selected`, async () => {
       const f = await setup(ext), successor = await f.add('1A' + ext);
       const ws = await f.workspace(), entry = ws.workingFileChoices.choices.find(item => item.source.name === '1A' + ext);

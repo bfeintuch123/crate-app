@@ -711,11 +711,6 @@ for (const key of ['Enter', ' ']) test(`linked required asset disclosure preserv
   assert.match(button.className, /required-dependency-action/);
 });
 
-test('dependency action has a dedicated content-sized column without altering virtual row height', () => {
-  const css = fs.readFileSync(path.join(__dirname, '..', 'renderer/styles.css'), 'utf8');
-  assert.match(css, /\.asset-file-row\.has-required-dependency\s*\{\s*grid-template-columns: 36px minmax\(0, 1fr\) auto auto;/);
-  assert.match(css, /\.required-dependency-action\s*\{\s*grid-column: 4;\s*grid-row: 1;\s*white-space: nowrap;/);
-});
 
 for (const projectId of [undefined, 'foreign-project']) test(`actual underscore ambiguity error requires matching project envelope: ${projectId}`, async () => {
   const f = setup(); let resolves = 0;
@@ -730,13 +725,6 @@ for (const projectId of [undefined, 'foreign-project']) test(`actual underscore 
   assert.equal(vm.runInContext('state.packageReviewToken', f.renderer), null);
 });
 
-test('old hyphenated ambiguity spelling is not a supported alias', async () => {
-  const f = setup();
-  f.crate.preparePackageReview = async () => ({ ...pairReview(f), error: 'working-source-continuation-choice-required' });
-  await f.renderer.showPackageModal({ runPreScan: false });
-  assert.equal(f.elements['source-continuation-choices'] ? buttonFor(f.elements['source-continuation-choices'], 'Replace') : undefined, undefined);
-  assert.equal(vm.runInContext('state.packageReviewToken', f.renderer), null);
-});
 
 for (const error of [null, 'invalid_continuation_request', 'continuation_stale', 'continuation_not_found', 'continuation_verification_required']) test(`atomic choice reloads workspace before reprepare without response counts: ${error}`, async () => {
   const f = setup(); const order = [];

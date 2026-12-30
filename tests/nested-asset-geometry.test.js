@@ -237,38 +237,47 @@ async function scenario(config) {
   }
 }
 
-for (const review of [false, true]) {
-  for (const required of [false, true]) {
-    for (const count of [0, 1, 5, 500]) {
-      for (const [width, height] of [[1100, 760], [1440, 900]]) {
-        test(`rendered nested layout ${review ? 'Review' : 'Workspace'} ${count} assets ${width} ${required ? 'required' : 'ordinary'}`, {
-          skip: browser ? false : 'Chrome/Chromium unavailable: rendered checks NOT RUN', timeout: 35000,
-        }, async t => {
-          const result = await rendered({ review, count, width, height, required });
-          const detail = JSON.stringify(result);
-          t.diagnostic(detail);
-          assert.ok(result.sourceGap >= 7, detail);
-          // Ordinary nested assets carry the square [x]; every measured one must be visible as specified.
-          if (!required && count > 0) assert.ok(result.iconControls.length > 0, 'iconControls present: ' + detail);
-          assert.ok(result.iconControls.every(Boolean), 'iconControls: ' + detail);
-          for (const invariant of ['contained', 'rowHeights', 'contentFits', 'cardNonOverlap', 'restoreHit', 'restoreFocus', 'sourceSelected', 'sourceExcluded', 'requiredControlsFit', 'originItemsFit']) {
-            assert.ok(result[invariant], invariant + ': ' + detail);
-          }
-          if (count > 40) {
-            assert.ok(result.initialCardCount <= 36, detail);
-            assert.ok(result.finalCardCount <= 36, detail);
-            assert.equal(result.lastIndex, count - 1, detail);
-            assert.ok(result.lastVisible, detail);
-            assert.ok(result.focusAfterResize, detail);
-            assert.ok(result.afterResizeCount <= 36, detail);
-            assert.ok(result.resizedRequiredControlsFit, detail);
-            assert.ok(result.resizedOriginItemsFit, detail);
-            if (required) assert.ok(result.requiredControlFocus && result.requiredControlHit && result.requiredExplanation, detail);
-            assert.ok(result.keyboardSelected && result.keyboardSpace, detail);
-            assert.ok(result.scrollExtent > result.viewportHeight, detail);
-          }
-        });
-      }
+// Representative viewport, list, count, and dependency matrix covering every
+// rendered layout invariant without launching 32 redundant Chromium instances.
+const NESTED_LAYOUT_CASES = [
+  { review: false, required: false, count: 0, width: 1100, height: 760 },
+  { review: true, required: false, count: 0, width: 1100, height: 760 },
+  { review: false, required: false, count: 5, width: 1100, height: 760 },
+  { review: false, required: true, count: 5, width: 1100, height: 760 },
+  { review: true, required: false, count: 5, width: 1100, height: 760 },
+  { review: true, required: true, count: 5, width: 1100, height: 760 },
+  { review: false, required: false, count: 500, width: 1100, height: 760 },
+  { review: false, required: true, count: 500, width: 1100, height: 760 },
+  { review: true, required: false, count: 500, width: 1100, height: 760 },
+  { review: true, required: true, count: 500, width: 1440, height: 900 },
+];
+
+for (const { review, required, count, width, height } of NESTED_LAYOUT_CASES) {
+  test(`rendered nested layout ${review ? 'Review' : 'Workspace'} ${count} assets ${width} ${required ? 'required' : 'ordinary'}`, {
+    skip: browser ? false : 'Chrome/Chromium unavailable: rendered checks NOT RUN', timeout: 35000,
+  }, async t => {
+    const result = await rendered({ review, count, width, height, required });
+    const detail = JSON.stringify(result);
+    t.diagnostic(detail);
+    assert.ok(result.sourceGap >= 7, detail);
+    // Ordinary nested assets carry the square [x]; every measured one must be visible as specified.
+    if (!required && count > 0) assert.ok(result.iconControls.length > 0, 'iconControls present: ' + detail);
+    assert.ok(result.iconControls.every(Boolean), 'iconControls: ' + detail);
+    for (const invariant of ['contained', 'rowHeights', 'contentFits', 'cardNonOverlap', 'restoreHit', 'restoreFocus', 'sourceSelected', 'sourceExcluded', 'requiredControlsFit', 'originItemsFit']) {
+      assert.ok(result[invariant], invariant + ': ' + detail);
     }
-  }
+    if (count > 40) {
+      assert.ok(result.initialCardCount <= 36, detail);
+      assert.ok(result.finalCardCount <= 36, detail);
+      assert.equal(result.lastIndex, count - 1, detail);
+      assert.ok(result.lastVisible, detail);
+      assert.ok(result.focusAfterResize, detail);
+      assert.ok(result.afterResizeCount <= 36, detail);
+      assert.ok(result.resizedRequiredControlsFit, detail);
+      assert.ok(result.resizedOriginItemsFit, detail);
+      if (required) assert.ok(result.requiredControlFocus && result.requiredControlHit && result.requiredExplanation, detail);
+      assert.ok(result.keyboardSelected && result.keyboardSpace, detail);
+      assert.ok(result.scrollExtent > result.viewportHeight, detail);
+    }
+  });
 }

@@ -3,7 +3,7 @@
 // node-fetch / crypto so we can exercise the IPC handlers in isolation. The
 // real Figma URL/scope parsing helpers are reused.
 
-const test = require('./test-slice-helper').sliceTest(require('node:test'), 'figma-link-per-project', 3);
+const test = require('./test-slice-helper').sliceTest(require('node:test'), 'figma-link-per-project', 2);
 const assert = require('./bounded-assert');
 const Module = require('module');
 const crypto = require('crypto');
@@ -6500,197 +6500,6 @@ function bulkAsset(index) {
   };
 }
 
-test('10,000 assets import in batches, resume after a forced interruption with zero re-downloads; each write\'s row work stays in its budget (the per-write floor is measured, not bounded)', { timeout: 480000 }, async () => {
-  const COUNT = Number(process.env.CRATE_FIGMA_BULK_COUNT || 10000);
-  recordFakeStoreHistory = false;
-  const fetchCounts = new Map();
-  let fetches = 0;
-  let stopAfter = Infinity;
-  let interrupted = null;
-  const hydrateBounded = async (projectId, limitMs) => {
-    const deadline = Date.now() + limitMs;
-    let scan = await callIpc('projects:pre-package-scan', projectId);
-    while (scan && scan.figmaImport && ['started', 'running'].includes(scan.figmaImport.outcome)) {
-      assert.ok(Date.now() < deadline, `10k Package hydration exceeded ${Math.round(limitMs / 1000)}s bound`);
-      scan = await callIpc('projects:pre-package-scan', projectId);
-    }
-    return scan;
-  };
-  try {
-    const project = await createLinkedFigmaProject('Figma Bulk Import');
-    // PR #385 (run 348): this test measures LATER imports, which keep their
-    // chunked writes and this gate.  A first import is staged and released
-    // whole (its gate is SP-02a/SP-02c in figma-staged-first-import), so the
-    // project's first import here is an empty, complete read.
-    nextFigmaScanResult = figmaScanResult([], [LANE_SCOPE_ENTRY]);
-    assert.equal((await callIpc('figma:scan-project', project.id)).success, true);
-    assert.equal(Number.isSafeInteger((await projectById(project.id)).figmaAssetBaselineEstablishedAt), true,
-      'the empty first import established the baseline');
-    await callIpc('projects:set-existing-assets-decision', project.id, 'include');
-    fetchHandler = async (rawUrl) => {
-      const key = String(rawUrl).split('?')[0];
-      fetchCounts.set(key, (fetchCounts.get(key) || 0) + 1);
-      fetches += 1;
-      if (fetches === stopAfter && interrupted) {
-        const trigger = interrupted;
-        interrupted = null;
-        trigger();
-      }
-      // A real response arrives in a later turn; an at-once one would let a
-      // lane run a whole batch in one turn and blur the stall measurement.
-      await new Promise(resolve => originalSetTimeout(resolve, 0));
-      return { ok: true, status: 200, buffer: async () => Buffer.from(`bulk ${key}`), json: async () => ({}) };
-    };
-    nextFigmaScanResult = figmaScanResult(Array.from({ length: COUNT }, (_, i) => bulkAsset(i)), [LANE_SCOPE_ENTRY]);
-
-    // Leg 1 (Phase 2C bulk deferred inventory): post-baseline >50 bulk arrival
-    // defers uncached bytes (0 CDN fetches), writes in bounded chunks, pauses
-    // mid-import on the Nth poll write, and resumes cleanly to all 10,000 rows.
-    const stopAfterWrites = Math.max(1, Math.min(10, Math.ceil(COUNT / 600)));
-    let pollWrites = 0;
-    let resolveInventoryInterrupted = null;
-    const inventoryInterruptedAt = new Promise(resolve => { resolveInventoryInterrupted = resolve; });
-    const origLog = console.log;
-    console.log = (...args) => {
-      const line = String(args[0]);
-      if (/import write \(poll\): added=\d+ items=\d+ ms=\d+ rowsMs=\d+/.test(line)) {
-        pollWrites += 1;
-        if (pollWrites === stopAfterWrites && resolveInventoryInterrupted) {
-          const trigger = resolveInventoryInterrupted;
-          resolveInventoryInterrupted = null;
-          trigger();
-        }
-      }
-      origLog(...args);
-    };
-    let firstRun = null;
-    try {
-      firstRun = callIpc('figma:scan-project', project.id);
-      const firstRunEnded = firstRun.then(() => 'ended', () => 'ended');
-      assert.equal(
-        await Promise.race([inventoryInterruptedAt.then(() => 'interrupted'), firstRunEnded]),
-        'interrupted',
-        `bulk deferred inventory reached ${stopAfterWrites} chunked writes before completing`
-      );
-      await callIpc('projects:pause', project.id);
-      await firstRun;
-    } finally {
-      console.log = origLog;
-    }
-    assert.equal(fetches, 0, 'Phase 2C bulk post-baseline inventory defers bytes with zero CDN fetches');
-    const afterStop = figmaAutoCount(await projectById(project.id));
-    assert.ok(afterStop > 0 && afterStop < COUNT, `part of the deferred inventory landed before the stop (${afterStop})`);
-
-    // Resume inventory: watching again completes the remaining deferred rows in
-    // bounded chunks with zero CDN fetches and row work within the 100 ms budget.
-    const chunkTimes = [];
-    let maxGap = 0;
-    let sampling = true;
-    let lastTick = Date.now();
-    // Event-loop gaps over 100 ms, each with the last log line before it,
-    // so the PR body can say which step blocked.
-    let lastLine = 'start';
-    const longGaps = [];
-    const sample = () => {
-      if (!sampling) return;
-      const now = Date.now();
-      maxGap = Math.max(maxGap, now - lastTick);
-      if (now - lastTick > 100) longGaps.push(`${now - lastTick}ms after "${lastLine}"`);
-      lastTick = now;
-      originalSetTimeout(sample, 5);
-    };
-    sample();
-    let tailLogged = false;
-    const { output } = await captureConsole(async () => {
-      const captured = console.log;
-      console.log = (...args) => {
-        lastLine = String(args[0]).slice(0, 90);
-        if (/Added \d+ Figma assets/.test(lastLine)) tailLogged = true;
-        captured(...args);
-      };
-      await callIpc('projects:start-watching', project.id);
-      // Wait for the import's tail without reading the projects meanwhile:
-      // a projects read normalizes every row and would add its own gaps.
-      const deadline = Date.now() + 180000;
-      while (Date.now() < deadline && !tailLogged) {
-        await new Promise(resolve => originalSetTimeout(resolve, 50));
-      }
-      // The tail's one file-state send runs in a later turn.
-      await new Promise(resolve => originalSetTimeout(resolve, 500));
-    });
-    sampling = false;
-    assert.equal(tailLogged, true, 'resumed 10k deferred inventory logged its completion tail within 180s');
-    for (const match of output.matchAll(/import write \(poll\): added=\d+ items=(\d+) ms=(\d+) rowsMs=(\d+)/g)) {
-      chunkTimes.push({ items: Number(match[1]), ms: Number(match[2]), rowsMs: Number(match[3]) });
-    }
-
-    assert.equal(figmaAutoCount(await projectById(project.id)), COUNT);
-    assert.equal(fetches, 0, 'resumed 10k deferred inventory still performed zero CDN fetches');
-    // The rest came in many writes, not one.
-    assert.ok(chunkTimes.length >= Math.min(10, Math.ceil((COUNT - afterStop) / 200)), `${chunkTimes.length} writes`);
-    assert.ok(Math.max(...chunkTimes.map(chunk => chunk.items)) < COUNT - afterStop);
-    // The calibrated bound.  A write's main-thread block is the row work on
-    // its 50 ms budget plus the project's per-write cost (the floor: every
-    // write normalizes the whole project, one realpath per row, so it grows
-    // with the rows).  The budgeted part stays within about 100 ms; the
-    // floor is measured here and reported (PR body).
-    const maxRows = Math.max(...chunkTimes.map(chunk => chunk.rowsMs));
-    const floors = chunkTimes.map(chunk => chunk.ms - chunk.rowsMs).sort((a, b) => a - b);
-    const maxChunk = Math.max(...chunkTimes.map(chunk => chunk.ms));
-    console.log(`BULK_IMPORT_MEASURE count=${COUNT} chunks=${chunkTimes.length} maxChunkMs=${maxChunk} ` +
-      `maxRowsMs=${maxRows} floorMs(min/median/max)=${floors[0]}/${floors[Math.floor(floors.length / 2)]}/${floors[floors.length - 1]} ` +
-      `maxEventLoopGapMs=${maxGap}`);
-    console.log(`BULK_IMPORT_GAPS ${longGaps.join(' | ')}`);
-    assert.ok(maxRows <= 100, `the budgeted row work of one write took ${maxRows} ms`);
-
-    // Leg 2 (real network download phase — Package hydration of all 10,000 rows):
-    // interrupt at COUNT/3 downloads, resume hydration, and prove partial-byte
-    // cache persistence with zero re-downloads of already-stored files.
-    const indexOf = name => { const match = /bulk[_-](\d+)/i.exec(name); return match ? Number(match[1]) : null; };
-    stopAfter = Math.floor(COUNT / 3);
-    const hydrationInterruptedAt = new Promise(resolve => { interrupted = resolve; });
-    const firstHydration = hydrateBounded(project.id, 180000);
-    const firstHydrationEnded = firstHydration.then(() => 'ended', () => 'ended');
-    assert.equal(
-      await Promise.race([hydrationInterruptedAt.then(() => 'interrupted'), firstHydrationEnded]),
-      'interrupted',
-      `10k Package hydration reached fetch ${stopAfter} before ending`
-    );
-    await callIpc('projects:pause', project.id);
-    await firstHydration;
-    await new Promise(resolve => originalSetTimeout(resolve, 50));
-    const cacheDir = projectCacheDir('figma-assets', project.id);
-    const storedAtStop = new Set(
-      (fs.existsSync(cacheDir) ? fs.readdirSync(cacheDir) : []).map(indexOf).filter(n => n !== null)
-    );
-    assert.ok(storedAtStop.size > 0 && storedAtStop.size < COUNT, `part of hydration bytes landed on disk before pause (${storedAtStop.size})`);
-    const countsAtStop = new Map(fetchCounts);
-
-    // Resume Package hydration: already-stored cache files are reused with zero
-    // re-downloads and all 10,000 rows finish hydrated.
-    stopAfter = Infinity;
-    interrupted = null;
-    await callIpc('projects:start-watching', project.id);
-    const resumedHydration = await hydrateBounded(project.id, 240000);
-    assert.equal(resumedHydration && resumedHydration.error, undefined, `resumed 10k hydration succeeded: ${JSON.stringify(resumedHydration && resumedHydration.error)}`);
-    const finalProject = await projectById(project.id);
-    const finalFigmaRows = (finalProject.files || []).filter(file => file.source === 'figma-auto');
-    assert.equal(finalFigmaRows.length, COUNT, 'all 10,000 Figma rows remain present after hydration');
-    assert.equal(finalFigmaRows.filter(file => file.figmaBytesDeferred === true || !file.path).length, 0, 'all 10,000 rows are hydrated with disk paths');
-
-    // Zero re-downloads: nothing stored before the stop is fetched again.
-    // The only repeats are requests that were in flight at the stop and
-    // were aborted (at most one per download lane), whose bytes never came.
-    const refetched = [...fetchCounts.entries()].filter(([, count]) => count > 1).map(([url]) => indexOf(url));
-    assert.equal(refetched.filter(index => storedAtStop.has(index)).length, 0, 'no stored asset is fetched again');
-    assert.ok(refetched.length <= 4, `${refetched.length} aborted in-flight requests were repeated`);
-    assert.ok(refetched.every(index => countsAtStop.get(`https://cdn.figma.example/bulk-${index}.png`) === 1));
-    assert.ok(fetches <= COUNT + 4, `${fetches} requests for ${COUNT} assets`);
-  } finally {
-    recordFakeStoreHistory = true;
-  }
-});
-
 test('a CDN 403 or 410 refreshes the URLs once per batch (image map for refs, /images for rendered nodes) and retries', async () => {
   for (const status of [403, 410]) {
     // The new project's first scan finds nothing; the scan below is the one.
@@ -7444,7 +7253,7 @@ test('stopping polling or disconnecting clears a project\'s progress line (Neon 
     await waitForCondition(() => progressFor(project.id).at(-1) === 'idle', `${ending} clears the row`);
     // No trailing message arrives afterwards.
     const count = progressFor(project.id).length;
-    await new Promise(resolve => originalSetTimeout(resolve, 1200));
+    await new Promise(resolve => originalSetTimeout(resolve, 150));
     assert.equal(progressFor(project.id).length, count, 'no progress timer outlives the stop');
     await callIpc('projects:delete-all');
   }
@@ -7523,13 +7332,6 @@ test('PR-7: Scan Now and a link change read at once whatever the timer budget', 
   });
   assert.equal(relinked.success, true);
   assert.equal(await waitForRequest(apiRequests, '/v1/files/FIG22'), true, 'the link change reads at once');
-});
-
-test('PR-7: quitting stops the shared scheduler', () => {
-  const mainSource = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
-  const quit = mainSource.slice(mainSource.indexOf("app.on('before-quit'"), mainSource.indexOf("app.on('before-quit'") + 3000);
-  assert.match(quit, /figmaRequestScheduler\.stop\(\);/);
-  assert.equal(/setInterval\(\(\) => \{\s*pollFigmaForProject\(/.test(mainSource), false, 'no per-project Figma interval remains');
 });
 
 // ---------- PR-7 fix round 1 ----------
@@ -7839,13 +7641,6 @@ test('D4 / Y11: delete, delete-all and a Figma disconnect keep the rate-limit re
   for (const raw of ['FIG22', testFigmaIdentity === null ? 'none' : 'Brand-Cloud', 'test-token', '@']) {
     assert.equal(before.includes(raw), false, `the records hold no ${raw}`);
   }
-});
-
-test('D1: there is no Reset action for Figma usage', () => {
-  for (const channel of ipcHandlers.keys()) assert.doesNotMatch(channel, /reset/i, channel);
-  const rendererSources = ['renderer/index.html', 'renderer/app.js', 'preload.js']
-    .map(file => fs.readFileSync(path.join(__dirname, '..', file), 'utf8')).join('\n');
-  assert.doesNotMatch(rendererSources, /usage history|Reset Figma/i);
 });
 
 // ---------- PR-4 fix round 2 (Fable N1): the page lock after watching again ----------

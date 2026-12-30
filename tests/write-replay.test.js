@@ -14,7 +14,7 @@ function replaceOnce(anchor, replacement) {
 replaceOnce("const test = require('node:test');",
   "const replayTest = require('node:test'); const test = new Proxy(replayTest, { apply() {} });");
 replaceOnce("fs.mkdtempSync(path.join(os.tmpdir(), 'crate-provenance-dual-write-home-'))",
-  "fs.mkdtempSync(path.join(path.dirname(MAIN_UNDER_TEST_ROOT), 'replay-home-'))");
+  "fs.mkdtempSync(path.join(os.tmpdir(), 'crate-replay-home-'))");
 replaceOnce("setStub('electron', () => ({", "const openedPaths = [], appEvents = new Map(); setStub('electron', () => ({");
 replaceOnce('on: () => {},\n    isReady:', 'on: (name, fn) => appEvents.set(name, fn),\n    isReady:');
 replaceOnce('shell: { openPath: () => {} }', 'shell: { openPath: async p => { openedPaths.push(p); } }');

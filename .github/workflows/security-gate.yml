@@ -139,7 +139,7 @@ jobs:
         run: node scripts/verify-install-scripts.js
 
       - name: Check security verifier syntax
-        if: matrix.shard == 1
+        if: matrix.shard == 2
         run: |
           node --check main.js
           node --check preload.js
@@ -184,7 +184,7 @@ jobs:
           fi
 
       - name: Authenticate installed release verifier toolchain
-        if: matrix.shard == 1
+        if: matrix.shard == 3
         env:
           CRATE_VERIFY_LIVE_TOOLCHAIN: '1'
           npm_config_cache: ${{ runner.temp }}/crate-npm-cache

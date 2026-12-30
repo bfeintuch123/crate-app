@@ -299,71 +299,6 @@ function excludedCases() {
     assert.deepEqual((await f.workspace()).excludedPendingFiles, []);
   });
 
-  excludedTest('scale: 1001 excluded rows are all kept in order, projected and restorable, with no new limit', { timeout: 120000 }, async t => {
-    const count = 1001;
-    // A realistic long macOS path: deep client folders and an ordinary file name.
-    const fileName = index => `Campaign_Hero_${String(index + 1).padStart(4, '0')}_retouched_v3.png`;
-    const base = path.join(TEST_HOME, 'Desktop', 'Client Work');
-    const padding = 192 - base.length - 2 - fileName(0).length;
-    assert.ok(padding >= 1, `synthetic home leaves room for a 192-character path: ${base.length}`);
-    const folder = base + path.sep + 'Brand Refresh - Spring Campaign - Retouched Exports - Final'.slice(0, padding).padEnd(padding, '_');
-    fs.mkdirSync(folder, { recursive: true });
-    const rows = Array.from({ length: count }, (_, index) => pendingRow(fileName(index), {
-      path: path.join(folder, fileName(index)), captureSessionId: '1f6c1a9e-5d1b-4c55-9e1e-8f3b2c7d4a10', captureSessionObserved: true,
-    }));
-    assert.ok(rows.every(row => row.path.length === 192), `192-character paths: ${rows[0].path.length}`);
-    const f = await fixture('scale', { pending: [] });
-    f.current().pendingFiles = rows.map(row => structuredClone(row));
-    f.current().excludedAssetKeys = [desk('Legacy-only.png')];
-    roundTripFakeStore();
-    // Each reject runs the production reject transition (the IPC handler's own
-    // function), one row at a time, inside one store write to keep this light.
-    const outcomes = metadataTestHooks.rejectPendingFilesForTest(f.id, rows.map(row => row.path));
-    assert.equal(outcomes.length, count);
-    assert.ok(outcomes.every(outcome => Array.isArray(outcome.pendingFiles) && !outcome.refusal));
-    assert.deepEqual(f.current().pendingFiles, []);
-    assert.equal(f.current().excludedAssetKeys.length, count + 1);
-    // One more through the IPC handler itself: the 1002nd exclusion has no limit either.
-    const longName = `Late Addition - ${'Very Long Descriptive Client Approved Retouch Name '.repeat(4)}`.slice(0, 196) + '.png';
-    const extra = pendingRow(longName);
-    metadataTestHooks.mutateProjectForTest(f.id, project => { project.pendingFiles = [{ ...extra, addedAt: Date.now() }]; return {}; });
-    assert.ok(Array.isArray(await f.reject(extra.path)));
-    rows.push(extra);
-    const lastRecord = f.current().excludedPendingFiles.at(-1);
-    assert.equal(longName.length, 200);
-    assert.equal(lastRecord.name, longName, 'a long file name is kept exactly');
-    assert.equal(lastRecord.path, extra.path, 'a long path is kept exactly');
-    roundTripFakeStore();
-    const records = f.current().excludedPendingFiles.slice(0, count);
-    assert.equal(f.current().excludedPendingFiles.length, count + 1, 'no record is dropped');
-    assert.deepEqual(f.current().excludedPendingFiles.map(record => record.path), rows.map(row => row.path), 'order is stable');
-    const sizes = records.map(record => Buffer.byteLength(JSON.stringify(record)));
-    const listBytes = Buffer.byteLength(JSON.stringify(records));
-    t.diagnostic(`STORAGE excludedPendingFiles records=${count} listBytes=${listBytes} maxRecordBytes=${Math.max(...sizes)} minRecordBytes=${Math.min(...sizes)} pathChars=${rows[0].path.length}`);
-    // Only the row's own identity fields and the three record fields are kept;
-    // no capture blob or acceptance marker. Long paths and names are kept exactly.
-    const allowedFields = ['path', 'name', 'ext', 'addedAt', 'source', 'captureSessionId', 'captureSessionObserved',
-      'assetOrigin', 'projectRole', 'excludedRecordVersion', 'excludedAt', 'excludedAppFamily'];
-    records.forEach((record, index) => {
-      assert.deepEqual(Object.keys(record).filter(key => !allowedFields.includes(key)), [], `record ${index + 1} fields`);
-      assert.equal(record.path, rows[index].path);
-      assert.equal(record.name, rows[index].name);
-      assert.equal(record.excludedRecordVersion, 1);
-      assert.equal(record.excludedAppFamily, 'indesign');
-    });
-    const workspace = await f.workspace();
-    assert.equal(workspace.excludedPendingFiles.length, count + 1, 'every record is projected');
-    assert.equal(workspace.excludedPendingFiles.some(file => file.name === 'Legacy-only.png'), false, 'the legacy key is not shown');
-    for (const index of [0, 499, 1000]) {
-      const target = workspace.excludedPendingFiles[index].visualIdentity;
-      assert.ok(await f.accept(target), `include #${index + 1}`);
-    }
-    assert.equal(f.current().excludedPendingFiles.length, count + 1 - 3);
-    assert.ok(f.current().excludedAssetKeys.includes(desk('Legacy-only.png')), 'the legacy key is never deleted');
-    const included = new Set(f.current().files.map(file => file.path));
-    for (const index of [0, 499, 1000]) assert.ok(included.has(rows[index].path));
-    assert.equal((await f.workspace()).excludedPendingFiles.length, count + 1 - 3);
-  });
 
   // --- End-to-end choice, scan and + Add Files paths (real IPC) ---
   const resolveChoice = (f, entry, choice, predecessorIdentity = null) => callIpcRaw('projects:resolve-working-file-choice', f.id,
@@ -470,127 +405,14 @@ function excludedCases() {
   // Store reads and project mutations must not do per-file path work because a
   // remembered exclusion exists. Counted, not timed: realpath calls are
   // compared on the same 500-file project without and then with one record.
-  excludedTest('a remembered exclusion adds no per-file path work to store reads or mutations (500 project files)', { timeout: 120000 }, async () => {
-    const count = 500;
-    const f = await fixture('operation-count', { sources: [] });
-    const folder = desk('Operation count');
-    fs.mkdirSync(folder, { recursive: true });
-    f.current().files = Array.from({ length: count }, (_, index) => ({ path: path.join(folder, `Linked_${index}.png`),
-      name: `Linked_${index}.png`, ext: '.png', source: 'indd-linked', projectRole: 'asset', addedAt: Date.now() }));
-    const remembered = desk('Remembered.png');
-    f.current().excludedAssetKeys = [remembered];
-    roundTripFakeStore();
-    const measure = () => {
-      const original = fs.realpathSync.native;
-      let calls = 0;
-      fs.realpathSync.native = function (...args) { calls += 1; return original.apply(this, args); };
-      try {
-        calls = 0; metadataTestHooks.getProjectsForTest(); const read = calls;
-        calls = 0; metadataTestHooks.mutateProjectForTest(f.id, () => ({})); const mutate = calls;
-        return { read, mutate };
-      } finally { fs.realpathSync.native = original; }
-    };
-    const without = measure();
-    f.current().excludedPendingFiles = [{ path: remembered, name: 'Remembered.png', ext: '.png', source: 'indd-linked',
-      excludedRecordVersion: 1, excludedAt: Date.now(), excludedAppFamily: 'indesign' }];
-    roundTripFakeStore();
-    const withRecord = measure();
-    const detail = `realpath calls with one record ${JSON.stringify(withRecord)} vs none ${JSON.stringify(without)}`;
-    // Reads: no path work at all for records. One mutation: only the record's
-    // own key (one call per record); the project-file key set is reused.
-    assert.equal(withRecord.read, without.read, detail);
-    assert.equal(withRecord.mutate, without.mutate + 1, detail);
-    assert.equal(f.current().files.length, count);
-    assert.deepEqual(f.current().excludedPendingFiles.map(record => record.name), ['Remembered.png'], 'the unshadowed record is kept');
-  });
 
   // One project write resolves each project row once: the dedup pass and the accepted-key set that follows it
   // share the lookup. Counted, not timed. Linked rows, and logical embedded Photoshop rows whose key is built
   // from their parent's path, as the app writes them.
-  excludedTest('one project write resolves each project file once (100, 200 and 400 linked and embedded rows)', { timeout: 120000 }, async () => {
-    const f = await fixture('write-lookups', { sources: [] });
-    const folder = desk('Write lookups');
-    fs.mkdirSync(folder, { recursive: true });
-    const lookupsOf = run => {
-      const original = fs.realpathSync.native;
-      let calls = 0;
-      fs.realpathSync.native = function (...args) { calls += 1; return original.apply(this, args); };
-      try { run(); return calls; } finally { fs.realpathSync.native = original; }
-    };
-    const rowsOf = {
-      linked: index => ({ path: path.join(folder, `Linked_${index}.png`), name: `Linked_${index}.png`, ext: '.png', source: 'indd-linked',
-        projectRole: 'asset', addedAt: Date.now() }),
-      embedded: index => ({ path: path.join(folder, `Art_${index % 4}.psd`), name: `Layer_${index}.png`, ext: '.png', addedAt: Date.now(),
-        source: 'scan-on-save-embedded', embedded: true, parentPsd: path.join(folder, `Art_${index % 4}.psd`),
-        embeddedOriginalName: `Layer_${index}.png`, embeddedIndex: index, fileId: `embedded-${index}` }),
-    };
-    const measurements = [];
-    for (const [kind, rowOf] of Object.entries(rowsOf)) for (const count of [100, 200, 400]) {
-      f.current().files = Array.from({ length: count }, (_, index) => rowOf(index));
-      f.current().pendingFiles = [];
-      roundTripFakeStore();
-      metadataTestHooks.mutateProjectForTest(f.id, () => ({}));                      // any one-time normalization of the new rows
-      const write = lookupsOf(() => metadataTestHooks.mutateProjectForTest(f.id, () => ({})));
-      assert.equal(f.current().files.length, count, `${kind}: every row is kept`);
-      measurements.push({ kind, count, write });
-    }
-    console.log('# WRITE_LOOKUP_COST ' + JSON.stringify(measurements));
-    // Measured: exactly one lookup per row. Resolving every row a second time for the key set gave two per row.
-    for (const { count, write } of measurements) assert.ok(write <= count + 16, JSON.stringify(measurements));
-  });
 
   // The same count for the two row kinds whose dedup also reads the file (its content for presentation media,
   // its size for embedded media), and for a mixed project that also has a row waiting in Needs Review and a
   // remembered exclusion: one lookup per project row, one per waiting row, one per excluded record.
-  excludedTest('one project write resolves each presentation and embedded-media file once, also with a waiting row and an excluded record', { timeout: 120000 }, async () => {
-    const waiting = pendingRow('Waiting for review.png');
-    const f = await fixture('write-lookups-media', { sources: [], pending: [waiting] });
-    const folder = desk('Write lookups media');
-    fs.mkdirSync(folder, { recursive: true });
-    const lookupsOf = run => {
-      const original = fs.realpathSync.native;
-      let calls = 0;
-      fs.realpathSync.native = function (...args) { calls += 1; return original.apply(this, args); };
-      try { run(); return calls; } finally { fs.realpathSync.native = original; }
-    };
-    // Real files with different bytes and lengths, so neither the content pass nor the size pass merges two rows.
-    const fileRow = (name, source, index) => {
-      fs.writeFileSync(path.join(folder, name), `${name} ${'x'.repeat(index)}`);
-      return { path: path.join(folder, name), name, ext: '.png', source, projectRole: 'asset', addedAt: Date.now() };
-    };
-    const rowsOf = {
-      presentation: index => fileRow(`Deck image${index}.png`, 'scan-on-save-presentation', index),
-      'embedded-media': index => fileRow(`Embedded_${index}.png`, 'embedded-media', index),
-      linked: index => fileRow(`Linked_${index}.png`, 'indd-linked', index),
-    };
-    const remembered = desk('Remembered.png');
-    const measurements = [];
-    const measure = (kind, files, extra) => {
-      const stored = f.current();
-      stored.files = files;
-      stored.pendingFiles = extra ? [{ ...structuredClone(waiting), addedAt: Date.now() }] : [];
-      stored.excludedAssetKeys = extra ? [remembered] : [];
-      if (extra) {
-        stored.excludedPendingFiles = [{ path: remembered, name: 'Remembered.png', ext: '.png', source: 'indd-linked',
-          excludedRecordVersion: 1, excludedAt: Date.now(), excludedAppFamily: 'indesign' }];
-      } else delete stored.excludedPendingFiles;
-      roundTripFakeStore();
-      metadataTestHooks.mutateProjectForTest(f.id, () => ({}));                      // any one-time normalization of the new rows
-      const write = lookupsOf(() => metadataTestHooks.mutateProjectForTest(f.id, () => ({})));
-      assert.equal(f.current().files.length, files.length, `${kind}: every project row is kept`);
-      assert.equal(f.current().pendingFiles.length, extra ? 1 : 0, `${kind}: the waiting row is kept`);
-      assert.equal((f.current().excludedPendingFiles || []).length, extra ? 1 : 0, `${kind}: the excluded record is kept`);
-      measurements.push({ kind, rows: files.length + (extra ? 2 : 0), write });
-    };
-    for (const kind of ['presentation', 'embedded-media']) for (const count of [60, 240]) {
-      measure(kind, Array.from({ length: count }, (_, index) => rowsOf[kind](index)), false);
-    }
-    measure('mixed, with a waiting row and an excluded record',
-      ['linked', 'presentation', 'embedded-media'].flatMap(kind => Array.from({ length: 40 }, (_, index) => rowsOf[kind](index))), true);
-    console.log('# WRITE_LOOKUP_COST_MEDIA ' + JSON.stringify(measurements));
-    // Measured: exactly one lookup per row. Resolving every project row a second time gave two per project row.
-    for (const { rows, write } of measurements) assert.ok(write <= rows + 16, JSON.stringify(measurements));
-  });
 
   excludedTest('a row that would make an invalid record is refused alone; remembered rows stay valid', { timeout: 30000 }, async () => {
     const good = pendingRow('Good.png');

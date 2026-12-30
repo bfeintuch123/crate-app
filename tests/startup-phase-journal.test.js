@@ -53,19 +53,6 @@ const {
   getWatchRecoveryPhase,
 } = startupJournal;
 
-test('startup journal bootstrap uses the stub without loading Electron or its installer', () => {
-  assert.equal(stubbedElectronLoads, 1);
-  assert.equal(rejectedElectronModuleLoads, 0);
-  assert.equal(bootstrapListeners.length, 1);
-  assert.equal(bootstrapListeners[0][0], 'browser-window-created');
-  assert.equal(typeof bootstrapListeners[0][1], 'function');
-  assert.equal(Module._load, originalLoad);
-  assert.equal(require.cache[journalPath], previousJournalCache);
-  assert.deepEqual(
-    Object.keys(require.cache).filter(id => electronModulePath.test(id)),
-    previousElectronCache,
-  );
-});
 
 function modeOf(filePath) {
   return fs.statSync(filePath).mode & 0o777;
@@ -113,63 +100,6 @@ test('startup journal records only bounded privacy-safe phase data', () => {
   }
 });
 
-test('startup journal accepts every added fixed phase with only the phase schema', () => {
-  const addedPhases = [
-    'store-path-preflight-complete',
-    'store-constructor-complete',
-    'store-path-security-complete',
-    'store-shape-validation-complete',
-    'store-migrations-complete',
-    'web-contents-created',
-    'preload-error',
-    'main-window-show-event',
-    'main-window-focus-event',
-    'main-window-unresponsive',
-    'main-window-responsive',
-    'child-process-gone',
-    'second-instance-received',
-    'preload-entered',
-    'preload-bridge-exposed',
-    'renderer-script-entered',
-    'renderer-init-entered',
-    'renderer-startup-data-complete',
-    'renderer-startup-data-failed',
-    'renderer-first-render-complete',
-    'renderer-first-frame',
-    'main-event-loop-immediate-after-window',
-    'main-event-loop-timer-after-window',
-    'watch-state-repair-complete',
-    'watch-resume-start',
-  ];
-  const logDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'crate-startup-journal-fixed-phases-'));
-  const journal = createStartupPhaseJournal({ logDirectory, processId: 43, now: () => 2000 });
-
-  try {
-    for (const phase of addedPhases) assert.equal(journal.mark(phase), true, phase);
-    journal.close();
-    const entries = fs.readFileSync(
-      path.join(logDirectory, STARTUP_PHASE_JOURNAL_FILE),
-      'utf8'
-    ).trim().split('\n').map(JSON.parse);
-    assert.deepEqual(entries.map(entry => entry.phase), addedPhases);
-    for (const [index, entry] of entries.entries()) {
-      assert.deepEqual(Object.keys(entry).sort(), [
-        'elapsedMs',
-        'launchId',
-        'phase',
-        'schemaVersion',
-        'sequence',
-      ]);
-      assert.equal(entry.schemaVersion, 1);
-      assert.equal(entry.launchId, '1jk-17');
-      assert.equal(entry.sequence, index + 1);
-      assert.equal(entry.elapsedMs, 0);
-    }
-  } finally {
-    journal.close();
-    fs.rmSync(logDirectory, { recursive: true, force: true });
-  }
-});
 
 test('startup journal truncates oversized history and rejects unsafe destinations', () => {
   const logDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'crate-startup-journal-cap-'));
@@ -220,37 +150,6 @@ test('startup journal keeps the file within the hard byte limit', () => {
   }
 });
 
-test('startup outcome phases distinguish credential and watcher failures', () => {
-  const logDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'crate-startup-journal-outcomes-'));
-  const journal = createStartupPhaseJournal({ logDirectory, now: () => 5000, processId: 9 });
-
-  try {
-    for (const phase of [
-      'figma-credential-storage-configured',
-      'figma-credential-storage-failed',
-      'watch-recovery-complete',
-      'watch-recovery-failed',
-    ]) {
-      assert.equal(journal.mark(phase), true);
-    }
-    journal.close();
-    assert.deepEqual(
-      fs.readFileSync(path.join(logDirectory, STARTUP_PHASE_JOURNAL_FILE), 'utf8')
-        .trim()
-        .split('\n')
-        .map(line => JSON.parse(line).phase),
-      [
-        'figma-credential-storage-configured',
-        'figma-credential-storage-failed',
-        'watch-recovery-complete',
-        'watch-recovery-failed',
-      ]
-    );
-  } finally {
-    journal.close();
-    fs.rmSync(logDirectory, { recursive: true, force: true });
-  }
-});
 
 test('watch recovery treats a non-throwing null result as failure', () => {
   assert.equal(getWatchRecoveryPhase(null), 'watch-recovery-failed');

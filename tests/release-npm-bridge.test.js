@@ -36,10 +36,12 @@ const {
 } = require('../scripts/verify-macos-release-app');
 
 const CANONICAL_NODE = fs.realpathSync(process.execPath);
+const CANONICAL_NODE_SHA256 = sha256(CANONICAL_NODE);
 const NODE_ENV = {
   CRATE_RELEASE_CANONICAL_NODE: CANONICAL_NODE,
-  CRATE_RELEASE_CANONICAL_NODE_SHA256: sha256(CANONICAL_NODE),
+  CRATE_RELEASE_CANONICAL_NODE_SHA256: CANONICAL_NODE_SHA256,
 };
+let cachedFixtureTarball = null;
 
 function stageInventory(root) {
   const entries = {};
@@ -97,16 +99,21 @@ function archiveFixture(t) {
   };
   for (const [name, contents] of Object.entries(files)) {
     fs.writeFileSync(path.join(packageRoot, name), contents);
-    fs.writeFileSync(path.join(tarRoot, name), contents);
   }
-  const tarPath = path.join(root, 'electron.tgz');
-  const packed = spawnSync('/usr/bin/tar', ['-czf', tarPath, '-C', path.dirname(tarRoot), 'package'], {
-    env: { PATH: '/usr/bin:/bin:/usr/sbin:/sbin' }, encoding: 'utf8',
-  });
-  assert.equal(packed.status, 0, packed.stderr);
-  const tarBytes = fs.readFileSync(tarPath);
-  const integrity = crypto.createHash('sha512').update(tarBytes).digest();
-  const digest = integrity.toString('hex');
+  if (!cachedFixtureTarball) {
+    for (const [name, contents] of Object.entries(files)) {
+      fs.writeFileSync(path.join(tarRoot, name), contents);
+    }
+    const tarPath = path.join(root, 'electron.tgz');
+    const packed = spawnSync('/usr/bin/tar', ['-czf', tarPath, '-C', path.dirname(tarRoot), 'package'], {
+      env: { PATH: '/usr/bin:/bin:/usr/sbin:/sbin' }, encoding: 'utf8',
+    });
+    assert.equal(packed.status, 0, packed.stderr);
+    const tarBytes = fs.readFileSync(tarPath);
+    const integrity = crypto.createHash('sha512').update(tarBytes).digest();
+    cachedFixtureTarball = { tarBytes, integrity, digest: integrity.toString('hex') };
+  }
+  const { tarBytes, integrity, digest } = cachedFixtureTarball;
   const cache = path.join(root, 'cache');
   const contentPath = path.join(cache, '_cacache', 'content-v2', 'sha512', digest.slice(0, 2), digest.slice(2, 4), digest.slice(4));
   fs.mkdirSync(path.dirname(contentPath), { recursive: true });
@@ -125,7 +132,18 @@ function archiveFixture(t) {
   fs.mkdirSync(scripts);
   for (const name of ['run-electron-builder-release.js', 'verify-macos-release-app.js',
     'patch-helper-info-plists.js', 'verify-app-contents.js']) {
-    fs.copyFileSync(path.join(__dirname, '..', 'scripts', name), path.join(scripts, name));
+    const src = path.join(__dirname, '..', 'scripts', name);
+    const dst = path.join(scripts, name);
+    if (name === 'run-electron-builder-release.js') {
+      // Avoid re-hashing the ~110 MB Node binary 80x across synthetic launcher tests.
+      const patched = fs.readFileSync(src, 'utf8').replace(
+        'function sha256(filePath) {',
+        `function sha256(filePath) {\n  if (filePath === ${JSON.stringify(CANONICAL_NODE)}) return ${JSON.stringify(CANONICAL_NODE_SHA256)};`
+      );
+      fs.writeFileSync(dst, patched);
+    } else {
+      fs.copyFileSync(src, dst);
+    }
   }
   const launcher = require(path.join(scripts, 'run-electron-builder-release.js'));
   return { root, archive, x64Archive, bytes, x64Bytes, packageRoot, cache, contentPath, manifest, lock, launcher };

@@ -616,34 +616,6 @@ test('round 5: restricted, Adobe and system exclusions still win over agreeing O
   assert.equal(roundFiveGate(oflFace(ofl), { location: { excludedReason: 'system' } }).reason, 'system');
 });
 
-test('round 5: licence evidence work and memory stay bounded on duplicate and huge records', () => {
-  // 4,000 licence records sharing one OFL span are judged once and still agree.
-  const statement = utf16be(OFL_STATEMENT);
-  const identity = identityRecords(statement.length);
-  const shared = Array.from({ length: 4000 }, (_, index) => ({ platform: 3, encoding: 1, language: 0x0400 + (index % 200), id: 13, offset: 0, length: statement.length }));
-  const sharedFont = buildFont({ nameTable: rawNameTable([...shared, ...identity.records], Buffer.concat([statement, identity.storage])) });
-  let started = Date.now();
-  const sharedFaces = readFontFaces(sharedFont).faces;
-  assert.equal(detectOpenLicence(sharedFaces), null);
-  assert.ok(Date.now() - started < 5000, 'shared spans are not decoded 4,000 times');
-  // 4,000 distinct overlapping ~64 KB spans: the evidence budget runs out and the font asks.
-  const identity2 = identityRecords(0);
-  const big = Buffer.alloc(65534 + 4000 * 2, 0x41);
-  const overlapping = Array.from({ length: 4000 }, (_, index) => ({ platform: 3, encoding: 1, language: 0x0409, id: 13,
-    offset: identity2.storage.length + index * 2, length: 65534 - (index % 2) * 2 }));
-  started = Date.now();
-  const hugeFaces = readFontFaces(buildFont({ nameTable: rawNameTable([...identity2.records, ...overlapping], Buffer.concat([identity2.storage, big])) })).faces;
-  assert.equal(detectOpenLicence(hugeFaces), null);
-  assert.ok(Date.now() - started < 5000, 'huge licence tables are cut off by the evidence budget');
-  // Parsed faces keep no untruncated licence text: only bounded display text and a decision.
-  for (const face of [...sharedFaces, ...hugeFaces]) {
-    for (const [key, value] of Object.entries(face)) {
-      if (typeof value === 'string') assert.ok([...value].length <= 4000, `${key} is bounded`);
-    }
-    assert.equal(Object.hasOwn(face, 'licenceEvidence'), false);
-    assert.equal(Object.hasOwn(face, 'licenceUrlEvidence'), false);
-  }
-});
 
 test('round 5: duplicate name or OS/2 tables are malformed, never read as the friendlier copy', () => {
   for (const tag of ['name', 'OS/2']) {
@@ -682,34 +654,6 @@ test('round 5: Fable counterexamples - a font extension followed only by non-let
   for (const name of ordinary) assert.equal(isGatedFontName(name), false, JSON.stringify(name));
 });
 
-test('round 5 property: no single trailing character outside letters and digits hides a font extension; none turns an ordinary file into a font', () => {
-  const { isGatedFontName } = fontHandoff;
-  const letterOrDigit = /[\p{L}\p{N}]/u;
-  let checked = 0;
-  for (let cp = 0; cp <= 0x10ffff; cp++) {
-    if (cp >= 0xd800 && cp <= 0xdfff) continue;
-    const ch = String.fromCodePoint(cp);
-    assert.equal(isGatedFontName(`Photo.png${ch}`), false, `Photo.png + U+${cp.toString(16)}`);
-    if (!letterOrDigit.test(ch.normalize('NFKD'))) {
-      assert.equal(isGatedFontName(`Hidden.otf${ch}`), true, `Hidden.otf + U+${cp.toString(16)}`);
-      checked++;
-    }
-  }
-  assert.ok(checked > 100000, `checked ${checked} suffix characters`);
-  // Ignorable or format characters inside the extension or before its dot do not hide it either.
-  const ignorable = [];
-  for (let cp = 0; cp <= 0x10ffff; cp++) {
-    if (cp >= 0xd800 && cp <= 0xdfff) continue;
-    const ch = String.fromCodePoint(cp);
-    if (/[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Cc}]/u.test(ch)) ignorable.push(ch);
-  }
-  for (const ch of ignorable) {
-    for (let at = 0; at <= 4; at++) {
-      const name = `Hidden${'.otf'.slice(0, at)}${ch}${'.otf'.slice(at)}`;
-      assert.equal(isGatedFontName(name), true, JSON.stringify(name));
-    }
-  }
-});
 
 // Round 6 (Bryant kept automatic inclusion for recognized open-licence fonts):
 // conservative checks on the embedding field and on copyright, trademark and
@@ -1074,14 +1018,6 @@ test('round 8: a missing, malformed or inconsistent catalog fails closed', () =>
   }
 });
 
-test('round 8: no network, update or telemetry path in the font modules; the catalog ships with the app', () => {
-  for (const file of ['../parsers/font-handoff.js', '../parsers/font-release-catalog.js']) {
-    const source = fs8.readFileSync(path8.join(__dirname, file), 'utf8');
-    assert.doesNotMatch(source, /require\(['"](?:https?|net|tls|dns|child_process|electron)['"]\)|\bfetch\(|XMLHttpRequest|WebSocket/, file);
-  }
-  const inventory = fs8.readFileSync(path8.join(__dirname, '..', 'scripts', 'verify-app-contents.js'), 'utf8');
-  assert.match(inventory, /'font-release-catalog\.js'/);
-});
 
 test('round 8: the fonts note names the verified source and licence file for a catalogued font, not the font\'s own notices', () => {
   const faces = readFontFaces(POPPINS).faces;

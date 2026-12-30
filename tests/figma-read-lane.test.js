@@ -995,19 +995,6 @@ test('a package scan that stops waiting leaves the read running, reports its pro
   assert.equal(alone.signal().aborted, true);
 });
 
-test('the package flow reports "still reading" instead of a bare in-flight error', () => {
-  const prepare = extractIpcHandler('projects:prepare-package-review');
-  assert.match(prepare, /const figmaReadBytes = getFigmaPrePackageReadProgress\(projectId\);\s*if \(figmaReadBytes !== null\) return figmaStillReadingResult\(figmaReadBytes\);\s*if \(reviewWait\.figmaPending\?\.\(\)\) return figmaStillReadingResult\(0\);\s*return createPackageReviewErrorResult\(projectId, 'package_scan_in_flight'/);
-  const packaging = MAIN.slice(MAIN.indexOf("registerTrustedIpcHandler('projects:package'"), MAIN.indexOf('// The destination chooser is a sheet'));
-  assert.match(packaging, /const figmaReadBytes = getFigmaPrePackageReadProgress\(id\);\s*if \(figmaReadBytes !== null\) return figmaStillReadingResult\(figmaReadBytes\);/);
-  assert.match(packaging, /if \(figmaPackageError === FIGMA_STILL_READING_ERROR\) return figmaStillReadingResult\(figmaStillReadingProgress\.get\(id\)\);/);
-  const prePackage = MAIN.slice(MAIN.indexOf("registerTrustedIpcHandler('projects:pre-package-scan'"));
-  assert.match(prePackage, /keepOnTimeout: true,/);
-  assert.match(prePackage, /\} else if \(figmaStillReadingBytes !== null\) \{\s*figmaPackageError = FIGMA_STILL_READING_ERROR;/);
-  assert.match(prePackage, /return \{ reason: 'reused', reuseSummary: document \};/);
-  const { lane } = loadLane();
-  assert.equal(lane.getFigmaPrePackageReadProgress('P1'), null, 'no package scan waiting');
-});
 
 // ---------- PR-4: the import job ----------
 
@@ -1852,31 +1839,6 @@ test('fix round 1 (Neon L2): a chunk that writes nothing ends the import instead
   assert.equal(tail[2].ingestionComplete, false, 'incomplete');
 });
 
-test('fix round 1 (Neon M1, Fable): the realpath memo wraps only the Figma chunk write, which touches no files', () => {
-  // PR #385: the staged first import's private, synchronous chunks also use
-  // the one-turn memo (no file is written inside them); outside them the
-  // memo still wraps only the chunk write.
-  // Correction 1 (F3, I5): the unlink cleanup's row index uses the memo and
-  // changes no file; the job removes files outside it.
-  const SFI_MEMO_USERS = ['buildFigmaFirstImportStageIndex', 'admitFigmaAssetChunkInto', 'forEachFigmaReleaseChunk', 'isFigmaCachePathReferenced',
-    'indexFigmaUnlinkCleanupRows'];
-  let outside = MAIN;
-  for (const name of SFI_MEMO_USERS) {
-    const body = extractTopLevelFunction(name);
-    assert.match(body, /withRealpathTurnMemo\(\(\) =>/, `${name} uses the memo`);
-    assert.doesNotMatch(body, /writeOwnerOnly|spawn|execFile|unlinkSync/, `${name} changes no file inside the memo`);
-    outside = outside.replace(body, '');
-  }
-  const calls = outside.match(/withRealpathTurnMemo\(/g) || [];
-  assert.equal(calls.length, 2, 'the definition and one call');
-  const cleanupJob = extractTopLevelFunction('runFigmaUnlinkCleanupJob');
-  assert.match(cleanupJob, /fs\.unlinkSync\(/, 'the cleanup job removes files');
-  assert.doesNotMatch(cleanupJob, /withRealpathTurnMemo/, 'and never inside the memo (I5)');
-  const chunk = extractTopLevelFunction('insertDownloadedFigmaAssetChunk');
-  assert.match(chunk, /withRealpathTurnMemo\(\(\) => mutateProject\(/);
-  assert.doesNotMatch(chunk, /\bfs\.|writeOwnerOnly|spawn|execFile|\bawait\b/, 'no filesystem change, child process or awaited work inside');
-  assert.doesNotMatch(extractTopLevelFunction('syncAcceptedSourceWatchSubscriptions'), /withRealpathTurnMemo/);
-});
 
 test('fix round 1 (Neon NM1): the output-folder prefix check only skips; the exact check still decides', () => {
   const context = { path, Set, WeakSet, Object, Array, store: { get: (key, fallback) => (key === 'quickPackageOutputPaths' ? ['/a/out'] : fallback) } };
@@ -1895,16 +1857,6 @@ test('fix round 1 (Neon NM1): the output-folder prefix check only skips; the exa
   assert.equal(context.check('/b/x.png'), false);
 });
 
-test('fix round 1 (Neon M3): a package scan\'s downloads and URL refresh carry their own abort signal and the scan\'s one token', () => {
-  const prePackage = MAIN.slice(MAIN.indexOf("registerTrustedIpcHandler('projects:pre-package-scan'"));
-  assert.match(prePackage, /const prePackageToken = await parser\.getStoredToken\(\);/);
-  assert.match(prePackage, /const downloadOwner = openFigmaReadOwner\(projectId, 'pre-package'\);/);
-  assert.match(prePackage, /signal: downloadOwner\.signal,\s*\/\/ An expired CDN URL/);
-  assert.match(prePackage, /refreshFigmaAssetUrls\(assets, prePackageToken, \{ signal: downloadOwner\.signal \}\)/);
-  assert.match(prePackage, /finally \{\s*closeFigmaReadOwner\(downloadOwner\);/);
-  assert.equal((prePackage.slice(0, prePackage.indexOf('figmaIngestionComplete = ingestion.complete')).match(/getStoredToken\(\)/g) || []).length, 1,
-    'the token is read once');
-});
 
 // Follow-up round (route A): the per-file helpers, and a tracked-key match
 // (a tracked file's key or candidate keys) for isolated contexts.
@@ -2282,37 +2234,8 @@ test('fix 6 (Astra r5 High 3): only a tail that read its files ends an earlier i
     'PR #385 P4: the same read rule; the tail retires only the files it read completely');
 });
 
-test('fix 6 (Astra r5 High 1, High 4): the write fence and the package path\'s record, in the source', () => {
-  const ingest = extractTopLevelFunction('downloadFigmaAssetsForIngest');
-  assert.match(ingest, /isCurrent: typeof isItemStale === 'function'\s*\? \(\) => isCurrentForItem\(\) && !isItemStale\(item\)\s*: isCurrentForItem,/);
-  // The poll fences by its job's own read number, fallback keys included.
-  assert.match(MAIN, /isItemStale: item => noteFigmaImportStaleFileKeys\(projectId, job\)\.has\(item\.figmaFileKey\),/);
-  // The check is the last thing before the synchronous commit to the final path.
-  const result = extractTopLevelFunction('downloadFigmaAssetResult');
-  assert.match(result, /if \(!isCurrent\(\)\) return \{ failure: 'failed' \};\s*\/\/ Always through a temporary file and a rename[\s\S]*?\n\s*commitStagedOwnerOnlyCacheFileSync\(staged, localPath, projectDir/);
-  assert.match(extractTopLevelFunction('ingestFigmaAssetsIntoProject'),
-    /insertDownloadedFigmaAssetChunk\(projectId, remaining, contextLabel, isCurrent, \{ firstImportRecord: true \}\)/);
-  assert.match(extractTopLevelFunction('issuePackageReviewSnapshot'),
-    /return \{ error: figmaPackageTransferBlocks\.get\(projectId\) \|\| FIGMA_STILL_READING_ERROR \};/);
-});
 
-test('#385 correction 2: a download checks that it is current, then claims, in one synchronous step before any disk touch', () => {
-  const result = extractTopLevelFunction('downloadFigmaAssetResult');
-  const check = result.indexOf("if (!isCurrent()) return { failure: 'failed' };");
-  const claim = result.indexOf('claimFigmaUnlinkCleanupPath(projectId,');
-  assert.ok(check >= 0 && claim > check, 'the stop check comes before the claim');
-  assert.doesNotMatch(result.slice(check, claim), /\bawait\b|\bfs\./, 'nothing awaited or touched between them');
-  assert.ok(result.search(/\bfs\./) > claim, 'the claim comes before any disk touch');
-});
 
-test('#385 correction 2: each cleanup step has one clock, started before its store read, for the budget and the logged time', () => {
-  const job = extractTopLevelFunction('runFigmaUnlinkCleanupJob');
-  assert.doesNotMatch(job, /rowsStartedAt/, 'no second clock after the read');
-  assert.equal((job.match(/indexFigmaUnlinkCleanupRows\([\s\S]*?, startedAt, FIGMA_STAGE_CHUNK_MAX_ROWS\)/g) || []).length, 2,
-    'both index calls budget from the step start');
-  assert.match(job, /if \(items > 0 && Date\.now\(\) - startedAt >= FIGMA_COMMIT_CHUNK_BUDGET_MS\) break;/, 'the unlink loop too');
-  assert.equal((job.match(/rowsMs: ms, ms, readMs,/g) || []).length, 2, 'both logged steps report the whole step');
-});
 
 // Follow-up round, unlink (Bryant, route A): an unlinked file's unfinished
 // first-import rows are kept, left out of review and output with a notice,

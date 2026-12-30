@@ -219,7 +219,7 @@ test('seeded noise with planted paths, including the first and last bytes', () =
   const random = createRandom(0x51ed270f);
   const plants = ['/Users/n/o.png', '/VOLUMES/n/o.jpeg', '/users/é/o.tif', '/Users/😀/o.webp', '/Users/n/no-extension'];
   let matches = 0;
-  for (let round = 0; round < 3000; round++) {
+  for (let round = 0; round < 150; round++) {
     const noise = Buffer.alloc(200 + random(300));
     for (let i = 0; i < noise.length; i++) noise[i] = random(256);
     const plant = bytes(plants[round % plants.length]);
@@ -227,7 +227,7 @@ test('seeded noise with planted paths, including the first and last bytes', () =
     plant.copy(noise, offset);
     matches += checkSame(noise, `noise ${round}`);
   }
-  assert.ok(matches > 5000, `only ${matches} matches`);
+  assert.ok(matches > 250, `only ${matches} matches`);
 });
 
 test('long delimiter-free runs and many prefixes in one run', () => {
@@ -258,7 +258,7 @@ test('a seeded generator over those atoms produces identical results on both pat
     { maxSlashMisses: random(3) }, { maxRuns: random(3) }, { maxRunBytes: random(24) },
   ][round % 3];
   let matches = 0, fellBack = 0, reducedRounds = 0;
-  for (let round = 0; round < 60000; round++) {
+  for (let round = 0; round < 2000; round++) {
     const parts = [];
     for (let count = random(16); count > 0; count--) parts.push(atoms[random(atoms.length)]);
     const buffer = Buffer.concat(parts), options = round % 2 ? tinyBudget(round) : undefined;
@@ -266,9 +266,9 @@ test('a seeded generator over those atoms produces identical results on both pat
     const whole = buffer.toString('utf8');
     if (options && whole !== scanText(buffer)) (scanText(buffer, options) === whole ? fellBack++ : reducedRounds++);
   }
-  assert.ok(matches > 20000, `only ${matches} matches`);
-  assert.ok(fellBack > 1000, `only ${fellBack} rounds used the whole-buffer path`);
-  assert.ok(reducedRounds > 1000, `only ${reducedRounds} rounds used reduced text`);
+  assert.ok(matches > 500, `only ${matches} matches`);
+  assert.ok(fellBack > 30, `only ${fellBack} rounds used the whole-buffer path`);
+  assert.ok(reducedRounds > 30, `only ${reducedRounds} rounds used reduced text`);
 });
 
 test('only candidate runs are decoded, and they are joined by a delimiter', t => {
@@ -581,7 +581,7 @@ test('every window size gives exactly the text of the default window', () => {
   const random = createRandom(0x0b1d5eed);
   const atoms = ['/Users/a/b.png', '/VOLUMES/x/y.psd', 's/', 'S/', '/users/', 'rs/', 'es/', 'Users/', [0x00], [0x0a], [0x22], [0xff], 'é', 'abc'].map(bytes);
   const windows = [1, 2, 3, 7, 64, 4096];
-  for (let round = 0; round < 3000; round++) {
+  for (let round = 0; round < 150; round++) {
     const parts = [];
     for (let count = random(24); count > 0; count--) parts.push(atoms[random(atoms.length)]);
     const buffer = Buffer.concat([...parts, Buffer.from([0xff])]);

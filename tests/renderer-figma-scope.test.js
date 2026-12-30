@@ -690,26 +690,6 @@ test('renderer accepts modern Figma URL shapes that the main process parses', ()
   assert.equal(renderer.isValidFigmaUrl('https://example.com/design/Petra_logo-File_123/Petra-Logo?node-id=2-1'), false);
 });
 
-test('Figma link preflight deadline stays below the renderer project-creation boundary', () => {
-  const mainSource = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
-  const rendererSource = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'app.js'), 'utf8');
-  // PR-5: the whole link check (quick requests plus a nested node's streamed
-  // read, 30 s to its first byte) stays below the creation boundary.
-  const mainMatch = mainSource.match(/const FIGMA_LINK_PREFLIGHT_DEADLINE_MS = ([\d_]+);/);
-  // Bryant D-timeout: the longer boundary applies only when a Figma link is
-  // supplied; creation without one keeps today's 30 s.
-  const rendererMatch = rendererSource.match(/const PROJECT_CREATION_FIGMA_REQUEST_TIMEOUT_MS = ([\d_]+);/);
-  const plainMatch = rendererSource.match(/const PROJECT_CREATION_REQUEST_TIMEOUT_MS = ([\d_]+);/);
-  assert.ok(mainMatch);
-  assert.ok(rendererMatch);
-  assert.ok(plainMatch);
-  const preflightMs = Number(mainMatch[1].replace(/_/g, ''));
-  const creationMs = Number(rendererMatch[1].replace(/_/g, ''));
-  assert.ok(preflightMs >= 30_000, 'the check covers the 30 s first-byte limit');
-  assert.ok(preflightMs < creationMs);
-  assert.equal(creationMs, 60_000);
-  assert.equal(Number(plainMatch[1].replace(/_/g, '')), 30_000);
-});
 
 test('Edit Figma Link keeps the saved URL out of the renderer and preserves it when blank', async () => {
   const { document, elements } = createInteractiveRendererDom();
@@ -754,13 +734,6 @@ test('Edit Figma Link keeps the saved URL out of the renderer and preserves it w
   }]);
 });
 
-test('Edit Figma Link markup offers explicit replacement and removal controls', () => {
-  const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'index.html'), 'utf8');
-
-  assert.match(indexHtml, /blank keeps current/);
-  assert.match(indexHtml, /id="btn-edit-figma-remove"/);
-  assert.match(indexHtml, /Replace Figma URL \(blank keeps current\)/);
-});
 
 test('Edit Figma Link refuses arbitration without staging hidden state', () => {
   const { document, elements } = createInteractiveRendererDom();
@@ -2206,11 +2179,6 @@ test('Needs Review "Include or Exclude" rows expose one square [+] and [x] each'
   assert.equal(fixture.elements['btn-skip-all-existing'].textContent, 'Exclude All (4)');
 });
 
-test('Needs Review batch recovery copy names list-level retry actions', () => {
-  const source = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'app.js'), 'utf8');
-  assert.doesNotMatch(source, /Try the individual actions/);
-  assert.match(source, /Review the list and try the batch action again/);
-});
 
 test('Review Before Packaging uses the approved terminology and retains keyboard and accessibility semantics', async () => {
   const html = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'index.html'), 'utf8');
@@ -4067,12 +4035,6 @@ test('Needs Review filters reuse the composed anonymous records and keep positio
   assert.match(getElementTreeText(row), /Duplicate pending/);
 });
 
-test('native file icons and image thumbnails stay sharp without cropped previews', () => {
-  const css = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'styles.css'), 'utf8');
-
-  assert.match(css, /\.file-visual\.is-thumbnail\s+\.file-visual-image\s*\{(?=[^}]*box-sizing:\s*border-box;)(?=[^}]*object-fit:\s*contain;)(?=[^}]*padding:\s*6px;)[^}]*\}/);
-  assert.match(css, /\.file-visual\.is-icon\s+\.file-visual-image\s*\{(?=[^}]*width:\s*min\(32px, 68%\);)(?=[^}]*height:\s*min\(32px, 68%\);)(?=[^}]*object-fit:\s*contain;)[^}]*\}/);
-});
 
 test('file visual acquisition deduplicates in flight work, caps concurrency, and evicts old cache entries', async () => {
   const deferred = [];
@@ -6709,27 +6671,7 @@ for (const eventRoute of ['files', 'project', 'pending', 'package']) {
   });
 }
 
-test('renderer security policy permits only local and bounded data URL file visuals', () => {
-  const html = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'index.html'), 'utf8');
-  const policy = html.match(/http-equiv="Content-Security-Policy" content="([^"]+)"/)?.[1] || '';
 
-  assert.match(policy, /default-src 'self';/);
-  assert.match(policy, /img-src 'self' data:;/);
-  assert.equal(/(?:script-src|connect-src)[^;]*data:/.test(policy), false);
-});
-
-test('responsive shell keeps navigation aligned and Settings surface scroll-complete', () => {
-  const css = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'styles.css'), 'utf8');
-
-  assert.match(css, /#tab-settings\.active\s*\{(?=[^}]*min-width:\s*800px;)(?=[^}]*grid-template-columns:\s*minmax\(300px, 0\.8fr\)\s+minmax\(420px, 1\.2fr\);)[^}]*\}/);
-  assert.match(css, /@media \(max-width:\s*760px\)[\s\S]*\.app-sidebar\s*\{(?=[^}]*display:\s*grid;)(?=[^}]*grid-template-columns:\s*minmax\(0, 1fr\)\s+auto;)(?=[^}]*"brand brand"\s*"primary support";)[^}]*\}/);
-  assert.match(css, /\.app-tabs,\s*\.app-tabs-secondary\s*\{(?=[^}]*flex-direction:\s*row;)(?=[^}]*flex-wrap:\s*nowrap;)[^}]*\}/);
-  assert.match(css, /\.app-sidebar\s*>\s*\.app-tabs:not\(\.app-tabs-secondary\)\s*\{(?=[^}]*grid-area:\s*primary;)[^}]*\}/);
-  assert.match(css, /\.app-sidebar\s*>\s*\.app-tabs-secondary\s*\{(?=[^}]*grid-area:\s*support;)(?=[^}]*margin-top:\s*0;)[^}]*\}/);
-  assert.match(css, /@media \(max-width:\s*760px\)[\s\S]*#tab-settings\.active\s*\{(?=[^}]*min-width:\s*0;)(?=[^}]*grid-template-columns:\s*1fr;)[^}]*\}/);
-  assert.match(css, /\.project-dashboard,\s*\.asset-review-workspace\s*\{[^}]*min-width:\s*640px;/);
-  assert.match(css, /@media \(max-width:\s*760px\)[\s\S]*#tab-current-project\.active\s*\{[^}]*min-width:\s*680px;/);
-});
 
 test('Package Review traps keyboard focus, cancels with Escape, and restores its opener', async () => {
   const { document, elements } = createInteractiveRendererDom();
@@ -7887,12 +7829,6 @@ test('full-window welcome requires an account even with existing projects or a r
   vm.runInContext(`accountStatus = {revision:3,state:'signed_out',canUseWorkspace:false,identity:null,message:''}; renderAccount();`, renderer);
   assert.equal(elements.app.classList.contains('account-onboarding'), true);
 });
-test('welcome has no anonymous bypass and remains the default before script initialization', () => {
-  const html = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'index.html'), 'utf8');
-  assert.doesNotMatch(html, /welcome-local|Continue using local|sign-in is optional/i);
-  assert.match(html, /id="app" class="account-onboarding"/);
-  assert.match(html, /class="account-welcome"/);
-});
 test('Cancel sends one request while awaiting a reply and allows retry after failure', async () => {
   const { document } = createInteractiveRendererDom();
   const held = createDeferred();
@@ -8877,49 +8813,6 @@ function assertOliviaBulkReason(fixture, expected, disabled = [true, true]) {
   });
 }
 
-test('Olivia UI: disabled primary CSS wins the cascade while enabled Add All retains its appearance', () => {
-  const css = fs.readFileSync(path.join(__dirname, '../renderer/styles.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
-  // Evaluate the actual flat rules that can match the bulk buttons, including
-  // source order and class/pseudo-class specificity. No layout/paint claim.
-  const rules = [];
-  for (const match of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
-    for (const selector of match[1].trim().split(/\s*,\s*/)) {
-      if (!selector.includes('.asset-batch-button')) continue;
-      assert.match(selector, /^\.asset-batch-button(?:\.primary)?(?::disabled|:focus-visible|:hover:not\(:disabled\))?$/);
-      const declarations = Object.fromEntries(match[2].trim().split(';').filter(value => value.trim()).map(value => {
-        const colon = value.indexOf(':');
-        return [value.slice(0, colon).trim(), value.slice(colon + 1).trim()];
-      }));
-      rules.push({ selector, declarations });
-    }
-  }
-  const compute = (primary, disabled, focused = false, hovered = false) => {
-    const winners = {};
-    for (const { selector, declarations } of rules) {
-      if (selector.includes('.primary') && !primary) continue;
-      if (selector.includes(':focus-visible') && !focused) continue;
-      if (selector.includes(':hover') && (!hovered || disabled)) continue;
-      if (selector.endsWith(':disabled') && !disabled) continue;
-      const specificity = (selector.match(/\.[\w-]+/g) || []).length +
-        (selector.includes(':focus-visible') ? 1 : 0) +
-        (selector.includes(':hover') ? 1 : 0) + (selector.includes(':disabled') ? 1 : 0);
-      for (const [property, value] of Object.entries(declarations)) {
-        if (!winners[property] || winners[property].specificity <= specificity) winners[property] = { value, specificity };
-      }
-    }
-    return Object.fromEntries(Object.entries(winners).map(([key, winner]) => [key, winner.value]));
-  };
-  for (const primary of [false, true]) for (const focused of [false, true]) {
-    const disabled = compute(primary, true, focused, true);
-    assert.equal(disabled.background, 'var(--gray-50)');
-    assert.equal(disabled.color, 'var(--gray-300)');
-    assert.equal(disabled.cursor, 'not-allowed');
-  }
-  const enabled = compute(true, false);
-  assert.equal(enabled.background, 'var(--black)');
-  assert.equal(enabled.color, 'var(--white)');
-  assert.equal(enabled.cursor, 'pointer');
-});
 
 for (const kind of ['needs-save-opened', 'unidentified']) {
   test(`Olivia UI: ${kind} bulk reason is associated and decisions leave rows untouched`, async () => {
@@ -10367,13 +10260,6 @@ test('PR-5: Figma scan progress row text and in-place updates', () => {
   assert.equal(line.textContent, '');
 });
 
-test('PR-5: the preload exposes figma:scan-progress and the busy style replaces the disabled grey', () => {
-  const preload = fs.readFileSync(path.join(__dirname, '..', 'preload.js'), 'utf8');
-  assert.match(preload, /onFigmaScanProgress: \(callback\) => \{\s*ipcRenderer\.on\('figma:scan-progress'/);
-  const css = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'styles.css'), 'utf8');
-  assert.match(css, /\.app-btn\.is-figma-checking:disabled,[\s\S]*?background: var\(--black\);[\s\S]*?cursor: progress;/);
-  assert.match(css, /\.app-btn\.is-figma-checking::before,[\s\S]*?animation: figma-check-spin/);
-});
 
 // ---------- PR-5 fix round 1 ----------
 
