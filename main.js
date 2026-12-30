@@ -1973,10 +1973,11 @@ function isPersistedAcceptedWatcherSource(project, file, watcherPaths = null) {
   const normalizedPath = normalizeTrackedFilePath(file.path, watcherPaths);
   if (!normalizedPath) return false;
   if (!project.files.some(acceptedFile => normalizeTrackedFilePath(acceptedFile && acceptedFile.path, watcherPaths) === normalizedPath)) return false;
+  let appFileNodeId;
   return hasPersistedWatcherObservation(project, normalizedPath) || (Array.isArray(project.provenance?.observations) && project.provenance.observations.some(observation => (
     observation &&
     observation.relationType === EDGE_TYPES.SESSION_OBSERVED_FILE &&
-    observation.objectNodeId === createNodeId(NODE_TYPES.FILE, { normalizedPath }) &&
+    observation.objectNodeId === (appFileNodeId ??= createNodeId(NODE_TYPES.FILE, { normalizedPath })) &&
     observation.observer &&
     observation.observer.kind === OBSERVER_KINDS.APP_SCRIPT &&
     observation.observer.method === 'app-opened' &&
