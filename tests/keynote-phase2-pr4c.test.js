@@ -207,13 +207,13 @@ function loadSaveScan(dir, project) {
 
 // Use the production verification ledger, Retry, Keep Both and review planner.
 // The store, queue scheduling, other app gates and account session are local doubles.
-function loadWorkingChoices(project) {
+function loadWorkingChoices(project, extra = {}) {
   const context = loadMain({ code: [
     ...PACKAGE_CODE(),
     section('function getAssetBaselineSourceRecoveryRouteKey(', 'function getWorkingSourceDiskIdentity('),
     section('function isStructurallyValidWorkingSourceRecord(', 'function getOwnerAcceptanceRecords('),
     section('const workingSourceScanLeases =', 'function failWorkingSourceScan('),
-    section('async function verifyRestoredWorkingSource(', 'async function setWorkingSourceSelection('),
+    section('async function verifyRestoredWorkingSource(', 'function noteWorkingFileChoiceAdmission('),
     section('function noteWorkingFileChoiceAdmission(', 'async function collectInDesignRecoveryReceipt('),
     section('function getWorkingSourceRecoveryChoiceHolds(', 'function getWorkingSourceRecoveryGuardKeys('),
     section('const workingFileChoiceOperations =', 'function getWorkingMediaDiskIdentity('),
@@ -256,9 +256,184 @@ function loadWorkingChoices(project) {
     normalizePresentationMediaOccurrences: () => [], getUnchosenChangedPresentationOutputs: () => ({ names: [] }),
     areProofDependentLegacyPsdsConsistentForReview: () => true, PACKAGE_PRESENTATION_EXTENSIONS: new Set(['.key']),
     MAX_PACKAGE_PLAN_PATH_ALLOCATION_ATTEMPTS: 100, redactFigmaLogText: text => text,
+    ...extra,
   } });
   return context;
 }
+
+// Count project decodes inside the unmodified SQLite store, leaving its methods
+// intact. Use the actual Include command, scanner and folder digest.
+function excludedKeynote(t) {
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'crate-include-keynote-')));
+  const module = { exports: {} };
+  let reads = 0;
+  vm.compileFunction(fs.readFileSync(require.resolve('../parsers/sqlite-store'), 'utf8'),
+    ['require', 'module', 'JSON'])(require, module, {
+    parse(json) { reads++; return JSON.parse(json); }, stringify: JSON.stringify,
+  });
+  const { CrateSqliteStore } = module.exports;
+  const store = new CrateSqliteStore({ userDataRealPath: dir });
+  t.after(() => { store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const file = makeKey(dir, 'folder', { overrides: { 'Index/Document.iwa': null } });
+  const deck = { path: file, name: path.basename(file), ext: '.key', projectRole: 'source' };
+  const project = { id: 'p', status: 'paused', files: [deck], figmaTrackedFiles: [],
+    assetBaseline: { schemaVersion: 1, status: 'empty', decision: null, establishedAt: null } };
+  let authorizations = 0;
+  const c = loadWorkingChoices(project, {
+    CrateSqliteStore, store, Map, getProjects: () => store.get('projects'),
+    readProjectsFromStore: () => ({ projects: store.get('projects'), normalized: false }),
+    mutateProject(id, change) {
+      const row = store.getProjectById(id);
+      const result = change(row);
+      store.upsertProject(row);
+      return result;
+    },
+    accountSession: { generation: 1, canUseWorkspace() { authorizations++; return true; },
+      snapshot: () => ({ identity: { id: 'owner' } }) },
+    watchingActivationSequence: 0, illustratorActivationScopes: new Map(),
+    syncAcceptedSourceWatchSubscriptions() {}, reconcileProjectAssetBaselineScanSources() {},
+    migrateProjectFigmaLinkPrivacy: () => false, normalizeProjectAssetReviewState: () => false,
+  });
+  vm.runInContext([
+    section('const projectCheckReads = new WeakSet();', 'function safelyEnsureProjectProvenance('),
+    section('function getProjectByIdFast(', 'function sendProjectFileStateToRenderer('),
+    section('function clearPersistedCurrentSessionFilesystemEvidence(', 'function normalizeAutoCaptureProjectState('),
+    section('function captureAccountAuthorization(', 'const sharedIpcScopes ='),
+    section('function captureProjectOperation(', 'function activateSingleWatchingProject('),
+  ].join('\n'), c);
+  const key = c.getAssetBaselineSourceRecoveryRouteKey(project, deck);
+  project.workingSourceSelections = { [key]: { state: 'excluded', reason: 'user-excluded', revision: 1 } };
+  store.upsertProject(project);
+  return { c, store, file, key, reads: () => reads, authorizations: () => authorizations,
+    include: () => c.setWorkingSourceSelection('p', deck.name, { action: 'restore', expectedRevision: 1 }) };
+}
+
+test('Keynote Include keeps checking the live operation without decoding the project per bundle entry', async t => {
+  const f = excludedKeynote(t);
+  for (let i = 0; i < 40; i++) fs.writeFileSync(path.join(f.file, 'Data', 'part-' + i), 'data');
+  const result = await f.include();
+  assert.equal(result.verificationStatus, 'scanned');
+  assert.equal(result.selection.state, 'selected');
+  t.diagnostic(f.reads() + ' project decodes, ' + f.authorizations() + ' authorization checks');
+  assert.ok(f.authorizations() > 160, 'live guard still runs throughout the read');
+  assert.ok(f.reads() < 80, 'SQLite project decodes during Include: ' + f.reads());
+});
+
+// Pause at the scan queue to exercise its liveness callback synchronously,
+// including changes that cannot be scheduled reliably between file reads.
+async function checkDuringInclude(t, exercise) {
+  const f = excludedKeynote(t);
+  let entered = false;
+  f.c.runBoundedScanOnOpenQueue = async (_id, _paths, _token, operation) => {
+    entered = true;
+    assert.equal(operation.current(), true);
+    exercise(f, operation.current);
+    return { cancelled: true, outcomes: [] };
+  };
+  await f.include();
+  assert.equal(entered, true);
+}
+
+test('Keynote Include falls back when the stored row reader changes during a scan', t =>
+  checkDuringInclude(t, ({ store }, current) => {
+    const json = store.projectJsonById.get('p');
+    store.projectJsonById.delete('p');
+    assert.equal(current(), false, 'a revision without a row is not a receipt');
+    store.projectJsonById.set('p', json);
+    assert.equal(current(), true);
+    store.projectJsonById.get = () => undefined;
+    try { assert.equal(current(), false); }
+    finally { delete store.projectJsonById.get; }
+  }));
+
+test('Keynote Include rechecks authority after the live guard on a hit and a new read', t =>
+  checkDuringInclude(t, ({ store, c, reads }, current) => {
+    const authorize = c.accountSession.canUseWorkspace;
+    for (const fresh of [false, true]) {
+      if (fresh) store.upsertProject({ ...store.getProjectById('p'), name: 'Renamed' });
+      c.accountSession.canUseWorkspace = () => {
+        store.db.exec('BEGIN');
+        return true;
+      };
+      const before = reads();
+      try { assert.equal(current(), true); }
+      finally {
+        c.accountSession.canUseWorkspace = authorize;
+        store.db.exec('ROLLBACK');
+      }
+      assert.equal(current(), true);
+      assert.equal(reads() - before, 2, 'neither reuse nor retain a result across an open transaction');
+    }
+  }));
+
+test('Keynote Include checks the new attempt after rollback, replacement and account revocation', t =>
+  checkDuringInclude(t, ({ store, key, c }, current) => {
+    const other = store.getProjectById('p');
+    other.workingSourceVerification[key].attempt = 'newer';
+    assert.throws(() => store.transaction(() => {
+      store.upsertProject(other);
+      assert.equal(current(), false);
+      throw new Error('roll back');
+    }), /roll back/);
+    assert.equal(current(), true);
+    const original = store.getProjectById('p');
+    store.upsertProject(other);
+    assert.equal(current(), false);
+    store.upsertProject(original);
+    assert.equal(current(), true);
+    c.accountSession.generation++;
+    assert.equal(current(), false);
+    c.accountSession.generation--;
+    assert.equal(current(), false, 'losing the account retires the operation');
+  }));
+
+test('Keynote Include honors supplied reads and does not reuse them or a cleanup write', t =>
+  checkDuringInclude(t, ({ store, c, key, reads }, current) => {
+    const read = c.openProjectCheckRead('p');
+    read.project.workingSourceVerification[key].attempt = 'supplied';
+    assert.equal(current(read), false);
+    read.close();
+    assert.equal(current(read), true);
+    const project = store.getProjectById('p');
+    project.files[0].currentSessionFilesystemEvidence = true;
+    store.upsertProject(project);
+    const before = reads();
+    assert.equal(current(), true);
+    assert.equal(current(), true);
+    assert.equal(reads() - before, 2, 'the write-back needs another verified read');
+    assert.equal(Object.hasOwn(store.getProjectById('p').files[0], 'currentSessionFilesystemEvidence'), false);
+  }));
+
+test('Keynote Include uses normal reads without stable SQLite authority or for time and disk dependent cleanup', t =>
+  checkDuringInclude(t, ({ store, reads }, current) => {
+    const expectReads = reason => {
+      const before = reads();
+      assert.equal(current(), true);
+      assert.equal(current(), true);
+      assert.equal(reads() - before, 2, reason);
+    };
+    store.transaction(() => expectReads('open write'));
+    const revision = store.getProjectRevisionById('p');
+    for (const value of [null, -1, 0, Number.MAX_SAFE_INTEGER + 1]) {
+      store.projectRevisionById.set('p', value);
+      expectReads('missing or unsafe revision');
+    }
+    store.projectRevisionById.set('p', revision);
+    Object.defineProperty(store, 'getProjectRevisionById', {
+      configurable: true, get() { assert.fail('must not invoke an overridden revision getter'); },
+    });
+    expectReads('overridden method');
+    delete store.getProjectRevisionById;
+    const row = store.getProjectById('p');
+    for (const extra of [
+      { figmaSession: { trackedFiles: [], rateLimitRetryAt: Date.now() + 60000 } },
+      { figmaTrackedFiles: [{ key: 'fixture' }] },
+      { assetBaseline: { status: 'awaiting-first-scan', failedRequiredSources: [{}] } },
+    ]) {
+      store.upsertProject({ ...row, ...extra });
+      expectReads(Object.keys(extra)[0]);
+    }
+  }));
 
 function useWorkingSourceMembership(c) {
   Object.assign(c, {
