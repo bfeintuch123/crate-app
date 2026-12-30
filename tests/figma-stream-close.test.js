@@ -13,21 +13,32 @@ const { trackFigmaNetworkOperation, finalizeFigmaNetworkOperationTracking } = re
 // Keep the real node-fetch response pipeline. Supply the native reply in
 // place of a socket and count what reaches the reader before any timeout.
 async function startRead(t, headers, options = {}) {
-  const incoming = Object.assign(new PassThrough(), {
+  const incoming = Object.assign(new PassThrough({ autoDestroy: false }), {
     statusCode: 200, headers, complete: false,
   });
   const send = t.mock.method(https.globalAgent, 'addRequest', request => {
     queueMicrotask(() => request.emit('response', incoming));
   });
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const counts = { checks: 0, kills: 0, bytes: 0, statuses: [] };
+  const counts = { checks: 0, kills: 0, ends: 0, bytes: 0, statuses: [] };
   FigmaParser.configureStreamRetryPolicy(() => { counts.checks++; return false; });
   FigmaParser.configureRequestObserver(({ status }) => counts.statuses.push(status));
+  let reply;
   configureFigmaStreamReaderLauncher(() => ({
-    onMessage(receive) { counts.ack = bytes => receive({ type: 'ack', bytes }); },
+    onMessage(receive) {
+      reply = receive;
+      counts.ack = bytes => receive({ type: 'ack', bytes });
+    },
     onExit() {},
-    postMessage(message) { if (message.type === 'chunk') counts.bytes += message.data.length; },
+    postMessage(message) {
+      if (message.type === 'chunk') counts.bytes += message.data.length;
+      if (message.type === 'end') {
+        counts.ends++;
+        reply({ type: 'done', summary: { scope: { scopeMode: 'entire-file' }, imageNodeIds: [] } });
+      }
+    },
     kill() { counts.kills++; },
+    release() {},
   }));
   t.after(() => {
     FigmaParser.configureStreamRetryPolicy(null);
@@ -63,6 +74,67 @@ test('an incomplete Figma response reaches the retry policy without a stall time
   assert.deepEqual(counts.statuses, [200]);
   assert.equal(result.scope.fileFetchFailureReason, 'timeout');
   assert.deepEqual(result.assets, []);
+});
+
+async function readToGzipPadding(t, signal) {
+  const json = Buffer.from('{"document":{"type":"DOCUMENT","children":[]}}');
+  // Gunzip reaches EOF on the first padding byte. The second is still due.
+  const padded = Buffer.concat([gzipSync(json), Buffer.alloc(1)]);
+  const decoded = Promise.withResolvers();
+  const read = await startRead(t, {
+    'content-length': String(padded.length + 1), 'content-encoding': 'gzip',
+  }, { signal, onProgress: decoded.resolve });
+  read.incoming.write(padded);
+  await Promise.race([decoded.promise, read.pending]);
+  await nextTurn();
+  assert.equal(read.counts.bytes, json.length);
+  assert.equal(read.counts.ends, 0);
+  assert.equal(read.counts.checks, 0);
+  return read;
+}
+
+test('a gzip decoder ending before the declared HTTP length cannot complete a Figma read', async t => {
+  const { incoming, counts, pending, send } = await readToGzipPadding(t);
+  incoming.destroy();
+  await once(incoming, 'close');
+  await nextTurn();
+  const result = await pending;
+  assert.equal(result.scope.fileFetchFailureReason, 'timeout');
+  assert.equal(counts.ends, 0);
+  assert.equal(counts.kills, 1);
+  assert.equal(counts.checks, 1);
+  assert.equal(send.mock.callCount(), 1);
+});
+
+test('a complete padded Figma response can finish at HTTP end without waiting for close', async t => {
+  const { incoming, counts, pending } = await readToGzipPadding(t);
+  incoming.complete = true;
+  incoming.end(Buffer.alloc(1));
+  assert.equal((await pending).scope.fileFetchStatus, 'success');
+  assert.equal(counts.ends, 1);
+  assert.equal(counts.checks, 0);
+  assert.equal(counts.kills, 0);
+  incoming.destroy();
+});
+
+test('a padded Figma read remains tracked and cancellable after decoder EOF', async t => {
+  const caller = new AbortController();
+  const settlement = trackFigmaNetworkOperation(caller.signal);
+  const { incoming, counts, pending } = await readToGzipPadding(t, caller.signal);
+  let settled = false;
+  settlement.then(() => { settled = true; });
+  finalizeFigmaNetworkOperationTracking(caller.signal);
+  t.mock.timers.tick(29_999);
+  await nextTurn();
+  assert.equal(settled, false);
+  caller.abort();
+  assert.equal((await pending).scope.fileFetchFailureReason, 'timeout');
+  await settlement;
+  assert.equal(counts.ends, 0);
+  assert.equal(counts.kills, 1);
+  assert.equal(counts.checks, 0);
+  assert.equal(getEventListeners(caller.signal, 'abort').length, 0);
+  incoming.destroy();
 });
 
 test('a Figma response that stays open retains its full stall allowance', async t => {
