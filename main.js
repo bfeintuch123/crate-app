@@ -42243,13 +42243,49 @@ async function buildAuthoritativePackagePlan(
 async function captureChoiceChangedPresentations(projectId, operation, pendingReviewDeckKeys = null) {
   try {
     const latest = getProjectByIdFast(projectId);
-    const membership = latest && hasWorkingSourceSelectionState(latest) ? getWorkingSourceMembership(latest) : null;
+    const hasSelection = latest && hasWorkingSourceSelectionState(latest);
+    const membership = hasSelection ? getWorkingSourceMembership(latest) : null;
     const excludedKeys = new Set(latest?.excludedAssetKeys || []);
+
+    // Ownership can throw before a later chosen row (for example, spreading
+    // damaged targets). Keep the original order if a lookup is uncertain.
+    function validRecords(records, valid) {
+      return records === undefined || (records !== null && typeof records === 'object' &&
+        !Array.isArray(records) && Object.values(records).every(valid));
+    }
+    function canCheckChoiceFirst() {
+      if (hasSelection || !latest.files.every(row => typeof row?.path === 'string' &&
+          (row.ext === undefined || typeof row.ext === 'string'))) return false;
+      if (!validRecords(latest.workingFileMediaAttribution, record => Array.isArray(record?.targets))) return false;
+      return validRecords(latest.workingSourceVerification, record => {
+        // Structural validation coerces digests to strings. Even a JSON
+        // object can throw on coercion if it shadows toString.
+        if (typeof record?.sourceFingerprint !== 'string') return false;
+        const outputs = record.requiredEmbeddedOutputs;
+        if (outputs !== undefined && (!Array.isArray(outputs) || outputs.length > 8192 ||
+            !outputs.every(item => typeof item?.sourceDigest === 'string' && typeof item.outputDigest === 'string'))) return false;
+        return isStructurallyValidWorkingSourceRecord(record);
+      });
+    }
+    function mayHaveChoice(row) {
+      if (row.presentationChoiceSuperseded !== undefined) return false;
+      // Pending acceptance and logical PSD keys can themselves resolve paths.
+      if (row.acceptedPending === true || isScanOnSaveEmbeddedPsdFile(row)) return true;
+      return ['scan-on-save-presentation', 'embedded-media'].includes(row.source) &&
+        hasIndividualAssetChoice(latest, row, excludedKeys);
+    }
+    // A shared path can reappear or retarget between a bulk row and a later
+    // choice. Skip ownership only for the whole pass, never individual rows.
+    let skipOwnership;
+    function hasChosenMedia(deck) {
+      skipOwnership ??= canCheckChoiceFirst() && !latest.files.some(mayHaveChoice);
+      return !skipOwnership && latest.files.some(row => row.presentationChoiceSuperseded === undefined &&
+        isPresentationMediaRowOf(latest, row, deck.path) && hasIndividualAssetChoice(latest, row, excludedKeys));
+    }
     const decks = (latest?.files || []).filter(file => ['.pptx', '.key'].includes(path.extname(file.path || '').toLowerCase()) &&
       isWorkingSourceFile(file) && !(membership && (isUnretainedExcludedScanSource(membership, file) ||
         membership.facts.get(getTrackedFileDedupKey(file))?.included === false)) &&
-      latest.files.some(row => row.presentationChoiceSuperseded === undefined && isPresentationMediaRowOf(latest, row, file.path) &&
-        hasIndividualAssetChoice(latest, row, excludedKeys)));
+      hasChosenMedia(file));
     for (const deck of decks) {
       if (!operation?.current()) return null;
       // Review must answer while Restore is still capturing the deck. Leave
