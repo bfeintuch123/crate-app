@@ -308,6 +308,7 @@ test('Fix 4: fileVisualProjectCache hits on CrateSqliteStore clones and invalida
     const visualIdentity = 'a'.repeat(43);
     const visualRevision = 'b'.repeat(43);
     context.fileVisualProjectCache.set('p-vis', {
+      storeRef: new WeakRef(store),
       epoch,
       generation: context.fileVisualProjectCacheGeneration,
       projectRevision: rev,
@@ -328,6 +329,7 @@ test('Fix 4: fileVisualProjectCache hits on CrateSqliteStore clones and invalida
       projectId: 'p-vis',
       visualIdentity,
       visualRevision,
+      requestStore: store,
       requestEpoch: epoch,
       requestProject: project,
       requestFile: file,

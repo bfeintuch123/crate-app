@@ -10203,6 +10203,7 @@ function getCurrentFileVisualProjectCache(projectId, project) {
   const cache = fileVisualProjectCache.get(projectId);
   if (
     !cache ||
+    cache.storeRef.deref() !== store ||
     cache.epoch !== getFileVisualProjectCacheEpoch(projectId) ||
     cache.generation !== fileVisualProjectCacheGeneration ||
     cache.illustratorScope !== getIllustratorActivationScope(projectId)
@@ -10385,7 +10386,9 @@ async function createRendererFilePresentation(project, file, membership = getWor
     sourceRecoveryAllowed: await isFailedRequiredAssetBaselineSource(project, file),
     excluded: isAssetReviewFileExcluded(project, file, exclusionContext),
     visualIdentity: createProjectFileVisualIdentity(project.id, file),
-    visualRevision: await createProjectFileVisualRevision(project.id, file, options?.revisionMemo),
+    visualRevision: options?.excludedPending === true
+      ? null
+      : await createProjectFileVisualRevision(project.id, file, options?.revisionMemo),
   };
 }
 
@@ -10428,9 +10431,12 @@ async function getProjectAssetWorkspace(projectId, retryCount = 0) {
     excludedKeys: new Set(targetProject?.excludedAssetKeys || []),
     individualContentExclusions: null,
   });
+  const workspaceStore = store;
   const workspaceAccountGeneration = accountSession?.generation;
   await refreshWorkingSourceLocators(projectId);
+  if (store !== workspaceStore) return null;
   await refreshWorkingSourceVerification(projectId);
+  if (store !== workspaceStore) return null;
   const project = getProjectByIdFast(projectId);
   const projectRevision = typeof store?.getProjectRevisionById === 'function'
     ? store.getProjectRevisionById(projectId)
@@ -10456,6 +10462,7 @@ async function getProjectAssetWorkspace(projectId, retryCount = 0) {
 
   // Filtering can await source-session evidence. Revalidate the exact state
   // captured above before using its result or building presentation data.
+  if (store !== workspaceStore) return null;
   const currentProjectAfterSelection = getProjectByIdFast(projectId);
   const postSelectionRevision = typeof store?.getProjectRevisionById === 'function'
     ? store.getProjectRevisionById(projectId)
@@ -10500,7 +10507,8 @@ async function getProjectAssetWorkspace(projectId, retryCount = 0) {
   const figmaSourceIdentityCache = new Map();
   const previousCache = fileVisualProjectCache.get(projectId);
   const revisionMemo = {
-    previous: previousCache?.epoch === cacheEpoch && previousCache.generation === cacheGeneration &&
+    previous: previousCache?.storeRef.deref() === workspaceStore &&
+      previousCache.epoch === cacheEpoch && previousCache.generation === cacheGeneration &&
       previousCache.accountGeneration === workspaceAccountGeneration && previousCache.illustratorScope === illustratorScope
       ? previousCache.revisions : null,
     next: new Map(),
@@ -10522,8 +10530,10 @@ async function getProjectAssetWorkspace(projectId, retryCount = 0) {
   // Excluded Needs Review records: Excluded rows of Added origin with one [+].
   // They are never working files or package members until Include accepts them.
   const excludedPendingEntries = getProjectedExcludedPendingEntries(project, scopedProject);
+  // These rows use a type badge. Keep their identity for Include, but skip the visual revision.
+  const excludedPendingOptions = { ...presentationOptions, excludedPending: true };
   const excludedPendingFiles = await mapWorkspaceRows(excludedPendingEntries, async (entry, sourceIndex) => ({
-    ...(await createRendererFilePresentation(project, entry, membership, null, presentationOptions)),
+    ...(await createRendererFilePresentation(project, entry, membership, null, excludedPendingOptions)),
     assetOrigin: 'added',
     projectRole: 'asset',
     protectedSource: false,
@@ -10531,9 +10541,6 @@ async function getProjectAssetWorkspace(projectId, retryCount = 0) {
     included: false,
     excluded: true,
     excludedPending: true,
-    // File visuals stay limited to project and Needs Review files; the row
-    // shows its type badge instead of a thumbnail.
-    visualRevision: null,
     sourceIndex,
   }));
   const visualRecords = new Map();
@@ -10555,6 +10562,7 @@ async function getProjectAssetWorkspace(projectId, retryCount = 0) {
   // in-flight workspace build from publishing or returning stale records
   // after a concurrent project update. Retry once so the renderer receives a
   // current snapshot; repeated churn fails closed instead of returning stale data.
+  if (store !== workspaceStore) return null;
   const currentProject = getProjectByIdFast(projectId);
   const postPresentationRevision = typeof store?.getProjectRevisionById === 'function'
     ? store.getProjectRevisionById(projectId)
@@ -10604,12 +10612,16 @@ async function getProjectAssetWorkspace(projectId, retryCount = 0) {
   }
   if (workspaceIsFresh) {
     fileVisualProjectCache.set(projectId, {
+      // Revision numbers are local to a store. Do not retain a replaced store through its cached projects.
+      storeRef: new WeakRef(workspaceStore),
       epoch: cacheEpoch,
       generation: cacheGeneration,
       projectRevision,
-      project,
-      files: projectFiles,
-      pendingFiles: projectPendingFiles,
+      // SQLite validates by revision and compares project ids after async visual work.
+      // Legacy stores still compare the original project and both arrays by reference.
+      ...(Number.isSafeInteger(projectRevision) && typeof store?.getProjectById === 'function'
+        ? { project: { id: project.id } }
+        : { project, files: projectFiles, pendingFiles: projectPendingFiles }),
       illustratorScope,
       accountGeneration: workspaceAccountGeneration,
       revisions: revisionMemo.next,
@@ -11070,6 +11082,7 @@ function runSerializedFileVisualRasterWork(task) {
 
 const MAX_RASTER_THUMBNAIL_MEMORY_CACHE_ENTRIES = 256;
 const rasterThumbnailMemoryCache = new Map();
+let rasterThumbnailMemoryStoreRef = null;
 
 function getRasterThumbnailMemoryCacheKey(filePath, stat) {
   if (typeof filePath !== 'string' || !stat) return null;
@@ -11088,9 +11101,11 @@ function rememberRasterThumbnail(cacheKey, dataUrl) {
 }
 
 function getBoundedRasterThumbnail(projectId, file, visualRevision, authGuard = null) {
+  const capturedStore = store;
   const capturedCacheGeneration = rasterThumbnailCacheGeneration;
   const capturedProjectEpoch = getFileVisualProjectCacheEpoch(projectId);
   const canPublishThumbnail = () => {
+    if (store !== capturedStore) return false;
     if (rasterThumbnailCacheGeneration !== capturedCacheGeneration) return false;
     if (getFileVisualProjectCacheEpoch(projectId) !== capturedProjectEpoch) return false;
     if (typeof authGuard === 'function') {
@@ -11111,6 +11126,10 @@ function getBoundedRasterThumbnail(projectId, file, visualRevision, authGuard = 
         return { stale: true };
       }
       const hasStatCacheStore = typeof store?.getStatCache === 'function';
+      if (hasStatCacheStore && rasterThumbnailMemoryStoreRef?.deref() !== store) {
+        rasterThumbnailMemoryCache.clear();
+        rasterThumbnailMemoryStoreRef = new WeakRef(store);
+      }
       const memoryKey = hasStatCacheStore ? getRasterThumbnailMemoryCacheKey(file.path, source.sourceStat) : null;
       const cachedMemory = memoryKey ? rasterThumbnailMemoryCache.get(memoryKey) : null;
       const cachedPersisted = (cachedMemory || !hasStatCacheStore)
@@ -11161,10 +11180,12 @@ function getProjectOwnedFileVisualRequestError({
   projectId,
   visualIdentity,
   visualRevision,
+  requestStore,
   requestEpoch,
   requestProject,
   requestFile,
 }) {
+  if (store !== requestStore) return { error: 'stale_visual' };
   const usesRevisionCache = typeof store?.getProjectRevisionById === 'function';
   if (usesRevisionCache && typeof projectId === 'string') {
     const fastCache = getCurrentFileVisualProjectCache(projectId, null);
@@ -11229,6 +11250,7 @@ function getProjectOwnedFileVisualRequestError({
 }
 
 async function getProjectOwnedFileVisual(projectId, visualIdentity, visualRevision) {
+  const requestStore = store;
   let cached = typeof projectId === 'string' && typeof store?.getProjectRevisionById === 'function'
     ? getCurrentFileVisualProjectCache(projectId, null)
     : null;
@@ -11252,6 +11274,7 @@ async function getProjectOwnedFileVisual(projectId, visualIdentity, visualRevisi
     projectId,
     visualIdentity,
     visualRevision,
+    requestStore,
     requestEpoch,
     requestProject: project,
     requestFile: file,
