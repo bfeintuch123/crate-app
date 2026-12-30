@@ -8837,6 +8837,41 @@ function sanitizeWorkingFileChoiceName(value) {
   return Array.from(name).slice(0, 255).join('');
 }
 
+function areInDesignChoiceReferencesAvailable(project, references) {
+  const inOrder = () => references.every(ref => isAcceptedProjectFilePath(project, ref.path) && fs.existsSync(ref.path));
+  if (normalizeTrackedFilePath.turnMemo || normalizeTrackedFilePath.realpathCounter) return inOrder();
+
+  // Looking ahead must not invoke getters or proxy traps that the ordinary
+  // short-circuiting scan might never reach. Index only plain stored paths.
+  const { isProxy } = require('util').types;
+  const files = !isProxy(project) && Object.getOwnPropertyDescriptor(project, 'files')?.value;
+  const firstByPath = new Map();
+  for (const rows of [references, files]) {
+    if (isProxy(rows) || !Array.isArray(rows) || !rows.length || Object.getPrototypeOf(rows) !== Array.prototype ||
+        Object.hasOwn(rows, 'some') || Object.hasOwn(rows, 'every')) return inOrder();
+    for (let i = 0; i < rows.length; i++) {
+      const row = Object.getOwnPropertyDescriptor(rows, i)?.value;
+      if (!row || isProxy(row) || Object.getPrototypeOf(row) !== Object.prototype) return inOrder();
+      const raw = Object.getOwnPropertyDescriptor(row, 'path')?.value;
+      if (typeof raw !== 'string' || !path.isAbsolute(raw) || raw.includes('\0')) return inOrder();
+      if (rows === files && !firstByPath.has(raw)) firstByPath.set(raw, i);
+    }
+  }
+
+  // An exact spelling moves ahead of possible aliases. Resolve both sides
+  // independently on disk. If they disagree, try every other row in its
+  // original order, including earlier aliases and later duplicate spellings.
+  function accepted(filePath) {
+    const first = firstByPath.get(filePath);
+    if (first === undefined) return isAcceptedProjectFilePath(project, filePath);
+    const normalized = normalizeTrackedFilePath(filePath);
+    if (!normalized) return false;
+    if (normalizeTrackedFilePath(files[first].path) === normalized) return true;
+    return files.some((row, index) => index !== first && normalizeTrackedFilePath(row.path) === normalized);
+  }
+  return references.every(ref => accepted(ref.path) && fs.existsSync(ref.path));
+}
+
 function getWorkingFileChoicePresentation(project) {
   const obligations = getWorkingFileChoiceObligations(project);
   const summary = { version: 1, blocked: hasWorkingSourceRecoveryHold(project) || obligations.blocked, remaining: obligations.pending.length,
@@ -8896,7 +8931,7 @@ function getWorkingFileChoicePresentation(project) {
     const receipt = getWorkingSourceVerification(project, source);
     const identity = getExplicitWorkingFileIdentity(project, source);
     const inDesignDependenciesAvailable = path.extname(source.path || '').toLowerCase() !== '.indd' ||
-      (receipt?.requiredReferences || []).every(ref => isAcceptedProjectFilePath(project, ref.path) && fs.existsSync(ref.path));
+      areInDesignChoiceReferencesAvailable(project, receipt?.requiredReferences || []);
     const ready = recoveryChoiceHolds !== null && !recoveryChoiceHolds.has(key) && !!identity && !hasWorkingFileDirtyHold(project, source) && ['scanned', 'no-extractor'].includes(receipt?.status) &&
       !receipt.unresolved.length && isWorkingSourceDiskIdentityCurrent(source, receipt) && inDesignDependenciesAvailable;
     // Presentation tokens bind all choices, current source bytes and all package
