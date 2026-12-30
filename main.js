@@ -23103,6 +23103,7 @@ function cancelFigmaUnlinkCleanupJob(projectId = null) {
   const jobs = projectId === null ? [...figmaUnlinkCleanupJobs.values()] : [figmaUnlinkCleanupJobs.get(projectId)].filter(Boolean);
   for (const job of jobs) {
     job.cancelled = true;
+    if (job.retired) job.retiredInventory = null;
     if (figmaUnlinkCleanupJobs.get(job.projectId) === job) figmaUnlinkCleanupJobs.delete(job.projectId);
     job.done.resolve({ cancelled: true, removed: job.removed, kept: job.kept });
   }
@@ -23143,14 +23144,63 @@ function indexFigmaUnlinkCleanupRows(index, rows, startedAt, maxRows) {
   return indexed;
 }
 
+// Bound the extra lifetime of old strings after a write. Larger inventories
+// still use the full reader on every turn.
+const FIGMA_RETIRED_MAX_JSON_CHARS = 16 * 1024 * 1024;
+const FIGMA_RETIRED_MAX_PATHS = 50_000;
+
+// Check the reader before the full read too. A one-use override can restore
+// itself while returning different paths. getVerifiedProjectIds checks the
+// stock reader and the newly verified rows after the read.
+function retiredFigmaCleanupReader(source) {
+  const { isProxy } = require('node:util').types;
+  if (!source || !CrateSqliteStore || isProxy(source) || Object.getPrototypeOf(source) !== CrateSqliteStore.prototype ||
+      Object.hasOwn(source, 'get') || Object.getOwnPropertyDescriptor(source, 'closed')?.value !== false) return null;
+  const records = Object.getOwnPropertyDescriptor(source, 'projectJsonById')?.value;
+  const order = Object.getOwnPropertyDescriptor(source, 'projectOrder')?.value;
+  if (!records || isProxy(records) || Object.getPrototypeOf(records) !== Map.prototype || Object.hasOwn(records, 'get') ||
+      isProxy(order) || !Array.isArray(order) || order.length > MAX_PROJECTS) return null;
+  for (let i = 0; i < order.length; i += 1) {
+    if (typeof Object.getOwnPropertyDescriptor(order, i)?.value !== 'string') return null;
+  }
+  return Object.getOwnPropertyDescriptor(CrateSqliteStore.prototype, 'get')?.value;
+}
+
+// Match the exact ordered strings used by get('projects'). A revision alone
+// cannot prove that an earlier path inventory still describes these rows.
+function verifiedRetiredFigmaJson(source) {
+  const ids = CrateSqliteStore.getVerifiedProjectIds(source);
+  if (!ids) return null;
+  const json = ids.map(id => source.projectJsonById.get(id));
+  return json.reduce((total, row) => total + row.length, 0) <= FIGMA_RETIRED_MAX_JSON_CHARS ? json : null;
+}
+
 function readFigmaUnlinkCleanupRows(projectId) {
-  if (figmaUnlinkCleanupJobs.get(projectId)?.retired) {
+  const job = figmaUnlinkCleanupJobs.get(projectId);
+  if (job?.retired) {
     // Previously published paths can also be referenced by a manual row
     // in a different project. Failure to read that inventory keeps bytes.
+    const source = store;
+    const reader = retiredFigmaCleanupReader(source);
+    const inventory = job.retiredInventory;
+    if (reader && inventory?.source === source) {
+      const current = verifiedRetiredFigmaJson(source);
+      if (current && current.length === inventory.json.length &&
+          current.every((row, i) => row === inventory.json[i])) return inventory.rows;
+    }
+    job.retiredInventory = null;
     const projects = storedProjectsForCleanup();
     if (!Array.isArray(projects) || !projects.some(project => project?.id === projectId)) return null;
-    return projects.flatMap(project => [...(project.files || []), ...(project.pendingFiles || [])])
+    const rows = projects.flatMap(project => [...(project.files || []), ...(project.pendingFiles || [])])
       .filter(row => row && typeof row.path === 'string' && row.path);
+    if (!reader || store !== source || reader !== CrateSqliteStore.prototype.get ||
+        rows.length > FIGMA_RETIRED_MAX_PATHS) return rows;
+    const json = verifiedRetiredFigmaJson(source);
+    if (!json) return rows;
+    // Keep only path spellings. Indexing, claims and all disk checks stay live.
+    const paths = rows.map(row => ({ path: row.path }));
+    job.retiredInventory = { source, json, rows: paths };
+    return paths;
   }
   const project = getProjectByIdFast(projectId);
   if (!project) return null;
@@ -23291,6 +23341,7 @@ async function runFigmaUnlinkCleanupJob(job) {
   } catch (error) {
     console.warn('[crate][figma] first-import cleanup stopped:', sanitizeFigmaRendererIssue(error));
   } finally {
+    if (job.retired) job.retiredInventory = null;
     if (figmaUnlinkCleanupJobs.get(projectId) === job) {
       figmaUnlinkCleanupJobs.delete(projectId);
       if (!job.cancelled) {
