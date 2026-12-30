@@ -44019,7 +44019,7 @@ function buildExpectedPrivateStagedPackageTree(intendedFiles, bundles) {
   return expected;
 }
 
-function inspectPrivateStagedPackageFile(filePath, hardenMode) {
+function inspectPrivateStagedPackageFile(filePath, hardenMode, scratch) {
   const noFollow = Number.isInteger(fs.constants.O_NOFOLLOW) ? fs.constants.O_NOFOLLOW : 0;
   const nonBlock = Number.isInteger(fs.constants.O_NONBLOCK) ? fs.constants.O_NONBLOCK : 0;
   let fd = null;
@@ -44039,7 +44039,7 @@ function inspectPrivateStagedPackageFile(filePath, hardenMode) {
     }
 
     const hash = crypto.createHash('sha256');
-    const buffer = Buffer.allocUnsafe(1024 * 1024);
+    const buffer = scratch.buffer ??= Buffer.allocUnsafe(1024 * 1024);
     while (true) {
       const bytesRead = fs.readSync(fd, buffer, 0, buffer.length, null);
       if (bytesRead === 0) break;
@@ -44214,6 +44214,8 @@ function inspectPrivateStagedPackageBundle(bundlePath, recorded) {
 function inspectPrivateStagedPackageTree(stagingFolder, expected, hardenModes, bundles, inspectFile = inspectPrivateStagedPackageFile, written = null) {
   const entries = [];
   const seen = new Set();
+  // Synchronous hashes consume each read before the next. A reentrant walk gets its own buffer.
+  const scratch = inspectFile === inspectPrivateStagedPackageFile ? { buffer: null } : null;
 
   const visit = (absolutePath, relativePath) => {
     const expectedType = expected.get(relativePath);
@@ -44236,7 +44238,7 @@ function inspectPrivateStagedPackageTree(stagingFolder, expected, hardenModes, b
     if (actualType !== expectedType) throw new PackageReviewChangedError();
 
     if (actualType === 'file') {
-      const file = inspectFile(absolutePath, hardenModes);
+      const file = inspectFile(absolutePath, hardenModes, scratch);
       entries.push({ relativePath, type: 'file', ...file });
       return;
     }
