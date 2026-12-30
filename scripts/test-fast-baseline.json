@@ -1,5 +1,7 @@
 {
   "notOnLinux": {
+    "tests/asset-controls-real-browser.part-2.test.js": "All remaining tests skip themselves here: they drive a real Chrome or Chromium, and the Linux host has none installed, so the file runs no test.",
+    "tests/asset-controls-real-browser.test.js": "All remaining tests skip themselves here: they drive a real Chrome or Chromium, and the Linux host has none installed, so the file runs no test.",
     "tests/cross-app-live-pipeline.test.js": "15 of 17 tests fail on Linux; the file uses /usr/bin/zip and /usr/bin/unzip, which the Linux host does not have installed.",
     "tests/cross-app-quick-fixtures.test.cjs": "10 of 16 tests fail on Linux; the fixtures are built with /usr/bin/zip, which the Linux host does not have installed.",
     "tests/illustrator-failed-reading-scope.test.js": "40 of 47 tests fail on Linux: the saved-file link scan reads only paths under /Users or /Volumes.",
