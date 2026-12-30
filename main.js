@@ -42261,21 +42261,25 @@ async function captureChoiceChangedPresentations(projectId, operation, pendingRe
         return isStructurallyValidWorkingSourceRecord(record);
       });
     }
-    let choiceFirst;
+    function mayHaveChoice(row) {
+      if (row.presentationChoiceSuperseded !== undefined) return false;
+      // Pending acceptance and logical PSD keys can themselves resolve paths.
+      if (row.acceptedPending === true || isScanOnSaveEmbeddedPsdFile(row)) return true;
+      return ['scan-on-save-presentation', 'embedded-media'].includes(row.source) &&
+        hasIndividualAssetChoice(latest, row, excludedKeys);
+    }
+    // A shared path can reappear or retarget between a bulk row and a later
+    // choice. Skip ownership only for the whole pass, never individual rows.
+    let skipOwnership;
+    function hasChosenMedia(deck) {
+      skipOwnership ??= canCheckChoiceFirst() && !latest.files.some(mayHaveChoice);
+      return !skipOwnership && latest.files.some(row => row.presentationChoiceSuperseded === undefined &&
+        isPresentationMediaRowOf(latest, row, deck.path) && hasIndividualAssetChoice(latest, row, excludedKeys));
+    }
     const decks = (latest?.files || []).filter(file => ['.pptx', '.key'].includes(path.extname(file.path || '').toLowerCase()) &&
       isWorkingSourceFile(file) && !(membership && (isUnretainedExcludedScanSource(membership, file) ||
         membership.facts.get(getTrackedFileDedupKey(file))?.included === false)) &&
-      latest.files.some(row => {
-        if (row.presentationChoiceSuperseded !== undefined) return false;
-        choiceFirst ??= canCheckChoiceFirst();
-        if (!choiceFirst || row.acceptedPending === true || isScanOnSaveEmbeddedPsdFile(row)) {
-          return isPresentationMediaRowOf(latest, row, file.path) && hasIndividualAssetChoice(latest, row, excludedKeys);
-        }
-        // Only these sources can be presentation media. Without pending
-        // acceptance or a logical PSD key, choice reads just fields and the Set.
-        return ['scan-on-save-presentation', 'embedded-media'].includes(row.source) &&
-          hasIndividualAssetChoice(latest, row, excludedKeys) && isPresentationMediaRowOf(latest, row, file.path);
-      }));
+      hasChosenMedia(file));
     for (const deck of decks) {
       if (!operation?.current()) return null;
       // Review must answer while Restore is still capturing the deck. Leave

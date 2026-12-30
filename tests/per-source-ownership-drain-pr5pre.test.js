@@ -495,7 +495,24 @@ test('presentation choice capture skips path resolution for bulk media and still
   assert.equal(await capture(), true);
   assert.deepEqual(scans, [deck.path]);
   assert.ok(paths.includes(deck.path));
-  assert.ok(!paths.includes('/other.png'));
+});
+
+test('a later Exclude sees a shared attribution path retargeted after a bulk row', async () => {
+  for (const becomesOwner of [true, false]) {
+    let first = true;
+    const { project, chosen, capture, scans, deck } = choiceCaptureFixture({
+      fs: { realpathSync: { native(file) {
+        if (file !== '/shared') return file;
+        const matches = first ? !becomesOwner : becomesOwner;
+        first = false;
+        return matches ? chosen.path : '/unrelated.png';
+      } } },
+    });
+    delete chosen.assetBaselineSourcePath;
+    project.workingFileMediaAttribution = { deck: { targets: [{ path: '/shared' }] } };
+    assert.equal(await capture(), true);
+    assert.deepEqual(scans, becomesOwner ? [deck.path] : []);
+  }
 });
 
 test('presentation choice capture preserves ownership failures before a later Exclude', async () => {
