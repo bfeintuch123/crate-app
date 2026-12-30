@@ -220,12 +220,18 @@ function createPackageNameAllocator(existingNames = [], options = {}) {
   const nextCounterByName = new Map();
   // Keep just one unsuffixed spelling so unique names don't fill a second collection.
   let lastUnsuffixedName;
+  let truncatedRun = null;
   return rawName => {
+    // Consume the run up front so a different spelling or a failure ends it.
+    const previous = truncatedRun;
+    truncatedRun = null;
     const safeName = sanitizePackageFileName(rawName, 'file');
     const ext = path.extname(safeName);
     const base = path.basename(safeName, ext);
-    const attemptedKeys = new Set();
-    const start = nextCounterByName.get(safeName) ?? (safeName === lastUnsuffixedName ? 1 : 0);
+    const resume = previous?.safeName === safeName ? previous : null;
+    const attemptedKeys = resume?.attemptedKeys ?? new Set();
+    const start = resume?.nextCounter ?? nextCounterByName.get(safeName) ??
+      (safeName === lastUnsuffixedName ? 1 : 0);
     for (let counter = start; counter < maxAttempts; counter++) {
       const suffix = counter === 0 ? '' : `_${counter}`;
       const maxBaseLength = MAX_PACKAGE_NAME_LENGTH - ext.length - suffix.length;
@@ -244,12 +250,15 @@ function createPackageNameAllocator(existingNames = [], options = {}) {
       attemptedKeys.add(collisionKey);
       if (usedKeys.has(collisionKey)) continue;
       usedKeys.add(collisionKey);
-      // Occupied keys never leave. Resume only for this exact spelling and only
-      // when no suffix can truncate the base and repeat an earlier attempted key.
+      // Occupied keys never leave. When every suffix fits, a counter is enough.
       if (safeName.length + maxSuffixLength <= MAX_PACKAGE_NAME_LENGTH &&
           Buffer.byteLength(safeName, 'utf8') + maxSuffixLength <= MAX_PACKAGE_COMPONENT_BYTES) {
         if (counter === 0) lastUnsuffixedName = safeName;
         else nextCounterByName.set(safeName, counter + 1);
+      } else if (counter === start) {
+        // Truncation can repeat an earlier key, so keep the full set for this
+        // run only. Never retain a scan through pre-existing reservations.
+        truncatedRun = { safeName, nextCounter: counter + 1, attemptedKeys };
       }
       return outputName;
     }
