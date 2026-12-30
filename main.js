@@ -39,7 +39,7 @@ process.on('uncaughtExceptionMonitor', () => {
 const Store = require('electron-store');
 const chokidar = require('chokidar');
 const { execSync, exec, execFile, execFileSync } = require('child_process');
-const { promisify, isDeepStrictEqual } = require('util');
+const { promisify, isDeepStrictEqual, types: utilTypes } = require('util');
 const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
 const crypto = require('crypto');
@@ -10738,7 +10738,7 @@ function encodeBoundedFileVisual(image) {
   }
 }
 
-function resolveProjectOwnedFileVisualRecord(projectId, visualIdentity, projectOverride = null) {
+function resolveProjectOwnedFileVisualRecord(projectId, visualIdentity, projectOverride = null, freshRead = false) {
   if (
     typeof projectId !== 'string' || projectId.length === 0 || projectId.length > 128 ||
     typeof visualIdentity !== 'string' || !FILE_VISUAL_ID_PATTERN.test(visualIdentity)
@@ -10750,7 +10750,11 @@ function resolveProjectOwnedFileVisualRecord(projectId, visualIdentity, projectO
   const project = projectOverride || getProjectByIdFast(projectId);
   const cached = getCurrentFileVisualProjectCache(projectId, project);
   if (cached) return cached.visualRecords.get(visualIdentity)?.file || null;
-  const scopedProject = project && getIllustratorScopedProjectView(project);
+  // SQLite parses a new project for each of the thumbnail's checks. No other
+  // reader gets that object. Other stores and caller-owned projects can reuse it.
+  const singleUse = freshRead && CrateSqliteStore && store && !utilTypes.isProxy(store) &&
+    Object.getPrototypeOf(store) === CrateSqliteStore.prototype && !Object.hasOwn(store, 'getProjectById');
+  const scopedProject = project && getIllustratorScopedProjectView(project, null, singleUse);
   if (!scopedProject) return null;
   return [...(scopedProject.files || []), ...(scopedProject.pendingFiles || [])].find(file => (
     createProjectFileVisualIdentity(projectId, file) === visualIdentity
@@ -11201,7 +11205,7 @@ function getProjectOwnedFileVisualRequestError({
     }
   }
   if (!currentProject) return { error: 'not_found' };
-  const currentFile = resolveProjectOwnedFileVisualRecord(projectId, visualIdentity, currentProject);
+  const currentFile = resolveProjectOwnedFileVisualRecord(projectId, visualIdentity, currentProject, true);
   if (!currentFile) return { error: 'not_found' };
   const identityChanged = usesPerProjectStore
     ? (
@@ -11239,7 +11243,7 @@ async function getProjectOwnedFileVisual(projectId, visualIdentity, visualRevisi
   const cachedRecord = cached?.visualRecords.get(visualIdentity) || null;
   const file = cachedRecord
     ? cachedRecord.file
-    : resolveProjectOwnedFileVisualRecord(projectId, visualIdentity, project);
+    : resolveProjectOwnedFileVisualRecord(projectId, visualIdentity, project, !cached);
   if (!file) return { error: 'not_found' };
   const requestEpoch = getFileVisualProjectCacheEpoch(projectId);
   if (
@@ -28216,7 +28220,7 @@ function keepEligibleOwnerSourceNames(record, allowed) {
 // nested rows in place, and the filter follows references anywhere in the
 // graph. Compare ordered keys, identities (including aliases) and values.
 // Bypass unusual or oversized graphs instead of trusting a partial snapshot.
-function illustratorViewSnapshot(project, scope, view) {
+function illustratorViewSnapshot(project, scope, view, singleUse = false) {
   const state = [scope, scope?.revision, scope?.activationToken, scope?.status, scope?.baselineFlag];
   if (scope) {
     for (const key of ILLUSTRATOR_SCOPE_SET_KEYS) {
@@ -28233,6 +28237,10 @@ function illustratorViewSnapshot(project, scope, view) {
     ? undefined : store.get('projects', []));
   state.push(outputs.length);
   for (const output of outputs) state.push(output);
+
+  // Keep the projection, alias lookups and scope checks in their original
+  // order. Only skip recording a graph that cannot be looked up again.
+  if (singleUse && view === project && canUseManualProjectView(project, scope)) return null;
 
   const seen = new Set();
   function record(value, depth) {
@@ -28256,7 +28264,7 @@ function illustratorViewSnapshot(project, scope, view) {
 
 function memoizeIllustratorViews(build, runWithRealpaths) {
   const views = new WeakMap();
-  function readDefault(project, scope) {
+  function readDefault(project, scope, singleUse) {
     const previous = views.get(project);
     if (previous) {
       const state = illustratorViewSnapshot(project, scope, previous.view);
@@ -28275,21 +28283,53 @@ function memoizeIllustratorViews(build, runWithRealpaths) {
     const view = build(project, normalizeTrackedFilePath, scope);
     // Retain only a comparison snapshot. Never install it as a resolver.
     const paths = Array.from(normalizeTrackedFilePath.turnMemo);
-    const state = illustratorViewSnapshot(project, scope, view);
+    const state = illustratorViewSnapshot(project, scope, view, singleUse && !previous);
     if (state) views.set(project, { state, paths, view });
     return view;
   }
   // Share fresh alias checks with a rebuild in this synchronous call. Membership's
   // resolver also needs this memo for helpers that normalize paths directly,
   // but its closure must never share a projected view across calls.
-  return (project, scope, pathOf) => runWithRealpaths(() => pathOf === normalizeTrackedFilePath
-    ? readDefault(project, scope)
+  return (project, scope, pathOf, singleUse) => runWithRealpaths(() => pathOf === normalizeTrackedFilePath
+    ? readDefault(project, scope, singleUse)
     : build(project, pathOf, scope));
 }
 
 const readIllustratorScopedView = memoizeIllustratorViews(buildIllustratorScopedProjectView, withRealpathTurnMemo);
 
-function getIllustratorScopedProjectView(project, pathOfOverride = null) {
+function canUseManualProjectView(project, scope) {
+  // Inspect stored data only. Accessors and custom iterators must keep the
+  // full projection's order of reads, including any errors.
+  const field = (row, key) => row && !utilTypes.isProxy(row)
+    ? Object.getOwnPropertyDescriptor(row, key)?.value : undefined;
+  const files = field(project, 'files'), pendingFiles = field(project, 'pendingFiles');
+  for (const rows of [files, pendingFiles]) {
+    if (!Array.isArray(rows) || utilTypes.isProxy(rows) || Object.getPrototypeOf(rows) !== Array.prototype ||
+        Object.hasOwn(rows, Symbol.iterator)) return false;
+  }
+  if (!files.length || pendingFiles.length || Object.hasOwn(pendingFiles, 'includes')) return false;
+  if (scope) {
+    if (field(scope, 'status') !== 'ready') return false;
+    // The view and its snapshot iterate these sets. A size hint alone can't
+    // establish that a malformed scope has nothing to hide.
+    for (const key of ILLUSTRATOR_SCOPE_SET_KEYS) {
+      const paths = field(scope, key);
+      if (!utilTypes.isSet(paths) || Object.getPrototypeOf(paths) !== Set.prototype ||
+          Object.hasOwn(paths, 'size') || Object.hasOwn(paths, Symbol.iterator)) return false;
+    }
+    if (scope.baselineDocumentPaths.size || scope.excludedLinkedPaths.size) return false;
+  }
+  // Explicit rows always pass isIllustratorScopedFileAllowed. With no pending
+  // rows or hidden paths, the full projection returns this very project.
+  for (let i = 0; i < files.length; i++) {
+    const file = field(files, i);
+    if (field(file, 'source') !== 'manual-browse' || typeof field(file, 'path') !== 'string' ||
+        !isExplicitUserCapturedFile(file)) return false;
+  }
+  return true;
+}
+
+function getIllustratorScopedProjectView(project, pathOfOverride = null, singleUse = false) {
   if (!project) return project;
   const scope = getIllustratorActivationScope(project.id);
   const pathOf = typeof pathOfOverride === 'function' ? pathOfOverride : normalizeTrackedFilePath;
@@ -28297,7 +28337,9 @@ function getIllustratorScopedProjectView(project, pathOfOverride = null) {
   if (normalizeTrackedFilePath.turnMemo) {
     return buildIllustratorScopedProjectView(project, pathOf, scope);
   }
-  return readIllustratorScopedView(project, scope, pathOf);
+  // Even an unfiltered view must sample paths here. Skipping lookups shifts
+  // transient failures into later Package Review selection and deduplication.
+  return readIllustratorScopedView(project, scope, pathOf, singleUse && pathOfOverride === null);
 }
 
 function buildIllustratorScopedProjectView(project, pathOf, scope) {

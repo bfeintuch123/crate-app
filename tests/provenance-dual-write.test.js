@@ -31179,3 +31179,86 @@ test('Add Files isolates overlapping short reads and reuses the interrupted read
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+async function manualPhotos(t) {
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(TEST_HOME, 'review-photos-')));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const paths = ['First.png', 'Second.png'].map((name, i) => {
+    const file = path.join(dir, name);
+    fs.writeFileSync(file, createSyntheticPngBytes(32, 24, 65 + i));
+    return file;
+  });
+  const { id } = await createProject('Manual photos');
+  await pauseProjectsForFileVisualMeasurement(id);
+  manualDialogFor(paths);
+  const added = await callIpcRaw('projects:add-files', id);
+  assert.deepEqual(added.map(file => file.path), paths);
+  return { id, paths };
+}
+
+for (const watching of [false, true]) {
+  test(`Package Review keeps manual alias rows in order across transient lookup failures (${watching ? 'watching' : 'paused'})`, async t => {
+    const { id, paths } = await manualPhotos(t);
+    if (watching) assert.equal((await callIpcRaw('projects:start-watching', id)).status, 'watching');
+    fs.unlinkSync(paths[0]);
+    fs.symlinkSync(paths[1], paths[0]);
+
+    const native = fs.realpathSync.native;
+    let calls, failAt;
+    t.mock.method(fs.realpathSync, 'native', (file, ...rest) => {
+      if (file === paths[0] && ++calls === failAt) {
+        throw Object.assign(new Error('transient lookup failure'), { code: 'EACCES' });
+      }
+      return native(file, ...rest);
+    });
+    const rows = [['First.png', 'symlink'], ['Second.png', 'ready']];
+    for (const [failure, count] of [[1, 1], [3, 1], [4, 2], [0, 1]]) {
+      calls = 0;
+      failAt = failure;
+      const review = await callIpcRaw('projects:prepare-package-review', id);
+      assert.ok(calls >= failure);
+      assert.deepEqual(review.files?.map(file => [file.name, file.status]), rows.slice(0, count), `lookup ${failure}`);
+      assert.equal(review.totalFiles, count);
+      assert.equal(review.materializable, false);
+      assert.ok(!review.token);
+    }
+  });
+}
+
+test('cold SQLite thumbnails check every manual path without recording disposable project graphs', async t => {
+  const { id, paths } = await manualPhotos(t);
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(TEST_HOME, 'preview-store-')));
+  const { CrateSqliteStore } = require(path.join(MAIN_UNDER_TEST_ROOT, 'parsers/sqlite-store'));
+  const db = new CrateSqliteStore({ userDataRealPath: dir });
+  t.after(() => { db.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  db.upsertProject(storeInstance.get('projects').find(project => project.id === id));
+  const restore = metadataTestHooks.useTemporaryProjectStore(db);
+  try {
+    testNativeFileVisualImage = createTestNativeImage();
+    const { files } = await callIpcRaw('projects:prepare-package-review', id);
+    metadataTestHooks.clearFileVisualProjectCache();
+    const lookup = t.mock.method(fs.realpathSync, 'native');
+    const keys = t.mock.method(Object, 'getOwnPropertyNames');
+    const { visualIdentity, visualRevision } = files[0];
+    const result = await callIpcRaw('projects:get-file-visual', id, visualIdentity, visualRevision);
+    assert.equal(result.kind, 'thumbnail');
+    const checked = lookup.mock.calls.map(call => call.arguments[0]).filter(file => paths.includes(file));
+    assert.deepEqual(checked, [...paths, ...paths, ...paths]);
+    const graphReads = () => keys.mock.calls.filter(({ arguments: [value] }) => value?.id === id && value.files).length;
+    assert.equal(graphReads(), 0);
+    // Reading the project list still records the graph for later comparisons.
+    await callIpcRaw('projects:get-files', id);
+    assert.equal(graphReads(), 1);
+
+    // A custom reader can reuse objects even when backed by SQLite.
+    const shared = db.getProjectById(id);
+    t.mock.method(db, 'getProjectById', () => shared);
+    keys.mock.resetCalls();
+    metadataTestHooks.clearFileVisualProjectCache();
+    const repeated = await callIpcRaw('projects:get-file-visual', id, visualIdentity, visualRevision);
+    assert.equal(repeated.kind, 'thumbnail');
+    assert.equal(graphReads(), 3);
+  } finally {
+    restore();
+  }
+});

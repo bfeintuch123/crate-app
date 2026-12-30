@@ -172,6 +172,141 @@ function fixture(t) {
   return { project, scope };
 }
 
+test('manual photos keep their project and resolve distinct paths in current row order', t => {
+  const { project, scope } = fixture(t);
+  scope.baselineDocumentPaths.clear();
+  const files = Array.from({ length: 8 }, (_, i) => ({
+    path: `/Synthetic/Photo-${i}.png`, source: 'manual-browse',
+  }));
+  project.files = files;
+  const lookup = t.mock.method(fs.realpathSync, 'native');
+  const check = () => {
+    lookup.mock.resetCalls();
+    const rows = [...files];
+    const result = view(project);
+    assert.equal(result, project);
+    assert.equal(result.files, files);
+    assert.equal(files.length, rows.length);
+    rows.forEach((row, i) => assert.equal(files[i], row));
+    assert.deepEqual(lookup.mock.calls.map(call => call.arguments[0]), [...new Set(rows.map(row => row.path))]);
+  };
+  check();
+  check();
+  files[1].path = files[0].path;
+  files.pop();
+  files.reverse();
+  check();
+  api.illustratorActivationScopes.delete(project.id);
+  check();
+});
+
+test('manual views preserve scope reads between a filtered view and reentry', t => {
+  const { project, scope } = fixture(t);
+  const hidden = scope.baselineDocumentPaths;
+  project.metadata = { path: [...hidden][0] };
+  assert.equal(view(project).metadata, undefined);
+  scope.baselineDocumentPaths = new Set();
+  assert.equal(view(project), project);
+
+  // The prior snapshot is checked first. The projection must use the restored
+  // hidden set when it builds the next view, even without a revision change.
+  let reads = 0;
+  Object.defineProperty(scope, 'baselineDocumentPaths', {
+    configurable: true, get() { return ++reads === 1 ? new Set() : hidden; },
+  });
+  assert.equal(view(project).metadata, undefined);
+  Object.defineProperty(scope, 'baselineDocumentPaths', { value: new Set() });
+  Object.defineProperty(scope, 'baselineFlag', { get() { throw Error('scope unavailable'); } });
+  assert.throws(() => view(project), /scope unavailable/);
+});
+
+test('a cached manual view rechecks aliases before the scope changes again', t => {
+  const { project, scope } = fixture(t);
+  const hidden = scope.baselineDocumentPaths;
+  project.metadata = { path: [...hidden][0] };
+  const empty = new Set();
+  scope.baselineDocumentPaths = empty;
+  assert.equal(view(project), project);
+  let restored = false;
+  Object.defineProperty(scope, 'baselineDocumentPaths', { get: () => restored ? hidden : empty });
+  const native = fs.realpathSync.native;
+  t.mock.method(fs.realpathSync, 'native', (file, ...args) => {
+    restored = true;
+    return native(file, ...args);
+  });
+  assert.equal(view(project), project);
+  assert.equal(restored, true);
+  assert.equal(view(project).metadata, undefined);
+});
+
+test('a manual view rechecks scope, pending rows and capture source after in-place changes', t => {
+  const { project, scope } = fixture(t);
+  const hidden = [...scope.baselineDocumentPaths][0];
+  project.metadata = { path: hidden };
+  const filtered = view(project);
+  assert.equal(filtered.metadata, undefined);
+  scope.baselineDocumentPaths.clear();
+  assert.equal(view(project), project);
+  scope.baselineDocumentPaths.add(hidden);
+  const again = view(project);
+  assert.notEqual(again, filtered);
+  assert.equal(again.metadata, undefined);
+  scope.baselineDocumentPaths.clear();
+  scope.excludedLinkedPaths.add(hidden);
+  assert.equal(view(project).metadata, undefined);
+  scope.excludedLinkedPaths.clear();
+
+  const photo = { path: '/Synthetic/Photo.png', source: 'manual-browse' };
+  project.files.push(photo);
+  assert.equal(view(project), project);
+  photo.source = 'ai-linked';
+  assert.deepEqual(view(project).files.map(file => file.path), ['/Synthetic/Kept.ai']);
+  photo.source = 'manual-browse';
+  assert.equal(view(project), project);
+  project.pendingFiles.push({ path: '/Synthetic/Old.png', source: 'ai-linked', captureSessionId: 'old' });
+  assert.deepEqual(view(project).pendingFiles, []);
+  project.pendingFiles.pop();
+  assert.equal(view(project), project);
+});
+
+test('manual views preserve caller path resolution and failed or incomplete scope handling', t => {
+  const { project, scope } = fixture(t);
+  scope.baselineDocumentPaths.clear();
+  const raw = project.files[0].path;
+  const resolved = [];
+  view(project, value => { resolved.push(value); return normalize(value); });
+  assert.deepEqual(resolved, [raw]);
+  api.withRealpathTurnMemo(() => {
+    view(project);
+    assert.equal(normalize.turnMemo.has(raw), true);
+  });
+  const lookup = t.mock.method(fs.realpathSync, 'native');
+  view(project, normalize);
+  assert.ok(lookup.mock.callCount() > 0, 'explicit default resolver');
+  for (const status of ['initializing', 'failed-closed', 'recovering-explicit']) {
+    scope.status = status;
+    lookup.mock.resetCalls();
+    assert.equal(view(project), project);
+    assert.ok(lookup.mock.callCount() > 0, status);
+  }
+});
+
+test('manual views do not trust malformed lists or empty size hints', t => {
+  const { project, scope } = fixture(t);
+  const hidden = [...scope.baselineDocumentPaths][0];
+  project.metadata = { path: hidden };
+  Object.defineProperty(scope.baselineDocumentPaths, 'size', { value: 0 });
+  assert.equal(view(project).metadata, undefined);
+  scope.baselineDocumentPaths = { size: 0 };
+  assert.throws(() => view(project), TypeError);
+  scope.baselineDocumentPaths = new Set();
+  assert.throws(() => view({ ...project, pendingFiles: { length: 0 } }), TypeError);
+  const pendingFiles = Object.assign([], { [Symbol.iterator]: null });
+  assert.throws(() => view({ ...project, pendingFiles }), TypeError);
+  const file = { source: 'manual-browse', get path() { throw Error('unavailable'); } };
+  assert.throws(() => view({ ...project, files: [file] }), /unavailable/);
+});
+
 test('memo hits for unchanged inputs and invalidates on scope revision, identity, status and set edits', t => {
   const { project, scope } = fixture(t);
   let last = view(project);
