@@ -39,7 +39,7 @@ process.on('uncaughtExceptionMonitor', () => {
 const Store = require('electron-store');
 const chokidar = require('chokidar');
 const { execSync, exec, execFile, execFileSync } = require('child_process');
-const { promisify, isDeepStrictEqual } = require('util');
+const { promisify, isDeepStrictEqual, types: utilTypes } = require('util');
 const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
 const crypto = require('crypto');
@@ -28282,12 +28282,47 @@ function memoizeIllustratorViews(build, runWithRealpaths) {
   // Share fresh alias checks with a rebuild in this synchronous call. Membership's
   // resolver also needs this memo for helpers that normalize paths directly,
   // but its closure must never share a projected view across calls.
-  return (project, scope, pathOf) => runWithRealpaths(() => pathOf === normalizeTrackedFilePath
-    ? readDefault(project, scope)
-    : build(project, pathOf, scope));
+  return {
+    read: (project, scope, pathOf) => runWithRealpaths(() => pathOf === normalizeTrackedFilePath
+      ? readDefault(project, scope)
+      : build(project, pathOf, scope)),
+    forget: project => views.delete(project),
+  };
 }
 
-const readIllustratorScopedView = memoizeIllustratorViews(buildIllustratorScopedProjectView, withRealpathTurnMemo);
+const illustratorViews = memoizeIllustratorViews(buildIllustratorScopedProjectView, withRealpathTurnMemo);
+
+function canUseManualProjectView(project, scope) {
+  // Inspect stored data only. Accessors and custom iterators must keep the
+  // full projection's order of reads, including any errors.
+  const field = (row, key) => row && !utilTypes.isProxy(row)
+    ? Object.getOwnPropertyDescriptor(row, key)?.value : undefined;
+  const files = field(project, 'files'), pendingFiles = field(project, 'pendingFiles');
+  for (const rows of [files, pendingFiles]) {
+    if (!Array.isArray(rows) || utilTypes.isProxy(rows) || Object.getPrototypeOf(rows) !== Array.prototype ||
+        Object.hasOwn(rows, Symbol.iterator)) return false;
+  }
+  if (!files.length || pendingFiles.length || Object.hasOwn(pendingFiles, 'includes')) return false;
+  if (scope) {
+    if (field(scope, 'status') !== 'ready') return false;
+    // The view and its snapshot iterate these sets. A size hint alone can't
+    // establish that a malformed scope has nothing to hide.
+    for (const key of ILLUSTRATOR_SCOPE_SET_KEYS) {
+      const paths = field(scope, key);
+      if (!utilTypes.isSet(paths) || Object.getPrototypeOf(paths) !== Set.prototype ||
+          Object.hasOwn(paths, 'size') || Object.hasOwn(paths, Symbol.iterator)) return false;
+    }
+    if (scope.baselineDocumentPaths.size || scope.excludedLinkedPaths.size) return false;
+  }
+  // Explicit rows always pass isIllustratorScopedFileAllowed. With no pending
+  // rows or hidden paths, the full projection returns this very project.
+  for (let i = 0; i < files.length; i++) {
+    const file = field(files, i);
+    if (field(file, 'source') !== 'manual-browse' || typeof field(file, 'path') !== 'string' ||
+        !isExplicitUserCapturedFile(file)) return false;
+  }
+  return true;
+}
 
 function getIllustratorScopedProjectView(project, pathOfOverride = null) {
   if (!project) return project;
@@ -28297,7 +28332,12 @@ function getIllustratorScopedProjectView(project, pathOfOverride = null) {
   if (normalizeTrackedFilePath.turnMemo) {
     return buildIllustratorScopedProjectView(project, pathOf, scope);
   }
-  return readIllustratorScopedView(project, scope, pathOf);
+  if (pathOfOverride === null && canUseManualProjectView(project, scope)) {
+    // An intervening unfiltered read invalidates any earlier filtered copy.
+    illustratorViews.forget(project);
+    return project;
+  }
+  return illustratorViews.read(project, scope, pathOf);
 }
 
 function buildIllustratorScopedProjectView(project, pathOf, scope) {

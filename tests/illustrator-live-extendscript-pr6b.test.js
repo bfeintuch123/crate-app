@@ -172,6 +172,99 @@ function fixture(t) {
   return { project, scope };
 }
 
+test('manual photos keep their project and rows without resolving paths on each view', t => {
+  const { project, scope } = fixture(t);
+  scope.baselineDocumentPaths.clear();
+  const files = Array.from({ length: 8 }, (_, i) => ({
+    path: `/Synthetic/Photo-${i}.png`, source: 'manual-browse',
+  }));
+  project.files = files;
+  const lookup = t.mock.method(fs.realpathSync, 'native');
+  const check = () => {
+    const rows = [...files];
+    const result = view(project);
+    assert.equal(result, project);
+    assert.equal(result.files, files);
+    assert.equal(files.length, rows.length);
+    rows.forEach((row, i) => assert.equal(files[i], row));
+    assert.equal(lookup.mock.callCount(), 0);
+  };
+  check();
+  files[1].path = files[0].path;
+  files.pop();
+  check();
+  api.illustratorActivationScopes.delete(project.id);
+  check();
+});
+
+test('a manual view rechecks scope, pending rows and capture source after in-place changes', t => {
+  const { project, scope } = fixture(t);
+  const hidden = [...scope.baselineDocumentPaths][0];
+  project.metadata = { path: hidden };
+  const filtered = view(project);
+  assert.equal(filtered.metadata, undefined);
+  scope.baselineDocumentPaths.clear();
+  assert.equal(view(project), project);
+  scope.baselineDocumentPaths.add(hidden);
+  const again = view(project);
+  assert.notEqual(again, filtered);
+  assert.equal(again.metadata, undefined);
+  scope.baselineDocumentPaths.clear();
+  scope.excludedLinkedPaths.add(hidden);
+  assert.equal(view(project).metadata, undefined);
+  scope.excludedLinkedPaths.clear();
+
+  const photo = { path: '/Synthetic/Photo.png', source: 'manual-browse' };
+  project.files.push(photo);
+  assert.equal(view(project), project);
+  photo.source = 'ai-linked';
+  assert.deepEqual(view(project).files.map(file => file.path), ['/Synthetic/Kept.ai']);
+  photo.source = 'manual-browse';
+  assert.equal(view(project), project);
+  project.pendingFiles.push({ path: '/Synthetic/Old.png', source: 'ai-linked', captureSessionId: 'old' });
+  assert.deepEqual(view(project).pendingFiles, []);
+  project.pendingFiles.pop();
+  assert.equal(view(project), project);
+});
+
+test('manual views preserve caller path resolution and failed or incomplete scope handling', t => {
+  const { project, scope } = fixture(t);
+  scope.baselineDocumentPaths.clear();
+  const raw = project.files[0].path;
+  const resolved = [];
+  view(project, value => { resolved.push(value); return normalize(value); });
+  assert.deepEqual(resolved, [raw]);
+  api.withRealpathTurnMemo(() => {
+    view(project);
+    assert.equal(normalize.turnMemo.has(raw), true);
+  });
+  const lookup = t.mock.method(fs.realpathSync, 'native');
+  view(project, normalize);
+  assert.ok(lookup.mock.callCount() > 0, 'explicit default resolver');
+  for (const status of ['initializing', 'failed-closed', 'recovering-explicit']) {
+    scope.status = status;
+    lookup.mock.resetCalls();
+    assert.equal(view(project), project);
+    assert.ok(lookup.mock.callCount() > 0, status);
+  }
+});
+
+test('manual views do not trust malformed lists or empty size hints', t => {
+  const { project, scope } = fixture(t);
+  const hidden = [...scope.baselineDocumentPaths][0];
+  project.metadata = { path: hidden };
+  Object.defineProperty(scope.baselineDocumentPaths, 'size', { value: 0 });
+  assert.equal(view(project).metadata, undefined);
+  scope.baselineDocumentPaths = { size: 0 };
+  assert.throws(() => view(project), TypeError);
+  scope.baselineDocumentPaths = new Set();
+  assert.throws(() => view({ ...project, pendingFiles: { length: 0 } }), TypeError);
+  const pendingFiles = Object.assign([], { [Symbol.iterator]: null });
+  assert.throws(() => view({ ...project, pendingFiles }), TypeError);
+  const file = { source: 'manual-browse', get path() { throw Error('unavailable'); } };
+  assert.throws(() => view({ ...project, files: [file] }), /unavailable/);
+});
+
 test('memo hits for unchanged inputs and invalidates on scope revision, identity, status and set edits', t => {
   const { project, scope } = fixture(t);
   let last = view(project);
