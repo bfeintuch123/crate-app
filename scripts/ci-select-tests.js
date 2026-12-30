@@ -74,6 +74,11 @@ function resolveRelative(repoRoot, sourceFile, spec, fileSet) {
 function buildReverseDependencyGraph(repoRoot, trackedFiles) {
   const fileSet = new Set(trackedFiles);
   const rdeps = new Map();
+  const docsByName = new Map();
+  for (const file of trackedFiles.filter(isDocsOnly)) {
+    const name = path.basename(file);
+    docsByName.set(name, [...(docsByName.get(name) || []), file]);
+  }
   const addEdge = (target, dependent) => {
     if (target === dependent) return;
     if (!rdeps.has(target)) rdeps.set(target, new Set());
@@ -95,11 +100,15 @@ function buildReverseDependencyGraph(repoRoot, trackedFiles) {
       const target = resolveRelative(repoRoot, file, m[1], fileSet);
       if (target) addEdge(target, file);
     }
-    const litRe = /['"]([A-Za-z0-9_./-]+\.(?:js|cjs|json|html|css|sh|py|swift))['"]/g;
+    const litRe = /['"]([A-Za-z0-9_./-]+\.(?:js|cjs|json|html|css|sh|py|swift|md))['"]/g;
     while ((m = litRe.exec(text)) !== null) {
       const spec = m[1];
+      // Only lists of names to leave out mention it; no test reads one.
+      if (spec === 'README.md') continue;
       const target = resolveRelative(repoRoot, file, spec, fileSet) || (fileSet.has(spec) ? spec : null);
       if (target) addEdge(target, file);
+      // Tests reach documents with path.join(ROOT, '.codex', 'playbooks', 'x.md').
+      else if (!spec.includes('/')) for (const doc of docsByName.get(spec) || []) addEdge(doc, file);
     }
   }
   return rdeps;
@@ -126,22 +135,11 @@ function selectTests({ repoRoot = process.cwd(), changedFiles = [], trackedFiles
     };
   }
 
-  const nonDocs = normalized.filter(file => !isDocsOnly(file));
-  if (nonDocs.length === 0) {
-    return {
-      mode: 'selected',
-      reason: 'docs-only',
-      changedFiles: normalized,
-      selectedFiles: [],
-      totalFiles: allTests.length,
-    };
-  }
-
   const rdeps = buildReverseDependencyGraph(repoRoot, allTracked);
   const testSet = new Set(allTests);
   const selected = new Set();
 
-  for (const changed of nonDocs) {
+  for (const changed of normalized) {
     if (testSet.has(changed)) {
       selected.add(changed);
     }
@@ -163,6 +161,9 @@ function selectTests({ repoRoot = process.cwd(), changedFiles = [], trackedFiles
         }
       }
     }
+    // Some tests read playbooks and AGENTS.md, so a document selects the tests
+    // that name it. One that no test names selects nothing.
+    if (isDocsOnly(changed)) continue;
     // Domain-level fallback mappings for non-require assets.
     if (!hitAnyTest && changed.startsWith('renderer/')) {
       for (const t of allTests) {
@@ -201,7 +202,7 @@ function selectTests({ repoRoot = process.cwd(), changedFiles = [], trackedFiles
 
   return {
     mode: 'selected',
-    reason: 'reachable-from-diff',
+    reason: normalized.every(isDocsOnly) ? 'docs-only' : 'reachable-from-diff',
     changedFiles: normalized,
     selectedFiles: [...selected].sort(),
     totalFiles: allTests.length,
