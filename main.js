@@ -9461,8 +9461,14 @@ async function refreshWorkingSourceLocators(projectId, observedPaths = null, par
       // Rename requires the old locator to be gone, unique same-volume inode
       // plus birth time, no symlink/hardlink, and no independently admitted row.
       if (!previous?.physicalIdentity || fs.existsSync(file.path)) continue;
-      const candidates = destinations.filter(locator => !files.some(row => normalizeTrackedFilePath(row.path) === normalizeTrackedFilePath(locator)) &&
-        getWorkingSourceContinuationPhysicalIdentity(project, { ...file, path: locator }) === previous.physicalIdentity);
+      const candidates = destinations.filter(locator => {
+        // Physical identity checks the raw extension, even for aliases. Keep
+        // every comparison when a turn memo or counter can observe it.
+        if (!normalizeTrackedFilePath.turnMemo && !normalizeTrackedFilePath.realpathCounter &&
+            !LOCAL_ADOBE_CONTINUATION_EXTENSIONS.has(path.extname(locator).toLowerCase())) return false;
+        return !files.some(row => normalizeTrackedFilePath(row.path) === normalizeTrackedFilePath(locator)) &&
+          getWorkingSourceContinuationPhysicalIdentity(project, { ...file, path: locator }) === previous.physicalIdentity;
+      });
       if (candidates.length !== 1) continue;
       const destination = candidates[0], moved = { ...file, path: destination, name: path.basename(destination), ext: path.extname(destination).toLowerCase() };
       const newKey = getAssetBaselineSourceRecoveryRouteKey(project, moved);
@@ -44055,7 +44061,7 @@ function buildExpectedPrivateStagedPackageTree(intendedFiles, bundles) {
   return expected;
 }
 
-function inspectPrivateStagedPackageFile(filePath, hardenMode) {
+function inspectPrivateStagedPackageFile(filePath, hardenMode, scratch) {
   const noFollow = Number.isInteger(fs.constants.O_NOFOLLOW) ? fs.constants.O_NOFOLLOW : 0;
   const nonBlock = Number.isInteger(fs.constants.O_NONBLOCK) ? fs.constants.O_NONBLOCK : 0;
   let fd = null;
@@ -44075,7 +44081,7 @@ function inspectPrivateStagedPackageFile(filePath, hardenMode) {
     }
 
     const hash = crypto.createHash('sha256');
-    const buffer = Buffer.allocUnsafe(1024 * 1024);
+    const buffer = scratch.buffer ??= Buffer.allocUnsafe(1024 * 1024);
     while (true) {
       const bytesRead = fs.readSync(fd, buffer, 0, buffer.length, null);
       if (bytesRead === 0) break;
@@ -44250,6 +44256,8 @@ function inspectPrivateStagedPackageBundle(bundlePath, recorded) {
 function inspectPrivateStagedPackageTree(stagingFolder, expected, hardenModes, bundles, inspectFile = inspectPrivateStagedPackageFile, written = null) {
   const entries = [];
   const seen = new Set();
+  // Synchronous hashes consume each read before the next. A reentrant walk gets its own buffer.
+  const scratch = inspectFile === inspectPrivateStagedPackageFile ? { buffer: null } : null;
 
   const visit = (absolutePath, relativePath) => {
     const expectedType = expected.get(relativePath);
@@ -44272,7 +44280,7 @@ function inspectPrivateStagedPackageTree(stagingFolder, expected, hardenModes, b
     if (actualType !== expectedType) throw new PackageReviewChangedError();
 
     if (actualType === 'file') {
-      const file = inspectFile(absolutePath, hardenModes);
+      const file = inspectFile(absolutePath, hardenModes, scratch);
       entries.push({ relativePath, type: 'file', ...file });
       return;
     }
