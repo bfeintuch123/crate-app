@@ -101,6 +101,9 @@ try {
   CrateSqliteStore = null;
   crateSqliteStoreLoadError = err;
 }
+// Capture the stock methods before any store or watcher is created.
+const powerPointSaveStoreMethods = ['getProjectById', 'getProjectRevisionById', 'upsertProject']
+  .map(name => [name, CrateSqliteStore?.prototype?.[name]]);
 let nativeWatcherBridge = null;
 try {
   nativeWatcherBridge = require('./parsers/native-watcher-bridge');
@@ -7600,6 +7603,115 @@ function createPdfLinkReceiptCheck(scan, filePath) {
     if (Number.isSafeInteger(revision) && !hasWorkingSourceSelectionState(project) && project.files.some(isSource) &&
         store === db && db.getProjectRevisionById(projectId) === revision) confirmedRevision = revision;
     return true;
+  };
+}
+
+// A watched save can wait on hundreds of photos. Only reuse the absence of
+// selection state, and only while the ordinary SQLite read would decode the
+// exact same string. A rollback reloads revisions even if the bytes match.
+function capturePowerPointSaveRow(projectId) {
+  const db = store;
+  if (!CrateSqliteStore || !db || Object.getPrototypeOf(db) !== CrateSqliteStore.prototype) return null;
+  const field = name => Object.getOwnPropertyDescriptor(db, name)?.value;
+  const rows = field('projectJsonById'), revisions = field('projectRevisionById');
+  const ordinaryMap = map => map && Object.getPrototypeOf(map) === Map.prototype && !Object.hasOwn(map, 'get');
+  const compatible = () => db === store && !db.closed && !db.inTransaction &&
+    Object.getPrototypeOf(db) === CrateSqliteStore.prototype &&
+    powerPointSaveStoreMethods.every(([name, method]) => typeof method === 'function' && !Object.hasOwn(db, name) &&
+      Object.getOwnPropertyDescriptor(CrateSqliteStore.prototype, name)?.value === method) &&
+    field('projectJsonById') === rows && field('projectRevisionById') === revisions && ordinaryMap(rows) && ordinaryMap(revisions);
+  if (!compatible()) return null;
+  const json = rows.get(projectId), revision = db.getProjectRevisionById(projectId);
+  if (typeof json !== 'string' || !Number.isSafeInteger(revision) || revision <= 0) return null;
+  let current = true;
+  return project => {
+    // The ordinary reader can itself migrate or normalize a row. Check its
+    // detached result too, and permanently retire this proof on any miss.
+    current = current && compatible() && db.getProjectRevisionById(projectId) === revision &&
+      rows.get(projectId) === json && (project === undefined || JSON.stringify(project) === json);
+    return current;
+  };
+}
+
+function isExistingPowerPointPhotoSet(project, scan, owner, links) {
+  const ledger = project.liveEvidenceLedger;
+  const unsupported = ['workingFileChoices', 'workingFileChoiceLimit', 'workingFileDirtyHolds',
+    'workingSourceLocators', 'workingSourceRelationshipHolds', 'workingSourceContinuations',
+    'workingSourceRecovery', 'workingSourceRecoveryGuards', 'workingSourceRecoveryHistory'];
+  if (project.id !== scan.projectId || project.status !== 'watching' || project.assetBaseline?.status !== 'included' ||
+      hasWorkingSourceSelectionState(project) || project.workingSourceVerification?.[scan.key]?.attempt !== scan.attempt ||
+      unsupported.some(key => Object.hasOwn(project, key)) ||
+      project.assetBaseline.failedRequiredSources?.length || project.workingFileMediaAttribution?.[scan.key]?.targets?.length ||
+      ledger?.schemaVersion !== 1 || ledger.candidateLimit !== MAX_LIVE_EVIDENCE_CANDIDATES ||
+      !ledger.candidates || typeof ledger.candidates !== 'object' || Array.isArray(ledger.candidates) ||
+      project.figmaTrackedFiles?.length || project.figmaSession?.trackedFiles?.length || project.figmaSession?.rateLimitRetryAt ||
+      !Array.isArray(project.pendingFiles) || project.pendingFiles.length ||
+      !Array.isArray(project.excludedAssetKeys) || project.excludedAssetKeys.length ||
+      !Array.isArray(project.files) || project.files.length !== links.length + 1) return false;
+  const photos = new Set(links);
+  const fields = new Set(['path', 'name', 'ext', 'addedAt', 'source', 'projectRole', 'assetOrigin', 'assetBaselineSourcePath']);
+  return photos.size === links.length && project.files.every((file, i) => {
+    if (typeof file?.path !== 'string' || file.path !== path.resolve(file.path.trim()) ||
+        file.name !== path.basename(file.path) || file.ext !== path.extname(file.path).toLowerCase() ||
+        !Number.isFinite(file.addedAt) || Object.keys(file).some(key => !fields.has(key))) return false;
+    if (i === 0) return file.path === owner && file.source === 'manual-browse' && file.projectRole === 'source' &&
+      file.assetOrigin === 'added' && file.assetBaselineSourcePath === undefined;
+    return file.source === 'scan-on-open' && file.projectRole === 'asset' && file.assetOrigin === 'existing' &&
+      file.assetBaselineSourcePath === owner && /^\.(?:png|jpe?g|gif|webp|tiff?)$/.test(file.ext) && photos.delete(file.path);
+  });
+}
+
+// A read-only view for the ordinary staging loop. Build and validate the
+// complete index before the first observation. Never replay a file decision.
+function createPowerPointPhotoLookup(project, owner, sameRow) {
+  // Eviction observes other paths and breaks equal timestamps by key. Keep
+  // the entire ordinary staging loop if this group could fill past the cap.
+  if (project.files.length >= MAX_LIVE_EVIDENCE_CANDIDATES) return null;
+  const paths = new Map();
+  const index = createLiveObservedFileStageIndex(project, null, paths);
+  if (index.firstFileByPath.size !== project.files.length ||
+      !project.files.every(file => paths.get(file.path) === file.path.toLowerCase()) ||
+      deduplicateFiles(project.files, undefined, paths).length !== project.files.length) return null;
+  const keys = new Set(Object.keys(project.liveEvidenceLedger.candidates));
+  for (const key of paths.values()) keys.add(getLiveEvidenceKeyHash(key));
+  // Keep one slot spare if the current candidate moves during classification.
+  if (keys.size >= MAX_LIVE_EVIDENCE_CANDIDATES) return null;
+
+  try {
+    if (!project.files.every(file => fs.realpathSync.native(file.path) === file.path)) return null;
+  } catch (_) { return null; }
+  index.context.watcherPaths = null;
+  index.context.isExcluded = isAutoCaptureExcludedPath;
+  let active = true;
+  return link => {
+    if (!active) return null;
+    // A link can move even between classification and recording. Check at
+    // both lookups. Finish a failed lookup with the paths it actually saw,
+    // even if a symlink changes back before the next independent lookup.
+    const fallback = key => {
+      if (active && key === paths.get(link) && sameRow()) {
+        const fresh = new Map();
+        const sourceKey = normalizeTrackedFilePath(owner, fresh);
+        const photoKey = normalizeTrackedFilePath(link, fresh);
+        if (fresh.size === 2 && sourceKey === paths.get(owner) && photoKey === key) return null;
+        active = false;
+        return raw => raw === owner ? sourceKey : raw === link ? photoKey : normalizeTrackedFilePath(raw);
+      }
+      active = false;
+      return normalizeTrackedFilePath;
+    };
+    return {
+      ...index,
+      acceptedKeys: { has(key) {
+        const pathOf = fallback(key);
+        return pathOf ? getTrackedFileKeySet(project.files, row => getTrackedFileDedupKey(row, pathOf)).has(key)
+          : index.acceptedKeys.has(key);
+      } },
+      firstFileByPath: { get(key) {
+        const pathOf = fallback(key);
+        return pathOf ? project.files.find(row => pathOf(row.path) === key) : index.firstFileByPath.get(key);
+      } },
+    };
   };
 }
 
@@ -34205,10 +34317,10 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
     const checkRead = read ? projectCheckReadFor(read, projectId) : null;
     return checkRead ? checkRead.project : getProjectByIdFast(projectId);
   };
-  const isCurrent = (read = null, pdfReceiptCurrent = null) => parentCurrent(read) &&
+  const isCurrent = (read = null, pdfReceiptCurrent = null, unchangedPhotoSave = null) => parentCurrent(read) &&
     (!baselineObserverOnly || !hasWorkingSourceSelectionState(checkedProject(read))) &&
     (!workingScan || (!options.workingSourceAttempt && options.verifySelectedSource !== true &&
-      !hasWorkingSourceSelectionState(checkedProject(read))) ||
+      (unchangedPhotoSave?.() || !hasWorkingSourceSelectionState(checkedProject(read)))) ||
       (pdfReceiptCurrent ? pdfReceiptCurrent() : workingScan.current(read))) &&
     (!baselineScan || (!baselineScan.cancelled && assetBaselineScans.get(projectId) === baselineScan.state));
   const ext = path.extname(filePath).toLowerCase();
@@ -34436,8 +34548,14 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
     scanEvidence.unresolved.push({ reason: providerNote });
   }
   if (providerNote) scanEvidence.notes.push(providerNote);
+  const saveRow = options.presentationSave && ext === '.pptx' && activationToken !== null && workingScan &&
+    !manual && !strictScan && !baselineObserverOnly && !excludedPreparation && sourceFact?.included &&
+    !sideLedgerFailure && !sideLedgerLimit && !scanEvidence.limited && !scanEvidence.unresolved.length &&
+    linkedPaths.length >= 8 ? capturePowerPointSaveRow(projectId) : null;
   const latestProject = getProjectByIdFast(projectId);
   if (!latestProject || !isAcceptedProjectFilePath(latestProject, filePath)) return;
+  const unchangedPhotoSave = saveRow && saveRow(latestProject) &&
+    isExistingPowerPointPhotoSet(latestProject, workingScan, filePath, linkedPaths) ? saveRow : null;
   const manualPdf = ext === '.pdf' && options.addFilesScan === true && options.verifySelectedSource === true &&
     !baselineScan && !options.workingSourceAttempt && !excludedPreparation && !hasWorkingSourceSelectionState(latestProject);
   const pdfReceiptCurrent = manualPdf && linkedPaths.length > 1 ? createPdfLinkReceiptCheck(workingScan, filePath) : null;
@@ -34450,7 +34568,7 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
     if (!isAdmissibleLinkedAssetExtension(ext, pExt)) continue;
     try {
       await fs.promises.access(p, fs.constants.F_OK);
-      if (!isCurrent(null, pdfReceiptCurrent)) return;
+      if (!isCurrent(null, pdfReceiptCurrent, unchangedPhotoSave)) return;
       validPaths.push(p);
     } catch (e) {
       // file doesn't exist — skip
@@ -34484,6 +34602,8 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
         reason: 'scan-on-open-source-relationship',
         explicitBaselineRelationship: baselineScan?.allowPaused === true,
       };
+      let photoLookup = unchangedPhotoSave && validPaths.length === linkedPaths.length && unchangedPhotoSave(proj)
+        ? createPowerPointPhotoLookup(proj, filePath, unchangedPhotoSave) : null;
       let batch = null;
       if (manualPdf && validPaths.length > 1) {
         batch = tryStagePdfImageLinks(proj, validPaths, observation);
@@ -34502,7 +34622,9 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
           if (baselineScan.allowPaused) fileEntry.assetBaselineSourcePath = filePath;
           baselineMetadataChanged = markExistingBaselineAssetMetadata(proj, fileEntry);
         }
-        const staged = stageLiveObservedFile(proj, fileEntry, observation);
+        const staged = stageLiveObservedFile(proj, fileEntry, observation, photoLookup?.(linkedPath));
+        if (photoLookup && (staged.changed || staged.decision !== LIVE_CAPTURE_DECISIONS.KEEP_EXISTING ||
+            !staged.evidence?.relationshipAccepted || staged.normalizedPath !== linkedPath.toLowerCase())) photoLookup = null;
         if (!staged.changed && !baselineMetadataChanged) continue;
         if (staged.decision === LIVE_CAPTURE_DECISIONS.DIRECT_ADD) {
           acceptedFiles.push(fileEntry);
@@ -35204,7 +35326,7 @@ function scheduleScanOnSavePresentation(projectId, filePath, activationToken = n
 // embedded media. One after the other: both read the same file and write the
 // same project rows.
 async function runPresentationSaveScans(projectId, presentationPath, activationToken = null, operation = null) {
-  try { await runScanOnOpen(projectId, presentationPath, activationToken, operation); }
+  try { await runScanOnOpen(projectId, presentationPath, activationToken, operation, { presentationSave: true }); }
   catch (_) { /* A failed linked scan never costs the embedded media. */ }
   await runScanOnSavePresentation(projectId, presentationPath, activationToken, operation);
 }
