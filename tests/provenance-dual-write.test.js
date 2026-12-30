@@ -31179,3 +31179,82 @@ test('Add Files isolates overlapping short reads and reuses the interrupted read
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+async function packageFlatFilesWithReads(t, sizes, readSource) {
+  const root = makeTempDir();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const outputDir = path.join(root, 'out');
+  fs.mkdirSync(outputDir);
+  const { id } = await createProject('Flat copies');
+  await callIpcRaw('projects:pause', id);
+  storeInstance.set('settings.packageOutputLayoutMode', PACKAGE_OUTPUT_LAYOUT_MODES.FLAT);
+  const files = sizes.map((size, index) => {
+    const name = `image-${index}.png`;
+    const file = path.join(root, name);
+    fs.writeFileSync(file, Buffer.alloc(size, `pixels-${index}-rgb`));
+    return { path: file, name, ext: '.png', source: 'manual-browse', addedAt: Date.now() };
+  });
+  const project = await setProjectFiles(id, { files });
+  const review = await callIpcRaw('projects:prepare-package-review', id, outputDir);
+  assert.equal(review.totalFiles, files.length);
+  assert.ok(review.token);
+  const before = capturePackageSideEffects(project);
+  const { open } = fs.promises;
+  try {
+    fs.promises.open = async (file, flags, ...args) => {
+      const handle = await open(file, flags, ...args);
+      if (flags === 'r' && files.some(input => input.path === file)) {
+        const read = handle.read.bind(handle);
+        handle.read = (...params) => readSource(file, read, ...params);
+      }
+      return handle;
+    };
+    const result = await callIpcRaw('projects:package', id, outputDir, review.token);
+    return { id, files, outputDir, review, before, result };
+  } finally {
+    fs.promises.open = open;
+  }
+}
+
+test('flat Package sizes a private read buffer per file and completes short reads', async t => {
+  const owners = new Map();
+  const { files, result } = await packageFlatFilesWithReads(t, [0, 12420, 65539, 1024 * 1024 + 17],
+    (file, read, buffer, offset, length, position) => {
+      // Measure the allocation even if the read receives a smaller view.
+      owners.set(buffer.buffer, file);
+      return read(buffer, offset, Math.min(length, 8191), position);
+    });
+  assert.equal(result.success, true);
+  assert.equal(owners.size, files.length);
+  const sizes = new Map(Array.from(owners, ([buffer, file]) => [file, buffer.byteLength]));
+  assert.deepEqual(files.map(file => sizes.get(file.path)), [16 * 1024, 16 * 1024, 65539, 1024 * 1024]);
+  for (const file of files) {
+    const output = path.join(result.folderPath, file.name);
+    assert.ok(fs.readFileSync(output).equals(fs.readFileSync(file.path)));
+    assertOwnerOnlyMode(output, 0o600);
+  }
+});
+
+for (const end of [0, 3071]) {
+  test(`flat Package refuses premature EOF after ${end} bytes and offers a fresh review`, async t => {
+    let injected = false;
+    const { id, files, outputDir, review, before, result } = await packageFlatFilesWithReads(t, [12420],
+      async (file, read, buffer, offset, length, position) => {
+        if (position === end) {
+          injected = true;
+          return { bytesRead: 0, buffer };
+        }
+        return read(buffer, offset, Math.min(length, end - position), position);
+      });
+    assert.equal(injected, true);
+    assert.equal(result.error, 'package_review_changed');
+    assertFailedPackageHasNoSideEffects(storeInstance.data.projects.find(p => p.id === id), outputDir, before);
+    assert.equal(findPrivateStagedPackageRoot(outputDir), null);
+    assert.ok(result.review.token);
+    assert.notEqual(result.review.token, review.token);
+    const retry = await callIpcRaw('projects:package', id, outputDir, result.review.token);
+    assert.equal(retry.success, true);
+    assert.equal(storeInstance.get('usage.packagesThisMonth'), before.quota + 1);
+    assert.ok(fs.readFileSync(path.join(retry.folderPath, files[0].name)).equals(fs.readFileSync(files[0].path)));
+  });
+}
