@@ -31179,3 +31179,43 @@ test('Add Files isolates overlapping short reads and reuses the interrupted read
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('Add Files stops fingerprint reads as soon as the matching cancellation arrives', async () => {
+  const { id } = await createProject('Cancel fingerprint');
+  await callIpcRaw('projects:pause', id);
+  const root = fs.mkdtempSync(path.join(TEST_HOME, 'Desktop', 'cancel-fingerprint-'));
+  const file = path.join(root, 'image.png');
+  const bytes = Buffer.alloc(64, 7);
+  const { open } = fs.promises;
+  const replies = [];
+  let reads = 0;
+  try {
+    fs.writeFileSync(file, bytes);
+    fs.promises.open = async (candidate, ...args) => {
+      const handle = await open(candidate, ...args);
+      if (candidate !== file) return handle;
+      const read = handle.read.bind(handle);
+      handle.read = async (buffer, offset, length, position) => {
+        const pending = read(buffer, offset, Math.min(length, 1), position);
+        reads++;
+        if (reads === 1) replies.push(await callIpcRaw('projects:cancel-add-files', id, 'unrelated'));
+        if (reads === 2) replies.push(await callIpcRaw('projects:cancel-add-files', id, 'current'));
+        return pending;
+      };
+      return handle;
+    };
+    manualDialogFor([file]);
+    assert.equal(await callIpcRaw('projects:add-files', id, 'current'), null);
+    assert.deepEqual(replies, [false, true]);
+    assert.equal(reads, 2, 'no additional read after cancellation');
+    assert.deepEqual((await getProject(id)).files, []);
+
+    fs.promises.open = open;
+    manualDialogFor([file]);
+    const [row] = await callIpcRaw('projects:add-files', id, 'retry');
+    assert.equal(row.individualContentInclude, `${bytes.length}:${crypto.createHash('sha256').update(bytes).digest('hex')}`);
+  } finally {
+    fs.promises.open = open;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

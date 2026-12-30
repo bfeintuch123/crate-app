@@ -11363,7 +11363,7 @@ function createAddFilesReadBuffer() {
   };
 }
 
-async function getStablePackageReviewSourceContentFingerprintAsync(sourcePath, expectedFingerprint, maxBytes, isCurrent, scratch = null) {
+async function getStablePackageReviewSourceContentFingerprintAsync(sourcePath, expectedFingerprint, maxBytes, isCurrent, scratch = null, isCancelled = null) {
   if (!packageReviewFingerprintsMatch(expectedFingerprint, getPackageReviewSourceFingerprint(sourcePath))) return null;
   const noFollow = Number.isInteger(fs.constants.O_NOFOLLOW) ? fs.constants.O_NOFOLLOW : 0;
   let handle = null;
@@ -11381,6 +11381,8 @@ async function getStablePackageReviewSourceContentFingerprintAsync(sourcePath, e
       // A full lease check per chunk would reread the project store per MiB.
       if (chunk % 32 === 0 && !isCurrent()) return null;
       const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
+      // Explicit Add Files cancellation only needs the invocation's local flag.
+      if (isCancelled?.()) return null;
       if (bytesRead === 0) break;
       if (size + bytesRead > maxBytes) return null;
       hash.update(buffer.subarray(0, bytesRead));
@@ -11401,7 +11403,7 @@ async function getStablePackageReviewSourceContentFingerprintAsync(sourcePath, e
   }
 }
 
-async function primeAssetReviewContentFingerprints(filePaths, isCurrent = () => true, scratch = null) {
+async function primeAssetReviewContentFingerprints(filePaths, isCurrent = () => true, scratch = null, isCancelled = null) {
   const primed = [];
   for (const filePath of (Array.isArray(filePaths) ? filePaths : []).slice(0, ASSET_REVIEW_CONTENT_FINGERPRINT_PRIME_LIMIT)) {
     if (!isCurrent()) return primed;
@@ -11423,7 +11425,7 @@ async function primeAssetReviewContentFingerprints(filePaths, isCurrent = () => 
         primed.push('persisted');
         continue;
       }
-      const hashed = await getStablePackageReviewSourceContentFingerprintAsync(filePath, fingerprint, MAX_PARSE_FILE_SIZE, isCurrent, scratch);
+      const hashed = await getStablePackageReviewSourceContentFingerprintAsync(filePath, fingerprint, MAX_PARSE_FILE_SIZE, isCurrent, scratch, isCancelled);
       // Re-check after the await, immediately before either cache is written,
       // so a cleared or switched account never gets this path and hash back.
       if (!isCurrent()) return primed;
@@ -38009,7 +38011,7 @@ registerTrustedIpcHandler('projects:add-files', async (event, projectId, request
     // Hash selected media off the main thread before the synchronous write
     // below. A selection with no media file keeps its previous timing exactly.
     const primeCandidates = filePaths.filter(filePath => EMBEDDED_MEDIA_EXTENSIONS.has(path.extname(filePath).toLowerCase()));
-    if (primeCandidates.length > 0) await primeAssetReviewContentFingerprints(primeCandidates, () => operation.current(), scratch);
+    if (primeCandidates.length > 0) await primeAssetReviewContentFingerprints(primeCandidates, () => operation.current(), scratch, () => cancelled);
     const result = mutateProject(projectId, (project) => {
       if (!operation.current()) return null;
       const acceptedByKey = new Map();
