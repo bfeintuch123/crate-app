@@ -43664,7 +43664,8 @@ async function copyReviewedPackageSource(
         rememberDestination(finalPath, await destinationHandle.stat({ bigint: true }));
       }
       const hash = crypto.createHash('sha256');
-      const buffer = Buffer.allocUnsafe(1024 * 1024);
+      const bufferSize = Math.max(16 * 1024, Math.min(1024 * 1024, Number(sourceStat.size)));
+      const buffer = Buffer.allocUnsafe(bufferSize);
       let position = 0;
       while (true) {
         const { bytesRead } = await sourceHandle.read(buffer, 0, buffer.length, position);
@@ -43677,6 +43678,7 @@ async function copyReviewedPackageSource(
         }
         position += bytesRead;
       }
+      if (BigInt(position) !== sourceStat.size) throw new PackageReviewChangedError();
       if (rememberDestination) rememberDestination(finalPath, await destinationHandle.stat({ bigint: true }), hash.digest('hex'));
     } finally {
       await destinationHandle.close().catch(() => {});
