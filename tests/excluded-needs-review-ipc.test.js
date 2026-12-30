@@ -144,18 +144,24 @@ function excludedCases() {
     }
   });
 
-  excludedTest('workspace visuals drop the SQLite project snapshot and reject a thumbnail after file removal', async () => {
+  function openVisualStore(t, project) {
+    const { CrateSqliteStore } = require(path.join(MAIN_UNDER_TEST_ROOT, 'parsers/sqlite-store'));
+    const root = fs.realpathSync.native(fs.mkdtempSync(path.join(TEST_HOME, 'visual-store-')));
+    const db = new CrateSqliteStore({ userDataRealPath: root });
+    t.after(() => db.close());
+    db.upsertProject(project);
+    return db;
+  }
+
+  excludedTest('workspace visuals drop the SQLite project snapshot and reject a thumbnail after file removal', async t => {
     const f = await fixture('SQLite visuals', {
       sources: [], pending: [pendingRow('Pending.png'), pendingRow('Remembered.png')],
     });
     f.current().files.push(asset('Included.png', createSyntheticPngBytes()));
     assert.ok(Array.isArray(await f.reject(desk('Remembered.png'))));
-    const { CrateSqliteStore } = require(path.join(MAIN_UNDER_TEST_ROOT, 'parsers/sqlite-store'));
-    const root = fs.realpathSync.native(fs.mkdtempSync(path.join(TEST_HOME, 'visual-store-')));
-    const db = new CrateSqliteStore({ userDataRealPath: root });
+    const db = openVisualStore(t, f.current());
     const restore = metadataTestHooks.useTemporaryProjectStore(db);
     try {
-      db.upsertProject(f.current());
       const workspace = await f.workspace();
       const clone = db.getProjectById(f.id);
       const cache = metadataTestHooks.getCurrentFileVisualProjectCache(f.id, clone);
@@ -173,7 +179,10 @@ function excludedCases() {
       assert.deepEqual(await visual(workspace.excludedPendingFiles[0]), { error: 'not_found' });
       assert.equal(reads, 0, 'a current cache handles hits and misses without parsing project JSON');
 
-      fs.appendFileSync(desk('Included.png'), 'changed bytes');
+      const revision = db.getProjectRevisionById(f.id);
+      fs.writeFileSync(desk('Included.png'), createSyntheticPngBytes(32, 24, 0x42));
+      fs.utimesSync(desk('Included.png'), 1700000000, 1700000000);
+      assert.equal(db.getProjectRevisionById(f.id), revision, 'same-size rewrite without a project update');
       assert.deepEqual(await visual(workspace.files[0]), { error: 'stale_visual' });
       const refreshed = await f.workspace();
       testBeforeNativeThumbnailResolve = () => db.upsertProject({ ...clone, files: [] });
@@ -183,7 +192,131 @@ function excludedCases() {
     } finally {
       testBeforeNativeThumbnailResolve = null;
       restore();
-      db.close();
+    }
+  });
+
+  excludedTest('workspace visuals keep pending and excluded rows separate across stores with the same revision', async t => {
+    const f = await fixture('Store isolation', { sources: [], pending: [pendingRow('Shared.png')] });
+    fs.writeFileSync(desk('Shared.png'), createSyntheticPngBytes());
+    const row = (await f.workspace()).pendingFiles[0];
+    const pending = openVisualStore(t, f.current());
+    assert.ok(Array.isArray(await f.reject(row.visualIdentity)));
+    const excluded = openVisualStore(t, f.current());
+    const restore = metadataTestHooks.useTemporaryProjectStore(pending);
+    const visual = file => callIpcRaw('projects:get-file-visual', f.id, file.visualIdentity, file.visualRevision);
+    try {
+      testNativeFileVisualImage = createTestNativeImage();
+      const visible = (await f.workspace()).pendingFiles[0];
+      assert.equal(pending.getProjectRevisionById(f.id), excluded.getProjectRevisionById(f.id));
+      metadataTestHooks.useTemporaryProjectStore(excluded);
+      assert.deepEqual(await visual(visible), { error: 'not_found' });
+      const remembered = (await f.workspace()).excludedPendingFiles[0];
+      assert.equal(remembered.visualIdentity, visible.visualIdentity);
+      assert.equal(remembered.visualRevision, null);
+      assert.deepEqual(await visual(visible), { error: 'not_found' });
+
+      metadataTestHooks.useTemporaryProjectStore(pending);
+      assert.equal((await visual(visible)).kind, 'thumbnail', 'the excluded cache must not hide a visible row');
+      metadataTestHooks.useTemporaryProjectStore(excluded);
+      assert.ok(await f.accept(remembered.visualIdentity));
+      const included = await f.workspace();
+      assert.equal(included.excludedPendingFiles.length, 0);
+      assert.equal(included.files.length, 1);
+      assert.ok(included.files[0].visualRevision);
+      assert.equal((await visual(included.files[0])).kind, 'thumbnail');
+
+      assert.throws(() => excluded.transaction(() => {
+        excluded.upsertProject({ ...excluded.getProjectById(f.id), files: [] });
+        throw new Error('rollback removal');
+      }), /rollback removal/);
+      assert.equal(metadataTestHooks.getCurrentFileVisualProjectCache(f.id, null), null);
+      assert.equal((await visual(included.files[0])).kind, 'thumbnail', 'rollback restores the included row');
+    } finally { restore(); }
+  });
+
+  excludedTest('workspace visuals discard a presentation that finishes in a different store', async t => {
+    const f = await fixture('Delayed workspace', { sources: [], pending: [pendingRow('Removed.png')] });
+    await f.workspace();
+    const pending = openVisualStore(t, f.current());
+    const empty = openVisualStore(t, { ...f.current(), pendingFiles: [] });
+    const restore = metadataTestHooks.useTemporaryProjectStore(pending);
+    const resume = metadataTestHooks.holdWatchWorkspacePresentation(() => {
+      assert.equal(pending.getProjectRevisionById(f.id), empty.getProjectRevisionById(f.id));
+      metadataTestHooks.useTemporaryProjectStore(empty);
+    });
+    try {
+      assert.equal(await f.workspace(), null, 'a late workspace must not expose the previous pending row');
+      assert.equal(metadataTestHooks.getCurrentFileVisualProjectCache(f.id, null), null);
+      const current = await f.workspace();
+      assert.equal(current.pendingFiles.length, 0);
+      assert.equal(current.excludedPendingFiles.length, 0);
+    } finally { resume(); restore(); }
+  });
+
+  excludedTest('workspace visuals never deliver or cache a delayed thumbnail in a different store', async t => {
+    const f = await fixture('Delayed thumbnail', { sources: [] });
+    const file = asset('Shared.png', createSyntheticPngBytes());
+    f.current().files.push(file);
+    await f.workspace();
+    const first = openVisualStore(t, f.current());
+    const second = openVisualStore(t, f.current());
+    const restore = metadataTestHooks.useTemporaryProjectStore(first);
+    try {
+      const row = (await f.workspace()).files[0];
+      const visual = () => callIpcRaw('projects:get-file-visual', f.id, row.visualIdentity, row.visualRevision);
+      assert.equal(first.getProjectRevisionById(f.id), second.getProjectRevisionById(f.id));
+      testNativeFileVisualImage = createTestNativeImage();
+      testBeforeNativeThumbnailResolve = () => { metadataTestHooks.useTemporaryProjectStore(second); };
+      const result = await visual();
+      testBeforeNativeThumbnailResolve = null;
+      const stat = fs.lstatSync(file.path, { bigint: true });
+      const cached = () => second.getStatCache('raster-thumbnail', file.path, stat);
+      assert.deepEqual({ response: result.error || result.kind, cached: !!cached() },
+        { response: 'stale_visual', cached: false });
+      const rendered = await visual();
+      assert.equal(rendered.kind, 'thumbnail');
+      assert.equal(testNativeThumbnailCalls, 2, 'the second store must render its own thumbnail');
+      assert.ok(cached());
+
+      metadataTestHooks.useTemporaryProjectStore(first);
+      testNativeFileVisualImage = createTestNativeImage(128);
+      const current = await visual();
+      assert.equal(current.kind, 'thumbnail');
+      assert.notEqual(current.dataUrl, rendered.dataUrl, 'the other store must not supply a memory hit');
+      assert.equal(first.getStatCache('raster-thumbnail', file.path, stat)?.dataUrl, current.dataUrl);
+    } finally {
+      testBeforeNativeThumbnailResolve = null;
+      restore();
+    }
+  });
+
+  excludedTest('workspace visuals reject delayed thumbnails across an account change with an unchanged project', async t => {
+    const f = await fixture('Account switch', { sources: [] });
+    const file = asset('Shared.png', createSyntheticPngBytes());
+    f.current().files.push(file);
+    const db = openVisualStore(t, f.current());
+    const restore = metadataTestHooks.useTemporaryProjectStore(db);
+    try {
+      const row = (await f.workspace()).files[0];
+      const revision = db.getProjectRevisionById(f.id);
+      const visual = () => callIpcRaw('projects:get-file-visual', f.id, row.visualIdentity, row.visualRevision);
+      testNativeFileVisualImage = createTestNativeImage();
+      testBeforeNativeThumbnailResolve = () => {
+        const identity = { id: 'other-synthetic-account' };
+        testAccountSession.record = { identity };
+        testAccountSession.publish('signed_in', '', identity);
+      };
+      await assert.rejects(visual(), /Sign in to Crate/);
+      testBeforeNativeThumbnailResolve = null;
+      assert.equal(db.getProjectRevisionById(f.id), revision);
+      assert.equal(metadataTestHooks.getCurrentFileVisualProjectCache(f.id, null), null);
+      assert.equal(db.getStatCache('raster-thumbnail', file.path, fs.lstatSync(file.path, { bigint: true })), null);
+      assert.equal((await visual()).kind, 'thumbnail');
+      assert.equal(testNativeThumbnailCalls, 2);
+    } finally {
+      testBeforeNativeThumbnailResolve = null;
+      restore();
+      await testAccountSession.restore();
     }
   });
 
