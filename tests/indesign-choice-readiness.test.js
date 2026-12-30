@@ -21,8 +21,10 @@ function fixture(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'crate-choice-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const source = { path: path.join(dir, 'Story.indd') };
-  const lookups = [], exists = [];
+  fs.writeFileSync(source.path, 'story');
+  const lookups = [], exists = [], metadata = [];
   const disk = {
+    lstatSync(file) { metadata.push(file); return fs.lstatSync(file); },
     realpathSync: { native(file) {
       lookups.push(file);
       disk.beforeLookup?.(file);
@@ -57,7 +59,7 @@ function fixture(t) {
     return { path: file };
   };
   function ready(files, refs) {
-    lookups.length = exists.length = 0;
+    lookups.length = exists.length = metadata.length = 0;
     const project = { id: 'project', files, refs };
     return context.getWorkingFileChoicePresentation(project).choices[0].ready;
   }
@@ -66,7 +68,11 @@ function fixture(t) {
     fs.symlinkSync(target.path, file);
     return { path: file };
   }
-  return { asset, link, source, ready, disk, lookups, exists, normalize: context.normalizeTrackedFilePath };
+  function retarget(entry, target) {
+    fs.symlinkSync(target.path, entry.path + '.new');
+    fs.renameSync(entry.path + '.new', entry.path);
+  }
+  return { asset, link, retarget, source, ready, disk, lookups, exists, metadata, normalize: context.normalizeTrackedFilePath };
 }
 
 test('InDesign readiness resolves each exact link and its admitted row once on disk', t => {
@@ -77,6 +83,18 @@ test('InDesign readiness resolves each exact link and its admitted row once on d
   assert.deepEqual(f.exists, refs.map(ref => ref.path));
   assert.equal(f.lookups.length, 2 * refs.length);
   assert.deepEqual(f.lookups, refs.flatMap(ref => [ref.path, ref.path]));
+  assert.ok(f.metadata.length <= rows.length + 1);
+});
+
+test('InDesign readiness resolves later ordinary assets without rescanning all rows after an early alias', t => {
+  const f = fixture(t);
+  const alias = f.link('placed.png', f.asset('original.png'));
+  const rows = [alias, ...Array.from({ length: 31 }, (_, i) => f.asset(i + '.png'))];
+  assert.equal(f.ready([f.source, ...rows], rows.map(row => ({ ...row }))), true);
+  assert.deepEqual(f.exists, rows.map(row => row.path));
+  // Per asset, allow the reference, the working file, the alias and the exact row.
+  assert.ok(f.lookups.length <= 4 * rows.length, String(f.lookups.length));
+  assert.ok(f.metadata.length <= rows.length + 1);
 });
 
 test('InDesign aliases follow current targets in project order and still require the file to exist', t => {
@@ -94,6 +112,41 @@ test('InDesign aliases follow current targets in project order and still require
   assert.deepEqual(f.exists, []);
   assert.equal(f.ready([...files, ref], [ref]), false);
   assert.deepEqual(f.exists, [ref.path]);
+});
+
+test('Keep Both stays unavailable when an earlier alias moves, then the exact file moves', t => {
+  const f = fixture(t);
+  const exact = f.asset('art.png'), earlier = f.link('prior.png', exact), next = f.asset('next.png');
+  // The reference still sees art.png. Switch the two entries one at a time,
+  // with the first project comparison of either entry between the switches.
+  const changes = [earlier, exact];
+  f.disk.afterLookup = file => {
+    if (!changes.length || (file !== exact.path && file !== earlier.path)) return;
+    f.retarget(changes.shift(), next);
+  };
+  assert.equal(f.ready([f.source, earlier, exact], [{ ...exact }]), false);
+  assert.equal(changes.length, 0);
+  assert.deepEqual(f.exists, []);
+});
+
+test('Keep Both honors the earlier match when the exact folder alias moves first', t => {
+  const f = fixture(t);
+  function folder(name) {
+    const dir = path.join(path.dirname(f.source.path), name);
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, 'art.png'), name);
+    return { path: dir };
+  }
+  const old = folder('old'), next = folder('new');
+  const earlier = f.link('earlier', old), exact = f.link('chosen', old);
+  const rows = [earlier, exact].map(dir => ({ path: path.join(dir.path, 'art.png') }));
+  const changes = [exact, earlier];
+  f.disk.afterLookup = file => {
+    if (changes.length && rows.some(row => row.path === file)) f.retarget(changes.shift(), next);
+  };
+  assert.equal(f.ready([f.source, ...rows], [{ ...rows[1] }]), true);
+  assert.equal(changes.length, 0);
+  assert.deepEqual(f.exists, [rows[1].path]);
 });
 
 for (const other of ['earlier alias', 'later alias', 'none']) {
