@@ -4354,6 +4354,48 @@ function baselineCases() {
     } finally { fs.openSync = open; f.cleanup(); }
   });
 
+  for (const [size, capacity] of [
+    [0, 16 * 1024],
+    [8 * 1024, 16 * 1024],
+    [16385, 16385],
+    [64 * 1024, 64 * 1024],
+    [1024 * 1024 + 7, 1024 * 1024],
+  ]) {
+    baselineTest(`output obligation hash: one bounded buffer for ${size} bytes across short reads`, () => {
+      const filePath = path.join(TEST_HOME, 'review.png');
+      const bytes = Buffer.alloc(size, 'synthetic asset');
+      fs.writeFileSync(filePath, bytes);
+      const expected = metadataTestHooks.getPackageReviewSourceFingerprint(filePath);
+      const buffers = new Set();
+      const read = fs.readSync;
+      try {
+        fs.readSync = (fd, buffer, offset, length, position) => {
+          buffers.add(buffer);
+          return read(fd, buffer, offset, Math.min(length, 4093), position);
+        };
+        assert.equal(metadataTestHooks.getStablePackageReviewSourceContentFingerprint(filePath, expected, size),
+          `${size}:${crypto.createHash('sha256').update(bytes).digest('hex')}`);
+        assert.deepEqual([...buffers].map(buffer => buffer.length), [capacity]);
+      } finally { fs.readSync = read; fs.unlinkSync(filePath); }
+    });
+  }
+
+  baselineTest('output obligation hash: rejects a file that grows at EOF without a byte limit', () => {
+    const filePath = path.join(TEST_HOME, 'review.png');
+    fs.writeFileSync(filePath, 'before');
+    const expected = metadataTestHooks.getPackageReviewSourceFingerprint(filePath);
+    const read = fs.readSync;
+    try {
+      fs.readSync = (...args) => {
+        const count = read(...args);
+        if (count === 0) fs.appendFileSync(filePath, 'after');
+        return count;
+      };
+      assert.throws(() => metadataTestHooks.getStablePackageReviewSourceContentFingerprint(filePath, expected),
+        { code: 'package_review_changed' });
+    } finally { fs.readSync = read; fs.unlinkSync(filePath); }
+  });
+
   baselineTest('output obligation hash: explicit byte bound retires a modeled growing read with fixed scratch', async () => {
     const f = await correctionProject('.txt', '12345678');
     const originalRead = fs.readSync;
@@ -4362,7 +4404,7 @@ function baselineCases() {
       assert.match(metadataTestHooks.getStablePackageReviewSourceContentFingerprint(f.filePath, expected, 8), /^8:[a-f0-9]{64}$/);
       let reads = 0;
       fs.readSync = function modeledGrowingRead(fd, buffer, offset, length, position) {
-        reads++; assert.equal(buffer.length, 1024 * 1024);
+        reads++; assert.equal(buffer.length, 16 * 1024);
         if (reads === 1) return originalRead.call(fs, fd, buffer, offset, length, position);
         if (reads > 3) throw new Error('byte bound did not stop growing read');
         buffer.fill(1, 0, 8); return 8;

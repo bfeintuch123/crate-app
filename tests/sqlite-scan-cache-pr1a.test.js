@@ -566,9 +566,9 @@ function createFingerprintHarness(store, hooks = {}) {
     const handle = await fs.promises.open(...args);
     if (typeof hooks.beforeRead === 'function') {
       const read = handle.read.bind(handle);
-      handle.read = async (...readArgs) => {
-        const result = await read(...readArgs);
-        await hooks.beforeRead(counters.reads++);
+      handle.read = async (buffer, offset, length, position) => {
+        const result = await read(buffer, offset, Math.min(length, hooks.readLimit ?? length), position);
+        await hooks.beforeRead(counters.reads++, buffer);
         return result;
       };
     }
@@ -582,6 +582,12 @@ function createFingerprintHarness(store, hooks = {}) {
     ...fs,
     constants: fs.constants,
     openSync: (...args) => { counters.openSync += 1; return fs.openSync(...args); },
+    readSync(fd, buffer, offset, length, position) {
+      const count = fs.readSync(fd, buffer, offset, Math.min(length, hooks.readLimit ?? length), position);
+      hooks.afterReadSync?.(buffer);
+      return count;
+    },
+    closeSync(fd) { fs.closeSync(fd); hooks.afterCloseSync?.(); },
     promises: { ...fs.promises, open: openHandle },
   };
   const context = {
@@ -606,12 +612,90 @@ function createFingerprintHarness(store, hooks = {}) {
     extractTopLevel('getStablePackageReviewSourceContentFingerprint'),
     sliceMain('const assetContentFingerprintCache = new Map();', 'function createAssetReviewExclusionContext('),
     'globalThis.api = { getAssetReviewContentFingerprint, primeAssetReviewContentFingerprints, assetContentFingerprintCache,',
+    '  createAddFilesReadBuffer, getStablePackageReviewSourceContentFingerprint,',
     '  getStablePackageReviewSourceContentFingerprintAsync, getPackageReviewSourceFingerprint };',
   ].join('\n'), context);
   return { api: context.api, counters };
 }
 
 const contentFingerprintOf = bytes => `${Buffer.byteLength(bytes)}:${crypto.createHash('sha256').update(bytes).digest('hex')}`;
+
+for (const [outer, inner] of [['async', 'async'], ['async', 'sync'], ['sync', 'sync']]) {
+  test(`Add Files: a nested ${inner} read cannot overwrite an unfinished ${outer} chunk in the same operation`, async t => {
+    const dir = makeDir(t, 'crate-add-files-overlap-');
+    const files = ['a.png', 'b.png'].map(name => path.join(dir, name));
+    const bytes = [Buffer.alloc(23, 1), Buffer.alloc(17, 2)];
+    files.forEach((file, i) => fs.writeFileSync(file, bytes[i]));
+    const reads = [];
+    let nested;
+    // Force re-entry after the read filled its buffer but before hash.update.
+    // The production primer normally awaits each file before taking the next.
+    function afterRead(buffer) {
+      reads.push(buffer.buffer);
+      if (reads.length === 1) {
+        nested = read[inner](files[1]);
+        return nested;
+      }
+    }
+    const { api } = createFingerprintHarness(null, {
+      readLimit: 7, beforeRead: (_, buffer) => afterRead(buffer), afterReadSync: afterRead,
+    });
+    const scratch = api.createAddFilesReadBuffer();
+    const fingerprint = api.getPackageReviewSourceFingerprint;
+    const read = {
+      async: async file => (await api.getStablePackageReviewSourceContentFingerprintAsync(file, fingerprint(file), 1024, () => true, scratch))?.value,
+      sync: file => api.getStablePackageReviewSourceContentFingerprint(file, fingerprint(file), 1024, scratch),
+    };
+    const result = await read[outer](files[0]);
+    assert.equal(await nested, contentFingerprintOf(bytes[1]));
+    assert.equal(result, contentFingerprintOf(bytes[0]));
+    assert.equal(reads.length, 9, 'seven data chunks and two EOF reads');
+    assert.ok(reads[0] !== reads[1], 'overlapping readers need separate storage');
+    assert.equal(new Set(reads).size, 2);
+  });
+}
+
+test('Add Files: cancellation and failed reads or closes release the buffer for a retry', async t => {
+  const file = path.join(makeDir(t, 'crate-add-files-retry-'), 'retry.png');
+  const bytes = Buffer.from('synthetic retry');
+  fs.writeFileSync(file, bytes);
+  const buffers = new Set();
+  const failures = [];
+  let failAt, current = true;
+  function check(step, buffer) {
+    if (buffer) buffers.add(buffer.buffer);
+    if (failAt === 'cancel') current = false;
+    if (failAt === step) {
+      failures.push(step);
+      throw new Error(step);
+    }
+  }
+  const { api } = createFingerprintHarness(null, {
+    beforeRead: (_, buffer) => check('async read', buffer),
+    beforeClose: () => check('async close'),
+    afterReadSync: buffer => check('sync read', buffer),
+    afterCloseSync: () => check('sync close'),
+  });
+  const scratch = api.createAddFilesReadBuffer();
+  const fingerprint = api.getPackageReviewSourceFingerprint(file);
+  const readAsync = () => api.getStablePackageReviewSourceContentFingerprintAsync(file, fingerprint, 1024, () => current, scratch);
+  const readSync = () => api.getStablePackageReviewSourceContentFingerprint(file, fingerprint, 1024, scratch);
+  failAt = 'cancel';
+  assert.equal(await readAsync(), null);
+  current = true;
+  failAt = 'async read';
+  assert.equal(await readAsync(), null);
+  failAt = 'async close';
+  assert.equal((await readAsync()).value, contentFingerprintOf(bytes), 'async close errors remain best effort');
+  failAt = 'sync read';
+  assert.throws(readSync, /sync read/);
+  failAt = 'sync close';
+  assert.throws(readSync, /sync close/);
+  failAt = null;
+  assert.equal(readSync(), contentFingerprintOf(bytes));
+  assert.deepEqual(failures, ['async read', 'async close', 'sync read', 'sync close']);
+  assert.equal(buffers.size, 1);
+});
 
 test('Add Files: warmed content fingerprints equal the synchronous result, skip the synchronous read, and re-read after any change', async t => {
   const userData = makeDir(t, 'crate-pr1a-fp-store-');
@@ -825,10 +909,10 @@ test('Add Files: a persisted fingerprint is used only when its live stat equals 
 
 test('main.js PR 1A pins: Add Files warms then indexes pending rows; package guard, UUID count and Watch-start snapshot unchanged', () => {
   const handler = sliceMain("registerTrustedIpcHandler('projects:add-files',", '// --- Session file scan');
-  assert.ok(handler.includes('if (primeCandidates.length > 0) await primeAssetReviewContentFingerprints(primeCandidates, () => operation.current());'));
+  assert.ok(handler.includes('if (primeCandidates.length > 0) await primeAssetReviewContentFingerprints(primeCandidates, () => operation.current(), scratch);'));
   assert.ok(handler.indexOf('await primeAssetReviewContentFingerprints(') < handler.indexOf('const result = mutateProject(projectId, (project) => {'),
     'warming happens before the synchronous project write');
-  assert.ok(handler.includes('const includedFingerprint = getAssetReviewContentFingerprint(authorizedFile);'), 'the write still computes the fingerprint itself');
+  assert.ok(handler.includes('const includedFingerprint = getAssetReviewContentFingerprint(authorizedFile, null, scratch);'), 'the write still computes the fingerprint itself');
   assert.ok(handler.includes('const pendingFile = pendingByKey.get(key);'));
   assert.equal(handler.includes('(project.pendingFiles || []).find('), false);
   assert.equal(mainSource.split('crypto.randomUUID()').length - 1, 19);
