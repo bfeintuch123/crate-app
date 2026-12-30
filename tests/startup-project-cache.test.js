@@ -237,6 +237,36 @@ test('legacy, fake and overridden readers stay authoritative and a queued close 
   assert.equal(fs.statSync(file).mode & 0o777, 0o644);
 });
 
+test('finishing work on a verified project skips a repeated full read', async t => {
+  const { store, seed, parses, scheduleDeletedProjectCacheCleanup } = fixture(t, [
+    { ...project(1), status: 'watching' }, project(2),
+  ]);
+  const file = seed(id(1));
+  store.upsertProject({ ...project(2), name: 'Edited' });
+  assert.equal(await scheduleDeletedProjectCacheCleanup(id(1)), true);
+  assert.equal(parses(), 2, 'an unverified sibling requires a full read');
+  assert.equal(await scheduleDeletedProjectCacheCleanup(id(1)), true);
+  assert.equal(parses(), 2, 'unchanged, verified rows need no further decoding');
+
+  store.projectJsonById.set(id(2), '{');
+  assert.equal(await scheduleDeletedProjectCacheCleanup(id(1)), false);
+  assert.equal(parses(), 4, 'a corrupt sibling invalidates the previous proof');
+  assert.equal(fs.readFileSync(file, 'utf8'), 'keep');
+  assert.equal(fs.statSync(file).mode & 0o777, 0o644);
+});
+
+test('a project restored while completion cleanup is queued keeps its presentation cache', async t => {
+  const { store, seed, parses, scheduleDeletedProjectCacheCleanup } = fixture(t, [project(2), project(1)]);
+  const file = seed(id(1), 'presentation-assets');
+  store.set('projects', [project(2)]);
+  const pending = scheduleDeletedProjectCacheCleanup(id(1));
+  assert.equal(parses(), 1, 'even verified absence requires a full read before queueing');
+  store.upsertProject(project(1));
+  assert.equal(await pending, true);
+  assertHardened(file);
+  assert.deepEqual(store.get('projects'), [project(2), project(1)]);
+});
+
 test('an orphan, a prior quarantine and ordinary deletions require fresh reads before removal', async t => {
   for (const [name, run, expected] of [
     [id(1), f => f.startup(), [['rename', 3], ['rm', 4]]],
