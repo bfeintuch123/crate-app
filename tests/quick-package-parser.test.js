@@ -185,6 +185,21 @@ test('repeated package filenames need only linear Unicode normalization work', t
   assert.ok(calls <= 4 * names.length, `${calls} normalizations for ${names.length} names`);
 });
 
+test('distinct filenames truncated to the same package name need only linear normalization work', t => {
+  const allocate = createPackageNameAllocator();
+  const stem = 'a'.repeat(176);
+  const normalize = t.mock.method(String.prototype, 'normalize');
+  const names = Array.from({ length: 64 }, (_, i) => allocate(`${stem}-frame-${i}.png`));
+  const calls = normalize.mock.callCount();
+  normalize.mock.restore();
+
+  assert.equal(names[0], `${stem}.png`);
+  for (let i = 1; i < names.length; i++) {
+    assert.equal(names[i], `${stem.slice(0, i < 10 ? 174 : 173)}_${i}.png`);
+  }
+  assert.ok(calls <= 4 * names.length, `${calls} normalizations for ${names.length} names`);
+});
+
 test('package suffixes fill gaps, honor interleaved reservations and keep the original attempt cap', () => {
   const allocate = createPackageNameAllocator(['logo.PNG', 'Logo_2.png'], { maxAttempts: 6 });
   assert.equal(allocate('Logo.png'), 'Logo_1.png');
@@ -198,12 +213,39 @@ test('package suffixes fill gaps, honor interleaved reservations and keep the or
 
 test('a truncated suffix that repeats the unsuffixed name still exhausts allocation', () => {
   for (const prefix of ['a'.repeat(174), '界'.repeat(83)]) {
-    const allocate = createPackageNameAllocator();
-    const name = `${prefix}_2.png`;
-    assert.equal(allocate(name), name);
-    assert.equal(allocate(name), `${prefix}_1.png`);
-    assert.throws(() => allocate(name), PackageNameAllocationError);
+    for (const counter of [1, 2]) {
+      const allocate = createPackageNameAllocator();
+      const name = `${prefix}_${counter}.png`;
+      assert.equal(allocate(name), name);
+      if (counter === 2) assert.equal(allocate(name), `${prefix}_1.png`);
+      assert.throws(() => allocate(name), PackageNameAllocationError);
+      assert.throws(() => allocate(name), PackageNameAllocationError);
+      assert.equal(allocate('other.png'), 'other.png');
+    }
   }
+});
+
+test('case-equivalent package names can both use _1 after truncation', () => {
+  const allocate = createPackageNameAllocator();
+  const tail = 'a'.repeat(173);
+  // The unsuffixed spellings collide, but only the longer one loses an "a" to _1.
+  assert.equal(allocate(`ß${tail}.png`), `ß${tail}.png`);
+  assert.equal(allocate(`ß${tail}.png`), `ß${tail}_1.png`);
+  assert.equal(allocate(`SS${tail}.png`), `SS${'a'.repeat(172)}_1.png`);
+});
+
+test('truncated package suffixes respect reservations and the original attempt cap', () => {
+  const prefix = 'x'.repeat(174);
+  const name = `${prefix}ab.png`;
+  const allocate = createPackageNameAllocator([`${prefix}_2.PNG`], { maxAttempts: 5 });
+  assert.equal(allocate(name), name);
+  assert.equal(allocate(name), `${prefix}_1.png`);
+  assert.equal(allocate(name), `${prefix}_3.png`);
+  assert.equal(allocate(`${prefix}cd.png`), `${prefix}cd.png`);
+  assert.equal(allocate(name), `${prefix}_4.png`);
+  assert.throws(() => allocate(name), PackageNameAllocationError);
+  assert.throws(() => allocate(name), PackageNameAllocationError);
+  assert.equal(createPackageNameAllocator()(name), name);
 });
 
 test('package filename planning preserves code points and enforces UTF-8 component limits', () => {
