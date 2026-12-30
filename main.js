@@ -9461,8 +9461,14 @@ async function refreshWorkingSourceLocators(projectId, observedPaths = null, par
       // Rename requires the old locator to be gone, unique same-volume inode
       // plus birth time, no symlink/hardlink, and no independently admitted row.
       if (!previous?.physicalIdentity || fs.existsSync(file.path)) continue;
-      const candidates = destinations.filter(locator => !files.some(row => normalizeTrackedFilePath(row.path) === normalizeTrackedFilePath(locator)) &&
-        getWorkingSourceContinuationPhysicalIdentity(project, { ...file, path: locator }) === previous.physicalIdentity);
+      const candidates = destinations.filter(locator => {
+        // Physical identity checks the raw extension, even for aliases. Keep
+        // every comparison when a turn memo or counter can observe it.
+        if (!normalizeTrackedFilePath.turnMemo && !normalizeTrackedFilePath.realpathCounter &&
+            !LOCAL_ADOBE_CONTINUATION_EXTENSIONS.has(path.extname(locator).toLowerCase())) return false;
+        return !files.some(row => normalizeTrackedFilePath(row.path) === normalizeTrackedFilePath(locator)) &&
+          getWorkingSourceContinuationPhysicalIdentity(project, { ...file, path: locator }) === previous.physicalIdentity;
+      });
       if (candidates.length !== 1) continue;
       const destination = candidates[0], moved = { ...file, path: destination, name: path.basename(destination), ext: path.extname(destination).toLowerCase() };
       const newKey = getAssetBaselineSourceRecoveryRouteKey(project, moved);

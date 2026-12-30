@@ -16,6 +16,7 @@ replaceOnce("const test = require('node:test');", "const continuationTest = requ
 replaceOnce("fs.mkdtempSync(path.join(os.tmpdir(), 'crate-provenance-dual-write-home-'))",
   "fs.mkdtempSync(path.join(process.env.CRATE_TEST_OUTPUT_ROOT || path.dirname(MAIN_UNDER_TEST_ROOT), 'continuation-synthetic-home-'))");
 replaceOnce('  captureProjectOperation,\n  runScanOnOpen',
+  '  normalizeTrackedFilePath,\n' +
   '  recordWorkingSourceContinuationCandidate, refreshWorkingSourceLocators, getWorkingSourceSelection, getWorkingSourceVerification, getAssetBaselineSourceRecoveryRouteKey, beginWorkingSourceScan, publishWorkingSourceScan, pollPsForProjectCore, observeIllustratorWorkingSourceContinuation,\n  selectProjectFilesForPackaging, getIllustratorScopedProjectView, isObservedPrimarySourceFile, shouldKeepObservedSourceFileForPackaging,\n  expireDocumentIdentityCache() { for (const entry of workingSourceDocumentIdentityCache.values()) entry.expiresAt = 0; },\n  clearDocumentIdentityCache() { workingSourceDocumentIdentityCache.clear(); },\n  seedSelectorScope(id, value) { illustratorActivationScopes.set(id, value); },\n  seedSnapshot(id, value) { illustratorContinuationSnapshots.set(id, value); }, readSnapshot(id) { return illustratorContinuationSnapshots.get(id); },\n  replacePollRefresh(fn) { const previous = applyLiveAppEvidenceRefresh; applyLiveAppEvidenceRefresh = fn; return previous; },\n  replacePollQuery(fn) { const previous = queryIllustratorActiveState; queryIllustratorActiveState = fn; return previous; },\n  captureProjectOperation,\n  runScanOnOpen');
 const compiled = new Module(harnessPath, module);
 replaceOnce('  runScanOnOpen, beginProjectAssetBaselineScan,',
@@ -1704,6 +1705,71 @@ function continuationCases() {
     assert.equal(f.stored().pendingFiles.length, 1);
     assert.equal((await callIpcRaw('projects:get-asset-workspace', f.id)).sourceContinuation.candidates.length, 0);
     assert.equal((await callIpcRaw('projects:prepare-package-review', f.id)).totalFiles, 2);
+  });
+  async function movedWorkingFileFixture() {
+    const f = await fixture();
+    await metadataTestHooks.refreshWorkingSourceLocators(f.id);
+    const desktop = path.dirname(f.files[0].path);
+    const moved = path.join(desktop, 'Moved.Ai');
+    fs.renameSync(f.files[0].path, moved);
+    return { ...f, desktop, moved };
+  }
+  continuationTest('moved working file lookup skips realpaths for ineligible raw extensions', async t => {
+    const f = await movedWorkingFileFixture();
+    const photo = path.join(f.desktop, 'Photo.png');
+    const spaced = path.join(f.desktop, 'Other.ai ');
+    const eligible = path.join(f.desktop, 'Absent.PSD');
+    fs.writeFileSync(photo, 'synthetic photo');
+
+    const realpath = t.mock.method(fs.realpathSync, 'native');
+    await metadataTestHooks.refreshWorkingSourceLocators(f.id, [photo, spaced, eligible, f.moved]);
+    const resolved = realpath.mock.calls.map(call => call.arguments[0]);
+    assert.ok(f.stored().files.some(row => row.path === f.moved));
+    assert.equal(resolved.filter(file => file === eligible).length, f.files.length, 'fresh comparison for each row');
+    assert.equal(resolved.filter(file => file === photo || file === spaced.trimEnd()).length, 0);
+  });
+  continuationTest('moved working file lookup caps unique absolute paths before checking extensions', async () => {
+    const f = await movedWorkingFileFixture();
+    const photos = Array.from({ length: 128 }, (_, i) => path.join(f.desktop, `Photo-${i}.png`));
+    await metadataTestHooks.refreshWorkingSourceLocators(f.id, [...photos, f.moved]);
+    assert.equal(f.stored().workingSourceLocators.aliases.length, 0, 'slot 129 stays out');
+    assert.ok(f.stored().files.some(row => row.path === f.files[0].path));
+
+    await metadataTestHooks.refreshWorkingSourceLocators(f.id, [null, 'relative.ai', photos[0], ...photos.slice(0, 127), f.moved]);
+    assert.equal(f.stored().workingSourceLocators.aliases.length, 1, 'slot 128 is considered');
+    assert.ok(f.stored().files.some(row => row.path === f.moved));
+  });
+  continuationTest('an admitted PNG alias still blocks a moved working file until retargeted', async () => {
+    const f = await movedWorkingFileFixture();
+    const alias = path.join(f.desktop, 'Alias.png');
+    fs.symlinkSync(f.moved, alias);
+    f.stored().files.push({ fileId: 'alias', name: 'Alias.png', path: alias, ext: '.png', projectRole: 'asset' });
+    roundTripFakeStore();
+    await metadataTestHooks.refreshWorkingSourceLocators(f.id, [alias, f.moved]);
+    assert.equal(f.stored().workingSourceLocators.aliases.length, 0);
+
+    fs.unlinkSync(alias);
+    fs.symlinkSync(f.files[1].path, alias);
+    await metadataTestHooks.refreshWorkingSourceLocators(f.id, [alias, f.moved]);
+    assert.equal(f.stored().workingSourceLocators.aliases.length, 1);
+    assert.ok(f.stored().files.some(row => row.path === f.moved));
+  });
+  continuationTest('moved working file lookup preserves comparisons under a turn memo or realpath counter', async t => {
+    const f = await movedWorkingFileFixture();
+    const photo = path.join(f.desktop, 'Photo.png');
+    const normalize = metadataTestHooks.normalizeTrackedFilePath;
+    const realpath = t.mock.method(fs.realpathSync, 'native');
+    for (const [key, observer] of [['turnMemo', new Map()], ['realpathCounter', { count: 0 }]]) {
+      const previous = normalize[key];
+      try {
+        normalize[key] = observer;
+        realpath.mock.resetCalls();
+        await metadataTestHooks.refreshWorkingSourceLocators(f.id, [photo, f.files[1].path]);
+        const calls = realpath.mock.calls.filter(call => call.arguments[0] === photo);
+        if (key === 'turnMemo') assert.ok(observer.has(photo));
+        else assert.equal(calls.length, f.files.length);
+      } finally { normalize[key] = previous; }
+    }
   });
   continuationTest('real filesystem rename preserves exclusion and rejects inheritance at the old path', async () => {
     const f = await fixture();
