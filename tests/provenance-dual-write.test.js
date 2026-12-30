@@ -31126,6 +31126,22 @@ test('inactivity checker rechecks createdAt and live activity after a same-revis
       await runTrackedIntervalCallbacks();
       assert.equal(testNotifications.length, 2);
       testNotifications[1].handlers.get('click')();
+
+      // The deadline can pass while this tick is reading settings.
+      now += timeout - 1;
+      const get = second.get.bind(second);
+      second.get = (key, ...args) => {
+        const value = get(key, ...args);
+        if (key === 'settings') now++;
+        return value;
+      };
+      const before = reads.settings;
+      await runTrackedIntervalCallbacks();
+      assert.equal(reads.settings, before + 1);
+      assert.equal(testNotifications.length, 3);
+      await runTrackedIntervalCallbacks();
+      assert.equal(testNotifications.length, 3);
+      testNotifications[2].handlers.get('click')();
     } finally {
       Date.now = originalNow;
       restore?.();

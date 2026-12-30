@@ -37249,13 +37249,17 @@ function startInactivityChecker() {
 
   function projectsForTick() {
     const before = libraryRevision();
-    if (sameLibrary(before, previous) && previous.watching.every(({ id, createdAt }) =>
+    const read = sameLibrary(before, previous) ? null : readProjectsFromStore();
+    // Sample the deadline after reading settings, as the reminder loop does.
+    // Otherwise a threshold crossed during this read waits another minute.
+    store.get('settings');
+    if (!read && previous.watching.every(({ id, createdAt }) =>
       inactivityNotified.has(id) || Date.now() - (lastFileActivity.get(id) || createdAt) < INACTIVITY_TIMEOUT_MS)) {
       return [];
     }
 
     previous = null;
-    const { projects, normalized } = readProjectsFromStore();
+    const { projects, normalized } = read ?? readProjectsFromStore();
     // Cooldowns expire and failed source paths can resolve differently without
     // a write. Also reject a read that itself changed the library.
     if (before && !normalized && sameLibrary(before, libraryRevision()) &&
@@ -37276,7 +37280,6 @@ function startInactivityChecker() {
       return;
     }
     const projects = projectsForTick();
-    const settings = store.get('settings');
 
     for (const project of projects) {
       if (project.status !== 'watching') continue;
