@@ -18559,6 +18559,8 @@ function scheduleProjectCacheCleanup({ projectIds = [], removeOrphans = false, s
 function scheduleDeletedProjectCacheCleanup(projectId) {
   const projectIds = normalizeProjectCacheIds([projectId]);
   if (!projectIds) return Promise.resolve(false);
+  // Only verified presence can skip the full read before queuing cleanup.
+  if (verifiedStartupProjectCacheIds()?.has(projectId)) return Promise.resolve(true);
   const activeIds = safeStoredProjectCacheIds();
   if (activeIds === null) return Promise.resolve(false);
   if (activeIds.has(projectId)) return Promise.resolve(true);
