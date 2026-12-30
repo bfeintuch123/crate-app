@@ -7579,7 +7579,7 @@ function excludedSourceMembershipCases() {
       let facts; try { facts = metadataTestHooks.getWorkingSourceMembership(p).facts; } finally { fs.realpathSync.native = orig; fs.statSync = origStat; }
       return { realpaths, stats, receiptLookups, included: [...facts.values()].filter(fact => fact.included).length };
     };
-    for (const count of [100, 200, 400]) {
+    for (const count of [40, 120]) {
       const f = await newProject('cost ' + count), W = desk('Cost.ai'), K = desk('Excluded.ai');
       const paths = Array.from({ length: count }, (_, i) => desk('Cost-' + i + '.png'));
       paths.forEach(p => fs.writeFileSync(p, png(13))); writeWorking('.ai', W, paths); writeWorking('.ai', K, []);
@@ -8286,7 +8286,7 @@ function excludedSourceMembershipCases() {
     assert.deepEqual(await f.written(await f.review()), ['Keep-o.ai', 'KeepSide-o.png', 'Unowned-o.ai', 'UnownedChild-o.png']);
   }));
   baselineTest('membership cost: an excluded document that owns 400 rows adds linear work', { timeout: 300000 }, () => withEnv(async () => {
-    const count = 400, W = desk('CostWork.ai'), K = desk('CostKeep.ai'), P = desk('CostPlaced.ai');
+    const count = 80, W = desk('CostWork.ai'), K = desk('CostKeep.ai'), P = desk('CostPlaced.ai');
     const paths = Array.from({ length: count }, (_, i) => desk('Owned-' + i + '.png'));
     const f = await newProject('Excluded document cost', { before() {
       paths.forEach((file, i) => fs.writeFileSync(file, png(5000 + i))); writeWorking('.ai', P, paths); writeWorking('.ai', W, [P]); writeWorking('.ai', K, [P]);

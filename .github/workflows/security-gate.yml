@@ -78,7 +78,7 @@ jobs:
         with:
           persist-credentials: true
           fetch-depth: 0
-          filter: blob:none
+          filter: ${{ matrix.shard == 5 && '' || 'blob:none' }}
           submodules: false
 
       - name: Scrub checkout credentials and map legacy gitlinks
@@ -93,11 +93,11 @@ jobs:
           ! git config --local --name-only --get-regexp '^http\..*\.extraheader$' >/dev/null
 
       - name: Reject pull-request whitespace errors
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && matrix.shard == 5
         run: git diff --check "${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }}"
 
       - name: Reject pushed whitespace errors
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' && matrix.shard == 5
         run: git diff --check "${{ github.event.before }}..${{ github.sha }}"
 
       - name: Reject repository package-manager configuration
