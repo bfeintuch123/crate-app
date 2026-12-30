@@ -3,7 +3,8 @@
 // Exercise the same main-process IPC, parser, stream reader and disk cache
 // as the SFI integration tests. Only the account, desktop and HTTP are synthetic.
 // Run again with CRATE_SFI_BACKEND=sqlite to exercise the other project store.
-const test = require('node:test');
+// This file runs half of the tests and .part-2 the rest; CRATE_TEST_SLICE=all runs every one.
+const test = require('./test-slice-helper').sliceTest(require('node:test'), 'figma-reliability-speed-10of10', 2);
 const { AsyncLocalStorage } = require('node:async_hooks');
 const assert = require('./bounded-assert');
 const crypto = require('node:crypto');

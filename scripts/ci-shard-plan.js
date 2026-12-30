@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 'use strict';
 
-// Timing-balanced test shard planner, deterministic order shuffler, solo
-// timing-gate isolator, and complete-coverage verifier for Crate CI.
+// Timing-balanced test shard planner, solo timing-gate isolator, and
+// complete-coverage verifier for Crate CI.
 // Zero external dependencies.
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -11,7 +11,10 @@ const { spawnSync } = require('node:child_process');
 
 const DEFAULT_TIMINGS_PATH = path.resolve(__dirname, 'ci-test-timings.json');
 const DEFAULT_UNKNOWN_SECONDS = 15.0;
-const EFFECTIVE_CONCURRENCY = 2.6;
+// The workflow runs a shard's concurrent files with --test-concurrency=3.
+const TEST_CONCURRENCY = 3;
+// Loading one test file, which the per-test durations in the timings leave out.
+const FILE_STARTUP_SECONDS = 1.0;
 const SHARD1_WALL_OVERHEAD_SECONDS = 15.0;
 
 const CHROME_PINNED_FILES = new Set([
@@ -103,6 +106,17 @@ function seededShuffle(items, seedString) {
   return result;
 }
 
+// How long the concurrent files of a shard take. `node --test` sorts the files
+// it is given by name, whatever their order on the command line, and starts the
+// next one when a worker is free, so a long file late in the alphabet runs alone.
+function simulateConcurrentWall(files, durationOf) {
+  const workers = new Array(TEST_CONCURRENCY).fill(0);
+  for (const file of files.slice().sort()) {
+    workers[workers.indexOf(Math.min(...workers))] += durationOf(file) + FILE_STARTUP_SECONDS;
+  }
+  return Math.max(...workers);
+}
+
 function buildShardPlan(files, totalShards, timings = {}, seed = 'default') {
   if (!Number.isInteger(totalShards) || totalShards < 1) {
     throw new Error(`Invalid totalShards: ${totalShards}`);
@@ -148,20 +162,26 @@ function buildShardPlan(files, totalShards, timings = {}, seed = 'default') {
     assigned.add(file);
   }
 
-  // 3. Wall-time-aware LPT bin packing for remaining concurrent files.
+  // 3. Longest first, each remaining file goes to the shard that would finish
+  // earliest with it. Ties go to the shard with less work.
   const unpinned = files
     .filter(file => !assigned.has(file))
     .sort((a, b) => (durationOf(b) - durationOf(a)) || a.localeCompare(b));
 
+  const soloWall = shards.map(entry => entry.estimatedWallSeconds);
   for (const file of unpinned) {
-    let best = shards[0];
-    for (let i = 1; i < shards.length; i += 1) {
-      if (shards[i].estimatedWallSeconds < best.estimatedWallSeconds) best = shards[i];
+    let best = null;
+    let bestWall = Infinity;
+    for (const entry of shards) {
+      const wall = soloWall[entry.shard - 1] + simulateConcurrentWall([...entry.concurrentFiles, file], durationOf);
+      if (wall < bestWall || (wall === bestWall && entry.estimatedCpuSeconds < best.estimatedCpuSeconds)) {
+        best = entry;
+        bestWall = wall;
+      }
     }
-    const dur = durationOf(file);
     best.concurrentFiles.push(file);
-    best.estimatedCpuSeconds += dur;
-    best.estimatedWallSeconds += dur / EFFECTIVE_CONCURRENCY;
+    best.estimatedCpuSeconds += durationOf(file);
+    best.estimatedWallSeconds = bestWall;
   }
 
   const inventorySha256 = sha256Lines(files.slice().sort());
