@@ -49,6 +49,19 @@ test('selectTests forces full suite on global triggers and unmapped code files',
   assert.match(unmapped.reason, /^unmapped-code-file:/);
 });
 
+test('selectTests runs the tests that read a changed document, and none when no test names it', () => {
+  for (const [file, reader] of [
+    ['.codex/playbooks/release-crate.md', 'tests/release-artifact-policy.test.js'],
+    ['AGENTS.md', 'tests/release-artifact-policy.test.js'],
+    ['.codex/tools/cloudflare-pages/verify-toolchain.cjs', 'tests/pages-toolchain-policy.test.js'],
+  ]) {
+    const { selectedFiles } = selectTests({ repoRoot: REPO_ROOT, changedFiles: [file] });
+    assert.equal(selectedFiles.includes(reader), true, file);
+  }
+  const unread = selectTests({ repoRoot: REPO_ROOT, changedFiles: ['docs/no-test-names-this.md'] });
+  assert.deepEqual([unread.mode, unread.reason, unread.selectedFiles], ['selected', 'docs-only', []]);
+});
+
 test('negative proof: hiding a real breaking change from selection is caught and turns full CI red', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'crate-select-neg-proof-'));
   try {
