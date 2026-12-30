@@ -26,8 +26,8 @@ replaceOnce('  isLsofPollInProgress(projectId) {', `
 const compiled = new Module(filename, module);
 compiled.filename = filename;
 compiled.paths = Module._nodeModulePaths(__dirname);
-compiled._compile(harness + '\nmodule.exports = { api: metadataTestHooks, store: storeInstance, home: TEST_HOME };', filename);
-const { api, store, home } = compiled.exports;
+compiled._compile(harness + '\nmodule.exports = { api: metadataTestHooks, store: storeInstance, home: TEST_HOME, callIpcRaw };', filename);
+const { api, store, home, callIpcRaw } = compiled.exports;
 const { getIllustratorScopedProjectView: view, normalizeTrackedFilePath: normalize } = api;
 const scriptPath = name => '/tmp/A "quote" and \\ backslash/' + name;
 const scripts = api.buildIllustratorActiveSessionScripts({ resolveScriptPath: scriptPath });
@@ -347,6 +347,63 @@ test('displaying 1,001 current Illustrator links visits no acceptance history', 
   const expected = project.pendingFiles.map(row => row.path);
   assert.deepEqual(view(project).pendingFiles.map(row => row.path), expected);
   assert.equal(visits(), 0);
+});
+
+for (const channel of ['projects:get-all', 'projects:get-all-summary']) {
+  test(channel + ' keeps an existing asset when its working file alias moves during display', async t => {
+    const { project, scope } = fixture(t);
+    scope.baselineDocumentPaths.clear();
+    const [owner] = project.files;
+    const placed = { path: '/Synthetic/Placed.ai', source: 'ai-linked' };
+    const next = { path: '/Synthetic/Next.png', source: 'ai-linked' };
+    const asset = { path: '/Synthetic/Asset.png', source: 'ai-linked', assetBaselineSourcePath: owner.path };
+    project.files.push(placed, next, asset);
+    scope.admittedDocumentPaths.add(normalize(placed.path));
+    scope.allowedLinkedPaths.add(normalize(next.path));
+    scope.allowedLinkedPaths.add(normalize(asset.path));
+    store.set('projects', [project]);
+
+    // The list read resolves stored paths during deduplication. Move the alias
+    // on the next link's second lookup, after checking the placed document.
+    const native = fs.realpathSync.native;
+    let nextReads = 0;
+    const owners = [];
+    t.mock.method(fs.realpathSync, 'native', raw => {
+      if (raw === next.path) nextReads++;
+      if (raw !== owner.path) return native(raw);
+      const target = nextReads < 2 ? '/Synthetic/First.ai' : '/Synthetic/Second.ai';
+      owners.push(target);
+      return target;
+    });
+    const expected = project.files.map(file => file.path);
+    const read = async () => (await callIpcRaw(channel))[0].files.map(file => file.path);
+    assert.deepEqual(await read(), expected);
+    assert.equal(nextReads, 2);
+    assert.deepEqual(owners, ['/Synthetic/First.ai', '/Synthetic/First.ai']);
+    assert.deepEqual(await read(), expected);
+    assert.equal(owners.at(-1), '/Synthetic/Second.ai');
+  });
+}
+
+test('a pending alias keeps the stored file check until it points to a new asset', t => {
+  const { project, scope } = fixture(t);
+  const visits = countHistoryVisits(project, scope);
+  const alias = path.join(home, 'pending-alias.ai');
+  const stored = path.join(home, 'stored.ai');
+  const fresh = path.join(home, 'fresh.ai');
+  for (const target of [stored, fresh]) {
+    fs.writeFileSync(target, '');
+    scope.allowedLinkedPaths.add(normalize(target));
+  }
+  project.files[0].path = stored;
+  project.pendingFiles.push({ path: alias, source: 'ai-linked', captureSessionId: 'live' });
+  fs.symlinkSync(stored, alias);
+  assert.equal(view(project).pendingFiles.length, 1);
+  assert.equal(visits(), 1);
+  fs.unlinkSync(alias);
+  fs.symlinkSync(fresh, alias);
+  assert.equal(view(project).pendingFiles.length, 1);
+  assert.equal(visits(), 1, 'no additional history scan for the new asset');
 });
 
 test('only a ready display with standard Sets skips history for an admitted document', t => {

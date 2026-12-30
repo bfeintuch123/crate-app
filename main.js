@@ -28084,7 +28084,10 @@ function getIllustratorDisplayPathSet(scope, key) {
   return paths.has === Set.prototype.has ? paths : null;
 }
 function isIllustratorScopedFileAllowed(project, fileEntry, observation = {}, forDisplay = false) { if (!project || !fileEntry) return true; if (isExplicitUserCapturedFile(fileEntry)) return true; const projectFiles = Array.isArray(project.files) ? project.files : []; const projectFilePathSnapshot = observation.projectFilePaths && !Array.isArray(observation.projectFilePaths) ? observation.projectFilePaths : null; let projectFilePaths; const validProjectFilePaths = () => projectFilePathSnapshot && Array.isArray(projectFilePathSnapshot.entries) && Array.isArray(projectFilePathSnapshot.paths) && projectFilePathSnapshot.entries.length === projectFiles.length && projectFilePathSnapshot.paths.length === projectFiles.length && projectFilePathSnapshot.entries.every((entry, index) => entry && entry.file === projectFiles[index] && entry.rawPath === (projectFiles[index] && projectFiles[index].path)) ? projectFilePathSnapshot.paths : null; const projectFilePathAt = index => { if (projectFilePaths === undefined) projectFilePaths = validProjectFilePaths(); return projectFilePaths ? projectFilePaths[index] : normalizeTrackedFilePath(projectFiles[index] && projectFiles[index].path); }; const hasPersistedBaselineSource = typeof fileEntry.assetBaselineSourcePath === 'string'; if (observation.explicitBaselineRelationship === true || hasPersistedBaselineSource) { const sourcePath = normalizeTrackedFilePath(fileEntry.assetBaselineSourcePath) || getIllustratorRelationshipSourcePath(fileEntry, observation); const acceptedSource = projectFiles.find((file, index) => projectFilePathAt(index) === sourcePath); return !!acceptedSource && isProjectAssetBaselineSource(acceptedSource); } if (getScopedFileAppFamily(project, fileEntry, observation) !== 'illustrator') return true; const normalizedPath = normalizeTrackedFilePath(fileEntry.path), scope = getIllustratorActivationScope(project.id);
-  if (forDisplay && normalizedPath && scope?.status === 'ready' && !utilTypes.isProxy(scope)) {
+  // Checking a matching stored file can resolve an owner alias for later rows
+  // in this turn, even when the caller already cached the project paths.
+  if (forDisplay && normalizedPath && scope?.status === 'ready' && !utilTypes.isProxy(scope) &&
+      observation.storedPaths?.has(normalizedPath) === false) {
     const allowed = getIllustratorDisplayPathSet(scope, 'allowedLinkedPaths');
     const admitted = getIllustratorDisplayPathSet(scope, 'admittedDocumentPaths');
     if (allowed && admitted && (allowed.has(normalizedPath) || admitted.has(normalizedPath))) return true;
@@ -28291,7 +28294,7 @@ function buildIllustratorScopedProjectView(project, pathOf, scope) {
   const hiddenPendingPaths = new Set(), stalePendingFiles = new Set(), scopeAllowedPaths = new Set();
   const failedReadingView = createFailedReadingView(project, scope);
   const projectFilePaths = createIllustratorProjectFilePathSnapshot(Array.isArray(project.files) ? [...project.files] : [], pathOf);
-  const scopeObservation = { projectFilePaths };
+  const scopeObservation = { projectFilePaths, storedPaths: new Set(projectFilePaths.paths) };
   let fileIndex = 0;
   for (const file of [...(project.files || []), ...(project.pendingFiles || [])]) {
     const known = projectFilePaths.entries[fileIndex], knownPath = projectFilePaths.paths[fileIndex++];
