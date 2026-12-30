@@ -30984,202 +30984,6 @@ test('pre-package keeps PDF image links beyond the evidence limit and respects e
     assert.deepEqual(saved.excludedAssetKeys, [excluded]);
   }, { prePackage: true }));
 
-test('pre-package counts only PDF image links that survive an alias change before the final merge', () =>
-  withPdfImageLinks(async ({ id, db, pdf, links, targets, existing, scan }) => {
-    const { existsSync } = fs;
-    let checkedLast = false;
-    fs.existsSync = file => {
-      if (file === links.at(-1)) checkedLast = true;
-      // The independent double-check opens the PDF again after staging.
-      if (file === pdf && checkedLast) targets.set(links[0], links.at(-1));
-      return existsSync(file);
-    };
-    const result = await scan();
-    assert.equal(targets.get(links[0]), links.at(-1));
-    const added = db.getProjectById(id).files.slice(existing.length);
-    assert.deepEqual(added.map(row => row.path), links.slice(0, -1));
-    assert.equal(result.newCount, added.length);
-  }, { prePackage: true }));
-
-for (const stage of ['scan wait', 'presentation check']) {
-  test('overlapping Reviews keep the newer PSD verification during the ' + stage, async () => {
-    const f = await runMixedOriginSharedSession('OverlappingPsdReviews', { acceptedPlacesShared: false });
-    const open = fs.promises.open;
-    try {
-      await runPsdOnlySetupChecks(f);
-      await f.reWatch(f.bothOpen);
-      const id = f.project.id;
-      await callIpc('projects:pause', id);
-      currentPsdFixture = { children: [{ linkedFile: { fullPath: f.sharedLink } }], linkedFiles: [] };
-      fs.writeFileSync(f.psdSource, 'paused PSD retaining the shared image');
-      const first = await callIpcRaw('projects:pre-package-scan', id);
-      const second = await callIpcRaw('projects:pre-package-scan', id);
-      assert.ok(first.proofHandoffToken && second.proofHandoffToken);
-      assert.notEqual(first.proofHandoffToken, second.proofHandoffToken);
-
-      let reads = 0;
-      fs.promises.open = function (file, ...args) {
-        if (file === f.psdSource) reads++;
-        return open.call(this, file, ...args);
-      };
-      const prepare = scan => callIpcRaw('projects:prepare-package-review', id, undefined, scan.proofHandoffToken);
-      const older = prepare(first);
-      // With no scans or decks left to drain, the first await settles on
-      // the next microtask. Let the older call reach the second await too.
-      if (stage === 'presentation check') await Promise.resolve();
-      const [stale, review] = await Promise.all([older, prepare(second)]);
-      assert.equal(stale.error, 'package_review_changed');
-      assert.equal(stale.token, undefined);
-      assert.ok(review.token, review.error);
-      assert.ok(review.files.some(row => row.name === path.basename(f.sharedLink)));
-      assert.equal(reads, 0, 'the latest action should reuse its own verification');
-
-      await callIpcRaw('projects:package-review-closed', id, review.token);
-      const replay = await prepare(second);
-      assert.ok(replay.token, replay.error);
-      assert.equal(reads, 1, 'the verification is single-use');
-      await callIpcRaw('projects:package-review-closed', id, replay.token);
-    } finally {
-      fs.promises.open = open;
-      f.restore();
-    }
-  });
-}
-
-test('active watch checks three unchanged app statuses from one read after an unrelated edit', () =>
-  withActiveWatchTestStore('Review during a poll', ['photo.png'], async ({ db, id, token }) => {
-    const poll = () => metadataTestHooks.pollPsForProject(id, token);
-    await poll();
-    const read = db.getProjectById.bind(db);
-    const saved = read(id);
-    for (const family of ['illustrator', 'photoshop', 'indesign']) {
-      assert.equal(saved.liveAppEvidenceStatus.apps[family].latest.appRunning, false);
-    }
-    db.upsertProject({ ...saved, name: 'New project name' });
-    const revision = db.getProjectRevisionById(id);
-    let reads = 0;
-    db.getProjectById = key => {
-      if (key === id) reads++;
-      return read(key);
-    };
-    await poll();
-    assert.equal(reads, 1);
-    assert.equal(db.getProjectRevisionById(id), revision);
-    assert.deepEqual(read(id).liveAppEvidenceStatus, saved.liveAppEvidenceStatus);
-
-    // A change after the poll read must defeat reuse before the status comparison.
-    db.upsertProject({ ...saved, name: 'Before detection' });
-    let changed = false;
-    setChildProcessHandler(({ command }) => {
-      if (!changed && command.includes('Adobe Photoshop')) {
-        changed = true;
-        const current = read(id);
-        current.liveAppEvidenceStatus.apps.photoshop.latest.appRunning = true;
-        db.upsertProject({ ...current, name: 'Edited during detection' });
-      }
-      return { stdout: '' };
-    });
-    await poll();
-    assert.equal(changed, true);
-    const current = read(id);
-    assert.equal(current.name, 'Edited during detection');
-    assert.equal(current.liveAppEvidenceStatus.apps.photoshop.latest.appRunning, false);
-  }));
-
-test('Add Files uses one 1 MiB read buffer across 500 cold images and none on a warm repeat', async () => {
-  const { id } = await createProject('Image fingerprints');
-  await callIpcRaw('projects:pause', id);
-  const root = fs.mkdtempSync(path.join(TEST_HOME, 'Desktop', 'fingerprints-'));
-  const expected = Array.from({ length: 500 }, (_, i) => {
-    const file = path.join(root, `image-${i}.png`);
-    const bytes = Buffer.concat([createSyntheticPngBytes(), Buffer.from(String(i)), Buffer.alloc(8192, i % 256)]);
-    fs.writeFileSync(file, bytes);
-    return [file, `${bytes.length}:${crypto.createHash('sha256').update(bytes).digest('hex')}`];
-  });
-  // Only the first 256 images can be primed. The rest are hashed in the write.
-  const { allocUnsafe } = Buffer;
-  let allocations = 0;
-  try {
-    Buffer.allocUnsafe = size => {
-      if (size === 1024 * 1024) allocations++;
-      return allocUnsafe(size);
-    };
-    for (const cold of [true, false]) {
-      allocations = 0;
-      manualDialogFor(expected.map(([file]) => file));
-      const rows = await callIpcRaw('projects:add-files', id);
-      assert.deepEqual(rows.map(row => [row.path, row.individualContentInclude]), expected);
-      assert.equal(allocations, cold ? 1 : 0, cold ? 'cold selection' : 'warm repeat');
-    }
-  } finally {
-    Buffer.allocUnsafe = allocUnsafe;
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test('Add Files isolates overlapping short reads and reuses the interrupted read buffer for fallback', async () => {
-  const root = fs.mkdtempSync(path.join(TEST_HOME, 'Desktop', 'overlap-'));
-  async function fixture(name, bytes) {
-    const { id } = await createProject(name);
-    await callIpcRaw('projects:pause', id);
-    const file = path.join(root, name + '.png');
-    fs.writeFileSync(file, bytes);
-    return { file, id, hash: `${bytes.length}:${crypto.createHash('sha256').update(bytes).digest('hex')}` };
-  }
-  const first = await fixture('First', Buffer.alloc(23, 1));
-  const second = await fixture('Second', Buffer.alloc(17, 2));
-  const add = ({ file, id }) => {
-    manualDialogFor([file]);
-    return callIpcRaw('projects:add-files', id);
-  };
-  const { open } = fs.promises;
-  const { openSync, readSync } = fs;
-  let firstBuffer, secondBuffer, fallbackFd, fallbackBuffer, secondRows;
-  try {
-    fs.promises.open = async (file, ...args) => {
-      const handle = await open(file, ...args);
-      if (file !== first.file && file !== second.file) return handle;
-      const read = handle.read.bind(handle);
-      handle.read = async (buffer, offset, length, position) => {
-        const result = await read(buffer, offset, Math.min(length, 7), position);
-        if (file === first.file && !firstBuffer) {
-          // Finish the other operation while these bytes are still waiting to be hashed.
-          firstBuffer = buffer;
-          secondRows = await add(second);
-        } else if (file === second.file) {
-          if (secondBuffer) throw new Error('synthetic interrupted read');
-          secondBuffer = buffer;
-        }
-        return result;
-      };
-      return handle;
-    };
-    fs.openSync = (file, ...args) => {
-      const fd = openSync(file, ...args);
-      if (file === second.file) fallbackFd = fd;
-      return fd;
-    };
-    fs.readSync = (fd, buffer, offset, length, position) => {
-      if (fd !== fallbackFd) return readSync(fd, buffer, offset, length, position);
-      fallbackBuffer = buffer;
-      const bytesRead = readSync(fd, buffer, offset, Math.min(length, 5), position);
-      if (!bytesRead) fallbackFd = undefined;
-      return bytesRead;
-    };
-    const firstRows = await add(first);
-    assert.equal(firstRows[0].individualContentInclude, first.hash);
-    assert.equal(secondRows[0].individualContentInclude, second.hash);
-    assert.equal(firstBuffer.length, 1024 * 1024);
-    assert.equal(secondBuffer.length, 1024 * 1024);
-    assert.ok(firstBuffer.buffer !== secondBuffer.buffer, 'overlapping projects must own separate buffers');
-    assert.ok(fallbackBuffer === secondBuffer, 'the retry reuses its own buffer');
-  } finally {
-    fs.promises.open = open;
-    Object.assign(fs, { openSync, readSync });
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
 // A real picker admission, Include decision and watched save, with the actual
 // SQLite reader. Use Python's ZIP writer so the fixture also runs without zip.
 async function withWatchedPowerPointPhotos(run) {
@@ -31428,3 +31232,199 @@ for (const revert of [false, true]) {
       if (!revert) assert.equal(candidates[liveEvidenceKeyForTest(moved)], undefined);
     }));
 }
+
+test('pre-package counts only PDF image links that survive an alias change before the final merge', () =>
+  withPdfImageLinks(async ({ id, db, pdf, links, targets, existing, scan }) => {
+    const { existsSync } = fs;
+    let checkedLast = false;
+    fs.existsSync = file => {
+      if (file === links.at(-1)) checkedLast = true;
+      // The independent double-check opens the PDF again after staging.
+      if (file === pdf && checkedLast) targets.set(links[0], links.at(-1));
+      return existsSync(file);
+    };
+    const result = await scan();
+    assert.equal(targets.get(links[0]), links.at(-1));
+    const added = db.getProjectById(id).files.slice(existing.length);
+    assert.deepEqual(added.map(row => row.path), links.slice(0, -1));
+    assert.equal(result.newCount, added.length);
+  }, { prePackage: true }));
+
+for (const stage of ['scan wait', 'presentation check']) {
+  test('overlapping Reviews keep the newer PSD verification during the ' + stage, async () => {
+    const f = await runMixedOriginSharedSession('OverlappingPsdReviews', { acceptedPlacesShared: false });
+    const open = fs.promises.open;
+    try {
+      await runPsdOnlySetupChecks(f);
+      await f.reWatch(f.bothOpen);
+      const id = f.project.id;
+      await callIpc('projects:pause', id);
+      currentPsdFixture = { children: [{ linkedFile: { fullPath: f.sharedLink } }], linkedFiles: [] };
+      fs.writeFileSync(f.psdSource, 'paused PSD retaining the shared image');
+      const first = await callIpcRaw('projects:pre-package-scan', id);
+      const second = await callIpcRaw('projects:pre-package-scan', id);
+      assert.ok(first.proofHandoffToken && second.proofHandoffToken);
+      assert.notEqual(first.proofHandoffToken, second.proofHandoffToken);
+
+      let reads = 0;
+      fs.promises.open = function (file, ...args) {
+        if (file === f.psdSource) reads++;
+        return open.call(this, file, ...args);
+      };
+      const prepare = scan => callIpcRaw('projects:prepare-package-review', id, undefined, scan.proofHandoffToken);
+      const older = prepare(first);
+      // With no scans or decks left to drain, the first await settles on
+      // the next microtask. Let the older call reach the second await too.
+      if (stage === 'presentation check') await Promise.resolve();
+      const [stale, review] = await Promise.all([older, prepare(second)]);
+      assert.equal(stale.error, 'package_review_changed');
+      assert.equal(stale.token, undefined);
+      assert.ok(review.token, review.error);
+      assert.ok(review.files.some(row => row.name === path.basename(f.sharedLink)));
+      assert.equal(reads, 0, 'the latest action should reuse its own verification');
+
+      await callIpcRaw('projects:package-review-closed', id, review.token);
+      const replay = await prepare(second);
+      assert.ok(replay.token, replay.error);
+      assert.equal(reads, 1, 'the verification is single-use');
+      await callIpcRaw('projects:package-review-closed', id, replay.token);
+    } finally {
+      fs.promises.open = open;
+      f.restore();
+    }
+  });
+}
+
+test('active watch checks three unchanged app statuses from one read after an unrelated edit', () =>
+  withActiveWatchTestStore('Review during a poll', ['photo.png'], async ({ db, id, token }) => {
+    const poll = () => metadataTestHooks.pollPsForProject(id, token);
+    await poll();
+    const read = db.getProjectById.bind(db);
+    const saved = read(id);
+    for (const family of ['illustrator', 'photoshop', 'indesign']) {
+      assert.equal(saved.liveAppEvidenceStatus.apps[family].latest.appRunning, false);
+    }
+    db.upsertProject({ ...saved, name: 'New project name' });
+    const revision = db.getProjectRevisionById(id);
+    let reads = 0;
+    db.getProjectById = key => {
+      if (key === id) reads++;
+      return read(key);
+    };
+    await poll();
+    assert.equal(reads, 1);
+    assert.equal(db.getProjectRevisionById(id), revision);
+    assert.deepEqual(read(id).liveAppEvidenceStatus, saved.liveAppEvidenceStatus);
+
+    // A change after the poll read must defeat reuse before the status comparison.
+    db.upsertProject({ ...saved, name: 'Before detection' });
+    let changed = false;
+    setChildProcessHandler(({ command }) => {
+      if (!changed && command.includes('Adobe Photoshop')) {
+        changed = true;
+        const current = read(id);
+        current.liveAppEvidenceStatus.apps.photoshop.latest.appRunning = true;
+        db.upsertProject({ ...current, name: 'Edited during detection' });
+      }
+      return { stdout: '' };
+    });
+    await poll();
+    assert.equal(changed, true);
+    const current = read(id);
+    assert.equal(current.name, 'Edited during detection');
+    assert.equal(current.liveAppEvidenceStatus.apps.photoshop.latest.appRunning, false);
+  }));
+
+test('Add Files uses one 1 MiB read buffer across 500 cold images and none on a warm repeat', async () => {
+  const { id } = await createProject('Image fingerprints');
+  await callIpcRaw('projects:pause', id);
+  const root = fs.mkdtempSync(path.join(TEST_HOME, 'Desktop', 'fingerprints-'));
+  const expected = Array.from({ length: 500 }, (_, i) => {
+    const file = path.join(root, `image-${i}.png`);
+    const bytes = Buffer.concat([createSyntheticPngBytes(), Buffer.from(String(i)), Buffer.alloc(8192, i % 256)]);
+    fs.writeFileSync(file, bytes);
+    return [file, `${bytes.length}:${crypto.createHash('sha256').update(bytes).digest('hex')}`];
+  });
+  // Only the first 256 images can be primed. The rest are hashed in the write.
+  const { allocUnsafe } = Buffer;
+  let allocations = 0;
+  try {
+    Buffer.allocUnsafe = size => {
+      if (size === 1024 * 1024) allocations++;
+      return allocUnsafe(size);
+    };
+    for (const cold of [true, false]) {
+      allocations = 0;
+      manualDialogFor(expected.map(([file]) => file));
+      const rows = await callIpcRaw('projects:add-files', id);
+      assert.deepEqual(rows.map(row => [row.path, row.individualContentInclude]), expected);
+      assert.equal(allocations, cold ? 1 : 0, cold ? 'cold selection' : 'warm repeat');
+    }
+  } finally {
+    Buffer.allocUnsafe = allocUnsafe;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Add Files isolates overlapping short reads and reuses the interrupted read buffer for fallback', async () => {
+  const root = fs.mkdtempSync(path.join(TEST_HOME, 'Desktop', 'overlap-'));
+  async function fixture(name, bytes) {
+    const { id } = await createProject(name);
+    await callIpcRaw('projects:pause', id);
+    const file = path.join(root, name + '.png');
+    fs.writeFileSync(file, bytes);
+    return { file, id, hash: `${bytes.length}:${crypto.createHash('sha256').update(bytes).digest('hex')}` };
+  }
+  const first = await fixture('First', Buffer.alloc(23, 1));
+  const second = await fixture('Second', Buffer.alloc(17, 2));
+  const add = ({ file, id }) => {
+    manualDialogFor([file]);
+    return callIpcRaw('projects:add-files', id);
+  };
+  const { open } = fs.promises;
+  const { openSync, readSync } = fs;
+  let firstBuffer, secondBuffer, fallbackFd, fallbackBuffer, secondRows;
+  try {
+    fs.promises.open = async (file, ...args) => {
+      const handle = await open(file, ...args);
+      if (file !== first.file && file !== second.file) return handle;
+      const read = handle.read.bind(handle);
+      handle.read = async (buffer, offset, length, position) => {
+        const result = await read(buffer, offset, Math.min(length, 7), position);
+        if (file === first.file && !firstBuffer) {
+          // Finish the other operation while these bytes are still waiting to be hashed.
+          firstBuffer = buffer;
+          secondRows = await add(second);
+        } else if (file === second.file) {
+          if (secondBuffer) throw new Error('synthetic interrupted read');
+          secondBuffer = buffer;
+        }
+        return result;
+      };
+      return handle;
+    };
+    fs.openSync = (file, ...args) => {
+      const fd = openSync(file, ...args);
+      if (file === second.file) fallbackFd = fd;
+      return fd;
+    };
+    fs.readSync = (fd, buffer, offset, length, position) => {
+      if (fd !== fallbackFd) return readSync(fd, buffer, offset, length, position);
+      fallbackBuffer = buffer;
+      const bytesRead = readSync(fd, buffer, offset, Math.min(length, 5), position);
+      if (!bytesRead) fallbackFd = undefined;
+      return bytesRead;
+    };
+    const firstRows = await add(first);
+    assert.equal(firstRows[0].individualContentInclude, first.hash);
+    assert.equal(secondRows[0].individualContentInclude, second.hash);
+    assert.equal(firstBuffer.length, 1024 * 1024);
+    assert.equal(secondBuffer.length, 1024 * 1024);
+    assert.ok(firstBuffer.buffer !== secondBuffer.buffer, 'overlapping projects must own separate buffers');
+    assert.ok(fallbackBuffer === secondBuffer, 'the retry reuses its own buffer');
+  } finally {
+    fs.promises.open = open;
+    Object.assign(fs, { openSync, readSync });
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
