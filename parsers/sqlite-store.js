@@ -589,6 +589,17 @@ class CrateSqliteStore {
     return JSON.parse(json);
   }
 
+  // A repeated revision alone cannot prove that a replacement row is the
+  // same. Compare the immutable JSON used by getProjectById without parsing it.
+  captureProjectReadGuard(projectId) {
+    const revision = this.getProjectRevisionById(projectId);
+    if (!Number.isSafeInteger(revision)) return null;
+    const json = this.projectJsonById.get(projectId);
+    if (typeof json !== 'string') return null;
+    return () => !this.closed && this.getProjectRevisionById(projectId) === revision &&
+      this.projectJsonById.get(projectId) === json;
+  }
+
   // Keep the immutable JSON that was current at the start of this poll.
   // A competing write during the process query must not change that view.
   captureProjectReader(projectId, revision) {
