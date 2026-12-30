@@ -464,6 +464,106 @@ test('E: pre-scan waits for coordinated polls and locator writes while allowing 
   }
 });
 
+function choiceCaptureFixture(overrides = {}) {
+  const c = presentationFixture();
+  const paths = [], scans = [];
+  Object.assign(c, {
+    fs: { realpathSync: { native(file) { paths.push(file); return file; } } },
+    EXPLICIT_USER_CAPTURE_SOURCES: new Set(['manual-browse']),
+    getAssetBaselineSourceRecoveryRouteKey: () => 'deck',
+    runScanOnSavePresentation: async (_, file) => { scans.push(file); },
+    ...overrides,
+  });
+  include(c, 'hasWorkingSourceSelectionState isPresentationMediaRowOf isScanOnSaveEmbeddedPsdFile ' +
+    'normalizeTrackedFilePath getWorkingSourceSelection getWorkingSourceVerification isStructurallyValidWorkingSourceRecord ' +
+    'hasIndividualAssetChoice hasExplicitUserAuthority sanitizeLiveEvidenceText isPackageContentFingerprint getAssetReviewExclusionKey');
+  const media = { source: 'scan-on-save-presentation', path: '/other.png', assetBaselineSourcePath: '/other.key' };
+  const chosen = { source: 'embedded-media', path: '/chosen.png', assetBaselineSourcePath: c.deck.path };
+  c.project.files.push(media, chosen);
+  c.project.excludedAssetKeys = [chosen.path];
+  const capture = () => c.captureChoiceChangedPresentations('p', c.captureProjectOperation());
+  return { project: c.project, deck: c.deck, media, chosen, paths, scans, capture };
+}
+
+test('presentation choice capture skips path resolution for bulk media and still finds a later Exclude', async () => {
+  const { project, chosen, capture, paths, scans, deck } = choiceCaptureFixture();
+  project.files.pop();
+  assert.equal(await capture(), true);
+  assert.deepEqual(scans, []);
+  assert.equal(paths.length, 0);
+  project.files.push(chosen);
+  assert.equal(await capture(), true);
+  assert.deepEqual(scans, [deck.path]);
+  assert.ok(paths.includes(deck.path));
+});
+
+test('a later Exclude sees a shared attribution path retargeted after a bulk row', async () => {
+  for (const becomesOwner of [true, false]) {
+    let first = true;
+    const { project, chosen, capture, scans, deck } = choiceCaptureFixture({
+      fs: { realpathSync: { native(file) {
+        if (file !== '/shared') return file;
+        const matches = first ? !becomesOwner : becomesOwner;
+        first = false;
+        return matches ? chosen.path : '/unrelated.png';
+      } } },
+    });
+    delete chosen.assetBaselineSourcePath;
+    project.workingFileMediaAttribution = { deck: { targets: [{ path: '/shared' }] } };
+    assert.equal(await capture(), true);
+    assert.deepEqual(scans, becomesOwner ? [deck.path] : []);
+  }
+});
+
+test('presentation choice capture preserves ownership failures before a later Exclude', async () => {
+  for (const damage of [
+    { workingFileMediaAttribution: { deck: { targets: {} } } },
+    { workingSourceVerification: { deck: { selectionRevision: 0, status: 'scanned', attempt: 'a',
+      requiredReferences: [], unresolved: [], sourceFingerprint: { toString: null } } } },
+  ]) {
+    const { project, capture, paths, scans, media, deck } = choiceCaptureFixture();
+    Object.assign(project, damage);
+    assert.equal(await capture(), true);
+    assert.ok(paths.includes(media.path));
+    assert.deepEqual(scans, []);
+    // A direct match short-circuits before the damaged lookup.
+    media.assetBaselineSourcePath = deck.path;
+    assert.equal(await capture(), true);
+    assert.deepEqual(scans, [deck.path]);
+  }
+});
+
+test('a later chosen row still checks indirect ownership and stops on a lookup exception', async () => {
+  let lookups = 0;
+  const { project, chosen, media, capture, paths, scans, deck } = choiceCaptureFixture({
+    getAssetBaselineSourceRecoveryRouteKey: () => { lookups++; throw new Error('lookup failed'); },
+  });
+  media.assetBaselineSourcePath = deck.path;
+  delete chosen.assetBaselineSourcePath;
+  project.files.push({ ...chosen, path: '/held.png', assetBaselineSourcePath: deck.path, individualChoiceReview: {} });
+  assert.equal(await capture(), true);
+  assert.ok(paths.includes(chosen.path));
+  assert.equal(lookups, 1);
+  assert.deepEqual(scans, []);
+});
+
+test('selection, pending acceptance and logical PSD rows keep ownership before choice', async () => {
+  for (const kind of ['selection', 'accepted', 'psd']) {
+    const unexpected = () => { throw new Error('unexpected non-owner choice lookup'); };
+    const { project, media, capture, paths, scans, deck } = choiceCaptureFixture({
+      isOwnerKeptAfterSourceExclusion: unexpected, getEmbeddedPsdDedupKey: unexpected,
+    });
+    if (kind === 'selection') project.workingSourceSelections = {};
+    if (kind === 'accepted') media.acceptedPending = true;
+    if (kind === 'psd') Object.assign(media, { source: 'scan-on-save-embedded', embedded: true });
+    // A non-owner must not consult acceptance history or compute a PSD key.
+    // Either would throw here and prevent the later Exclude from being seen.
+    assert.equal(await capture(), true);
+    assert.deepEqual(scans, [deck.path], kind);
+    if (kind !== 'psd') assert.ok(paths.includes(media.path), kind);
+  }
+});
+
 test('I: direct presentation reads block Package, while a choice review can only return a hold', async () => {
   const c = packageFixture();
   const gate = Promise.withResolvers();

@@ -9461,8 +9461,14 @@ async function refreshWorkingSourceLocators(projectId, observedPaths = null, par
       // Rename requires the old locator to be gone, unique same-volume inode
       // plus birth time, no symlink/hardlink, and no independently admitted row.
       if (!previous?.physicalIdentity || fs.existsSync(file.path)) continue;
-      const candidates = destinations.filter(locator => !files.some(row => normalizeTrackedFilePath(row.path) === normalizeTrackedFilePath(locator)) &&
-        getWorkingSourceContinuationPhysicalIdentity(project, { ...file, path: locator }) === previous.physicalIdentity);
+      const candidates = destinations.filter(locator => {
+        // Physical identity checks the raw extension, even for aliases. Keep
+        // every comparison when a turn memo or counter can observe it.
+        if (!normalizeTrackedFilePath.turnMemo && !normalizeTrackedFilePath.realpathCounter &&
+            !LOCAL_ADOBE_CONTINUATION_EXTENSIONS.has(path.extname(locator).toLowerCase())) return false;
+        return !files.some(row => normalizeTrackedFilePath(row.path) === normalizeTrackedFilePath(locator)) &&
+          getWorkingSourceContinuationPhysicalIdentity(project, { ...file, path: locator }) === previous.physicalIdentity;
+      });
       if (candidates.length !== 1) continue;
       const destination = candidates[0], moved = { ...file, path: destination, name: path.basename(destination), ext: path.extname(destination).toLowerCase() };
       const newKey = getAssetBaselineSourceRecoveryRouteKey(project, moved);
@@ -18555,6 +18561,8 @@ function scheduleProjectCacheCleanup({ projectIds = [], removeOrphans = false, s
 function scheduleDeletedProjectCacheCleanup(projectId) {
   const projectIds = normalizeProjectCacheIds([projectId]);
   if (!projectIds) return Promise.resolve(false);
+  // Only verified presence can skip the full read before queuing cleanup.
+  if (verifiedStartupProjectCacheIds()?.has(projectId)) return Promise.resolve(true);
   const activeIds = safeStoredProjectCacheIds();
   if (activeIds === null) return Promise.resolve(false);
   if (activeIds.has(projectId)) return Promise.resolve(true);
@@ -42239,13 +42247,49 @@ async function buildAuthoritativePackagePlan(
 async function captureChoiceChangedPresentations(projectId, operation, pendingReviewDeckKeys = null) {
   try {
     const latest = getProjectByIdFast(projectId);
-    const membership = latest && hasWorkingSourceSelectionState(latest) ? getWorkingSourceMembership(latest) : null;
+    const hasSelection = latest && hasWorkingSourceSelectionState(latest);
+    const membership = hasSelection ? getWorkingSourceMembership(latest) : null;
     const excludedKeys = new Set(latest?.excludedAssetKeys || []);
+
+    // Ownership can throw before a later chosen row (for example, spreading
+    // damaged targets). Keep the original order if a lookup is uncertain.
+    function validRecords(records, valid) {
+      return records === undefined || (records !== null && typeof records === 'object' &&
+        !Array.isArray(records) && Object.values(records).every(valid));
+    }
+    function canCheckChoiceFirst() {
+      if (hasSelection || !latest.files.every(row => typeof row?.path === 'string' &&
+          (row.ext === undefined || typeof row.ext === 'string'))) return false;
+      if (!validRecords(latest.workingFileMediaAttribution, record => Array.isArray(record?.targets))) return false;
+      return validRecords(latest.workingSourceVerification, record => {
+        // Structural validation coerces digests to strings. Even a JSON
+        // object can throw on coercion if it shadows toString.
+        if (typeof record?.sourceFingerprint !== 'string') return false;
+        const outputs = record.requiredEmbeddedOutputs;
+        if (outputs !== undefined && (!Array.isArray(outputs) || outputs.length > 8192 ||
+            !outputs.every(item => typeof item?.sourceDigest === 'string' && typeof item.outputDigest === 'string'))) return false;
+        return isStructurallyValidWorkingSourceRecord(record);
+      });
+    }
+    function mayHaveChoice(row) {
+      if (row.presentationChoiceSuperseded !== undefined) return false;
+      // Pending acceptance and logical PSD keys can themselves resolve paths.
+      if (row.acceptedPending === true || isScanOnSaveEmbeddedPsdFile(row)) return true;
+      return ['scan-on-save-presentation', 'embedded-media'].includes(row.source) &&
+        hasIndividualAssetChoice(latest, row, excludedKeys);
+    }
+    // A shared path can reappear or retarget between a bulk row and a later
+    // choice. Skip ownership only for the whole pass, never individual rows.
+    let skipOwnership;
+    function hasChosenMedia(deck) {
+      skipOwnership ??= canCheckChoiceFirst() && !latest.files.some(mayHaveChoice);
+      return !skipOwnership && latest.files.some(row => row.presentationChoiceSuperseded === undefined &&
+        isPresentationMediaRowOf(latest, row, deck.path) && hasIndividualAssetChoice(latest, row, excludedKeys));
+    }
     const decks = (latest?.files || []).filter(file => ['.pptx', '.key'].includes(path.extname(file.path || '').toLowerCase()) &&
       isWorkingSourceFile(file) && !(membership && (isUnretainedExcludedScanSource(membership, file) ||
         membership.facts.get(getTrackedFileDedupKey(file))?.included === false)) &&
-      latest.files.some(row => row.presentationChoiceSuperseded === undefined && isPresentationMediaRowOf(latest, row, file.path) &&
-        hasIndividualAssetChoice(latest, row, excludedKeys)));
+      hasChosenMedia(file));
     for (const deck of decks) {
       if (!operation?.current()) return null;
       // Review must answer while Restore is still capturing the deck. Leave
@@ -44021,7 +44065,7 @@ function buildExpectedPrivateStagedPackageTree(intendedFiles, bundles) {
   return expected;
 }
 
-function inspectPrivateStagedPackageFile(filePath, hardenMode) {
+function inspectPrivateStagedPackageFile(filePath, hardenMode, scratch) {
   const noFollow = Number.isInteger(fs.constants.O_NOFOLLOW) ? fs.constants.O_NOFOLLOW : 0;
   const nonBlock = Number.isInteger(fs.constants.O_NONBLOCK) ? fs.constants.O_NONBLOCK : 0;
   let fd = null;
@@ -44041,7 +44085,7 @@ function inspectPrivateStagedPackageFile(filePath, hardenMode) {
     }
 
     const hash = crypto.createHash('sha256');
-    const buffer = Buffer.allocUnsafe(1024 * 1024);
+    const buffer = scratch.buffer ??= Buffer.allocUnsafe(1024 * 1024);
     while (true) {
       const bytesRead = fs.readSync(fd, buffer, 0, buffer.length, null);
       if (bytesRead === 0) break;
@@ -44216,6 +44260,8 @@ function inspectPrivateStagedPackageBundle(bundlePath, recorded) {
 function inspectPrivateStagedPackageTree(stagingFolder, expected, hardenModes, bundles, inspectFile = inspectPrivateStagedPackageFile, written = null) {
   const entries = [];
   const seen = new Set();
+  // Synchronous hashes consume each read before the next. A reentrant walk gets its own buffer.
+  const scratch = inspectFile === inspectPrivateStagedPackageFile ? { buffer: null } : null;
 
   const visit = (absolutePath, relativePath) => {
     const expectedType = expected.get(relativePath);
@@ -44238,7 +44284,7 @@ function inspectPrivateStagedPackageTree(stagingFolder, expected, hardenModes, b
     if (actualType !== expectedType) throw new PackageReviewChangedError();
 
     if (actualType === 'file') {
-      const file = inspectFile(absolutePath, hardenModes);
+      const file = inspectFile(absolutePath, hardenModes, scratch);
       entries.push({ relativePath, type: 'file', ...file });
       return;
     }
