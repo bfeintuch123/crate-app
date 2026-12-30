@@ -909,7 +909,7 @@ test('Add Files: a persisted fingerprint is used only when its live stat equals 
 
 test('main.js PR 1A pins: Add Files warms then indexes pending rows; package guard, UUID count and Watch-start snapshot unchanged', () => {
   const handler = sliceMain("registerTrustedIpcHandler('projects:add-files',", '// --- Session file scan');
-  assert.ok(handler.includes('if (primeCandidates.length > 0) await primeAssetReviewContentFingerprints(primeCandidates, () => operation.current(), scratch);'));
+  assert.ok(handler.includes('if (primeCandidates.length > 0) await primeAssetReviewContentFingerprints(primeCandidates, () => operation.current(), scratch, () => cancelled);'));
   assert.ok(handler.indexOf('await primeAssetReviewContentFingerprints(') < handler.indexOf('const result = mutateProject(projectId, (project) => {'),
     'warming happens before the synchronous project write');
   assert.ok(handler.includes('const includedFingerprint = getAssetReviewContentFingerprint(authorizedFile, null, scratch);'), 'the write still computes the fingerprint itself');
