@@ -415,6 +415,45 @@ test('presentation media: exact bytes, names, fingerprints and refusals at packa
   assert.deepEqual(calls, []);
 });
 
+test('presentation media planning verifies duplicates without buffering whole clips unless attribution needs the bytes', async t => {
+  const dir = tempDir(t);
+  const clip = media(7, 1024 * 1024 + 17);
+  const first = { name: 'Data/clip-1234.mp4', data: clip, method: 0 };
+  const second = { name: 'Data/copy-5678.mp4', data: clip, method: 8 };
+  const deck = writeZip(dir, 'Talk.key', [first, second]);
+  // Observe only main.js allocations in this VM. The real archive reader still reads every chunk.
+  const wholeClips = [];
+  const observedBuffer = new Proxy(Buffer, {
+    get(target, key) {
+      if (!['alloc', 'allocUnsafe', 'allocUnsafeSlow', 'concat', 'from'].includes(key)) return target[key];
+      return (...args) => {
+        const bytes = target[key](...args);
+        if (bytes.length >= clip.length) wholeClips.push(bytes.length);
+        return bytes;
+      };
+    },
+  });
+  const { context, calls } = loadMain({ extra: { Buffer: observedBuffer } });
+  const options = { planOnly: true, failClosed: true, reserveOutputName: name => name };
+  const candidates = [], planned = [];
+  await context.extractEmbeddedMedia(deck, null, [], {
+    ...options, onCandidate: item => candidates.push(item.contentFingerprint), onPlanned: item => planned.push(item),
+  });
+  const digest = crypto.createHash('sha256').update(clip).digest('hex');
+  assert.deepEqual(candidates, [`${clip.length}:${digest}`, `${clip.length}:${digest}`]);
+  assert.deepEqual(planned.map(item => [item.internalPath, item.size, item.sha256]), [[first.name, clip.length, digest]]);
+  assert.deepEqual(wholeClips, []);
+
+  const attributed = [];
+  await context.extractEmbeddedMedia(deck, null, [], {
+    ...options, expectedOutputs: planned, displayAttribution: { used: bytes => attributed.push(clip.equals(bytes)) },
+  });
+  assert.deepEqual(attributed, [true, true]);
+  const broken = writeZip(dir, 'Broken.key', [first, { ...second, cd: { crc: 1 }, local: { crc: 1 } }]);
+  await assert.rejects(context.extractEmbeddedMedia(broken, null, [], options), PackageReviewChangedError);
+  assert.deepEqual(calls, []);
+});
+
 test('scan on save captures new presentation media in process and reports a damaged entry as incomplete', async t => {
   const dir = tempDir(t), cache = path.join(dir, 'cache');
   fs.mkdirSync(cache);
