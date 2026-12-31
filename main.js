@@ -34550,8 +34550,8 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
   // Debounce: skip if same PSD was parsed less than 5 seconds ago.
   let parsedPsdInfo = null;
   if (['.psd', '.psb'].includes(ext)) {
-    const lastParsed = psdParseDebounce.get(filePath) || 0;
-    if (!strictScan && Date.now() - lastParsed < 5000) {
+    const lastParsed = psdParseDebounce.get(filePath);
+    if (!strictScan && Date.now() - (lastParsed || 0) < 5000) {
       if (!await recheckValidatedSource()) throw new Error('asset_baseline_source_changed');
       const sameSavedBytes = !sideLedgerFailure && !sideLedgerLimit && previousVerification?.status === 'scanned' && sourceFingerprint &&
         previousVerification.sourceFingerprint === sourceFingerprint;
@@ -34576,7 +34576,10 @@ async function runScanOnOpen(projectId, filePath, activationToken = null, operat
       return { success: true, skipped: 'ordinary-scan-debounced' };
     }
     if (!isCurrent()) return;
-    psdParseDebounce.set(filePath, Date.now()); // set BEFORE parse to prevent concurrent duplicates
+    // A sliced path can keep the entire open-file listing alive after Pause.
+    // Copy only new keys, preserving every UTF-16 code unit. Map updates keep the original key.
+    const debounceKey = lastParsed === undefined ? Buffer.from(filePath, 'utf16le').toString('utf16le') : filePath;
+    psdParseDebounce.set(debounceKey, Date.now()); // set BEFORE parse to prevent concurrent duplicates
     const psdAssets = await extractPsdAssets(filePath, projectId, isCurrent, {
       strict: strictScan,
       onOrdinaryScanFailure,

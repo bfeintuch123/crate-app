@@ -648,6 +648,35 @@ test('I: repeated Photoshop Retry timeouts report the unanswered choice while Pa
   assert.equal(c.workingSourceScanLeases.size, 0);
 });
 
+test('Photoshop debounce copies each new inventory path once and preserves its exact spelling', async () => {
+  const c = heldPsdFixture(false);
+  c.held.resolve();
+  c.SCAN_ON_OPEN_EXTENSIONS.add('.psb');
+  let now = 10000;
+  c.Date = class extends Date { static now() { return now; } };
+  // Observe the copy in this VM without relying on GC or V8 string layout.
+  const copies = [];
+  c.Buffer = class extends Buffer {
+    static from(value, encoding) {
+      if (encoding === 'utf16le') copies.push(value);
+      return Buffer.from(value, encoding);
+    }
+  };
+  const paths = ['/a.psd', '/synthetic/📁-Cafe\u0301.psb', '/synthetic/\ud800-\udfff.psd'];
+  for (const file of paths) {
+    c.row.path = file;
+    assert.equal((await c.runScanOnOpen('p', file)).success, true);
+    assert.equal(c.psdParseDebounce.get(file), now);
+    now += 4999;
+    assert.equal((await c.runScanOnOpen('p', file)).skipped, 'ordinary-scan-debounced');
+    now += 1;
+    assert.equal((await c.runScanOnOpen('p', file)).success, true);
+    assert.equal(c.psdParseDebounce.get(file), now);
+  }
+  assert.deepEqual([...c.psdParseDebounce.keys()], paths);
+  assert.deepEqual(copies, paths);
+});
+
 test('I: ordinary PSD repair can overlap pre-scan, while manual or selected PSD verification cannot', async () => {
   for (const mode of ['ordinary', 'retiring', 'manual', 'selected']) {
     const c = heldPsdFixture(mode === 'selected');
