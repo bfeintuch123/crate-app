@@ -7285,12 +7285,13 @@ test('CI source gate is least privilege, pinned, sharded with coverage proof, an
     true
   );
   const spoofedWorkflow = workflow.replace(
-    'run: npm ci --ignore-scripts --registry=https://registry.npmjs.org/',
-    "run: echo 'npm ci --ignore-scripts --registry=https://registry.npmjs.org/'"
+    'run: npm ci --ignore-scripts --prefer-offline --registry=https://registry.npmjs.org/',
+    "run: echo 'npm ci --ignore-scripts --prefer-offline --registry=https://registry.npmjs.org/'"
   );
+  assert.notEqual(spoofedWorkflow, workflow);
   assert.notDeepEqual(
     workflowRunsByStepName(spoofedWorkflow).get('Install frozen dependencies'),
-    ['npm ci --ignore-scripts']
+    ['npm ci --ignore-scripts --prefer-offline --registry=https://registry.npmjs.org/']
   );
   const skippedWorkflow = workflow.replace(
     '- name: Install frozen dependencies\n',

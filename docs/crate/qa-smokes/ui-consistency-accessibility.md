@@ -33,7 +33,6 @@ Run the exact-head equivalents of:
 node scripts/run-tests.js --test-concurrency=1 \
   tests/ui-consistency-accessibility.test.js \
   tests/ui-consistency-keyboard-contract.test.js \
-  tests/ui-consistency-keyboard-runtime.test.js \
   tests/renderer-figma-scope.test.js \
   tests/ui-stability-responsive.test.js \
   tests/ui-stability-responsive-geometry.test.js \

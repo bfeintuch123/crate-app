@@ -92,31 +92,6 @@ function runWorker(filePath) {
   });
 }
 
-const PRODUCTION_FILES = ['main.js', ...fs.readdirSync(path.join(root, 'parsers'))
-  .filter(name => name.endsWith('.js')).map(name => path.join('parsers', name))];
-
-function readPsdCallsites() {
-  const calls = [];
-  for (const file of PRODUCTION_FILES) {
-    const source = fs.readFileSync(path.join(root, file), 'utf8');
-    const pattern = /\breadPsd\(/g;
-    let match;
-    while ((match = pattern.exec(source))) {
-      let depth = 0, end = match.index + match[0].length - 1;
-      for (; end < source.length; end++) {
-        if (source[end] === '(') depth++;
-        else if (source[end] === ')' && --depth === 0) break;
-      }
-      calls.push({ file, line: source.slice(0, match.index).split('\n').length, text: source.slice(match.index, end + 1) });
-    }
-  }
-  return calls;
-}
-
-
-
-
-
 // An inverted-bounds pattern has a negative size. ag-psd adds it to a finite budget before
 // its allocation fails, so with a budget of 0 the next pattern could allocate that credit.
 const CREDIT = [0, 1000000, 1, 0]; // width -1,000,000 x height 1 => size -4,000,000
