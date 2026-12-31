@@ -8837,6 +8837,69 @@ function sanitizeWorkingFileChoiceName(value) {
   return Array.from(name).slice(0, 255).join('');
 }
 
+function areInDesignChoiceReferencesAvailable(project, references) {
+  const inOrder = () => references.every(ref => isAcceptedProjectFilePath(project, ref.path) && fs.existsSync(ref.path));
+  if (normalizeTrackedFilePath.turnMemo || normalizeTrackedFilePath.realpathCounter) return inOrder();
+
+  // Looking ahead must not invoke getters or proxy traps that the ordinary
+  // short-circuiting scan might never reach. Index only plain stored paths.
+  const { isProxy } = require('util').types;
+  const files = !isProxy(project) && Object.getOwnPropertyDescriptor(project, 'files')?.value;
+  // Different parent folders can alias the same file even when both leaf
+  // entries are regular files. Only a unique filename may move up the scan.
+  const uniqueByName = new Map();
+  const nameOf = raw => path.basename(raw.trim()).toLowerCase();
+  for (const rows of [references, files]) {
+    if (isProxy(rows) || !Array.isArray(rows) || !rows.length || Object.getPrototypeOf(rows) !== Array.prototype ||
+        Object.hasOwn(rows, 'some') || Object.hasOwn(rows, 'every')) return inOrder();
+    for (let i = 0; i < rows.length; i++) {
+      const row = Object.getOwnPropertyDescriptor(rows, i)?.value;
+      if (!row || isProxy(row) || Object.getPrototypeOf(row) !== Object.prototype) return inOrder();
+      const raw = Object.getOwnPropertyDescriptor(row, 'path')?.value;
+      if (typeof raw !== 'string' || !path.isAbsolute(raw) || raw.includes('\0')) return inOrder();
+      if (rows === files) {
+        const name = nameOf(raw);
+        uniqueByName.set(name, uniqueByName.has(name) ? null : i);
+      }
+    }
+  }
+
+  // A symlink and its earlier alias can change targets in either order.
+  // Inspect only rows we would reorder, once per card. Keep the original
+  // order through every uncertain row, resolving that prefix live each time.
+  let nextRow = 0;
+  let orderedThrough = -1;
+  function canPrefer(index) {
+    while (nextRow <= index) {
+      const row = nextRow++;
+      try {
+        if (fs.lstatSync(path.resolve(files[row].path.trim())).isFile()) continue;
+      } catch { /* The ordinary scan handles unavailable paths. */ }
+      orderedThrough = row;
+      return false;
+    }
+    return index > orderedThrough;
+  }
+
+  // Resolve both sides independently on disk. On mismatch every other
+  // row remains eligible in its original order.
+  function accepted(filePath) {
+    const first = uniqueByName.get(nameOf(filePath));
+    if (first == null || files[first].path !== filePath || !canPrefer(first)) {
+      return isAcceptedProjectFilePath(project, filePath);
+    }
+    const normalized = normalizeTrackedFilePath(filePath);
+    if (!normalized) return false;
+    for (let i = 0; i <= orderedThrough; i++) {
+      if (normalizeTrackedFilePath(files[i].path) === normalized) return true;
+    }
+    if (normalizeTrackedFilePath(files[first].path) === normalized) return true;
+    return files.some((row, index) => index > orderedThrough && index !== first &&
+      normalizeTrackedFilePath(row.path) === normalized);
+  }
+  return references.every(ref => accepted(ref.path) && fs.existsSync(ref.path));
+}
+
 function getWorkingFileChoicePresentation(project) {
   const obligations = getWorkingFileChoiceObligations(project);
   const summary = { version: 1, blocked: hasWorkingSourceRecoveryHold(project) || obligations.blocked, remaining: obligations.pending.length,
@@ -8896,7 +8959,7 @@ function getWorkingFileChoicePresentation(project) {
     const receipt = getWorkingSourceVerification(project, source);
     const identity = getExplicitWorkingFileIdentity(project, source);
     const inDesignDependenciesAvailable = path.extname(source.path || '').toLowerCase() !== '.indd' ||
-      (receipt?.requiredReferences || []).every(ref => isAcceptedProjectFilePath(project, ref.path) && fs.existsSync(ref.path));
+      areInDesignChoiceReferencesAvailable(project, receipt?.requiredReferences || []);
     const ready = recoveryChoiceHolds !== null && !recoveryChoiceHolds.has(key) && !!identity && !hasWorkingFileDirtyHold(project, source) && ['scanned', 'no-extractor'].includes(receipt?.status) &&
       !receipt.unresolved.length && isWorkingSourceDiskIdentityCurrent(source, receipt) && inDesignDependenciesAvailable;
     // Presentation tokens bind all choices, current source bytes and all package
