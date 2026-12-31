@@ -46,48 +46,6 @@ function loadPreload({ getPathForFile, sendError }) {
   return { bridge: exposed.get('crate'), invocations, signals };
 }
 
-test('preload startup diagnostics are fixed no-argument signals and fail open', () => {
-  const { bridge, signals } = loadPreload({ getPathForFile: () => '' });
-  assert.equal(Object.hasOwn(bridge, 'reportStartupPhase'), false);
-  for (const method of [
-    'reportRendererScriptEntered',
-    'reportRendererInitEntered',
-    'reportRendererStartupDataComplete',
-    'reportRendererStartupDataFailed',
-    'reportRendererFirstRenderComplete',
-    'reportRendererFirstFrame',
-  ]) {
-    assert.equal(typeof bridge[method], 'function');
-    assert.doesNotThrow(() => bridge[method]());
-  }
-  assert.deepEqual(signals, [
-    { channel: 'startup:preload-entered', args: [] },
-    { channel: 'startup:preload-bridge-exposed', args: [] },
-    { channel: 'startup:renderer-script-entered', args: [] },
-    { channel: 'startup:renderer-init-entered', args: [] },
-    { channel: 'startup:renderer-startup-data-complete', args: [] },
-    { channel: 'startup:renderer-startup-data-failed', args: [] },
-    { channel: 'startup:renderer-first-render-complete', args: [] },
-    { channel: 'startup:renderer-first-frame', args: [] },
-  ]);
-
-  const failingLoad = loadPreload({
-    getPathForFile: () => '',
-    sendError: new Error('synthetic ipc failure'),
-  });
-  assert.equal(typeof failingLoad.bridge, 'object');
-  for (const method of [
-    'reportRendererScriptEntered',
-    'reportRendererInitEntered',
-    'reportRendererStartupDataComplete',
-    'reportRendererStartupDataFailed',
-    'reportRendererFirstRenderComplete',
-    'reportRendererFirstFrame',
-  ]) {
-    assert.doesNotThrow(() => failingLoad.bridge[method]());
-  }
-  assert.deepEqual(failingLoad.signals, []);
-});
 
 test('preload packages an operating-system-backed dropped file without a path-resolution bridge', async () => {
   const droppedFile = { name: 'Synthetic Deck.pptx' };

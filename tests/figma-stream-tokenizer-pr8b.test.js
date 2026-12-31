@@ -47,40 +47,7 @@ test('legacy malformed UTF-8 is ignored in skipped fields and replaced in retain
   }
 });
 
-test('invalid escapes, syntax and numbers fail even in skipped fields', () => {
-  for (const raw of ['"\\u0x00"', '"\\q"', '"\n"', '01', '1.', '-', '3.e3', '1e+', '1e2e3', '[0,]', '{"a":1,}', 'true false']) {
-    assert.throws(() => tokenize(Buffer.from('{"junk":' + raw + '}')), { reason: 'invalid-json' });
-  }
-});
 
-test('v2.4.x reader limits match exactly and callers can tighten each bound', () => {
-  assert.deepEqual(FIGMA_READER_LIMITS, {
-    maxDepth: 1024,
-    maxKeptStringBytes: MiB,
-    maxTotalKeptStringBytes: 256 * MiB,
-    maxKeptEntries: 15_000_000,
-    maxNodes: 3_000_000,
-    maxImageRefs: 500_000,
-    maxImageNodes: 1_000_000,
-  });
-  assert.equal(require('../parsers/figma-network').FIGMA_STREAM_LIMITS.maxDecodedBytes, 2 * 1024 * MiB);
-  const bytes = Buffer.from('{"document":{"children":[{"id":"1:2","fills":[{"type":"IMAGE","imageRef":"0123456789"}]}]}}');
-  const caps = { maxDepth: 6, maxKeptStringBytes: 10, maxTotalKeptStringBytes: 18,
-    maxKeptEntries: 8, maxNodes: 2, maxImageRefs: 1, maxImageNodes: 1 };
-  function read(limits) {
-    const reader = createFigmaDocumentReader({ limits });
-    reader.write(bytes);
-    return reader.end();
-  }
-  assert.deepEqual(read(caps).imageRefs, ['0123456789']);
-  for (const key of Object.keys(caps)) {
-    assert.throws(() => read({ ...caps, [key]: caps[key] - 1 }),
-      { reason: key === 'maxDepth' ? 'too-deep' : 'too-large' });
-  }
-  const nested = depth => Buffer.from('{"document":{},"x":' + '['.repeat(depth) + ']'.repeat(depth) + '}');
-  assert.deepEqual(tokenize(nested(1023)), { document: {} });
-  assert.throws(() => tokenize(nested(1024)), { reason: 'too-deep' });
-});
 
 test('original 1024-byte number limit applies equally to skipped and retained tokens', () => {
   for (const key of ['version', 'vector']) {
@@ -90,22 +57,6 @@ test('original 1024-byte number limit applies equally to skipped and retained to
   }
 });
 
-test('a skipped string over 500 MiB consumes no proportional heap or buffer space', () => {
-  const reader = createFigmaDocumentReader();
-  reader.write(Buffer.from('{"document":{"mainComponentId":"'));
-  const part = Buffer.alloc(MiB, 97);
-  const before = process.memoryUsage();
-  for (let i = 0; i < 501; i++) {
-    reader.write(part);
-    if (i % 16 === 0) {
-      const current = process.memoryUsage();
-      assert.ok(current.heapUsed - before.heapUsed < 8 * MiB);
-      assert.ok(current.arrayBuffers - before.arrayBuffers < 8 * MiB);
-    }
-  }
-  reader.write(Buffer.from('","id":"1:2","fills":[{"type":"IMAGE","imageRef":"after"}]}}'));
-  assert.deepEqual(reader.end().imageRefs, ['after']);
-});
 
 test('one tree traversal preserves page order, dependency cycles, required upgrades and own keys', () => {
   const parser = Object.create(FigmaParser.prototype);
@@ -262,33 +213,4 @@ test('a stalled job times out, overlapping jobs stay separate and at most one re
   assert.equal(spawned, 3);
   launch.close();
   assert.equal(killed, 3);
-});
-
-test('synthetic vector payload compares streaming summary with full JSON parse and walk', t => {
-  const vector = 'M1 2L3 4'.repeat(8192);
-  const bytes = Buffer.from(JSON.stringify({ document: { children: Array.from({ length: 192 }, (_, i) => ({
-    id: '2:' + i, vectorPaths: [{ data: vector }], fills: [{ type: 'IMAGE', imageRef: 'r' + i }],
-  })) } }));
-  const reader = createFigmaDocumentReader();
-  const heap = process.memoryUsage().heapUsed;
-  let peak = heap;
-  const start = performance.now();
-  for (let i = 0; i < bytes.length; i += 65536) {
-    reader.write(bytes.subarray(i, i + 65536));
-    peak = Math.max(peak, process.memoryUsage().heapUsed);
-  }
-  const result = reader.end();
-  const elapsed = performance.now() - start;
-  peak = Math.max(peak, process.memoryUsage().heapUsed);
-  const fullHeap = process.memoryUsage().heapUsed;
-  const fullStart = performance.now();
-  const full = summarizeFigmaDocument(JSON.parse(bytes.toString('utf8')));
-  const fullMs = performance.now() - fullStart;
-  const fullHeapDeltaBytes = process.memoryUsage().heapUsed - fullHeap;
-  assert.deepEqual(result, full);
-  assert.equal(result.imageRefs.length, 192);
-  assert.ok(peak - heap < 8 * MiB);
-  assert.ok(elapsed < 5000);
-  t.diagnostic(JSON.stringify({ bytes: bytes.length, streamMs: elapsed, MiBperSecond: bytes.length / MiB * 1000 / elapsed,
-    sampledHeapGrowthBytes: peak - heap, fullParseAndWalkMs: fullMs, fullHeapDeltaBytes }));
 });

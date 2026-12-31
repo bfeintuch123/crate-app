@@ -15,7 +15,7 @@ const DEFAULT_UNKNOWN_SECONDS = 15.0;
 const TEST_CONCURRENCY = 3;
 // Loading one test file, which the per-test durations in the timings leave out.
 const FILE_STARTUP_SECONDS = 1.0;
-const SHARD1_WALL_OVERHEAD_SECONDS = 15.0;
+const SHARD1_WALL_OVERHEAD_SECONDS = 12.0;
 
 const CHROME_PINNED_FILES = new Set([
   'tests/asset-controls-real-browser.test.js',
@@ -24,17 +24,9 @@ const CHROME_PINNED_FILES = new Set([
   'tests/ui-stability-responsive-geometry.test.js',
 ]);
 
-// Timing-sensitive 10k-asset SFI suites (100ms per-chunk row-work gate) and
-// OS process-table memory-guard suites (50ms sampler timing) run solo on their
-// assigned shard to avoid cross-process contention.
-const SOLO_TIMING_FILES = [
-  'tests/figma-staged-first-import-sqlite.test.js',
-  'tests/figma-staged-first-import.test.js',
-  'tests/run-tests-memory-guard.test.js',
-  'tests/run-tests-memory-guard.part-2.test.js',
-  'tests/run-tests-memory-guard.part-3.test.js',
-  'tests/run-tests-memory-guard.part-4.test.js',
-];
+// Optional solo timing-gate suites (currently empty after removing flaky
+// wall-clock timing gates and test-runner-only memory-guard suites).
+const SOLO_TIMING_FILES = [];
 
 function sha256Lines(lines) {
   return crypto.createHash('sha256').update(lines.join('\n') + '\n').digest('hex');

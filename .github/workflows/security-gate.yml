@@ -73,7 +73,16 @@ jobs:
       npm_config_registry: https://registry.npmjs.org/
       npm_config_strict_ssl: 'true'
     steps:
+      - name: Check out source (full pack for whitespace diff)
+        if: matrix.shard == 5
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: true
+          fetch-depth: 0
+          submodules: false
+
       - name: Check out source
+        if: matrix.shard != 5
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: true
@@ -93,11 +102,11 @@ jobs:
           ! git config --local --name-only --get-regexp '^http\..*\.extraheader$' >/dev/null
 
       - name: Reject pull-request whitespace errors
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && matrix.shard == 5
         run: git diff --check "${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }}"
 
       - name: Reject pushed whitespace errors
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' && matrix.shard == 5
         run: git diff --check "${{ github.event.before }}..${{ github.sha }}"
 
       - name: Reject repository package-manager configuration
@@ -139,7 +148,7 @@ jobs:
         run: node scripts/verify-install-scripts.js
 
       - name: Check security verifier syntax
-        if: matrix.shard == 1
+        if: matrix.shard == 2
         run: |
           node --check main.js
           node --check preload.js
@@ -184,7 +193,7 @@ jobs:
           fi
 
       - name: Authenticate installed release verifier toolchain
-        if: matrix.shard == 1
+        if: matrix.shard == 3
         env:
           CRATE_VERIFY_LIVE_TOOLCHAIN: '1'
           npm_config_cache: ${{ runner.temp }}/crate-npm-cache

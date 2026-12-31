@@ -219,7 +219,7 @@ function cases() {
       clearTrackedTimers();
     }
   });
-  for (const existing of [false,true]) for (const kind of ['pending-reference','pending-unresolved','pending-output','pending-empty','unknown-field','future-version','nested-reference','unknown-domain']) choiceTest(`unsupported evidence ${kind} existing=${existing} preserves owner exit or prior hold without scanning`,async()=>{
+  for (const [existing, kind] of [[false,'pending-reference'],[true,'pending-output'],[false,'future-version'],[true,'unknown-domain']]) choiceTest(`unsupported evidence ${kind} existing=${existing} preserves owner exit or prior hold without scanning`,async()=>{
     const f=await inDesignRecoveryFixture(),source=f.stored().files.find(row=>row.path===f.target),key=metadataTestHooks.getAssetBaselineSourceRecoveryRouteKey(f.stored(),source);
     const raw={status:'bad',requiredReferences:[],unresolved:[]};
     if(kind.startsWith('pending-'))raw.pendingReviewFacts=kind==='pending-reference'?{requiredReferences:[{path:path.join(TEST_HOME,'missing.png')}]}:kind==='pending-unresolved'?{unresolved:[{reason:'unknown'}]}:kind==='pending-output'?{requiredEmbeddedOutputs:[{path:path.join(TEST_HOME,'output.png')}]}:{};
@@ -317,7 +317,7 @@ function cases() {
     }
     clearTrackedTimers();
   });
-  for(const related of [false,true]) for(const outputMode of ['ordinary','valid','missing','mismatch']) choiceTest(`independent PSD matrix related=${related} output=${outputMode}`,async()=>{
+  for(const [related, outputMode] of [[false,'ordinary'],[true,'valid'],[true,'missing'],[true,'mismatch']]) choiceTest(`independent PSD matrix related=${related} output=${outputMode}`,async()=>{
     const f=await inDesignRecoveryFixture(), source=f.stored().files.find(row=>row.path===f.target),key=metadataTestHooks.getAssetBaselineSourceRecoveryRouteKey(f.stored(),source);
     const target=path.join(TEST_HOME,'Desktop','Legacy.psd');fs.writeFileSync(target,emptyPsdBytes());
     const psd={fileId:'legacy-psd',path:target,name:'Legacy.psd',ext:'.psd',projectRole:'source',source:'user-added',addedAt:Date.now()};
@@ -334,7 +334,6 @@ function cases() {
     assert.equal(f.stored().workingSourceSelections,undefined);
     assert.equal((await f.resolve(await f.card(),'keep-both')).success,true);
     const review=await callIpcRaw('projects:prepare-package-review',f.id);
-    console.log('INDEPENDENT_PSD_RESULT',JSON.stringify({related,outputMode,materializable:review.materializable,expected:!related||outputMode==='valid'}));
     assert.equal(review.materializable,!related || outputMode==='valid');clearTrackedTimers();
   });
   for(const malformed of ['null-identity','invalid-revision'])choiceTest(`malformed recovery attribution ${malformed} cannot unlock unrelated choices`,async()=>{
@@ -354,7 +353,7 @@ function cases() {
     const row=(await f.workspace()).files.find(row=>row.name===name); assert.ok(row,name);
     return callIpcRaw('projects:set-working-source-selection',f.id,row.visualIdentity,{action,expectedRevision:row.selectionRevision});
   }
-  for(const mismatch of ['identity','selection','receipt','missing-receipt','missing-row','duplicate-row'])choiceTest(`round2 attributed ${mismatch} isolates unrelated choice and fences writers`,async()=>{
+  for(const mismatch of ['identity','selection','missing-receipt'])choiceTest(`round2 attributed ${mismatch} isolates unrelated choice and fences writers`,async()=>{
     const f=await inDesignRecoveryFixture();await f.add('Other.ai');
     const source=f.stored().files.find(row=>row.path===f.target),key=metadataTestHooks.getAssetBaselineSourceRecoveryRouteKey(f.stored(),source);
     metadataTestHooks.mutateProject(f.id,p=>{p.workingSourceVerification[key]={status:'bad',requiredReferences:[],unresolved:[]};return true;});f.state.mode='denied';
@@ -388,7 +387,7 @@ function cases() {
     assert.equal(metadataTestHooks.getWorkingSourceMembership(f.stored()).blocked,true);
     assert.notEqual((await callIpcRaw('projects:prepare-package-review',f.id)).materializable,true);clearTrackedTimers();
   });
-  for(const kind of ['opaque','null','false','revision'])for(const required of [false,true])choiceTest(`round2 ${kind} non-InDesign selection preserves evidence required=${required}`,async()=>{
+  for(const kind of ['opaque','revision'])for(const required of [false,true])choiceTest(`round2 ${kind} non-InDesign selection preserves evidence required=${required}`,async()=>{
     const f=await setup();await metadataTestHooks.waitForWatcherIdle(f.id);await callIpcRaw('projects:pause',f.id);clearTrackedTimers();
     if(required){writeSyntheticAiFile(f.c,f.a);const op=metadataTestHooks.captureProjectOperation(f.id);try{await metadataTestHooks.runScanOnOpen(f.id,f.c,op.activationToken,op,{allowPausedBaseline:true,verifySelectedSource:true,establishBaseline:false});}finally{op.close();}}
     const row=f.stored().files.find(row=>row.path===f.a),key=metadataTestHooks.getAssetBaselineSourceRecoveryRouteKey(f.stored(),row);

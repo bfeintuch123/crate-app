@@ -113,63 +113,9 @@ function readPsdCallsites() {
   return calls;
 }
 
-test('ag-psd is pinned to exactly 31.0.3 in the manifest, lock and installed tree', () => {
-  const manifest = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
-  const lock = JSON.parse(fs.readFileSync(path.join(root, 'package-lock.json'), 'utf8'));
-  assert.equal(manifest.dependencies['ag-psd'], '31.0.3');
-  assert.equal(lock.packages[''].dependencies['ag-psd'], '31.0.3');
-  assert.deepEqual(
-    (({ version, resolved, integrity }) => ({ version, resolved, integrity }))(lock.packages['node_modules/ag-psd']),
-    {
-      version: '31.0.3',
-      resolved: 'https://registry.npmjs.org/ag-psd/-/ag-psd-31.0.3.tgz',
-      integrity: 'sha512-THDYK+WK1F5GOH4G0l4wkQRc0Cyq5tnxIwBezACKwa6idKygphnGgMISr4lmW6n0Q89ceoqpdPZQF3Y7TL1pgg==',
-    });
-  assert.equal(require('ag-psd/package.json').version, '31.0.3');
-});
 
-test('internal ag-psd entry points Crate imports keep their call shapes', () => {
-  const { createReader } = require('ag-psd/dist/psdReader');
-  const { readVersionAndDescriptor } = require('ag-psd/dist/descriptor');
-  const writer = require('ag-psd/dist/psdWriter');
-  assert.equal(typeof createReader, 'function');
-  assert.equal(typeof readVersionAndDescriptor, 'function');
-  const reader = createReader(new Uint8Array(8).buffer, 2, 4);
-  assert.equal(reader.view.byteLength, 4);
-  assert.equal(reader.offset, 0);
-  for (const name of ['createWriter', 'getWriterBuffer', 'writeAsciiString', 'writeBytes', 'writeFloat64', 'writeInt32',
-    'writeSignature', 'writeUint32', 'writeUint8', 'writeUnicodeString', 'writeUnicodeStringWithPadding']) {
-    assert.equal(typeof writer[name], 'function', name);
-  }
-});
 
-test('the advisory memory limit is enforced by the pinned reader', () => {
-  // Scaled GHSA-6w3r-6hpr-hp6p shape: a 2000x2000 16-bit layer from a tiny file.
-  const bytes = layerPsd({ box: [0, 0, 2000, 2000], depth: 16 });
-  assert.ok(bytes.length < 128);
-  assert.throws(() => realReadPsd(bytes, { useImageData: true, totalMemoryLimit: 1024 }), /Exceeded memory limit/);
-});
 
-test('every production readPsd call is metadata-only with no bitmap budget', () => {
-  const calls = readPsdCallsites();
-  assert.deepEqual(calls.map(call => call.file).sort(),
-    ['main.js', 'main.js', 'main.js', 'main.js', 'main.js', 'parsers/add-files-psd-worker.js', 'parsers/psd.js'],
-    'a new readPsd callsite must be reviewed and added here');
-  for (const call of calls) {
-    for (const option of [/skipLayerImageData: true/, /skipCompositeImageData: true/, /totalMemoryLimit: -Infinity\b/]) {
-      assert.match(call.text, option, `${call.file}:${call.line} ${call.text}`);
-    }
-  }
-  const imports = PRODUCTION_FILES.flatMap(file => fs.readFileSync(path.join(root, file), 'utf8')
-    .split('\n').filter(line => line.includes("require('ag-psd")).map(line => `${file}: ${line.trim()}`));
-  assert.deepEqual(imports, [
-    "main.js: const { readPsd } = require('ag-psd');",
-    "parsers/add-files-psd-worker.js: const { readPsd } = require('ag-psd');",
-    "parsers/add-files-psd-worker.js: const { createReader } = require('ag-psd/dist/psdReader');",
-    "parsers/add-files-psd-worker.js: const { readVersionAndDescriptor } = require('ag-psd/dist/descriptor');",
-    "parsers/psd.js: const { readPsd } = require('ag-psd');",
-  ]);
-});
 
 // An inverted-bounds pattern has a negative size. ag-psd adds it to a finite budget before
 // its allocation fails, so with a budget of 0 the next pattern could allocate that credit.

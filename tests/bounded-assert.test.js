@@ -552,11 +552,10 @@ test('a failed identity check between synthetic DOM nodes fails at once instead 
 });
 
 // What a file in tests/ may not contain, because it would bring unbounded
-// rendering back. The only direct imports of node:assert are the wrapper, the
-// worker body that pre-package-discovery-legacy-conf compiles into a module
-// outside tests/, and this file, which compares against node:assert and quotes
-// the forbidden forms as samples, and so is not searched.
-const allowedImports = new Map([['bounded-assert.js', 1], ['pre-package-discovery-legacy-conf.test.js', 1]]);
+// rendering back. The only direct imports of node:assert are the wrapper and
+// this file, which compares against node:assert and quotes the forbidden forms
+// as samples, and so is not searched.
+const allowedImports = new Map([['bounded-assert.js', 1]]);
 const directImport = /\brequire\(\s*['"](?:node:)?assert(?:\/strict)?['"]\s*\)|\bfrom\s+['"](?:node:)?assert(?:\/strict)?['"]|\bimport\(\s*['"](?:node:)?assert(?:\/strict)?['"]\s*\)|getBuiltinModule\(\s*['"](?:node:)?assert/g;
 // Other ways to an assert that renders without bound: the one node:test hangs
 // on its context, an instance of the Assert class, and a hand-built AssertionError.
@@ -603,7 +602,7 @@ test('the import check recognizes each way back to an unbounded assert, and noth
   // Each allowed direct import is allowed once, in its own file only.
   nodeAssert.deepEqual(unboundedUses('bounded-assert.js', "const nodeAssert = require('node:assert/strict');"), []);
   nodeAssert.equal(unboundedUses('bounded-assert.js', '').length, 1);
-  nodeAssert.equal(unboundedUses('pre-package-discovery-legacy-conf.test.js', "require('node:assert/strict'); require('node:assert/strict');").length, 1);
+  nodeAssert.equal(unboundedUses('bounded-assert.js', "require('node:assert/strict'); require('node:assert/strict');").length, 1);
 });
 
 test('every test file takes assert from tests/bounded-assert.js, and from nowhere that is unbounded', () => {

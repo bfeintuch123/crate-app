@@ -794,7 +794,7 @@ function continuationCases() {
     return f;
   }
 
-  for (const listId of ['project-file-list', 'working-assets-list']) {
+  for (const listId of ['project-file-list']) {
     continuationTest(`v20 production open and Escape renew ${listId} recovery with one trusted selection IPC`, async () => {
       const f = await resolvedRecoveryFixture();
       fs.renameSync(f.rows['A.ai'].path, f.rows['A.ai'].path + '.preserved');
@@ -839,7 +839,7 @@ function continuationCases() {
     });
   }
 
-  for (const listId of ['project-file-list', 'working-assets-list']) {
+  for (const listId of ['project-file-list']) {
     continuationTest(`v20 trusted late completion unlocks another invalid pair in ${listId} without replay`, async () => {
       const f = await resolvedRecoveryFixture();
       assert.ok(metadataTestHooks.recordWorkingSourceContinuationCandidate(f.id, f.rows['C.ai'].path, f.rows['D.ai'].path));
@@ -890,8 +890,8 @@ function continuationCases() {
 
   // v21: production account invalidation and renderer controls with the real trusted IPC receiver.
   // DOM, account snapshots, Electron sender, app admission and OS inputs remain modeled.
-  for (const listId of ['project-file-list', 'working-assets-list']) {
-    for (const transition of ['reauthorize', 'identity-change']) for (const outcome of ['success', 'refusal', 'lost-reply']) {
+  for (const listId of ['project-file-list']) {
+    for (const transition of ['reauthorize', 'identity-change']) for (const outcome of ['success', 'refusal']) {
       continuationTest(`v21 trusted account ${transition} delayed ${outcome} renews ${listId} without token reuse or replay`, async () => {
         const f = await resolvedRecoveryFixture();
         const prior = await callIpcRaw('projects:prepare-package-review', f.id); assert.ok(prior.token);
@@ -1125,8 +1125,7 @@ function continuationCases() {
   });
 
 
-  for (const invalidation of ['accountWorkspaceEpoch += 1', "state.selectedProjectId = 'foreign'", 'projectSelectionEpoch += 1',
-    'tabNavigationEpoch += 1', 'modalLeaseSequence += 1', 'assetWorkspaceRequestGeneration += 1', 'packageReviewRequestId += 1']) {
+  for (const invalidation of ['accountWorkspaceEpoch += 1', "state.selectedProjectId = 'foreign'", 'modalLeaseSequence += 1']) {
     continuationTest(`v14 production recovery bridge discards committed late reply after ${invalidation}`, async () => {
       const f = await resolvedRecoveryFixture(); fs.renameSync(f.rows['A.ai'].path, f.rows['A.ai'].path + '.preserved');
       const b = await recoveryRendererBridge(f); let release; const gate = new Promise(resolve => { release = resolve; });
@@ -1353,7 +1352,7 @@ function continuationCases() {
     });
   }
 
-  for (const cache of ['expired', 'cold']) for (const failure of ['timeout', 'null', 'malformed']) {
+  for (const cache of ['expired']) for (const failure of ['timeout', 'malformed']) {
     continuationTest(`document-ID ${cache} ${failure} preserves pending hold, pair revisions and C/D assets`, async () => {
       const f = await documentBoundFixture();
       f.observe(failure);

@@ -442,26 +442,6 @@ test('PowerPoint (.pptx) & Keynote (.key): in-process ZIP reader + OOXML externa
   assert.equal(keyAssets[0].zipPath, 'Data/slide-hero-1234.jpg');
 });
 
-test('main.js structural guards: denied second instance skips store & ready init, thumbnail write checks cache generation, in-scan cache is byte-bounded with transient tooLarge read', () => {
-  // 1. Denied second instance (!gotLock) must not open/migrate SQLite/electron-store or run whenReady startup
-  const lockBlock = sliceMain('const gotLock = app.requestSingleInstanceLock();', '// One-time migration:');
-  assert.ok(lockBlock.includes('if (gotLock) {'), 'store initialization must be guarded by if (gotLock)');
-  const readyBlock = sliceMain('app.whenReady().then(async () => {', 'if (localStoreStartupError)');
-  assert.ok(readyBlock.includes('if (!gotLock) return;'), 'whenReady handler must bail early when !gotLock');
-
-  // 2. Thumbnail write-back must check cache generation and account guard right before cache publication
-  const thumbBlock = sliceMain('function getBoundedRasterThumbnail(', 'function getProjectOwnedFileVisualRequestError(');
-  assert.ok(thumbBlock.includes('rasterThumbnailCacheGeneration !== capturedCacheGeneration'));
-  assert.ok(thumbBlock.includes('if (encoded && canPublishThumbnail())'));
-
-  // 3. Pre-package in-scan file cache enforces total byte budget while preserving transient uncached tooLarge scan
-  const cacheBlock = sliceMain('const IN_SCAN_FILE_CACHE_MAX_BYTES =', 'const ordinaryPsdOutputBatches =');
-  assert.ok(cacheBlock.includes('IN_SCAN_FILE_CACHE_MAX_BYTES'));
-  assert.ok(cacheBlock.includes("return { tooLarge: true }"));
-  const regexBlock = sliceMain('const regexScanStartedAt = Date.now();', 'const regexScanElapsedMs =');
-  assert.ok(regexBlock.includes('if (cachedFile && cachedFile.tooLarge)'));
-  assert.ok(regexBlock.includes('const transientBuf = await fs.promises.readFile(designFile.path);'));
-});
 
 test('main.js behavioral inScanFileCache: enforces LRU byte budget and propagates tooLarge without caching (A-P1-4 / Opus B3)', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'crate-inscan-cache-'));

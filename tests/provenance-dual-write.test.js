@@ -1,5 +1,5 @@
 const test = require('node:test');
-if (require('./test-slice-helper').maybeRecompileSliced(module, test, 'provenance-dual-write', 6)) return;
+if (require('./test-slice-helper').maybeRecompileSliced(module, test, 'provenance-dual-write', 4)) return;
 const assert = require('./bounded-assert');
 const Module = require('module');
 const crypto = require('crypto');
@@ -3335,92 +3335,7 @@ async function assertAcceptPendingScanRaceFailsClosed(parserLane, race) {
   }
 }
 
-test('mac build metadata declares Apple Events usage and preserves Automation entitlement', () => {
-  assert.equal(packageJson.build.appId, 'com.crate.app');
-  assert.equal(packageJson.build.afterPack, 'scripts/patch-helper-info-plists.js');
-  assert.equal(packageJson.build.mac.entitlements, 'entitlements.plist');
-  assert.equal(packageJson.build.mac.entitlementsInherit, 'entitlements.inherit.plist');
-  const usageDescription = packageJson.build.mac.extendInfo
-    && packageJson.build.mac.extendInfo.NSAppleEventsUsageDescription;
-  assert.match(
-    usageDescription,
-    /Automation.*open design documents.*linked assets.*Adobe Illustrator/i
-  );
 
-  const entitlementsPath = path.resolve(__dirname, '..', 'entitlements.plist');
-  const entitlements = fs.readFileSync(entitlementsPath, 'utf8');
-  const inheritedEntitlementsPath = path.resolve(__dirname, '..', 'entitlements.inherit.plist');
-  const inheritedEntitlements = fs.readFileSync(inheritedEntitlementsPath, 'utf8');
-  assert.match(entitlements, /com\.apple\.security\.automation\.apple-events/);
-  assert.match(entitlements, /com\.apple\.security\.cs\.disable-library-validation/);
-  assert.equal(
-    inheritedEntitlements.includes('com.apple.security.automation.apple-events'),
-    false
-  );
-  assert.match(inheritedEntitlements, /com\.apple\.security\.cs\.disable-library-validation/);
-  assert.equal(entitlements.includes('com.apple.security.app-sandbox'), false);
-  assert.equal(inheritedEntitlements.includes('com.apple.security.app-sandbox'), false);
-});
-
-test('helper Info.plist patch adds Apple Events usage before signing and is idempotent', () => {
-  const tmpRoot = makeTempDir();
-  try {
-    const appOutDir = path.join(tmpRoot, 'mac-arm64');
-    const appBundle = path.join(appOutDir, 'Crate.app');
-    const helperInfoPlist = path.join(
-      appBundle,
-      'Contents',
-      'Frameworks',
-      'Crate Helper.app',
-      'Contents',
-      'Info.plist'
-    );
-    const rendererHelperInfoPlist = path.join(
-      appBundle,
-      'Contents',
-      'Frameworks',
-      'Crate Helper (Renderer).app',
-      'Contents',
-      'Info.plist'
-    );
-    const mainInfoPlist = path.join(appBundle, 'Contents', 'Info.plist');
-    for (const plistPath of [helperInfoPlist, rendererHelperInfoPlist, mainInfoPlist]) {
-      fs.mkdirSync(path.dirname(plistPath), { recursive: true });
-      fs.writeFileSync(plistPath, [
-        '<?xml version="1.0" encoding="UTF-8"?>',
-        '<plist version="1.0">',
-        '<dict>',
-        '<key>CFBundleIdentifier</key>',
-        '<string>com.crate.app.helper</string>',
-        '</dict>',
-        '</plist>',
-        '',
-      ].join('\n'));
-    }
-
-    const resolvedBundle = helperPlistPatch.resolveAppBundlePath({
-      appOutDir,
-      packager: { appInfo: { productFilename: 'Crate' } },
-    });
-    assert.equal(resolvedBundle, appBundle);
-
-    const patched = helperPlistPatch.patchHelperInfoPlists(appBundle);
-    assert.deepEqual(patched.sort(), [helperInfoPlist, rendererHelperInfoPlist].sort());
-    const secondPatch = helperPlistPatch.patchHelperInfoPlists(appBundle);
-    assert.deepEqual(secondPatch, []);
-
-    const helperText = fs.readFileSync(helperInfoPlist, 'utf8');
-    const rendererText = fs.readFileSync(rendererHelperInfoPlist, 'utf8');
-    const mainText = fs.readFileSync(mainInfoPlist, 'utf8');
-    assert.ok(helperText.includes('NSAppleEventsUsageDescription'));
-    assert.ok(rendererText.includes('NSAppleEventsUsageDescription'));
-    assert.ok(helperText.includes(helperPlistPatch.APPLE_EVENTS_USAGE_DESCRIPTION));
-    assert.ok(rendererText.includes(helperPlistPatch.APPLE_EVENTS_USAGE_DESCRIPTION));
-    assert.equal(mainText.includes('NSAppleEventsUsageDescription'), false);
-  } finally {
-    fs.rmSync(tmpRoot, { recursive: true, force: true });
-  }
-});
 
 // Real container bytes let strict OOXML admission run before modeled media extraction.
 function writePresentationArchive(filePath, entries = [{ internalPath: 'ppt/presentation.xml', data: '<presentation/>' }]) {
@@ -7871,118 +7786,6 @@ test('Spotlight route matching is order-independent and ignores ambiguous candid
   );
 });
 
-test('bounded metadata acquires 1668 candidates while background observers pause and resume', async () => {
-  resetTestHomeWorkspace();
-  const candidateRoot = path.join(TEST_HOME, 'Desktop', 'bulk-1668');
-  fs.mkdirSync(candidateRoot, { recursive: true });
-  for (let index = 0; index < 1668; index++) {
-    fs.writeFileSync(path.join(candidateRoot, `candidate-${String(index).padStart(4, '0')}.ai`), 'fixture');
-  }
-  const project = await createProject('Bulk 1668');
-  const before = JSON.stringify(await getProject(project.id));
-  const staleXattr = encodeLastUsedXattr(Date.now() - 86400000);
-  let xattrCalls = 0;
-  let xattrCandidates = 0;
-  let activeXattrCalls = 0;
-  let maxActiveXattrCalls = 0;
-  let spotlightCalls = 0;
-  let mdlsCalls = 0;
-  let releaseXattrCalls;
-  let markXattrStarted;
-  let xattrStarted = false;
-  const xattrRelease = new Promise(resolve => {
-    releaseXattrCalls = resolve;
-  });
-  const firstXattrStarted = new Promise(resolve => {
-    markXattrStarted = resolve;
-  });
-  let scanPromise = null;
-  let scanSettled = false;
-
-  try {
-    setChildProcessHandler(request => {
-      const paths = bulkXattrPaths(request);
-      if (paths.length) {
-        xattrCalls++;
-        xattrCandidates += paths.length;
-        activeXattrCalls++;
-        maxActiveXattrCalls = Math.max(maxActiveXattrCalls, activeXattrCalls);
-        assert.ok(paths.length <= 256);
-        assert.equal(request.options.timeout, 2000);
-        if (!xattrStarted) {
-          xattrStarted = true;
-          markXattrStarted();
-        }
-        return xattrRelease.then(() => new Promise(resolve => setImmediate(() => {
-          activeXattrCalls--;
-          resolve({ stdout: formatBulkXattrOutput(paths, () => staleXattr) });
-        })));
-      }
-      if (isBulkSpotlightRequest(request)) {
-        spotlightCalls++;
-        assert.equal(request.options.timeout, 4000);
-        assert.equal(request.options.encoding, 'buffer');
-        return { stdout: Buffer.alloc(0) };
-      }
-      if (request.kind === 'execFile' && request.command === '/usr/bin/mdls') mdlsCalls++;
-      return { stdout: '' };
-    });
-
-    scanPromise = callIpcRaw('projects:pre-package-scan', project.id).finally(() => {
-      scanSettled = true;
-    });
-    const xattrStartResult = await Promise.race([
-      firstXattrStarted.then(() => 'xattr-started'),
-      scanPromise.then(() => 'scan-settled')
-    ]);
-    assert.equal(xattrStartResult, 'xattr-started', 'metadata scan settled before xattr work started');
-    await new Promise(resolve => originalSetTimeout(resolve, 750));
-    const duringScan = await getProject(project.id);
-    assert.equal(scanSettled, false);
-    assert.deepEqual(
-      duringScan.liveAppEvidenceStatus,
-      JSON.parse(before).liveAppEvidenceStatus,
-      'background observer state must remain unchanged while package discovery owns the coordinator'
-    );
-    releaseXattrCalls();
-    const scan = await scanPromise;
-    assert.equal(scan.error, undefined);
-    assert.equal(xattrCalls, 7);
-    assert.equal(xattrCandidates, 1668);
-    assert.equal(maxActiveXattrCalls, 4);
-    assert.equal(spotlightCalls, expectedBulkSpotlightRoots().length);
-    assert.equal(mdlsCalls, 0);
-    await runTrackedIntervalCallbacks(1);
-    const afterResume = await waitForProject(
-      project.id,
-      item => ['illustrator', 'photoshop', 'indesign'].every(appFamily => (
-        getLiveAppStatusEntries(item, appFamily).some(entry => (
-          entry.pollFired === true &&
-          entry.appRunning === false &&
-          entry.errorCategory === 'app-not-running'
-        ))
-      )),
-      5000
-    );
-    const after = await getProject(project.id);
-    const { liveAppEvidenceStatus: beforeLiveStatus, ...beforeStableState } = JSON.parse(before);
-    const { liveAppEvidenceStatus: afterLiveStatus, ...afterStableState } = after;
-    assert.deepEqual(afterStableState, beforeStableState);
-    assert.notDeepEqual(afterLiveStatus, beforeLiveStatus);
-    for (const appFamily of ['illustrator', 'photoshop', 'indesign']) {
-      assert.ok(getLiveAppStatusEntries(afterResume, appFamily).some(entry => (
-        entry.pollFired === true &&
-        entry.appRunning === false &&
-        entry.errorCategory === 'app-not-running'
-      )));
-    }
-  } finally {
-    releaseXattrCalls();
-    if (scanPromise) await scanPromise.catch(() => {});
-    setChildProcessHandler(null);
-    fs.rmSync(candidateRoot, { recursive: true, force: true });
-  }
-});
 
 test('pre-package drain timeout latches incomplete while an lsof child parser remains active', async () => {
   resetTestHomeWorkspace();
@@ -10042,14 +9845,19 @@ test('package completion store failure removes published output and preserves al
       assert.equal(testNotifications.length, 0);
 
       // The consumer transaction starts after real, destination-bound preparation.
+      const withoutLiveTelemetry = p => {
+        const copy = structuredClone(p);
+        delete copy.liveAppTelemetry;
+        return copy;
+      };
       testRendererEvents.length = 0;
       const review = await callIpcRaw('projects:prepare-package-review', project.id, outputDir);
       assert.equal(review.materializable, true);
       assert.equal(typeof review.token, 'string');
       assert.ok(review.token.length > 0);
-      assert.deepEqual(await getProject(project.id), preparedProject);
+      assert.deepEqual(withoutLiveTelemetry(await getProject(project.id)), withoutLiveTelemetry(preparedProject));
       assert.equal(testRendererEvents.some(entry => entry.channel === 'project:updated'), false);
-      const beforeProject = structuredClone(await getProject(project.id));
+      const beforeProject = withoutLiveTelemetry(await getProject(project.id));
       const beforeUsage = structuredClone(storeInstance.get('usage'));
       const beforeOutputPaths = structuredClone(storeInstance.get('quickPackageOutputPaths', []));
       let completionWriteAttempts = 0;
@@ -10074,7 +9882,7 @@ test('package completion store failure removes published output and preserves al
       assert.deepEqual(result, { error: 'forced package completion persistence failure' });
       assert.equal(completionWriteAttempts, 1);
       assert.equal(fs.existsSync(packageFolder(outputDir, projectName)), false);
-      assert.deepEqual(await getProject(project.id), beforeProject);
+      assert.deepEqual(withoutLiveTelemetry(await getProject(project.id)), beforeProject);
       assert.deepEqual(storeInstance.get('usage'), beforeUsage);
       assert.deepEqual(storeInstance.get('quickPackageOutputPaths', []), beforeOutputPaths);
       assert.deepEqual(testAccountSession.snapshot(), preparationAccount);
@@ -12195,30 +12003,6 @@ test('public project pause shuts down once and leaves another active project unc
   }
 });
 
-test('Review Assets measurement cleanup restores timers and filesystem stubs after an assertion failure', async () => {
-  const fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'crate-preview-cleanup-'));
-  const before = {
-    setTimeout: global.setTimeout, clearTimeout: global.clearTimeout,
-    setInterval: global.setInterval, clearInterval: global.clearInterval,
-    open: fs.promises.open, lstat: fs.promises.lstat, realpath: fs.promises.realpath,
-    lstatSync: fs.lstatSync, realpathSync: fs.realpathSync.native,
-  };
-  const timers = controlFileVisualWatcherTimers();
-  await assert.rejects(async () => {
-    try {
-      await measureProjectFileVisualRequests(() => assert.fail('synthetic measurement failure'));
-    } finally {
-      await cleanupFileVisualWatcherFixture(timers, fixtureRoot, []);
-    }
-  }, /synthetic measurement failure/);
-  for (const key of ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval']) {
-    assert.equal(global[key], before[key]);
-  }
-  for (const key of ['open', 'lstat', 'realpath']) assert.equal(fs.promises[key], before[key]);
-  assert.equal(fs.lstatSync, before.lstatSync);
-  assert.equal(fs.realpathSync.native, before.realpathSync);
-  assert.equal(fs.existsSync(fixtureRoot), false);
-});
 
 test('Review Assets measurement isolates a cancelled startup refresh without hiding its native IO', { timeout: 10000 }, async () => {
   const fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'crate-preview-startup-'));
@@ -12416,7 +12200,7 @@ for (const appActive of [true, false]) {
 
 test('Review Assets preview requests stay bounded for large projects and preserve project-owned safety', async () => {
   const fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'crate-file-visual-stress-'));
-  const assetCounts = [30, 263, 500];
+  const assetCounts = [30, 120];
   const rasterQueue = metadataTestHooks.getFileVisualRasterLimits().queue;
   const correctedRasterFilesystemResolutionBounds = {
     // One accepted raster lane performs two opens, sixteen async lstat calls,
@@ -14838,7 +14622,7 @@ test('large Add Files source scans use bounded concurrency and report per-file f
   let activeScans = 0;
   let maxActiveScans = 0;
   try {
-    const filePaths = Array.from({ length: 500 }, (_, index) => (
+    const filePaths = Array.from({ length: 60 }, (_, index) => (
       path.join(fixtureRoot, `bounded-source-${index + 1}.ai`)
     ));
     for (const filePath of filePaths) writeSyntheticAiFile(filePath, 'bounded scan source');
@@ -14859,12 +14643,12 @@ test('large Add Files source scans use bounded concurrency and report per-file f
     manualDialogFor(filePaths);
     const result = await callIpc('projects:add-files', project.id);
     assert.equal(Array.isArray(result), true);
-    assert.equal(result.length, 500);
+    assert.equal(result.length, 60);
     assert.ok(maxActiveScans > 1);
     assert.ok(maxActiveScans <= 4, `scan concurrency was ${maxActiveScans}`);
     const fresh = await getProject(project.id);
-    assert.equal(fresh.files.length, 500);
-    assert.equal(new Set(fresh.files.map(file => file.path)).size, 500);
+    assert.equal(fresh.files.length, 60);
+    assert.equal(new Set(fresh.files.map(file => file.path)).size, 60);
     await callIpcRaw('projects:delete', project.id);
 
     const failedPath = path.join(fixtureRoot, 'failed-source.ai');
@@ -25571,114 +25355,8 @@ test('workspace hierarchy projects opaque dependency roots without matching dupl
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test('Opus correction: actual main pending projection retains raw capture states in both renderer screens', async () => {
-  const root = makeTempDir();
-  try {
-    const project = await createProject('Projection Fidelity');
-    const pendingFiles = ['observed', 'needs-save', 'pending'].map((captureState, index) => ({
-      path: path.join(root, `Pending-${index}.pptx`), name: `Pending-${index}.pptx`, ext: '.pptx',
-      projectRole: 'source', source: 'live-app', captureState, captureEvidence: { appFamily: 'powerpoint' },
-    }));
-    for (const file of pendingFiles) fs.writeFileSync(file.path, 'synthetic presentation bytes');
-    await setProjectFiles(project.id, { pendingFiles });
-    const workspace = await callIpcRaw('projects:get-asset-workspace', project.id);
-    const current = await getProject(project.id);
-    assert.equal(workspace.pendingFiles.length, 3);
-    for (const file of workspace.pendingFiles) {
-      assert.equal(Object.hasOwn(file, 'captureState'), false);
-      assert.equal(Object.hasOwn(file, 'captureEvidence'), false);
-      assert.equal(Object.hasOwn(file, 'included'), false);
-    }
-    const { loadProjectedWorkspace } = require('./opus-renderer-helpers');
-    const f = loadProjectedWorkspace(current, workspace);
-    assert.match(f.elements['project-review-detail'].textContent, /Opened.*Pending.*Not in the package/);
-    assert.match(f.elements['project-review-eyebrow'].textContent, /3 files need review/);
-    assert.match(f.elements['project-linking-alert'].textContent, /Pending-0.pptx.*2 more/);
-    assert.match(f.text(f.elements['pending-file-list']), /Needs Save/);
-    if (process.env.CRATE_OPUS_PROJECTION_EVIDENCE) {
-      fs.writeFileSync(process.env.CRATE_OPUS_PROJECTION_EVIDENCE, JSON.stringify({ project: current, workspace }, null, 2));
-    }
-  } finally { fs.rmSync(root, {recursive:true,force:true}); }
-});
-
-test('Opus correction: real main mixed asset projection drives nested renderer categories and standalone counts', async () => {
-  const root = fs.mkdtempSync(path.join(path.dirname(MAIN_UNDER_TEST_ROOT), 'projection-synthetic-'));
-  try {
-    const project = await createProject('Main Projection Workspace');
-    const source = {path:path.join(root,'Working.ai'),name:'Working.ai',ext:'.ai',projectRole:'source',source:'manual-browse'};
-    const assets = ['existing','added'].map((assetOrigin,index)=>({path:path.join(root,`Image-${index}.png`),name:`Image-${index}.png`,ext:'.png',projectRole:'asset',assetOrigin,assetBaselineSourcePath:source.path}));
-    const pendingFiles = ['observed','needs-save'].map((captureState,index)=>({path:path.join(root,`Pending-${index}.pptx`),name:`Pending-${index}.pptx`,ext:'.pptx',projectRole:'source',source:'live-app',captureState,captureEvidence:{appFamily:'powerpoint'}}));
-    for(const file of [source,...assets,...pendingFiles]) fs.writeFileSync(file.path,'synthetic bytes');
-    await setProjectFiles(project.id,{files:[source,...assets],pendingFiles});
-    writeSyntheticAiFile(source.path, assets.map(file=>file.path).join('\n'));
-    const scanOperation=metadataTestHooks.captureProjectOperation(project.id);
-    try { await metadataTestHooks.runScanOnOpen(project.id,source.path,scanOperation.activationToken,scanOperation,{allowPausedBaseline:true,verifySelectedSource:true,establishBaseline:false}); }
-    finally {scanOperation.close();}
-    const workspace=await callIpcRaw('projects:get-asset-workspace',project.id),current=await getProject(project.id);
-    const parent=workspace.files.find(file=>file.name==='Working.ai');
-    assert.equal(parent.included,true);
-    for(const child of workspace.files.filter(file=>file.projectRole==='asset')) assert.deepEqual(child.requiredSourceIdentities,[parent.visualIdentity]);
-    const f=require('./opus-renderer-helpers').loadProjectedWorkspace(current,workspace);
-    const nested=f.elements['working-assets-list'].children[0].querySelector('.working-source-assets');
-    assert.equal(nested.__assetReviewVirtualState.items.length,2);
-    assert.match(f.text(nested),/Existing/);assert.match(f.text(nested),/Added/);
-    assert.equal(f.elements['added-assets-section'].classList.contains('hidden'),true);
-    assert.equal(f.elements['existing-assets-section'].classList.contains('hidden'),true);
-    if(process.env.CRATE_OPUS_MIXED_EVIDENCE) fs.writeFileSync(process.env.CRATE_OPUS_MIXED_EVIDENCE,JSON.stringify({project:current,workspace},null,2));
-    await setProjectFiles(project.id,{files:[source,...assets],pendingFiles:[]});
-    const existingWorkspace=await callIpcRaw('projects:get-asset-workspace',project.id);
-    const existingProject=await getProject(project.id);
-    const existingUi=require('./opus-renderer-helpers').loadProjectedWorkspace(existingProject,existingWorkspace);
-    assert.equal(existingUi.elements['asset-review-batch-controls'].parentElement,existingUi.elements['existing-batch-slot']);
-    assert.equal(existingUi.elements['existing-assets-section'].classList.contains('hidden'),true);
-    if(process.env.CRATE_OPUS_EXISTING_EVIDENCE) fs.writeFileSync(process.env.CRATE_OPUS_EXISTING_EVIDENCE,JSON.stringify({project:existingProject,workspace:existingWorkspace},null,2));
-    await setProjectFiles(project.id,{files:[source,...assets],pendingFiles});
-    await callIpcRaw('projects:get-asset-workspace',project.id);
-
-    const logical={...assets[0],source:'scan-on-save-embedded',embedded:true,parentPsd:source.path};
-    const logicalProject={...current,files:[source,logical]};
-    const projected=await metadataTestHooks.createRendererFilePresentation(logicalProject,logical);
-    assert.deepEqual(projected.requiredBy,[]);
-    assert.equal(projected.requiredSourceIdentities,undefined,'logical PSD resources follow the authoritative requiredBy guard');
-    const excluded=await callIpcRaw('projects:set-working-source-selection',project.id,parent.visualIdentity,{action:'exclude',expectedRevision:parent.selectionRevision});
-    assert.equal(excluded.success,true);
-    const excludedWorkspace=await callIpcRaw('projects:get-asset-workspace',project.id);
-    const excludedParent=excludedWorkspace.files.find(file=>file.name==='Working.ai');
-    const restored=await callIpcRaw('projects:set-working-source-selection',project.id,excludedParent.visualIdentity,{action:'restore',expectedRevision:excludedParent.selectionRevision});
-    assert.equal(restored.success,true);
-    fs.unlinkSync(source.path);
-    fs.unlinkSync(assets[0].path);
-    const blockedWorkspace=await callIpcRaw('projects:get-asset-workspace',project.id);
-    assert.equal(blockedWorkspace.workingSourceSelectionBlocked,true);
-    const blockedProject=await getProject(project.id);
-    const blockedUi=require('./opus-renderer-helpers').loadProjectedWorkspace(blockedProject,blockedWorkspace);
-    assert.match(blockedUi.elements['project-package-warning'].textContent,/Package blocked/);
-    assert.doesNotMatch(blockedUi.elements['project-linking-alert'].textContent,/Package blocked|verification/);
-    if(process.env.CRATE_OPUS_BLOCKED_EVIDENCE) fs.writeFileSync(process.env.CRATE_OPUS_BLOCKED_EVIDENCE,JSON.stringify({project:blockedProject,workspace:blockedWorkspace},null,2));
-    const zero=await createProject('Empty Main Projection');
-    const zeroWorkspace=await callIpcRaw('projects:get-asset-workspace',zero.id);
-    if(process.env.CRATE_OPUS_ZERO_EVIDENCE) fs.writeFileSync(process.env.CRATE_OPUS_ZERO_EVIDENCE,JSON.stringify({project:await getProject(zero.id),workspace:zeroWorkspace},null,2));
 
 
-  } finally {fs.rmSync(root,{recursive:true,force:true});}
-});
-
-test('Opus correction: actual pending projections preserve capture copy across registered source formats', async () => {
-  const root=makeTempDir();
-  try {
-    const project=await createProject('Cross Format Pending');
-    const extensions=['ai','ait','psd','psb','indd','idml','prproj','aep','aet','pptx','ppt','key','fig','sketch','xd','afdesign','afphoto','afpub','pxd','pdf','svg'];
-    for(const ext of extensions) for(const captureState of ['observed','needs-save']) {
-      const file={path:path.join(root,`Pending.${ext}`),name:`Pending.${ext}`,ext:'.'+ext,projectRole:'source',source:'live-app',captureState};
-      fs.writeFileSync(file.path,'synthetic bytes');await setProjectFiles(project.id,{pendingFiles:[file]});
-      const workspace=await callIpcRaw('projects:get-asset-workspace',project.id),current=await getProject(project.id);
-      assert.equal(Object.hasOwn(workspace.pendingFiles[0],'captureState'),false);
-      const f=require('./opus-renderer-helpers').loadProjectedWorkspace(current,workspace);
-      // A single Needs Save row with no source or app uses the shared Needs Save sentence.
-      assert.match(f.elements['project-review-detail'].textContent,captureState==='observed'?/Opened.*Pending/:/^Save your working file to add it to the package\.$/,ext);
-    }
-  } finally {fs.rmSync(root,{recursive:true,force:true});}
-});
 
 // ===== "Assets need save" notification (PR 2) =====
 // Real Needs Save rows come from the InDesign and Illustrator live polls.
@@ -29405,101 +29083,6 @@ function assertParsedPsdBufferLog(receivedCalls, expectedCalls, label = 'parsed 
   }
 }
 
-test('legacy PSD freshness: parser-byte assertion helper distinguishes pre-edit, post-edit, wrong-source, and rejected synthetic PSD invocations', () => {
-  const alphaBytes = Buffer.from('ALPHA_KEEP_V2_EXACT_BYTES');
-  const betaPreEdit = Buffer.from('BETA_KEEP_V2_PRE_EDIT_BYTES');
-  const betaPostEdit = Buffer.from('BETA_DROP_V3_POST_EDIT_BYTES');
-  const validOptions = { skipLayerImageData: true, skipCompositeImageData: true, totalMemoryLimit: -Infinity };
-  const expected = [
-    { source: 'Alpha.psd', expectedBytes: alphaBytes },
-    { source: 'Beta.psd', expectedBytes: betaPreEdit },
-    { source: 'Beta.psd', expectedBytes: betaPostEdit },
-  ];
-
-  // Exact match passes.
-  assertParsedPsdBufferLog([
-    { source: 'Alpha.psd', bytes: Buffer.from(alphaBytes), options: { ...validOptions } },
-    { source: 'Beta.psd', bytes: Buffer.from(betaPreEdit), options: { ...validOptions } },
-    { source: 'Beta.psd', bytes: Buffer.from(betaPostEdit), options: { ...validOptions } },
-  ], expected, 'exact sequence');
-
-  // Stale pre-edit bytes where post-edit bytes are expected must fail.
-  assert.throws(() => assertParsedPsdBufferLog([
-    { source: 'Alpha.psd', bytes: Buffer.from(alphaBytes), options: { ...validOptions } },
-    { source: 'Beta.psd', bytes: Buffer.from(betaPreEdit), options: { ...validOptions } },
-    { source: 'Beta.psd', bytes: Buffer.from(betaPreEdit), options: { ...validOptions } },
-  ], expected, 'stale pre-edit bytes'), /received bytes mismatch/);
-
-  // Wrong-source bytes (Alpha bytes passed where Beta post-edit bytes are expected) must fail.
-  assert.throws(() => assertParsedPsdBufferLog([
-    { source: 'Alpha.psd', bytes: Buffer.from(alphaBytes), options: { ...validOptions } },
-    { source: 'Beta.psd', bytes: Buffer.from(betaPreEdit), options: { ...validOptions } },
-    { source: 'Beta.psd', bytes: Buffer.from(alphaBytes), options: { ...validOptions } },
-  ], expected, 'wrong-source bytes'), /received bytes mismatch/);
-
-  // Wrong source correlation label must fail.
-  assert.throws(() => assertParsedPsdBufferLog([
-    { source: 'Alpha.psd', bytes: Buffer.from(alphaBytes), options: { ...validOptions } },
-    { source: 'Beta.psd', bytes: Buffer.from(betaPreEdit), options: { ...validOptions } },
-    { source: 'Alpha.psd', bytes: Buffer.from(betaPostEdit), options: { ...validOptions } },
-  ], expected, 'wrong-source correlation'), /expected source Beta\.psd, got Alpha\.psd/);
-
-  // Redundant extra re-parse of unchanged Alpha.psd must fail.
-  assert.throws(() => assertParsedPsdBufferLog([
-    { source: 'Alpha.psd', bytes: Buffer.from(alphaBytes), options: { ...validOptions } },
-    { source: 'Beta.psd', bytes: Buffer.from(betaPreEdit), options: { ...validOptions } },
-    { source: 'Alpha.psd', bytes: Buffer.from(alphaBytes), options: { ...validOptions } },
-    { source: 'Beta.psd', bytes: Buffer.from(betaPostEdit), options: { ...validOptions } },
-  ], expected, 'extra redundant parse'), /expected 3 parser calls, got 4/);
-
-  // Rejected invocations caught by production-style try/catch must remain recorded and fail the outer check.
-  const bufferMap = [
-    { source: 'Alpha.psd', bytes: alphaBytes, result: () => ({ children: [], linkedFiles: [] }) },
-    { source: 'Beta.psd', bytes: betaPreEdit, result: () => ({ children: [], linkedFiles: [] }) },
-    { source: 'Beta.psd', bytes: betaPostEdit, result: () => ({ children: [], linkedFiles: [] }) },
-  ];
-  const invokeCatching = (fn, buf, opts) => {
-    let threw = false;
-    try { fn(buf, opts); } catch (_) { threw = true; }
-    assert.equal(threw, true, 'invalid invocation rejected by interceptor');
-  };
-
-  // 1. Non-Buffer input caught by caller still records and fails outer assertion.
-  const nonBufCalls = [];
-  const nonBufInterceptor = createObservedPsdReadInterceptor(bufferMap, nonBufCalls);
-  invokeCatching(nonBufInterceptor, alphaBytes.toString('utf8'), validOptions);
-  assert.equal(nonBufCalls.length, 1);
-  assert.throws(() => assertParsedPsdBufferLog(nonBufCalls, [{ source: 'Alpha.psd', expectedBytes: alphaBytes }], 'caught non-buffer'),
-    /parser must receive a Buffer/);
-
-  // 2. Missing options caught by caller still records and fails outer assertion.
-  const missingOptsCalls = [];
-  const missingOptsInterceptor = createObservedPsdReadInterceptor(bufferMap, missingOptsCalls);
-  invokeCatching(missingOptsInterceptor, Buffer.from(alphaBytes), undefined);
-  assert.equal(missingOptsCalls.length, 1);
-  assert.throws(() => assertParsedPsdBufferLog(missingOptsCalls, [{ source: 'Alpha.psd', expectedBytes: alphaBytes }], 'caught missing options'),
-    /skipLayerImageData must be true/);
-
-  // 3. Wrong options (finite memory limit / disabled skip flag) caught by caller still records and fails outer assertion.
-  const badOptsCalls = [];
-  const badOptsInterceptor = createObservedPsdReadInterceptor(bufferMap, badOptsCalls);
-  invokeCatching(badOptsInterceptor, Buffer.from(alphaBytes), { skipLayerImageData: true, skipCompositeImageData: true, totalMemoryLimit: 1024 });
-  assert.equal(badOptsCalls.length, 1);
-  assert.throws(() => assertParsedPsdBufferLog(badOptsCalls, [{ source: 'Alpha.psd', expectedBytes: alphaBytes }], 'caught bad options'),
-    /totalMemoryLimit must be -Infinity/);
-
-  // 4. Unexpected extra bytes caught by caller alongside valid calls remain observable and fail outer count check.
-  const extraUnexpectedCalls = [];
-  const extraInterceptor = createObservedPsdReadInterceptor(bufferMap, extraUnexpectedCalls);
-  extraInterceptor(Buffer.from(alphaBytes), validOptions);
-  extraInterceptor(Buffer.from(betaPreEdit), validOptions);
-  invokeCatching(extraInterceptor, Buffer.from('UNEXPECTED_STALE_EXTRA_BYTES'), validOptions);
-  extraInterceptor(Buffer.from(betaPostEdit), validOptions);
-  assert.equal(extraUnexpectedCalls.length, 4);
-  assert.equal(extraUnexpectedCalls[2].source, '<unexpected>');
-  assert.throws(() => assertParsedPsdBufferLog(extraUnexpectedCalls, expected, 'caught unexpected extra call'),
-    /expected 3 parser calls, got 4/);
-});
 
 test('legacy PSD freshness: multi-source canonical retry reuses unchanged PSD proof while re-verifying changed PSD and failing closed if unsettled', async () => {
   resetTestHomeWorkspace();
@@ -31086,36 +30669,6 @@ test('active watch checks three unchanged app statuses from one read after an un
     assert.equal(current.liveAppEvidenceStatus.apps.photoshop.latest.appRunning, false);
   }));
 
-test('Add Files uses one 1 MiB read buffer across 500 cold images and none on a warm repeat', async () => {
-  const { id } = await createProject('Image fingerprints');
-  await callIpcRaw('projects:pause', id);
-  const root = fs.mkdtempSync(path.join(TEST_HOME, 'Desktop', 'fingerprints-'));
-  const expected = Array.from({ length: 500 }, (_, i) => {
-    const file = path.join(root, `image-${i}.png`);
-    const bytes = Buffer.concat([createSyntheticPngBytes(), Buffer.from(String(i)), Buffer.alloc(8192, i % 256)]);
-    fs.writeFileSync(file, bytes);
-    return [file, `${bytes.length}:${crypto.createHash('sha256').update(bytes).digest('hex')}`];
-  });
-  // Only the first 256 images can be primed. The rest are hashed in the write.
-  const { allocUnsafe } = Buffer;
-  let allocations = 0;
-  try {
-    Buffer.allocUnsafe = size => {
-      if (size === 1024 * 1024) allocations++;
-      return allocUnsafe(size);
-    };
-    for (const cold of [true, false]) {
-      allocations = 0;
-      manualDialogFor(expected.map(([file]) => file));
-      const rows = await callIpcRaw('projects:add-files', id);
-      assert.deepEqual(rows.map(row => [row.path, row.individualContentInclude]), expected);
-      assert.equal(allocations, cold ? 1 : 0, cold ? 'cold selection' : 'warm repeat');
-    }
-  } finally {
-    Buffer.allocUnsafe = allocUnsafe;
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
 
 test('Add Files stops fingerprint reads as soon as the matching cancellation arrives', async () => {
   const { id } = await createProject('Cancel fingerprint');

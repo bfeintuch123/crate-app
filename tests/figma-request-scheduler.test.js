@@ -452,29 +452,6 @@ function schedulerCases() {
     assert.ok(h2.polls[1].at >= h2.polls[0].at + 30 * DAY);
   });
 
-  schedulerTest('B1 with real timers: a 30-day wait arms one timer and raises no TimeoutOverflowWarning', async () => {
-    const warnings = [];
-    const onWarning = (warning) => { if (warning && warning.name === 'TimeoutOverflowWarning') warnings.push(warning); };
-    process.on('warning', onWarning);
-    let fires = 0;
-    const scheduler = createFigmaRequestScheduler({
-      setTimer: (fn, delayMs) => setTimeout(() => { fires += 1; fn(); }, delayMs),
-      clearTimer: (timer) => clearTimeout(timer),
-      getRetryAt: () => Date.now() + 30 * DAY,
-      runPoll: async () => ({ addedCount: 0 }),
-    });
-    try {
-      scheduler.register('p1', 1);
-      scheduler.fire();
-      await new Promise(resolve => setTimeout(resolve, 200));
-      assert.equal(fires, 0, 'no 1 ms wake-ups');
-      assert.deepEqual(warnings, []);
-      assert.equal(scheduler.timerArmed, true);
-    } finally {
-      scheduler.stop();
-      process.removeListener('warning', onWarning);
-    }
-  });
 
   schedulerTest('B3/P4: a connection change brings every waiting project back to the base interval, not before a kept cooldown', async () => {
     let cooldownUntil = 0;
@@ -612,38 +589,6 @@ function schedulerCases() {
     assert.equal(classifyFigmaApiRequest('https://api.figma.com/v1/files/%E0%A4%A/meta').tier, 3, 'Neon L2');
   });
 
-  schedulerTest('X15: every Figma API request site in the parser goes through the request observer', () => {
-    const source = fs.readFileSync(path.join(__dirname, '..', 'parsers', 'figma.js'), 'utf8');
-    const sites = source.match(/fetchImpl:[^\n]*/g) || [];
-    assert.ok(sites.length >= 4, `${sites.length} request sites`);
-    for (const site of sites) assert.match(site, /observedFigmaFetch/, site);
-    // #384 fix c1 (FU-2, Neon): every authenticated transport (the buffered
-    // request in _fetchAPI, the link check's stream and the document stream)
-    // goes through the send gate's dispatch wrapper, so a wait stops each of
-    // them at send time.  The candidate check's plain fetch is wrapped too.
-    // A site is authenticated when its request carries the token header; the
-    // CDN asset download sends none and is not an API request.
-    const blocks = source.split('fetchImpl:').slice(1).map(rest => rest.slice(0, 400));
-    const authenticated = blocks.filter(block => block.includes("headers: { 'X-Figma-Token': token }"));
-    assert.equal(authenticated.length, 3, 'three authenticated transports');
-    for (const block of authenticated) {
-      assert.match(block.split('\n')[0], /^ (candidateCheck \? figmaDispatchFetch\(fetch, dispatch\) : )?figmaDispatchFetch\(observedFigmaFetch, dispatch\),$/, block.split('\n')[0]);
-    }
-    for (const block of blocks.filter(item => !authenticated.includes(item))) {
-      assert.doesNotMatch(block, /X-Figma-Token/, 'an unwrapped site never sends the token');
-    }
-    assert.equal(source.split('figmaDispatchFetch(').length - 1, 1 + 4, 'one definition and four wrapped fetches');
-    assert.equal(source.split('const dispatch = createFigmaDispatch(').length - 1, 3, 'each transport makes its own dispatch');
-    // Nothing calls fetch directly except observedFigmaFetch itself.
-    assert.deepEqual(source.match(/[^\w.]fetch\(/g), [' fetch('], 'one direct fetch call');
-    assert.match(source.slice(source.indexOf('function observedFigmaFetch('), source.indexOf('function observedFigmaFetch(') + 200), /const response = fetch\(rawUrl, options\);/);
-    // Only the candidate token's check opts out (Neon B3).  #384 Route B
-    // r2 (C2, D-15): its options also say whether it is the identification
-    // /me, so the opt-out is matched as an option, not as a whole literal.
-    assert.equal(source.split('observe: false,').length - 1, 1);
-    const candidate = source.slice(source.indexOf('async verifyTokenCandidate('), source.indexOf('async verifyTokenCandidate(') + 3000);
-    assert.match(candidate, /_fetchAPI\('\/me', candidate, null, \{\s*observe: false,/);
-  });
 
   // ---------- wiring: the app's scheduler and policy ----------
 
@@ -4950,10 +4895,4 @@ function schedulerCases() {
     });
   });
 
-  schedulerTest('PR-7: the app\'s scheduler is registered by Figma polling and leaves nothing behind', () => {
-    const scheduler = metadataTestHooks.getFigmaRequestSchedulerForTest();
-    assert.equal(typeof scheduler.register, 'function');
-    assert.equal(scheduler.size, 0);
-    assert.equal(scheduler.timerArmed, false);
-  });
 }

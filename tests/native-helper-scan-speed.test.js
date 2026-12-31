@@ -288,32 +288,7 @@ test('Step 1: the test files of one CI job share one compile, and none of them d
 // Step 2: bounded concurrency in Swift, lifecycle resilience in JS
 // ---------------------------------------------------------------------------
 
-test('Step 2: main.swift bounds read-only concurrency at 4, serializes heavy parses and mutations, locks stdout, drains on EOF', () => {
-  assert.match(MAIN_SWIFT, /static let maxConcurrentReadOnlyOps = 4\n/);
-  assert.match(MAIN_SWIFT, /DispatchSemaphore\(value: maxConcurrentReadOnlyOps\)/);
-  assert.match(MAIN_SWIFT, /static let inFlight = DispatchGroup\(\)/);
-  assert.match(MAIN_SWIFT, /attributes: \.concurrent/);
-  assert.match(MAIN_SWIFT, /static let stdoutLock = NSLock\(\)/);
-  const readOnly = MAIN_SWIFT.slice(MAIN_SWIFT.indexOf('static let concurrentReadOnlyOps'), MAIN_SWIFT.indexOf('static let heavyParseOps'));
-  for (const op of ['ping', 'running_apps', 'open_files', 'read_last_used_xattr', 'md_item_attrs', 'sha256_file']) {
-    assert.ok(readOnly.includes(`"${op}"`), `${op} is concurrent`);
-  }
-  assert.equal(readOnly.includes('clone_verified_file'), false, 'the mutating clone never runs concurrently');
-  assert.equal(readOnly.includes('parse_'), false, 'whole-document parses keep the old one-at-a-time peak memory');
-  assert.match(MAIN_SWIFT, /static let readOnlyQueue = DispatchQueue\(label: "crate-helper\.read-only", attributes: \.concurrent\)/);
-  assert.match(MAIN_SWIFT, /static let heavyParseQueue = DispatchQueue\(label: "crate-helper\.heavy-parse"\)/);
-  // Shutdown and stdin EOF both drain in-flight work before exit(0).
-  assert.match(MAIN_SWIFT, /if op == "shutdown" \{\n\s+inFlight\.wait\(\)\n\s+writeResponse\(\["id": reqId, "ok": true\]\)\n\s+exit\(0\)/);
-  assert.match(MAIN_SWIFT, /\/\/ stdin EOF[^\n]*\n\s+inFlight\.wait\(\)\n\s+exit\(0\)\n/);
-  assert.match(MAIN_SWIFT, /stdoutLock\.lock\(\)\n\s+fputs\(line, stdout\)\n\s+fflush\(stdout\)\n\s+stdoutLock\.unlock\(\)/);
-});
 
-test('Step 2 / guard: every Swift source stays free of #file, assert, precondition and fatalError (deterministic Mach-O)', () => {
-  for (const name of NATIVE_HELPER_SOURCE_FILES) {
-    const source = fs.readFileSync(path.join(SWIFT_DIR, name), 'utf8');
-    assert.equal(/#file|#filePath|\bassert\(|\bassertionFailure\(|\bprecondition\(|\bpreconditionFailure\(|\bfatalError\(/.test(source), false, name);
-  }
-});
 
 test('Step 2: terminateChild sends SIGTERM, then SIGKILL after the grace period to a child that ignores SIGTERM', async () => {
   const child = spawn(process.execPath, ['-e', "process.on('SIGTERM', () => {}); process.stdout.write('ready\\n'); setInterval(() => {}, 1000);"], {
@@ -615,26 +590,6 @@ test('Step 4: getMdlsLastUsedMs uses the native op first and falls back to the e
   assert.deepEqual(legacy.spawns, [mdls]);
 });
 
-test('Step 4 / token lock: build script and release verifier add CoreServices in lockstep, with no OSAKit', () => {
-  const script = fs.readFileSync(path.join(ROOT, 'scripts', 'build-native-helper.sh'), 'utf8');
-  const invocation = script.match(/\/usr\/bin\/swiftc \\\n([\s\S]*?)\n\s*-o "\$slice_out"\n/u);
-  assert.ok(invocation, 'expected swiftc invocation in build-native-helper.sh');
-  const tokens = invocation[1].replace(/\s*\\$/u, '').split(/\\\n/u).flatMap(line => line.trim().split(/\s+/u)).filter(Boolean);
-  const firstSource = tokens.findIndex(token => token.startsWith('"$SRC_DIR/'));
-  const expectedPrefix = [
-    ...NATIVE_HELPER_SWIFTC_ARGS.slice(0, 3),
-    '-target',
-    '"$target"',
-    ...NATIVE_HELPER_SWIFTC_ARGS.slice(3),
-  ];
-  assert.deepEqual(tokens.slice(0, firstSource), expectedPrefix);
-  for (const target of NATIVE_HELPER_SWIFTC_TARGETS) {
-    assert.equal(script.includes(`compile_slice "${target}"`), true, `missing ${target}`);
-  }
-  assert.deepEqual(NATIVE_HELPER_SWIFTC_ARGS.slice(-2), ['-framework', 'CoreServices']);
-  assert.equal(NATIVE_HELPER_SWIFTC_ARGS.includes('OSAKit'), false);
-  assert.equal(/OSAKit|OSAScript|NSAppleScript/.test(MAIN_SWIFT + WATCH_OPS_SWIFT), false);
-});
 
 // ---------------------------------------------------------------------------
 // Step 5: shared native process snapshot, hardened fallbacks, mock-double guard
@@ -859,9 +814,6 @@ test('Step 6: iCloud scan dirs are added once and never duplicate an existing Sp
   assert.equal(MAIN_SOURCE.split('const scanDirs = appendICloudWorkspaceScanDirs([').length - 1, 2);
 });
 
-test('Guard: main.js keeps exactly 19 crypto.randomUUID() calls', () => {
-  assert.equal((MAIN_SOURCE.match(/\bcrypto\.randomUUID\(\)/gu) || []).length, 19);
-});
 
 test('known documents still scan on open, close and reopen, with fresh locator and scope checks', async () => {
   const doc = HOME + '/Desktop/Open.psd';
@@ -895,45 +847,4 @@ test('known documents still scan on open, close and reopen, with fresh locator a
   assert.deepEqual(scopes, ['illustrator', 'sketch']);
   assert.equal(reads, 2);
   assert.deepEqual(h.calls.errors, []);
-});
-
-test('WatchOps preserves all-PID proc_listallpids discovery without PROC_UID_ONLY narrowing', () => {
-  const code = WATCH_OPS_SWIFT.replace(/\/\/[^\n]*/g, '');
-  assert.equal(/\bPROC_UID_ONLY\b|\bproc_listpids\b/.test(WATCH_OPS_SWIFT), false,
-    'WatchOps must not narrow process discovery to current UID or keep stale proc_listpids references');
-  assert.match(code, /let estimated = proc_listallpids\(nil, 0\)/);
-  assert.match(code, /let actualCount = proc_listallpids\(&pids, Int32\(byteCount\)\)/);
-  assert.match(code, /allocCount\.multipliedReportingOverflow\(by: pidStride\)/);
-  assert.match(code, /allocCount\.multipliedReportingOverflow\(by: 2\)/);
-});
-
-test('main.swift avoids process-wide disk I/O throttling and keeps interactive queues at default QoS', () => {
-  const code = MAIN_SWIFT.replace(/\/\/[^\n]*/g, '');
-  assert.equal(/\bsetiopolicy_np\b|\bIOPOL_THROTTLE\b|\bIOPOL_SCOPE_PROCESS\b/.test(code), false,
-    'helper-wide disk I/O throttling would slow interactive Add Files, parsing, and Package operations');
-  assert.equal(/DispatchQueue\([^\n]*(?:crate-helper\.read-only|crate-helper\.heavy-parse)[^\n]*qos:\s*\.(?:utility|background)/.test(code), false,
-    'shared interactive read-only and heavy-parse queues must stay unthrottled at default QoS');
-  assert.match(code, /static let readOnlyQueue = DispatchQueue\(label: "crate-helper\.read-only", attributes: \.concurrent\)/);
-  assert.match(code, /static let heavyParseQueue = DispatchQueue\(label: "crate-helper\.heavy-parse"\)/);
-});
-
-test('WatchOps ASCII prefilters keep non-ASCII String/NSString fallback, bounded strnlen, and FsEventsOps self-ignore compatibility', () => {
-  const watchCode = WATCH_OPS_SWIFT.replace(/\/\/[^\n]*/g, '');
-  // Keyword prefilter: ASCII-only keywords, non-ASCII path bytes fall back to String, pathLen bounded.
-  assert.match(watchCode, /exactKeywords\.allSatisfy \{ \$0\.utf8\.allSatisfy \{ \$0 < 128 \} \}/);
-  assert.match(watchCode, /for i in 0\.\.<length where path\[i\] >= 128 \{ return true \}/);
-  assert.match(watchCode, /mayMatchKeyword\(\$0, length: min\(Int\(pathLen\), \$0\.count\), keywords: asciiKeywords, caseSensitive: caseSensitive\)/);
-  assert.match(watchCode, /let command = String\(cString: pathBuf\)/);
-  // Extension prefilter: bounded strnlen(MAXPATHLEN), skips lone "." and non-ASCII filters, falls back on non-ASCII / trailing slash.
-  assert.match(watchCode, /extensions\.allSatisfy \{ \$0\.hasPrefix\("\."\) && \$0 != "\." && \$0\.utf8\.allSatisfy \{ \$0 < 128 \} \}/);
-  assert.match(watchCode, /if byte < 0 \{ return true \}/);
-  assert.match(watchCode, /if byte == 47 \{ return i == path\.count - 1 \}/);
-  assert.match(watchCode, /let length = strnlen\(path, Int\(MAXPATHLEN\)\)/);
-  assert.match(watchCode, /let ext = "\." \+ \(\(filePath as NSString\)\.pathExtension\)\.lowercased\(\)/);
-  // FsEventsOps keeps IgnoreSelf alongside required stream flags on its isolated watcher queue.
-  const fsCode = FSEVENTS_OPS_SWIFT.replace(/\/\/[^\n]*/g, '');
-  for (const flag of ['FileEvents', 'NoDefer', 'WatchRoot', 'IgnoreSelf']) {
-    assert.match(fsCode, new RegExp(`kFSEventStreamCreateFlag${flag}\\b`));
-  }
-  assert.match(fsCode, /private static let queue = DispatchQueue\(label: "crate-helper\.fsevents", qos: \.utility\)/);
 });

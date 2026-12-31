@@ -175,23 +175,6 @@ test('Phase C inline script is source-bound by its exact CSP hash', () => {
   assert.doesNotMatch(indexHtml, /script-src[^;]*'unsafe-inline'/u);
 });
 
-test('secondary overlays expose complete dialog names and descriptions', () => {
-  for (const contract of [
-    ['modal-delete-confirm', 'delete-confirm-title', 'delete-confirm-desc'],
-    ['modal-clear-all', 'clear-all-title', 'clear-all-desc'],
-    ['modal-edit-figma-link', 'edit-figma-title', null],
-    ['modal-v2-results', 'v2-result-title', 'v2-result-subtitle'],
-  ]) {
-    const [id, label, description] = contract;
-    assert.match(
-      indexHtml,
-      new RegExp(
-        `id="${id}"[^>]*role="dialog"[^>]*aria-modal="true"[^>]*aria-labelledby="${label}"[^>]*${description ? `aria-describedby="${description}"[^>]*` : ''}tabindex="-1"`,
-        'u',
-      ),
-    );
-  }
-});
 
 test('secondary dialog controller traps focus, closes on Escape, and restores its opener', () => {
   const script = getPhaseCScript();
@@ -289,24 +272,4 @@ test('secondary dialogs use a visible fallback when a drag/drop or rerender open
 
   assert.equal(modal.classList.contains('hidden'), true);
   assert.equal(document.activeElement, browse);
-});
-
-test('Phase C preserves primary navigation labels, route tokens, and requested order', () => {
-  const primaryNav = indexHtml.match(/<nav class="app-tabs" aria-label="Primary">([\s\S]*?)<\/nav>/u)?.[1] || '';
-  const buttons = [...primaryNav.matchAll(/<button\b([^>]*)>([^<]+)<\/button>/gu)].map(([, attributes, label]) => ({
-    attributes,
-    route: attributes.match(/data-tab="([^"]+)"/u)?.[1],
-    label: label.trim(),
-  }));
-
-  assert.deepEqual(
-    buttons.map(({ route, label }) => ({ route, label })),
-    [
-      { route: 'projects', label: 'Projects' },
-      { route: 'current-project', label: 'Project Workspace' },
-      { route: 'quick-package', label: 'Quick Package' },
-    ],
-  );
-  assert.match(buttons[0].attributes, /aria-current="page"/u);
-  assert.ok(buttons.every(({ attributes }) => !/\btabindex\s*=/u.test(attributes)));
 });

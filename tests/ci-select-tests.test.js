@@ -50,14 +50,30 @@ test('selectTests forces full suite on global triggers and unmapped code files',
 });
 
 test('selectTests runs the tests that read a changed document, and none when no test names it', () => {
-  for (const [file, reader] of [
-    ['.codex/playbooks/release-crate.md', 'tests/release-artifact-policy.test.js'],
-    ['AGENTS.md', 'tests/release-artifact-policy.test.js'],
-    ['.codex/tools/cloudflare-pages/verify-toolchain.cjs', 'tests/pages-toolchain-policy.test.js'],
-  ]) {
-    const { selectedFiles } = selectTests({ repoRoot: REPO_ROOT, changedFiles: [file] });
-    assert.equal(selectedFiles.includes(reader), true, file);
+  const realHit = selectTests({
+    repoRoot: REPO_ROOT,
+    changedFiles: ['.codex/tools/cloudflare-pages/verify-toolchain.cjs'],
+  });
+  assert.equal(realHit.selectedFiles.includes('tests/pages-toolchain-policy.test.js'), true);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'crate-select-doc-reader-'));
+  try {
+    fs.mkdirSync(path.join(tmp, 'docs'), { recursive: true });
+    fs.mkdirSync(path.join(tmp, 'tests'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'docs/policy.md'), '# Policy\n');
+    fs.writeFileSync(
+      path.join(tmp, 'tests/doc-reader.test.js'),
+      "const fs = require('node:fs'); fs.readFileSync('docs/policy.md', 'utf8');\n"
+    );
+    const trackedFiles = ['docs/policy.md', 'tests/doc-reader.test.js'];
+    const hit = selectTests({ repoRoot: tmp, changedFiles: ['docs/policy.md'], trackedFiles });
+    assert.equal(hit.selectedFiles.includes('tests/doc-reader.test.js'), true);
+    const miss = selectTests({ repoRoot: tmp, changedFiles: ['docs/no-test-names-this.md'], trackedFiles });
+    assert.deepEqual([miss.mode, miss.reason, miss.selectedFiles], ['selected', 'docs-only', []]);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
+
   const unread = selectTests({ repoRoot: REPO_ROOT, changedFiles: ['docs/no-test-names-this.md'] });
   assert.deepEqual([unread.mode, unread.reason, unread.selectedFiles], ['selected', 'docs-only', []]);
 });

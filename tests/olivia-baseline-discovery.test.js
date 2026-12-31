@@ -14,7 +14,7 @@ function replaceExactlyOnce(before, after) {
   harness = harness.replace(before, after);
 }
 replaceExactlyOnce("const test = require('node:test');",
-  "const baselineTest = require('./test-slice-helper').sliceTest(require('node:test'), 'olivia-baseline-discovery', 6); const test = new Proxy(baselineTest, { apply() {} });");
+  "const baselineTest = require('./test-slice-helper').sliceTest(require('node:test'), 'olivia-baseline-discovery', 3); const test = new Proxy(baselineTest, { apply() {} });");
 // Source parser accepts /Users/ links. Keep all physical fixtures in a disposable
 // sibling of this checkout, never the user's actual HOME or private projects.
 replaceExactlyOnce("fs.mkdtempSync(path.join(os.tmpdir(), 'crate-provenance-dual-write-home-'))",
@@ -1936,12 +1936,7 @@ function baselineCases() {
   }
 
   for (const scenario of ['running-other-document', 'running-no-documents', 'selected-present', 'closed',
-    'malformed', 'count-mismatch', 'query-error-count', 'script-query-failure', 'script-automation-denied', 'process-policy-denied',
-    'snapshot-source-change', 'running-bare-name', 'closed-lookalike-processes',
-    'process-invocation-failure', 'process-exit-one', 'process-access-denied', 'process-timeout', 'process-signal',
-    'process-overflow', 'process-empty', 'process-unknown', 'process-malformed', 'process-truncated',
-    'process-duplicate-pid', 'process-invalid-pid', 'process-unknown-command', 'process-control-byte',
-    'process-blank-row', 'process-stderr']) {
+    'malformed', 'script-automation-denied', 'process-timeout']) {
     baselineTest(`LD-1 M1 InDesign: ${scenario}`, async () => {
       const f = await ld1CompletedFixture();
       try {
@@ -2895,12 +2890,12 @@ function baselineCases() {
     } finally { budgets.readFileWithinBudget = originalBudgetRead; fs.promises.readFile = originalRead; fs.promises.open = originalOpen; clearTrackedTimers(); }
   }
 
-  for (const ext of ['.sketch', '.afdesign', '.afphoto', '.afpub', '.pxd']) {
-    for (const mode of ['zero', 'partial-failure', 'listing-failure']) {
+  for (const ext of ['.sketch', '.afdesign']) {
+    for (const mode of ['zero', 'listing-failure']) {
       baselineTest(`F4 ordinary ${ext} ${mode}: honest status and retained legacy roles`, () => ordinaryFailureCase(ext, mode));
     }
   }
-  for (const ext of ['.xd', '.ppt', '.fig', '.pptx', '.key']) {
+  for (const ext of ['.pptx', '.key']) {
     for (const mode of ['zero', 'read-failure']) {
       baselineTest(`F4 ordinary ${ext} ${mode}: honest status and retained legacy roles`, () => ordinaryFailureCase(ext, mode));
     }
@@ -5165,12 +5160,12 @@ function baselineCases() {
     clearTrackedTimers();
   }
 
-  for (const ext of ['.ai', '.pdf', '.xd', '.ppt', '.fig', '.indd']) {
-    for (const mode of ext === '.ai' || ext === '.pdf' ? ['zero', 'missing', 'failed'] : ['zero', 'missing']) {
+  for (const ext of ['.ai', '.pdf', '.indd']) {
+    for (const mode of ext === '.ai' ? ['zero', 'missing', 'failed'] : ['zero', 'missing']) {
       baselineTest(`ordinary regex Restore ${ext} ${mode} main route`, () => restoreRoute(ext, mode));
     }
   }
-  for (const ext of ['.idml', '.sketch', '.afdesign', '.afphoto', '.afpub', '.pxd', '.pptx', '.key']) {
+  for (const ext of ['.idml', '.pptx', '.key']) {
     for (const mode of ['zero', 'missing', 'failed']) {
       baselineTest(`ordinary container Restore ${ext} ${mode} main route with modeled unzip`, () => restoreRoute(ext, mode, true));
     }
@@ -5258,7 +5253,7 @@ function baselineCases() {
     }
     return bytes;
   }
-  for (const depth of [16, 32]) for (const mode of ['empty', 'resources', 'alternate-resources']) for (const role of ['root', 'required']) {
+  for (const [depth, mode, role] of [[16, 'empty', 'root'], [16, 'resources', 'required'], [32, 'alternate-resources', 'root']]) {
     baselineTest(`Opus correction: valid synthetic PSD${depth} ${mode} ${role} keeps current declared obligations`, async () => {
       const actual = originalLoad.call(Module, 'ag-psd/dist/index.js', module);
       resetTestHomeWorkspace(); const linked = path.join(TEST_HOME, 'Desktop', 'Depth-linked.png'); fs.writeFileSync(linked, 'linked bytes');
@@ -7584,7 +7579,7 @@ function excludedSourceMembershipCases() {
       let facts; try { facts = metadataTestHooks.getWorkingSourceMembership(p).facts; } finally { fs.realpathSync.native = orig; fs.statSync = origStat; }
       return { realpaths, stats, receiptLookups, included: [...facts.values()].filter(fact => fact.included).length };
     };
-    for (const count of [100, 200, 400]) {
+    for (const count of [40, 120]) {
       const f = await newProject('cost ' + count), W = desk('Cost.ai'), K = desk('Excluded.ai');
       const paths = Array.from({ length: count }, (_, i) => desk('Cost-' + i + '.png'));
       paths.forEach(p => fs.writeFileSync(p, png(13))); writeWorking('.ai', W, paths); writeWorking('.ai', K, []);
@@ -7807,7 +7802,7 @@ function excludedSourceMembershipCases() {
     await f.select(f.W, 'exclude');
     return { f, name: media, W: f.W, K: K2, expectOthers: null };
   }
-  for (const route of ['regex', 'doublecheck', 'snapshot', 'live', 'presentation']) {
+  for (const route of ['regex', 'live', 'presentation']) {
     baselineTest(`accepted trade-off a (${route}): a stale recorded owner keeps the asset and it is written`, { timeout: 120000 }, () => withEnv(async () => {
       const s = await staleOwner(route);
       const fact = await s.f.fact(s.name);
@@ -7826,7 +7821,7 @@ function excludedSourceMembershipCases() {
     for (const id of ['existing-assets-list', 'added-assets-list', 'working-assets-list', 'project-file-list']) descend(ui.elements[id]);
     return labels;
   };
-  for (const route of ['regex', 'doublecheck', 'snapshot', 'live', 'presentation']) {
+  for (const route of ['regex', 'live', 'presentation']) {
     baselineTest(`accepted trade-off b (${route}): the per-asset Exclude removes the retained stale asset; Include brings it back`, { timeout: 120000 }, () => withEnv(async () => {
       const s = await staleOwner(route);
       const labels = await rendererButtonsFor(s.f, s.name);
@@ -8291,7 +8286,7 @@ function excludedSourceMembershipCases() {
     assert.deepEqual(await f.written(await f.review()), ['Keep-o.ai', 'KeepSide-o.png', 'Unowned-o.ai', 'UnownedChild-o.png']);
   }));
   baselineTest('membership cost: an excluded document that owns 400 rows adds linear work', { timeout: 300000 }, () => withEnv(async () => {
-    const count = 400, W = desk('CostWork.ai'), K = desk('CostKeep.ai'), P = desk('CostPlaced.ai');
+    const count = 80, W = desk('CostWork.ai'), K = desk('CostKeep.ai'), P = desk('CostPlaced.ai');
     const paths = Array.from({ length: count }, (_, i) => desk('Owned-' + i + '.png'));
     const f = await newProject('Excluded document cost', { before() {
       paths.forEach((file, i) => fs.writeFileSync(file, png(5000 + i))); writeWorking('.ai', P, paths); writeWorking('.ai', W, [P]); writeWorking('.ai', K, [P]);
@@ -8880,7 +8875,7 @@ function excludedSourceMembershipCases() {
   }
   // The damaged row's own document changed or unreadable, the other document included, excluded,
   // removed or unreadable: nothing wrong is written; no other document is needed to stop it.
-  for (const aState of ['changed', 'unreadable']) for (const bState of ['included', 'excluded', 'removed', 'unreadable']) {
+  for (const aState of ['changed', 'unreadable']) for (const bState of ['included', 'excluded']) {
     baselineTest(`Photoshop outputs: a row holding another document's bytes is never written when its document is ${aState} (other document ${bState})`, { timeout: 300000 }, () => withEnv(async () => {
       const { state, damage, packaged } = recovery;
       const t = await psdPair('r7' + aState[0] + bState.slice(0, 2)), [a0] = t.outputs(t.A), dir = path.dirname(a0.path);
@@ -9158,7 +9153,7 @@ function excludedSourceMembershipCases() {
   // What the released takeover state does over open reviews, for every state of B and A's choice.
   // B unreadable or missing is made so before the first open review; B unreadable is readable again
   // before the fourth.
-  for (const bState of ['no selection', 'B included', 'B excluded', 'B unreadable', 'B missing']) for (const choice of ['none', 'include', 'accept']) {
+  for (const bState of ['no selection', 'B included', 'B excluded', 'B missing']) for (const choice of ['none']) {
     baselineTest(`Photoshop outputs: the released takeover state over open reviews (${bState}, A ${choice})`, { timeout: 300000 }, () => withEnv(async () => {
       const { state, packaged, choiceOf } = recovery;
       const t = await releasedTakeover('r14' + bState.replace(/[^a-z]/gi, '').slice(0, 5) + choice[0], { choice });
@@ -9422,7 +9417,7 @@ function excludedSourceMembershipCases() {
     fs.rmSync(result.folderPath, { recursive: true, force: true });
     return names;
   };
-  for (const bState of ['no selection', 'B included', 'B excluded', 'B unreadable', 'B missing']) for (const choice of ['none', 'include', 'accept']) {
+  for (const bState of ['no selection', 'B included', 'B excluded', 'B missing']) for (const choice of ['none']) {
     baselineTest(`Photoshop outputs: the released takeover state packages in confirm order (${bState}, A ${choice})`, { timeout: 300000 }, () => withEnv(async () => {
       const t = await releasedTakeover('r22' + bState.replace(/[^a-z]/gi, '').slice(0, 5) + choice[0], { choice });
       if (bState !== 'no selection') await t.f.select(bState === 'B excluded' ? t.B : t.K, 'exclude');

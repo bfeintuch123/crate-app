@@ -50,14 +50,16 @@ test('buildShardPlan pins browser tests to shard 1 and balances remaining files 
 });
 
 test('buildShardPlan counts a long file that sorts last as running alone at the end', () => {
-  // node --test starts files in name order, three at a time. Shard 2 has 20 s of
-  // solo work, so the 60 s file belongs on shard 1 with few files before it.
-  const timings = { 'tests/run-tests-memory-guard.test.js': 20, 'tests/z-long.test.js': 60 };
+  // node --test starts files in name order, three at a time. Shard 1 has 20 s of
+  // solo + overhead work (8 s browser + 12 s shard-1 overhead), so the 60 s file
+  // belongs on shard 2 with few files before it.
+  const timings = { 'tests/nested-asset-geometry.test.js': 8, 'tests/z-long.test.js': 60 };
   for (let i = 0; i < 9; i += 1) timings[`tests/a-${i}.test.js`] = 20;
   const plan = buildShardPlan(Object.keys(timings), 2, timings, 'seed');
   const long = plan.find(entry => entry.files.includes('tests/z-long.test.js'));
-  assert.equal(long.shard, 1);
-  assert.ok(long.concurrentFiles.length <= 3, `${long.concurrentFiles.length} files share the long file's shard`);
+  assert.equal(long.shard, 2);
+  assert.ok(long.concurrentFiles.length <= 4, `${long.concurrentFiles.length} files share the long file's shard`);
+  assert.ok(long.concurrentFiles.length < plan[0].concurrentFiles.length, 'fewer files share the long file shard');
 });
 
 test('verifyCoverage fails closed when a file is dropped, duplicated, or a shard was not executed', () => {
