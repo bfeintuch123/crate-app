@@ -37270,10 +37270,63 @@ function startInactivityChecker() {
     inactivityCheckerInterval = null;
   }
   if (typeof isBackgroundPollingSuspended === 'function' && isBackgroundPollingSuspended()) return;
+
+  // SQLite advances revisions on writes and rollback. Keep only the ordered
+  // revision list and reminder inputs for this interval, never project objects.
+  let previous = null;
+  function libraryRevision() {
+    const db = store;
+    if (!CrateSqliteStore || !(db instanceof CrateSqliteStore) || db.closed ||
+        !Array.isArray(db.projectOrder) || typeof db.getProjectRevisionById !== 'function' ||
+        db.getProjectRevisionById !== CrateSqliteStore.prototype.getProjectRevisionById) return null;
+    const rows = [];
+    for (const id of db.projectOrder) {
+      const revision = db.getProjectRevisionById(id);
+      if (!Number.isSafeInteger(revision) || revision < 1) return null;
+      rows.push({ id, revision });
+    }
+    return { db, generation: accountSession?.generation, rows };
+  }
+
+  function sameLibrary(a, b) {
+    return a && b && a.db === b.db && a.generation === b.generation &&
+      a.rows.length === b.rows.length && a.rows.every(({ id, revision }, i) =>
+        id === b.rows[i].id && revision === b.rows[i].revision);
+  }
+
+  function projectsForTick() {
+    const before = libraryRevision();
+    const read = sameLibrary(before, previous) ? null : readProjectsFromStore();
+    // Sample the deadline after reading settings, as the reminder loop does.
+    // Otherwise a threshold crossed during this read waits another minute.
+    store.get('settings');
+    if (!read && previous.watching.every(({ id, createdAt }) =>
+      inactivityNotified.has(id) || Date.now() - (lastFileActivity.get(id) || createdAt) < INACTIVITY_TIMEOUT_MS)) {
+      return [];
+    }
+
+    previous = null;
+    const { projects, normalized } = read ?? readProjectsFromStore();
+    // Cooldowns expire and failed source paths can resolve differently without
+    // a write. Also reject a read that itself changed the library.
+    if (before && !normalized && sameLibrary(before, libraryRevision()) &&
+        projects.length === before.rows.length && projects.every((project, i) =>
+          project.id === before.rows[i].id && (project.status !== 'watching' || Number.isFinite(project.createdAt)) &&
+          !project.figmaSession?.rateLimitRetryAt &&
+          !project.assetBaseline?.failedRequiredSources?.length)) {
+      const watching = projects.filter(p => p.status === 'watching')
+        .map(({ id, createdAt }) => ({ id, createdAt }));
+      previous = { ...before, watching };
+    }
+    return projects;
+  }
+
   inactivityCheckerInterval = setInterval(() => {
-    if (!accountSession?.canUseWorkspace()) return;
-    const projects = getProjects();
-    const settings = store.get('settings');
+    if (!accountSession?.canUseWorkspace()) {
+      previous = null;
+      return;
+    }
+    const projects = projectsForTick();
 
     for (const project of projects) {
       if (project.status !== 'watching') continue;
