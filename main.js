@@ -45936,6 +45936,36 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
     let fontFileCount = 0;
     if (manifest.plan.fonts) {
       const fontPlan = manifest.plan.fonts;
+      let fontSnapshot = null;
+      function fontReadIsCurrent(read) {
+        if (!read || read.source !== store) return false;
+        try { return read.unchanged() === true && read.source === store; }
+        catch { return false; }
+      }
+      function projectForFontExclusion() {
+        if (fontReadIsCurrent(fontSnapshot)) return fontSnapshot.project;
+        fontSnapshot = null;
+        // A normalizer can write during the read. Try once more against the
+        // new row, then stop if the selected font still cannot be checked.
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const source = store;
+          let unchanged;
+          try { unchanged = source?.captureProjectReadGuard?.(id); }
+          catch { /* Use the full read without reuse. */ }
+          const project = getProjectByIdFast(id);
+          if (!project || project.id !== id || source !== store) throw new PackageReviewChangedError();
+          if (typeof unchanged !== 'function') return project;
+          const read = { source, unchanged, project };
+          if (!fontReadIsCurrent(read)) continue;
+          // Time and filesystem changes can make these normalizers write
+          // even when the stored JSON has not changed.
+          if (!project.figmaSession?.rateLimitRetryAt && !project.assetBaseline?.failedRequiredSources?.length) {
+            fontSnapshot = read;
+          }
+          return project;
+        }
+        throw new PackageReviewChangedError();
+      }
       for (const input of fontPlan.inputs) {
         const staleFontResult = await abortStalePackage(); if (staleFontResult) return staleFontResult;
         const allocatedOutputName = outputAllocator.reserveGroupedOutputName(input.rawName, 'fonts');
@@ -45943,7 +45973,7 @@ registerTrustedIpcHandler('projects:package', async (event, id, outputPath, revi
           throw new PackageReviewChangedError();
         }
         if (input.selectedInPackageReview !== false &&
-            isFontPathAssetExcluded(getProjectByIdFast(id), input.sourcePath)) {
+            isFontPathAssetExcluded(projectForFontExclusion(), input.sourcePath)) {
           throw new PackageReviewChangedError();
         }
         const { buffer, mode } = readGatedFontForPackaging(input, layoutMode);
