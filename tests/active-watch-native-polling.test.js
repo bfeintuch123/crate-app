@@ -1239,6 +1239,57 @@ test('pollLsofForProjectCore simulated inventory sequence preserves open, multi-
   assert.deepEqual(h.scanOnOpenCalls, [docA, docB, docShortVm, docA, docShortVm, docA]);
 });
 
+test('persisted Illustrator eligibility builds a separate file ID only once when the app scan needs it', () => {
+  const { NODE_TYPES, EDGE_TYPES, OBSERVER_KINDS, createNodeId } = require('../provenance');
+  const file = { path: '/project/source.ai' };
+  const other = '/project/other.ai';
+  const ids = [];
+  const accepts = vm.runInNewContext([
+    extractTopLevelConst('PRIMARY_DESIGN_EXTENSIONS', ']);'),
+    extractTopLevelConst('ILLUSTRATOR_SOURCE_EXTENSIONS', ']);'),
+    extractTopLevelFunction('normalizeTrackedFilePath'),
+    extractTopLevelFunction('hasPersistedWatcherObservation'),
+    extractTopLevelFunction('isPersistedAcceptedWatcherSource'),
+    'isPersistedAcceptedWatcherSource',
+  ].join('\n'), {
+    path, Map, NODE_TYPES, EDGE_TYPES, OBSERVER_KINDS,
+    // The independent Chokidar lookup sees a retargeted path after the watcher lookup.
+    fs: { realpathSync: { native: () => other } },
+    createNodeId(type, identity) {
+      ids.push(identity.normalizedPath);
+      return createNodeId(type, identity);
+    },
+  });
+  const app = {
+    relationType: EDGE_TYPES.SESSION_OBSERVED_FILE,
+    objectNodeId: createNodeId(NODE_TYPES.FILE, { normalizedPath: file.path }),
+    observer: { kind: OBSERVER_KINDS.APP_SCRIPT, method: 'app-opened' },
+    payload: { appFamily: 'illustrator' },
+  };
+  const unrelated = { ...app, objectNodeId: 'unrelated' };
+  const observations = [unrelated, unrelated, app];
+  const project = { files: [file], provenance: { observations } };
+  const paths = new Map([[file.path, file.path]]);
+  const check = (expected, expectedIds) => {
+    ids.length = 0;
+    assert.equal(accepts(project, file, paths), expected);
+    assert.deepEqual(ids, expectedIds);
+  };
+
+  check(true, [other, file.path]);
+  observations.pop();
+  check(false, [other, file.path]);
+  observations.length = 0;
+  observations.push(null, { relationType: EDGE_TYPES.APP_OPENED_FILE });
+  check(false, [other]);
+  observations.push(app, {
+    ...app,
+    objectNodeId: createNodeId(NODE_TYPES.FILE, { normalizedPath: other }),
+    observer: { kind: OBSERVER_KINDS.CHOKIDAR, method: 'change' },
+  });
+  check(true, [other]);
+});
+
 test('pollLastUsedForProjectCore runs consecutive mdfind queries without cooldown when nativeEvents is true, including deeply nested paths', async () => {
   const deepFile = `${HOME}/Desktop/Client/2026/Q4/Assets/Hero/logo.png`;
   let mdfindCalls = 0;
