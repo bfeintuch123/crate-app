@@ -1546,6 +1546,32 @@ function loadDownloader(world) {
 
 const dlAsset = index => ({ url: `https://cdn/${index}.png`, imageRef: `ref${index}`, nodeId: `ref${index}`, name: `A${index}`, format: 'png', figmaFileKey: 'K', figmaFileName: 'F' });
 
+test('unchanged Figma ingestion refreshes known image URLs without resolving project paths', async () => {
+  let realpaths = 0;
+  const figmaDeferredUrlCache = new Map();
+  const ingest = vm.runInNewContext([
+    extractConstant('FIGMA_BULK_DEFER_THRESHOLD'),
+    ...['normalizeTrackedFilePath', 'getFigmaAssetDedupKey', 'getFigmaScanAssetIdentity', 'createFigmaIngestContext',
+      'isBoundWatchingActivationCurrent', 'hasEstablishedFigmaAssetBaseline', 'rememberFigmaDeferredImageUrl',
+      'downloadFigmaAssetsForIngest', 'ingestFigmaAssetsIntoProject'].map(extractTopLevelFunction),
+    'ingestFigmaAssetsIntoProject',
+  ].join('\n'), { path, figmaDeferredUrlCache, fs: { realpathSync: { native(file) { realpaths++; return file; } } } });
+  const files = [
+    { path: '/local/photo.png', source: 'manual-browse' },
+    { path: '/cache/photo.png', figmaAssetDedupKey: 'K:ref1' },
+    { path: null, figmaFileKey: 'K', figmaAssetKey: 'K:ref2', figmaBytesDeferred: true },
+  ];
+  const scan = rows => ingest('P1', { files: rows, figmaAssetBaselineEstablishedAt: 1 }, [dlAsset(1), dlAsset(2)], 'pre-package');
+  for (const missing of [null, undefined]) {
+    await assert.rejects(scan([...files, missing]), { name: 'TypeError' });
+  }
+  realpaths = 0;
+  assert.deepEqual(plain(await scan(files)), { addedCount: 0, complete: true });
+  assert.equal(figmaDeferredUrlCache.get('P1').get('K:ref1').url, dlAsset(1).url);
+  assert.equal(figmaDeferredUrlCache.get('P1').get('K:ref2').url, dlAsset(2).url);
+  assert.equal(realpaths, 0);
+});
+
 test('each batch of 25 has its own budget; an asset stopped by its batch budget is carried once into the next batch', async () => {
   const world = { logs: [], budgets: [], attempts: new Map(), calls: [],
     answer: (url, attempt) => (url.endsWith('/3.png') || url.endsWith('/30.png') || url.endsWith('/59.png')) && attempt === 1

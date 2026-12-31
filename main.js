@@ -20367,8 +20367,12 @@ function withFigmaKnownPages(projectId, scanTrackedFiles) {
 }
 
 function createFigmaIngestContext(project) {
+  // Insertion checks paths against the live project. Reject missing rows here
+  // because getFigmaAssetDedupKey would silently skip them.
+  if ((project.files || []).some(file => file == null)) {
+    throw new TypeError('Missing project file row during Figma ingest');
+  }
   return {
-    existingPaths: new Set((project.files || []).map(f => normalizeTrackedFilePath(f.path)).filter(Boolean)),
     existingFigmaAssetKeys: new Set((project.files || []).map(getFigmaAssetDedupKey).filter(Boolean)),
   };
 }
