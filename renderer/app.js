@@ -4659,15 +4659,10 @@ function applyAssetReviewFilter() {
   for (const { listId, category, items } of listDefinitions) {
     const list = $(`#${listId}`);
     if (!list || (category === 'working' && hierarchyOwnsStandaloneLists)) continue;
-    const filtered = filterItems(items, category);
-    if (list.__assetReviewVirtualState) {
-      if (!hierarchyOwnsStandaloneLists || (category !== 'existing' && category !== 'added')) {
-        setVirtualAssetItems(
-          list,
-          filtered,
-          list.__assetReviewVirtualState.build,
-        );
-      }
+    const virtual = list.__assetReviewVirtualState;
+    const filtered = virtual && hierarchyOwnsStandaloneLists ? null : filterItems(items, category);
+    if (virtual) {
+      if (filtered) setVirtualAssetItems(list, filtered, virtual.build);
     } else {
       const visibleKeys = new Set(filtered.map(getRendererItemKey));
       for (const row of list.children || []) {
@@ -4683,28 +4678,33 @@ function applyAssetReviewFilter() {
     }
     const section = list.parentElement || null;
     if (section && typeof section.classList?.toggle === 'function') {
+      // Only Excluded needs a match before the hierarchy filters its virtual lists.
+      const hasMatches = () => filtered
+        ? filtered.length > 0
+        : Array.isArray(items) && items.some(file => matchesAssetItem(file, category));
       const isWorking = category === 'working';
       section.classList.toggle('filtered-out', isWorking
-        ? !['all', 'excluded'].includes(filter) || filtered.length === 0
-        : filter === 'missing' || filter === 'existing' && category !== 'existing' || filter === 'added' && category !== 'added' || filter === 'excluded' && filtered.length === 0);
+        ? !['all', 'excluded'].includes(filter) || !hasMatches()
+        : filter === 'missing' || filter === 'existing' && category !== 'existing' || filter === 'added' && category !== 'added' || filter === 'excluded' && !hasMatches());
     }
   }
+  const filterShowsPending = filter === 'all' || filter === 'missing';
   const filteredPending = filterItems(logicalItems.missing, 'missing');
   const pending = $('#pending-section');
   const pendingList = $('#pending-file-list');
   if (pending && pendingList) {
     if (pendingList.__assetReviewVirtualState) {
       setVirtualAssetItems(pendingList, filteredPending, pendingList.__assetReviewVirtualState.build);
-      pending.classList.toggle('filtered-out', !['all', 'missing'].includes(filter) || filteredPending.length === 0);
+      pending.classList.toggle('filtered-out', !filterShowsPending || filteredPending.length === 0);
     } else {
       let visiblePendingCount = 0;
       for (const row of pendingList.children || []) {
         const matchesQuery = !query || String(row.dataset?.assetSearch || '').includes(query);
-        const visible = ['all', 'missing'].includes(filter) && matchesQuery;
+        const visible = filterShowsPending && matchesQuery;
         row.classList.toggle('filtered-out', !visible);
         if (visible) visiblePendingCount += 1;
       }
-      pending.classList.toggle('filtered-out', !['all', 'missing'].includes(filter) || visiblePendingCount === 0);
+      pending.classList.toggle('filtered-out', !filterShowsPending || visiblePendingCount === 0);
     }
   }
   // The alert describes the Needs Save rows that the search leaves visible.
@@ -4712,9 +4712,14 @@ function applyAssetReviewFilter() {
   // changing its text, so switching filters is not announced. Wait for the
   // selected project's current workspace after an account change.
   const workspaceCurrent = !!state.selectedProjectId && state.assetWorkspace?.projectId === state.selectedProjectId;
-  renderNeedsSaveAlert(workspaceCurrent ? (Array.isArray(logicalItems.missing) ? logicalItems.missing : []).filter(file => (
-    file.excluded !== true && (!query || getAssetReviewSearchText(file).includes(query))
-  )) : []);
+  let alertItems = [];
+  if (workspaceCurrent) {
+    const candidates = filterShowsPending ? filteredPending : logicalItems.missing;
+    alertItems = (Array.isArray(candidates) ? candidates : []).filter(file => (
+      file.excluded !== true && (filterShowsPending || !query || getAssetReviewSearchText(file).includes(query))
+    ));
+  }
+  renderNeedsSaveAlert(alertItems);
   const visibleHierarchyCount = renderAssetReviewHierarchy(filterItems, matchesAssetItem);
   const emptyAdded = (logicalItems.added || []).length === 0;
   const excludedCount = [...(logicalItems.working || []), ...(logicalItems.existing || []), ...(logicalItems.added || [])]
