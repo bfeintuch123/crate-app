@@ -1548,6 +1548,7 @@ function cases() {
     fs.mkdirSync(folder);
     storedProject(f).files = [...storedProject(f).files, ...Array.from({ length: 400 }, (_, index) => ({ path: path.join(folder, `Linked_${index}.png`),
       name: `Linked_${index}.png`, ext: '.png', source: 'indd-linked', projectRole: 'asset', addedAt: Date.now() }))];
+    storedProject(f).pendingFiles = [makePendingFile(path.join(folder, 'Pending.png'))];
     storedProject(f).excludedAssetKeys = [];
     roundTripFakeStore();
     const count = run => {
@@ -1562,6 +1563,42 @@ function cases() {
     const slow = count(() => metadataTestHooks.includeExplicitlyChosenFontFileForTest(f.project.id, f.poppins));
     assert.equal(slow.result, true);
     assert.deepEqual(storedProject(f).excludedAssetKeys, ['other-key'], 'with an exclusion the result is unchanged');
+    assert.equal(slow.calls, 2, 'resolve only the selected font and its absolute exclusion key');
+  });
+
+  fontTest('a font pick clears matching project, pending, embedded and legacy keys through aliases', async () => {
+    const f = await poppinsFixture('Mixed font exclusions');
+    const alias = path.join(f.dir, 'Alias.ttf');
+    fs.symlinkSync(f.poppins, alias);
+    const parentPsd = path.join(f.dir, 'Poster.psd');
+    fs.writeFileSync(parentPsd, '');
+    const embeddedKey = `embedded-psd:${fs.realpathSync.native(parentPsd).toLowerCase()}:0:Font.ttf`;
+    const project = storedProject(f);
+    project.files.push(
+      { ...makePendingFile(alias, 'manual-browse'), fileId: 'project-font' },
+      { ...makePendingFile(f.poppins, 'scan-on-save-embedded'), embedded: true, parentPsd, embeddedIndex: 0, embeddedOriginalName: 'Font.ttf' }
+    );
+    project.pendingFiles = [{ ...makePendingFile(alias), fileId: 'pending-font' }];
+    project.excludedAssetKeys = ['other-key', 'project-font', embeddedKey, alias, 'pending-font', f.image];
+
+    await pickPoppins(f);
+    assert.deepEqual(storedProject(f).excludedAssetKeys, ['other-key', f.image]);
+    assert.deepEqual(storedProject(f).fontHandoff.files.map(file => file.path), [f.poppins]);
+  });
+
+  fontTest('a font pick clears a marker without a key and reports no exclusion removed', async () => {
+    const f = await poppinsFixture('Marker only');
+    await addPoppinsAsProjectFile(f);
+    const project = storedProject(f);
+    const font = project.files.find(file => file.path === f.poppins);
+    const image = project.files.find(file => file.path === f.image);
+    font.individualContentExclusion = null;
+    image.individualContentExclusion = 'other-marker';
+    assert.deepEqual(project.excludedAssetKeys, []);
+
+    assert.equal(metadataTestHooks.includeExplicitlyChosenFontFileForTest(f.project.id, f.poppins), false);
+    assert.equal(Object.hasOwn(font, 'individualContentExclusion'), false);
+    assert.equal(image.individualContentExclusion, 'other-marker');
   });
 
   // --- N5 (Fable's final review of 3e3aa13): Include All Existing ---

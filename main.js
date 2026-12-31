@@ -41267,8 +41267,13 @@ function includeExplicitlyChosenFontFile(project, sourcePath) {
   if (!target) return false;
   const released = releaseExcludedPendingRecords(project, { path: sourcePath });
   const keys = Array.isArray(project.excludedAssetKeys) ? project.excludedAssetKeys : [];
+  const keySet = new Set(keys);
   const remove = new Set([sourcePath]);
   for (const file of [...(project.files || []), ...(project.pendingFiles || [])]) {
+    // A match can only clear a marker or remove a current exclusion key.
+    // Embedded PSD keys resolve the parent on disk, so check their path first.
+    if (file?.individualContentExclusion === undefined && !isScanOnSaveEmbeddedPsdFile(file) &&
+        !keySet.has(getAssetReviewExclusionKey(file))) continue;
     if (normalizeTrackedFilePath(file?.path) !== target) continue;
     const key = getAssetReviewExclusionKey(file);
     if (key) remove.add(key);
