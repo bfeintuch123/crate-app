@@ -486,6 +486,20 @@ test('pair-dense data gives up early instead of spending the whole budget', t =>
   assert.ok(searches > 1000 && searches < 7000, `${searches} searches`);
 });
 
+test('adjacent s/ and S/ misses share searches but still count individually toward fallback', () => {
+  const pairs = 's/S/'.repeat(2048);
+  // The last slash of the 4,096th miss also starts a real path.
+  const atLimit = join([0xff], pairs, 'Users/tail.png');
+  assert.equal(runsOf(searchText(atLimit)), '/Users/tail.png');
+
+  const overLimit = join([0xff], pairs, 's/Users/tail.png');
+  let clockReads = 0;
+  const text = searchText(overLimit, { now: () => { clockReads++; return 0; } });
+  assert.equal(text, overLimit.toString('utf8'));
+  // Each timed search reads the clock twice. One per needle is enough.
+  assert.ok(clockReads <= 4, `${clockReads / 2} searches before fallback`);
+});
+
 test('sparse binary data stays on the reduced path', t => {
   const buffer = seededBytes(DENSE_BYTES, 0x31d0a9c7);
   for (let i = 0; i < 2000; i++) Buffer.from(`\0/Users/s/Links/f${i}.png\0`).copy(buffer, 1000 + i * 1400);

@@ -183,10 +183,15 @@ function linkedPathSearchText(buffer, options = {}) {
       runs.push(buffer.subarray(at, end).toString('utf8'));
       runFrom = cursor = end + 1;
     } else {
-      slashMisses++;
-      if (slashMisses > maxSlashMisses || slashMisses > slashMissHeadroom + tail / BYTES_PER_SLASH_MISS) return decodeWholeBuffer();
-      // A pair cannot overlap itself or the other needle, so the next starts two bytes on.
-      cursor = tail + 2;
+      // An adjacent s/ or S/ follows a slash, so it cannot end /Users/ or
+      // /Volumes/. Count each miss without another search for each pair.
+      cursor = tail;
+      do {
+        slashMisses++;
+        if (slashMisses > maxSlashMisses || slashMisses > slashMissHeadroom + cursor / BYTES_PER_SLASH_MISS) return decodeWholeBuffer();
+        cursor += 2;
+      } while (cursor < windowEnd && buffer[cursor + 1] === SLASH &&
+        (buffer[cursor] === LOWER_TAIL[0] || buffer[cursor] === UPPER_TAIL[0]));
     }
   }
   if (runs.length === 0) return '';

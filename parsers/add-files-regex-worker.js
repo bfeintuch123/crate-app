@@ -37,7 +37,7 @@ function assertDependableStructure(sourceBuffer, ext) {
 
 function extractLinkedAssetsFromBuffer(sourceBuffer, filePath, ext = '') {
   assertDependableStructure(sourceBuffer, ext);
-  const content = sourceBuffer.toString('utf8');
+  const content = extractLinkedAssetPaths.searchText(sourceBuffer);
   return extractLinkedAssetPaths(content, filePath);
 }
 

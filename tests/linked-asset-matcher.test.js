@@ -124,6 +124,52 @@ test('entry index is explicitly zero for both callers despite external mutation 
   } finally { worker.LINKED_ASSET_REGEX.lastIndex = 0; }
 });
 
+test('Add Files worker finds ordered links without decoding the binary PDF payload', t => {
+  const self = '/Users/synthetic/Layout.pdf';
+  const photo = '/Users/synthetic/Été 😀.jpg', font = '/Volumes/Type/字.woff2';
+  const links = Buffer.from(`\0${photo}\0${self}\0${font}\0${photo}\0`);
+  // Stay within one search window so the clock cannot trigger a full decode.
+  const pdf = Buffer.concat([Buffer.from('%PDF-1.7\n'), Buffer.alloc(128 * 1024, 0xff), links, Buffer.from('\n%%EOF\n')]);
+  const realToString = Buffer.prototype.toString;
+  let decodedBytes = 0;
+  t.mock.method(Buffer.prototype, 'toString', function (encoding = 'utf8', start = 0, end = this.length) {
+    if (this.buffer === pdf.buffer && encoding === 'utf8') decodedBytes += end - start;
+    return realToString.call(this, encoding, start, end);
+  });
+  const paths = worker.extractLinkedAssetsFromBuffer(pdf, self, '.pdf');
+  t.mock.restoreAll();
+  assert.deepEqual(paths, [photo, font, photo]);
+  assert.ok(decodedBytes <= links.length, `decoded ${decodedBytes} UTF-8 bytes for ${links.length} bytes of links`);
+});
+
+test('Add Files PDF and AI paths match the full decode across windows and fallbacks', t => {
+  const { performance } = require('node:perf_hooks');
+  const photo = '/Volumes/Art/Été.png';
+  for (const [ext, header] of [['.pdf', '%PDF-1.7'], ['.ai', '%!PS-Adobe-3.0']]) {
+    const self = '/Users/synthetic/Layout' + ext;
+    const first = Buffer.from(`${header}\n${photo}\0${self}\0`);
+    for (const [mode, repeats, tick] of [['sparse', 1, 0], ['dense', 4096, 0], ['clock', 1, 5]]) {
+      // The last miss shares its slash with /UsErS/. The closing S/ straddles
+      // the first window boundary and a truncated UTF-8 sequence ends the name.
+      const prefix = Buffer.from('s/S/'.repeat(repeats) + 'UsErS');
+      const input = Buffer.concat([
+        first, Buffer.alloc(256 * 1024 - first.length - prefix.length, 0xff), prefix,
+        Buffer.from('/' + 'x'.repeat(60 * 1024)), Buffer.from([0xc3]),
+        Buffer.from(`.psd\0${photo}\0/Users/Type/Sans.woff2\0\n%%EOF\n`),
+      ]);
+      const expected = legacyPaths(input, self);
+      assert.equal(expected.length, 4);
+      let time = 0;
+      t.mock.method(performance, 'now', () => (time += tick));
+      const whole = t.mock.method(input, 'toString');
+      const paths = worker.extractLinkedAssetsFromBuffer(input, self, ext);
+      t.mock.restoreAll();
+      assert.deepEqual(paths, expected, `${ext} ${mode}`);
+      assert.equal(whole.mock.callCount(), mode === 'sparse' ? 0 : 1, `${ext} ${mode}`);
+    }
+  }
+});
+
 test('valid AI/PDF headers and source identity/digest validation remain in the worker', t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'crate-linked-source-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
