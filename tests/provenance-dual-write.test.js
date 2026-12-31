@@ -30984,6 +30984,255 @@ test('pre-package keeps PDF image links beyond the evidence limit and respects e
     assert.deepEqual(saved.excludedAssetKeys, [excluded]);
   }, { prePackage: true }));
 
+// A real picker admission, Include decision and watched save, with the actual
+// SQLite reader. Use Python's ZIP writer so the fixture also runs without zip.
+async function withWatchedPowerPointPhotos(run) {
+  resetTestHomeWorkspace();
+  setChildProcessHandler(() => ({ stdout: '' }));
+  const home = fs.realpathSync.native(TEST_HOME);
+  const originalHome = os.homedir;
+  const { CrateSqliteStore } = require(path.join(MAIN_UNDER_TEST_ROOT, 'parsers/sqlite-store'));
+  const dbRoot = fs.mkdtempSync(path.join(home, 'pptx-db-'));
+  const db = new CrateSqliteStore({ userDataRealPath: dbRoot });
+  const restore = metadataTestHooks.useTemporaryProjectStore(db);
+  let id;
+  try {
+    os.homedir = () => home;
+    ({ id } = await createProject('Watched photos'));
+    await metadataTestHooks.waitForWatcherIdle(id);
+    clearTrackedTimers();
+    const folder = fs.mkdtempSync(path.join(home, 'Desktop', 'slides-'));
+    const deck = path.join(folder, 'Deck.pptx');
+    const photos = Array.from({ length: 48 }, (_, i) => {
+      const file = path.join(folder, 'photo-' + i + '.png');
+      fs.writeFileSync(file, createSyntheticPngBytes(32, 24, i));
+      return file;
+    });
+    function writeDeck(revision) {
+      const rels = photos.map((file, i) =>
+        `<Relationship Id="r${i}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="${path.basename(file)}" TargetMode="External"/>`);
+      const xml = `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${rels.join('')}</Relationships>`;
+      const result = realSpawnSync('/usr/bin/python3', ['-I', '-B', '-c', [
+        'import sys, zipfile',
+        'with zipfile.ZipFile(sys.argv[1], "w") as deck:',
+        '  deck.writestr("ppt/slides/slide1.xml", sys.argv[2])',
+        '  deck.writestr("ppt/slides/_rels/slide1.xml.rels", sys.stdin.buffer.read())',
+      ].join('\n'), deck, `<slide revision="${revision}"/>`], { input: xml });
+      assert.equal(result.status, 0);
+    }
+    writeDeck(1);
+    manualDialogFor([deck]);
+    const added = await callIpcRaw('projects:add-files', id);
+    assert.ok(Array.isArray(added), added?.error);
+    const { existingAssetsDecision } = await callIpcRaw('projects:get-asset-workspace', id);
+    const included = await callIpcRaw('projects:set-existing-assets-decision', id, 'include', existingAssetsDecision.key);
+    assert.equal(included.success, true);
+    assert.deepEqual(db.getProjectById(id).files.map(file => file.path), [deck, ...photos]);
+    writeDeck(2);
+    await run({ db, id, deck, photos, save: () => emitSaveAndScan(id, deck) });
+  } finally {
+    try {
+      if (id) {
+        await callIpcRaw('projects:pause', id);
+        await metadataTestHooks.waitForWatcherIdle(id);
+      }
+    } finally {
+      restore();
+      clearTrackedTimers();
+      os.homedir = originalHome;
+      setChildProcessHandler(null);
+      db.close();
+      fs.rmSync(dbRoot, { recursive: true, force: true });
+    }
+  }
+}
+
+test('PowerPoint save checks every included photo without decoding the same project per link', () =>
+  withWatchedPowerPointPhotos(async ({ db, id, deck, photos, save }) => {
+    const { access } = fs.promises;
+    const { parse } = JSON;
+    const checked = [];
+    let decodes = 0;
+    try {
+      fs.promises.access = async (file, ...args) => {
+        if (photos.includes(file)) checked.push(file);
+        return access(file, ...args);
+      };
+      JSON.parse = (value, ...args) => {
+        if (checked.length && checked.length < photos.length && value === db.projectJsonById.get(id)) decodes++;
+        return parse(value, ...args);
+      };
+      await save();
+    } finally {
+      JSON.parse = parse;
+      fs.promises.access = access;
+    }
+    assert.deepEqual(checked, photos);
+    const current = db.getProjectById(id);
+    assert.equal(current.status, 'watching');
+    const [receipt] = Object.values(current.workingSourceVerification);
+    assert.equal(receipt.status, 'scanned');
+    assert.equal(receipt.sourceFingerprint, crypto.createHash('sha256').update(fs.readFileSync(deck)).digest('hex'));
+    assert.deepEqual(receipt.requiredReferences.map(ref => ref.path), photos);
+    assert.deepEqual(current.files.map(row => row.path), [deck, ...photos]);
+    assert.deepEqual(current.pendingFiles, []);
+    assert.ok(decodes <= 1, 'project decodes between linked file accesses: ' + decodes);
+  }));
+
+test('PowerPoint save refreshes photo evidence without resolving every stored path for each photo', () =>
+  withWatchedPowerPointPhotos(async ({ db, id, deck, photos, save }) => {
+    const { realpathSync } = await measureProjectFileVisualRequests(save);
+    const project = db.getProjectById(id);
+    assert.deepEqual(project.files.slice(1).map(file => file.path), photos);
+    assert.deepEqual(project.pendingFiles, []);
+    const candidates = Object.values(project.liveEvidenceLedger.candidates);
+    const accepted = candidates.filter(entry => entry.latest.reason === 'already-accepted');
+    assert.deepEqual(accepted.map(entry => entry.latest.candidateName).sort(), [deck, ...photos].map(file => path.basename(file)).sort());
+    // Includes admission, linked discovery, receipt publication and embedded
+    // media. Even a single full path walk per photo would exceed this bound.
+    assert.ok(realpathSync < 36 * photos.length, 'path resolutions during save: ' + realpathSync);
+  }));
+
+for (const change of ['row', 'reader']) {
+  test('PowerPoint save notices a working file exclusion from a changed ' + change + ' at the same revision', () =>
+    withWatchedPowerPointPhotos(async ({ db, id, photos, save }) => {
+      const { access } = fs.promises;
+      let checked = 0;
+      try {
+        fs.promises.access = async (file, ...args) => {
+          await access(file, ...args);
+          if (!photos.includes(file) || ++checked !== 5) return;
+          const project = db.getProjectById(id);
+          const [key] = Object.keys(project.workingSourceVerification);
+          project.workingSourceSelections = { [key]: { state: 'excluded', reason: 'user-excluded', revision: 1 } };
+          if (change === 'row') {
+            // Simulate different stored bytes under a reused revision.
+            const revision = db.getProjectRevisionById(id);
+            db.upsertProject(project);
+            db.projectRevisionById.set(id, revision);
+          } else {
+            const read = db.getProjectById.bind(db);
+            db.getProjectById = key => key === id ? structuredClone(project) : read(key);
+          }
+        };
+        await save();
+      } finally {
+        fs.promises.access = access;
+        if (change === 'reader') delete db.getProjectById;
+      }
+      assert.equal(checked, 5, 'the linked scan must stop as soon as selection changes');
+    }));
+}
+
+// Each classification reads the live output folders. Arm only after the
+// final file access so earlier admission checks cannot trigger the change.
+async function interruptPhotoClassification({ db, photos, save }, onOutputCheck) {
+  const { access } = fs.promises;
+  const outputs = db.getProjectOutputPaths;
+  let checked = false, decisions = 0;
+  try {
+    fs.promises.access = async (file, ...args) => {
+      await access(file, ...args);
+      if (file === photos.at(-1)) checked = true;
+    };
+    db.getProjectOutputPaths = function () {
+      const override = checked ? onOutputCheck(++decisions) : null;
+      return override ?? outputs.call(this);
+    };
+    await save();
+    assert.ok(decisions >= photos.length);
+  } finally {
+    fs.promises.access = access;
+    delete db.getProjectOutputPaths;
+  }
+}
+
+for (const full of [false, true]) {
+  test(full
+    ? 'PowerPoint save evicts the first tied unprotected key when earlier photos move'
+    : 'PowerPoint save does not observe the same photo twice when a link moves during classification', () =>
+    withWatchedPowerPointPhotos(async fixture => {
+      const { db, id, photos, save } = fixture;
+      const earlier = photos.slice(1, 3);
+      const moved = full ? earlier : [...earlier, photos[13]];
+      const keys = earlier.map(liveEvidenceKeyForTest).sort((a, b) => a.localeCompare(b));
+      if (full) {
+        await save();
+        const project = db.getProjectById(id);
+        const { candidates } = project.liveEvidenceLedger;
+        // The last photo needs a new slot. The two oldest keys become
+        // unprotected during this save, after their own observations.
+        delete candidates[liveEvidenceKeyForTest(photos.at(-1))];
+        for (const key of keys) candidates[key].updatedAt = new Date(0).toISOString();
+        for (let i = Object.keys(candidates).length; i < 500; i++) {
+          const prior = path.join(path.dirname(photos[0]), 'prior-' + i + '.png');
+          const [key, entry] = makeLiveEvidenceLedgerEntry(prior, 'package-ready', 1000);
+          candidates[key] = entry;
+        }
+        db.upsertProject(project);
+      }
+      await interruptPhotoClassification(fixture, decision => {
+        if (decision === 14) {
+          for (const photo of moved) {
+            fs.renameSync(photo, photo + '.moved');
+            fs.symlinkSync(photo + '.moved', photo);
+          }
+        }
+        if (!full && decision === 20) return [path.dirname(photos[0])];
+      });
+      const { candidates } = db.getProjectById(id).liveEvidenceLedger;
+      assert.equal(Object.keys(candidates).length, full ? 500 : photos.length + 1);
+      assert.equal(Object.values(candidates).filter(row => row.latest.reason === 'crate-output-path').length, full ? 0 : 1);
+      assert.equal(Object.hasOwn(candidates, keys[0]), !full);
+      assert.equal(candidates[keys[1]]?.latest.reason, 'already-accepted');
+      assert.equal(candidates[liveEvidenceKeyForTest(photos.at(-1))]?.latest.reason, 'already-accepted');
+      for (const photo of moved) {
+        assert.equal(fs.realpathSync.native(photo), photo + '.moved');
+        assert.equal(candidates[liveEvidenceKeyForTest(photo)], undefined);
+      }
+    }));
+}
+
+for (const revert of [false, true]) {
+  test('PowerPoint save keeps the admission decision when a link moves between reads' + (revert ? ' and moves back' : ''), () =>
+    withWatchedPowerPointPhotos(async fixture => {
+      const { db, id, photos } = fixture;
+      const resolve = fs.realpathSync.native;
+      const keys = new Map(photos.map(file => [file, liveEvidenceKeyForTest(file)]));
+      let armed = false, moved, restored = false;
+      try {
+        fs.realpathSync.native = (file, ...args) => {
+          const resolved = resolve(file, ...args);
+          // The candidate resolves just after the output check. The stored
+          // row must still be checked independently, even for the same path.
+          if (revert && moved === file && !restored) {
+            // The stored row resolved to the replacement. Restore the path
+            // before the next independent lookup.
+            fs.unlinkSync(file);
+            fs.renameSync(file + '.moved', file);
+            restored = true;
+          } else if (!moved && armed && keys.has(file)) {
+            moved = file;
+            fs.renameSync(file, file + '.moved');
+            fs.symlinkSync(file + '.moved', file);
+          }
+          return resolved;
+        };
+        await interruptPhotoClassification(fixture, decision => { armed = decision === 14; });
+      } finally {
+        fs.realpathSync.native = resolve;
+      }
+      assert.ok(moved);
+      assert.equal(restored, revert);
+      const project = db.getProjectById(id);
+      assert.equal(project.files.length, photos.length + 1);
+      assert.deepEqual(project.pendingFiles, []);
+      const { candidates } = project.liveEvidenceLedger;
+      assert.equal(candidates[keys.get(moved)]?.latest.reason, 'scan-on-open-source-relationship');
+      if (!revert) assert.equal(candidates[liveEvidenceKeyForTest(moved)], undefined);
+    }));
+}
+
 test('pre-package counts only PDF image links that survive an alias change before the final merge', () =>
   withPdfImageLinks(async ({ id, db, pdf, links, targets, existing, scan }) => {
     const { existsSync } = fs;
