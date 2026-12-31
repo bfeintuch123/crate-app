@@ -9,6 +9,19 @@ harness = harness.replace("fs.mkdtempSync(path.join(os.tmpdir(), 'crate-provenan
 harness = harness.replace('  captureProjectOperation,\n  runScanOnOpen', '  refreshWorkingSourceLocators, clearDocumentIdentityCache() { workingSourceDocumentIdentityCache.clear(); }, getAssetBaselineSourceRecoveryRouteKey, stageLiveObservedFile, mutateProject, pollPsForProject, readOwnerOnlyCacheFileSync, hardenOwnerOnlyCacheFileSync, ensurePresentationAssetsDir, getWorkingSourceSelection, getWorkingSourceVerification, getWorkingFileChoicePresentation, getWorkingSourceMembership,\n  captureProjectOperation,\n  runScanOnOpen');
 harness = harness.replace('                  psd: fixture,', '                  psd: fixture, framing: require("../parsers/add-files-psd-worker").inspectPsdLinkFraming(fs.readFileSync(filePath)),');
 harness = harness.replace('  captureProjectOperation,\n  runScanOnOpen', `
+  measureChoicePresentation(project) {
+    const identity = createProjectFileVisualIdentity, sanitize = sanitizeRendererSourceName;
+    let identities = 0, sanitizations = 0;
+    try {
+      createProjectFileVisualIdentity = (...args) => { identities++; return identity(...args); };
+      sanitizeRendererSourceName = value => { sanitizations++; return sanitize(value); };
+      const presentation = getWorkingFileChoicePresentation(project);
+      return { presentation, identities, sanitizations };
+    } finally {
+      createProjectFileVisualIdentity = identity;
+      sanitizeRendererSourceName = sanitize;
+    }
+  },
   delayInDesignPublication(filePath) {
     const original = refreshWorkingSourceLocators;
     let enter, release, held = false;
@@ -22,9 +35,9 @@ harness = harness.replace('  captureProjectOperation,\n  runScanOnOpen', `
   },
   captureProjectOperation,
   runScanOnOpen`);
-// Equivalence check for the per-call caches in getWorkingFileChoicePresentation:
-// compile beside it a twin with both cache lookups disabled, so every file is
-// presented and checked afresh for each card. Each anchor must occur once.
+// The twin bypasses the presentation and predecessor caches for each card.
+// Both versions still compute their own per-call label and identity lookups.
+// Each anchor must occur once.
 const presentationLoaderAnchor = "  let source = fs.readFileSync(filename, 'utf8');";
 require('./bounded-assert').equal(harness.split(presentationLoaderAnchor).length - 1, 1, 'harness main.js loader anchor');
 harness = harness.replace(presentationLoaderAnchor, "  let source = global.__crateUncachedPresentationTwin(fs.readFileSync(filename, 'utf8'));");
@@ -881,11 +894,8 @@ function cases() {
     assert.ok(few.calls > 0, 'the count observes path resolution');
     assert.equal(many.calls, few.calls, `A resolved ${few.calls} times with 3 cards and ${many.calls} with 9`);
   });
-  choiceTest('presentation with its per-call caches equals the same code without them, revisions included', async () => {
-    // Compares against an uncached twin of the current function, compiled by
-    // the loader replacement at the top of this file: the caches must change
-    // nothing for files that do not change during a call. This is not a
-    // comparison with the code before the caches were added.
+  choiceTest('reusing presentations and predecessor checks matches fresh cards, revisions included', async () => {
+    // Compare two variants of the current function with the same files.
     const f = await setup();
     const uncached = global.__crateUncachedWorkingFileChoicePresentation;
     assert.equal(typeof uncached, 'function', 'uncached twin compiled');
@@ -1650,5 +1660,203 @@ function cases() {
     await select('A-Moved.ai', 'restore');
     await select('A-Moved.ai', 'exclude');
     assert.equal((await xRow()).included, false, 'a later exclusion withholds it again');
+  });
+  choiceTest('choice labels compute each visual identity once even when four parent folders match', async () => {
+    const f = await setup();
+    const paths = Array.from({ length: 8 }, (_, i) =>
+      path.join(TEST_HOME, 'Desktop', 'Version-' + i, 'Assets', 'Files', 'Print', 'Work', 'Layout.ai'));
+    for (const target of paths) {
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      writeSyntheticAiFile(target, 'saved source');
+    }
+    manualDialogFor(paths);
+    await callIpcRaw('projects:add-files', f.id);
+    const workspace = await f.workspace(); // refresh locators and receipts before comparing revisions
+    const { presentation, identities } = metadataTestHooks.measureChoicePresentation(f.stored());
+    assert.equal(presentation.choices.length, paths.length);
+    const rows = presentation.choices.map(card => card.source);
+    rows.sort((a, b) => a.visualIdentity.localeCompare(b.visualIdentity));
+    assert.deepEqual(rows.map(row => row.folder), paths.map((_, i) => 'Assets › Files › Print › Work · File ' + (i + 1)));
+    assert.deepEqual(presentation, workspace.workingFileChoices);
+    assert.equal(identities, paths.length + 2, 'one per working file, including A and C');
+  });
+  choiceTest('choice labels group by sanitized names once and keep each file first among identity ties', async () => {
+    const f = await setup();
+    await f.add('Next.ai');
+    const project = structuredClone(f.stored());
+    // The peer name stops at 120 characters. The picker name keeps the suffix.
+    const prefix = 'x'.repeat(120);
+    for (const file of project.files) {
+      file.name = prefix + file.name;
+      file.fileId = 'shared-visual-key';
+    }
+    for (let i = 0; i < 40; i++) {
+      const name = 'Image-' + i + '.png';
+      project.files.push({ name, path: path.join(TEST_HOME, 'Desktop', name), projectRole: 'asset' });
+    }
+    const { presentation, identities, sanitizations } = metadataTestHooks.measureChoicePresentation(project);
+    const [card] = presentation.choices;
+    const rows = [...card.predecessors, card.source];
+    assert.deepEqual(rows.map(row => row.name), ['A.ai', 'C.ai', 'Next.ai'].map(name => prefix + name));
+    assert.equal(new Set(rows.map(row => row.visualIdentity)).size, 1);
+    assert.ok(rows.every(row => row.folder.endsWith('Desktop · File 1')));
+    assert.equal(identities, rows.length, 'unrelated assets need no identity');
+    assert.ok(sanitizations > 0 && sanitizations <= project.files.length + 4 * rows.length,
+      'one name per row and at most four parts per matching folder, got ' + sanitizations);
+    project.files.find(file => file.name === card.source.name).fileId = 'new-visual-key';
+    assert.notEqual(metadataTestHooks.getWorkingFileChoicePresentation(project).choices[0].source.visualIdentity,
+      card.source.visualIdentity, 'recompute identities on the next call');
+  });
+  choiceTest('choice labels include asset peers but skip unused folders and unshown choices', async () => {
+    const f = await setup();
+    await f.add('Next.ai');
+    const project = structuredClone(f.stored());
+    const peer = { name: ' Next.ai ', path: path.join(TEST_HOME, 'Other', 'Desktop', 'preview.png'), projectRole: 'asset' };
+    const unrelated = { name: 'Other.png', projectRole: 'asset' }; // No path to use as a folder.
+    project.files.push(peer, unrelated);
+    const measure = () => metadataTestHooks.measureChoicePresentation(project);
+    const first = measure();
+    assert.ok(first.presentation.choices[0].source.folder.endsWith(' › Desktop'));
+    assert.equal(first.identities, 3, 'the asset is distinguished by folder alone');
+    peer.name = 'Other.png';
+    assert.equal(measure().presentation.choices[0].source.folder, 'Desktop', 'recompute peers on the next call');
+    unrelated.name = 'Next.ai';
+    assert.throws(measure, { code: 'ERR_INVALID_ARG_TYPE' }, 'a matching peer still requires a folder path');
+
+    project.workingSourceSelections = null; // Pending but not selected, so no card can be shown.
+    delete unrelated.name;
+    const skipped = measure();
+    assert.equal(skipped.presentation.remaining, 1);
+    assert.deepEqual(skipped.presentation.choices, []);
+    assert.equal(skipped.identities, 0);
+    assert.equal(skipped.sanitizations, 0);
+  });
+  function choiceState(project) {
+    const { workingFileChoices, workingSourceSelections, workingSourceContinuations, workingSourceVerification } = project;
+    return structuredClone({ workingFileChoices, workingSourceSelections, workingSourceContinuations, workingSourceVerification });
+  }
+  choiceTest('choice revisions reject edits in place and missing predecessors before a workspace refresh', async () => {
+    const f = await setup();
+    await f.add('Next.ai');
+    const [displayed] = (await f.workspace()).workingFileChoices.choices;
+    const target = displayed.predecessors.find(row => row.name === 'A.ai').visualIdentity;
+    const current = () => metadataTestHooks.getWorkingFileChoicePresentation(f.stored()).choices[0];
+    const before = choiceState(f.stored());
+    const stale = { success: false, error: 'working_file_choice_stale' };
+    fs.appendFileSync(f.a, 'A');
+    assert.deepEqual(await f.resolve(displayed, 'replace', target), stale);
+    const edited = current();
+    assert.notEqual(edited.revision, displayed.revision);
+    assert.deepEqual(edited.predecessors, displayed.predecessors);
+    // The saved receipt is already stale. A second edit at the same size
+    // must invalidate this card too, even on a coarse timestamp filesystem.
+    fs.writeFileSync(f.a, fs.readFileSync(f.a, 'utf8').slice(0, -1) + 'B');
+    fs.utimesSync(f.a, 1700000000, 1700000000);
+    assert.deepEqual(await f.resolve(edited), stale);
+    const rewritten = current();
+    assert.notEqual(rewritten.revision, edited.revision);
+    fs.unlinkSync(f.a);
+    assert.deepEqual(await f.resolve(rewritten, 'replace', target), stale);
+    assert.deepEqual(choiceState(f.stored()), before);
+    const missing = current();
+    assert.deepEqual(missing.predecessors.map(row => row.name), ['C.ai']);
+    assert.equal((await f.resolve(missing)).success, true, 'the current card can still be acknowledged');
+  });
+  choiceTest('choice revisions bind every displayed predecessor even without a saved receipt', async () => {
+    const f = await setup();
+    await f.add('Next.ai');
+    const project = f.stored();
+    const other = project.files.find(file => file.path === f.c);
+    delete project.workingSourceVerification[metadataTestHooks.getAssetBaselineSourceRecoveryRouteKey(project, other)];
+    const [card] = metadataTestHooks.getWorkingFileChoicePresentation(project).choices;
+    assert.deepEqual(card.predecessors.map(row => row.name), ['A.ai', 'C.ai']);
+    const before = choiceState(project);
+    fs.appendFileSync(f.c, 'changed');
+    const result = await f.resolve(card, 'replace', card.predecessors[0].visualIdentity);
+    assert.deepEqual(result, { success: false, error: 'working_file_choice_stale' });
+    assert.deepEqual(choiceState(f.stored()), before);
+  });
+  choiceTest('choice revisions detect an unavailable disk snapshot without dropping an identified predecessor', async () => {
+    const f = await setup();
+    await f.add('Next.ai');
+    await f.add('Last.ai');
+    const show = () => metadataTestHooks.getWorkingFileChoicePresentation(f.stored()).choices;
+    const displayed = show();
+    const stat = fs.statSync;
+    let reads = 0, unavailable;
+    try {
+      fs.statSync = function (target, ...args) {
+        if (target === f.a) { reads++; throw new Error('synthetic stat failure'); }
+        return stat.call(this, target, ...args);
+      };
+      unavailable = show();
+    } finally { fs.statSync = stat; }
+    assert.equal(reads, 1, 'one snapshot attempt for the shared predecessor');
+    for (const [i, card] of displayed.entries()) {
+      assert.deepEqual(unavailable[i].predecessors, card.predecessors);
+      assert.notEqual(unavailable[i].revision, card.revision);
+    }
+    assert.deepEqual(show(), displayed, 'no failure cached across calls');
+  });
+  for (const alias of ['predecessor', 'source', 'asset']) {
+    choiceTest('choice targets reject a shared visual identity with or without the workspace cache (' + alias + ')', async () => {
+      const f = await setup();
+      const next = await f.add('Next.ai');
+      const other = alias === 'asset' ? await f.add('Other.png') : alias === 'source' ? next : f.c;
+      for (const file of f.stored().files) {
+        if (file.path === f.a || file.path === other) file.fileId = 'shared-visual-key';
+      }
+      const workspace = await f.workspace();
+      const [card] = workspace.workingFileChoices.choices;
+      const target = card.predecessors.find(row => row.name === 'A.ai').visualIdentity;
+      assert.equal(workspace.files.filter(row => row.visualIdentity === target).length, 2);
+      const before = choiceState(f.stored());
+      for (const cold of [false, true]) {
+        if (cold) metadataTestHooks.clearFileVisualProjectCache();
+        const result = alias === 'source' ? await f.resolve(card) : await f.resolve(card, 'replace', target);
+        assert.deepEqual(result, { success: false, error: 'working_file_choice_stale' });
+        assert.deepEqual(choiceState(f.stored()), before);
+      }
+      if (alias !== 'source') assert.equal((await f.resolve(card)).success, true, 'Keep both needs only a unique source');
+    });
+  }
+  choiceTest('choice targets reject an identity that becomes ambiguous in pending files after display', async () => {
+    const f = await setup();
+    await f.add('Next.ai');
+    const [card] = (await f.workspace()).workingFileChoices.choices;
+    const target = card.predecessors.find(row => row.name === 'A.ai').visualIdentity;
+    const project = f.stored();
+    const a = project.files.find(file => file.path === f.a);
+    project.pendingFiles.push({ ...a, fileId: a.fileId || a.path, path: path.join(TEST_HOME, 'Desktop', 'Pending.ai'), name: 'Pending.ai' });
+    const before = choiceState(project);
+    assert.deepEqual(await f.resolve(card, 'replace', target), { success: false, error: 'working_file_choice_stale' });
+    assert.deepEqual(choiceState(f.stored()), before);
+  });
+  choiceTest('choice labels and revisions follow the current rows through reorder, malformed names and restoration', async () => {
+    const f = await setup();
+    await f.add('Next.ai');
+    const project = structuredClone(f.stored());
+    const show = () => metadataTestHooks.getWorkingFileChoicePresentation(project).choices[0];
+    const first = show();
+    const [a, c] = project.files;
+    a.name = '  Résumé.ai ';
+    c.name = 'Résumé.ai';
+    const trimmed = show();
+    assert.deepEqual(trimmed.predecessors.map(row => row.name), ['Résumé.ai', 'Résumé.ai']);
+    assert.equal(new Set(trimmed.predecessors.map(row => row.folder)).size, 2);
+    project.files.reverse();
+    const reversed = show();
+    assert.deepEqual(reversed.predecessors, trimmed.predecessors);
+    assert.notEqual(reversed.revision, trimmed.revision, 'the package signature binds row order');
+    project.files.reverse();
+    a.name = 'private/path';
+    c.name = 7;
+    assert.deepEqual(show().predecessors.map(row => row.name), [null, null]);
+    a.name = '  Résumé.ai ';
+    c.name = 'Résumé.ai';
+    assert.deepEqual(show(), trimmed);
+    a.name = 'A.ai';
+    c.name = 'C.ai';
+    assert.deepEqual(show(), first);
   });
 }
