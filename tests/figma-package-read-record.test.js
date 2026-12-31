@@ -1,9 +1,9 @@
 // #384 fix c1 (MF-6): the Package pre-scan's read record (Route B r2 C6,
 // T-PK) on both project stores, with a simulated restart.
 //
-// This file runs on the JSON fallback store; the SQLite variant is
-// tests/figma-package-read-record-sqlite.test.js (CRATE_SFI_BACKEND=sqlite).
-// Both load main.js through tests/figma-sfi-harness.js, which this file does
+// This file defaults to the SQLite project store (CRATE_SFI_BACKEND=sqlite)
+// and can still be run against the JSON store with CRATE_SFI_BACKEND=json.
+// It loads main.js through tests/figma-sfi-harness.js, which this file does
 // not change: the few extra read-only accessors and seams it needs are
 // appended by a compile hook installed before the harness loads, which the
 // harness's own hook then chains to.

@@ -4258,7 +4258,7 @@ async function cycle(n, samples, consolidate) {
   samples.push(metrics);
 }
 
-test('10 paired cycles from link to reviewed edits on the same five-page file', { timeout: 240000 }, async t => {
+test('paired cycle from link to reviewed edits on the same five-page file', { timeout: 240000 }, async t => {
   const whole = [];
   const single = [];
   for (let i = 1; i <= rounds; i++) {
@@ -4291,7 +4291,7 @@ test('10 paired cycles from link to reviewed edits on the same five-page file', 
   }
 });
 
-test('10 explicit switches A → B → Entire File → A fence late reads and package only the current scope', { timeout: 90000 }, async () => {
+test('explicit switches A → B → Entire File → A fence late reads and package only the current scope', { timeout: 90000 }, async () => {
   for (let round = 1; round <= rounds; round++) {
     const api = fixture();
     const id = await baseline(api, 1);

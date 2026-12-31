@@ -13,7 +13,7 @@ const stylesCss = fs.readFileSync(path.join(ROOT, 'renderer', 'styles.css'), 'ut
 const indexHtml = fs.readFileSync(path.join(ROOT, 'renderer', 'index.html'), 'utf8');
 
 // Load the modeled renderer harness from renderer-figma-scope.test.js without
-// registering its tests (same pattern as ipc-delta-renderer-wiring-pr10a2.test.js).
+// registering its tests.
 const rendererTestPath = path.join(__dirname, 'renderer-figma-scope.test.js');
 const rendererTestSource = fs.readFileSync(rendererTestPath, 'utf8');
 const fixtureEnd = rendererTestSource.indexOf('\ntest(');
