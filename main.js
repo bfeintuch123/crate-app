@@ -8469,16 +8469,35 @@ async function refreshWorkingSourceVerification(projectId, { statOnly = false } 
   } finally { operation?.close(); }
 }
 
-async function verifyRestoredWorkingSource(projectId, file, attempt, operation, excludedPreparation = null, selectedInDesignRetry = false) {
+async function verifyRestoredWorkingSource(projectId, file, attempt, operation,
+  excludedPreparation = null, selectedInDesignRetry = false, includeKey = null) {
   const lifecycle = { projectId };
   workingSourceScanOperations.add(lifecycle);
   try {
     const key = getAssetBaselineSourceRecoveryRouteKey({ id: projectId }, file);
+    // A folder digest checks the lease between chunks. Only an explicit Include
+    // can reuse a successful check that this attempt owns this receipt.
+    const revisionFor = includeKey && includeKey === key && typeof attempt === 'string' && attempt &&
+      file.virtual !== true && typeof file.path === 'string' && path.extname(file.path).toLowerCase() === '.key'
+      ? keynoteIncludeRevisionReader(projectId) : null;
+    let confirmedRevision = null;
     const current = (read = null) => {
       const checkRead = read ? projectCheckReadFor(read, projectId) : null;
-      const project = checkRead ? checkRead.project : getProjectByIdFast(projectId);
-      return !!operation?.current(read) && !!project &&
-        project.workingSourceVerification?.[key]?.attempt === attempt;
+      const revision = read === null && revisionFor ? revisionFor() : null;
+      const hit = revision !== null && revision === confirmedRevision;
+      let project = hit ? null : (checkRead ? checkRead.project : getProjectByIdFast(projectId));
+      const live = !!operation?.current(read);
+      // A read can normalize and write back. The live guard can also retire
+      // this operation. Bracket both before trusting even a previously seen row.
+      const stable = revision !== null && revisionFor() === revision;
+      if (hit && live && stable) return true;
+      confirmedRevision = null;
+      if (hit) project = getProjectByIdFast(projectId);
+      if (!live || !project || project.workingSourceVerification?.[key]?.attempt !== attempt) return false;
+      if (stable && project.id === projectId && canReuseKeynoteIncludeRead(project, key)) {
+        confirmedRevision = revision;
+      }
+      return true;
     };
     if (!current() || isWorkingSourceReceiptWriteBlocked(getProjectByIdFast(projectId), file)) return;
     if (file.virtual === true || !SCAN_ON_OPEN_EXTENSIONS.has(path.extname(file.path || '').toLowerCase())) {
@@ -8541,6 +8560,55 @@ async function verifyRestoredWorkingSource(projectId, file, attempt, operation, 
       invalidatePackageReviewForProject(projectId);
     }
   } finally { workingSourceScanOperations.delete(lifecycle); }
+}
+
+// Capture the production methods when main loads, before any scan starts.
+const keynoteIncludeStorePrototype = typeof CrateSqliteStore === 'function' ? CrateSqliteStore.prototype : null;
+const keynoteIncludeStoreMethods = ['getProjectById', 'getProjectRevisionById', 'upsertProject', 'getProjectStatusById']
+  .map(name => [name, keynoteIncludeStorePrototype && Object.getOwnPropertyDescriptor(keynoteIncludeStorePrototype, name)?.value]);
+const keynoteIncludeMapGet = Map.prototype.get;
+
+function keynoteIncludeRevisionReader(projectId) {
+  if (!keynoteIncludeStorePrototype || !store || !accountSession) return null;
+  const db = store, session = accountSession;
+  return () => {
+    try {
+      if (store !== db || accountSession !== session || Object.getPrototypeOf(db) !== keynoteIncludeStorePrototype ||
+          Object.getOwnPropertyDescriptor(db, 'closed')?.value !== false ||
+          Object.getOwnPropertyDescriptor(db, 'inTransaction')?.value !== false ||
+          Object.getOwnPropertyDescriptor(db, 'db')?.value?.isTransaction !== false) return null;
+      for (const [name, method] of keynoteIncludeStoreMethods) {
+        if (typeof method !== 'function' || Object.hasOwn(db, name) ||
+            Object.getOwnPropertyDescriptor(keynoteIncludeStorePrototype, name)?.value !== method) return null;
+      }
+      // The two SQLite readers consult these write-through maps. A shadowed
+      // lookup can report different data without advancing the revision.
+      if (Object.getOwnPropertyDescriptor(Map.prototype, 'get')?.value !== keynoteIncludeMapGet) return null;
+      for (const name of ['projectJsonById', 'projectRevisionById']) {
+        const map = Object.getOwnPropertyDescriptor(db, name)?.value;
+        if (!map || Object.getPrototypeOf(map) !== Map.prototype || Object.hasOwn(map, 'get')) return null;
+      }
+      if (typeof db.projectJsonById.get(projectId) !== 'string') return null;
+      const revision = db.getProjectRevisionById(projectId);
+      return Number.isSafeInteger(revision) && revision > 0 ? revision : null;
+    } catch (_) { return null; }
+  };
+}
+
+function canReuseKeynoteIncludeRead(project, key) {
+  // getProjectByIdFast clears session evidence on read. Figma cooldowns can
+  // expire with time and failed baseline sources can change with the disk,
+  // even at the same revision. Always run those normalizers on such projects.
+  const session = project.figmaSession, baseline = project.assetBaseline;
+  const selection = project.workingSourceSelections?.[key], receipt = project.workingSourceVerification[key];
+  return receipt.status === 'pending' && isStructurallyValidWorkingSourceRecord(receipt) &&
+    !hasWorkingSourceRecoveryHold(project) && selection?.state === 'selected' &&
+    Number.isSafeInteger(selection.revision) && selection.revision > 0 && selection.revision === receipt.selectionRevision &&
+    Array.isArray(project.figmaTrackedFiles) && !project.figmaTrackedFiles.length &&
+    (session == null || (Array.isArray(session.trackedFiles) && !session.trackedFiles.length &&
+      !Object.hasOwn(session, 'rateLimitRetryAt'))) &&
+    ['included', 'empty', 'skipped', 'legacy-included'].includes(baseline?.status) &&
+    !Object.hasOwn(baseline, 'failedRequiredSources');
 }
 
 async function setWorkingSourceSelection(projectId, visualIdentity, request) {
@@ -8629,7 +8697,7 @@ async function setWorkingSourceSelection(projectId, visualIdentity, request) {
       project.workingSourceVerification = verifications;
       project.workingSourceSelections = selections;
       const oldLease = workingSourceScanLeases.get(projectId + ':' + key);
-      return { success: true, selection, file, attempt, oldLease };
+      return { success: true, selection, file, attempt, oldLease, includeKey: previous.state === 'excluded' ? key : null };
     });
     if (!result) return { success: false, error: 'not_found' };
     if (!result.success) return result;
@@ -8639,7 +8707,7 @@ async function setWorkingSourceSelection(projectId, visualIdentity, request) {
     reconcileProjectAssetBaselineScanSources(projectId, { allowPaused: true });
     sendToRenderer('project:updated', { projectId });
     if (request.action === 'restore' && result.file) {
-      await verifyRestoredWorkingSource(projectId, result.file, result.attempt, operation);
+      await verifyRestoredWorkingSource(projectId, result.file, result.attempt, operation, null, false, result.includeKey);
       // Presentation saves are skipped while excluded. Restore captures the
       // current media through the same save route, so a change made while
       // excluded reaches its choice guard instead of only package extraction.
